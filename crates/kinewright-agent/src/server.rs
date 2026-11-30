@@ -13670,7 +13670,7 @@ struct TranscriptArgs {
 struct TranscriptPageArgs {
     /// Optional half-open window in source frames. Includes words overlapping the window.
     source_range: Option<TranscriptRangeArgs>,
-    /// Pass `next_cursor` from the previous reply with the same assets and source range.
+    /// Pass `next_cursor` with the same assets and range. Restart if the results changed.
     cursor: Option<TranscriptCursor>,
 }
 
@@ -14895,13 +14895,13 @@ fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "get_transcript",
-            "Read an asset's timed transcript or transcription status. Optional source_range limits words to a half-open source-frame window. The reply shows the asset's total word count and up to 24 KiB of timing lines. Pass next_cursor with the same arguments to continue. Word spans are approximate decoder alignments; ends are not measured speech boundaries.",
+            "Read an asset's timed transcript or transcription status. Optional source_range limits words to a half-open source-frame window. Replies show total word counts and page timing lines at 24 KiB, with room for one oversized line. Pass next_cursor with the same arguments to continue. Word spans are approximate decoder alignments; ends are not measured speech boundaries.",
             schema_object::<TranscriptArgs>(),
         )
         .with_annotations(read_only()),
         Tool::new(
             "get_transcripts",
-            "Read transcripts or transcription status for up to 32 assets in order. Optional source_range is applied in each asset's source frames. The reply shows total word counts and shares 24 KiB of timing lines across all assets. Pass next_cursor with the same assets and range to continue. Word spans are approximate decoder alignments; ends are not measured speech boundaries.",
+            "Read transcripts or transcription status for up to 32 assets in order. Optional source_range is applied in each asset's source frames. Replies show total word counts and share 24 KiB of timing lines across assets, with room for one oversized line. Pass next_cursor with the same assets and range to continue. Word spans are approximate decoder alignments; ends are not measured speech boundaries.",
             schema_object::<TranscriptsArgs>(),
         )
         .with_annotations(read_only()),
@@ -30182,15 +30182,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (1_988_240, 5_660),
+            (1_988_527, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 1_831_790,
+            registry_metrics.input_schema_bytes, 1_832_032,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 130_858,
+            registry_metrics.description_bytes, 130_903,
             "registry={registry_metrics:?}"
         );
         assert_eq!(

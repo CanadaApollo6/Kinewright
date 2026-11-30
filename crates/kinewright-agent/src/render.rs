@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
+    hash::{DefaultHasher, Hash as _, Hasher as _},
     ops::Range,
     sync::Arc,
 };
@@ -674,13 +675,15 @@ fn write_transcript_word(
 }
 
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize, schemars::JsonSchema,
+    Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize, schemars::JsonSchema,
 )]
 pub(crate) struct TranscriptCursor {
     /// Asset whose next word could not fit.
     asset_id: AssetId,
     /// Zero-based index in that asset's full transcript.
     word_offset: usize,
+    /// Snapshot of the requested assets, ready words and source range.
+    snapshot: String,
 }
 
 pub(crate) const TRANSCRIPT_WORD_BYTES: usize = 24 * 1024;
@@ -690,16 +693,19 @@ pub(crate) fn render_transcript_page(
     range: Option<&Range<TimeCode>>,
     cursor: Option<TranscriptCursor>,
 ) -> Result<(String, Option<TranscriptCursor>), &'static str> {
-    let (start_asset, start_word) = if let Some(cursor) = cursor {
+    let (start_asset, start_word, mut snapshot) = if let Some(cursor) = cursor {
+        if cursor.snapshot != transcript_snapshot(statuses, range) {
+            return Err("Transcript results changed. Please restart without a cursor.");
+        }
         let Some(index) = statuses.iter().position(|(asset, status)| {
             *asset == cursor.asset_id
                 && matches!(status, TranscriptStatus::Ready(t) if cursor.word_offset < t.words.len())
         }) else {
             return Err("Transcript cursor does not identify a ready word in these assets");
         };
-        (index, cursor.word_offset)
+        (index, cursor.word_offset, Some(cursor.snapshot))
     } else {
-        (0, 0)
+        (0, 0, None)
     };
     let mut output = String::new();
     let mut line = String::new();
@@ -726,29 +732,61 @@ pub(crate) fn render_transcript_page(
             }
             line.clear();
             write_transcript_word(&mut line, word, transcript.source_fps);
-            if line.len() > remaining {
-                if remaining == TRANSCRIPT_WORD_BYTES {
-                    return Err("One timed word exceeds the transcript reply budget");
-                }
+            // A page can carry one oversized first line so even a single
+            // unusually long word cannot prevent the cursor from advancing.
+            if line.len() > remaining && remaining < TRANSCRIPT_WORD_BYTES {
                 next = Some(TranscriptCursor {
                     asset_id: *asset,
                     word_offset,
+                    snapshot: snapshot
+                        .take()
+                        .unwrap_or_else(|| transcript_snapshot(statuses, range)),
                 });
                 break;
             }
             output.push_str(&line);
-            remaining -= line.len();
+            remaining = remaining.saturating_sub(line.len());
         }
     }
-    if let Some(next) = next {
+    if let Some(next) = &next {
         let _ = writeln!(
             output,
-            "Continue with cursor={{\"asset_id\":{},\"word_offset\":{}}} and the same assets and range.",
-            next.asset_id.0, next.word_offset
+            "Continue with cursor={{\"asset_id\":{},\"word_offset\":{},\"snapshot\":\"{}\"}} and the same assets and range.",
+            next.asset_id.0, next.word_offset, next.snapshot
         );
     }
     output.pop();
     Ok((output, next))
+}
+
+fn transcript_snapshot(
+    statuses: &[(AssetId, TranscriptStatus)],
+    range: Option<&Range<TimeCode>>,
+) -> String {
+    let mut snapshot = DefaultHasher::new();
+    range.hash(&mut snapshot);
+    statuses.len().hash(&mut snapshot);
+    for (asset, status) in statuses {
+        asset.hash(&mut snapshot);
+        let TranscriptStatus::Ready(transcript) = status else {
+            false.hash(&mut snapshot);
+            continue;
+        };
+        true.hash(&mut snapshot);
+        transcript.content_sha256.hash(&mut snapshot);
+        transcript.source_fps.hash(&mut snapshot);
+        transcript.words.len().hash(&mut snapshot);
+        for word in &transcript.words {
+            (
+                &word.text,
+                word.source_start,
+                word.source_end,
+                &word.speaker,
+            )
+                .hash(&mut snapshot);
+        }
+    }
+    format!("{:016x}", snapshot.finish())
 }
 
 fn render_catalog(output: &mut String, document: &Document) {
@@ -1325,6 +1363,83 @@ mod tests {
         }
         assert!(cursor.is_none());
         assert_eq!(actual, expected);
+    }
+
+    fn transcript_fixture(
+        asset: AssetId,
+        texts: impl IntoIterator<Item = String>,
+    ) -> TranscriptStatus {
+        TranscriptStatus::Ready(Arc::new(AssetTranscript {
+            asset,
+            content_sha256: "0".repeat(64),
+            source_fps: Rational::new(30, 1).unwrap(),
+            words: (0..)
+                .zip(texts)
+                .map(|(index, text)| kinewright_core::TranscriptWord {
+                    text,
+                    source_start: TimeCode(index * 2),
+                    source_end: TimeCode(index * 2 + 1),
+                    speaker: None,
+                })
+                .collect(),
+        }))
+    }
+
+    #[test]
+    fn transcript_continuation_requires_restart_when_an_earlier_asset_becomes_ready() {
+        let mut statuses = [
+            (
+                AssetId(1),
+                TranscriptStatus::Transcribing {
+                    progress_percent: 40,
+                },
+            ),
+            (
+                AssetId(2),
+                transcript_fixture(
+                    AssetId(2),
+                    (0..1024).map(|i| format!("second asset word {i}")),
+                ),
+            ),
+        ];
+        let (_, cursor) = render_transcript_page(&statuses, None, None).unwrap();
+        let cursor = cursor.expect("second asset must need more than one page");
+        statuses[0].1 = TranscriptStatus::Transcribing {
+            progress_percent: 80,
+        };
+        assert!(render_transcript_page(&statuses, None, Some(cursor.clone())).is_ok());
+        statuses[0].1 = transcript_fixture(AssetId(1), ["newly available".into()]);
+        let error = render_transcript_page(&statuses, None, Some(cursor.clone())).unwrap_err();
+        assert!(error.contains("restart"), "{error}");
+        let (restarted, _) = render_transcript_page(&statuses, None, None).unwrap();
+        assert!(restarted.contains("newly available"));
+
+        statuses[0].1 = TranscriptStatus::Queued;
+        statuses[1].1 = transcript_fixture(
+            AssetId(2),
+            (0..1024).map(|i| format!("revised asset word {i}")),
+        );
+        assert!(render_transcript_page(&statuses, None, Some(cursor)).is_err());
+    }
+
+    #[test]
+    fn transcript_continuation_makes_progress_past_an_oversized_word() {
+        let asset = AssetId(1);
+        let oversized = "x".repeat(TRANSCRIPT_WORD_BYTES);
+        let statuses = [(
+            asset,
+            transcript_fixture(asset, ["before".into(), oversized.clone(), "after".into()]),
+        )];
+        let (first, cursor) = render_transcript_page(&statuses, None, None).unwrap();
+        assert!(first.contains("\"before\""));
+        assert!(!first.contains(&oversized));
+        let (second, cursor) = render_transcript_page(&statuses, None, cursor).unwrap();
+        assert_eq!(second.matches(&oversized).count(), 1);
+        assert!(!second.contains("\"before\"") && !second.contains("\"after\""));
+        assert!(cursor.is_some());
+        let (third, cursor) = render_transcript_page(&statuses, None, cursor).unwrap();
+        assert!(third.contains("\"after\""));
+        assert!(cursor.is_none());
     }
 
     fn fixture() -> Document {
