@@ -16,7 +16,7 @@ use kinewright_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    audio::decode_audio_range,
+    audio::AudioDecoder,
     cache::FrameCache,
     decode::VideoDecoder,
     derived_cache::{
@@ -526,20 +526,18 @@ impl DerivedAnalysisWorker {
         }
         self.silence_states
             .update(&asset.path, SilenceStatus::Analyzing);
-        let samples = decode_audio_range(
+        let windows = decode_energy_windows(
             &asset.path,
             asset.fps,
-            TimeCode::ZERO,
             asset.duration,
-            ANALYSIS_SAMPLE_RATE,
-            1,
+            config.window_milliseconds,
             cancellation,
         )?;
         if cancellation.is_cancelled() {
             return Err(MediaError::Cancelled);
         }
         let spans = detect_silences(
-            &samples,
+            &windows,
             ANALYSIS_SAMPLE_RATE,
             asset.fps,
             asset.duration,
@@ -629,13 +627,11 @@ impl DerivedAnalysisWorker {
                 progress_percent: Some(0),
             },
         );
-        let samples = decode_audio_range(
+        let windows = decode_energy_windows(
             &asset.path,
             asset.fps,
-            TimeCode::ZERO,
             asset.duration,
-            ANALYSIS_SAMPLE_RATE,
-            1,
+            config.window_milliseconds,
             cancellation,
         )?;
         check_cancelled(cancellation)?;
@@ -646,7 +642,7 @@ impl DerivedAnalysisWorker {
             },
         );
         let (beats, estimated_bpm_milli) = detect_beats(
-            &samples,
+            &windows,
             ANALYSIS_SAMPLE_RATE,
             asset.fps,
             asset.duration,
@@ -682,10 +678,90 @@ fn check_cancelled(cancellation: &ExportCancellation) -> Result<(), MediaError> 
     }
 }
 
-// Window lengths are memory-bounded; f64 normalization is stable for every realizable buffer.
-#[allow(clippy::cast_precision_loss)]
+struct EnergyWindows {
+    rms: Vec<f64>,
+    width: usize,
+    samples: usize,
+    square_sum: f64,
+}
+
+impl EnergyWindows {
+    fn new(sample_rate: u32, milliseconds: u32) -> Self {
+        let width = u64::from(sample_rate) * u64::from(milliseconds);
+        Self {
+            rms: Vec::new(),
+            width: usize::try_from(width.div_ceil(1000))
+                .unwrap_or(usize::MAX)
+                .max(1),
+            samples: 0,
+            square_sum: 0.0,
+        }
+    }
+
+    fn extend(&mut self, mut chunk: &[f32]) {
+        while !chunk.is_empty() {
+            let take = chunk.len().min(self.width - self.samples % self.width);
+            for &sample in &chunk[..take] {
+                self.square_sum += f64::from(sample) * f64::from(sample);
+            }
+            self.samples += take;
+            chunk = &chunk[take..];
+            if self.samples.is_multiple_of(self.width) {
+                self.flush(self.width);
+            }
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn flush(&mut self, count: usize) {
+        self.rms.push((self.square_sum / count as f64).sqrt());
+        self.square_sum = 0.0;
+    }
+
+    fn finish(mut self, expected: usize) -> Self {
+        // decode_audio_range pads a short source to the declared asset duration.
+        // Pad the last data window before emitting the remaining all-zero windows.
+        let partial = self.samples % self.width;
+        if partial != 0 {
+            self.flush(self.width.min(expected - self.samples + partial));
+        }
+        self.rms.resize(expected.div_ceil(self.width), 0.0);
+        self.samples = expected;
+        self
+    }
+}
+
+fn decode_energy_windows(
+    path: &Path,
+    fps: Rational,
+    duration: TimeCode,
+    milliseconds: u32,
+    cancellation: &ExportCancellation,
+) -> Result<EnergyWindows, MediaError> {
+    check_cancelled(cancellation)?;
+    if milliseconds == 0 {
+        return Err(MediaError::Backend(
+            "analysis window must be positive".into(),
+        ));
+    }
+    let end = crate::clock::frame_to_samples(duration, ANALYSIS_SAMPLE_RATE, fps);
+    let expected = usize::try_from(end).map_err(crate::decode::backend)?;
+    let mut decoder = AudioDecoder::open(path, ANALYSIS_SAMPLE_RATE, 1, 0, end)?;
+    let mut windows = EnergyWindows::new(ANALYSIS_SAMPLE_RATE, milliseconds);
+    windows
+        .rms
+        .try_reserve_exact(expected.div_ceil(windows.width))
+        .map_err(crate::decode::backend)?;
+    while let Some(chunk) = decoder.next_chunk()? {
+        check_cancelled(cancellation)?;
+        windows.extend(&chunk[..chunk.len().min(expected - windows.samples)]);
+    }
+    check_cancelled(cancellation)?;
+    Ok(windows.finish(expected))
+}
+
 fn detect_silences(
-    samples: &[f32],
+    windows: &EnergyWindows,
     sample_rate: u32,
     source_fps: Rational,
     source_frames: TimeCode,
@@ -697,25 +773,13 @@ fn detect_silences(
             "silence analysis window must be positive".to_owned(),
         ));
     }
-    let window_samples = usize::try_from(
-        u64::from(sample_rate)
-            .saturating_mul(u64::from(config.window_milliseconds))
-            .div_ceil(1_000),
-    )
-    .unwrap_or(usize::MAX)
-    .max(1);
     let threshold = 10.0_f64.powf(f64::from(config.threshold_dbfs_hundredths) / 2_000.0);
     let mut spans = Vec::new();
     let mut silent_start = None;
     let sample_fps =
         Rational::new(sample_rate, 1).map_err(|error| MediaError::Backend(error.to_string()))?;
-    for (window_index, window) in samples.chunks(window_samples).enumerate() {
-        let square_sum = window
-            .iter()
-            .map(|sample| f64::from(*sample) * f64::from(*sample))
-            .sum::<f64>();
-        let rms = (square_sum / window.len().max(1) as f64).sqrt();
-        let start_sample = window_index.saturating_mul(window_samples);
+    for (window_index, &rms) in windows.rms.iter().enumerate() {
+        let start_sample = window_index.saturating_mul(windows.width);
         if rms <= threshold {
             silent_start.get_or_insert(start_sample);
         } else if let Some(start) = silent_start.take() {
@@ -734,7 +798,7 @@ fn detect_silences(
         push_silence_span(
             &mut spans,
             start,
-            samples.len(),
+            windows.samples,
             sample_fps,
             source_fps,
             source_frames,
@@ -779,7 +843,7 @@ fn push_silence_span(
     clippy::too_many_lines
 )]
 fn detect_beats(
-    samples: &[f32],
+    windows: &EnergyWindows,
     sample_rate: u32,
     source_fps: Rational,
     source_frames: TimeCode,
@@ -792,24 +856,9 @@ fn detect_beats(
             "beat analysis windows and minimum interval must be positive".to_owned(),
         ));
     }
-    let window_samples = usize::try_from(
-        u64::from(sample_rate)
-            .saturating_mul(u64::from(config.window_milliseconds))
-            .div_ceil(1_000),
-    )
-    .unwrap_or(usize::MAX)
-    .max(1);
-    let mut energies = Vec::with_capacity(samples.len().div_ceil(window_samples));
-    for (index, window) in samples.chunks(window_samples).enumerate() {
-        if index % 64 == 0 && cancellation.is_cancelled() {
-            return Err(MediaError::Cancelled);
-        }
-        let square_sum = window
-            .iter()
-            .map(|sample| f64::from(*sample) * f64::from(*sample))
-            .sum::<f64>();
-        energies.push((square_sum / window.len().max(1) as f64).sqrt());
-    }
+    check_cancelled(cancellation)?;
+    let energies = &windows.rms;
+    let window_samples = windows.width;
     if energies.len() < 3 {
         return Ok((Vec::new(), 0));
     }
@@ -1513,12 +1562,20 @@ mod tests {
             .collect()
     }
 
+    fn summarize(samples: &[f32], rate: u32, milliseconds: u32) -> EnergyWindows {
+        let mut windows = EnergyWindows::new(rate, milliseconds);
+        for chunk in samples.chunks(127) {
+            windows.extend(chunk);
+        }
+        windows.finish(samples.len())
+    }
+
     #[test]
     fn silence_spans_are_exact_across_multiple_sample_rates() {
         let fps = Rational::new(30, 1).unwrap();
         for sample_rate in [22_050, 44_100, 48_000] {
             let spans = detect_silences(
-                &tone_silence_tone(sample_rate),
+                &summarize(&tone_silence_tone(sample_rate), sample_rate, 10),
                 sample_rate,
                 fps,
                 TimeCode(90),
@@ -1543,7 +1600,7 @@ mod tests {
         let fps = Rational::new(30, 1).unwrap();
         for sample_rate in [44_100, 48_000] {
             let (beats, bpm_milli) = detect_beats(
-                &click_track(sample_rate, 120, 4),
+                &summarize(&click_track(sample_rate, 120, 4), sample_rate, 20),
                 sample_rate,
                 fps,
                 TimeCode(120),
@@ -1569,7 +1626,7 @@ mod tests {
         cancellation.cancel();
         assert_eq!(
             detect_beats(
-                &click_track(48_000, 120, 2),
+                &summarize(&click_track(48_000, 120, 2), 48_000, 20),
                 48_000,
                 Rational::new(30, 1).unwrap(),
                 TimeCode(60),
@@ -1588,13 +1645,11 @@ mod tests {
         for sample_rate in [22_050, 48_000] {
             let path = directory.path(&format!("tone-gap-{sample_rate}.wav"));
             write_pcm16_mono(&path, sample_rate, &tone_silence_tone(sample_rate));
-            let decoded = decode_audio_range(
+            let decoded = decode_energy_windows(
                 &path,
                 fps,
-                TimeCode::ZERO,
                 TimeCode(90),
-                ANALYSIS_SAMPLE_RATE,
-                1,
+                DEFAULT_SILENCE_WINDOW_MILLISECONDS,
                 &ExportCancellation::default(),
             )
             .unwrap();
@@ -1630,7 +1685,7 @@ mod tests {
         };
         assert_eq!(
             detect_silences(
-                &samples,
+                &summarize(&samples, sample_rate, config.window_milliseconds),
                 sample_rate,
                 Rational::new(100, 1).unwrap(),
                 TimeCode(100),
@@ -1642,7 +1697,7 @@ mod tests {
         );
         assert_eq!(
             detect_silences(
-                &samples,
+                &summarize(&samples, sample_rate, config.window_milliseconds),
                 sample_rate,
                 Rational::new(100, 1).unwrap(),
                 TimeCode(100),
