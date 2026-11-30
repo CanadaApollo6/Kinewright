@@ -2,64 +2,32 @@ use std::collections::BTreeSet;
 
 use kinewright_core::{
     CaptionCue, CaptionPlanError, CaptionPreset, ClipContent, Document, IncidentSubject,
-    LabelIncident, Operation, Rational, TimelineTranscriptWord, TranscriptStatus, caption_cues,
+    LabelIncident, Operation, TranscriptStatus,
     caption_title_operations as core_caption_title_operations,
 };
 
-use crate::{app::KinewrightApp, transcript_edit::dedup_linked_timeline_words};
+use crate::app::KinewrightApp;
 
 impl KinewrightApp {
     pub(crate) fn timeline_caption_cues(&self) -> Result<Vec<CaptionCue>, String> {
-        let timeline_assets = self
-            .focused()
-            .document
-            .tracks
-            .iter()
-            .flat_map(|track| &track.clips)
-            .filter(|clip| matches!(clip.content, ClipContent::Media))
-            .map(|clip| clip.asset)
-            .collect::<BTreeSet<_>>();
-        if timeline_assets.is_empty() {
-            return Err("Add media to the timeline before creating captions".to_owned());
-        }
-
-        for asset_id in timeline_assets {
-            let Some(asset) = self.focused().document.asset(asset_id) else {
-                continue;
-            };
-            let asset_name = asset.name.clone();
-            match self.focused().analysis().transcript_status(asset) {
-                TranscriptStatus::Ready(_) | TranscriptStatus::NoSpeech => {}
-                TranscriptStatus::Failed(error) => {
-                    return Err(format!("Transcript failed for {asset_name}: {error}"));
-                }
-                _ => return Err(format!("Transcript is not ready for {asset_name}")),
-            }
-        }
-
-        let words = self
-            .focused()
-            .analysis()
-            .timeline_transcript(&self.focused().document, None)
-            .map_err(|error| error.to_string())?;
-        let cues = caption_cues_from_words(words, self.focused().document.fps);
-        if cues.is_empty() {
-            Err("The timeline transcript contains no captionable words".to_owned())
-        } else {
-            Ok(cues)
-        }
+        self.timeline_transcript_projection().0.cues.clone()
     }
 
     pub(crate) fn add_captions(&mut self) {
-        let cues = match self.timeline_caption_cues() {
+        let (projection, _) = self.timeline_transcript_projection();
+        let cues = match &projection.cues {
             Ok(cues) => cues,
             Err(error) => {
                 // Appendix B row 32: the cue scan reads the whole timeline.
-                self.note_label(LabelIncident::Captions, IncidentSubject::Project, error);
+                self.note_label(
+                    LabelIncident::Captions,
+                    IncidentSubject::Project,
+                    error.clone(),
+                );
                 return;
             }
         };
-        match caption_title_operations(&self.focused().document, &cues) {
+        match caption_title_operations(&self.focused().document, cues) {
             Ok(operations) => self.send_operations(operations),
             // Appendix B row 33: `caption_plan_rejected`, or
             // `operation_internal` for the two id-exhaustion variants, both
@@ -76,12 +44,39 @@ impl KinewrightApp {
     }
 }
 
-pub(crate) fn caption_cues_from_words(
-    words: Vec<TimelineTranscriptWord>,
-    fps: Rational,
-) -> Vec<CaptionCue> {
-    let words = dedup_linked_timeline_words(words);
-    caption_cues(&words, fps)
+pub(crate) fn caption_readiness(
+    doc: &Document,
+    statuses: &[TranscriptStatus],
+) -> Result<(), String> {
+    let timeline_assets = doc
+        .tracks
+        .iter()
+        .flat_map(|track| &track.clips)
+        .filter(|clip| matches!(clip.content, ClipContent::Media))
+        .map(|clip| clip.asset)
+        .collect::<BTreeSet<_>>();
+    if timeline_assets.is_empty() {
+        return Err("Add media to the timeline before creating captions".to_owned());
+    }
+
+    for asset_id in timeline_assets {
+        let Some((asset, status)) = doc
+            .media_pool
+            .iter()
+            .zip(statuses)
+            .find(|(asset, _)| asset.id == asset_id)
+        else {
+            continue;
+        };
+        match status {
+            TranscriptStatus::Ready(_) | TranscriptStatus::NoSpeech => {}
+            TranscriptStatus::Failed(error) => {
+                return Err(format!("Transcript failed for {}: {error}", asset.name));
+            }
+            _ => return Err(format!("Transcript is not ready for {}", asset.name)),
+        }
+    }
+    Ok(())
 }
 
 /// The app's caption plan, keeping core's typed refusal.
@@ -100,12 +95,13 @@ pub(crate) fn caption_title_operations(
 #[cfg(test)]
 mod tests {
     use kinewright_core::{
-        AssetId, ClipId, Command, Event, TimeCode, TitlePosition, Track, TrackId, TrackKind,
-        apply_batch, srt, vtt,
+        AssetId, ClipId, Command, Event, Rational, TimeCode, TimelineTranscriptWord, TitlePosition,
+        Track, TrackId, TrackKind, apply_batch, caption_cues, srt, vtt,
     };
     use kinewright_project::operation_actor::Core;
 
     use super::*;
+    use crate::transcript_edit::dedup_linked_timeline_words;
 
     fn cue(start: i64, end: i64, text: &str) -> CaptionCue {
         CaptionCue {
@@ -210,7 +206,8 @@ mod tests {
         let mut linked_audio_word = video_word.clone();
         linked_audio_word.track = TrackId(2);
         linked_audio_word.clip = ClipId(2);
-        let cues = caption_cues_from_words(vec![video_word, linked_audio_word], fps);
+        let words = dedup_linked_timeline_words(vec![video_word, linked_audio_word]);
+        let cues = caption_cues(&words, fps);
 
         assert_eq!(cues, vec![cue(0, 30, "Hello.")]);
         assert_eq!(

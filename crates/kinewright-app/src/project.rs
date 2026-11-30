@@ -25,7 +25,7 @@ use crate::{
     chat_ui::{AgentHarnessChoice, AgentThread, ChatEntry},
     investigator::InvestigatorSession,
     recovery::Recovery,
-    transcript_ui::TranscriptSelection,
+    transcript_ui::{TranscriptCache, TranscriptSelection},
 };
 
 /// Why a project's look controls are disabled, or `None` when it can own LUT
@@ -217,6 +217,7 @@ pub(crate) struct ProjectSession {
     pub(crate) marker_label_draft: Option<(MarkerId, String)>,
     pub(crate) title_text_focus: Option<ClipId>,
     pub(crate) transcript_selection: Option<TranscriptSelection>,
+    pub(crate) transcript_cache: TranscriptCache,
     pub(crate) pixels_per_frame: f32,
     pub(crate) timeline_zoom_target: f32,
     pub(crate) timeline_scroll_target: f32,
@@ -511,6 +512,7 @@ impl ProjectSession {
             marker_label_draft: None,
             title_text_focus: None,
             transcript_selection: None,
+            transcript_cache: TranscriptCache::default(),
             pixels_per_frame: 6.0,
             timeline_zoom_target: 6.0,
             timeline_scroll_target: 0.0,
