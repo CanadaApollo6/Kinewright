@@ -117,6 +117,7 @@ impl<S> StatusReporter<S> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn update(&self, path: &Path, status: S) {
         if let Ok(mut states) = self.states.write() {
             let key = MediaPath::current(path);
@@ -164,16 +165,9 @@ impl<S> StatusReporter<S> {
             states.retain(|key, _| key.authority != Some(authority));
         }
     }
-
-    pub(crate) fn should_queue(&self, path: &Path, blocks_queue: impl FnOnce(&S) -> bool) -> bool {
-        self.states.read().map_or(true, |states| {
-            states
-                .get(&MediaPath::current(path))
-                .is_none_or(|status| !blocks_queue(status))
-        })
-    }
 }
 
+#[cfg(test)]
 impl<S: Clone> StatusReporter<S> {
     pub(crate) fn get_or(&self, path: &Path, default: S) -> S {
         self.states
@@ -181,6 +175,140 @@ impl<S: Clone> StatusReporter<S> {
             .ok()
             .and_then(|states| states.get(&MediaPath::current(path)).cloned())
             .unwrap_or(default)
+    }
+}
+
+enum JobState<S> {
+    Active(ExportCancellation, S),
+    Done(S),
+}
+
+impl<S> JobState<S> {
+    fn done(&self) -> bool {
+        matches!(self, Self::Done(_))
+    }
+
+    fn cancel(&self) -> bool {
+        if let Self::Active(token, _) = self {
+            token.cancel();
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct JobStates<S> {
+    entries: StatusReporter<JobState<S>>,
+    cancelled: S,
+}
+
+impl<S: Clone> JobStates<S> {
+    pub(crate) fn new(cancelled: S) -> Self {
+        Self {
+            entries: StatusReporter::new(),
+            cancelled,
+        }
+    }
+
+    pub(crate) fn start(
+        &self,
+        path: &Path,
+        queued: S,
+        complete: impl FnOnce(&S) -> bool,
+    ) -> Option<ExportCancellation> {
+        self.entries
+            .change(path, JobState::done, |previous| {
+                let blocked = match &previous {
+                    Some(JobState::Active(token, _)) => !token.is_cancelled(),
+                    Some(JobState::Done(status)) => complete(status),
+                    None => false,
+                };
+                if blocked {
+                    return (previous, None);
+                }
+                let token = ExportCancellation::default();
+                (Some(JobState::Active(token.clone(), queued)), Some(token))
+            })
+            .flatten()
+    }
+
+    pub(crate) fn get_or(&self, path: &Path, default: S) -> S {
+        self.entries
+            .read(path, |entry| {
+                entry.map(|entry| match entry {
+                    JobState::Active(token, _) if token.is_cancelled() => self.cancelled.clone(),
+                    JobState::Active(_, status) | JobState::Done(status) => status.clone(),
+                })
+            })
+            .flatten()
+            .unwrap_or(default)
+    }
+
+    pub(crate) fn progress(&self, path: &Path, token: &ExportCancellation, status: S) {
+        self.entries
+            .change(path, JobState::done, |previous| match previous {
+                Some(JobState::Active(current, _)) if &current == token => {
+                    (Some(JobState::Active(current, status)), ())
+                }
+                other => (other, ()),
+            });
+    }
+
+    pub(crate) fn finish(&self, path: &Path, token: &ExportCancellation, status: S) {
+        self.entries
+            .change(path, JobState::done, |previous| match previous {
+                Some(JobState::Active(current, _)) if &current == token => {
+                    let status = if token.is_cancelled() {
+                        self.cancelled.clone()
+                    } else {
+                        status
+                    };
+                    (Some(JobState::Done(status)), ())
+                }
+                other => (other, ()),
+            });
+    }
+
+    pub(crate) fn register(&self, path: &Path, status: S) {
+        self.entries.change(path, JobState::done, |previous| {
+            if let Some(entry) = previous {
+                entry.cancel();
+            }
+            (Some(JobState::Done(status)), ())
+        });
+    }
+
+    pub(crate) fn cancel(&self, path: &Path) -> bool {
+        self.entries
+            .read(path, |entry| entry.is_some_and(JobState::cancel))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn cancel_all(&self, all_authorities: bool) {
+        let authority = crate::locator::capture()
+            .as_ref()
+            .map(kinewright_core::LegacyMediaGrant::identity);
+        if let Ok(entries) = self.entries.states.read() {
+            for (key, entry) in entries.iter() {
+                if all_authorities || key.authority == authority {
+                    entry.cancel();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn retire(&self, authority: kinewright_core::LegacyMediaIdentity) {
+        if let Ok(mut entries) = self.entries.states.write() {
+            entries.retain(|key, entry| {
+                if key.authority == Some(authority) {
+                    entry.cancel();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
     }
 }
 
@@ -192,6 +320,7 @@ pub(crate) struct CancellationRegistry {
 
 impl CancellationRegistry {
     /// Start one job unless the same asset is already queued or running.
+    #[cfg(test)]
     pub(crate) fn start(&self, path: &Path) -> Option<ExportCancellation> {
         let mut active = self.active.lock().ok()?;
         if active.contains_key(&MediaPath::current(path)) {

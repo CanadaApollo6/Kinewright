@@ -20,8 +20,7 @@ use crate::{
     cache::FrameCache,
     decode::VideoDecoder,
     derived_cache::{
-        CacheDirectory, CacheStats, CancellationRegistry, ContentHashes, JsonCache, StatusReporter,
-        cache_root, spawn_worker,
+        CacheDirectory, CacheStats, ContentHashes, JobStates, JsonCache, cache_root, spawn_worker,
     },
 };
 
@@ -95,42 +94,33 @@ pub struct DerivedAnalysisConfig {
 
 pub(crate) struct DerivedAnalysisService {
     jobs: crate::worker::OwnedWorker<crate::locator::LocatorJob<Job>>,
-    silence_states: StatusReporter<SilenceStatus>,
-    scene_states: StatusReporter<SceneStatus>,
-    beat_states: StatusReporter<BeatStatus>,
-    silence_cancellations: CancellationRegistry,
-    scene_cancellations: CancellationRegistry,
-    beat_cancellations: CancellationRegistry,
+    silence_states: JobStates<SilenceStatus>,
+    scene_states: JobStates<SceneStatus>,
+    beat_states: JobStates<BeatStatus>,
     config: DerivedAnalysisConfig,
     root: CacheDirectory,
 }
 
 impl Drop for DerivedAnalysisService {
     fn drop(&mut self) {
-        self.silence_cancellations.shutdown();
-        self.scene_cancellations.shutdown();
-        self.beat_cancellations.shutdown();
+        self.silence_states.cancel_all(true);
+        self.scene_states.cancel_all(true);
+        self.beat_states.cancel_all(true);
     }
 }
 
 impl DerivedAnalysisService {
     pub(crate) fn new(data_dir: &Path, config: DerivedAnalysisConfig) -> Result<Self, MediaError> {
         let (jobs, jobs_rx) = unbounded();
-        let silence_states = StatusReporter::new();
-        let scene_states = StatusReporter::new();
-        let beat_states = StatusReporter::new();
-        let silence_cancellations = CancellationRegistry::default();
-        let scene_cancellations = CancellationRegistry::default();
-        let beat_cancellations = CancellationRegistry::default();
+        let silence_states = JobStates::new(SilenceStatus::Cancelled);
+        let scene_states = JobStates::new(SceneStatus::Cancelled);
+        let beat_states = JobStates::new(BeatStatus::Cancelled);
         let root = cache_directory(data_dir)?;
         let mut worker = DerivedAnalysisWorker::new(
             root.clone(),
             silence_states.clone(),
             scene_states.clone(),
             beat_states.clone(),
-            silence_cancellations.clone(),
-            scene_cancellations.clone(),
-            beat_cancellations.clone(),
         );
         let jobs = spawn_worker(
             "kinewright-derived-analysis",
@@ -143,12 +133,19 @@ impl DerivedAnalysisService {
             silence_states,
             scene_states,
             beat_states,
-            silence_cancellations,
-            scene_cancellations,
-            beat_cancellations,
             config,
             root,
         })
+    }
+
+    #[cfg(test)]
+    fn worker_for_test(&self) -> DerivedAnalysisWorker {
+        DerivedAnalysisWorker::new(
+            self.root.clone(),
+            self.silence_states.clone(),
+            self.scene_states.clone(),
+            self.beat_states.clone(),
+        )
     }
 
     pub(crate) fn request_silences(
@@ -159,27 +156,17 @@ impl DerivedAnalysisService {
         let _authority = crate::locator::LocatorAuthority::enter(&grant);
         if !matches!(asset.kind, MediaKind::Audio | MediaKind::AudioVideo) {
             self.silence_states
-                .update(&asset.path, SilenceStatus::NoAudio);
+                .register(&asset.path, SilenceStatus::NoAudio);
             return;
         }
-        let should_queue = self.silence_states.should_queue(&asset.path, |status| {
-            matches!(
-                status,
-                SilenceStatus::Queued
-                    | SilenceStatus::Hashing
-                    | SilenceStatus::Analyzing
-                    | SilenceStatus::Ready(_)
-                    | SilenceStatus::NoAudio
-            )
-        });
-        if !should_queue {
-            return;
-        }
-        let Some(cancellation) = self.silence_cancellations.start(&asset.path) else {
+        let Some(cancellation) =
+            self.silence_states
+                .start(&asset.path, SilenceStatus::Queued, |status| {
+                    matches!(status, SilenceStatus::Ready(_) | SilenceStatus::NoAudio)
+                })
+        else {
             return;
         };
-        self.silence_states
-            .update(&asset.path, SilenceStatus::Queued);
         let path = asset.path.clone();
         if self
             .jobs
@@ -189,9 +176,9 @@ impl DerivedAnalysisService {
             ))
             .is_err()
         {
-            self.silence_cancellations.finish(&path, &cancellation);
-            self.silence_states.update(
+            self.silence_states.finish(
                 &path,
+                &cancellation,
                 SilenceStatus::Failed("derived analysis worker stopped".to_owned()),
             );
         }
@@ -204,26 +191,18 @@ impl DerivedAnalysisService {
     ) {
         let _authority = crate::locator::LocatorAuthority::enter(&grant);
         if !matches!(asset.kind, MediaKind::Video | MediaKind::AudioVideo) {
-            self.scene_states.update(&asset.path, SceneStatus::NoVideo);
+            self.scene_states
+                .register(&asset.path, SceneStatus::NoVideo);
             return;
         }
-        let should_queue = self.scene_states.should_queue(&asset.path, |status| {
-            matches!(
-                status,
-                SceneStatus::Queued
-                    | SceneStatus::Hashing
-                    | SceneStatus::Analyzing
-                    | SceneStatus::Ready(_)
-                    | SceneStatus::NoVideo
-            )
-        });
-        if !should_queue {
-            return;
-        }
-        let Some(cancellation) = self.scene_cancellations.start(&asset.path) else {
+        let Some(cancellation) =
+            self.scene_states
+                .start(&asset.path, SceneStatus::Queued, |status| {
+                    matches!(status, SceneStatus::Ready(_) | SceneStatus::NoVideo)
+                })
+        else {
             return;
         };
-        self.scene_states.update(&asset.path, SceneStatus::Queued);
         let path = asset.path.clone();
         if self
             .jobs
@@ -233,9 +212,9 @@ impl DerivedAnalysisService {
             ))
             .is_err()
         {
-            self.scene_cancellations.finish(&path, &cancellation);
-            self.scene_states.update(
+            self.scene_states.finish(
                 &path,
+                &cancellation,
                 SceneStatus::Failed("derived analysis worker stopped".to_owned()),
             );
         }
@@ -257,26 +236,17 @@ impl DerivedAnalysisService {
     ) {
         let _authority = crate::locator::LocatorAuthority::enter(&grant);
         if !matches!(asset.kind, MediaKind::Audio | MediaKind::AudioVideo) {
-            self.beat_states.update(&asset.path, BeatStatus::NoAudio);
+            self.beat_states.register(&asset.path, BeatStatus::NoAudio);
             return;
         }
-        let should_queue = self.beat_states.should_queue(&asset.path, |status| {
-            matches!(
-                status,
-                BeatStatus::Queued
-                    | BeatStatus::Hashing
-                    | BeatStatus::Analyzing { .. }
-                    | BeatStatus::Ready(_)
-                    | BeatStatus::NoAudio
-            )
-        });
-        if !should_queue {
-            return;
-        }
-        let Some(cancellation) = self.beat_cancellations.start(&asset.path) else {
+        let Some(cancellation) =
+            self.beat_states
+                .start(&asset.path, BeatStatus::Queued, |status| {
+                    matches!(status, BeatStatus::Ready(_) | BeatStatus::NoAudio)
+                })
+        else {
             return;
         };
-        self.beat_states.update(&asset.path, BeatStatus::Queued);
         let path = asset.path.clone();
         if self
             .jobs
@@ -286,9 +256,9 @@ impl DerivedAnalysisService {
             ))
             .is_err()
         {
-            self.beat_cancellations.finish(&path, &cancellation);
-            self.beat_states.update(
+            self.beat_states.finish(
                 &path,
+                &cancellation,
                 BeatStatus::Failed("derived analysis worker stopped".to_owned()),
             );
         }
@@ -307,44 +277,23 @@ impl DerivedAnalysisService {
     }
 
     pub(crate) fn retire(&self, authority: kinewright_core::LegacyMediaIdentity) {
-        self.silence_cancellations.retire(authority);
-        self.scene_cancellations.retire(authority);
-        self.beat_cancellations.retire(authority);
         self.silence_states.retire(authority);
         self.scene_states.retire(authority);
         self.beat_states.retire(authority);
     }
 
     pub(crate) fn cancel_all(&self) {
-        self.silence_cancellations.cancel_all();
-        self.scene_cancellations.cancel_all();
-        self.beat_cancellations.cancel_all();
+        self.silence_states.cancel_all(false);
+        self.scene_states.cancel_all(false);
+        self.beat_states.cancel_all(false);
     }
 
     pub(crate) fn cancel(&self, path: &Path, kind: kinewright_core::AnalysisKind) -> bool {
         match kind {
             kinewright_core::AnalysisKind::Transcript => false,
-            kinewright_core::AnalysisKind::Silence => {
-                let cancelled = self.silence_cancellations.cancel(path);
-                if cancelled {
-                    self.silence_states.update(path, SilenceStatus::Cancelled);
-                }
-                cancelled
-            }
-            kinewright_core::AnalysisKind::Scene => {
-                let cancelled = self.scene_cancellations.cancel(path);
-                if cancelled {
-                    self.scene_states.update(path, SceneStatus::Cancelled);
-                }
-                cancelled
-            }
-            kinewright_core::AnalysisKind::Beat => {
-                let cancelled = self.beat_cancellations.cancel(path);
-                if cancelled {
-                    self.beat_states.update(path, BeatStatus::Cancelled);
-                }
-                cancelled
-            }
+            kinewright_core::AnalysisKind::Silence => self.silence_states.cancel(path),
+            kinewright_core::AnalysisKind::Scene => self.scene_states.cancel(path),
+            kinewright_core::AnalysisKind::Beat => self.beat_states.cancel(path),
         }
     }
 
@@ -402,33 +351,24 @@ enum Job {
 
 struct DerivedAnalysisWorker {
     root: CacheDirectory,
-    silence_states: StatusReporter<SilenceStatus>,
-    scene_states: StatusReporter<SceneStatus>,
-    beat_states: StatusReporter<BeatStatus>,
-    silence_cancellations: CancellationRegistry,
-    scene_cancellations: CancellationRegistry,
-    beat_cancellations: CancellationRegistry,
+    silence_states: JobStates<SilenceStatus>,
+    scene_states: JobStates<SceneStatus>,
+    beat_states: JobStates<BeatStatus>,
     hashes: ContentHashes,
 }
 
 impl DerivedAnalysisWorker {
     fn new(
         root: CacheDirectory,
-        silence_states: StatusReporter<SilenceStatus>,
-        scene_states: StatusReporter<SceneStatus>,
-        beat_states: StatusReporter<BeatStatus>,
-        silence_cancellations: CancellationRegistry,
-        scene_cancellations: CancellationRegistry,
-        beat_cancellations: CancellationRegistry,
+        silence_states: JobStates<SilenceStatus>,
+        scene_states: JobStates<SceneStatus>,
+        beat_states: JobStates<BeatStatus>,
     ) -> Self {
         Self {
             root,
             silence_states,
             scene_states,
             beat_states,
-            silence_cancellations,
-            scene_cancellations,
-            beat_cancellations,
             hashes: ContentHashes::default(),
         }
     }
@@ -436,28 +376,21 @@ impl DerivedAnalysisWorker {
     fn handle_scoped(&mut self, job: crate::locator::LocatorJob<Job>) -> bool {
         job.run(self, Self::handle, |worker, job, error| {
             match job {
-                Job::Silences(asset, _, cancellation) => {
-                    worker
-                        .silence_states
-                        .update(&asset.path, SilenceStatus::Failed(error.to_string()));
-                    worker
-                        .silence_cancellations
-                        .finish(&asset.path, &cancellation);
-                }
-                Job::Scenes(asset, _, cancellation) => {
-                    worker
-                        .scene_states
-                        .update(&asset.path, SceneStatus::Failed(error.to_string()));
-                    worker
-                        .scene_cancellations
-                        .finish(&asset.path, &cancellation);
-                }
-                Job::Beats(asset, _, cancellation) => {
-                    worker
-                        .beat_states
-                        .update(&asset.path, BeatStatus::Failed(error.to_string()));
-                    worker.beat_cancellations.finish(&asset.path, &cancellation);
-                }
+                Job::Silences(asset, _, token) => worker.silence_states.finish(
+                    &asset.path,
+                    &token,
+                    SilenceStatus::Failed(error.to_string()),
+                ),
+                Job::Scenes(asset, _, token) => worker.scene_states.finish(
+                    &asset.path,
+                    &token,
+                    SceneStatus::Failed(error.to_string()),
+                ),
+                Job::Beats(asset, _, token) => worker.beat_states.finish(
+                    &asset.path,
+                    &token,
+                    BeatStatus::Failed(error.to_string()),
+                ),
             }
             true
         })
@@ -466,38 +399,23 @@ impl DerivedAnalysisWorker {
     fn handle(&mut self, job: Job) -> bool {
         match job {
             Job::Silences(asset, config, cancellation) => {
-                if let Err(error) = self.analyze_silences(&asset, config, &cancellation) {
-                    let status = if error == MediaError::Cancelled {
-                        SilenceStatus::Cancelled
-                    } else {
-                        SilenceStatus::Failed(error.to_string())
-                    };
-                    self.silence_states.update(&asset.path, status);
-                }
-                self.silence_cancellations
-                    .finish(&asset.path, &cancellation);
+                let status = self
+                    .analyze_silences(&asset, config, &cancellation)
+                    .unwrap_or_else(|error| SilenceStatus::Failed(error.to_string()));
+                self.silence_states
+                    .finish(&asset.path, &cancellation, status);
             }
             Job::Scenes(asset, config, cancellation) => {
-                if let Err(error) = self.analyze_scenes(&asset, config, &cancellation) {
-                    let status = if error == MediaError::Cancelled {
-                        SceneStatus::Cancelled
-                    } else {
-                        SceneStatus::Failed(error.to_string())
-                    };
-                    self.scene_states.update(&asset.path, status);
-                }
-                self.scene_cancellations.finish(&asset.path, &cancellation);
+                let status = self
+                    .analyze_scenes(&asset, config, &cancellation)
+                    .unwrap_or_else(|error| SceneStatus::Failed(error.to_string()));
+                self.scene_states.finish(&asset.path, &cancellation, status);
             }
             Job::Beats(asset, config, cancellation) => {
-                if let Err(error) = self.analyze_beats(&asset, config, &cancellation) {
-                    let status = if error == MediaError::Cancelled {
-                        BeatStatus::Cancelled
-                    } else {
-                        BeatStatus::Failed(error.to_string())
-                    };
-                    self.beat_states.update(&asset.path, status);
-                }
-                self.beat_cancellations.finish(&asset.path, &cancellation);
+                let status = self
+                    .analyze_beats(&asset, config, &cancellation)
+                    .unwrap_or_else(|error| BeatStatus::Failed(error.to_string()));
+                self.beat_states.finish(&asset.path, &cancellation, status);
             }
         }
         true
@@ -508,24 +426,22 @@ impl DerivedAnalysisWorker {
         asset: &MediaAsset,
         config: SilenceDetectionConfig,
         cancellation: &ExportCancellation,
-    ) -> Result<(), MediaError> {
+    ) -> Result<SilenceStatus, MediaError> {
         if cancellation.is_cancelled() {
             return Err(MediaError::Cancelled);
         }
         self.silence_states
-            .update(&asset.path, SilenceStatus::Hashing);
+            .progress(&asset.path, cancellation, SilenceStatus::Hashing);
         let hash = self.content_hash(&asset.path)?;
         check_cancelled(cancellation)?;
         let store = SilenceStore::new(self.root.child("silences")?, config);
         if let Some(mut cached) = store.load(&hash, asset.fps, asset.duration)? {
             check_cancelled(cancellation)?;
             cached.asset = asset.id;
-            self.silence_states
-                .update(&asset.path, SilenceStatus::Ready(Arc::new(cached)));
-            return Ok(());
+            return Ok(SilenceStatus::Ready(Arc::new(cached)));
         }
         self.silence_states
-            .update(&asset.path, SilenceStatus::Analyzing);
+            .progress(&asset.path, cancellation, SilenceStatus::Analyzing);
         let windows = decode_energy_windows(
             &asset.path,
             asset.fps,
@@ -556,9 +472,7 @@ impl DerivedAnalysisWorker {
         check_cancelled(cancellation)?;
         store.save(&result)?;
         check_cancelled(cancellation)?;
-        self.silence_states
-            .update(&asset.path, SilenceStatus::Ready(Arc::new(result)));
-        Ok(())
+        Ok(SilenceStatus::Ready(Arc::new(result)))
     }
 
     fn analyze_scenes(
@@ -566,23 +480,22 @@ impl DerivedAnalysisWorker {
         asset: &MediaAsset,
         config: SceneDetectionConfig,
         cancellation: &ExportCancellation,
-    ) -> Result<(), MediaError> {
+    ) -> Result<SceneStatus, MediaError> {
         if cancellation.is_cancelled() {
             return Err(MediaError::Cancelled);
         }
-        self.scene_states.update(&asset.path, SceneStatus::Hashing);
+        self.scene_states
+            .progress(&asset.path, cancellation, SceneStatus::Hashing);
         let hash = self.content_hash(&asset.path)?;
         check_cancelled(cancellation)?;
         let store = SceneStore::new(self.root.child("scenes")?, config);
         if let Some(mut cached) = store.load(&hash, asset.fps, asset.duration)? {
             check_cancelled(cancellation)?;
             cached.asset = asset.id;
-            self.scene_states
-                .update(&asset.path, SceneStatus::Ready(Arc::new(cached)));
-            return Ok(());
+            return Ok(SceneStatus::Ready(Arc::new(cached)));
         }
         self.scene_states
-            .update(&asset.path, SceneStatus::Analyzing);
+            .progress(&asset.path, cancellation, SceneStatus::Analyzing);
         let changes =
             detect_scene_changes(&asset.path, asset.fps, asset.duration, config, cancellation)?;
         let result = AssetSceneChanges {
@@ -596,9 +509,7 @@ impl DerivedAnalysisWorker {
         check_cancelled(cancellation)?;
         store.save(&result)?;
         check_cancelled(cancellation)?;
-        self.scene_states
-            .update(&asset.path, SceneStatus::Ready(Arc::new(result)));
-        Ok(())
+        Ok(SceneStatus::Ready(Arc::new(result)))
     }
 
     fn analyze_beats(
@@ -606,23 +517,23 @@ impl DerivedAnalysisWorker {
         asset: &MediaAsset,
         config: BeatDetectionConfig,
         cancellation: &ExportCancellation,
-    ) -> Result<(), MediaError> {
+    ) -> Result<BeatStatus, MediaError> {
         if cancellation.is_cancelled() {
             return Err(MediaError::Cancelled);
         }
-        self.beat_states.update(&asset.path, BeatStatus::Hashing);
+        self.beat_states
+            .progress(&asset.path, cancellation, BeatStatus::Hashing);
         let hash = self.content_hash(&asset.path)?;
         check_cancelled(cancellation)?;
         let store = BeatStore::new(self.root.child("beats")?, config);
         if let Some(mut cached) = store.load(&hash, asset.fps, asset.duration)? {
             check_cancelled(cancellation)?;
             cached.asset = asset.id;
-            self.beat_states
-                .update(&asset.path, BeatStatus::Ready(Arc::new(cached)));
-            return Ok(());
+            return Ok(BeatStatus::Ready(Arc::new(cached)));
         }
-        self.beat_states.update(
+        self.beat_states.progress(
             &asset.path,
+            cancellation,
             BeatStatus::Analyzing {
                 progress_percent: Some(0),
             },
@@ -635,8 +546,9 @@ impl DerivedAnalysisWorker {
             cancellation,
         )?;
         check_cancelled(cancellation)?;
-        self.beat_states.update(
+        self.beat_states.progress(
             &asset.path,
+            cancellation,
             BeatStatus::Analyzing {
                 progress_percent: Some(75),
             },
@@ -660,9 +572,7 @@ impl DerivedAnalysisWorker {
         check_cancelled(cancellation)?;
         store.save(&result)?;
         check_cancelled(cancellation)?;
-        self.beat_states
-            .update(&asset.path, BeatStatus::Ready(Arc::new(result)));
-        Ok(())
+        Ok(BeatStatus::Ready(Arc::new(result)))
     }
 
     fn content_hash(&mut self, path: &Path) -> Result<String, MediaError> {
@@ -2049,6 +1959,35 @@ mod tests {
                 "beats must skip {content:?} over a still"
             );
         }
+    }
+
+    #[test]
+    fn cancelled_queued_silence_accepts_one_retry_before_drain() {
+        let directory = TempDirectory::new("retry-derived");
+        let mut service =
+            DerivedAnalysisService::new(directory.root(), DerivedAnalysisConfig::default())
+                .unwrap();
+        let (tx, queue) = unbounded();
+        service.jobs = crate::worker::OwnedWorker::inline(tx);
+        let asset = fixture_document().media_pool.remove(0);
+        let grant = crate::locator::fixture_grant();
+        let _scope = crate::locator::LocatorAuthority::enter(&grant);
+        service.request_silences(asset.clone(), grant.clone());
+        assert!(service.cancel(&asset.path, kinewright_core::AnalysisKind::Silence));
+        service.request_silences(asset.clone(), grant.clone());
+        service.request_silences(asset.clone(), grant);
+        assert_eq!(queue.len(), 2, "original plus exactly one retry");
+        let mut worker = service.worker_for_test();
+        assert!(worker.handle_scoped(queue.recv().unwrap()));
+        assert_eq!(service.silence_status(&asset.path), SilenceStatus::Queued);
+        assert!(worker.handle_scoped(queue.recv().unwrap()));
+        assert!(
+            matches!(
+                service.silence_status(&asset.path),
+                SilenceStatus::Failed(_)
+            ),
+            "retry ran and reported the missing fixture"
+        );
     }
 
     fn fixture_document() -> Document {
