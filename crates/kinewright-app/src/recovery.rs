@@ -21,11 +21,11 @@
 
 use std::{
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{self, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crossbeam_channel::{Receiver, Sender, select, unbounded};
@@ -39,13 +39,17 @@ use kinewright_project::canonical_project_identity;
 #[cfg(not(test))]
 use kinewright_project::default_recovery_directory;
 use kinewright_project::legacy_io::{JournalIdentity, LockedJournal, journal_removal_contended};
-use kinewright_project::operation_actor::Core;
+use kinewright_project::operation_actor::{
+    ActorIdentity, Core, JournalDrain, JournalEntry, JournalSubscription,
+};
 use kinewright_project::{JOURNAL_MAGIC as MAGIC, RecoveryDirectoryRefusal, allocate_journal_path};
 use serde::{Deserialize, Serialize};
 
 use crate::theme::{self, type_size};
 
 const CORE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
+const JOURNAL_RETRY_DELAY: Duration = Duration::from_millis(100);
+const JOURNAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 thread_local! {
@@ -138,13 +142,18 @@ struct JournalHeader {
     initial_document: Document,
 }
 
+#[cfg(all(test, target_os = "linux"))]
+type AppendHook = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
+
 struct JournalWriter {
     #[cfg(all(test, target_os = "linux"))]
-    append_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    append_hook: Option<AppendHook>,
     authority: Option<kinewright_project::LockfileHandle>,
     _directory: kinewright_project::legacy_io::PinnedDirectory,
     file: LockedJournal,
     sync_each_record: bool,
+    committed_offset: u64,
+    needs_rewind: bool,
 }
 
 impl JournalWriter {
@@ -244,6 +253,7 @@ impl JournalWriter {
         fs::File::open(directory.io_path())
             .and_then(|directory| directory.sync_all())
             .map_err(|error| format!("could not sync recovery directory: {error}"))?;
+        let committed_offset = file.stream_position().map_err(|error| error.to_string())?;
         Ok(Self {
             #[cfg(all(test, target_os = "linux"))]
             append_hook: None,
@@ -251,31 +261,45 @@ impl JournalWriter {
             _directory: directory,
             file,
             sync_each_record,
+            committed_offset,
+            needs_rewind: false,
         })
     }
 
     fn append(&mut self, command: &JournalCommand) -> Result<(), String> {
-        #[cfg(all(test, target_os = "linux"))]
-        if let Some(hook) = &self.append_hook {
-            hook();
-        }
         if let Some(writer) = &self.authority {
             writer.verify().map_err(|e| e.to_string())?;
         }
         let encoded = serde_json::to_vec(command)
             .map_err(|error| format!("could not serialize recovery command: {error}"))?;
+        if self.needs_rewind {
+            self.file
+                .set_len(self.committed_offset)
+                .and_then(|()| self.file.seek(SeekFrom::Start(self.committed_offset)))
+                .map_err(|error| format!("could not rewind the failed recovery record: {error}"))?;
+        }
+        // An error can leave part or all of this record in the file, including
+        // its newline. Rewind to the last synced boundary before retrying it.
+        self.needs_rewind = true;
         self.file
             .write_all(&encoded)
             .and_then(|()| self.file.write_all(b"\n"))
             .and_then(|()| self.file.flush())
             .and_then(|()| {
+                #[cfg(all(test, target_os = "linux"))]
+                if let Some(hook) = &self.append_hook {
+                    hook()?;
+                }
                 if self.sync_each_record {
                     self.file.sync_data()
                 } else {
                     Ok(())
                 }
             })
-            .map_err(|error| format!("could not persist recovery command: {error}"))
+            .map_err(|error| format!("could not persist recovery command: {error}"))?;
+        self.committed_offset += encoded.len() as u64 + 1;
+        self.needs_rewind = false;
+        Ok(())
     }
 }
 
@@ -535,16 +559,17 @@ fn replay(parsed: ParsedJournal) -> Inspection {
 
 enum RecorderControl {
     #[cfg(all(test, target_os = "linux"))]
-    AppendHook(Arc<dyn Fn() + Send + Sync>, Sender<()>),
-    #[cfg(test)]
-    Flush(Sender<()>),
-    Stop(Sender<()>),
+    AppendHook(AppendHook, Sender<()>),
+    Cancel,
 }
 
 struct Recorder {
     identity: JournalIdentity,
+    actor: ActorIdentity,
+    subscription: JournalSubscription,
     control: Sender<RecorderControl>,
     worker: Option<JoinHandle<()>>,
+    write_error: Arc<Mutex<Option<String>>>,
 }
 
 impl Recorder {
@@ -573,7 +598,7 @@ impl Recorder {
         authority: Option<kinewright_project::LockfileHandle>,
         directory: Option<kinewright_project::legacy_io::PinnedDirectory>,
     ) -> Result<Self, String> {
-        let (initial_document, commands) = core
+        let (initial_document, subscription, entries) = core
             .subscribe_journal(CORE_RESPONSE_TIMEOUT)
             .map_err(|error| format!("could not subscribe recovery recorder to Core: {error}"))?;
         let writer = JournalWriter::create_owned(
@@ -586,119 +611,155 @@ impl Recorder {
         )?;
         let identity = writer.file.identity().map_err(|error| error.to_string())?;
         let (control, controls) = unbounded();
+        let write_error = Arc::clone(&runtime_error);
         let worker = thread::Builder::new()
             .name("kinewright-recovery".to_owned())
-            .spawn(move || recorder_loop(writer, &commands, &controls, &runtime_error))
+            .spawn(move || recorder_loop(writer, &entries, &controls, &runtime_error))
             .map_err(|error| format!("could not start recovery recorder: {error}"))?;
         Ok(Self {
             identity,
+            actor: core.actor_identity(),
+            subscription,
             control,
             worker: Some(worker),
+            write_error,
         })
     }
 
-    /// Drain every queued Core event into the journal.
-    ///
-    /// Tests wait for the worker's acknowledgement with no deadline: the
-    /// work is already bounded by the commands the test sent, and a flat
-    /// two-second timeout is what flakes on a loaded CI box.
+    /// Test barrier for all commands the actor has accepted so far.
     #[cfg(test)]
     fn flush(&self) -> Result<(), String> {
-        let (acknowledge, acknowledged) = unbounded();
-        self.control
-            .send(RecorderControl::Flush(acknowledge))
-            .map_err(|_| "recovery recorder stopped before flush".to_owned())?;
-        acknowledged
-            .recv()
-            .map_err(|_| "recovery recorder stopped before flush completed".to_owned())
+        let JournalDrain::Pending(drained) = self
+            .subscription
+            .drain(false)
+            .map_err(|error| error.to_string())?
+        else {
+            return Err("recovery journal ended before flush".into());
+        };
+        loop {
+            match drained.recv_timeout(JOURNAL_RETRY_DELAY) {
+                Ok(()) => return Ok(()),
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    return Err("recovery recorder stopped before flush completed".into());
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    if let Some(error) = lock_unpoisoned(&self.write_error).clone() {
+                        return Err(error);
+                    }
+                }
+            }
+        }
     }
 
-    fn shutdown(&mut self) {
-        let Some(worker) = self.worker.take() else {
-            return;
-        };
-        let (acknowledge, acknowledged) = unbounded();
-        if self
-            .control
-            .send(RecorderControl::Stop(acknowledge))
-            .is_ok()
-        {
-            let _ = acknowledged.recv_timeout(CORE_RESPONSE_TIMEOUT);
+    fn shutdown(&mut self) -> Result<(), String> {
+        self.shutdown_before(Instant::now() + JOURNAL_DRAIN_TIMEOUT)
+    }
+
+    fn shutdown_before(&mut self, deadline: Instant) -> Result<(), String> {
+        if self.worker.is_none() {
+            return Ok(());
         }
-        let _ = worker.join();
+        loop {
+            match self
+                .subscription
+                .drain(true)
+                .map_err(|error| error.to_string())?
+            {
+                JournalDrain::End => {
+                    return self
+                        .worker
+                        .take()
+                        .expect("active recorder")
+                        .join()
+                        .map_err(|_| {
+                            "recovery recorder stopped before closing the journal".into()
+                        });
+                }
+                JournalDrain::Pending(drained) => {
+                    drained.recv_deadline(deadline).map_err(|error| {
+                        lock_unpoisoned(&self.write_error).clone().unwrap_or_else(|| {
+                            format!("Recovery journal did not finish writing: {error}. Retry closing or save your project.")
+                        })
+                    })?;
+                }
+            }
+        }
+    }
+    fn cancel(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = self.control.send(RecorderControl::Cancel);
+            let _ = worker.join();
+        }
     }
 }
 
 impl Drop for Recorder {
     fn drop(&mut self) {
-        self.shutdown();
+        self.cancel();
     }
 }
 
 fn recorder_loop(
     mut writer: JournalWriter,
-    commands: &Receiver<JournalCommand>,
+    entries: &Receiver<JournalEntry>,
     controls: &Receiver<RecorderControl>,
     runtime_error: &Mutex<Option<String>>,
 ) {
-    loop {
+    'recording: loop {
         select! {
-            recv(controls) -> message => match message {
-                #[cfg(all(test, target_os = "linux"))]
-                Ok(RecorderControl::AppendHook(hook, acknowledged)) => {
-                    writer.append_hook = Some(hook);
-                    let _ = acknowledged.send(());
-                }
-                #[cfg(test)]
-                Ok(RecorderControl::Flush(acknowledge)) => {
-                    if !drain_commands(commands, &mut writer, runtime_error) {
-                        let _ = acknowledge.send(());
-                        break;
-                    }
-                    let _ = acknowledge.send(());
-                }
-                Ok(RecorderControl::Stop(acknowledge)) => {
-                    let _ = drain_commands(commands, &mut writer, runtime_error);
-                    let _ = acknowledge.send(());
+            recv(controls) -> message => {
+                if !handle_recorder_control(&mut writer, message) {
                     break;
                 }
-                Err(_) => break,
             },
-            recv(commands) -> command => match command {
-                Ok(command) => {
-                    if !record_command(&mut writer, &command, runtime_error) {
-                        break;
+            recv(entries) -> entry => match entry {
+                Ok(JournalEntry::Command(record)) => {
+                    let mut failure = None;
+                    while let Err(error) = writer.append(&record.command) {
+                        *lock_unpoisoned(runtime_error) = Some(error.clone());
+                        failure = Some(error);
+                        match controls.recv_timeout(JOURNAL_RETRY_DELAY) {
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break 'recording,
+                            Ok(message) => {
+                                if !handle_recorder_control(&mut writer, Ok(message)) {
+                                    break 'recording;
+                                }
+                            }
+                        }
                     }
+                    if let Some(failure) = failure {
+                        let mut warning = lock_unpoisoned(runtime_error);
+                        if warning.as_ref() == Some(&failure) {
+                            *warning = None;
+                        }
+                    }
+                    record.persisted();
                 }
-                Err(_) => break,
+                Ok(JournalEntry::Fence(reply)) => {
+                    let _ = reply.send(());
+                }
+                Ok(JournalEntry::End) | Err(_) => break,
             }
         }
     }
 }
 
-fn drain_commands(
-    commands: &Receiver<JournalCommand>,
+fn handle_recorder_control(
     writer: &mut JournalWriter,
-    runtime_error: &Mutex<Option<String>>,
+    message: Result<RecorderControl, crossbeam_channel::RecvError>,
 ) -> bool {
-    while let Ok(command) = commands.try_recv() {
-        if !record_command(writer, &command, runtime_error) {
-            return false;
+    #[cfg(not(all(test, target_os = "linux")))]
+    let _ = writer;
+    match message.ok() {
+        #[cfg(all(test, target_os = "linux"))]
+        Some(RecorderControl::AppendHook(hook, acknowledged)) => {
+            writer.append_hook = Some(hook);
+            let _ = acknowledged.send(());
+            true
         }
+        Some(RecorderControl::Cancel) | None => false,
     }
-    true
-}
-
-fn record_command(
-    writer: &mut JournalWriter,
-    command: &JournalCommand,
-    runtime_error: &Mutex<Option<String>>,
-) -> bool {
-    if let Err(error) = writer.append(command) {
-        *lock_unpoisoned(runtime_error) = Some(error);
-        return false;
-    }
-    true
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -888,7 +949,7 @@ impl Recovery {
             .as_ref()
             .ok_or("GUI recorder unavailable")?
             .flush()?;
-        if let Some(error) = lock_unpoisoned(&self.runtime_error).clone() {
+        if let Some(error) = self.runtime_warning() {
             return Err(error);
         }
         let bytes = kinewright_agent::ja_harness::protocol::read_bounded(
@@ -1031,7 +1092,41 @@ impl Recovery {
                 }
             }
         }
-        self.retire_active();
+        // A successful successor baseline covers the old recorder's pending
+        // edits. Keep it alive until that baseline is on disk if drain failed.
+        let retirement_error = self.retire_active().err();
+        if self
+            .recorder
+            .as_ref()
+            .is_some_and(|recorder| recorder.actor != core.actor_identity())
+        {
+            *lock_unpoisoned(&self.runtime_error) = retirement_error;
+            return;
+        }
+        let target = self.next_journal_path(project_path);
+        match Recorder::start_owned(
+            core,
+            &target,
+            project_path,
+            Arc::default(),
+            writer.clone(),
+            self.directory_owner.clone(),
+        ) {
+            Ok(recorder) => self.replace_recorder(target, writer, recorder),
+            Err(error) => {
+                if self.recorder.is_none() {
+                    self.path = target;
+                    self.authority = writer;
+                }
+                *lock_unpoisoned(&self.runtime_error) = Some(match retirement_error {
+                    Some(prior) => format!("{error}. Previous journal is still retrying: {prior}"),
+                    None => error,
+                });
+            }
+        }
+    }
+
+    fn next_journal_path(&self, project_path: Option<&Path>) -> PathBuf {
         let directory = self
             .directory_owner
             .as_ref()
@@ -1063,29 +1158,26 @@ impl Recovery {
             &current
         };
         let target = allocate_journal_path(&io_directory, project_path, current, &reserved);
-        let target = self
-            .directory
+        self.directory
             .as_deref()
             .expect("admitted journal directory path")
-            .join(target.file_name().expect("allocated journal filename"));
-        self.path = target;
-        self.authority = writer;
+            .join(target.file_name().expect("allocated journal filename"))
+    }
+
+    fn replace_recorder(
+        &mut self,
+        path: PathBuf,
+        writer: Option<kinewright_project::LockfileHandle>,
+        recorder: Recorder,
+    ) {
         *lock_unpoisoned(&self.runtime_error) = None;
-        match Recorder::start_owned(
-            core,
-            &self.path,
-            project_path,
-            Arc::clone(&self.runtime_error),
-            self.authority.clone(),
-            self.directory_owner.clone(),
-        ) {
-            Ok(recorder) => {
-                self.recorder = Some(recorder);
-            }
-            Err(error) => {
-                *lock_unpoisoned(&self.runtime_error) = Some(error);
-            }
+        if let Some(mut previous) = self.recorder.take() {
+            previous.cancel();
+            self.remove_journal(&previous.identity);
         }
+        self.path = path;
+        self.authority = writer;
+        self.recorder = Some(recorder);
     }
 
     /// Saving establishes a new baseline (and, on first save or save-as,
@@ -1293,8 +1385,21 @@ impl Recovery {
         dismiss.then_some(PendingAction::DismissUnchecked)
     }
 
+    fn recorder_warning(&self) -> Option<String> {
+        self.recorder
+            .as_ref()
+            .and_then(|recorder| lock_unpoisoned(&recorder.write_error).clone())
+    }
+
+    pub(crate) fn runtime_warning(&self) -> Option<String> {
+        self.recorder_warning()
+            .or_else(|| lock_unpoisoned(&self.runtime_error).clone())
+    }
+
     pub(crate) fn show_unavailable(&mut self, ctx: &egui::Context) -> Option<String> {
-        let runtime_message = lock_unpoisoned(&self.runtime_error).clone();
+        let write_error = self.recorder_warning();
+        let ongoing = write_error.is_some();
+        let runtime_message = write_error.or_else(|| lock_unpoisoned(&self.runtime_error).clone());
         let mut dismiss_runtime_error = false;
         if let Some(message) = &runtime_message {
             egui::Window::new("Crash recovery unavailable")
@@ -1303,7 +1408,7 @@ impl Recovery {
                 .show(ctx, |ui| {
                     ui.label(message);
                     ui.label("Save your project to keep your edits.");
-                    if ui.button("Dismiss").clicked() {
+                    if !ongoing && ui.button("Dismiss").clicked() {
                         dismiss_runtime_error = true;
                     }
                 });
@@ -1389,20 +1494,22 @@ impl Recovery {
         target.pending.append(&mut self.pending);
     }
 
-    fn stop_active(&mut self) -> Option<Recorder> {
-        let mut recorder = self.recorder.take()?;
-        recorder.shutdown();
-        Some(recorder)
+    fn stop_active(&mut self) -> Result<Option<Recorder>, String> {
+        if let Some(recorder) = self.recorder.as_mut() {
+            recorder.shutdown()?;
+        }
+        Ok(self.recorder.take())
     }
 
-    fn retire_active(&mut self) {
-        if let Some(recorder) = self.stop_active() {
+    fn retire_active(&mut self) -> Result<(), String> {
+        if let Some(recorder) = self.stop_active()? {
             #[cfg(all(test, target_os = "linux"))]
             if let Some(hook) = AFTER_RECORDER_STOP.take() {
                 hook();
             }
             self.remove_journal(&recorder.identity);
         }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1416,13 +1523,19 @@ impl Recovery {
             .as_ref()
             .expect("fixture recorder is live")
             .control
-            .send(RecorderControl::AppendHook(hook, acknowledge))
+            .send(RecorderControl::AppendHook(
+                Arc::new(move || {
+                    hook();
+                    Ok(())
+                }),
+                acknowledge,
+            ))
             .unwrap();
         acknowledged.recv_timeout(CORE_RESPONSE_TIMEOUT).unwrap();
     }
 
     /// Close finishes journal IO before relinquishing the project's writer capability.
-    pub(crate) fn close(&mut self) {
+    pub(crate) fn close(&mut self) -> bool {
         #[cfg(all(test, target_os = "linux"))]
         if let Some((_, hook)) = CLOSE_HOOK.with_borrow_mut(|slot| {
             if slot.as_ref().is_some_and(|(path, _)| path == &self.path) {
@@ -1433,11 +1546,17 @@ impl Recovery {
         }) {
             hook();
         }
-        self.retire_active();
+        if let Err(error) = self.retire_active() {
+            if self.recorder_warning().is_none() {
+                *lock_unpoisoned(&self.runtime_error) = Some(error);
+            }
+            return false;
+        }
         if let Some(writer) = self.authority.take() {
             let _ = writer.release();
         }
         self.path = PathBuf::new();
+        true
     }
 
     #[cfg(test)]
@@ -1459,7 +1578,10 @@ impl Recovery {
     }
     /// Studio uses the bundle's owner. Preserve any legacy journal for explicit recovery.
     pub(crate) fn stop_for_studio(&mut self) {
-        drop(self.stop_active());
+        if let Err(error) = self.stop_active() {
+            *lock_unpoisoned(&self.runtime_error) = Some(error);
+            drop(self.recorder.take());
+        }
         self.authority = None;
         self.path = PathBuf::new();
     }
@@ -1501,7 +1623,7 @@ impl Recovery {
 
 impl Drop for Recovery {
     fn drop(&mut self) {
-        self.retire_active();
+        let _ = self.retire_active();
     }
 }
 
@@ -2137,7 +2259,7 @@ mod tests {
             assert!(matches!(event, Event::DocumentChanged { .. }));
         }
         recorder.flush().unwrap();
-        recorder.shutdown();
+        recorder.shutdown().unwrap();
 
         assert!(lock_unpoisoned(&runtime_error).is_none());
         let Inspection::Recoverable(report) = inspect_path(&directory.journal()) else {
@@ -2182,6 +2304,7 @@ mod tests {
                             let _ = entered.send(());
                             let _ = release.recv();
                         }
+                        Ok(())
                     }),
                     acknowledge,
                 ))
@@ -2189,7 +2312,7 @@ mod tests {
         );
         acknowledged.recv().unwrap();
 
-        let commands = (1..=48)
+        let commands = (1..=80)
             .map(|id| {
                 JournalCommand::Do(Operation::AddMarker {
                     marker: Marker {
@@ -2201,23 +2324,33 @@ mod tests {
                 })
             })
             .collect::<Vec<_>>();
-        let mut revisions = Vec::new();
-        for (index, command) in commands.iter().enumerate() {
-            let Event::DocumentChanged { doc, .. } = core.request(command.clone().into()).unwrap()
-            else {
-                panic!("expected an accepted edit");
-            };
-            revisions.push(Arc::downgrade(&doc));
-            if index == 0 {
-                at_append.recv().unwrap();
-            }
-        }
+        let (sent, replies) = crossbeam_channel::bounded(1);
+        let (revisions, answered_while_stalled) = thread::scope(|scope| {
+            let edit = scope.spawn(|| {
+                let revisions = commands
+                    .iter()
+                    .map(|command| {
+                        let Event::DocumentChanged { doc, .. } =
+                            core.request(command.clone().into()).unwrap()
+                        else {
+                            panic!("expected an accepted edit");
+                        };
+                        Arc::downgrade(&doc)
+                    })
+                    .collect::<Vec<_>>();
+                sent.send(()).unwrap();
+                revisions
+            });
+            at_append.recv().unwrap();
+            let answered = replies.recv_timeout(CORE_RESPONSE_TIMEOUT).is_ok();
+            drop(resume);
+            (edit.join().unwrap(), answered)
+        });
         let retained = revisions
             .iter()
             .filter(|doc| doc.strong_count() != 0)
             .count();
-        drop(resume);
-        recorder.shutdown();
+        recorder.shutdown().unwrap();
 
         assert!(lock_unpoisoned(&runtime_error).is_none());
         let parsed = parse_journal(&fs::read(directory.journal()).unwrap()).unwrap();
@@ -2239,6 +2372,106 @@ mod tests {
             commands.len()
         );
         assert_eq!(retained, 1, "only Core's current revision should be alive");
+        assert!(
+            answered_while_stalled,
+            "Core must reply to every edit while journal IO is stalled"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recorder_retries_failed_append_and_keeps_later_edits_ordered() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let directory = TestDirectory::new("failed-append");
+        let core = Core::for_test(Document::default()).unwrap();
+        let warning = Arc::new(Mutex::new(None));
+        let mut recorder =
+            Recorder::start(&core, &directory.journal(), None, Arc::clone(&warning)).unwrap();
+        let failing = Arc::new(AtomicBool::new(true));
+        let fail = Arc::clone(&failing);
+        let (entered, at_fault) = crossbeam_channel::bounded(1);
+        let (ack, acknowledged) = crossbeam_channel::bounded(1);
+        recorder
+            .control
+            .send(RecorderControl::AppendHook(
+                Arc::new(move || {
+                    if fail.load(Ordering::Acquire) {
+                        let _ = entered.try_send(());
+                        return Err(io::Error::other(
+                            "fixture sync failed after writing the line",
+                        ));
+                    }
+                    Ok(())
+                }),
+                ack,
+            ))
+            .unwrap();
+        acknowledged.recv().unwrap();
+        let commands = representative_commands();
+        core.request(commands[0].clone().into()).unwrap();
+        at_fault.recv_timeout(CORE_RESPONSE_TIMEOUT).unwrap();
+        let deadline = std::time::Instant::now() + CORE_RESPONSE_TIMEOUT;
+        while lock_unpoisoned(&warning).is_none() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(lock_unpoisoned(&warning).is_some());
+        let close_error = recorder.shutdown_before(Instant::now()).unwrap_err();
+        assert!(close_error.contains("fixture sync failed"));
+        for command in &commands[1..] {
+            core.request(command.clone().into()).unwrap();
+        }
+        failing.store(false, Ordering::Release);
+        recorder.shutdown().unwrap();
+        let parsed = parse_journal(&fs::read(directory.journal()).unwrap()).unwrap();
+        assert!(parsed.damage.is_none());
+        assert!(
+            parsed
+                .commands
+                .iter()
+                .map(|entry| &entry.command)
+                .eq(&commands),
+            "failed and subsequent commands must be persisted exactly once and in order"
+        );
+        assert!(lock_unpoisoned(&warning).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recorder_shutdown_waits_for_the_actor_to_publish_its_last_edit() {
+        let directory = TestDirectory::new("last-journal-edit");
+        let core = Core::for_test(Document::default()).unwrap();
+        let mut recorder =
+            Recorder::start(&core, &directory.journal(), None, Arc::default()).unwrap();
+        let resume = core.pause_for_test().unwrap();
+        let command = representative_commands().remove(0);
+        core.send(command.clone().into()).unwrap();
+
+        let (started, starting) = crossbeam_channel::bounded(1);
+        let (done, completed) = crossbeam_channel::bounded(1);
+        let early = thread::scope(|scope| {
+            scope.spawn(move || {
+                started.send(()).unwrap();
+                recorder.shutdown().unwrap();
+                done.send(()).unwrap();
+            });
+            starting.recv().unwrap();
+            let early = completed.recv_timeout(Duration::from_millis(250)).is_ok();
+            drop(resume);
+            early
+        });
+        let parsed = parse_journal(&fs::read(directory.journal()).unwrap()).unwrap();
+        assert!(
+            parsed
+                .commands
+                .iter()
+                .map(|entry| &entry.command)
+                .eq([&command])
+        );
+        assert!(
+            !early,
+            "shutdown acknowledged before Core processed the edit"
+        );
     }
 
     #[test]
@@ -3260,7 +3493,7 @@ pub(crate) fn g04_gui_lost_authority() {
     let discovery = fs::read(&successor.handle.discovery).unwrap();
     core.request(kinewright_core::Command::Undo).unwrap();
     let _ = recovery.recorder.as_ref().unwrap().flush();
-    assert!(lock_unpoisoned(&recovery.runtime_error).is_some());
+    assert!(recovery.runtime_warning().is_some());
     assert_eq!(
         fs::read(&journal).unwrap(),
         before,

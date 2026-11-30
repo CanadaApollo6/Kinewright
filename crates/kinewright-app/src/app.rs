@@ -2372,7 +2372,12 @@ impl KinewrightApp {
         if !self.projects[index].finish_close(prepared) {
             self.resume_export_admission(action);
             self.status = self.projects[index].ja1.as_ref().map_or_else(
-                || "Source cleanup is pending. Retry Close.".into(),
+                || {
+                    self.projects[index]
+                        .recovery
+                        .runtime_warning()
+                        .unwrap_or_else(|| "Source cleanup is pending. Retry Close.".into())
+                },
                 |attachment| attachment.message.clone(),
             );
             return;
@@ -2658,7 +2663,12 @@ impl KinewrightApp {
         if !self.projects.is_empty() {
             self.focus_project(0);
             self.status = self.projects[0].ja1.as_ref().map_or_else(
-                || "Source cleanup is pending. Retry Close.".into(),
+                || {
+                    self.projects[0]
+                        .recovery
+                        .runtime_warning()
+                        .unwrap_or_else(|| "Source cleanup is pending. Retry Close.".into())
+                },
                 |attachment| attachment.message.clone(),
             );
             return;

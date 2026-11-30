@@ -1021,32 +1021,44 @@ impl ProjectSession {
                 revision,
             ));
         }
-        self.recovery.close();
-        self.sidecar.authority = None;
-        if prepared != ClosePreparation::Ready {
-            return false;
-        }
         // The reaper owns worker/namespace teardown, but not this lease. Its
         // stopped MCP servers may still hold actor handles when Open runs in
         // the very next frame. Retire before acknowledging Close, after the
         // journal and incident flushes, so those handles cannot hold the room.
-        if let Some(attachment) = &self.ja1 {
-            attachment.retire_closed_history().is_ok()
-        } else {
+        if self.ja1.is_none() && prepared == ClosePreparation::Ready {
             struct ClosedProject;
-            (|| {
+            return (|| -> Result<bool, kinewright_project::operation_actor::Error> {
                 if matches!(
                     self.core.change_id(),
                     Err(kinewright_project::operation_actor::Error::Retired)
                 ) {
-                    return Ok(());
+                    if !self.recovery.close() {
+                        return Ok(false);
+                    }
+                    self.sidecar.authority = None;
+                    return Ok(true);
                 }
                 let attachment = self.core.attach(&ClosedProject)?;
                 let cut = attachment.freeze(&ClosedProject)?;
-                attachment.retire(&ClosedProject, cut)
+                if !self.recovery.close() {
+                    attachment.resume(&ClosedProject, cut)?;
+                    return Ok(false);
+                }
+                self.sidecar.authority = None;
+                attachment.retire(&ClosedProject, cut)?;
+                Ok(true)
             })()
-            .is_ok()
+            .unwrap_or(false);
         }
+        if !self.recovery.close() {
+            return false;
+        }
+        self.sidecar.authority = None;
+        prepared == ClosePreparation::Ready
+            && self
+                .ja1
+                .as_ref()
+                .is_some_and(|attachment| attachment.retire_closed_history().is_ok())
     }
 
     /// Terminal phase only: persistence and every project's stop signal precede this.
