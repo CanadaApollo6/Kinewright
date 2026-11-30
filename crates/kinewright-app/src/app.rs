@@ -341,6 +341,13 @@ fn premultiply_table() -> Box<[u8; 65536]> {
         .try_into()
         .unwrap()
 }
+pub(crate) enum ImportSource {
+    External,
+    Recording,
+}
+
+type ImportProbe = (u64, PathBuf, Result<MediaAsset, MediaError>, ImportSource);
+
 // Independent transport, agent, dialog, and window flags model separate UI state machines.
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct KinewrightApp {
@@ -380,8 +387,8 @@ pub(crate) struct KinewrightApp {
     pub(crate) settings_open: bool,
     /// The Settings window's Director section, read when the window opens.
     pub(crate) director_setting: Option<crate::settings_ui::DirectorView>,
-    pub(crate) probe_tx: mpsc::Sender<(u64, PathBuf, Result<MediaAsset, MediaError>)>,
-    pub(crate) probe_rx: mpsc::Receiver<(u64, PathBuf, Result<MediaAsset, MediaError>)>,
+    pub(crate) probe_tx: mpsc::Sender<ImportProbe>,
+    probe_rx: mpsc::Receiver<ImportProbe>,
     pub(crate) relink_probe_tx: mpsc::Sender<crate::media_workflow::RelinkProbeResponse>,
     pub(crate) relink_probe_rx: mpsc::Receiver<crate::media_workflow::RelinkProbeResponse>,
     pub(crate) relink_probe_pending: usize,
@@ -538,7 +545,7 @@ pub(crate) struct KinewrightApp {
     /// (`IN1b` §5.5 rule 31).
     pub(crate) incidents_open: bool,
     screenshot: crate::screenshot::ScreenshotCapture,
-    pub(crate) recording: Option<crate::recording::ActiveRecording>,
+    pub(crate) recording: crate::recording::Recorder,
     pub(crate) record_dialog: crate::recording::RecordDialog,
     /// Monotonic identity for one live control gesture (a slider drag).
     ///
@@ -808,7 +815,7 @@ impl KinewrightApp {
             error_log_open,
             incidents_open: false,
             screenshot: crate::screenshot::ScreenshotCapture::from_environment(),
-            recording: None,
+            recording: crate::recording::Recorder::Idle,
             record_dialog: crate::recording::RecordDialog::default(),
             edit_gesture: 0,
             look_ab_hold: None,
@@ -1117,21 +1124,28 @@ impl KinewrightApp {
         if !action.keeps_identity() && self.refuse_unkept_voice(self.focused_project) {
             return;
         }
-        if self
-            .focused()
+        self.start_ja1_job(self.focused_project, action);
+    }
+
+    pub(crate) fn start_ja1_job(
+        &mut self,
+        index: usize,
+        action: crate::ja1_attachment::Action,
+    ) -> bool {
+        let session = &mut self.projects[index];
+        if session
             .ja1
             .as_ref()
             .is_some_and(|attachment| attachment.manual_pending_blocks(&action))
         {
             self.status = crate::manual_edits::PENDING_WORDS.into();
-            return;
+            return false;
         }
-        let session = self.focused_mut();
         if session.ja1_job.is_some() {
-            return;
+            return false;
         }
         let Some(mut attachment) = session.ja1.take() else {
-            return;
+            return false;
         };
         attachment.panel_open = true;
         session.ja1_job_notice = attachment.manual_persistent_status();
@@ -1145,6 +1159,7 @@ impl KinewrightApp {
             }
             attachment
         }));
+        true
     }
     #[allow(
         clippy::too_many_lines,
@@ -2542,6 +2557,7 @@ impl KinewrightApp {
 
     fn join_native_owners(&mut self) {
         // Also covers owner destruction without the GUI's ordinary Quit callback.
+        self.finish_recording_on_exit();
         for project in &mut self.projects {
             project.keep_close_feedback();
         }
@@ -3710,8 +3726,11 @@ impl KinewrightApp {
         {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
-        while let Ok((session_id, path, result)) = self.probe_rx.try_recv() {
+        while let Ok((session_id, path, result, source)) = self.probe_rx.try_recv() {
             let Some(project_index) = session_index_by_id(session_id, &self.projects) else {
+                if matches!(source, ImportSource::Recording) {
+                    self.retain_recording(&path, "The recording's project closed.");
+                }
                 continue;
             };
             match result {
@@ -7252,7 +7271,7 @@ pub(crate) mod in1_tests {
             error_log_open: false,
             incidents_open: false,
             screenshot: crate::screenshot::ScreenshotCapture::from_environment(),
-            recording: None,
+            recording: crate::recording::Recorder::Idle,
             record_dialog: crate::recording::RecordDialog::default(),
             edit_gesture: 0,
             look_ab_hold: None,
@@ -12569,7 +12588,7 @@ mod in2b_tests {
             error_log_open: false,
             incidents_open: false,
             screenshot: crate::screenshot::ScreenshotCapture::from_environment(),
-            recording: None,
+            recording: crate::recording::Recorder::Idle,
             record_dialog: crate::recording::RecordDialog::default(),
             edit_gesture: 0,
             look_ab_hold: None,
