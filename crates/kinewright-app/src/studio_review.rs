@@ -74,7 +74,7 @@ impl<'a> ReviewView<'a> {
 #[derive(Default)]
 pub(crate) struct OutputReview {
     status: Option<ReviewStatus>,
-    annotations: Option<AnnotationDraft>,
+    annotation_drafts: Vec<AnnotationDraft>,
     /// The last save status the host reported, for `save_project`.
     save_status: Option<SealedSaveStatus>,
     /// Why the last save or stop was refused, in the host's words.
@@ -89,6 +89,14 @@ struct AnnotationDraft {
     text_cards: String,
     intended_pauses: String,
     error: Option<String>,
+    state: DraftState,
+}
+
+#[derive(PartialEq, Eq)]
+enum DraftState {
+    Clean,
+    Edited,
+    Submitted,
 }
 
 impl AnnotationDraft {
@@ -99,20 +107,27 @@ impl AnnotationDraft {
             text_cards: json_array(saved.map(|saved| &saved.text_cards)),
             intended_pauses: json_array(saved.map(|saved| &saved.intended_pauses)),
             error: None,
+            state: DraftState::Clean,
         }
     }
 
     fn show(&mut self, ui: &mut egui::Ui) -> Option<ReviewControl> {
         ui.label("Sourced clip IDs, as a JSON array");
-        ui.text_edit_singleline(&mut self.sourced_elements);
+        let sourced_changed = ui
+            .text_edit_singleline(&mut self.sourced_elements)
+            .changed();
         ui.label("Card clip IDs, as a JSON array");
-        ui.text_edit_singleline(&mut self.text_cards);
+        let cards_changed = ui.text_edit_singleline(&mut self.text_cards).changed();
         ui.label("Intended holds in project frames, e.g. [{\"start\":24,\"end\":48}]");
-        ui.text_edit_singleline(&mut self.intended_pauses);
+        let pauses_changed = ui.text_edit_singleline(&mut self.intended_pauses).changed();
+        if sourced_changed || cards_changed || pauses_changed {
+            self.state = DraftState::Edited;
+        }
         if ui.button("Save annotations for this version").clicked() {
             match self.fields() {
                 Ok(fields) => {
                     self.error = None;
+                    self.state = DraftState::Submitted;
                     return Some(ReviewControl::Annotate {
                         snapshot: self.version.clone(),
                         fields,
@@ -133,6 +148,17 @@ impl AnnotationDraft {
             text_cards: serde_json::from_str(&self.text_cards)?,
             intended_pauses: serde_json::from_str(&self.intended_pauses)?,
         })
+    }
+
+    fn confirmed(&self, saved: Option<&ReviewAnnotationFields>) -> bool {
+        self.state == DraftState::Submitted
+            && saved.is_some_and(|saved| {
+                self.fields().is_ok_and(|fields| {
+                    saved.sourced_elements == fields.sourced_elements
+                        && saved.text_cards == fields.text_cards
+                        && saved.intended_pauses == fields.intended_pauses
+                })
+            })
     }
 }
 
@@ -239,14 +265,6 @@ impl OutputReview {
             {
                 control = Some(ReviewControl::QueueDefault(version.clone()));
             }
-            if view.current
-                && self
-                    .annotations
-                    .as_ref()
-                    .is_none_or(|draft| draft.version != *version)
-            {
-                self.annotations = Some(AnnotationDraft::load(version, view.saved));
-            }
             ui.collapsing("Review annotations", |ui| {
                 if !view.current {
                     ui.label("Annotations are unavailable for this version.");
@@ -256,12 +274,32 @@ impl OutputReview {
                     );
                     return;
                 }
-                if let Some(action) = self.annotations.as_mut().and_then(|draft| draft.show(ui)) {
+                if let Some(action) = self.show_annotations(ui, version, view.saved) {
                     control = Some(action);
                 }
             });
         }
         control.map(|control| review_action(control, selected))
+    }
+
+    fn show_annotations(
+        &mut self,
+        ui: &mut egui::Ui,
+        version: &SnapshotKey,
+        saved: Option<&ReviewAnnotationFields>,
+    ) -> Option<ReviewControl> {
+        let mut draft = self
+            .annotation_drafts
+            .iter()
+            .position(|draft| draft.version == *version)
+            .map(|index| self.annotation_drafts.swap_remove(index))
+            .filter(|draft| !draft.confirmed(saved))
+            .unwrap_or_else(|| AnnotationDraft::load(version, saved));
+        let action = draft.show(ui);
+        if draft.state != DraftState::Clean && !ui.button("Discard annotation draft").clicked() {
+            self.annotation_drafts.push(draft);
+        }
+        action
     }
 
     /// JA-1 S6 C2: the save action for a sealed cut, named by its own
@@ -379,31 +417,38 @@ mod tests {
         }
     }
 
+    fn click_events(at: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn label_position(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        fn locate(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.pos + text.galley.rect.center().to_vec2())
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| locate(shape, label)),
+                _ => None,
+            }
+        }
+        for clipped in &output.shapes {
+            if let Some(position) = locate(&clipped.shape, label) {
+                return position;
+            }
+        }
+        panic!("Missing UI label {label}");
+    }
+
     #[test]
     fn astra_annotations_save_requires_selected_version_details() {
-        fn click_events(at: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
-            vec![
-                egui::Event::PointerMoved(at),
-                egui::Event::PointerButton {
-                    pos: at,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ]
-        }
-
-        fn label_position(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
-            for clipped in &output.shapes {
-                if let egui::Shape::Text(text) = &clipped.shape
-                    && text.galley.job.text == label
-                {
-                    return text.pos + text.galley.rect.center().to_vec2();
-                }
-            }
-            panic!("Missing UI label {label}");
-        }
-
         let a = key();
         let mut b = key();
         b.project = a.project.clone();
@@ -458,6 +503,86 @@ mod tests {
             frame(&b, click_events(save, false)).0.is_none(),
             "failed details for B must not send A's clip IDs as B's annotations"
         );
+    }
+
+    #[test]
+    fn astra_review_annotations_survive_a_version_round_trip() {
+        let a = key();
+        let mut b = key();
+        b.project = a.project.clone();
+        let details = |version: &SnapshotKey, clip| crate::ja1_attachment::EditorialDetails {
+            project: version.project.clone(),
+            version: Some(version.clone()),
+            audit: None,
+            proposal: None,
+            annotations: Some(ReviewAnnotationFields {
+                sourced_elements: vec![kinewright_core::ClipId(clip)],
+                ..Default::default()
+            }),
+            receipt: None,
+        };
+        let a_details = details(&a, 7);
+        let b_details = details(&b, 8);
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let mut review = OutputReview::default();
+        let mut frame = |details: &crate::ja1_attachment::EditorialDetails, events| {
+            let mut action = None;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| action = review.show(ui, Some(details), details.version.as_ref(), None),
+            );
+            (action, output)
+        };
+        let (_, output) = frame(&a_details, vec![]);
+        let header = label_position(&output, "Review annotations");
+        frame(&a_details, click_events(header, true));
+        frame(&a_details, click_events(header, false));
+        let (_, output) = frame(&a_details, vec![]);
+        let field = label_position(&output, "[7]");
+        frame(&a_details, click_events(field, true));
+        frame(&a_details, click_events(field, false));
+        let (_, edited) = frame(
+            &a_details,
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                },
+                egui::Event::Paste("[42]".into()),
+            ],
+        );
+        label_position(&edited, "[42]");
+        let (_, b_output) = frame(&b_details, vec![]);
+        label_position(&b_output, "[8]");
+        let (_, a_output) = frame(&a_details, vec![]);
+        let save = label_position(&a_output, "Save annotations for this version");
+        frame(&a_details, click_events(save, true));
+        let (Some(Action::StudioReview(saved)), _) = frame(&a_details, click_events(save, false))
+        else {
+            panic!("A's draft must be savable after returning from B");
+        };
+        assert!(
+            matches!(saved.control, ReviewControl::Annotate { snapshot, fields }
+            if snapshot == a && fields.sourced_elements == [kinewright_core::ClipId(42)]),
+            "A's draft must survive a version round trip"
+        );
+        let (_, output) = frame(&a_details, vec![]);
+        let discard = label_position(&output, "Discard annotation draft");
+        frame(&a_details, click_events(discard, true));
+        frame(&a_details, click_events(discard, false));
+        let (_, output) = frame(&a_details, vec![]);
+        label_position(&output, "[7]");
     }
 
     #[test]
