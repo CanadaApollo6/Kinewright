@@ -245,29 +245,38 @@ impl<S: Clone> JobStates<S> {
             .unwrap_or(default)
     }
 
-    pub(crate) fn progress(&self, path: &Path, token: &ExportCancellation, status: S) {
+    fn update_active(
+        &self,
+        path: &Path,
+        token: &ExportCancellation,
+        next: impl FnOnce(ExportCancellation) -> JobState<S>,
+    ) {
         self.entries
             .change(path, JobState::done, |previous| match previous {
                 Some(JobState::Active(current, _)) if &current == token => {
-                    (Some(JobState::Active(current, status)), ())
+                    (Some(next(current)), ())
                 }
                 other => (other, ()),
             });
     }
 
+    pub(crate) fn progress(&self, path: &Path, token: &ExportCancellation, status: S) {
+        self.update_active(path, token, |current| JobState::Active(current, status));
+    }
+
     pub(crate) fn finish(&self, path: &Path, token: &ExportCancellation, status: S) {
-        self.entries
-            .change(path, JobState::done, |previous| match previous {
-                Some(JobState::Active(current, _)) if &current == token => {
-                    let status = if token.is_cancelled() {
-                        self.cancelled.clone()
-                    } else {
-                        status
-                    };
-                    (Some(JobState::Done(status)), ())
-                }
-                other => (other, ()),
-            });
+        self.update_active(path, token, |current| {
+            JobState::Done(if current.is_cancelled() {
+                self.cancelled.clone()
+            } else {
+                status
+            })
+        });
+    }
+
+    /// Activation can cancel a queued job before the worker observes its revoked grant.
+    pub(crate) fn refuse_admission(&self, path: &Path, token: &ExportCancellation, status: S) {
+        self.update_active(path, token, |_| JobState::Done(status));
     }
 
     pub(crate) fn register(&self, path: &Path, status: S) {

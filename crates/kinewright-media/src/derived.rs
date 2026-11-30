@@ -376,17 +376,17 @@ impl DerivedAnalysisWorker {
     fn handle_scoped(&mut self, job: crate::locator::LocatorJob<Job>) -> bool {
         job.run(self, Self::handle, |worker, job, error| {
             match job {
-                Job::Silences(asset, _, token) => worker.silence_states.finish(
+                Job::Silences(asset, _, token) => worker.silence_states.refuse_admission(
                     &asset.path,
                     &token,
                     SilenceStatus::Failed(error.to_string()),
                 ),
-                Job::Scenes(asset, _, token) => worker.scene_states.finish(
+                Job::Scenes(asset, _, token) => worker.scene_states.refuse_admission(
                     &asset.path,
                     &token,
                     SceneStatus::Failed(error.to_string()),
                 ),
-                Job::Beats(asset, _, token) => worker.beat_states.finish(
+                Job::Beats(asset, _, token) => worker.beat_states.refuse_admission(
                     &asset.path,
                     &token,
                     BeatStatus::Failed(error.to_string()),
@@ -1987,6 +1987,36 @@ mod tests {
                 SilenceStatus::Failed(_)
             ),
             "retry ran and reported the missing fixture"
+        );
+    }
+
+    #[test]
+    fn revoked_beat_jobs_publish_the_admission_refusal_only_for_the_current_request() {
+        let directory = TempDirectory::new("refused-beat-retry");
+        let mut service =
+            DerivedAnalysisService::new(directory.root(), DerivedAnalysisConfig::default())
+                .unwrap();
+        let (tx, queue) = unbounded();
+        service.jobs = crate::worker::OwnedWorker::inline(tx);
+        let asset = fixture_document().media_pool.remove(0);
+        let origin = kinewright_core::MediaSourceOrigin::new_project();
+        let grant = origin.legacy_media().unwrap();
+        let _scope = crate::locator::LocatorAuthority::enter(&grant);
+
+        service.request_beats(asset.clone(), grant.clone());
+        assert!(service.cancel(&asset.path, kinewright_core::AnalysisKind::Beat));
+        let path = asset.path.clone();
+        service.request_beats(asset, grant);
+        service.cancel_all();
+        origin.revoke_legacy_media();
+
+        let mut worker = service.worker_for_test();
+        assert!(worker.handle_scoped(queue.try_recv().unwrap()));
+        assert_eq!(service.beat_status(&path), BeatStatus::Cancelled);
+        assert!(worker.handle_scoped(queue.try_recv().unwrap()));
+        assert_eq!(
+            service.beat_status(&path),
+            BeatStatus::Failed(MediaError::MediaAdmissionRequired.to_string())
         );
     }
 
