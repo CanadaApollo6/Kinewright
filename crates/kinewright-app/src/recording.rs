@@ -24,7 +24,7 @@ use crate::{
     app::KinewrightApp,
     icons::Icon,
     joined_thread::JoinedThread,
-    project::session_index_by_id,
+    project::{ProjectSession, session_index_by_id},
     theme::{self, color, size, space, type_size},
 };
 
@@ -99,14 +99,61 @@ pub(crate) enum Recorder {
     #[default]
     Idle,
     Capturing {
-        owner: u64,
+        owner: RecordingOwner,
         active: ActiveRecording,
     },
     Finalizing {
-        owner: u64,
+        owner: RecordingOwner,
         path: PathBuf,
         worker: JoinedThread<StopResult>,
     },
+}
+
+pub(crate) struct RecordingOwner {
+    session: u64,
+    project: RecordingProject,
+}
+
+enum RecordingProject {
+    Studio(kinewright_project::bundle_records::ProjectId),
+    Legacy(Option<PathBuf>),
+}
+
+impl RecordingOwner {
+    fn pin(session: &ProjectSession) -> Option<Self> {
+        Some(Self {
+            session: session.id,
+            project: RecordingProject::of(session)?,
+        })
+    }
+
+    pub(crate) fn import_refusal(&self, session: &ProjectSession) -> Option<&'static str> {
+        if session.ja1_job.is_some() || session.ja1_activation.is_some() {
+            return Some("Import this recording when the Studio operation finishes.");
+        }
+        let same_project = match (&self.project, &session.ja1) {
+            (RecordingProject::Studio(project), Some(attachment)) => attachment
+                .studio_project_id()
+                .is_ok_and(|current| current == *project),
+            (RecordingProject::Legacy(path), None) => {
+                !session.is_owned() && session.project_path == *path
+            }
+            _ => false,
+        };
+        (self.session != session.id || !same_project).then_some("The recording's project changed.")
+    }
+}
+
+impl RecordingProject {
+    fn of(session: &ProjectSession) -> Option<Self> {
+        if let Some(attachment) = &session.ja1 {
+            Some(Self::Studio(attachment.studio_project_id().ok()?))
+        } else if session.is_owned() {
+            None
+        } else {
+            Some(Self::Legacy(session.project_path.clone()))
+        }
+    }
 }
 
 type StopResult = std::io::Result<Option<ExitStatus>>;
@@ -166,23 +213,30 @@ impl ActiveRecording {
 }
 
 /// `q` lets `FFmpeg` write the trailer. Give it eight seconds, then kill it
-/// and allow one more second to reap it. `None` means it had to be killed.
-fn stop_child(mut child: Child) -> StopResult {
+/// and allow one more second before switching to ongoing reaping. `None`
+/// means it had to be killed.
+fn stop_child(child: Child) -> StopResult {
+    stop_child_with_wait(child, wait_for_child)
+}
+
+fn stop_child_with_wait(
+    mut child: Child,
+    mut wait: impl FnMut(&mut Child, Duration) -> StopResult,
+) -> StopResult {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(b"q");
     }
-    if let Ok(Some(status)) = wait_for_child(&mut child, Duration::from_secs(8)) {
+    if let Ok(Some(status)) = wait(&mut child, Duration::from_secs(8)) {
         return Ok(Some(status));
     }
-    let kill = child.kill();
-    if wait_for_child(&mut child, Duration::from_secs(1))?.is_some() {
-        return Ok(None);
+    loop {
+        let _ = child.kill();
+        if let Ok(Some(_)) = wait(&mut child, Duration::from_secs(1)) {
+            return Ok(None);
+        }
+        // Even a failed wait does not prove the process has exited.
+        std::thread::sleep(Duration::from_millis(100));
     }
-    kill?;
-    Err(std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        "FFmpeg did not exit after it was killed",
-    ))
 }
 
 fn wait_for_child(child: &mut Child, budget: Duration) -> StopResult {
@@ -267,7 +321,7 @@ fn start_feedback_recording(
             args
         }
         #[cfg(all(test, target_os = "linux"))]
-        FeedbackInput::Wav(wav) => vec!["-n".into(), "-i".into(), wav.as_os_str().to_owned()],
+        FeedbackInput::Wav(wav) => vec!["-y".into(), "-i".into(), wav.as_os_str().to_owned()],
     };
     args.extend(
         [
@@ -409,7 +463,7 @@ fn ffmpeg_record_args_windows(mode: &RecordingMode, output: &Path) -> Vec<std::f
             push_arg(&mut args, "aac");
         }
     }
-    push_arg(&mut args, "-n");
+    push_arg(&mut args, "-y");
     args.push(output.into());
     args
 }
@@ -506,7 +560,7 @@ fn ffmpeg_record_args_linux(
             push_arg(&mut args, "aac");
         }
     }
-    push_arg(&mut args, "-n");
+    push_arg(&mut args, "-y");
     args.push(output.into());
     args
 }
@@ -875,7 +929,8 @@ fn reserve_recording(
     reserve_recording_after(directory, extension, last_recording_number(directory)?)
 }
 
-/// The exclusively created log reserves the take number for every media extension.
+/// The log reserves the take number across extensions. Reserve the media
+/// path too, since `FFmpeg` may only write to an output we created.
 fn reserve_recording_after(
     directory: &Path,
     extension: &str,
@@ -886,8 +941,16 @@ fn reserve_recording_after(
             .checked_add(1)
             .ok_or_else(|| std::io::Error::other("recording numbers exhausted"))?;
         let path = directory.join(format!("Recording {number}.{extension}"));
-        match std::fs::File::create_new(path.with_extension("log")) {
-            Ok(log) => return Ok((path, log)),
+        let log = match std::fs::File::create_new(path.with_extension("log")) {
+            Ok(log) => log,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last = number;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        match std::fs::File::create_new(&path) {
+            Ok(_) => return Ok((path, log)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => last = number,
             Err(error) => return Err(error),
         }
@@ -1120,7 +1183,10 @@ impl KinewrightApp {
                 return;
             }
         };
-        let owner = self.focused().id;
+        let Some(owner) = RecordingOwner::pin(self.focused()) else {
+            self.note_recording_failure("Wait for the Studio project before recording");
+            return;
+        };
         match start_recording(&mode, &directory) {
             Ok(active) => {
                 self.status = format!("Recording {}…", active.label.to_lowercase());
@@ -1141,6 +1207,10 @@ impl KinewrightApp {
     }
 
     fn stop_recording_and_import(&mut self) {
+        self.stop_recording_with(stop_child);
+    }
+
+    fn stop_recording_with(&mut self, stop: impl FnOnce(Child) -> StopResult + Send + 'static) {
         if !matches!(self.recording, Recorder::Capturing { .. }) {
             return;
         }
@@ -1151,7 +1221,7 @@ impl KinewrightApp {
             .name("kinewright-recording-finalizer".into())
             .spawn(move || {
                 let child = receive.recv().map_err(std::io::Error::other)?;
-                stop_child(child)
+                stop(child)
             }) {
             Ok(worker) => JoinedThread::new(worker),
             Err(error) => {
@@ -1172,26 +1242,25 @@ impl KinewrightApp {
             );
             return;
         }
+        self.status = format!("Finalizing recording at {}", active.path.display());
         self.recording = Recorder::Finalizing {
             owner,
             path: active.path,
             worker,
         };
-        "Finalizing recording…".clone_into(&mut self.status);
     }
 
     pub(crate) fn retain_recording(&mut self, path: &Path, reason: &str) {
         self.status = format!("{reason} Recording kept at {}", path.display());
     }
 
-    fn import_recorded_file(&mut self, index: usize, path: PathBuf, ctx: &egui::Context) {
-        if self.projects[index].ja1_job.is_some() || self.projects[index].ja1_activation.is_some() {
-            self.retain_recording(
-                &path,
-                "Import this recording when the Studio operation finishes.",
-            );
-            return;
-        }
+    fn import_recorded_file(
+        &mut self,
+        index: usize,
+        owner: RecordingOwner,
+        path: PathBuf,
+        ctx: &egui::Context,
+    ) {
         if self.projects[index].ja1.is_some() {
             if !self.start_ja1_job(
                 index,
@@ -1202,13 +1271,17 @@ impl KinewrightApp {
             return;
         }
         let location = path.display().to_string();
-        let owner = self.projects[index].id;
         let media = self.projects[index].analysis();
         let result_tx = self.probe_tx.clone();
         let ctx = ctx.clone();
         let worker = self.spawn_media_worker("kinewright-recording-probe", move || {
             let result = media.probe(&path);
-            let _ = result_tx.send((owner, path, result, crate::app::ImportSource::Recording));
+            let _ = result_tx.send((
+                owner.session,
+                path,
+                result,
+                crate::app::ImportSource::Recording(owner),
+            ));
             ctx.request_repaint();
         });
         self.status = match worker {
@@ -1253,9 +1326,12 @@ impl KinewrightApp {
             _ if !wrote_file => Some("FFmpeg wrote no recording".into()),
             _ => None,
         };
-        let owner_index = session_index_by_id(owner, &self.projects);
-        if wrote_file && owner_index.is_none() {
-            let mut notice = "The recording's project closed.".to_owned();
+        let owner_index = session_index_by_id(owner.session, &self.projects);
+        let refusal = owner_index.map_or(Some("The recording's project closed."), |index| {
+            owner.import_refusal(&self.projects[index])
+        });
+        if wrote_file && let Some(reason) = refusal {
+            let mut notice = reason.to_owned();
             if let Some(issue) = issue {
                 notice.push(' ');
                 notice.push_str(&issue);
@@ -1271,7 +1347,7 @@ impl KinewrightApp {
             ));
         }
         if let Some(index) = owner_index.filter(|_| wrote_file) {
-            self.import_recorded_file(index, path, ctx);
+            self.import_recorded_file(index, owner, path, ctx);
         } else if result.is_err() {
             self.status = format!(
                 "Could not finalize the recording at {}. Check the file before importing.",
@@ -1286,8 +1362,15 @@ impl KinewrightApp {
             Recorder::Capturing { active, .. } => (active.path, stop_child(active.child)),
             Recorder::Finalizing { path, worker, .. } => (path, join_finalizer(worker)),
         };
+        let wrote_file = recording_has_bytes(&path);
+        if wrote_file && let Err(error) = crate::recovery::remember_quit_recording(&path) {
+            eprintln!(
+                "Could not remember recording at {}: {error}",
+                path.display()
+            );
+        }
         match result {
-            Ok(Some(status)) if status.success() && recording_has_bytes(&path) => {
+            Ok(Some(status)) if status.success() && wrote_file => {
                 eprintln!("Recording kept at {}", path.display());
             }
             Ok(Some(status)) => {
@@ -1325,8 +1408,11 @@ impl KinewrightApp {
             if stop {
                 self.stop_recording_and_import();
             }
-        } else if matches!(self.recording, Recorder::Finalizing { .. }) {
-            ui.label("Finalizing recording…");
+        } else if let Recorder::Finalizing { path, .. } = &self.recording {
+            ui.add(
+                egui::Label::new(format!("Finalizing recording at {}", path.display())).truncate(),
+            )
+            .on_hover_text(path.display().to_string());
         } else if ui
             .add(egui::Button::image_and_text(
                 Icon::Record.image(size::ICON_MD),
@@ -1341,7 +1427,8 @@ impl KinewrightApp {
 }
 
 fn recording_has_bytes(path: &Path) -> bool {
-    path.metadata().is_ok_and(|metadata| metadata.len() > 0)
+    path.symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
 
 #[cfg(windows)]
@@ -3625,6 +3712,9 @@ pub(crate) mod feedback_capture {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::fake_recording;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3633,7 +3723,7 @@ mod tests {
     use crate::app::in1_tests::in1_harness;
 
     #[cfg(target_os = "linux")]
-    fn fake_recording(app: &mut KinewrightApp, path: &Path, slow_trailer: bool) -> u32 {
+    pub(crate) fn fake_recording(app: &mut KinewrightApp, path: &Path, slow_trailer: bool) -> u32 {
         let fixture = path.with_extension("pcm.wav");
         // 200 ms of silent 8 kHz mono PCM. The child publishes it only on q.
         let mut wav = b"RIFF\xa4\x0c\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x80\x0c\x00\x00".to_vec();
@@ -3666,10 +3756,114 @@ mod tests {
             label: "Voice",
         };
         app.recording = Recorder::Capturing {
-            owner: app.focused().id,
+            owner: RecordingOwner::pin(app.focused()).unwrap(),
             active,
         };
         pid
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn astra_review_save_as_keeps_the_originating_take() {
+        use crate::ja1_attachment::{Action, Ja1Attachment};
+        use kinewright_project::{
+            editing_session::Ja1EditingSession, storage_budget::StorageLimits,
+        };
+
+        let root = kinewright_media::test_support::TempDirectory::new("recording-save-as");
+        let (mut app, _engine) = in1_harness(kinewright_core::Document::default());
+        let session =
+            Ja1EditingSession::new(root.root(), &app.focused().core, StorageLimits::default())
+                .unwrap();
+        let mut attachment = Ja1Attachment::new(session).unwrap();
+        attachment
+            .apply(Action::FirstSave(root.path("a.kinewright")))
+            .unwrap();
+        let a = attachment.studio_project_id().unwrap();
+        app.focused_mut().ja1 = Some(attachment);
+        app.focused_mut().install_ja1_view();
+        let path = root.path("take.wav");
+        let tab = app.focused().id;
+        fake_recording(&mut app, &path, false);
+
+        let attachment = app.focused_mut().ja1.as_mut().unwrap();
+        attachment
+            .apply(Action::SaveAs(root.path("b.kinewright")))
+            .unwrap();
+        assert_ne!(attachment.studio_project_id().unwrap(), a);
+        app.focused_mut().install_ja1_view();
+        assert_eq!(app.focused().id, tab);
+        app.stop_recording_and_import();
+
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !matches!(app.recording, Recorder::Idle) {
+            app.poll_recording(&ctx);
+            assert!(Instant::now() < deadline, "the take must finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(path.is_file());
+        assert!(
+            app.focused().ja1_job.is_none(),
+            "B must receive no recording import"
+        );
+        assert!(app.status.contains(path.to_str().unwrap()));
+    }
+
+    #[test]
+    fn astra_review_foreign_take_path_is_excluded() {
+        let root = kinewright_media::test_support::TempDirectory::new("foreign-take");
+        let last = last_recording_number(root.root()).unwrap();
+        let foreign = root.path("Recording 1.mp4");
+        std::fs::write(&foreign, b"foreign bytes").unwrap();
+        let (output, _log) = reserve_recording_after(root.root(), "mp4", last).unwrap();
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign bytes");
+        assert_ne!(
+            output, foreign,
+            "a take must never open the occupied media path"
+        );
+        assert_eq!(
+            output.metadata().unwrap().len(),
+            0,
+            "the recorder owns the new output before it spawns"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn astra_review_stop_keeps_the_slot_until_late_reaping() {
+        let root = kinewright_media::test_support::TempDirectory::new("late-reap");
+        let (mut app, _engine) = in1_harness(kinewright_core::Document::default());
+        let path = root.path("late.wav");
+        let pid = fake_recording(&mut app, &path, false);
+        let (observed, outstanding) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        app.stop_recording_with(move |child| {
+            let mut attempts = 0;
+            stop_child_with_wait(child, |child, _| {
+                attempts += 1;
+                if attempts <= 2 {
+                    return Ok(None);
+                }
+                observed.send(()).unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(2));
+                child.wait().map(Some)
+            })
+        });
+        let pending = outstanding.recv_timeout(Duration::from_secs(1)).is_ok();
+        let ctx = egui::Context::default();
+        app.poll_recording(&ctx);
+        app.record_dialog.devices = Some(CaptureDevices::default());
+        app.open_record_dialog();
+        let refused_start = !app.record_dialog.open;
+        let path_visible = app.status.contains(path.to_str().unwrap());
+        drop(release);
+        app.finish_recording_on_exit();
+        assert!(
+            pending && refused_start && path_visible,
+            "the app must keep the process and path until it can reap"
+        );
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
     }
 
     #[cfg(target_os = "linux")]
@@ -3908,7 +4102,7 @@ mod tests {
         assert!(with_mic.contains("-c:v libx264 -preset ultrafast -pix_fmt yuv420p"));
         assert!(with_mic.contains("-fps_mode cfr -r 30"));
         assert!(with_mic.contains("-c:a aac"));
-        assert!(with_mic.ends_with("-n out.mp4"));
+        assert!(with_mic.ends_with("-y out.mp4"));
 
         let silent = joined(&RecordingMode::Screen {
             microphone: None,
@@ -3938,7 +4132,7 @@ mod tests {
         assert!(with_mic.contains("-c:v libx264 -preset ultrafast -pix_fmt yuv420p"));
         assert!(with_mic.contains("-fps_mode cfr -r 30"));
         assert!(with_mic.contains("-c:a aac"));
-        assert!(with_mic.ends_with("-n out.mp4"));
+        assert!(with_mic.ends_with("-y out.mp4"));
 
         let silent = ffmpeg_record_args_linux(
             &RecordingMode::Screen {
