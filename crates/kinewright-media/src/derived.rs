@@ -429,7 +429,7 @@ impl DerivedAnalysisWorker {
             silence_cancellations,
             scene_cancellations,
             beat_cancellations,
-            hashes: ContentHashes,
+            hashes: ContentHashes::default(),
         }
     }
 

@@ -9,7 +9,51 @@ use kinewright_core::{MediaError, MediaSourceFingerprint, ProbeEvent, ProbeObser
 pub(crate) use kinewright_hash::Sha256;
 pub use kinewright_hash::{sha256_bytes, sha256_reader};
 
-fn open_regular_file(path: &Path) -> Result<(File, Metadata), MediaError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FileStamp {
+    pub(crate) length: u64,
+    identity: [u64; 2],
+    modified: [i64; 2],
+    changed: [i64; 2],
+}
+impl FileStamp {
+    pub(crate) fn supports_digest_reuse(&self) -> bool {
+        self.identity[1] != 0 && self.changed != [0, 0]
+    }
+
+    pub(crate) fn read(file: &File) -> std::io::Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::other("expected a regular file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Ok(Self {
+                length: metadata.len(),
+                identity: [metadata.dev(), metadata.ino()],
+                modified: [metadata.mtime(), metadata.mtime_nsec()],
+                changed: [metadata.ctime(), metadata.ctime_nsec()],
+            })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            let info = winapi_util::file::information(file)?;
+            let modified = i64::try_from(metadata.last_write_time())
+                .map_err(|_| std::io::Error::other("file modification time overflowed"))?;
+            Ok(Self {
+                length: metadata.len(),
+                identity: [info.volume_serial_number(), info.file_index()],
+                modified: [modified, 0],
+                changed: [crate::nemo::file_change_time(file)?, 0],
+            })
+        }
+    }
+}
+
+pub(crate) fn open_regular_file(path: &Path) -> Result<(File, Metadata), MediaError> {
     crate::locator::check()?;
     let path_metadata = fs::metadata(path).map_err(|error| {
         MediaError::Backend(format!(
@@ -45,7 +89,7 @@ fn metadata_changed(before: &Metadata, after: &Metadata) -> bool {
     before.len() != after.len() || before.modified().ok() != after.modified().ok()
 }
 
-fn hash_reader(file: &mut File, path: &Path) -> Result<String, MediaError> {
+pub(crate) fn hash_reader(file: &mut File, path: &Path) -> Result<String, MediaError> {
     sha256_reader(file)
         .map_err(|error| MediaError::Backend(format!("could not hash {}: {error}", path.display())))
 }

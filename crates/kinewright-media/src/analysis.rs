@@ -250,7 +250,7 @@ impl VisualAssetWorker {
         Self {
             root,
             in_flight,
-            hashes: ContentHashes,
+            hashes: ContentHashes::default(),
         }
     }
 

@@ -12,8 +12,6 @@ use crossbeam_channel::{Receiver, Sender};
 use kinewright_core::{ExportCancellation, MediaError};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::sha256::sha256_file;
-
 /// A cache keeps the application boundary, including across later reads/writes.
 #[derive(Clone)]
 pub(crate) struct CacheDirectory {
@@ -273,16 +271,46 @@ impl CancellationRegistry {
     }
 }
 
-/// Content hashes are deliberately recomputed for every request. File size
-/// and modification time are useful diagnostics but are not a source identity:
-/// a same-size replacement can preserve both values on some filesystems.
+/// Worker-local digests bound to the opened file and its native change time.
 #[derive(Default)]
-pub(crate) struct ContentHashes;
+pub(crate) struct ContentHashes {
+    entries: HashMap<MediaPath, (crate::sha256::FileStamp, String)>,
+}
 
 impl ContentHashes {
-    #[allow(clippy::unused_self)]
     pub(crate) fn get(&mut self, path: &Path) -> Result<String, MediaError> {
-        sha256_file(path)
+        let (mut file, _) = crate::sha256::open_regular_file(path)?;
+        let Some(before) = crate::sha256::FileStamp::read(&file)
+            .ok()
+            .filter(crate::sha256::FileStamp::supports_digest_reuse)
+        else {
+            // Some filesystems do not supply a native ID or change timestamp.
+            return crate::sha256::sha256_file(path);
+        };
+        let key = MediaPath::current(path);
+        if let Some((generation, digest)) = self.entries.get(&key)
+            && *generation == before
+        {
+            return Ok(digest.clone());
+        }
+        let digest = crate::sha256::hash_reader(&mut file, path)?;
+        if before
+            != crate::sha256::FileStamp::read(&file)
+                .map_err(|error| cache_error("inspect source generation", &error))?
+        {
+            return Err(MediaError::Backend(format!(
+                "media {} changed while hashing",
+                path.display()
+            )));
+        }
+        if self.entries.len() >= 4096
+            && !self.entries.contains_key(&key)
+            && let Some(evicted) = self.entries.keys().next().cloned()
+        {
+            self.entries.remove(&evicted);
+        }
+        self.entries.insert(key, (before, digest.clone()));
+        Ok(digest)
     }
 }
 
@@ -611,7 +639,7 @@ mod tests {
         let directory = TempDirectory::new("content-hash-stale");
         let path = directory.path("source.bin");
         fs::write(&path, b"first").unwrap();
-        let mut hashes = ContentHashes;
+        let mut hashes = ContentHashes::default();
         let first = hashes.get(&path).unwrap();
         assert_eq!(first, sha256_file(&path).unwrap());
 
@@ -627,7 +655,7 @@ mod tests {
         let path = directory.path("source.bin");
         fs::write(&path, b"first").unwrap();
         let original_modified = fs::metadata(&path).unwrap().modified().unwrap();
-        let mut hashes = ContentHashes;
+        let mut hashes = ContentHashes::default();
         let first = hashes.get(&path).unwrap();
 
         fs::write(&path, b"other").unwrap();
