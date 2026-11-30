@@ -457,11 +457,12 @@ fn replay(parsed: ParsedJournal) -> Inspection {
         branch: kinewright_project::bundle_records::BranchId::fresh().expect("OS randomness"),
         batch: kinewright_project::bundle_records::BatchId::fresh().expect("OS randomness"),
     };
+    let mut document = Arc::new(parsed.initial_document);
     let core = match Core::spawn(
         &pool,
         kinewright_project::operation_history::Role::Ordinary,
         origin,
-        parsed.initial_document.clone(),
+        Arc::clone(&document),
     ) {
         Ok(core) => core,
         Err(error) => {
@@ -472,7 +473,6 @@ fn replay(parsed: ParsedJournal) -> Inspection {
         }
     };
     let project_path = parsed.project_path;
-    let mut document = parsed.initial_document;
     let mut recovered_commands = 0;
     let mut damage = parsed.damage;
     for record in parsed.commands {
@@ -494,7 +494,7 @@ fn replay(parsed: ParsedJournal) -> Inspection {
                 journal_command: Some(actual),
                 ..
             } if actual == expected => {
-                document = (*doc).clone();
+                document = doc;
                 recovered_commands += 1;
             }
             Event::OpRejected { error, .. } => {
@@ -523,9 +523,10 @@ fn replay(parsed: ParsedJournal) -> Inspection {
             }
         }
     }
+    drop(core);
     Inspection::Recoverable(RecoveryReport {
         project_path,
-        document,
+        document: Arc::unwrap_or_clone(document),
 
         recovered_commands,
         damage,
