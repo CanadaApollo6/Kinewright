@@ -573,22 +573,9 @@ impl Recorder {
         authority: Option<kinewright_project::LockfileHandle>,
         directory: Option<kinewright_project::legacy_io::PinnedDirectory>,
     ) -> Result<Self, String> {
-        let events = core
-            .subscribe()
+        let (initial_document, commands) = core
+            .subscribe_journal(CORE_RESPONSE_TIMEOUT)
             .map_err(|error| format!("could not subscribe recovery recorder to Core: {error}"))?;
-        let initial_document = match events.recv_timeout(CORE_RESPONSE_TIMEOUT) {
-            Ok(Ok(Event::DocumentChanged {
-                doc,
-                journal_command: None,
-                ..
-            })) => (*doc).clone(),
-            Ok(_) => return Err("Core returned an unexpected initial recovery event".to_owned()),
-            Err(error) => {
-                return Err(format!(
-                    "timed out waiting for Core's initial recovery snapshot: {error}"
-                ));
-            }
-        };
         let writer = JournalWriter::create_owned(
             path,
             project_path,
@@ -601,7 +588,7 @@ impl Recorder {
         let (control, controls) = unbounded();
         let worker = thread::Builder::new()
             .name("kinewright-recovery".to_owned())
-            .spawn(move || recorder_loop(writer, &events, &controls, &runtime_error))
+            .spawn(move || recorder_loop(writer, &commands, &controls, &runtime_error))
             .map_err(|error| format!("could not start recovery recorder: {error}"))?;
         Ok(Self {
             identity,
@@ -650,7 +637,7 @@ impl Drop for Recorder {
 
 fn recorder_loop(
     mut writer: JournalWriter,
-    events: &Receiver<kinewright_project::operation_actor::Notification>,
+    commands: &Receiver<JournalCommand>,
     controls: &Receiver<RecorderControl>,
     runtime_error: &Mutex<Option<String>>,
 ) {
@@ -664,61 +651,50 @@ fn recorder_loop(
                 }
                 #[cfg(test)]
                 Ok(RecorderControl::Flush(acknowledge)) => {
-                    if !drain_events(events, &mut writer, runtime_error) {
+                    if !drain_commands(commands, &mut writer, runtime_error) {
                         let _ = acknowledge.send(());
                         break;
                     }
                     let _ = acknowledge.send(());
                 }
                 Ok(RecorderControl::Stop(acknowledge)) => {
-                    let _ = drain_events(events, &mut writer, runtime_error);
+                    let _ = drain_commands(commands, &mut writer, runtime_error);
                     let _ = acknowledge.send(());
                     break;
                 }
                 Err(_) => break,
             },
-            recv(events) -> event => match event {
-                Ok(Ok(event)) => {
-                    if !record_event(&mut writer, event, runtime_error) {
+            recv(commands) -> command => match command {
+                Ok(command) => {
+                    if !record_command(&mut writer, &command, runtime_error) {
                         break;
                     }
                 }
-                Ok(Err(_)) => {},
                 Err(_) => break,
             }
         }
     }
 }
 
-fn drain_events(
-    events: &Receiver<kinewright_project::operation_actor::Notification>,
+fn drain_commands(
+    commands: &Receiver<JournalCommand>,
     writer: &mut JournalWriter,
     runtime_error: &Mutex<Option<String>>,
 ) -> bool {
-    while let Ok(notification) = events.try_recv() {
-        let Ok(event) = notification else {
-            continue;
-        };
-        if !record_event(writer, event, runtime_error) {
+    while let Ok(command) = commands.try_recv() {
+        if !record_command(writer, &command, runtime_error) {
             return false;
         }
     }
     true
 }
 
-fn record_event(
+fn record_command(
     writer: &mut JournalWriter,
-    event: Event,
+    command: &JournalCommand,
     runtime_error: &Mutex<Option<String>>,
 ) -> bool {
-    let Event::DocumentChanged {
-        journal_command: Some(command),
-        ..
-    } = event
-    else {
-        return true;
-    };
-    if let Err(error) = writer.append(&command) {
+    if let Err(error) = writer.append(command) {
         *lock_unpoisoned(runtime_error) = Some(error);
         return false;
     }
@@ -2169,6 +2145,100 @@ mod tests {
         };
         assert_eq!(report.recovered_commands, commands.len());
         assert_eq!(report.document, execute(&Document::default(), &commands));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stalled_journal_preserves_edits_without_retaining_old_documents() {
+        use kinewright_core::undo::RoleBounds;
+
+        let directory = TestDirectory::new("stalled");
+        let core = Core::for_test_with_bounds(
+            Document::default(),
+            RoleBounds {
+                checkpoint_documents: 0,
+                ..RoleBounds::ORDINARY
+            },
+        )
+        .unwrap();
+        let runtime_error = Arc::new(Mutex::new(None));
+        let mut recorder = Recorder::start(
+            &core,
+            &directory.journal(),
+            None,
+            Arc::clone(&runtime_error),
+        )
+        .unwrap();
+        let (entered, at_append) = crossbeam_channel::bounded(1);
+        let (resume, release) = crossbeam_channel::bounded::<()>(0);
+        let (acknowledge, acknowledged) = crossbeam_channel::bounded(1);
+        let hook = Mutex::new(Some(release));
+        assert!(
+            recorder
+                .control
+                .send(RecorderControl::AppendHook(
+                    Arc::new(move || {
+                        if let Some(release) = lock_unpoisoned(&hook).take() {
+                            let _ = entered.send(());
+                            let _ = release.recv();
+                        }
+                    }),
+                    acknowledge,
+                ))
+                .is_ok()
+        );
+        acknowledged.recv().unwrap();
+
+        let commands = (1..=48)
+            .map(|id| {
+                JournalCommand::Do(Operation::AddMarker {
+                    marker: Marker {
+                        id: MarkerId(id),
+                        position: TimeCode(i64::try_from(id).unwrap()),
+                        label: format!("marker {id}"),
+                        color_token: 0,
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut revisions = Vec::new();
+        for (index, command) in commands.iter().enumerate() {
+            let Event::DocumentChanged { doc, .. } = core.request(command.clone().into()).unwrap()
+            else {
+                panic!("expected an accepted edit");
+            };
+            revisions.push(Arc::downgrade(&doc));
+            if index == 0 {
+                at_append.recv().unwrap();
+            }
+        }
+        let retained = revisions
+            .iter()
+            .filter(|doc| doc.strong_count() != 0)
+            .count();
+        drop(resume);
+        recorder.shutdown();
+
+        assert!(lock_unpoisoned(&runtime_error).is_none());
+        let parsed = parse_journal(&fs::read(directory.journal()).unwrap()).unwrap();
+        assert!(parsed.damage.is_none());
+        assert!(
+            parsed
+                .commands
+                .iter()
+                .map(|entry| &entry.command)
+                .eq(&commands)
+        );
+        let Inspection::Recoverable(report) = replay(parsed) else {
+            panic!("expected recorded Core events");
+        };
+        assert_eq!(report.recovered_commands, commands.len());
+        assert_eq!(report.document, execute(&Document::default(), &commands));
+        println!(
+            "stalled journal: {retained} live revisions for {} edits",
+            commands.len()
+        );
+        assert_eq!(retained, 1, "only Core's current revision should be alive");
     }
 
     #[test]

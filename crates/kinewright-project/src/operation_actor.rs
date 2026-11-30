@@ -24,6 +24,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::Duration,
 };
 
 #[path = "operation_actor_prepare.rs"]
@@ -257,6 +258,7 @@ enum Message {
         Sender<Result<(), Error>>,
     ),
     Subscribe(Sender<Notification>),
+    SubscribeJournal(Sender<Result<Arc<Document>, Error>>, Sender<JournalCommand>),
     Change(Sender<Result<ChangeId, Error>>),
     Branch(Sender<BranchId>),
     Identity(Sender<Result<SnapshotIdentity, Error>>),
@@ -479,6 +481,7 @@ impl Core {
                     owner,
                     attachment,
                     subscribers: vec![],
+                    journal_subscribers: vec![],
                     producer: None,
                     permit_generation: 0,
                 }
@@ -645,6 +648,22 @@ impl Core {
             .map_err(|_| Error::Disconnected)?;
         Ok(receiver)
     }
+    /// Take a baseline and subscribe to subsequent journal commands at the same actor cut.
+    /// A full queue backpressures the actor until the recorder consumes commands or disconnects.
+    pub fn subscribe_journal(
+        &self,
+        timeout: Duration,
+    ) -> Result<(Arc<Document>, Receiver<JournalCommand>), Error> {
+        let (baseline, initial) = bounded(1);
+        let (commands, receiver) = bounded(64);
+        self.sender
+            .send(Message::SubscribeJournal(baseline, commands))
+            .map_err(|_| Error::Disconnected)?;
+        let document = initial
+            .recv_timeout(timeout)
+            .map_err(|error| Error::System(error.to_string()))??;
+        Ok((document, receiver))
+    }
     pub fn attach<P: 'static>(&self, _proof: &P) -> Result<Attachment<P>, Error> {
         self.call(|reply| Message::Bind(TypeId::of::<P>(), reply))??;
         Ok(Attachment {
@@ -750,6 +769,7 @@ struct State {
     owner: Option<TypeId>,
     attachment: AttachmentState,
     subscribers: Vec<Sender<Notification>>,
+    journal_subscribers: Vec<Sender<JournalCommand>>,
     producer: Option<producer::BoundProducer>,
     permit_generation: u64,
 }
@@ -913,6 +933,15 @@ impl State {
                     if subscriber.send(initial).is_ok() {
                         self.subscribers.push(subscriber);
                     }
+                }
+                Message::SubscribeJournal(reply, subscriber) => {
+                    let baseline = self
+                        .history()
+                        .map(|history| Arc::clone(history.history().document()));
+                    if baseline.is_ok() {
+                        self.journal_subscribers.push(subscriber);
+                    }
+                    let _ = reply.send(baseline);
                 }
                 Message::Fork(role, reply) => {
                     let result = self
@@ -1149,6 +1178,7 @@ impl State {
                                 drop(self.producer.take());
                                 self.attachment = AttachmentState::Sealed;
                                 self.subscribers.clear();
+                                self.journal_subscribers.clear();
                                 Ok(())
                             })
                         };
@@ -1158,6 +1188,14 @@ impl State {
         }
     }
     fn broadcast(&mut self, event: &Notification) {
+        if let Ok(Event::DocumentChanged {
+            journal_command: Some(command),
+            ..
+        }) = event
+        {
+            self.journal_subscribers
+                .retain(|subscriber| subscriber.send(command.clone()).is_ok());
+        }
         self.subscribers
             .retain(|subscriber| subscriber.send(event.clone()).is_ok());
     }
