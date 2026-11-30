@@ -98,9 +98,10 @@ use crate::{
     },
     motion::{MotionPlanArgs, MotionPlanError},
     render::{
-        cuttable_timeline_silences, render_asset_scene_changes, render_asset_silences,
-        render_asset_transcript, render_clip_info, render_timeline_scene_changes,
-        render_timeline_silences, render_timeline_state, track_kind_name,
+        TranscriptCursor, cuttable_timeline_silences, render_asset_scene_changes,
+        render_asset_silences, render_asset_transcript, render_clip_info,
+        render_timeline_scene_changes, render_timeline_silences, render_timeline_state,
+        render_transcript_page, track_kind_name,
     },
     runtime::{
         CapabilityDescriptor, CapabilityKind, PreparedEditPlan, PreparedPlanId, PreparedPlanStore,
@@ -2214,11 +2215,11 @@ impl KinewrightMcp {
             }
             "get_transcript" => {
                 let args: TranscriptArgs = decode_args("get_transcript", arguments)?;
-                self.asset_transcript(args.asset_id)
+                self.asset_transcripts(&[args.asset_id], args.page)
             }
             "get_transcripts" => {
                 let args: TranscriptsArgs = decode_args("get_transcripts", arguments)?;
-                self.asset_transcripts(&args.asset_ids)
+                self.asset_transcripts(&args.asset_ids, args.page)
             }
             "get_timeline_transcript" => {
                 let args: dialogue_dispatch::TranscriptArgs =
@@ -8665,20 +8666,11 @@ impl KinewrightMcp {
         ))
     }
 
-    fn asset_transcript(&self, asset_id: AssetId) -> Result<CallToolResult, McpError> {
-        let document = self.document()?;
-        let Some(asset) = document.asset(asset_id) else {
-            return Ok(error_text(format!("asset {asset_id} does not exist")));
-        };
-        let mut status = self.analysis.transcript_status(asset);
-        if status == TranscriptStatus::NotRequested {
-            self.analysis.request_transcription(asset.clone());
-            status = self.analysis.transcript_status(asset);
-        }
-        Ok(success_text(render_asset_transcript(asset_id, &status)))
-    }
-
-    fn asset_transcripts(&self, asset_ids: &[AssetId]) -> Result<CallToolResult, McpError> {
+    fn asset_transcripts(
+        &self,
+        asset_ids: &[AssetId],
+        page: TranscriptPageArgs,
+    ) -> Result<CallToolResult, McpError> {
         if asset_ids.is_empty() || asset_ids.len() > 32 {
             return Ok(error_text("get_transcripts requires 1..=32 asset_ids"));
         }
@@ -8686,8 +8678,17 @@ impl KinewrightMcp {
         if unique.len() != asset_ids.len() {
             return Ok(error_text("get_transcripts asset_ids must be unique"));
         }
+        let range = page.source_range.map(|range| range.start..range.end);
+        if range
+            .as_ref()
+            .is_some_and(|range| range.start < TimeCode::ZERO || range.end <= range.start)
+        {
+            return Ok(error_text(
+                "source_range must be non-empty and non-negative",
+            ));
+        }
         let document = self.document()?;
-        let mut rendered = Vec::with_capacity(asset_ids.len());
+        let mut statuses = Vec::with_capacity(asset_ids.len());
         for asset_id in asset_ids {
             let Some(asset) = document.asset(*asset_id) else {
                 return Ok(error_text(format!("asset {asset_id} does not exist")));
@@ -8697,9 +8698,17 @@ impl KinewrightMcp {
                 self.analysis.request_transcription(asset.clone());
                 status = self.analysis.transcript_status(asset);
             }
-            rendered.push(render_asset_transcript(*asset_id, &status));
+            statuses.push((*asset_id, status));
         }
-        Ok(success_text(rendered.join("\n")))
+        Ok(
+            match render_transcript_page(&statuses, range.as_ref(), page.cursor) {
+                Ok((text, Some(next))) => {
+                    success_structured(text, serde_json::json!({ "next_cursor": next }))
+                }
+                Ok((text, None)) => success_text(text),
+                Err(error) => error_text(error),
+            },
+        )
     }
 
     fn asset_silences(
@@ -13653,6 +13662,16 @@ struct MediaSearchArgs {
 struct TranscriptArgs {
     /// Stable asset id shown by `get_timeline_state`.
     asset_id: AssetId,
+    #[serde(flatten)]
+    page: TranscriptPageArgs,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TranscriptPageArgs {
+    /// Optional half-open window in source frames. Includes words overlapping the window.
+    source_range: Option<TranscriptRangeArgs>,
+    /// Pass `next_cursor` from the previous reply with the same assets and source range.
+    cursor: Option<TranscriptCursor>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -14103,6 +14122,8 @@ struct TranscriptRangeArgs {
 struct TranscriptsArgs {
     /// Stable asset ids to inspect together, in response order. Maximum 32.
     asset_ids: Vec<AssetId>,
+    #[serde(flatten)]
+    page: TranscriptPageArgs,
 }
 
 /// The read-only inspector annotations, shared by the compact authority
@@ -14874,13 +14895,13 @@ fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "get_transcript",
-            "Return one asset's transcript in source frames and seconds, or its background transcription status. Word spans are approximate decoder alignments; ends are not measured speech boundaries.",
+            "Read an asset's timed transcript or transcription status. Optional source_range limits words to a half-open source-frame window. The reply shows the asset's total word count and up to 24 KiB of timing lines. Pass next_cursor with the same arguments to continue. Word spans are approximate decoder alignments; ends are not measured speech boundaries.",
             schema_object::<TranscriptArgs>(),
         )
         .with_annotations(read_only()),
         Tool::new(
             "get_transcripts",
-            "Return transcripts for up to 32 assets in one ordered response. Word spans use source frames but are approximate decoder alignments; ends are not measured speech boundaries.",
+            "Read transcripts or transcription status for up to 32 assets in order. Optional source_range is applied in each asset's source frames. The reply shows total word counts and shares 24 KiB of timing lines across all assets. Pass next_cursor with the same assets and range to continue. Word spans are approximate decoder alignments; ends are not measured speech boundaries.",
             schema_object::<TranscriptsArgs>(),
         )
         .with_annotations(read_only()),
@@ -30161,15 +30182,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (1_985_683, 5_660),
+            (1_988_240, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 1_829_592,
+            registry_metrics.input_schema_bytes, 1_831_790,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 130_499,
+            registry_metrics.description_bytes, 130_858,
             "registry={registry_metrics:?}"
         );
         assert_eq!(

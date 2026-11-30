@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
+    ops::Range,
     sync::Arc,
 };
 
@@ -638,26 +639,116 @@ pub fn render_asset_transcript(asset: AssetId, status: &TranscriptStatus) -> Str
             format!("asset {asset} transcript status=failed error={error:?}")
         }
         TranscriptStatus::Ready(transcript) => {
-            let mut output = format!(
-                "asset {asset} transcript fps={}/{} words={} word_timing=approximate_transcript_intervals (ends are not measured speech boundaries)\n",
-                transcript.source_fps.numerator(),
-                transcript.source_fps.denominator(),
-                transcript.words.len()
-            );
+            let mut output = transcript_header(asset, transcript);
             for word in &transcript.words {
-                let _ = writeln!(
-                    output,
-                    "{}..{}{} {:?}",
-                    frame_and_seconds(word.source_start, transcript.source_fps),
-                    frame_and_seconds(word.source_end, transcript.source_fps),
-                    render_speaker(word.speaker.as_deref()),
-                    word.text
-                );
+                write_transcript_word(&mut output, word, transcript.source_fps);
             }
             output.pop();
             output
         }
     }
+}
+
+fn transcript_header(asset: AssetId, transcript: &AssetTranscript) -> String {
+    format!(
+        "asset {asset} transcript fps={}/{} words={} word_timing=approximate_transcript_intervals (ends are not measured speech boundaries)\n",
+        transcript.source_fps.numerator(),
+        transcript.source_fps.denominator(),
+        transcript.words.len()
+    )
+}
+
+fn write_transcript_word(
+    output: &mut String,
+    word: &kinewright_core::TranscriptWord,
+    fps: Rational,
+) {
+    let _ = writeln!(
+        output,
+        "{}..{}{} {:?}",
+        frame_and_seconds(word.source_start, fps),
+        frame_and_seconds(word.source_end, fps),
+        render_speaker(word.speaker.as_deref()),
+        word.text
+    );
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
+pub(crate) struct TranscriptCursor {
+    /// Asset whose next word could not fit.
+    asset_id: AssetId,
+    /// Zero-based index in that asset's full transcript.
+    word_offset: usize,
+}
+
+pub(crate) const TRANSCRIPT_WORD_BYTES: usize = 24 * 1024;
+
+pub(crate) fn render_transcript_page(
+    statuses: &[(AssetId, TranscriptStatus)],
+    range: Option<&Range<TimeCode>>,
+    cursor: Option<TranscriptCursor>,
+) -> Result<(String, Option<TranscriptCursor>), &'static str> {
+    let (start_asset, start_word) = if let Some(cursor) = cursor {
+        let Some(index) = statuses.iter().position(|(asset, status)| {
+            *asset == cursor.asset_id
+                && matches!(status, TranscriptStatus::Ready(t) if cursor.word_offset < t.words.len())
+        }) else {
+            return Err("Transcript cursor does not identify a ready word in these assets");
+        };
+        (index, cursor.word_offset)
+    } else {
+        (0, 0)
+    };
+    let mut output = String::new();
+    let mut line = String::new();
+    let mut remaining = TRANSCRIPT_WORD_BYTES;
+    let mut next = None;
+    for (index, (asset, status)) in statuses.iter().enumerate() {
+        let TranscriptStatus::Ready(transcript) = status else {
+            let status = render_asset_transcript(*asset, status);
+            output.push_str(&status[..status.floor_char_boundary(256)]);
+            if status.len() > 256 {
+                output.push('…');
+            }
+            output.push('\n');
+            continue;
+        };
+        output.push_str(&transcript_header(*asset, transcript));
+        if index < start_asset || next.is_some() {
+            continue;
+        }
+        let offset = if index == start_asset { start_word } else { 0 };
+        for (word_offset, word) in transcript.words.iter().enumerate().skip(offset) {
+            if range.is_some_and(|r| word.source_start >= r.end || word.source_end <= r.start) {
+                continue;
+            }
+            line.clear();
+            write_transcript_word(&mut line, word, transcript.source_fps);
+            if line.len() > remaining {
+                if remaining == TRANSCRIPT_WORD_BYTES {
+                    return Err("One timed word exceeds the transcript reply budget");
+                }
+                next = Some(TranscriptCursor {
+                    asset_id: *asset,
+                    word_offset,
+                });
+                break;
+            }
+            output.push_str(&line);
+            remaining -= line.len();
+        }
+    }
+    if let Some(next) = next {
+        let _ = writeln!(
+            output,
+            "Continue with cursor={{\"asset_id\":{},\"word_offset\":{}}} and the same assets and range.",
+            next.asset_id.0, next.word_offset
+        );
+    }
+    output.pop();
+    Ok((output, next))
 }
 
 fn render_catalog(output: &mut String, document: &Document) {
@@ -1180,6 +1271,61 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn transcript_pages_share_the_budget_and_return_each_overlapping_word_once() {
+        let fps = Rational::new(30, 1).unwrap();
+        let statuses = [AssetId(7), AssetId(4)].map(|asset| {
+            let words = (0..420)
+                .map(|index| kinewright_core::TranscriptWord {
+                    text: format!("asset {asset} word {index}"),
+                    source_start: TimeCode(index * 2),
+                    source_end: TimeCode(index * 2 + 3),
+                    speaker: Some("Speaker from the recorded conversation".to_owned()),
+                })
+                .collect();
+            let value = TranscriptStatus::Ready(Arc::new(AssetTranscript {
+                asset,
+                content_sha256: "0".repeat(64),
+                source_fps: fps,
+                words,
+            }));
+            (asset, value)
+        });
+        let mut expected = Vec::new();
+        for (asset, status) in &statuses {
+            expected.extend(
+                render_asset_transcript(*asset, status)
+                    .lines()
+                    .skip(1 + 1)
+                    .take(400)
+                    .map(str::to_owned),
+            );
+        }
+
+        // Word 1 overlaps the left edge. Word 401 starts at the right edge.
+        let range = TimeCode(3)..TimeCode(802);
+        let mut cursor = None;
+        let mut actual = Vec::new();
+        for _ in 0..8 {
+            let (text, next) = render_transcript_page(&statuses, Some(&range), cursor).unwrap();
+            assert_eq!(text.matches("words=420").count(), 2);
+            let timing = text
+                .lines()
+                .filter(|line| line.as_bytes().first().is_some_and(u8::is_ascii_digit))
+                .collect::<Vec<_>>();
+            assert!(
+                timing.iter().map(|line| line.len() + 1).sum::<usize>() <= TRANSCRIPT_WORD_BYTES
+            );
+            actual.extend(timing.into_iter().map(str::to_owned));
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(cursor.is_none());
+        assert_eq!(actual, expected);
+    }
 
     fn fixture() -> Document {
         Document {
