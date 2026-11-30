@@ -51,6 +51,21 @@ impl BiquadCoefficients {
         a2: 0.0,
     };
 
+    /// Frames for the slowest pole to decay through 32 natural time constants.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub(crate) fn settle_frames(self) -> usize {
+        let discriminant = self.a1 * self.a1 - 4.0 * self.a2;
+        let radius = if discriminant < 0.0 {
+            self.a2.sqrt()
+        } else {
+            self.a1.abs().midpoint(discriminant.sqrt())
+        };
+        if radius >= 1.0 {
+            return usize::MAX;
+        }
+        (-32.0 / radius.ln()).ceil() as usize
+    }
+
     fn normalized(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Self {
         Self {
             b0: b0 / a0,
