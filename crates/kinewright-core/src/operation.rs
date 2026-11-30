@@ -614,31 +614,48 @@ fn apply_batch_unpublished(
         Vec::new()
     };
     for (index, operation) in operations.iter().enumerate() {
-        let before = capture_identities.then(|| clip_identities(candidate, None).0);
-        let split_parent =
-            if let (true, Operation::SplitClip { clip, .. }) = (capture_identities, operation) {
-                candidate.clip(*clip).cloned()
-            } else {
-                None
-            };
-        // The batch already owns an unpublished candidate. Reuse it instead
-        // of cloning the entire document inside Operation::apply for each
-        // step. Validate every intermediate result so a later operation can
-        // never repair an invalid earlier step. On failure the caller drops
-        // the candidate, so its own document stays untouched.
-        let result = apply_unchecked(operation, candidate)
-            .and_then(|()| candidate.recompute_duration())
-            .and_then(|()| validate_document(candidate));
-        result.map_err(|error| BatchError::OperationFailed {
-            op_number: index + 1,
-            error,
-        })?;
-        if let Some(before) = before {
-            let effect = identity_effect(&before, candidate, split_parent);
+        if let Some(effect) = apply_validated_step(candidate, operation, capture_identities)
+            .map_err(|error| BatchError::OperationFailed {
+                op_number: index + 1,
+                error,
+            })?
+        {
             effects.push(effect);
         }
     }
     Ok(effects)
+}
+
+/// Apply one step to a validated, unpublished candidate. The caller discards
+/// the candidate on error. Every successful step preserves validation.
+pub(crate) fn apply_validated_step(
+    candidate: &mut Document,
+    operation: &Operation,
+    capture_identities: bool,
+) -> Result<Option<crate::OperationIdentityEffect>, OpError> {
+    // These operations only write markers. Their handlers enforce marker
+    // validity, uniqueness and ordering, and duration depends only on clips.
+    if matches!(
+        operation,
+        Operation::AddMarker { .. }
+            | Operation::RemoveMarker { .. }
+            | Operation::MoveMarker { .. }
+            | Operation::SetMarkerParam { .. }
+    ) {
+        apply_unchecked(operation, candidate)?;
+        return Ok(capture_identities.then(crate::OperationIdentityEffect::default));
+    }
+    let before = capture_identities.then(|| clip_identities(candidate, None).0);
+    let split_parent =
+        if let (true, Operation::SplitClip { clip, .. }) = (capture_identities, operation) {
+            candidate.clip(*clip).cloned()
+        } else {
+            None
+        };
+    apply_unchecked(operation, candidate)?;
+    candidate.recompute_duration()?;
+    validate_document(candidate)?;
+    Ok(before.map(|before| identity_effect(&before, candidate, split_parent)))
 }
 
 type ClipIdentities = std::collections::BTreeMap<ClipId, std::mem::Discriminant<ClipContent>>;
