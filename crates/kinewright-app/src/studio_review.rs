@@ -74,17 +74,66 @@ impl<'a> ReviewView<'a> {
 #[derive(Default)]
 pub(crate) struct OutputReview {
     status: Option<ReviewStatus>,
-    annotation_version: Option<SnapshotKey>,
-    sourced_elements: String,
-    text_cards: String,
-    intended_pauses: String,
-    annotation_error: Option<String>,
+    annotations: Option<AnnotationDraft>,
     /// The last save status the host reported, for `save_project`.
     save_status: Option<SealedSaveStatus>,
     /// Why the last save or stop was refused, in the host's words.
     save_notice: Option<String>,
     /// The project the save line belongs to.
     save_project: Option<kinewright_project::bundle_records::ProjectId>,
+}
+
+struct AnnotationDraft {
+    version: SnapshotKey,
+    sourced_elements: String,
+    text_cards: String,
+    intended_pauses: String,
+    error: Option<String>,
+}
+
+impl AnnotationDraft {
+    fn load(version: &SnapshotKey, saved: Option<&ReviewAnnotationFields>) -> Self {
+        Self {
+            version: version.clone(),
+            sourced_elements: json_array(saved.map(|saved| &saved.sourced_elements)),
+            text_cards: json_array(saved.map(|saved| &saved.text_cards)),
+            intended_pauses: json_array(saved.map(|saved| &saved.intended_pauses)),
+            error: None,
+        }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui) -> Option<ReviewControl> {
+        ui.label("Sourced clip IDs, as a JSON array");
+        ui.text_edit_singleline(&mut self.sourced_elements);
+        ui.label("Card clip IDs, as a JSON array");
+        ui.text_edit_singleline(&mut self.text_cards);
+        ui.label("Intended holds in project frames, e.g. [{\"start\":24,\"end\":48}]");
+        ui.text_edit_singleline(&mut self.intended_pauses);
+        if ui.button("Save annotations for this version").clicked() {
+            match self.fields() {
+                Ok(fields) => {
+                    self.error = None;
+                    return Some(ReviewControl::Annotate {
+                        snapshot: self.version.clone(),
+                        fields,
+                    });
+                }
+                Err(error) => self.error = Some(error.to_string()),
+            }
+        }
+        if let Some(error) = &self.error {
+            ui.label(error);
+        }
+        None
+    }
+
+    fn fields(&self) -> Result<ReviewAnnotationFields, serde_json::Error> {
+        Ok(ReviewAnnotationFields {
+            sourced_elements: serde_json::from_str(&self.sourced_elements)?,
+            text_cards: serde_json::from_str(&self.text_cards)?,
+            intended_pauses: serde_json::from_str(&self.intended_pauses)?,
+        })
+    }
 }
 
 impl OutputReview {
@@ -190,36 +239,25 @@ impl OutputReview {
             {
                 control = Some(ReviewControl::QueueDefault(version.clone()));
             }
-            // Saved fields load once the selected version's details arrive.
-            if view.current && self.annotation_version.as_ref() != Some(version) {
-                self.annotation_version = Some(version.clone());
-                let saved = view.saved;
-                self.sourced_elements = json_array(saved.map(|saved| &saved.sourced_elements));
-                self.text_cards = json_array(saved.map(|saved| &saved.text_cards));
-                self.intended_pauses = json_array(saved.map(|saved| &saved.intended_pauses));
-                self.annotation_error = None;
+            if view.current
+                && self
+                    .annotations
+                    .as_ref()
+                    .is_none_or(|draft| draft.version != *version)
+            {
+                self.annotations = Some(AnnotationDraft::load(version, view.saved));
             }
             ui.collapsing("Review annotations", |ui| {
-                ui.label("Sourced clip IDs, as a JSON array");
-                ui.text_edit_singleline(&mut self.sourced_elements);
-                ui.label("Card clip IDs, as a JSON array");
-                ui.text_edit_singleline(&mut self.text_cards);
-                ui.label("Intended holds in project frames, e.g. [{\"start\":24,\"end\":48}]");
-                ui.text_edit_singleline(&mut self.intended_pauses);
-                if ui.button("Save annotations for this version").clicked() {
-                    match self.annotation_fields() {
-                        Ok(fields) => {
-                            self.annotation_error = None;
-                            control = Some(ReviewControl::Annotate {
-                                snapshot: version.clone(),
-                                fields,
-                            });
-                        }
-                        Err(error) => self.annotation_error = Some(error.to_string()),
-                    }
+                if !view.current {
+                    ui.label("Annotations are unavailable for this version.");
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new("Save annotations for this version"),
+                    );
+                    return;
                 }
-                if let Some(error) = &self.annotation_error {
-                    ui.label(error);
+                if let Some(action) = self.annotations.as_mut().and_then(|draft| draft.show(ui)) {
+                    control = Some(action);
                 }
             });
         }
@@ -262,14 +300,6 @@ impl OutputReview {
             self.save_notice = None;
         }
         control
-    }
-
-    fn annotation_fields(&self) -> Result<ReviewAnnotationFields, serde_json::Error> {
-        Ok(ReviewAnnotationFields {
-            sourced_elements: serde_json::from_str(&self.sourced_elements)?,
-            text_cards: serde_json::from_str(&self.text_cards)?,
-            intended_pauses: serde_json::from_str(&self.intended_pauses)?,
-        })
     }
 }
 
@@ -347,6 +377,87 @@ mod tests {
                 record_kind: RecordKind::InputManifest,
             },
         }
+    }
+
+    #[test]
+    fn astra_annotations_save_requires_selected_version_details() {
+        fn click_events(at: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        }
+
+        fn label_position(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape
+                    && text.galley.job.text == label
+                {
+                    return text.pos + text.galley.rect.center().to_vec2();
+                }
+            }
+            panic!("Missing UI label {label}");
+        }
+
+        let a = key();
+        let mut b = key();
+        b.project = a.project.clone();
+        let details = crate::ja1_attachment::EditorialDetails {
+            project: a.project.clone(),
+            version: Some(a.clone()),
+            audit: None,
+            proposal: None,
+            annotations: Some(ReviewAnnotationFields {
+                sourced_elements: vec![kinewright_core::ClipId(7)],
+                ..Default::default()
+            }),
+            receipt: None,
+        };
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let mut review = OutputReview::default();
+        let mut frame = |version: &SnapshotKey, events| {
+            let mut action = None;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| action = review.show(ui, Some(&details), Some(version), None),
+            );
+            (action, output)
+        };
+        let (_, output) = frame(&a, vec![]);
+        let header = label_position(&output, "Review annotations");
+        frame(&a, click_events(header, true));
+        frame(&a, click_events(header, false));
+        let (_, output) = frame(&a, vec![]);
+        let save = label_position(&output, "Save annotations for this version");
+        frame(&a, click_events(save, true));
+        let (Some(Action::StudioReview(saved)), _) = frame(&a, click_events(save, false)) else {
+            panic!("A's loaded annotations must be savable");
+        };
+        assert!(
+            matches!(saved.control, ReviewControl::Annotate { snapshot, fields }
+            if snapshot == a && fields.sourced_elements == [kinewright_core::ClipId(7)])
+        );
+
+        let (_, output) = frame(&b, vec![]);
+        let save = label_position(&output, "Save annotations for this version");
+        frame(&b, click_events(save, true));
+        assert!(
+            frame(&b, click_events(save, false)).0.is_none(),
+            "failed details for B must not send A's clip IDs as B's annotations"
+        );
     }
 
     #[test]
