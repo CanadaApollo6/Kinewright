@@ -789,6 +789,7 @@ enum PendingAction {
 }
 
 const KEPT_RECORDING_EXTENSION: &str = "quit-kept";
+const KEPT_RECORDING_DISPLAY_LIMIT: usize = 32;
 
 struct KeptRecording {
     path: PathBuf,
@@ -843,6 +844,7 @@ pub(crate) struct Recovery {
     recorder: Option<Recorder>,
     pending: Vec<PendingJournal>,
     kept_recordings: Vec<KeptRecording>,
+    additional_kept_recordings: usize,
     pending_page: usize,
     runtime_error: Arc<Mutex<Option<String>>>,
     #[cfg(test)]
@@ -891,6 +893,7 @@ impl Recovery {
             recorder: None,
             pending: vec![],
             kept_recordings: vec![],
+            additional_kept_recordings: 0,
             pending_page: 0,
             runtime_error: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -983,6 +986,7 @@ impl Recovery {
             recorder: None,
             pending,
             kept_recordings: vec![],
+            additional_kept_recordings: 0,
             pending_page: 0,
             runtime_error,
             #[cfg(test)]
@@ -1166,12 +1170,23 @@ impl Recovery {
         } else {
             "Recover unsaved work?"
         };
-        if (!self.pending.is_empty() || !self.kept_recordings.is_empty())
+        if (!self.pending.is_empty()
+            || !self.kept_recordings.is_empty()
+            || self.additional_kept_recordings > 0)
             && let Some(window) = egui::Window::new(title)
                 .collapsible(false)
                 .resizable(false)
                 .vscroll(true)
                 .show(ctx, |ui| {
+                    match self.additional_kept_recordings {
+                        0 => {}
+                        1 => {
+                            ui.label("1 more kept recording");
+                        }
+                        count => {
+                            ui.label(format!("{count} more kept recordings"));
+                        }
+                    }
                     for (index, recording) in self.kept_recordings.iter().enumerate() {
                         ui.label(format!("Recording kept at {}", recording.path.display()));
                         if ui
@@ -1225,7 +1240,13 @@ impl Recovery {
                             }
                         }
                         _ => {
-                            self.kept_recordings.remove(index);
+                            let removed = self.kept_recordings.remove(index);
+                            if self.additional_kept_recordings > 0
+                                && let Some(recordings) =
+                                    removed.path.parent().and_then(Path::parent)
+                            {
+                                self.scan_quit_recordings(recordings);
+                            }
                         }
                     }
                 }
@@ -1479,18 +1500,24 @@ impl Recovery {
     pub(crate) fn move_pending_to(&mut self, target: &mut Self) {
         target.pending.append(&mut self.pending);
         target.kept_recordings.append(&mut self.kept_recordings);
+        target.additional_kept_recordings += std::mem::take(&mut self.additional_kept_recordings);
     }
 
     pub(crate) fn load_quit_recordings(&mut self, data_dir: &Path) {
+        self.scan_quit_recordings(&data_dir.join("recordings"));
+    }
+
+    fn scan_quit_recordings(&mut self, recordings: &Path) {
         use kinewright_project::legacy_io::PinnedDirectory;
 
-        let recordings = data_dir.join("recordings");
-        let Ok(root) = PinnedDirectory::open(&recordings) else {
+        let Ok(root) = PinnedDirectory::open(recordings) else {
             return;
         };
         let Ok(projects) = fs::read_dir(root.io_path()) else {
             return;
         };
+        self.kept_recordings.clear();
+        self.additional_kept_recordings = 0;
         for project in projects.flatten() {
             let Ok(directory) = PinnedDirectory::open(&project.path()) else {
                 continue;
@@ -1515,13 +1542,14 @@ impl Recovery {
                         .symlink_metadata()
                         .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
                 {
-                    self.kept_recordings.push(KeptRecording {
-                        path: recordings.join(project.file_name()).join(name),
-                        directory: directory.clone(),
-                    });
-                }
-                if self.kept_recordings.len() >= 32 {
-                    return;
+                    if self.kept_recordings.len() < KEPT_RECORDING_DISPLAY_LIMIT {
+                        self.kept_recordings.push(KeptRecording {
+                            path: recordings.join(project.file_name()).join(name),
+                            directory: directory.clone(),
+                        });
+                    } else {
+                        self.additional_kept_recordings += 1;
+                    }
                 }
             }
         }
@@ -2648,6 +2676,24 @@ mod tests {
             .unwrap_or_else(|| panic!("missing painted label {label:?}"))
     }
 
+    #[test]
+    fn astra_review2_startup_counts_kept_recordings_past_the_display_limit() {
+        let root = kinewright_media::test_support::TempDirectory::new("quit-recording-overflow");
+        let directory = root.path("recordings").join("Project 1");
+        fs::create_dir_all(&directory).unwrap();
+        for index in 1..=35 {
+            let take = directory.join(format!("Recording {index}.wav"));
+            fs::write(&take, [1]).unwrap();
+            remember_quit_recording(&take).unwrap();
+        }
+        let mut recovery = Recovery::read_only();
+        recovery.load_quit_recordings(root.root());
+        let ctx = egui::Context::default();
+        let _ = recovery_frame(&ctx, &mut recovery, vec![]);
+        let output = recovery_frame(&ctx, &mut recovery, vec![]);
+        painted_label_center(&output, "3 more kept recordings");
+    }
+
     struct JournalPause {
         entered: Receiver<()>,
         release: Sender<()>,
@@ -3107,6 +3153,7 @@ mod tests {
             recorder: None,
             pending: Vec::new(),
             kept_recordings: vec![],
+            additional_kept_recordings: 0,
             pending_page: 0,
             runtime_error: Arc::new(Mutex::new(None)),
             #[cfg(test)]

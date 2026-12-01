@@ -18,7 +18,7 @@ use std::{
 };
 
 use eframe::egui;
-use kinewright_core::{IncidentSubject, LabelIncident};
+use kinewright_core::{AssetId, IncidentSubject, LabelIncident};
 
 use crate::{
     app::KinewrightApp,
@@ -112,6 +112,12 @@ pub(crate) enum Recorder {
 pub(crate) struct RecordingOwner {
     session: u64,
     project: RecordingProject,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum PendingRecordingImport {
+    Unimported,
+    AwaitingAsset { session: u64, asset: AssetId },
 }
 
 enum RecordingProject {
@@ -1271,6 +1277,8 @@ impl KinewrightApp {
             return;
         }
         let location = path.display().to_string();
+        self.recording_imports
+            .insert(path.clone(), PendingRecordingImport::Unimported);
         let media = self.projects[index].analysis();
         let result_tx = self.probe_tx.clone();
         let ctx = ctx.clone();
@@ -1357,18 +1365,17 @@ impl KinewrightApp {
     }
 
     pub(crate) fn finish_recording_on_exit(&mut self) {
+        for path in std::mem::take(&mut self.recording_imports).into_keys() {
+            if remember_recording_on_exit(&path) {
+                eprintln!("Recording kept at {}", path.display());
+            }
+        }
         let (path, result) = match std::mem::take(&mut self.recording) {
             Recorder::Idle => return,
             Recorder::Capturing { active, .. } => (active.path, stop_child(active.child)),
             Recorder::Finalizing { path, worker, .. } => (path, join_finalizer(worker)),
         };
-        let wrote_file = recording_has_bytes(&path);
-        if wrote_file && let Err(error) = crate::recovery::remember_quit_recording(&path) {
-            eprintln!(
-                "Could not remember recording at {}: {error}",
-                path.display()
-            );
-        }
+        let wrote_file = remember_recording_on_exit(&path);
         match result {
             Ok(Some(status)) if status.success() && wrote_file => {
                 eprintln!("Recording kept at {}", path.display());
@@ -1429,6 +1436,17 @@ impl KinewrightApp {
 fn recording_has_bytes(path: &Path) -> bool {
     path.symlink_metadata()
         .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+}
+
+fn remember_recording_on_exit(path: &Path) -> bool {
+    let wrote_file = recording_has_bytes(path);
+    if wrote_file && let Err(error) = crate::recovery::remember_quit_recording(path) {
+        eprintln!(
+            "Could not remember recording at {}: {error}",
+            path.display()
+        );
+    }
+    wrote_file
 }
 
 #[cfg(windows)]
@@ -3920,6 +3938,48 @@ mod tests {
             "take landed in session {recipient}, owner is {owner}"
         );
         assert_eq!(app.focused().id, other);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn astra_review2_quit_remembers_a_take_awaiting_import() {
+        let (mut app, _engine) = in1_harness(kinewright_core::Document::default());
+        let directory = app.data_dir.join("recordings").join("Project 1");
+        std::fs::create_dir_all(&directory).unwrap();
+        let ctx = egui::Context::default();
+        let imported = directory.join("Recording 1.wav");
+        fake_recording(&mut app, &imported, false);
+        app.stop_recording_and_import();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !app
+            .focused()
+            .document
+            .media_pool
+            .iter()
+            .any(|asset| asset.path == imported)
+        {
+            app.poll_background(&ctx);
+            assert!(Instant::now() < deadline, "recording import must finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let pending = directory.join("Recording 2.wav");
+        fake_recording(&mut app, &pending, false);
+        app.stop_recording_and_import();
+        let importing = format!("Importing {}…", pending.display());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.status != importing {
+            // Dispatch the probe without consuming its reply or importing the take.
+            app.poll_recording(&ctx);
+            assert!(Instant::now() < deadline, "the probe must be dispatched");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        eframe::App::on_exit(&mut app);
+        assert!(
+            pending.with_added_extension("quit-kept").is_file(),
+            "the finished take must be discoverable at the next startup"
+        );
+        assert!(!imported.with_added_extension("quit-kept").exists());
     }
 
     #[cfg(target_os = "linux")]

@@ -1,7 +1,7 @@
 #[cfg(test)]
 use kinewright_core::PROJECT_FORMAT_VERSION;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -546,6 +546,7 @@ pub(crate) struct KinewrightApp {
     pub(crate) incidents_open: bool,
     screenshot: crate::screenshot::ScreenshotCapture,
     pub(crate) recording: crate::recording::Recorder,
+    pub(crate) recording_imports: BTreeMap<PathBuf, crate::recording::PendingRecordingImport>,
     pub(crate) record_dialog: crate::recording::RecordDialog,
     /// Monotonic identity for one live control gesture (a slider drag).
     ///
@@ -816,6 +817,7 @@ impl KinewrightApp {
             incidents_open: false,
             screenshot: crate::screenshot::ScreenshotCapture::from_environment(),
             recording: crate::recording::Recorder::Idle,
+            recording_imports: BTreeMap::new(),
             record_dialog: crate::recording::RecordDialog::default(),
             edit_gesture: 0,
             look_ab_hold: None,
@@ -3760,10 +3762,11 @@ impl KinewrightApp {
             }
             match result {
                 Ok(asset) => {
+                    let asset_id = asset.id;
                     self.status = format!("Importing {}…", path.display());
                     self.projects[project_index]
                         .pending_timeline_adds
-                        .push(asset.id);
+                        .push(asset_id);
                     if let Err(error) = self.projects[project_index]
                         .send_manual_command(Command::Do(Operation::AddAsset { asset }))
                     {
@@ -3773,6 +3776,13 @@ impl KinewrightApp {
                             IncidentSubject::Project,
                             "Core actor stopped while importing media",
                         );
+                    } else if let ImportSource::Recording(_) = source
+                        && let Some(recording) = self.recording_imports.get_mut(&path)
+                    {
+                        *recording = crate::recording::PendingRecordingImport::AwaitingAsset {
+                            session: session_id,
+                            asset: asset_id,
+                        };
                     }
                 }
                 // Appendix B row 22: the import failed, so no asset exists to
@@ -3940,6 +3950,13 @@ impl KinewrightApp {
                         }
                     }
                     if let Some(Operation::AddAsset { asset }) = &last_op {
+                        self.recording_imports.retain(|_, recording| {
+                            *recording
+                                != crate::recording::PendingRecordingImport::AwaitingAsset {
+                                    session: session_id,
+                                    asset: asset.id,
+                                }
+                        });
                         self.projects[project_index].cue_source_asset(asset.id);
                         if let Some(index) = self.projects[project_index]
                             .pending_timeline_adds
@@ -7289,6 +7306,7 @@ pub(crate) mod in1_tests {
             incidents_open: false,
             screenshot: crate::screenshot::ScreenshotCapture::from_environment(),
             recording: crate::recording::Recorder::Idle,
+            recording_imports: BTreeMap::new(),
             record_dialog: crate::recording::RecordDialog::default(),
             edit_gesture: 0,
             look_ab_hold: None,
@@ -12606,6 +12624,7 @@ mod in2b_tests {
             incidents_open: false,
             screenshot: crate::screenshot::ScreenshotCapture::from_environment(),
             recording: crate::recording::Recorder::Idle,
+            recording_imports: BTreeMap::new(),
             record_dialog: crate::recording::RecordDialog::default(),
             edit_gesture: 0,
             look_ab_hold: None,
