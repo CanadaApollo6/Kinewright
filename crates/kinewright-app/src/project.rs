@@ -1001,7 +1001,11 @@ impl ProjectSession {
     }
 
     /// Waits retain both journal and sidecar authority until their IO has completed.
-    pub(crate) fn finish_close(&mut self, prepared: ClosePreparation) -> bool {
+    pub(crate) fn finish_close(
+        &mut self,
+        prepared: ClosePreparation,
+        discarded_revision: Option<TimelineRevision>,
+    ) -> bool {
         if prepared == ClosePreparation::WaitingForContinuation {
             return false;
         }
@@ -1026,31 +1030,31 @@ impl ProjectSession {
         // the very next frame. Retire before acknowledging Close, after the
         // journal and incident flushes, so those handles cannot hold the room.
         if self.ja1.is_none() && prepared == ClosePreparation::Ready {
-            struct ClosedProject;
             return (|| -> Result<bool, kinewright_project::operation_actor::Error> {
                 if matches!(
                     self.core.change_id(),
                     Err(kinewright_project::operation_actor::Error::Retired)
                 ) {
-                    if !self.recovery.close() {
+                    if !self.recovery.close_legacy(false) {
                         return Ok(false);
                     }
                     self.sidecar.authority = None;
                     return Ok(true);
                 }
-                let attachment = self.core.attach(&ClosedProject)?;
-                let cut = attachment.freeze(&ClosedProject)?;
-                if !self.recovery.close() {
-                    attachment.resume(&ClosedProject, cut)?;
+                let pause = self.core.pause_unowned()?;
+                let covered = discarded_revision == Some(pause.revision())
+                    || (self.revision == pause.revision() && !self.document_dirty());
+                if !self.recovery.close_legacy(covered) {
+                    pause.resume()?;
                     return Ok(false);
                 }
                 self.sidecar.authority = None;
-                attachment.retire(&ClosedProject, cut)?;
+                pause.retire()?;
                 Ok(true)
             })()
             .unwrap_or(false);
         }
-        if !self.recovery.close() {
+        if !self.recovery.close_legacy(false) {
             return false;
         }
         self.sidecar.authority = None;
@@ -1082,7 +1086,7 @@ impl ProjectSession {
     pub(crate) fn stop_threads(&mut self, reason: &str) -> bool {
         self.keep_close_feedback();
         let prepared = self.request_close(reason);
-        let closed = self.finish_close(prepared);
+        let closed = self.finish_close(prepared, None);
         if closed {
             self.join_closed();
         }

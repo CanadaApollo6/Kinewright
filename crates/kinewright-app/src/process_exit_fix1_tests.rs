@@ -46,15 +46,14 @@ impl Gate {
         self.changed.notify_all();
     }
     fn frame(&self, action: impl FnOnce()) -> bool {
+        self.frame_before(Duration::from_secs(120), action)
+    }
+    fn frame_before(&self, deadline: Duration, action: impl FnOnce()) -> bool {
         std::thread::scope(|scope| {
             let controller = scope.spawn(|| {
                 let (mut state, _) = self
                     .changed
-                    .wait_timeout_while(
-                        self.state.lock().unwrap(),
-                        Duration::from_secs(120),
-                        |state| !state.2,
-                    )
+                    .wait_timeout_while(self.state.lock().unwrap(), deadline, |state| !state.2)
                     .unwrap();
                 if !state.2 {
                     state.1 = true;
@@ -414,7 +413,8 @@ fn exit_fix1_quit_persists_and_shuts_down_all_projects_before_export_join() {
     };
     let (mut app, _) = in1_tests::in1_harness(Document::default());
     let export = ExportWitness::install(&mut app);
-    app.new_project();
+    let legacy = TempDirectory::new_in(&workspace_target_dir(), "exit-fix1-quit-projects");
+    crate::recovery::with_ja_directory(legacy.path("recovery"), || app.new_project());
     let (directory, mut attachment) = crate::ja1_attachment::tests::named();
     let history = attachment.owner.core().export_history().unwrap();
     let branch = attachment.owner.manual_checkpoint().unwrap().1.branch_id;
@@ -477,26 +477,34 @@ fn exit_fix1_quit_persists_and_shuts_down_all_projects_before_export_join() {
     let journal = app.projects[1].recovery.journal_path().to_path_buf();
     app.projects[1].ja1 = Some(attachment);
     app.projects[1].install_ja1_view();
-    app.exit_discarded_projects = app.projects.iter().map(|project| project.id).collect();
+    app.discarded_close_revisions = app
+        .projects
+        .iter()
+        .map(|project| (project.id, project.revision))
+        .collect();
     let context = egui::Context::default();
     app.request_exit(&context);
     assert!(app.pending_export_close.is_some());
     let mut phase1 = false;
     let returned = export.gate.frame(|| {
         app.export_close_choice(&context, true);
+        // The injected Studio owner covers a different actor. The legacy file
+        // stays recoverable, with its writer already stopped before any join.
+        let journal_finished =
+            kinewright_project::legacy_io::LockedJournal::open_for_removal(&journal).is_ok();
         eprintln!(
-            "EXIT_FIX1_PHASE1 allow={} shutdown={} feedback={} journal={} status={} pending={:?}",
+            "EXIT_FIX1_PHASE1 allow={} shutdown={} feedback={} journal_finished={} status={} pending={:?}",
             app.allow_close,
             writer.shutdown_requested(),
             feedback_file.is_file(),
-            journal.exists(),
+            journal_finished,
             app.status,
             app.pending_project_action
         );
         phase1 = app.allow_close
             && writer.shutdown_requested()
             && feedback_file.is_file()
-            && !journal.exists();
+            && journal_finished;
     });
     assert!(
         returned && phase1,
@@ -625,11 +633,12 @@ fn exit_fix1_aborting_export_quit_forgets_discard_and_keeps_admission_open() {
     assert!(app.pending_export_close.is_none());
     // The existing Discard handler records this choice then requests exit again.
     app.pending_project_action = None;
-    app.exit_discarded_projects.push(id);
+    let revision = app.focused().revision;
+    app.discarded_close_revisions.insert(id, revision);
     app.request_exit(&context);
     assert!(app.pending_export_close.is_some());
     app.export_close_choice(&context, false);
-    assert!(app.exit_discarded_projects.is_empty());
+    assert!(app.discarded_close_revisions.is_empty());
     assert!(!export.cancelled());
     let request = |path| QueueExportRequest {
         output_path: path,
@@ -651,7 +660,8 @@ fn exit_fix1_aborting_export_quit_forgets_discard_and_keeps_admission_open() {
     app.request_exit(&context);
     assert!(matches!(app.pending_project_action, Some(ProjectAction::Exit(p)) if p == id));
     app.pending_project_action = None;
-    app.exit_discarded_projects.push(id);
+    let revision = app.focused().revision;
+    app.discarded_close_revisions.insert(id, revision);
     app.request_exit(&context);
     app.export_close_choice(&context, true);
     assert!(app.allow_close);
@@ -786,7 +796,7 @@ fn runtime_followup_finished_export_dismisses_prompt_and_reopens_admission() {
         assert!(!app.allow_close);
         assert_eq!(app.status, "Export finished");
         assert!(!export.cancelled());
-        assert!(app.exit_discarded_projects.is_empty());
+        assert!(app.discarded_close_revisions.is_empty());
         export
             .queue
             .enqueue(

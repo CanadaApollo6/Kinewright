@@ -7,6 +7,119 @@ use kinewright_project::{
     bundle_records::ProjectId, editing_session::Ja1EditingSession, storage_budget::StorageLimits,
 };
 
+fn jh_marker() -> Command {
+    Command::Do(Operation::AddMarker {
+        marker: kinewright_core::Marker {
+            id: kinewright_core::MarkerId(91),
+            position: TimeCode::ZERO,
+            label: "Accepted outside the UI update".into(),
+            color_token: 0,
+        },
+    })
+}
+
+#[test]
+fn jh_clean_tab_close_does_not_unlink_an_edit_accepted_after_save() {
+    let directory = TempDirectory::new_in(&workspace_target_dir(), "jh-clean-close");
+    let (mut app, _) = crate::recovery::with_ja_directory(directory.path("recovery"), || {
+        in1_tests::in1_harness(Document::default())
+    });
+    app.write_project(&directory.path("saved.kinewright"))
+        .unwrap();
+    let journal = app.projects[0].recovery.journal_path().to_path_buf();
+    app.new_project();
+    assert!(!app.projects[0].is_dirty());
+    app.projects[0].core.request(jh_marker()).unwrap();
+    app.request_close_project(0);
+    let recovered = crate::recovery::recovered_document_at(&journal);
+    assert_eq!(recovered.markers[0].id, kinewright_core::MarkerId(91));
+}
+
+#[test]
+fn jh_native_teardown_preserves_a_stalled_journal_without_joining() {
+    let directory = TempDirectory::new_in(&workspace_target_dir(), "jh-native-exit");
+    let (app, _) = crate::recovery::with_ja_directory(directory.path("recovery"), || {
+        in1_tests::in1_harness(Document::default())
+    });
+    let journal = app.projects[0].recovery.journal_path().to_path_buf();
+    let project = &app.projects[0];
+    project.core.request(jh_marker()).unwrap();
+    project.recovery.ja_observe().unwrap();
+    let stalled = Arc::new(Gate::default());
+    let append = Arc::clone(&stalled);
+    project
+        .recovery
+        .set_append_hook(Arc::new(move || append.hold()));
+    let add = |id| {
+        project
+            .core
+            .request(Command::Do(Operation::AddMarker {
+                marker: kinewright_core::Marker {
+                    id: kinewright_core::MarkerId(id),
+                    position: TimeCode::ZERO,
+                    label: format!("Accepted edit {id}"),
+                    color_token: 0,
+                },
+            }))
+            .unwrap();
+    };
+    add(92);
+    stalled.entered();
+    add(93);
+    let returned = stalled.frame_before(Duration::from_secs(2), || {
+        crate::recovery::at_drain_timeout(Duration::from_millis(10), || drop(app));
+    });
+    assert!(returned, "native shutdown joined a stalled writer");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match kinewright_project::legacy_io::LockedJournal::open_for_removal(&journal) {
+            Ok(journal) => {
+                drop(journal);
+                break;
+            }
+            Err(error)
+                if kinewright_project::legacy_io::journal_removal_contended(&error)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("native teardown did not leave a finished journal: {error}"),
+        }
+    }
+    let recovered = crate::recovery::recovered_document_at(&journal);
+    assert_eq!(recovered.markers.len(), 3);
+    assert!(recovered.markers.iter().any(|marker| marker.id.0 == 93));
+}
+
+#[test]
+fn jh_failed_close_keeps_journal_and_releases_the_studio_attachment_slot() {
+    let directory = TempDirectory::new_in(&workspace_target_dir(), "jh-close-owner");
+    let (mut app, _) = in1_tests::in1_harness(Document::default());
+    let project = &mut app.projects[0];
+    let journal = project.recovery.journal_path().to_path_buf();
+    let io = Arc::new(Gate::default());
+    let hold = Arc::clone(&io);
+    project
+        .recovery
+        .set_append_hook(Arc::new(move || hold.hold()));
+    project.core.request(jh_marker()).unwrap();
+    io.entered();
+    let prepared = project.request_close("fixture Close");
+    let closed = crate::recovery::at_drain_timeout(Duration::from_millis(10), || {
+        project.finish_close(prepared, None)
+    });
+    io.release();
+    assert!(!closed);
+    let _ = project.recovery.ja_observe();
+    assert_eq!(
+        crate::recovery::recovered_document_at(&journal).markers[0].id,
+        kinewright_core::MarkerId(91)
+    );
+    Ja1EditingSession::new(directory.root(), &project.core, StorageLimits::default())
+        .unwrap_or_else(|error| panic!("Studio must acquire the actor after Close fails: {error}"));
+}
+
 fn keep_note(project: &mut ProjectSession, directory: &Path, identity: ProjectId) -> PathBuf {
     let file = directory.join(format!("{}.json", identity.as_str()));
     project
@@ -124,7 +237,11 @@ fn incomplete_quit(studio: bool) {
         |attachment| attachment.studio_project_id().unwrap(),
     );
     let note = keep_note(&mut app.projects[1], &directory.path("notes"), identity);
-    app.exit_discarded_projects = app.projects.iter().map(|project| project.id).collect();
+    app.discarded_close_revisions = app
+        .projects
+        .iter()
+        .map(|project| (project.id, project.revision))
+        .collect();
     app.request_exit(&egui::Context::default());
     assert!(!app.allow_close);
     assert!(
@@ -167,7 +284,11 @@ fn incomplete_quit(studio: bool) {
         );
     }
     drop(reader);
-    app.exit_discarded_projects = app.projects.iter().map(|project| project.id).collect();
+    app.discarded_close_revisions = app
+        .projects
+        .iter()
+        .map(|project| (project.id, project.revision))
+        .collect();
     app.request_exit(&egui::Context::default());
     assert!(app.allow_close && app.projects.is_empty());
 }
@@ -240,7 +361,11 @@ fn acknowledgement_order(recorder: bool) {
     }
     let journal = app.projects[0].recovery.journal_path().to_path_buf();
     let close_gate = Arc::clone(&closing);
-    app.exit_discarded_projects = app.projects.iter().map(|project| project.id).collect();
+    app.discarded_close_revisions = app
+        .projects
+        .iter()
+        .map(|project| (project.id, project.revision))
+        .collect();
     let observed = std::thread::scope(|scope| {
         let check = scope.spawn(|| {
             if recorder {

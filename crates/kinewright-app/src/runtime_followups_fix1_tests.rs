@@ -221,7 +221,11 @@ fn runtime_fix1_voice_refusal_precedes_export_cancellation() {
         let id = app.projects[0].id;
         let ctx = egui::Context::default();
         if quit {
-            app.exit_discarded_projects = app.projects.iter().map(|project| project.id).collect();
+            app.discarded_close_revisions = app
+                .projects
+                .iter()
+                .map(|project| (project.id, project.revision))
+                .collect();
             app.request_exit(&ctx);
         } else {
             app.close_project(id);

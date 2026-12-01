@@ -1,7 +1,7 @@
 #[cfg(test)]
 use kinewright_core::PROJECT_FORMAT_VERSION;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -524,7 +524,7 @@ pub(crate) struct KinewrightApp {
     pending_export_close: Option<ProjectAction>,
     #[cfg(all(test, target_os = "linux"))]
     export_close_witness: Option<Box<dyn FnOnce() + Send>>,
-    exit_discarded_projects: Vec<u64>,
+    discarded_close_revisions: BTreeMap<u64, TimelineRevision>,
     allow_close: bool,
     last_window_title: String,
     pub(crate) status: String,
@@ -778,7 +778,7 @@ impl KinewrightApp {
             pending_export_close: None,
             #[cfg(all(test, target_os = "linux"))]
             export_close_witness: None,
-            exit_discarded_projects: Vec::new(),
+            discarded_close_revisions: BTreeMap::new(),
             allow_close: false,
             last_window_title: String::new(),
             status: "Ready".to_owned(),
@@ -948,13 +948,9 @@ impl KinewrightApp {
             self.status = "Studio cannot attach this legacy project yet. Your edits remain here; local editing and Save are available.".into();
             return;
         }
-        if was_legacy {
-            if let Err(error) = self.focused_mut().flush_incidents_if_changed() {
-                self.status = error.to_string();
-                return;
-            }
-            self.focused_mut().recovery.stop_for_studio();
-            self.focused_mut().sidecar.authority = None;
+        if was_legacy && let Err(error) = self.focused_mut().flush_incidents_if_changed() {
+            self.status = error.to_string();
+            return;
         }
         let result = (|| {
             let session = self.focused();
@@ -1015,15 +1011,6 @@ impl KinewrightApp {
                 }
             }
             Err(error) => {
-                if was_legacy {
-                    let session = self.focused_mut();
-                    session
-                        .recovery
-                        .attach(&session.core, session.project_path.as_deref());
-                    session.sidecar.authority = session.recovery.writer();
-                    session.sidecar.sidecar_suspended |=
-                        session.project_path.is_some() && session.sidecar.authority.is_none();
-                }
                 if !was_legacy && self.focused().ja1.is_none() {
                     let prepared = self.focused().project_path.as_deref().map(|path| {
                         kinewright_project::bundle_recovery::VerifiedCheckpointRecovery::open(
@@ -1713,7 +1700,7 @@ impl KinewrightApp {
             )?,
         );
         report.path = path.to_path_buf();
-        self.adopt_saved_path(path, &new_digest);
+        self.adopt_saved_path(path, &new_digest, document);
         if let Some(reason) = &report.lut_store_error {
             // Appendix B row 3: the project **was** saved.
             self.note_label(
@@ -1866,7 +1853,7 @@ impl KinewrightApp {
 
     /// The project bytes landed: the session adopts the saved path,
     /// digest and store, then checkpoints recovery onto the new baseline.
-    fn adopt_saved_path(&mut self, path: &Path, new_digest: &str) {
+    fn adopt_saved_path(&mut self, path: &Path, new_digest: &str, saved_document: Arc<Document>) {
         let name = project_name(Some(path), &self.focused().name);
         let writer = self.focused().sidecar.authority.clone();
         let io_project = writer.as_ref().map_or(path, |w| w.resolved_identity());
@@ -1883,7 +1870,7 @@ impl KinewrightApp {
             session.established.insert(stem);
         }
         session.set_lut_store(store, store_error);
-        session.saved_document = Some(Arc::clone(&session.document));
+        session.saved_document = Some(saved_document);
         if let Some(investigator) = session.investigator.as_mut() {
             investigator.note_mutes_saved();
         }
@@ -2313,6 +2300,7 @@ impl KinewrightApp {
         }
         self.release_export_close_prompt();
         let id = self.projects[index].id;
+        self.discarded_close_revisions.remove(&id);
         if self.projects[index].ja1_job.is_some() || self.projects[index].ja1_activation.is_some() {
             self.status =
                 "Wait for this save or selection before closing the editing context.".into();
@@ -2369,7 +2357,8 @@ impl KinewrightApp {
         if cancel_exports && prepared == crate::project::ClosePreparation::Ready {
             self.cancel_project_exports(index);
         }
-        if !self.projects[index].finish_close(prepared) {
+        let discarded = self.discarded_close_revisions.get(&id).copied();
+        if !self.projects[index].finish_close(prepared, discarded) {
             self.resume_export_admission(action);
             self.status = self.projects[index].ja1.as_ref().map_or_else(
                 || {
@@ -2431,7 +2420,7 @@ impl KinewrightApp {
         if !self.projects.is_empty() {
             self.focus_project_with_rebind(next_focus, closing_focused);
         }
-        self.exit_discarded_projects.retain(|closed| *closed != id);
+        self.discarded_close_revisions.remove(&id);
         self.status = format!("Closed {name}");
     }
 
@@ -2478,8 +2467,15 @@ impl KinewrightApp {
     fn release_export_close_prompt(&mut self) {
         if let Some(action) = self.pending_export_close.take() {
             self.resume_export_admission(action);
-            if matches!(action, ProjectAction::Exit(_)) {
-                self.exit_discarded_projects.clear();
+            self.forget_discarded_close(action);
+        }
+    }
+
+    fn forget_discarded_close(&mut self, action: ProjectAction) {
+        match action {
+            ProjectAction::Exit(_) => self.discarded_close_revisions.clear(),
+            ProjectAction::CloseProject(id) => {
+                self.discarded_close_revisions.remove(&id);
             }
         }
     }
@@ -2502,9 +2498,7 @@ impl KinewrightApp {
         };
         if !cancel {
             self.resume_export_admission(action);
-            if matches!(action, ProjectAction::Exit(_)) {
-                self.exit_discarded_projects.clear();
-            }
+            self.forget_discarded_close(action);
             return;
         }
         match action {
@@ -2556,7 +2550,13 @@ impl KinewrightApp {
             .map(|project| project.request_close("Kinewright is closing"))
             .collect::<Vec<_>>();
         for (project, prepared) in self.projects.iter_mut().zip(prepared) {
-            let _ = project.finish_close(prepared);
+            if !project.finish_close(prepared, None) {
+                let pause = project.core.pause_unowned().ok();
+                project.recovery.preserve_at_process_exit();
+                if let Some(pause) = pause {
+                    let _ = pause.retire();
+                }
+            }
         }
         if let Some(display) = &mut self.native_display {
             display.terminal();
@@ -2600,7 +2600,7 @@ impl KinewrightApp {
             .position(|project| project.studio.voice.unkept().is_some())
         {
             self.pending_project_action = None;
-            self.exit_discarded_projects.clear();
+            self.discarded_close_revisions.clear();
             self.focus_project(index);
             self.refuse_unkept_voice(index);
             self.resume_export_queues();
@@ -2608,7 +2608,7 @@ impl KinewrightApp {
         }
         if let Some(index) = self.projects.iter().position(|project| {
             (project.is_dirty() || !project.ja1_close_warning().is_empty())
-                && !self.exit_discarded_projects.contains(&project.id)
+                && self.discarded_close_revisions.get(&project.id) != Some(&project.revision)
         }) {
             self.focus_project(index);
             self.pending_project_action = Some(ProjectAction::Exit(self.projects[index].id));
@@ -2646,11 +2646,14 @@ impl KinewrightApp {
                 }
             }
         }
+        let discarded = &self.discarded_close_revisions;
         let closed = self
             .projects
             .iter_mut()
             .zip(prepared)
-            .map(|(project, prepared)| project.finish_close(prepared))
+            .map(|(project, prepared)| {
+                project.finish_close(prepared, discarded.get(&project.id).copied())
+            })
             .collect::<Vec<_>>();
         // No retirement reaper starts its joins before every acknowledgement wait finishes.
         for (index, closed) in closed.into_iter().enumerate().rev() {
@@ -2699,6 +2702,7 @@ impl KinewrightApp {
             return;
         };
         let project_name = self.projects[project_index].name.clone();
+        let displayed_revision = self.projects[project_index].revision;
         // `IN2B` §4 rule 3: the prompt offers Save As, not overwrite-save,
         // for a routed session: same keybinding, same position.
         // N6/H2 extends the offer to routed sessions.
@@ -2745,20 +2749,17 @@ impl KinewrightApp {
         }
         if (save && self.save_project(!can_save)) || discard {
             self.pending_project_action = None;
+            if discard {
+                self.discarded_close_revisions
+                    .insert(project_id, displayed_revision);
+            }
             match action {
                 ProjectAction::CloseProject(id) => self.close_project(id),
-                ProjectAction::Exit(id) => {
-                    if discard && !self.exit_discarded_projects.contains(&id) {
-                        self.exit_discarded_projects.push(id);
-                    }
-                    self.request_exit(ctx);
-                }
+                ProjectAction::Exit(_) => self.request_exit(ctx),
             }
         } else if cancel {
             self.pending_project_action = None;
-            if matches!(action, ProjectAction::Exit(_)) {
-                self.exit_discarded_projects.clear();
-            }
+            self.forget_discarded_close(action);
         }
     }
 
@@ -7234,7 +7235,7 @@ pub(crate) mod in1_tests {
             pending_export_close: None,
             #[cfg(all(test, target_os = "linux"))]
             export_close_witness: None,
-            exit_discarded_projects: Vec::new(),
+            discarded_close_revisions: BTreeMap::new(),
             allow_close: false,
             last_window_title: String::new(),
             status: "Ready".to_owned(),
@@ -12551,7 +12552,7 @@ mod in2b_tests {
             pending_export_close: None,
             #[cfg(all(test, target_os = "linux"))]
             export_close_witness: None,
-            exit_discarded_projects: Vec::new(),
+            discarded_close_revisions: BTreeMap::new(),
             allow_close: false,
             last_window_title: String::new(),
             status: "Ready".to_owned(),

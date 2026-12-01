@@ -18,6 +18,7 @@ use kinewright_core::{
 };
 use std::{
     any::TypeId,
+    io,
     marker::PhantomData,
     sync::{
         Arc,
@@ -46,6 +47,7 @@ pub enum Error {
     CaptureChanged,
     CounterExhausted,
     RecorderDisabled,
+    JournalBackpressure,
     System(String),
 }
 impl Error {
@@ -79,6 +81,7 @@ impl std::fmt::Display for Error {
             Self::History(error) => error.fmt(f),
             Self::MutationRefused(reason) => reason.fmt(f),
             Self::Protocol(error) => error.fmt(f),
+            Self::JournalBackpressure => f.write_str("Recovery journal has no room for this edit. Let it finish writing or send a smaller edit, then retry."),
             other => write!(f, "{other:?}"),
         }
     }
@@ -216,14 +219,40 @@ pub enum JournalEntry {
 }
 
 pub struct JournalRecord {
-    pub command: JournalCommand,
+    pub bytes: Arc<[u8]>,
     pending: Arc<AtomicUsize>,
+}
+
+// Account for the channel entry and heap bookkeeping as well as the exact
+// JSON bytes. Ordinary edit steps allow around 1 MiB of decoded operations.
+const JOURNAL_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+const JOURNAL_ENTRY_OVERHEAD: usize = 128;
+
+struct JournalEncoding {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl io::Write for JournalEncoding {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.limit - self.bytes.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl JournalRecord {
     /// Release the record only after the journal has persisted it.
     pub fn persisted(self) {
-        self.pending.fetch_sub(1, Ordering::Release);
+        let charge = self.bytes.len() + JOURNAL_ENTRY_OVERHEAD;
+        drop(self.bytes);
+        self.pending.fetch_sub(charge, Ordering::Release);
     }
 }
 
@@ -239,6 +268,61 @@ impl JournalSubscription {
     pub fn drain(&self, finish: bool) -> Result<JournalDrain, Error> {
         self.core
             .call(|reply| Message::DrainJournal(Arc::clone(&self.pending), finish, reply))?
+    }
+
+    /// Stop accepting new records, leaving the worker to persist the queued prefix.
+    pub fn finish_in_background(&self) -> Result<(), Error> {
+        self.core
+            .call(|reply| Message::EndJournal(Arc::clone(&self.pending), Some(reply)))?
+    }
+}
+
+impl Drop for JournalSubscription {
+    fn drop(&mut self) {
+        let _ = self
+            .core
+            .sender
+            .send(Message::EndJournal(Arc::clone(&self.pending), None));
+    }
+}
+
+/// A temporary freeze for an unowned editor. The guard does not bind an owner.
+pub struct UnownedPause {
+    core: Core,
+    cut: ChangeId,
+    released: bool,
+}
+
+impl UnownedPause {
+    #[must_use]
+    pub const fn revision(&self) -> TimelineRevision {
+        self.cut.revision
+    }
+
+    pub fn resume(self) -> Result<(), Error> {
+        self.finish(false)
+    }
+
+    pub fn retire(self) -> Result<(), Error> {
+        self.finish(true)
+    }
+
+    fn finish(mut self, retire: bool) -> Result<(), Error> {
+        self.core
+            .call(|reply| Message::FinishUnowned(self.cut, retire, Some(reply)))??;
+        self.released = true;
+        Ok(())
+    }
+}
+
+impl Drop for UnownedPause {
+    fn drop(&mut self) {
+        if !self.released {
+            let _ = self
+                .core
+                .sender
+                .send(Message::FinishUnowned(self.cut, false, None));
+        }
     }
 }
 
@@ -306,6 +390,9 @@ enum Message {
     TestPause(Sender<()>, Receiver<()>),
     SubscribeJournal(Sender<Result<Arc<Document>, Error>>, JournalSubscriber),
     DrainJournal(Arc<AtomicUsize>, bool, Sender<Result<JournalDrain, Error>>),
+    EndJournal(Arc<AtomicUsize>, Option<Sender<Result<(), Error>>>),
+    PauseUnowned(Sender<Result<ChangeId, Error>>),
+    FinishUnowned(ChangeId, bool, Option<Sender<Result<(), Error>>>),
     Change(Sender<Result<ChangeId, Error>>),
     Branch(Sender<BranchId>),
     Identity(Sender<Result<SnapshotIdentity, Error>>),
@@ -715,20 +802,26 @@ impl Core {
             entries,
             pending: Arc::clone(&pending),
         };
+        let subscription = JournalSubscription {
+            core: self.clone(),
+            pending,
+        };
         self.sender
             .send(Message::SubscribeJournal(baseline, subscriber))
             .map_err(|_| Error::Disconnected)?;
         let document = initial
             .recv_timeout(timeout)
             .map_err(|error| Error::System(error.to_string()))??;
-        Ok((
-            document,
-            JournalSubscription {
-                core: self.clone(),
-                pending,
-            },
-            receiver,
-        ))
+        Ok((document, subscription, receiver))
+    }
+
+    pub fn pause_unowned(&self) -> Result<UnownedPause, Error> {
+        let cut = self.call(Message::PauseUnowned)??;
+        Ok(UnownedPause {
+            core: self.clone(),
+            cut,
+            released: false,
+        })
     }
     pub fn attach<P: 'static>(&self, _proof: &P) -> Result<Attachment<P>, Error> {
         self.call(|reply| Message::Bind(TypeId::of::<P>(), reply))??;
@@ -1017,6 +1110,21 @@ impl State {
                 Message::DrainJournal(pending, finish, reply) => {
                     let _ = reply.send(self.drain_journal(&pending, finish));
                 }
+                Message::EndJournal(pending, reply) => {
+                    let result = self.end_journal(&pending);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(result);
+                    }
+                }
+                Message::PauseUnowned(reply) => {
+                    let _ = reply.send(self.pause_unowned());
+                }
+                Message::FinishUnowned(cut, retire, reply) => {
+                    let result = self.finish_unowned(cut, retire);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(result);
+                    }
+                }
                 Message::Fork(role, reply) => {
                     let result = self
                         .history()
@@ -1247,12 +1355,7 @@ impl State {
                                 if cut.change != change {
                                     return Err(Error::CaptureChanged);
                                 }
-                                // Drop before replying, rather than waiting for stale client handles.
-                                drop(self.history.take());
-                                drop(self.producer.take());
-                                self.attachment = AttachmentState::Sealed;
-                                self.subscribers.clear();
-                                self.journal_subscribers.clear();
+                                self.retire_history();
                                 Ok(())
                             })
                         };
@@ -1262,24 +1365,101 @@ impl State {
         }
     }
     fn broadcast(&mut self, event: &Notification) {
-        if let Ok(Event::DocumentChanged {
-            journal_command: Some(command),
-            ..
-        }) = event
-        {
-            self.journal_subscribers.retain(|subscriber| {
-                subscriber.pending.fetch_add(1, Ordering::Relaxed);
-                subscriber
-                    .entries
-                    .send(JournalEntry::Command(Box::new(JournalRecord {
-                        command: command.clone(),
-                        pending: Arc::clone(&subscriber.pending),
-                    })))
-                    .is_ok()
-            });
-        }
         self.subscribers
             .retain(|subscriber| subscriber.send(event.clone()).is_ok());
+    }
+
+    fn pause_unowned(&mut self) -> Result<ChangeId, Error> {
+        let cut = self.change()?;
+        self.live()?;
+        if self.owner.is_some() {
+            return Err(Error::MutationRefused(CoreMutationRefusal::OwnerRequired));
+        }
+        self.attachment = AttachmentState::Frozen;
+        Ok(cut)
+    }
+
+    fn finish_unowned(&mut self, cut: ChangeId, retire: bool) -> Result<(), Error> {
+        if self.owner.is_some()
+            || self.attachment != AttachmentState::Frozen
+            || self.change()? != cut
+        {
+            return Err(Error::CaptureChanged);
+        }
+        if retire {
+            self.retire_history();
+        } else {
+            self.attachment = AttachmentState::Live;
+        }
+        Ok(())
+    }
+
+    fn retire_history(&mut self) {
+        // Drop before replying so stale client handles cannot retain the lease.
+        drop(self.history.take());
+        drop(self.producer.take());
+        self.attachment = AttachmentState::Sealed;
+        self.subscribers.clear();
+        self.journal_subscribers.clear();
+    }
+
+    fn admit_journal(&self, command: &JournalCommand) -> Result<Option<Arc<[u8]>>, Error> {
+        let Some(available) = self
+            .journal_subscribers
+            .iter()
+            .map(|s| JOURNAL_QUEUE_BYTES - s.pending.load(Ordering::Acquire))
+            .min()
+        else {
+            return Ok(None);
+        };
+        let limit = available
+            .checked_sub(JOURNAL_ENTRY_OVERHEAD)
+            .ok_or(Error::JournalBackpressure)?;
+        let mut encoding = JournalEncoding {
+            bytes: Vec::new(),
+            limit,
+        };
+        serde_json::to_writer(&mut encoding, command).map_err(|error| {
+            if error.io_error_kind() == Some(io::ErrorKind::WriteZero) {
+                Error::JournalBackpressure
+            } else {
+                Error::System(format!(
+                    "could not encode recovery journal command: {error}"
+                ))
+            }
+        })?;
+        Ok(Some(encoding.bytes.into()))
+    }
+
+    fn publish_journal(&mut self, bytes: &Arc<[u8]>) {
+        self.journal_subscribers.retain(|subscriber| {
+            subscriber
+                .pending
+                .fetch_add(bytes.len() + JOURNAL_ENTRY_OVERHEAD, Ordering::Relaxed);
+            subscriber
+                .entries
+                .send(JournalEntry::Command(Box::new(JournalRecord {
+                    bytes: Arc::clone(bytes),
+                    pending: Arc::clone(&subscriber.pending),
+                })))
+                .is_ok()
+        });
+    }
+
+    fn journal_index(&self, pending: &Arc<AtomicUsize>) -> Result<usize, Error> {
+        self.journal_subscribers
+            .iter()
+            .position(|subscriber| Arc::ptr_eq(&subscriber.pending, pending))
+            .ok_or(Error::Disconnected)
+    }
+
+    fn end_journal(&mut self, pending: &Arc<AtomicUsize>) -> Result<(), Error> {
+        let index = self.journal_index(pending)?;
+        self.journal_subscribers
+            .swap_remove(index)
+            .entries
+            .send(JournalEntry::End)
+            .map_err(|_| Error::Disconnected)
     }
 
     fn drain_journal(
@@ -1287,19 +1467,9 @@ impl State {
         pending: &Arc<AtomicUsize>,
         finish: bool,
     ) -> Result<JournalDrain, Error> {
-        let Some(index) = self
-            .journal_subscribers
-            .iter()
-            .position(|subscriber| Arc::ptr_eq(&subscriber.pending, pending))
-        else {
-            return Err(Error::Disconnected);
-        };
+        let index = self.journal_index(pending)?;
         if finish && pending.load(Ordering::Acquire) == 0 {
-            let subscriber = self.journal_subscribers.swap_remove(index);
-            subscriber
-                .entries
-                .send(JournalEntry::End)
-                .map_err(|_| Error::Disconnected)?;
+            self.end_journal(pending)?;
             return Ok(JournalDrain::End);
         }
         let (reply, drained) = bounded(1);
@@ -1446,11 +1616,15 @@ impl State {
         };
         let action =
             crate::operation_protocol::Action::from_normalised(command).map_err(Error::Protocol)?;
+        let journal_bytes = self.admit_journal(&journal)?;
         let result = self.apply_action(action, context);
         match result {
             Ok(_) => {
                 self.revision = revision;
                 self.generation = generation;
+                if let Some(bytes) = &journal_bytes {
+                    self.publish_journal(bytes);
+                }
                 let last_op = match &journal {
                     JournalCommand::Do(operation) => Some(operation.clone()),
                     _ => None,
