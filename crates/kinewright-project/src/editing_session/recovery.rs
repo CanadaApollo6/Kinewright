@@ -1,8 +1,8 @@
 //! Local Save-then-select and explicit, owner-serialized retirement.
 use super::{
-    ActiveAssociation, BundleError, BundleSaveReport, BundleWriteAdmission, CopyStatus,
-    DestinationInspection, Ja1EditingSession, ObjectRef, Path, ProjectBundle, PublicationState,
-    RetainedDestination, StorageLimits,
+    ActiveAssociation, BundleError, BundleSaveReport, CopyStatus, DestinationInspection,
+    Ja1EditingSession, ObjectRef, Path, ProjectBundle, PublicationState, RetainedDestination,
+    StorageLimits,
 };
 use crate::{
     bundle_commit::BundleCommit,
@@ -433,9 +433,7 @@ impl Ja1EditingSession {
             .chain(bundle.recovery.predecessors.iter().cloned());
         roots
             .map(|reference| {
-                let bytes = bundle.store.read_checkpoint_bytes(&reference)?;
-                let admission = BundleWriteAdmission::from_bytes(None, bytes)?;
-                admission.require_supported()?;
+                let admission = bundle.store.read_checkpoint_admission(&reference)?;
                 let branch = admission
                     .data
                     .file

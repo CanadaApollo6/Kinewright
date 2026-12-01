@@ -63,8 +63,12 @@ no more than the requested retained pause are coalesced. This prevents tiny
 silent islands between overlapping filler and detector cuts while preserving
 the requested pause around the complete cleanup region.
 
-`get_transcripts` inspects up to 32 ordered assets in one response. The final
-`get_editorial_readiness` proof combines transcript-safe silence clearance,
+`get_transcripts` inspects up to 32 ordered assets, with one shared timing-line
+budget of 24 KiB per page. A single oversized timing line can use its own page.
+Both source transcript tools accept a half-open `source_range` in source frames
+and return total word counts. Pass `next_cursor` as `cursor` with the same assets
+and range to continue. Restart without a cursor if the transcript results change.
+The final `get_editorial_readiness` proof combines transcript-safe silence clearance,
 technical QA, delivery conformance, and a real delivery-profile storyboard.
 This replaces nine repeated transcript/proof round trips in the benchmark's
 common path. Silence duration is measured after transcript protection and the

@@ -68,14 +68,7 @@ impl ProjectBundle {
                     if root.record_kind != RecordKind::RootCheckpoint {
                         return Err(BundleError::Corrupt("recovery root kind".into()));
                     }
-                    let bytes = self.store.read_checkpoint_bytes(root)?;
-                    let admission = BundleWriteAdmission::from_bytes_with_limits(
-                        None,
-                        bytes,
-                        self.store.usage_arc(),
-                        self.store.limits(),
-                    )?;
-                    admission.require_supported()?;
+                    let admission = self.store.read_checkpoint_admission(root)?;
                     let root = admission
                         .data
                         .file
@@ -183,14 +176,7 @@ impl ProjectBundle {
         &mut self,
         source: &ObjectRef,
     ) -> Result<(ObjectRef, RescueRecoveryPoint), BundleError> {
-        let bytes = self.store.read_checkpoint_bytes(source)?;
-        let admission = BundleWriteAdmission::from_bytes_with_limits(
-            None,
-            bytes,
-            self.store.usage_arc(),
-            self.store.limits(),
-        )?;
-        admission.require_supported()?;
+        let admission = self.store.read_checkpoint_admission(source)?;
         let mut root = admission
             .data
             .file
@@ -269,10 +255,10 @@ impl ProjectBundle {
     }
 }
 impl crate::store::ProjectStore {
-    pub(crate) fn read_checkpoint_bytes(
+    pub(crate) fn read_checkpoint_admission(
         &self,
         reference: &ObjectRef,
-    ) -> Result<Vec<u8>, BundleError> {
+    ) -> Result<BundleWriteAdmission, BundleError> {
         if reference.record_kind != RecordKind::RootCheckpoint
             || reference.byte_length > self.limits().control_bytes
         {
@@ -282,7 +268,7 @@ impl crate::store::ProjectStore {
         let bytes = super::bounded_bytes(self.open_verified(reference)?, reference.byte_length)?;
         let admission = BundleWriteAdmission::from_bytes_with_limits(
             None,
-            bytes.clone(),
+            bytes,
             self.usage_arc(),
             self.limits(),
         )?;
@@ -307,7 +293,7 @@ impl crate::store::ProjectStore {
         if expected != actual {
             return Err(BundleError::Corrupt("root checkpoint content edges".into()));
         }
-        Ok(bytes)
+        Ok(admission)
     }
 }
 
@@ -317,20 +303,8 @@ pub fn verify_projection_payloads(
     original: &ObjectRef,
     projected: &ObjectRef,
 ) -> Result<(), BundleError> {
-    let before = BundleWriteAdmission::from_bytes_with_limits(
-        None,
-        bundle.store.read_checkpoint_bytes(original)?,
-        bundle.store.usage_arc(),
-        bundle.store.limits(),
-    )?;
-    let after = BundleWriteAdmission::from_bytes_with_limits(
-        None,
-        bundle.store.read_checkpoint_bytes(projected)?,
-        bundle.store.usage_arc(),
-        bundle.store.limits(),
-    )?;
-    before.require_supported()?;
-    after.require_supported()?;
+    let before = bundle.store.read_checkpoint_admission(original)?;
+    let after = bundle.store.read_checkpoint_admission(projected)?;
     let left = before
         .data
         .file

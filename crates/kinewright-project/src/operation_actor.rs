@@ -21,9 +21,10 @@ use std::{
     marker::PhantomData,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
+    time::Duration,
 };
 
 #[path = "operation_actor_prepare.rs"]
@@ -201,6 +202,50 @@ pub struct Core {
     handles: Arc<ActorWorker>,
     pool: HistoryPool,
 }
+
+/// A baseline's ordered journal stream. Only the actor can place a fence on it.
+pub struct JournalSubscription {
+    core: Core,
+    pending: Arc<AtomicUsize>,
+}
+
+pub enum JournalEntry {
+    Command(Box<JournalRecord>),
+    Fence(Sender<()>),
+    End,
+}
+
+pub struct JournalRecord {
+    pub command: JournalCommand,
+    pending: Arc<AtomicUsize>,
+}
+
+impl JournalRecord {
+    /// Release the record only after the journal has persisted it.
+    pub fn persisted(self) {
+        self.pending.fetch_sub(1, Ordering::Release);
+    }
+}
+
+pub enum JournalDrain {
+    Pending(Receiver<()>),
+    End,
+}
+
+impl JournalSubscription {
+    /// Try to end the stream. When writes are outstanding, request a durable
+    /// fence instead and leave the stream open. A failed wait can then be
+    /// retried without losing edits accepted in the meantime.
+    pub fn drain(&self, finish: bool) -> Result<JournalDrain, Error> {
+        self.core
+            .call(|reply| Message::DrainJournal(Arc::clone(&self.pending), finish, reply))?
+    }
+}
+
+struct JournalSubscriber {
+    entries: Sender<JournalEntry>,
+    pending: Arc<AtomicUsize>,
+}
 // Core's sender is declared before this shared worker. On the last handle,
 // Rust drops that sender first, disconnecting the actor's queue before joining.
 // Returning from Drop therefore releases the actor's lease synchronously; a
@@ -257,6 +302,10 @@ enum Message {
         Sender<Result<(), Error>>,
     ),
     Subscribe(Sender<Notification>),
+    #[cfg(all(target_os = "linux", any(test, feature = "test-util")))]
+    TestPause(Sender<()>, Receiver<()>),
+    SubscribeJournal(Sender<Result<Arc<Document>, Error>>, JournalSubscriber),
+    DrainJournal(Arc<AtomicUsize>, bool, Sender<Result<JournalDrain, Error>>),
     Change(Sender<Result<ChangeId, Error>>),
     Branch(Sender<BranchId>),
     Identity(Sender<Result<SnapshotIdentity, Error>>),
@@ -479,6 +528,7 @@ impl Core {
                     owner,
                     attachment,
                     subscribers: vec![],
+                    journal_subscribers: vec![],
                     producer: None,
                     permit_generation: 0,
                 }
@@ -546,6 +596,13 @@ impl Core {
                 reply: None,
             })))
             .map_err(|_| Error::Disconnected)
+    }
+    /// Hold the actor at a known queue boundary until the fixture releases it.
+    #[cfg(all(target_os = "linux", any(test, feature = "test-util")))]
+    pub fn pause_for_test(&self) -> Result<Sender<()>, Error> {
+        let (release, resume) = bounded(0);
+        self.call(|entered| Message::TestPause(entered, resume))?;
+        Ok(release)
     }
     pub fn request(&self, command: Command) -> Notification {
         let token = command_token(&command);
@@ -644,6 +701,34 @@ impl Core {
             .send(Message::Subscribe(sender))
             .map_err(|_| Error::Disconnected)?;
         Ok(receiver)
+    }
+    /// Take a baseline and subscribe to subsequent journal commands at the same actor cut.
+    /// The queue stores commands only. Journal IO never delays the actor's reply.
+    pub fn subscribe_journal(
+        &self,
+        timeout: Duration,
+    ) -> Result<(Arc<Document>, JournalSubscription, Receiver<JournalEntry>), Error> {
+        let (baseline, initial) = bounded(1);
+        let (entries, receiver) = unbounded();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let subscriber = JournalSubscriber {
+            entries,
+            pending: Arc::clone(&pending),
+        };
+        self.sender
+            .send(Message::SubscribeJournal(baseline, subscriber))
+            .map_err(|_| Error::Disconnected)?;
+        let document = initial
+            .recv_timeout(timeout)
+            .map_err(|error| Error::System(error.to_string()))??;
+        Ok((
+            document,
+            JournalSubscription {
+                core: self.clone(),
+                pending,
+            },
+            receiver,
+        ))
     }
     pub fn attach<P: 'static>(&self, _proof: &P) -> Result<Attachment<P>, Error> {
         self.call(|reply| Message::Bind(TypeId::of::<P>(), reply))??;
@@ -750,6 +835,7 @@ struct State {
     owner: Option<TypeId>,
     attachment: AttachmentState,
     subscribers: Vec<Sender<Notification>>,
+    journal_subscribers: Vec<JournalSubscriber>,
     producer: Option<producer::BoundProducer>,
     permit_generation: u64,
 }
@@ -913,6 +999,23 @@ impl State {
                     if subscriber.send(initial).is_ok() {
                         self.subscribers.push(subscriber);
                     }
+                }
+                #[cfg(all(target_os = "linux", any(test, feature = "test-util")))]
+                Message::TestPause(entered, resume) => {
+                    let _ = entered.send(());
+                    let _ = resume.recv();
+                }
+                Message::SubscribeJournal(reply, subscriber) => {
+                    let baseline = self
+                        .history()
+                        .map(|history| Arc::clone(history.history().document()));
+                    if baseline.is_ok() {
+                        self.journal_subscribers.push(subscriber);
+                    }
+                    let _ = reply.send(baseline);
+                }
+                Message::DrainJournal(pending, finish, reply) => {
+                    let _ = reply.send(self.drain_journal(&pending, finish));
                 }
                 Message::Fork(role, reply) => {
                     let result = self
@@ -1149,6 +1252,7 @@ impl State {
                                 drop(self.producer.take());
                                 self.attachment = AttachmentState::Sealed;
                                 self.subscribers.clear();
+                                self.journal_subscribers.clear();
                                 Ok(())
                             })
                         };
@@ -1158,8 +1262,56 @@ impl State {
         }
     }
     fn broadcast(&mut self, event: &Notification) {
+        if let Ok(Event::DocumentChanged {
+            journal_command: Some(command),
+            ..
+        }) = event
+        {
+            self.journal_subscribers.retain(|subscriber| {
+                subscriber.pending.fetch_add(1, Ordering::Relaxed);
+                subscriber
+                    .entries
+                    .send(JournalEntry::Command(Box::new(JournalRecord {
+                        command: command.clone(),
+                        pending: Arc::clone(&subscriber.pending),
+                    })))
+                    .is_ok()
+            });
+        }
         self.subscribers
             .retain(|subscriber| subscriber.send(event.clone()).is_ok());
+    }
+
+    fn drain_journal(
+        &mut self,
+        pending: &Arc<AtomicUsize>,
+        finish: bool,
+    ) -> Result<JournalDrain, Error> {
+        let Some(index) = self
+            .journal_subscribers
+            .iter()
+            .position(|subscriber| Arc::ptr_eq(&subscriber.pending, pending))
+        else {
+            return Err(Error::Disconnected);
+        };
+        if finish && pending.load(Ordering::Acquire) == 0 {
+            let subscriber = self.journal_subscribers.swap_remove(index);
+            subscriber
+                .entries
+                .send(JournalEntry::End)
+                .map_err(|_| Error::Disconnected)?;
+            return Ok(JournalDrain::End);
+        }
+        let (reply, drained) = bounded(1);
+        if self.journal_subscribers[index]
+            .entries
+            .send(JournalEntry::Fence(reply))
+            .is_err()
+        {
+            self.journal_subscribers.swap_remove(index);
+            return Err(Error::Disconnected);
+        }
+        Ok(JournalDrain::Pending(drained))
     }
     fn live(&self) -> Result<(), Error> {
         match self.attachment {

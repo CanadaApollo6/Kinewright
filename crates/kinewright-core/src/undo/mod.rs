@@ -1209,31 +1209,25 @@ fn apply_mode(
             }
             Err(error) => return Err(error),
         };
-        let effects = if observe {
-            crate::operation::apply_batch_observed_in_place(
-                document,
-                std::slice::from_ref(operation),
-            )
+        let effect = if index == 0 {
+            crate::operation::validate_document(document)
         } else {
-            crate::operation::apply_batch_prevalidated(document, std::slice::from_ref(operation))
-                .map(|()| Vec::new())
+            Ok(())
         }
-        .map_err(|error| match error {
-            BatchError::OperationFailed { error, .. } => {
-                Error::Batch(BatchError::OperationFailed {
-                    op_number: index + 1,
-                    error,
-                })
-            }
-            BatchError::Empty => unreachable!(),
+        .and_then(|()| crate::operation::apply_validated_step(document, operation, observe))
+        .map_err(|error| {
+            Error::Batch(BatchError::OperationFailed {
+                op_number: index + 1,
+                error,
+            })
         })?;
         size.grow(growth, document, bounds)?;
-        for effect in &effects {
+        if let Some(effect) = effect {
             budget
-                .retain_identity(effect)
+                .retain_identity(&effect)
                 .map_err(|_| Error::Capacity)?;
+            identities.push(effect);
         }
-        identities.extend(effects);
     }
     Ok(identities)
 }
