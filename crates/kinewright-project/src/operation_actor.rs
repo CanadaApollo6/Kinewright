@@ -212,6 +212,12 @@ pub struct JournalSubscription {
     pending: Arc<AtomicUsize>,
 }
 
+/// A document and any undo/redo history needed to replay edits from this cut.
+pub struct JournalBaseline {
+    pub document: Arc<Document>,
+    pub history: Option<CapturedHistory>,
+}
+
 pub enum JournalEntry {
     Command(Box<JournalRecord>),
     Fence(Sender<()>),
@@ -388,7 +394,7 @@ enum Message {
     Subscribe(Sender<Notification>),
     #[cfg(all(target_os = "linux", any(test, feature = "test-util")))]
     TestPause(Sender<()>, Receiver<()>),
-    SubscribeJournal(Sender<Result<Arc<Document>, Error>>, JournalSubscriber),
+    SubscribeJournal(Sender<Result<JournalBaseline, Error>>, JournalSubscriber),
     DrainJournal(Arc<AtomicUsize>, bool, Sender<Result<JournalDrain, Error>>),
     EndJournal(Arc<AtomicUsize>, Option<Sender<Result<(), Error>>>),
     PauseUnowned(Sender<Result<ChangeId, Error>>),
@@ -794,7 +800,7 @@ impl Core {
     pub fn subscribe_journal(
         &self,
         timeout: Duration,
-    ) -> Result<(Arc<Document>, JournalSubscription, Receiver<JournalEntry>), Error> {
+    ) -> Result<(JournalBaseline, JournalSubscription, Receiver<JournalEntry>), Error> {
         let (baseline, initial) = bounded(1);
         let (entries, receiver) = unbounded();
         let pending = Arc::new(AtomicUsize::new(0));
@@ -809,10 +815,10 @@ impl Core {
         self.sender
             .send(Message::SubscribeJournal(baseline, subscriber))
             .map_err(|_| Error::Disconnected)?;
-        let document = initial
+        let baseline = initial
             .recv_timeout(timeout)
             .map_err(|error| Error::System(error.to_string()))??;
-        Ok((document, subscription, receiver))
+        Ok((baseline, subscription, receiver))
     }
 
     pub fn pause_unowned(&self) -> Result<UnownedPause, Error> {
@@ -942,6 +948,25 @@ impl State {
             generation: self.generation,
             revision: self.revision,
             position: self.history()?.history().position(),
+        })
+    }
+
+    fn capture_history(&self) -> Result<CapturedHistory, Error> {
+        Ok(CapturedHistory {
+            change: self.change()?,
+            branch: self.branch.clone(),
+            snapshot: self.history()?.capture()?,
+        })
+    }
+
+    fn journal_baseline(&self) -> Result<JournalBaseline, Error> {
+        let history = self.history()?.history();
+        let capture = (!history.undo().is_empty() || !history.redo().is_empty())
+            .then(|| self.capture_history())
+            .transpose()?;
+        Ok(JournalBaseline {
+            document: Arc::clone(history.document()),
+            history: capture,
         })
     }
     fn authorize(&self, owner: TypeId) -> Result<(), Error> {
@@ -1099,9 +1124,7 @@ impl State {
                     let _ = resume.recv();
                 }
                 Message::SubscribeJournal(reply, subscriber) => {
-                    let baseline = self
-                        .history()
-                        .map(|history| Arc::clone(history.history().document()));
+                    let baseline = self.journal_baseline();
                     if baseline.is_ok() {
                         self.journal_subscribers.push(subscriber);
                     }
@@ -1179,17 +1202,7 @@ impl State {
                     let _ = reply.send(result);
                 }
                 Message::Capture(reply) => {
-                    let result = self
-                        .history()
-                        .and_then(|history| history.capture().map_err(Error::from))
-                        .and_then(|snapshot| {
-                            self.change().map(|change| CapturedHistory {
-                                change,
-                                branch: self.branch.clone(),
-                                snapshot,
-                            })
-                        });
-                    let _ = reply.send(result);
+                    let _ = reply.send(self.capture_history());
                 }
                 Message::Approval(reference, reply) => {
                     let result = self.history().and_then(|history| {
@@ -1404,14 +1417,20 @@ impl State {
     }
 
     fn admit_journal(&self, command: &JournalCommand) -> Result<Option<Arc<[u8]>>, Error> {
-        let Some(available) = self
+        if self.journal_subscribers.is_empty() {
+            return Ok(None);
+        }
+        // The first command can exceed the queue budget (for example, a large
+        // gesture key). It holds the stream until synced, so it cannot pile up.
+        let available = self
             .journal_subscribers
             .iter()
-            .map(|s| JOURNAL_QUEUE_BYTES - s.pending.load(Ordering::Acquire))
+            .filter_map(|subscriber| {
+                let pending = subscriber.pending.load(Ordering::Acquire);
+                (pending != 0).then(|| JOURNAL_QUEUE_BYTES.saturating_sub(pending))
+            })
             .min()
-        else {
-            return Ok(None);
-        };
+            .unwrap_or(usize::MAX);
         let limit = available
             .checked_sub(JOURNAL_ENTRY_OVERHEAD)
             .ok_or(Error::JournalBackpressure)?;

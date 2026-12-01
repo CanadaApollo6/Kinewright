@@ -18,6 +18,231 @@ fn jh_marker() -> Command {
     })
 }
 
+fn jh2_checkpoint_replay(save_as: bool, redo: bool) {
+    let directory = TempDirectory::new_in(&workspace_target_dir(), "jh-checkpoint-history");
+    let (mut app, _) = in1_tests::in1_harness(Document::default());
+    let named = directory.path("project.kinewright");
+    app.write_project(&named).unwrap();
+    let core = app.focused().core.clone();
+    core.request(jh_marker()).unwrap();
+    if redo {
+        core.request(Command::Undo).unwrap();
+    }
+    in1_tests::in1_drain_core(&mut app, 0);
+    let target = if save_as {
+        directory.path("copy.kinewright")
+    } else {
+        named
+    };
+    app.write_project(&target).unwrap();
+    let saved = kinewright_project::load_document(&target).unwrap().0;
+    let Event::DocumentChanged { doc, .. } = core
+        .request(if redo { Command::Redo } else { Command::Undo })
+        .unwrap()
+    else {
+        panic!("the live history must accept the edit");
+    };
+    assert_ne!(&saved, doc.as_ref());
+    let recovery = &app.focused().recovery;
+    recovery.ja_observe().unwrap();
+    assert_eq!(
+        &crate::recovery::recovered_document_at(recovery.journal_path()),
+        doc.as_ref()
+    );
+    let aliases = directory.path("aliases");
+    std::fs::create_dir(&aliases).unwrap();
+    let alias = aliases.join("aliased.journal");
+    std::fs::copy(recovery.journal_path(), &alias).unwrap();
+    assert_eq!(
+        kinewright_project::recovery::pending_journal_for_project(&aliases, &target).unwrap(),
+        Some(alias)
+    );
+}
+
+#[test]
+fn jh2_undo_after_save_replays_live_document() {
+    jh2_checkpoint_replay(false, false);
+}
+
+#[test]
+fn jh2_redo_after_save_replays_live_document() {
+    jh2_checkpoint_replay(false, true);
+}
+
+#[test]
+fn jh2_undo_after_save_as_replays_live_document() {
+    jh2_checkpoint_replay(true, false);
+}
+
+#[test]
+fn jh2_redo_after_save_as_replays_live_document() {
+    jh2_checkpoint_replay(true, true);
+}
+
+fn jh2_restore_over_open_project(replace: bool) {
+    let directory = TempDirectory::new_in(&workspace_target_dir(), "jh-restore-open-project");
+    let recovery_directory = directory.path("recovery");
+    let (mut app, _) = crate::recovery::with_ja_directory(recovery_directory.clone(), || {
+        in1_tests::in1_harness(Document::default())
+    });
+    let project = directory.path("open.kinewright");
+    app.write_project(&project).unwrap();
+    let source = recovery_directory.join("crashed.journal");
+    let mut bytes = kinewright_project::recovery::JOURNAL_MAGIC.to_vec();
+    serde_json::to_writer(
+        &mut bytes,
+        &serde_json::json!({
+            "format_version": kinewright_core::PROJECT_FORMAT_VERSION,
+            "project_path": project,
+            "initial_document": Document::default(),
+        }),
+    )
+    .unwrap();
+    let Command::Do(edit) = jh_marker() else {
+        unreachable!()
+    };
+    bytes.push(b'\n');
+    serde_json::to_writer(&mut bytes, &JournalCommand::Do(edit)).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(&source, &bytes).unwrap();
+    app.projects[0].recovery.capture_pending_for_test(&source);
+    let request = app.projects[0].recovery.pending_restore_for_test(&source);
+    let admission = if replace {
+        Ok(recovery_directory)
+    } else {
+        Err(kinewright_project::RecoveryDirectoryRefusal::NoStateFolder)
+    };
+    crate::recovery::with_directory_result(admission, || app.apply_restore_request(request));
+    assert_eq!(app.projects.len(), 2);
+    let replacement = app.focused().recovery.journal_path().to_path_buf();
+    let live = Arc::clone(&app.focused().document);
+    drop(app);
+    if replace {
+        assert!(!source.exists(), "the synced replacement covers the source");
+        assert_eq!(
+            &crate::recovery::recovered_document_at(&replacement),
+            live.as_ref()
+        );
+    } else {
+        assert_eq!(
+            std::fs::read(&source).expect("the only durable copy survives"),
+            bytes
+        );
+        assert_eq!(
+            &crate::recovery::recovered_document_at(&source),
+            live.as_ref()
+        );
+    }
+}
+
+#[test]
+fn jh2_restore_over_open_project_syncs_a_replacement() {
+    jh2_restore_over_open_project(true);
+}
+
+#[test]
+fn jh2_restore_without_a_replacement_keeps_the_source() {
+    jh2_restore_over_open_project(false);
+}
+
+fn jh2_coalesced_marker(journal_charge: usize) -> Command {
+    let Command::Do(edit) = jh_marker() else {
+        unreachable!()
+    };
+    let mut record = JournalCommand::DoBatchCoalesced {
+        operations: vec![edit],
+        coalesce_key: String::new(),
+    };
+    let framing = serde_json::to_vec(&record).unwrap().len() + 128;
+    let JournalCommand::DoBatchCoalesced { coalesce_key, .. } = &mut record else {
+        unreachable!()
+    };
+    *coalesce_key = "k".repeat(journal_charge - framing);
+    record.into()
+}
+
+#[test]
+fn jh2_refused_card_edit_reconciles_its_token_and_can_retry() {
+    let (mut app, _) = in1_tests::in1_harness(Document::default());
+    let core = app.focused().core.clone();
+    let stalled = Arc::new(Gate::default());
+    let append = Arc::clone(&stalled);
+    app.focused()
+        .recovery
+        .set_append_hook(Arc::new(move || append.hold()));
+    core.request(jh2_coalesced_marker(4 << 20)).unwrap();
+    stalled.entered();
+    in1_tests::in1_drain_core(&mut app, 0);
+    let incident = {
+        let mut log = app.focused().incidents.write().unwrap();
+        log.observe(IncidentObservation::plain(
+            IncidentCode::Label(LabelIncident::Project),
+            IncidentSubject::Project,
+            "A marker label needs recovery",
+            app.focused().revision,
+        ));
+        log.all().next().unwrap().id
+    };
+    let click = |app: &mut KinewrightApp| {
+        app.send_incident_recovery(
+            0,
+            incident,
+            Operation::SetMarkerParam {
+                marker: MarkerId(91),
+                name: "label".into(),
+                value: ParamValue::Text("retried".into()),
+            },
+            IncidentOutcome::Applied,
+        );
+        core.change_id().unwrap();
+        app.poll_background(&egui::Context::default());
+    };
+    click(&mut app);
+    let (cleared, refused) = (
+        app.pending_router_applies.is_empty(),
+        app.status.contains("journal"),
+    );
+    stalled.release();
+    let _ = app.focused().recovery.ja_observe();
+    assert!(refused);
+    assert!(cleared, "a refused card edit must release its token");
+    click(&mut app);
+    assert!(app.pending_router_applies.is_empty());
+    let recovery = &app.focused().recovery;
+    recovery.ja_observe().unwrap();
+    let recovered = crate::recovery::recovered_document_at(recovery.journal_path());
+    assert_eq!(recovered.markers[0].label, "retried");
+}
+
+#[test]
+fn jh2_empty_journal_admits_one_oversized_coalesced_edit() {
+    let (app, _) = in1_tests::in1_harness(Document::default());
+    let project = app.focused();
+    let stalled = Arc::new(Gate::default());
+    let append = Arc::clone(&stalled);
+    project
+        .recovery
+        .set_append_hook(Arc::new(move || append.hold()));
+    project.core.request(jh2_coalesced_marker(5 << 20)).unwrap();
+    stalled.entered();
+    let refused = project.core.request(Command::Undo);
+    stalled.release();
+    assert_eq!(
+        refused.unwrap_err().error,
+        kinewright_project::operation_actor::Error::JournalBackpressure
+    );
+    project.recovery.ja_observe().unwrap();
+    let restored = crate::recovery::recovered_document_at(project.recovery.journal_path());
+    assert_eq!(restored.markers[0].id, MarkerId(91));
+    project.core.request(Command::Undo).unwrap();
+    project.recovery.ja_observe().unwrap();
+    assert!(
+        crate::recovery::recovered_document_at(project.recovery.journal_path())
+            .markers
+            .is_empty()
+    );
+}
+
 #[test]
 fn jh_clean_tab_close_does_not_unlink_an_edit_accepted_after_save() {
     let directory = TempDirectory::new_in(&workspace_target_dir(), "jh-clean-close");

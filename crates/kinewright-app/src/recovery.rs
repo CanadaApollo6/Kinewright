@@ -40,7 +40,7 @@ use kinewright_project::canonical_project_identity;
 use kinewright_project::default_recovery_directory;
 use kinewright_project::legacy_io::{JournalIdentity, LockedJournal, journal_removal_contended};
 use kinewright_project::operation_actor::{
-    ActorIdentity, Core, JournalDrain, JournalEntry, JournalSubscription,
+    ActorIdentity, Core, JournalDrain, JournalEntry, JournalSubscription, PortableHistory,
 };
 use kinewright_project::{JOURNAL_MAGIC as MAGIC, RecoveryDirectoryRefusal, allocate_journal_path};
 use serde::{Deserialize, Serialize};
@@ -157,7 +157,10 @@ struct JournalHeader {
     /// The owning project's save path; the writer omits it for unsaved projects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project_path: Option<PathBuf>,
-    initial_document: Document,
+    initial_document: Arc<Document>,
+    /// Preserve the undo and redo stacks at the same actor revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_history: Option<PortableHistory>,
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -201,7 +204,8 @@ impl JournalWriter {
         Self::create_owned(
             path,
             project_path,
-            initial_document,
+            Arc::new(initial_document.clone()),
+            None,
             sync_each_record,
             authority,
             None,
@@ -211,7 +215,8 @@ impl JournalWriter {
     fn create_owned(
         path: &Path,
         project_path: Option<&Path>,
-        initial_document: &Document,
+        initial_document: Arc<Document>,
+        initial_history: Option<PortableHistory>,
         sync_each_record: bool,
         authority: Option<kinewright_project::LockfileHandle>,
         directory: Option<kinewright_project::legacy_io::PinnedDirectory>,
@@ -255,22 +260,28 @@ impl JournalWriter {
         // G5: new headers persist the absolute canonical identity, so the
         // takeover scan never has to guess which spelling a relative header
         // meant — legacy relative headers stay readable but never claim.
-        let header = serde_json::to_vec(&JournalHeader {
+        let header = JournalHeader {
             _format_version: PROJECT_FORMAT_VERSION,
             // H5: a path with no identity writes no header path (never claims).
             project_path: authority
                 .as_ref()
                 .map(|writer| writer.resolved_identity().to_path_buf()),
 
-            initial_document: initial_document.clone(),
-        })
-        .map_err(|error| format!("could not serialize recovery snapshot: {error}"))?;
-        file.write_all(MAGIC)
-            .and_then(|()| file.write_all(&header))
-            .and_then(|()| file.write_all(b"\n"))
-            .and_then(|()| file.flush())
-            .and_then(|()| file.sync_all())
+            initial_document,
+            initial_history,
+        };
+        let mut buffer = io::BufWriter::new(&mut *file);
+        buffer.write_all(MAGIC).map_err(|error| error.to_string())?;
+        serde_json::to_writer(&mut buffer, &header)
+            .map_err(|error| format!("could not serialize recovery snapshot: {error}"))?;
+        buffer
+            .write_all(b"\n")
+            .and_then(|()| buffer.flush())
             .map_err(|error| format!("could not initialize recovery journal: {error}"))?;
+        drop(buffer);
+        drop(header);
+        file.sync_all()
+            .map_err(|error| format!("could not sync recovery journal: {error}"))?;
         #[cfg(unix)]
         fs::File::open(directory.io_path())
             .and_then(|directory| directory.sync_all())
@@ -348,7 +359,8 @@ struct ParsedCommand {
 #[derive(Debug)]
 struct ParsedJournal {
     project_path: Option<PathBuf>,
-    initial_document: Document,
+    initial_document: Arc<Document>,
+    initial_history: Option<PortableHistory>,
 
     commands: Vec<ParsedCommand>,
     #[cfg(test)]
@@ -444,6 +456,7 @@ fn parse_journal(bytes: &[u8]) -> Result<ParsedJournal, Damage> {
     Ok(ParsedJournal {
         project_path: header.project_path,
         initial_document: header.initial_document,
+        initial_history: header.initial_history,
 
         commands,
         #[cfg(test)]
@@ -513,17 +526,8 @@ fn replay(parsed: ParsedJournal) -> Inspection {
         limits
     };
     let pool = HistoryPool::new(limits);
-    let origin = kinewright_project::operation_history::CreationOrigin {
-        branch: kinewright_project::bundle_records::BranchId::fresh().expect("OS randomness"),
-        batch: kinewright_project::bundle_records::BatchId::fresh().expect("OS randomness"),
-    };
-    let mut document = Arc::new(parsed.initial_document);
-    let core = match Core::spawn(
-        &pool,
-        kinewright_project::operation_history::Role::Ordinary,
-        origin,
-        Arc::clone(&document),
-    ) {
+    let mut document = parsed.initial_document;
+    let core = match replay_core(&pool, &document, parsed.initial_history) {
         Ok(core) => core,
         Err(error) => {
             return Inspection::Unchecked(bounded_recovery_text(
@@ -593,6 +597,34 @@ fn replay(parsed: ParsedJournal) -> Inspection {
     })
 }
 
+fn replay_core(
+    pool: &kinewright_project::operation_history::HistoryPool,
+    document: &Arc<Document>,
+    history: Option<PortableHistory>,
+) -> Result<Core, kinewright_project::operation_actor::Error> {
+    if let Some(history) = history {
+        let branch = history.branch.clone();
+        let revision = history.revision;
+        let snapshot = history.validate(pool)?;
+        if snapshot.document() != document.as_ref() {
+            return Err(kinewright_project::operation_actor::Error::System(
+                "recovery history does not match the checkpoint document".into(),
+            ));
+        }
+        return Core::open(snapshot, branch, revision);
+    }
+    let origin = kinewright_project::operation_history::CreationOrigin {
+        branch: kinewright_project::bundle_records::BranchId::fresh().expect("OS randomness"),
+        batch: kinewright_project::bundle_records::BatchId::fresh().expect("OS randomness"),
+    };
+    Core::spawn(
+        pool,
+        kinewright_project::operation_history::Role::Ordinary,
+        origin,
+        Arc::clone(document),
+    )
+}
+
 enum RecorderControl {
     #[cfg(all(test, target_os = "linux"))]
     AppendHook(AppendHook, Sender<()>),
@@ -651,7 +683,7 @@ impl Recorder {
         authority: Option<kinewright_project::LockfileHandle>,
         directory: Option<kinewright_project::legacy_io::PinnedDirectory>,
     ) -> Result<Self, String> {
-        let (initial_document, subscription, entries) = core
+        let (baseline, subscription, entries) = core
             .subscribe_journal(CORE_RESPONSE_TIMEOUT)
             .map_err(|error| format!("could not subscribe recovery recorder to Core: {error}"))?;
         let io_path = path.to_path_buf();
@@ -668,19 +700,24 @@ impl Recorder {
             .spawn(move || {
                 #[cfg(all(test, target_os = "linux"))]
                 FAIL_NEXT_HEADER.set(fail_header);
-                let writer = JournalWriter::create_owned(
-                    &io_path,
-                    project_path.as_deref(),
-                    &initial_document,
-                    true,
-                    write_authority,
-                    directory,
-                )
-                .and_then(|writer| {
+                let writer = (|| -> Result<_, String> {
+                    let initial_history = baseline
+                        .history
+                        .map(kinewright_project::operation_actor::CapturedHistory::into_portable)
+                        .transpose()
+                        .map_err(|error| format!("could not encode recovery history: {error}"))?;
+                    let writer = JournalWriter::create_owned(
+                        &io_path,
+                        project_path.as_deref(),
+                        baseline.document,
+                        initial_history,
+                        true,
+                        write_authority,
+                        directory,
+                    )?;
                     let identity = writer.file.identity().map_err(|error| error.to_string())?;
                     Ok((writer, identity))
-                });
-                drop(initial_document);
+                })();
                 let (writer, identity) = match writer {
                     Ok(registered) => registered,
                     Err(error) => {
@@ -970,7 +1007,7 @@ pub(crate) struct RecoveryDialogOutcome {
 }
 
 /// A restore the user chose from the recovery dialog. The pending file
-/// survives until `consume_pending` confirms the restore actually landed.
+/// survives until a synced replacement covers the restore.
 pub(crate) struct RestoreRequest {
     pub(crate) document: Document,
     pub(crate) project_path: Option<PathBuf>,
@@ -1181,6 +1218,17 @@ impl Recovery {
 
     pub(crate) fn writer(&self) -> Option<kinewright_project::LockfileHandle> {
         self.authority.clone()
+    }
+
+    /// A restored tab can journal without a project name when another tab owns
+    /// the original path. Either recorder covers the restore after its header sync.
+    pub(crate) fn protect_restore(&mut self, core: &Core) -> bool {
+        if self.journal.recorder().is_none() && self.directory.is_some() {
+            let named_authority = self.authority.take();
+            self.attach(core, None);
+            self.authority = named_authority;
+        }
+        self.journal.recorder().is_some()
     }
 
     pub(crate) fn writer_for(
@@ -1666,7 +1714,7 @@ impl Recovery {
         runtime_message
     }
 
-    /// A chosen restore landed. Keep a damaged journal, including its unreplayed suffix.
+    /// A synced replacement covers the restore. Keep any unreplayed damaged suffix.
     pub(crate) fn consume_pending(&mut self, journal_path: &Path) {
         if let Some(index) = self
             .pending
@@ -2237,7 +2285,8 @@ mod tests {
                 _format_version: PROJECT_FORMAT_VERSION,
                 project_path: project_path.map(Path::to_path_buf),
 
-                initial_document: initial.clone(),
+                initial_document: Arc::new(initial.clone()),
+                initial_history: None,
             })
             .unwrap(),
         );

@@ -2259,6 +2259,7 @@ impl KinewrightApp {
                 // suspends first, and the restore must keep it.
                 session.sidecar_suspended |= suspended;
                 session.recovery_suspended = suspended;
+                let restore_is_durable = session.recovery.protect_restore(&session.core);
                 let assets = session.document.media_pool.clone();
                 self.projects.push(session);
                 self.focus_project(self.projects.len() - 1);
@@ -2266,14 +2267,16 @@ impl KinewrightApp {
                 for asset in assets {
                     self.focused().request_asset_analysis(asset);
                 }
-                let owner = retirement_owner.unwrap_or(self.focused_project);
-                if owner == 0 {
-                    self.projects[0].recovery.consume_pending(&journal_path);
-                } else {
-                    let (earlier, active) = self.projects.split_at_mut(owner);
-                    earlier[0]
-                        .recovery
-                        .consume_pending_by(&journal_path, &active[0].recovery);
+                if restore_is_durable {
+                    let owner = retirement_owner.unwrap_or(self.focused_project);
+                    if owner == 0 {
+                        self.projects[0].recovery.consume_pending(&journal_path);
+                    } else {
+                        let (earlier, active) = self.projects.split_at_mut(owner);
+                        earlier[0]
+                            .recovery
+                            .consume_pending_by(&journal_path, &active[0].recovery);
+                    }
                 }
             });
         // `IN1b` §5.7, Appendix B row 28: the third log-bypassing sink.
@@ -3825,6 +3828,7 @@ impl KinewrightApp {
                     token,
                 }) => Event::MutationRefused { reason, token },
                 Err(refusal) => {
+                    self.drop_router_send(project_index, refusal.token);
                     self.status = refusal.to_string();
                     continue;
                 }

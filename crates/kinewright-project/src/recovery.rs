@@ -384,6 +384,8 @@ struct JournalIdentityHeader {
     _format_version: u32,
     #[serde(rename = "initial_document")]
     _initial_document: serde::de::IgnoredAny,
+    #[serde(rename = "initial_history")]
+    _initial_history: Option<serde::de::IgnoredAny>,
     project_path: Option<PathBuf>,
 }
 
@@ -438,8 +440,8 @@ fn journal_header_names(journal: &Path, identity: &Path) -> Result<bool, io::Err
 
 /// The streaming header parse (H3), over any reader (the IO tests inject
 /// one): one magic read, then a single JSON value parsed in place —
-/// `project_path` is captured and every other value (the embedded
-/// `initial_document`) skipped as `IgnoredAny`, never buffered — then the
+/// `project_path` is captured while the document and optional history are
+/// skipped as `IgnoredAny`, never buffered — then the
 /// byte right after the value must be `\n`, the writer's commit mark
 /// (anything else, or EOF, is uncommitted: no claim). Torn or malformed
 /// data is merely unmatched; any other IO error propagates (fail closed).
