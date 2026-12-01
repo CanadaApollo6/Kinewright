@@ -68,7 +68,7 @@ impl KinewrightApp {
         let result_tx = self.probe_tx.clone();
         self.spawn_media_worker("kinewright-probe", move || {
             let result = media.probe(&path);
-            let _ = result_tx.send((session_id, path, result));
+            let _ = result_tx.send((session_id, path, result, crate::app::ImportSource::External));
         })
         .expect("failed to spawn media probe worker");
     }

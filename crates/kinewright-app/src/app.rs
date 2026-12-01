@@ -341,6 +341,13 @@ fn premultiply_table() -> Box<[u8; 65536]> {
         .try_into()
         .unwrap()
 }
+pub(crate) enum ImportSource {
+    External,
+    Recording(crate::recording::RecordingOwner),
+}
+
+type ImportProbe = (u64, PathBuf, Result<MediaAsset, MediaError>, ImportSource);
+
 // Independent transport, agent, dialog, and window flags model separate UI state machines.
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct KinewrightApp {
@@ -380,8 +387,8 @@ pub(crate) struct KinewrightApp {
     pub(crate) settings_open: bool,
     /// The Settings window's Director section, read when the window opens.
     pub(crate) director_setting: Option<crate::settings_ui::DirectorView>,
-    pub(crate) probe_tx: mpsc::Sender<(u64, PathBuf, Result<MediaAsset, MediaError>)>,
-    pub(crate) probe_rx: mpsc::Receiver<(u64, PathBuf, Result<MediaAsset, MediaError>)>,
+    pub(crate) probe_tx: mpsc::Sender<ImportProbe>,
+    probe_rx: mpsc::Receiver<ImportProbe>,
     pub(crate) relink_probe_tx: mpsc::Sender<crate::media_workflow::RelinkProbeResponse>,
     pub(crate) relink_probe_rx: mpsc::Receiver<crate::media_workflow::RelinkProbeResponse>,
     pub(crate) relink_probe_pending: usize,
@@ -538,7 +545,8 @@ pub(crate) struct KinewrightApp {
     /// (`IN1b` §5.5 rule 31).
     pub(crate) incidents_open: bool,
     screenshot: crate::screenshot::ScreenshotCapture,
-    pub(crate) recording: Option<crate::recording::ActiveRecording>,
+    pub(crate) recording: crate::recording::Recorder,
+    pub(crate) recording_imports: BTreeMap<PathBuf, crate::recording::PendingRecordingImport>,
     pub(crate) record_dialog: crate::recording::RecordDialog,
     /// Monotonic identity for one live control gesture (a slider drag).
     ///
@@ -808,7 +816,8 @@ impl KinewrightApp {
             error_log_open,
             incidents_open: false,
             screenshot: crate::screenshot::ScreenshotCapture::from_environment(),
-            recording: None,
+            recording: crate::recording::Recorder::Idle,
+            recording_imports: BTreeMap::new(),
             record_dialog: crate::recording::RecordDialog::default(),
             edit_gesture: 0,
             look_ab_hold: None,
@@ -886,6 +895,9 @@ impl KinewrightApp {
         }
         if !app.focused().source_admission.is_studio() {
             app.queue_media_status_checks_for_project(0);
+        }
+        if !screenshotting {
+            app.projects[0].recovery.load_quit_recordings(&app.data_dir);
         }
         Ok(app)
     }
@@ -1104,21 +1116,28 @@ impl KinewrightApp {
         if !action.keeps_identity() && self.refuse_unkept_voice(self.focused_project) {
             return;
         }
-        if self
-            .focused()
+        self.start_ja1_job(self.focused_project, action);
+    }
+
+    pub(crate) fn start_ja1_job(
+        &mut self,
+        index: usize,
+        action: crate::ja1_attachment::Action,
+    ) -> bool {
+        let session = &mut self.projects[index];
+        if session
             .ja1
             .as_ref()
             .is_some_and(|attachment| attachment.manual_pending_blocks(&action))
         {
             self.status = crate::manual_edits::PENDING_WORDS.into();
-            return;
+            return false;
         }
-        let session = self.focused_mut();
         if session.ja1_job.is_some() {
-            return;
+            return false;
         }
         let Some(mut attachment) = session.ja1.take() else {
-            return;
+            return false;
         };
         attachment.panel_open = true;
         session.ja1_job_notice = attachment.manual_persistent_status();
@@ -1132,6 +1151,7 @@ impl KinewrightApp {
             }
             attachment
         }));
+        true
     }
     #[allow(
         clippy::too_many_lines,
@@ -2541,6 +2561,7 @@ impl KinewrightApp {
 
     fn join_native_owners(&mut self) {
         // Also covers owner destruction without the GUI's ordinary Quit callback.
+        self.finish_recording_on_exit();
         for project in &mut self.projects {
             project.keep_close_feedback();
         }
@@ -2565,6 +2586,22 @@ impl KinewrightApp {
             project.join_closed();
         }
         self.retirement.join();
+    }
+
+    fn screenshot_exit_code(&mut self, ctx: &egui::Context) -> Option<i32> {
+        let code = self.screenshot.update(ctx)?;
+        self.finish_recording_on_exit();
+        // Attached screenshots own a child host. Close its leases before exit.
+        let closed = self.projects.iter_mut().all(|project| {
+            project
+                .ja1
+                .as_mut()
+                .is_none_or(crate::ja1_attachment::Ja1Attachment::close)
+        });
+        if !closed {
+            ctx.request_repaint();
+        }
+        closed.then_some(code)
     }
 
     /// Whether an exit waits for the person's choice about unsaved work.
@@ -3721,16 +3758,26 @@ impl KinewrightApp {
         {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
-        while let Ok((session_id, path, result)) = self.probe_rx.try_recv() {
+        while let Ok((session_id, path, result, source)) = self.probe_rx.try_recv() {
             let Some(project_index) = session_index_by_id(session_id, &self.projects) else {
+                if matches!(source, ImportSource::Recording(_)) {
+                    self.retain_recording(&path, "The recording's project closed.");
+                }
                 continue;
             };
+            if let ImportSource::Recording(owner) = &source
+                && let Some(reason) = owner.import_refusal(&self.projects[project_index])
+            {
+                self.retain_recording(&path, reason);
+                continue;
+            }
             match result {
                 Ok(asset) => {
+                    let asset_id = asset.id;
                     self.status = format!("Importing {}…", path.display());
                     self.projects[project_index]
                         .pending_timeline_adds
-                        .push(asset.id);
+                        .push(asset_id);
                     if let Err(error) = self.projects[project_index]
                         .send_manual_command(Command::Do(Operation::AddAsset { asset }))
                     {
@@ -3740,6 +3787,13 @@ impl KinewrightApp {
                             IncidentSubject::Project,
                             "Core actor stopped while importing media",
                         );
+                    } else if let ImportSource::Recording(_) = source
+                        && let Some(recording) = self.recording_imports.get_mut(&path)
+                    {
+                        *recording = crate::recording::PendingRecordingImport::AwaitingAsset {
+                            session: session_id,
+                            asset: asset_id,
+                        };
                     }
                 }
                 // Appendix B row 22: the import failed, so no asset exists to
@@ -3907,6 +3961,13 @@ impl KinewrightApp {
                         }
                     }
                     if let Some(Operation::AddAsset { asset }) = &last_op {
+                        self.recording_imports.retain(|_, recording| {
+                            *recording
+                                != crate::recording::PendingRecordingImport::AwaitingAsset {
+                                    session: session_id,
+                                    asset: asset.id,
+                                }
+                        });
                         self.projects[project_index].cue_source_asset(asset.id);
                         if let Some(index) = self.projects[project_index]
                             .pending_timeline_adds
@@ -4491,19 +4552,8 @@ impl eframe::App for KinewrightApp {
         self.show_ja1(ui.ctx());
         self.show_motion_plan_dialog(ui.ctx());
         self.show_solo_dialog(ui.ctx());
-        if self.screenshot.update(ui.ctx()) {
-            // Attached screenshots own a child host; close its leases and reap it
-            // before the capture process exits.
-            let closed = self.projects.iter_mut().all(|project| {
-                project
-                    .ja1
-                    .as_mut()
-                    .is_none_or(crate::ja1_attachment::Ja1Attachment::close)
-            });
-            if closed {
-                std::process::exit(0);
-            }
-            ui.ctx().request_repaint();
+        if let Some(code) = self.screenshot_exit_code(ui.ctx()) {
+            std::process::exit(code);
         }
         self.finish_manual_frame(ui.ctx());
         self.finalize_preview(ui.ctx());
@@ -7028,6 +7078,9 @@ pub(crate) mod in1_tests {
     /// the engine; neither loops forever.
     const IN1_APP_DEADLINE: Duration = Duration::from_secs(10);
 
+    #[cfg(all(test, target_os = "linux"))]
+    mod recording_exit;
+
     /// `in1_untagged.mp4` probed through the ordinary probe path. The
     /// returned guard must be held for as long as the document is in use, or
     /// the fixture file is removed from under the decoder (IN1 §3 rule 11).
@@ -7263,7 +7316,8 @@ pub(crate) mod in1_tests {
             error_log_open: false,
             incidents_open: false,
             screenshot: crate::screenshot::ScreenshotCapture::from_environment(),
-            recording: None,
+            recording: crate::recording::Recorder::Idle,
+            recording_imports: BTreeMap::new(),
             record_dialog: crate::recording::RecordDialog::default(),
             edit_gesture: 0,
             look_ab_hold: None,
@@ -12580,7 +12634,8 @@ mod in2b_tests {
             error_log_open: false,
             incidents_open: false,
             screenshot: crate::screenshot::ScreenshotCapture::from_environment(),
-            recording: None,
+            recording: crate::recording::Recorder::Idle,
+            recording_imports: BTreeMap::new(),
             record_dialog: crate::recording::RecordDialog::default(),
             edit_gesture: 0,
             look_ab_hold: None,

@@ -1,7 +1,6 @@
 use std::{
     fs,
     path::PathBuf,
-    process,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -14,7 +13,7 @@ const SCREENSHOT_DELAY_ENV: &str = "KINEWRIGHT_SCREENSHOT_AFTER_MS";
 pub(crate) struct ScreenshotCapture {
     output: Option<PathBuf>,
     requested: bool,
-    saved: bool,
+    exit_code: Option<i32>,
     /// Waiting until async visuals (thumbnails, waveforms) have a chance to
     /// arrive makes captures representative, not just fast.
     ready_at: Instant,
@@ -29,18 +28,16 @@ impl ScreenshotCapture {
         Self {
             output: std::env::var_os(SCREENSHOT_ENV).map(PathBuf::from),
             requested: false,
-            saved: false,
+            exit_code: None,
             ready_at: Instant::now() + Duration::from_millis(delay_ms),
         }
     }
 
-    pub(crate) fn update(&mut self, ctx: &egui::Context) -> bool {
-        if self.saved {
-            return true;
+    pub(crate) fn update(&mut self, ctx: &egui::Context) -> Option<i32> {
+        if self.exit_code.is_some() {
+            return self.exit_code;
         }
-        let Some(output) = self.output.as_ref() else {
-            return false;
-        };
+        let output = self.output.as_ref()?;
         let screenshot = ctx.input(|input| {
             input.events.iter().find_map(|event| match event {
                 egui::Event::Screenshot { image, .. } => Some(Arc::clone(image)),
@@ -48,18 +45,16 @@ impl ScreenshotCapture {
             })
         });
         if let Some(image) = screenshot {
-            let output = output.clone();
+            let result = save_screenshot(output, &image);
             self.output = None;
-            match save_screenshot(&output, &image) {
-                Ok(()) => {
-                    self.saved = true;
-                    return true;
-                }
+            self.exit_code = Some(match result {
+                Ok(()) => 0,
                 Err(error) => {
                     eprintln!("screenshot failed: {error}");
-                    process::exit(1);
+                    1
                 }
-            }
+            });
+            return self.exit_code;
         }
 
         if !self.requested && ctx.cumulative_pass_nr() >= 2 && Instant::now() >= self.ready_at {
@@ -69,7 +64,7 @@ impl ScreenshotCapture {
         } else {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
-        false
+        None
     }
 }
 

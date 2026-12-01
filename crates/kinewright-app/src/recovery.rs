@@ -928,6 +928,34 @@ enum PendingAction {
     Discard(usize),
     DiscardUnreadable,
     DismissUnchecked,
+    DismissRecording(usize),
+}
+
+const KEPT_RECORDING_EXTENSION: &str = "quit-kept";
+const KEPT_RECORDING_DISPLAY_LIMIT: usize = 32;
+
+struct KeptRecording {
+    path: PathBuf,
+    directory: kinewright_project::legacy_io::PinnedDirectory,
+}
+
+pub(crate) fn remember_quit_recording(path: &Path) -> io::Result<()> {
+    let directory = path
+        .parent()
+        .ok_or_else(|| io::Error::other("recording has no parent"))?;
+    let directory = kinewright_project::legacy_io::PinnedDirectory::open(directory)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("recording has no name"))?;
+    let marker = directory
+        .io_path()
+        .join(name)
+        .with_added_extension(KEPT_RECORDING_EXTENSION);
+    match fs::File::create_new(marker) {
+        Ok(file) => file.sync_all(),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// What one `show_dialog` frame decided and rendered.
@@ -982,6 +1010,8 @@ pub(crate) struct Recovery {
     path: PathBuf,
     journal: JournalLifecycle,
     pending: Vec<PendingJournal>,
+    kept_recordings: Vec<KeptRecording>,
+    additional_kept_recordings: usize,
     pending_page: usize,
     runtime_error: Arc<Mutex<Option<String>>>,
     #[cfg(test)]
@@ -1029,6 +1059,8 @@ impl Recovery {
             path: PathBuf::new(),
             journal: JournalLifecycle::Idle,
             pending: vec![],
+            kept_recordings: vec![],
+            additional_kept_recordings: 0,
             pending_page: 0,
             runtime_error: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -1120,6 +1152,8 @@ impl Recovery {
             directory: Some(directory),
             journal: JournalLifecycle::Idle,
             pending,
+            kept_recordings: vec![],
+            additional_kept_recordings: 0,
             pending_page: 0,
             runtime_error,
             #[cfg(test)]
@@ -1350,13 +1384,42 @@ impl Recovery {
             self.pending.clear();
             return outcome;
         }
-        if !self.pending.is_empty()
-            && let Some(window) = egui::Window::new("Recover unsaved work?")
+        let title = if self.pending.is_empty() {
+            "Recordings kept at quit"
+        } else {
+            "Recover unsaved work?"
+        };
+        if (!self.pending.is_empty()
+            || !self.kept_recordings.is_empty()
+            || self.additional_kept_recordings > 0)
+            && let Some(window) = egui::Window::new(title)
                 .collapsible(false)
                 .resizable(false)
                 .vscroll(true)
                 .show(ctx, |ui| {
-                    self.show_pending(ui, &mut outcome.damage_rendered)
+                    match self.additional_kept_recordings {
+                        0 => {}
+                        1 => {
+                            ui.label("1 more kept recording");
+                        }
+                        count => {
+                            ui.label(format!("{count} more kept recordings"));
+                        }
+                    }
+                    for (index, recording) in self.kept_recordings.iter().enumerate() {
+                        ui.label(format!("Recording kept at {}", recording.path.display()));
+                        if ui
+                            .push_id(index, |ui| ui.button("Dismiss recording notice").clicked())
+                            .inner
+                        {
+                            return Some(PendingAction::DismissRecording(index));
+                        }
+                    }
+                    if self.pending.is_empty() {
+                        None
+                    } else {
+                        self.show_pending(ui, &mut outcome.damage_rendered)
+                    }
                 })
         {
             match window.inner.flatten() {
@@ -1379,6 +1442,32 @@ impl Recovery {
                 Some(PendingAction::DismissUnchecked) => {
                     self.pending
                         .retain(|entry| !matches!(entry.state, PendingState::Unchecked(_)));
+                }
+                Some(PendingAction::DismissRecording(index)) => {
+                    let recording = &self.kept_recordings[index];
+                    let name = recording.path.file_name().expect("startup take has a name");
+                    let marker = recording
+                        .directory
+                        .io_path()
+                        .join(name)
+                        .with_added_extension(KEPT_RECORDING_EXTENSION);
+                    match fs::remove_file(marker) {
+                        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                            if let Ok(mut message) = self.runtime_error.lock() {
+                                *message =
+                                    Some(format!("Could not dismiss recording notice: {error}"));
+                            }
+                        }
+                        _ => {
+                            let removed = self.kept_recordings.remove(index);
+                            if self.additional_kept_recordings > 0
+                                && let Some(recordings) =
+                                    removed.path.parent().and_then(Path::parent)
+                            {
+                                self.scan_quit_recordings(recordings);
+                            }
+                        }
+                    }
                 }
                 None => {}
             }
@@ -1649,6 +1738,60 @@ impl Recovery {
     /// Preserve process-startup restore decisions when their owning project closes.
     pub(crate) fn move_pending_to(&mut self, target: &mut Self) {
         target.pending.append(&mut self.pending);
+        target.kept_recordings.append(&mut self.kept_recordings);
+        target.additional_kept_recordings += std::mem::take(&mut self.additional_kept_recordings);
+    }
+
+    pub(crate) fn load_quit_recordings(&mut self, data_dir: &Path) {
+        self.scan_quit_recordings(&data_dir.join("recordings"));
+    }
+
+    fn scan_quit_recordings(&mut self, recordings: &Path) {
+        use kinewright_project::legacy_io::PinnedDirectory;
+
+        let Ok(root) = PinnedDirectory::open(recordings) else {
+            return;
+        };
+        let Ok(projects) = fs::read_dir(root.io_path()) else {
+            return;
+        };
+        self.kept_recordings.clear();
+        self.additional_kept_recordings = 0;
+        for project in projects.flatten() {
+            let Ok(directory) = PinnedDirectory::open(&project.path()) else {
+                continue;
+            };
+            let Ok(entries) = fs::read_dir(directory.io_path()) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let marker = entry.file_name();
+                let marker = Path::new(&marker);
+                if marker
+                    .extension()
+                    .is_none_or(|ext| ext != KEPT_RECORDING_EXTENSION)
+                {
+                    continue;
+                }
+                if let Some(name) = marker.file_stem()
+                    && entry.file_type().is_ok_and(|kind| kind.is_file())
+                    && directory
+                        .io_path()
+                        .join(name)
+                        .symlink_metadata()
+                        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+                {
+                    if self.kept_recordings.len() < KEPT_RECORDING_DISPLAY_LIMIT {
+                        self.kept_recordings.push(KeptRecording {
+                            path: recordings.join(project.file_name()).join(name),
+                            directory: directory.clone(),
+                        });
+                    } else {
+                        self.additional_kept_recordings += 1;
+                    }
+                }
+            }
+        }
     }
 
     fn stop_active(&mut self) -> Result<Option<Box<Recorder>>, String> {
@@ -3176,6 +3319,24 @@ mod tests {
             .unwrap_or_else(|| panic!("missing painted label {label:?}"))
     }
 
+    #[test]
+    fn astra_review2_startup_counts_kept_recordings_past_the_display_limit() {
+        let root = kinewright_media::test_support::TempDirectory::new("quit-recording-overflow");
+        let directory = root.path("recordings").join("Project 1");
+        fs::create_dir_all(&directory).unwrap();
+        for index in 1..=35 {
+            let take = directory.join(format!("Recording {index}.wav"));
+            fs::write(&take, [1]).unwrap();
+            remember_quit_recording(&take).unwrap();
+        }
+        let mut recovery = Recovery::read_only();
+        recovery.load_quit_recordings(root.root());
+        let ctx = egui::Context::default();
+        let _ = recovery_frame(&ctx, &mut recovery, vec![]);
+        let output = recovery_frame(&ctx, &mut recovery, vec![]);
+        painted_label_center(&output, "3 more kept recordings");
+    }
+
     struct JournalPause {
         entered: Receiver<()>,
         release: Sender<()>,
@@ -3634,6 +3795,8 @@ mod tests {
             path: PathBuf::from("recovery").join("active.journal"),
             journal: JournalLifecycle::Idle,
             pending: Vec::new(),
+            kept_recordings: vec![],
+            additional_kept_recordings: 0,
             pending_page: 0,
             runtime_error: Arc::new(Mutex::new(None)),
             #[cfg(test)]

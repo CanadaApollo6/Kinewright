@@ -12,17 +12,19 @@
 use std::{
     io::Write,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use eframe::egui;
-use kinewright_core::{IncidentSubject, LabelIncident};
+use kinewright_core::{AssetId, IncidentSubject, LabelIncident};
 
 use crate::{
     app::KinewrightApp,
     icons::Icon,
+    joined_thread::JoinedThread,
+    project::{ProjectSession, session_index_by_id},
     theme::{self, color, size, space, type_size},
 };
 
@@ -92,6 +94,76 @@ pub(crate) struct ActiveRecording {
     pub(crate) label: &'static str,
 }
 
+#[derive(Default)]
+pub(crate) enum Recorder {
+    #[default]
+    Idle,
+    Capturing {
+        owner: RecordingOwner,
+        active: ActiveRecording,
+    },
+    Finalizing {
+        owner: RecordingOwner,
+        path: PathBuf,
+        worker: JoinedThread<StopResult>,
+    },
+}
+
+pub(crate) struct RecordingOwner {
+    session: u64,
+    project: RecordingProject,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum PendingRecordingImport {
+    Unimported,
+    AwaitingAsset { session: u64, asset: AssetId },
+}
+
+enum RecordingProject {
+    Studio(kinewright_project::bundle_records::ProjectId),
+    Legacy(Option<PathBuf>),
+}
+
+impl RecordingOwner {
+    fn pin(session: &ProjectSession) -> Option<Self> {
+        Some(Self {
+            session: session.id,
+            project: RecordingProject::of(session)?,
+        })
+    }
+
+    pub(crate) fn import_refusal(&self, session: &ProjectSession) -> Option<&'static str> {
+        if session.ja1_job.is_some() || session.ja1_activation.is_some() {
+            return Some("Import this recording when the Studio operation finishes.");
+        }
+        let same_project = match (&self.project, &session.ja1) {
+            (RecordingProject::Studio(project), Some(attachment)) => attachment
+                .studio_project_id()
+                .is_ok_and(|current| current == *project),
+            (RecordingProject::Legacy(path), None) => {
+                !session.is_owned() && session.project_path == *path
+            }
+            _ => false,
+        };
+        (self.session != session.id || !same_project).then_some("The recording's project changed.")
+    }
+}
+
+impl RecordingProject {
+    fn of(session: &ProjectSession) -> Option<Self> {
+        if let Some(attachment) = &session.ja1 {
+            Some(Self::Studio(attachment.studio_project_id().ok()?))
+        } else if session.is_owned() {
+            None
+        } else {
+            Some(Self::Legacy(session.project_path.clone()))
+        }
+    }
+}
+
+type StopResult = std::io::Result<Option<ExitStatus>>;
+
 /// The record dialog's UI state.
 #[derive(Default)]
 pub(crate) struct RecordDialog {
@@ -125,37 +197,9 @@ impl ActiveRecording {
         self.child.try_wait().ok().flatten()
     }
 
-    /// Graceful stop: `FFmpeg`'s interactive `q` writes a valid trailer; a
-    /// kill is only the fallback so the file survives whenever possible.
-    pub(crate) fn stop(self) -> Result<PathBuf, String> {
-        self.finish().map(|(path, _complete)| path)
-    }
-
-    fn finish(mut self) -> Result<(PathBuf, bool), String> {
-        if let Some(stdin) = self.child.stdin.as_mut() {
-            let _ = stdin.write_all(b"q");
-            let _ = stdin.flush();
-        }
-        drop(self.child.stdin.take());
-        let deadline = Instant::now() + Duration::from_secs(8);
-        let status = loop {
-            match self.child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Ok(None) => {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    break None;
-                }
-                Err(error) => {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    return Err(format!("could not wait for FFmpeg: {error}"));
-                }
-            }
-        };
+    fn finish(self) -> Result<(PathBuf, bool), String> {
+        let status =
+            stop_child(self.child).map_err(|error| format!("could not stop FFmpeg: {error}"))?;
         let wrote_file = self
             .path
             .metadata()
@@ -174,6 +218,50 @@ impl ActiveRecording {
     }
 }
 
+/// `q` lets `FFmpeg` write the trailer. Give it eight seconds, then kill it
+/// and allow one more second before switching to ongoing reaping. `None`
+/// means it had to be killed.
+fn stop_child(child: Child) -> StopResult {
+    stop_child_with_wait(child, wait_for_child)
+}
+
+fn stop_child_with_wait(
+    mut child: Child,
+    mut wait: impl FnMut(&mut Child, Duration) -> StopResult,
+) -> StopResult {
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"q");
+    }
+    if let Ok(Some(status)) = wait(&mut child, Duration::from_secs(8)) {
+        return Ok(Some(status));
+    }
+    loop {
+        let _ = child.kill();
+        if let Ok(Some(_)) = wait(&mut child, Duration::from_secs(1)) {
+            return Ok(None);
+        }
+        // Even a failed wait does not prove the process has exited.
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn wait_for_child(child: &mut Child, budget: Duration) -> StopResult {
+    let deadline = Instant::now() + budget;
+    loop {
+        let status = child.try_wait()?;
+        if status.is_some() || Instant::now() >= deadline {
+            return Ok(status);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn join_finalizer(worker: JoinedThread<StopResult>) -> StopResult {
+    worker
+        .join()
+        .unwrap_or_else(|_| Err(std::io::Error::other("recording finalizer panicked")))
+}
+
 /// Start a capture. The child's stderr goes to a log file beside the
 /// recording so failures are diagnosable after the fact.
 pub(crate) fn start_recording(
@@ -184,9 +272,12 @@ pub(crate) fn start_recording(
         .ok_or_else(|| "The recording component is missing. Reinstall Kinewright.".to_owned())?;
     std::fs::create_dir_all(directory)
         .map_err(|error| format!("could not create {}: {error}", directory.display()))?;
-    let path = next_recording_path(directory, mode.extension());
-    let log = std::fs::File::create(path.with_extension("log"))
-        .map_err(|error| format!("could not create the recording log: {error}"))?;
+    let (path, log) = reserve_recording(directory, mode.extension()).map_err(|error| {
+        format!(
+            "could not reserve the recording in {}: {error}",
+            directory.display()
+        )
+    })?;
 
     let mut command = Command::new(ffmpeg);
     command
@@ -223,8 +314,7 @@ fn start_feedback_recording(
         FeedbackInput::Wav(_) => kinewright_media::test_support::ffmpeg_executable(),
     };
     std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
-    let path = next_recording_path(directory, "wav");
-    let log = std::fs::File::create(path.with_extension("log")).map_err(|e| e.to_string())?;
+    let (path, log) = reserve_recording(directory, "wav").map_err(|e| e.to_string())?;
     let mut args = match input {
         FeedbackInput::Microphone(microphone) => {
             let mut args = ffmpeg_record_args(
@@ -830,21 +920,50 @@ fn sanitize_recordings_folder(project_name: &str) -> String {
     }
 }
 
-/// `Recording 1.mp4`, `Recording 2.mp4`, ... - human names, no timestamps.
-fn next_recording_path(directory: &Path, extension: &str) -> PathBuf {
-    let taken: Vec<u32> = std::fs::read_dir(directory)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter_map(|entry| recording_number(&entry.file_name().to_string_lossy()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let next = taken.iter().max().map_or(1, |max| max.saturating_add(1));
-    directory.join(format!("Recording {next}.{extension}"))
+fn last_recording_number(directory: &Path) -> std::io::Result<u64> {
+    Ok(std::fs::read_dir(directory)?
+        .filter_map(Result::ok)
+        .filter_map(|entry| recording_number(&entry.file_name().to_string_lossy()))
+        .max()
+        .unwrap_or(0))
 }
 
-fn recording_number(file_name: &str) -> Option<u32> {
+fn reserve_recording(
+    directory: &Path,
+    extension: &str,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    reserve_recording_after(directory, extension, last_recording_number(directory)?)
+}
+
+/// The log reserves the take number across extensions. Reserve the media
+/// path too, since `FFmpeg` may only write to an output we created.
+fn reserve_recording_after(
+    directory: &Path,
+    extension: &str,
+    mut last: u64,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    loop {
+        let number = last
+            .checked_add(1)
+            .ok_or_else(|| std::io::Error::other("recording numbers exhausted"))?;
+        let path = directory.join(format!("Recording {number}.{extension}"));
+        let log = match std::fs::File::create_new(path.with_extension("log")) {
+            Ok(log) => log,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last = number;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        match std::fs::File::create_new(&path) {
+            Ok(_) => return Ok((path, log)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => last = number,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn recording_number(file_name: &str) -> Option<u64> {
     let rest = file_name.strip_prefix("Recording ")?;
     let digits = rest.split('.').next()?;
     digits.parse().ok()
@@ -852,7 +971,7 @@ fn recording_number(file_name: &str) -> Option<u32> {
 
 impl KinewrightApp {
     pub(crate) fn open_record_dialog(&mut self) {
-        if self.recording.is_some() {
+        if !matches!(self.recording, Recorder::Idle) {
             return;
         }
         self.record_dialog.open = true;
@@ -1039,6 +1158,9 @@ impl KinewrightApp {
     }
 
     fn start_recording_from_dialog(&mut self) {
+        if !matches!(self.recording, Recorder::Idle) {
+            return;
+        }
         let microphone = self.record_dialog.microphone.clone();
         let mode = match self.record_dialog.source {
             RecordSource::Screen => RecordingMode::Screen {
@@ -1067,10 +1189,14 @@ impl KinewrightApp {
                 return;
             }
         };
+        let Some(owner) = RecordingOwner::pin(self.focused()) else {
+            self.note_recording_failure("Wait for the Studio project before recording");
+            return;
+        };
         match start_recording(&mode, &directory) {
             Ok(active) => {
                 self.status = format!("Recording {}…", active.label.to_lowercase());
-                self.recording = Some(active);
+                self.recording = Recorder::Capturing { owner, active };
             }
             Err(error) => self.note_recording_failure(error),
         }
@@ -1086,67 +1212,186 @@ impl KinewrightApp {
         self.note_label(LabelIncident::Recording, IncidentSubject::Project, observed);
     }
 
-    /// Stop the capture and send the file down the ordinary import path -
-    /// probe, media pool, timeline, monitor cue, transcription.
-    pub(crate) fn stop_recording_and_import(&mut self) {
-        let Some(active) = self.recording.take() else {
-            return;
-        };
-        match active.stop() {
-            Ok(path) => self.import_recorded_file(path),
-            Err(error) => self.note_recording_failure(error),
-        }
+    fn stop_recording_and_import(&mut self) {
+        self.stop_recording_with(stop_child);
     }
 
-    fn import_recorded_file(&mut self, path: PathBuf) {
-        if self.focused().ja1_job.is_some() {
-            self.status = format!(
-                "Recording retained at {}. Import the recording when the Studio operation finishes.",
-                path.display()
+    fn stop_recording_with(&mut self, stop: impl FnOnce(Child) -> StopResult + Send + 'static) {
+        if !matches!(self.recording, Recorder::Capturing { .. }) {
+            return;
+        }
+        // Start the worker before transferring the child. If thread creation
+        // fails, the live take still has its Stop control and can be retried.
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = match std::thread::Builder::new()
+            .name("kinewright-recording-finalizer".into())
+            .spawn(move || {
+                let child = receive.recv().map_err(std::io::Error::other)?;
+                stop(child)
+            }) {
+            Ok(worker) => JoinedThread::new(worker),
+            Err(error) => {
+                self.note_recording_failure(format!(
+                    "Could not start the recording finalizer: {error}"
+                ));
+                return;
+            }
+        };
+        let Recorder::Capturing { owner, mut active } = std::mem::take(&mut self.recording) else {
+            unreachable!("a live recording was checked above");
+        };
+        if let Err(error) = send.send(active.child) {
+            active.child = error.0;
+            self.recording = Recorder::Capturing { owner, active };
+            self.note_recording_failure(
+                "The recording finalizer stopped before receiving the take",
             );
             return;
         }
-        if self.focused().ja1.is_some() {
-            self.start_ja1(crate::ja1_attachment::Action::ImportMedia(path));
-            return;
-        }
-        self.status = format!("Importing {}…", path.display());
-        let session_id = self.focused().id;
-        let media = Arc::clone(&self.focused().analysis());
-        let result_tx = self.probe_tx.clone();
-        self.spawn_media_worker("kinewright-recording-probe", move || {
-            let result = media.probe(&path);
-            let _ = result_tx.send((session_id, path, result));
-        })
-        .expect("failed to spawn the recording probe worker");
+        self.status = format!("Finalizing recording at {}", active.path.display());
+        self.recording = Recorder::Finalizing {
+            owner,
+            path: active.path,
+            worker,
+        };
     }
 
-    /// Watch a live capture: tick the REC clock and catch `FFmpeg` dying on
-    /// its own (salvaging whatever it managed to write).
-    pub(crate) fn poll_recording(&mut self, ctx: &egui::Context) {
-        let Some(active) = &mut self.recording else {
+    pub(crate) fn retain_recording(&mut self, path: &Path, reason: &str) {
+        self.status = format!("{reason} Recording kept at {}", path.display());
+    }
+
+    fn import_recorded_file(
+        &mut self,
+        index: usize,
+        owner: RecordingOwner,
+        path: PathBuf,
+        ctx: &egui::Context,
+    ) {
+        if self.projects[index].ja1.is_some() {
+            if !self.start_ja1_job(
+                index,
+                crate::ja1_attachment::Action::ImportMedia(path.clone()),
+            ) {
+                self.retain_recording(&path, "Import this recording when Studio is ready.");
+            }
             return;
+        }
+        let location = path.display().to_string();
+        self.recording_imports
+            .insert(path.clone(), PendingRecordingImport::Unimported);
+        let media = self.projects[index].analysis();
+        let result_tx = self.probe_tx.clone();
+        let ctx = ctx.clone();
+        let worker = self.spawn_media_worker("kinewright-recording-probe", move || {
+            let result = media.probe(&path);
+            let _ = result_tx.send((
+                owner.session,
+                path,
+                result,
+                crate::app::ImportSource::Recording(owner),
+            ));
+            ctx.request_repaint();
+        });
+        self.status = match worker {
+            Ok(()) => format!("Importing {location}…"),
+            Err(error) => format!("Could not start import ({error}). Recording kept at {location}"),
         };
-        if let Some(status) = active.exited() {
-            let path = active.path.clone();
-            self.recording = None;
+    }
+
+    /// Poll without joining a worker that is still writing the trailer.
+    pub(crate) fn poll_recording(&mut self, ctx: &egui::Context) {
+        let unexpected_exit = match &mut self.recording {
+            Recorder::Idle => return,
+            Recorder::Capturing { active, .. } => {
+                let Some(status) = active.exited() else {
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                    return;
+                };
+                Some(status)
+            }
+            Recorder::Finalizing { worker, .. } if worker.is_finished() => None,
+            Recorder::Finalizing { .. } => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+        };
+        let (owner, path, result) = match std::mem::take(&mut self.recording) {
+            Recorder::Capturing { owner, active } => (owner, active.path, Ok(unexpected_exit)),
+            Recorder::Finalizing {
+                owner,
+                path,
+                worker,
+            } => (owner, path, join_finalizer(worker)),
+            Recorder::Idle => unreachable!("a recording was checked above"),
+        };
+        let wrote_file = result.is_ok() && recording_has_bytes(&path);
+        let issue = match &result {
+            Ok(Some(status)) if unexpected_exit.is_some() || !status.success() => {
+                Some(format!("Capture stopped with {status}"))
+            }
+            Ok(None) => Some("FFmpeg timed out writing the recording and was stopped".into()),
+            Err(error) => Some(format!("Could not stop FFmpeg: {error}")),
+            _ if !wrote_file => Some("FFmpeg wrote no recording".into()),
+            _ => None,
+        };
+        let owner_index = session_index_by_id(owner.session, &self.projects);
+        let refusal = owner_index.map_or(Some("The recording's project closed."), |index| {
+            owner.import_refusal(&self.projects[index])
+        });
+        if wrote_file && let Some(reason) = refusal {
+            let mut notice = reason.to_owned();
+            if let Some(issue) = issue {
+                notice.push(' ');
+                notice.push_str(&issue);
+                notice.push('.');
+            }
+            self.retain_recording(&path, &notice);
+            return;
+        }
+        if let Some(issue) = issue {
             self.note_recording_failure(format!(
-                "Capture stopped unexpectedly (exit {}); see {}",
-                status.code().unwrap_or(-1),
+                "{issue}. See {}",
                 path.with_extension("log").display()
             ));
-            if path.metadata().is_ok_and(|metadata| metadata.len() > 0) {
-                self.import_recorded_file(path);
+        }
+        if let Some(index) = owner_index.filter(|_| wrote_file) {
+            self.import_recorded_file(index, owner, path, ctx);
+        } else if result.is_err() {
+            self.status = format!(
+                "Could not finalize the recording at {}. Check the file before importing.",
+                path.display()
+            );
+        }
+    }
+
+    pub(crate) fn finish_recording_on_exit(&mut self) {
+        for path in std::mem::take(&mut self.recording_imports).into_keys() {
+            if remember_recording_on_exit(&path) {
+                eprintln!("Recording kept at {}", path.display());
             }
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        let (path, result) = match std::mem::take(&mut self.recording) {
+            Recorder::Idle => return,
+            Recorder::Capturing { active, .. } => (active.path, stop_child(active.child)),
+            Recorder::Finalizing { path, worker, .. } => (path, join_finalizer(worker)),
+        };
+        let wrote_file = remember_recording_on_exit(&path);
+        match result {
+            Ok(Some(status)) if status.success() && wrote_file => {
+                eprintln!("Recording kept at {}", path.display());
+            }
+            Ok(Some(status)) => {
+                eprintln!("Recording ended with {status}. Check {}", path.display());
+            }
+            Ok(None) => eprintln!("Recording finalization timed out. Check {}", path.display()),
+            Err(error) => eprintln!("Recording shutdown failed for {}: {error}", path.display()),
         }
     }
 
     /// The top-bar record control: an affordance when idle, a red live chip
     /// with the elapsed clock (click to stop) while capturing.
     pub(crate) fn record_control(&mut self, ui: &mut egui::Ui) {
-        if let Some(active) = &self.recording {
+        if let Recorder::Capturing { active, .. } = &self.recording {
             let mut rec = theme::caps_label("REC", color::TEXT_SECONDARY);
             rec.append(
                 &format!(" {}", active.elapsed_label()),
@@ -1170,6 +1415,11 @@ impl KinewrightApp {
             if stop {
                 self.stop_recording_and_import();
             }
+        } else if let Recorder::Finalizing { path, .. } = &self.recording {
+            ui.add(
+                egui::Label::new(format!("Finalizing recording at {}", path.display())).truncate(),
+            )
+            .on_hover_text(path.display().to_string());
         } else if ui
             .add(egui::Button::image_and_text(
                 Icon::Record.image(size::ICON_MD),
@@ -1181,6 +1431,22 @@ impl KinewrightApp {
             self.open_record_dialog();
         }
     }
+}
+
+fn recording_has_bytes(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+}
+
+fn remember_recording_on_exit(path: &Path) -> bool {
+    let wrote_file = recording_has_bytes(path);
+    if wrote_file && let Err(error) = crate::recovery::remember_quit_recording(path) {
+        eprintln!(
+            "Could not remember recording at {}: {error}",
+            path.display()
+        );
+    }
+    wrote_file
 }
 
 #[cfg(windows)]
@@ -3464,9 +3730,341 @@ pub(crate) mod feedback_capture {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::fake_recording;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    use crate::app::in1_tests::in1_harness;
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fake_recording(app: &mut KinewrightApp, path: &Path, slow_trailer: bool) -> u32 {
+        let fixture = path.with_extension("pcm.wav");
+        // 200 ms of silent 8 kHz mono PCM. The child publishes it only on q.
+        let mut wav = b"RIFF\xa4\x0c\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x80\x0c\x00\x00".to_vec();
+        wav.resize(44 + 3200, 0);
+        std::fs::write(&fixture, wav).unwrap();
+        let child = Command::new("bash")
+            .args([
+                "-c",
+                r#"IFS= read -r -n 1 -t 4 key && [[ $key == q ]] || exit 1
+                   if [[ $3 == slow ]]; then
+                       for ((i=0; i<20; i++)); do
+                           [[ -e $2.release ]] && break
+                           sleep 0.05
+                       done
+                   fi
+                   exec cp -- "$1" "$2""#,
+                "fake-recorder",
+            ])
+            .arg(fixture)
+            .arg(path)
+            .arg(if slow_trailer { "slow" } else { "fast" })
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let active = ActiveRecording {
+            child,
+            path: path.to_owned(),
+            started: Instant::now(),
+            label: "Voice",
+        };
+        app.recording = Recorder::Capturing {
+            owner: RecordingOwner::pin(app.focused()).unwrap(),
+            active,
+        };
+        pid
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn astra_review_save_as_keeps_the_originating_take() {
+        use crate::ja1_attachment::{Action, Ja1Attachment};
+        use kinewright_project::{
+            editing_session::Ja1EditingSession, storage_budget::StorageLimits,
+        };
+
+        let root = kinewright_media::test_support::TempDirectory::new("recording-save-as");
+        let (mut app, _engine) = in1_harness(kinewright_core::Document::default());
+        let session =
+            Ja1EditingSession::new(root.root(), &app.focused().core, StorageLimits::default())
+                .unwrap();
+        let mut attachment = Ja1Attachment::new(session).unwrap();
+        attachment
+            .apply(Action::FirstSave(root.path("a.kinewright")))
+            .unwrap();
+        let a = attachment.studio_project_id().unwrap();
+        app.focused_mut().ja1 = Some(attachment);
+        app.focused_mut().install_ja1_view();
+        let path = root.path("take.wav");
+        let tab = app.focused().id;
+        fake_recording(&mut app, &path, false);
+
+        let attachment = app.focused_mut().ja1.as_mut().unwrap();
+        attachment
+            .apply(Action::SaveAs(root.path("b.kinewright")))
+            .unwrap();
+        assert_ne!(attachment.studio_project_id().unwrap(), a);
+        app.focused_mut().install_ja1_view();
+        assert_eq!(app.focused().id, tab);
+        app.stop_recording_and_import();
+
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !matches!(app.recording, Recorder::Idle) {
+            app.poll_recording(&ctx);
+            assert!(Instant::now() < deadline, "the take must finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(path.is_file());
+        assert!(
+            app.focused().ja1_job.is_none(),
+            "B must receive no recording import"
+        );
+        assert!(app.status.contains(path.to_str().unwrap()));
+    }
+
+    #[test]
+    fn astra_review_foreign_take_path_is_excluded() {
+        let root = kinewright_media::test_support::TempDirectory::new("foreign-take");
+        let last = last_recording_number(root.root()).unwrap();
+        let foreign = root.path("Recording 1.mp4");
+        std::fs::write(&foreign, b"foreign bytes").unwrap();
+        let (output, _log) = reserve_recording_after(root.root(), "mp4", last).unwrap();
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign bytes");
+        assert_ne!(
+            output, foreign,
+            "a take must never open the occupied media path"
+        );
+        assert_eq!(
+            output.metadata().unwrap().len(),
+            0,
+            "the recorder owns the new output before it spawns"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn astra_review_stop_keeps_the_slot_until_late_reaping() {
+        let root = kinewright_media::test_support::TempDirectory::new("late-reap");
+        let (mut app, _engine) = in1_harness(kinewright_core::Document::default());
+        let path = root.path("late.wav");
+        let pid = fake_recording(&mut app, &path, false);
+        let (observed, outstanding) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        app.stop_recording_with(move |child| {
+            let mut attempts = 0;
+            stop_child_with_wait(child, |child, _| {
+                attempts += 1;
+                if attempts <= 2 {
+                    return Ok(None);
+                }
+                observed.send(()).unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(2));
+                child.wait().map(Some)
+            })
+        });
+        let pending = outstanding.recv_timeout(Duration::from_secs(1)).is_ok();
+        let ctx = egui::Context::default();
+        app.poll_recording(&ctx);
+        app.record_dialog.devices = Some(CaptureDevices::default());
+        app.open_record_dialog();
+        let refused_start = !app.record_dialog.open;
+        let path_visible = app.status.contains(path.to_str().unwrap());
+        drop(release);
+        app.finish_recording_on_exit();
+        assert!(
+            pending && refused_start && path_visible,
+            "the app must keep the process and path until it can reap"
+        );
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn astra_quit_finishes_and_reaps_capture() {
+        let directory = kinewright_media::test_support::TempDirectory::new("exit-recorder");
+        let (mut app, _engine) = in1_harness(kinewright_core::Document::default());
+        let path = directory.path("exit.wav");
+        let pid = fake_recording(&mut app, &path, false);
+        eframe::App::on_exit(&mut app);
+        assert!(
+            path.is_file(),
+            "quit must give the recorder time to write its trailer"
+        );
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "quit must reap the recorder"
+        );
+        assert!(
+            kinewright_media::probe_fixture_observed(&path, &()).is_ok(),
+            "the retained take must be playable"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn astra_take_import_follows_the_session_that_started_it() {
+        let directory = kinewright_media::test_support::TempDirectory::new("owned-recorder");
+        let (mut app, _engine) = in1_harness(kinewright_core::Document::default());
+        let path = directory.path("owner.wav");
+        let owner = app.focused().id;
+        fake_recording(&mut app, &path, false);
+        app.new_project();
+        let other = app.focused().id;
+        assert_ne!(owner, other);
+        app.stop_recording_and_import();
+
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let recipient = loop {
+            app.poll_background(&ctx);
+            if let Some(project) = app
+                .projects
+                .iter()
+                .find(|p| p.document.media_pool.iter().any(|asset| asset.path == path))
+            {
+                break project.id;
+            }
+            assert!(Instant::now() < deadline, "recording import must finish");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            recipient, owner,
+            "take landed in session {recipient}, owner is {owner}"
+        );
+        assert_eq!(app.focused().id, other);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn astra_review2_quit_remembers_a_take_awaiting_import() {
+        let (mut app, _engine) = in1_harness(kinewright_core::Document::default());
+        let directory = app.data_dir.join("recordings").join("Project 1");
+        std::fs::create_dir_all(&directory).unwrap();
+        let ctx = egui::Context::default();
+        let imported = directory.join("Recording 1.wav");
+        fake_recording(&mut app, &imported, false);
+        app.stop_recording_and_import();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !app
+            .focused()
+            .document
+            .media_pool
+            .iter()
+            .any(|asset| asset.path == imported)
+        {
+            app.poll_background(&ctx);
+            assert!(Instant::now() < deadline, "recording import must finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let pending = directory.join("Recording 2.wav");
+        fake_recording(&mut app, &pending, false);
+        app.stop_recording_and_import();
+        let importing = format!("Importing {}…", pending.display());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.status != importing {
+            // Dispatch the probe without consuming its reply or importing the take.
+            app.poll_recording(&ctx);
+            assert!(Instant::now() < deadline, "the probe must be dispatched");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        eframe::App::on_exit(&mut app);
+        assert!(
+            pending.with_added_extension("quit-kept").is_file(),
+            "the finished take must be discoverable at the next startup"
+        );
+        assert!(!imported.with_added_extension("quit-kept").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn astra_take_from_closed_project_stays_on_disk() {
+        let directory = kinewright_media::test_support::TempDirectory::new("closed-recorder");
+        let (mut app, _engine) = in1_harness(kinewright_core::Document::default());
+        app.write_project(&directory.path("owner.kinewright"))
+            .unwrap();
+        let path = directory.path("kept.wav");
+        let owner = app.focused().id;
+        fake_recording(&mut app, &path, false);
+        app.new_project();
+        app.request_close_project(0);
+        assert!(session_index_by_id(owner, &app.projects).is_none());
+        app.stop_recording_and_import();
+
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            app.poll_background(&ctx);
+            if app.status.starts_with("The recording's project closed.") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the retained file needs a notice"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(path.is_file());
+        assert!(app.status.contains(path.to_str().unwrap()));
+        assert!(app.focused().document.media_pool.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn astra_stop_returns_before_the_trailer_is_written() {
+        let directory = kinewright_media::test_support::TempDirectory::new("slow-recorder");
+        let (mut app, _engine) = in1_harness(kinewright_core::Document::default());
+        let path = directory.path("slow.wav");
+        fake_recording(&mut app, &path, true);
+
+        let started = Instant::now();
+        app.stop_recording_and_import();
+        let elapsed = started.elapsed();
+        let completed_on_return = path.exists();
+        std::fs::write(path.with_extension("wav.release"), []).unwrap();
+        eframe::App::on_exit(&mut app);
+        assert!(path.is_file(), "the trailer was eventually written");
+        eprintln!(
+            "Stop returned after {} us, trailer present = {completed_on_return}",
+            elapsed.as_micros()
+        );
+        assert!(
+            !completed_on_return,
+            "Stop waited for the child writing the trailer"
+        );
+    }
+
+    #[test]
+    fn astra_racing_takes_have_distinct_output_and_log_names() {
+        let directory = kinewright_media::test_support::TempDirectory::new("racing-recorder");
+        let start = std::sync::Barrier::new(2);
+        let capture = |extension, label: &[u8]| {
+            let last = last_recording_number(directory.root()).unwrap();
+            start.wait();
+            let (path, mut log) =
+                reserve_recording_after(directory.root(), extension, last).unwrap();
+            log.write_all(label).unwrap();
+            path
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| capture("mp4", b"first"));
+            let b = capture("m4a", b"second");
+            (a.join().unwrap(), b)
+        });
+        assert_ne!(
+            a.file_stem(),
+            b.file_stem(),
+            "both recorders acquired the same take number"
+        );
+        assert_eq!(std::fs::read(a.with_extension("log")).unwrap(), b"first");
+        assert_eq!(std::fs::read(b.with_extension("log")).unwrap(), b"second");
+    }
 
     #[test]
     fn ms1_recording_ignores_external_cli_override() {
@@ -3528,7 +4126,7 @@ mod tests {
             app.record_dialog.microphone = None;
             app.start_recording_from_dialog();
             assert!(
-                app.recording.is_none(),
+                matches!(app.recording, Recorder::Idle),
                 "the refusal is before any capture starts"
             );
             let incident = in1b_route_one(&mut app);
@@ -3836,7 +4434,7 @@ dummy: Immediate exit requested"#;
         std::fs::write(directory.join("Recording 2.mp4"), b"x").unwrap();
         std::fs::write(directory.join("Recording 5.m4a"), b"x").unwrap();
         assert_eq!(
-            next_recording_path(&directory, "mp4"),
+            reserve_recording(&directory, "mp4").unwrap().0,
             directory.join("Recording 6.mp4")
         );
         std::fs::remove_dir_all(&directory).unwrap();
