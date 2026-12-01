@@ -265,7 +265,7 @@ fn seamed_case(case: &std::ffi::OsStr, config: Config, png: &Path) -> Option<Con
         "verify-timeout" => return Some(config.scope_seam(ScopeSeam::VerifyTimedOut)),
         "held-failure" => held_helper_failure(config, png),
         "attached-failed" => {
-            unproven_fallback(config.scope_seam(ScopeSeam::AttachedReportedFailed), png)
+            unproven_fallback(config.scope_seam(ScopeSeam::AttachedReportedFailed), png);
         }
         "persistent-error" => unproven_cleanup(config.scope_seam(ScopeSeam::PersistentError), png),
         _ => return Some(config),
