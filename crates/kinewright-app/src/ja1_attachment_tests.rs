@@ -4367,16 +4367,32 @@ include!("ja1_te13_fix3_tests.rs");
 )]
 fn ja1_s6_c3_fix1_close_in_the_stale_status_window_detaches_a_running_review() {
     use kinewright_agent::writer_host::SessionRoots;
+    use kinewright_core::{SolidColor, TimeCode};
     use kinewright_project::review_job::{ReviewControl, ReviewPhase};
-    let mut fixture = crate::studio::tests::fixtures();
-    let key = fixture.contexts[0].snapshot.descriptor.key.clone();
-    fixture.contexts.clear();
-    let mut app = Ja1Attachment::new(fixture.owners.remove(0)).unwrap();
+
+    let (root, mut app) = named();
+    let clip = Operation::AddSolidClip {
+        track: TrackId(1),
+        timeline_start: TimeCode::ZERO,
+        duration: TimeCode(12),
+        color: SolidColor {
+            r: 36,
+            g: 56,
+            b: 92,
+        },
+    };
+    assert!(matches!(
+        app.owner.core().request(Command::Do(clip)).unwrap(),
+        Event::DocumentChanged { .. }
+    ));
+    app.apply(Action::Save).unwrap();
+    let project = app.owner.project_id().unwrap();
+    let key = crate::studio::tests::publish(app.owner.review_source_bundle_mut(&project).unwrap());
     app.launch_host(
         "s6c3-fix1-close".into(),
         SessionRoots {
-            read: vec![fixture.root.root().into()],
-            write: vec![fixture.root.root().into()],
+            read: vec![root.root().into()],
+            write: vec![root.root().into()],
         },
     )
     .unwrap();
