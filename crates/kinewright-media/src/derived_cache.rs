@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     fs,
+    io::{Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     sync::{Arc, Mutex, RwLock},
@@ -11,6 +12,8 @@ use std::{
 use crossbeam_channel::{Receiver, Sender};
 use kinewright_core::{ExportCancellation, MediaError};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::sha256::FileStamp;
 
 /// A cache keeps the application boundary, including across later reads/writes.
 #[derive(Clone)]
@@ -409,32 +412,81 @@ impl CancellationRegistry {
     }
 }
 
-/// Worker-local digests bound to the opened file and its native change time.
+const SOURCE_SAMPLE_BLOCK: usize = 4096;
+
+#[derive(PartialEq, Eq)]
+struct SourceStamp {
+    metadata: FileStamp,
+    sample: [u8; 32],
+}
+
+// Timestamp ticks can contain multiple writes. Sample all of a short file,
+// or both edges of a larger one. Same-stamp edits confined to the middle of a
+// large file remain indistinguishable.
+fn sample_source(file: &mut fs::File, length: u64) -> std::io::Result<[u8; 32]> {
+    let mut bytes = [0; 2 * SOURCE_SAMPLE_BLOCK];
+    let sample_len =
+        usize::try_from(length.min(bytes.len() as u64)).expect("the sample fits in the buffer");
+    file.rewind()?;
+    if length <= bytes.len() as u64 {
+        file.read_exact(&mut bytes[..sample_len])?;
+    } else {
+        let (head, tail) = bytes.split_at_mut(SOURCE_SAMPLE_BLOCK);
+        file.read_exact(head)?;
+        file.seek(SeekFrom::Start(length - tail.len() as u64))?;
+        file.read_exact(tail)?;
+    }
+    let mut hasher = kinewright_hash::Sha256::new();
+    hasher.update(&bytes[..sample_len]);
+    Ok(hasher.finalize())
+}
+
+/// Worker-local digests bound to the opened file's metadata and sampled bytes.
 #[derive(Default)]
 pub(crate) struct ContentHashes {
-    entries: HashMap<MediaPath, (crate::sha256::FileStamp, String)>,
+    entries: HashMap<MediaPath, (SourceStamp, String)>,
 }
 
 impl ContentHashes {
     pub(crate) fn get(&mut self, path: &Path) -> Result<String, MediaError> {
+        self.get_with_stamp(path, FileStamp::read)
+    }
+
+    fn get_with_stamp(
+        &mut self,
+        path: &Path,
+        read_stamp: impl Fn(&fs::File) -> std::io::Result<FileStamp>,
+    ) -> Result<String, MediaError> {
         let (mut file, _) = crate::sha256::open_regular_file(path)?;
-        let Some(before) = crate::sha256::FileStamp::read(&file)
+        let Some(metadata) = read_stamp(&file)
             .ok()
-            .filter(crate::sha256::FileStamp::supports_digest_reuse)
+            .filter(FileStamp::supports_digest_reuse)
         else {
             // Some filesystems do not supply a native ID or change timestamp.
             return crate::sha256::sha256_file(path);
         };
+        let sample = |file: &mut fs::File| {
+            sample_source(file, metadata.length)
+                .map_err(|error| cache_error("sample source", &error))
+        };
+        let before = SourceStamp {
+            metadata,
+            sample: sample(&mut file)?,
+        };
         let key = MediaPath::current(path);
         if let Some((generation, digest)) = self.entries.get(&key)
             && *generation == before
+            && read_stamp(&file).is_ok_and(|current| current == metadata)
         {
             return Ok(digest.clone());
         }
+        file.rewind()
+            .map_err(|error| cache_error("rewind source", &error))?;
         let digest = crate::sha256::hash_reader(&mut file, path)?;
-        if before
-            != crate::sha256::FileStamp::read(&file)
+        if metadata
+            != read_stamp(&file)
                 .map_err(|error| cache_error("inspect source generation", &error))?
+            || before.sample != sample(&mut file)?
         {
             return Err(MediaError::Backend(format!(
                 "media {} changed while hashing",
@@ -793,8 +845,11 @@ mod tests {
         let path = directory.path("source.bin");
         fs::write(&path, b"first").unwrap();
         let original_modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let stamp = crate::sha256::FileStamp::read(&fs::File::open(&path).unwrap()).unwrap();
+        assert!(stamp.supports_digest_reuse());
         let mut hashes = ContentHashes::default();
-        let first = hashes.get(&path).unwrap();
+        // Filesystems can report the original change time after the rewrite.
+        let first = hashes.get_with_stamp(&path, |_| Ok(stamp)).unwrap();
 
         fs::write(&path, b"other").unwrap();
         // Windows refuses set_modified on a read-only File::open.
@@ -809,7 +864,30 @@ mod tests {
             original_modified
         );
 
-        let second = hashes.get(&path).unwrap();
+        let second = hashes.get_with_stamp(&path, |_| Ok(stamp)).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(second, sha256_file(&path).unwrap());
+    }
+
+    #[test]
+    fn content_hashes_recheck_the_end_of_a_file_rewritten_in_one_timestamp_tick() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+
+        let directory = TempDirectory::new("content-hash-same-tick");
+        let path = directory.path("source.bin");
+        fs::write(&path, [0; 12 * 1024]).unwrap();
+        let stamp = crate::sha256::FileStamp::read(&fs::File::open(&path).unwrap()).unwrap();
+        assert!(stamp.supports_digest_reuse());
+        let mut hashes = ContentHashes::default();
+        // Report the same timestamp tick for both reads, independent of the host clock.
+        let first = hashes.get_with_stamp(&path, |_| Ok(stamp)).unwrap();
+
+        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::End(-1)).unwrap();
+        file.write_all(&[1]).unwrap();
+        drop(file);
+
+        let second = hashes.get_with_stamp(&path, |_| Ok(stamp)).unwrap();
         assert_ne!(first, second);
         assert_eq!(second, sha256_file(&path).unwrap());
     }
