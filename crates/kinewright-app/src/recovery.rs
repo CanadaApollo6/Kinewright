@@ -2355,13 +2355,8 @@ mod tests {
         assert!(lock_unpoisoned(&runtime_error).is_none());
         let parsed = parse_journal(&fs::read(directory.journal()).unwrap()).unwrap();
         assert!(parsed.damage.is_none());
-        assert!(
-            parsed
-                .commands
-                .iter()
-                .map(|entry| &entry.command)
-                .eq(&commands)
-        );
+        let persisted = parsed.commands.iter().map(|entry| &entry.command);
+        assert!(persisted.eq(&commands));
         let Inspection::Recoverable(report) = replay(parsed) else {
             panic!("expected recorded Core events");
         };
