@@ -112,14 +112,30 @@ impl AnnotationDraft {
     }
 
     fn show(&mut self, ui: &mut egui::Ui) -> Option<ReviewControl> {
+        let version = &self.version;
+        let editor_id = ui.make_persistent_id((
+            "review annotation",
+            &version.project,
+            &version.version,
+            &version.head,
+            &version.document_hash,
+            &version.input_manifest_ref.sha256,
+        ));
         ui.label("Sourced clip IDs, as a JSON array");
         let sourced_changed = ui
-            .text_edit_singleline(&mut self.sourced_elements)
+            .add(
+                egui::TextEdit::singleline(&mut self.sourced_elements)
+                    .id(editor_id.with("sources")),
+            )
             .changed();
         ui.label("Card clip IDs, as a JSON array");
-        let cards_changed = ui.text_edit_singleline(&mut self.text_cards).changed();
+        let cards_changed = ui
+            .add(egui::TextEdit::singleline(&mut self.text_cards).id(editor_id.with("cards")))
+            .changed();
         ui.label("Intended holds in project frames, e.g. [{\"start\":24,\"end\":48}]");
-        let pauses_changed = ui.text_edit_singleline(&mut self.intended_pauses).changed();
+        let pauses_changed = ui
+            .add(egui::TextEdit::singleline(&mut self.intended_pauses).id(editor_id.with("holds")))
+            .changed();
         if sourced_changed || cards_changed || pauses_changed {
             self.state = DraftState::Edited;
         }
@@ -583,6 +599,85 @@ mod tests {
         frame(&a_details, click_events(discard, false));
         let (_, output) = frame(&a_details, vec![]);
         label_position(&output, "[7]");
+    }
+
+    #[test]
+    fn astra_review2_annotation_undo_stays_with_its_snapshot() {
+        let a = key();
+        let mut b = key();
+        b.project = a.project.clone();
+        let details = |version: &SnapshotKey, clip| crate::ja1_attachment::EditorialDetails {
+            project: version.project.clone(),
+            version: Some(version.clone()),
+            audit: None,
+            proposal: None,
+            annotations: Some(ReviewAnnotationFields {
+                sourced_elements: vec![kinewright_core::ClipId(clip)],
+                ..Default::default()
+            }),
+            receipt: None,
+        };
+        let (a_details, b_details) = (details(&a, 7), details(&b, 8));
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let mut review = OutputReview::default();
+        let mut time = 0.0;
+        let mut frame = |details: &crate::ja1_attachment::EditorialDetails, elapsed, events| {
+            time += elapsed;
+            let mut action = None;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| action = review.show(ui, Some(details), details.version.as_ref(), None),
+            );
+            (action, output)
+        };
+        let command = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        let (_, output) = frame(&a_details, 0.01, vec![]);
+        let open = label_position(&output, "Review annotations");
+        frame(&a_details, 0.01, click_events(open, true));
+        let (_, output) = frame(&a_details, 0.01, click_events(open, false));
+        let field = label_position(&output, "[7]");
+        frame(&a_details, 0.01, click_events(field, true));
+        frame(&a_details, 0.01, click_events(field, false));
+        let (_, edited) = frame(
+            &a_details,
+            0.01,
+            vec![command(egui::Key::A), egui::Event::Paste("[42]".into())],
+        );
+        label_position(&edited, "[42]");
+        // Let egui commit A's edited text to its undo history.
+        frame(&a_details, 2.0, vec![]);
+        let (_, output) = frame(&b_details, 0.01, vec![]);
+        let field = label_position(&output, "[8]");
+        frame(&b_details, 0.01, click_events(field, true));
+        frame(&b_details, 0.01, click_events(field, false));
+        let (_, output) = frame(&b_details, 0.01, vec![command(egui::Key::Z)]);
+        let save = label_position(&output, "Save annotations for this version");
+        frame(&b_details, 0.01, click_events(save, true));
+        let (Some(Action::StudioReview(saved)), _) =
+            frame(&b_details, 0.01, click_events(save, false))
+        else {
+            panic!("B's annotations must still be savable after Undo");
+        };
+        let ReviewControl::Annotate { snapshot, fields } = saved.control else {
+            panic!("expected the annotation save");
+        };
+        assert_eq!(snapshot, b);
+        assert_eq!(
+            fields.sourced_elements,
+            [kinewright_core::ClipId(8)],
+            "Undo in B must not retrieve A's annotation"
+        );
     }
 
     #[test]
