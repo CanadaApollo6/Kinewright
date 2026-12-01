@@ -491,32 +491,20 @@ fn active_clip_on_track<'a>(
     track: &'a Track,
     project_at: TimeCode,
 ) -> Result<Option<&'a Clip>, MediaError> {
-    for clip in &track.clips {
-        if project_at < clip.timeline_start {
-            break;
-        }
-        let duration = document
-            .clip_duration(clip)
-            .map_err(|error| MediaError::Backend(error.to_string()))?;
-        let timeline_end = clip
-            .timeline_start
-            .checked_add(duration)
-            .ok_or_else(|| MediaError::Backend("timeline position overflowed".to_owned()))?;
-        if project_at < timeline_end {
-            // MO1 R5: a disabled clip is absent from every layer resolution
-            // (`timeline_source_at`, `video_layers_at`, `visual_layers_at` all
-            // route through here). `continue`, not `None`, so an overlapping
-            // later clip could still cover the frame.
-            let local = project_at
-                .checked_sub(clip.timeline_start)
-                .unwrap_or(TimeCode::ZERO);
-            if !clip.is_enabled_at(local) {
-                continue;
-            }
-            return Ok(Some(clip));
-        }
-    }
-    Ok(None)
+    // Document validation guarantees sorted, non-overlapping clips on each track.
+    let next = track
+        .clips
+        .partition_point(|clip| clip.timeline_start <= project_at);
+    let Some(clip) = track.clips[..next].last() else {
+        return Ok(None);
+    };
+    let duration = document
+        .clip_duration(clip)
+        .map_err(|error| MediaError::Backend(error.to_string()))?;
+    let local = project_at
+        .checked_sub(clip.timeline_start)
+        .ok_or_else(|| MediaError::Backend("timeline position overflowed".to_owned()))?;
+    Ok((local < duration && clip.is_enabled_at(local)).then_some(clip))
 }
 
 fn media_source_for_clip(

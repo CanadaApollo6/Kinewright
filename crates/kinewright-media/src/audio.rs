@@ -116,10 +116,10 @@ pub(crate) fn decode_audio_range_with_source(
         path,
         output_rate,
         output_channels,
-        start_sample,
-        end_sample,
+        start_sample..end_sample,
         source,
         source.map(|_| cancellation.shared_signal()),
+        start_sample,
     )?;
     collect_pcm(expected, cancellation, || decoder.next_chunk())
 }
@@ -1099,8 +1099,8 @@ struct DenoiseState {
 }
 
 impl DenoiseState {
-    fn new(effect: &Effect, channels: usize, sample_rate: u32, latency_frames: usize) -> Self {
-        let window = latency_frames
+    fn window_size(latency_frames: usize) -> usize {
+        latency_frames
             .max(DENOISE_MINIMUM_WINDOW)
             .next_power_of_two()
             .min(if latency_frames < DENOISE_MINIMUM_WINDOW {
@@ -1109,7 +1109,11 @@ impl DenoiseState {
                 latency_frames
             } else {
                 latency_frames.next_power_of_two() / 2
-            });
+            })
+    }
+
+    fn new(effect: &Effect, channels: usize, sample_rate: u32, latency_frames: usize) -> Self {
+        let window = Self::window_size(latency_frames);
         let hop = (window / 4).max(1);
         let bins = window / 2 + 1;
         let mut state = Self {
@@ -3750,6 +3754,7 @@ struct AudioMixSource {
     output_rate: u32,
     output_channels: u16,
     source_sample_start: u64,
+    run_origin: u64,
     source_sample_end: u64,
     project_sample_start: u64,
     project_sample_end: u64,
@@ -3774,14 +3779,30 @@ impl AudioMixSource {
             return Ok(());
         }
         let _access = crate::locator::enter_retained(self.legacy_media.as_ref())?;
-        self.decoder = Some(AudioDecoder::open_with_source(
+        let mut decoder = AudioDecoder::open_with_source_and_cancel(
             &self.path,
             self.output_rate,
             self.output_channels,
-            self.source_sample_start,
-            self.source_sample_end,
+            self.source_sample_start..self.source_sample_end,
             self.certified.as_ref(),
-        )?);
+            None,
+            self.run_origin,
+        )?;
+        let mut skip = (self.source_sample_start - decoder.target_sample)
+            .saturating_mul(u64::from(self.output_channels));
+        while skip > 0 {
+            let Some(chunk) = decoder.next_chunk()? else {
+                self.finished = true;
+                return Ok(());
+            };
+            if skip < chunk.len() as u64 {
+                self.pending_index = usize::try_from(skip).unwrap_or(chunk.len());
+                self.pending = chunk;
+                break;
+            }
+            skip -= chunk.len() as u64;
+        }
+        self.decoder = Some(decoder);
         Ok(())
     }
 
@@ -3831,16 +3852,133 @@ impl AudioMixSource {
     }
 }
 
-/// AU1 §2.2 / AU2 §5.6: preroll is a property of stateful chain nodes, not of
-/// the stateless track stage, so a document carrying only track-mix entries
-/// seeks straight to its target.
-///
-/// AU2 §5.6 widens the predicate to the master chain: a document with no buses
-/// and one master true-peak limiter — the first document the "+ Effect" menu on
-/// the master produces — has stateful nodes and must warm them.
-fn needs_seek_preroll(document: &Document, project_from: TimeCode) -> bool {
-    (!document.audio_mix.buses.is_empty() || !document.audio_mix.master.effects.is_empty())
-        && project_from > TimeCode::ZERO
+/// Delay lines have finite memory. Envelopes and filters also need time to
+/// settle. Sum serial histories, take the longest parallel bus, and preserve
+/// the absolute STFT hop grid when beginning a denoise chain mid-project.
+fn seek_decode_start(document: &Document, target: u64, rate: u32) -> u64 {
+    if target == 0 {
+        return 0;
+    }
+    let mut alignment = 1;
+    let mut chain_start = |effects: &[Effect], end| {
+        effects.iter().rev().fold(end, |end, effect| {
+            if matches!(
+                effect.name.as_str(),
+                "audio_eq" | "audio_parametric_eq" | "audio_hum_removal"
+            ) {
+                filter_seek_start(effect, end, rate, document.fps)
+            } else {
+                end.saturating_sub(effect_history(effect, rate, &mut alignment) as u64)
+            }
+        })
+    };
+    let master = chain_start(&document.audio_mix.master.effects, target);
+    let start = document
+        .audio_mix
+        .buses
+        .iter()
+        .map(|bus| chain_start(&bus.effects, master))
+        .min()
+        .unwrap_or(master);
+    start - start % alignment as u64
+}
+
+fn effect_history(effect: &Effect, rate: u32, alignment: &mut usize) -> usize {
+    let delay = stage_latency_frames(node_lookahead_milliseconds(effect), rate);
+    let ms = |key: &str, default: i64| {
+        let max_key = effect
+            .keyframes
+            .get(key)
+            .and_then(|curve| curve.keyframes.iter().map(|k| k.value).max());
+        max_key
+            .unwrap_or(0)
+            .max(static_audio_value(effect, key, default))
+    };
+    let envelope = |attack, release| {
+        stage_latency_frames(
+            ms("attack_milliseconds", attack)
+                .max(ms("release_milliseconds", release))
+                .saturating_mul(32),
+            rate,
+        )
+    };
+    let history = match effect.name.as_str() {
+        "audio_compressor" => envelope(10, 250).saturating_add(stage_latency_frames(
+            ms("rms_window_milliseconds", 10),
+            rate,
+        )),
+        "audio_gate" => {
+            envelope(1, 100).saturating_add(stage_latency_frames(ms("hold_milliseconds", 10), rate))
+        }
+        "audio_ducking" => envelope(20, 300),
+        "audio_true_peak_limiter" => {
+            stage_latency_frames(ms("release_milliseconds", 50).saturating_mul(32), rate)
+                .saturating_add(delay)
+                .saturating_add(TRUE_PEAK_GROUP_DELAY_FRAMES * 2)
+        }
+        "audio_denoise" => {
+            let window = DenoiseState::window_size(delay);
+            *alignment = (*alignment).max((window / 4).max(1));
+            stage_latency_frames(ms("smoothing_milliseconds", 50).saturating_mul(32), rate)
+                .saturating_add(window * 2)
+        }
+        "audio_declick" => stage_latency_frames(
+            DECLICK_REFERENCE_MILLISECONDS + DECLICK_GUARD_MILLISECONDS,
+            rate,
+        )
+        .saturating_add(delay)
+        .saturating_add(2),
+        _ => 0,
+    };
+    history.saturating_add(delay)
+}
+
+/// A bypassed EQ retains its state indefinitely. Walk backward by automation
+/// intervals until there is enough continuously active, fixed-coefficient
+/// input to dissipate the history. Include later automation in the replay.
+fn filter_seek_start(effect: &Effect, mut end: u64, rate: u32, fps: Rational) -> u64 {
+    while end > 0 {
+        let at = samples_to_frame(end - 1, rate, fps);
+        let mut first = TimeCode::ZERO;
+        let mut fixed = true;
+        for (name, curve) in &effect.keyframes {
+            if effect.name == "audio_eq" && name != AUDIO_BYPASS_PARAMETER {
+                continue;
+            }
+            let next = curve.keyframes.partition_point(|key| key.at <= at);
+            if let Some(key) = curve.keyframes[..next].last() {
+                first = first.max(key.at);
+                fixed &= next == curve.keyframes.len()
+                    || key.interpolation == kinewright_core::KeyframeInterpolation::Hold;
+            }
+        }
+        let floor = frame_to_samples(first, rate, fps);
+        let boundary = floor.saturating_add(u64::from(samples_to_frame(floor, rate, fps) < first));
+        if fixed && audio_value(effect, AUDIO_BYPASS_PARAMETER, at, 0) == 0 {
+            let settle = match effect.name.as_str() {
+                "audio_eq" => stage_latency_frames(26, rate) + 1, // 32 / (2π × 200 Hz)
+                "audio_parametric_eq" => ParametricEqSettings::read(effect, at)
+                    .coefficients(rate)
+                    .into_iter()
+                    .map(BiquadCoefficients::settle_frames)
+                    .fold(0usize, usize::saturating_add),
+                _ => hum_coefficients(effect, at, rate)
+                    .into_iter()
+                    .map(BiquadCoefficients::settle_frames)
+                    .fold(0usize, usize::saturating_add),
+            };
+            if let Some(start) = end.checked_sub(settle as u64)
+                && start >= boundary
+            {
+                return start;
+            }
+        } else if first == TimeCode::ZERO && fixed {
+            // Bypassed since the first sample: its frozen state is the initial state.
+            return end;
+        }
+        end = boundary;
+    }
+    0
 }
 
 struct AudioMixer {
@@ -3856,7 +3994,7 @@ struct AudioMixer {
     processor: AudioMixProcessor,
     /// AU4 §3.8 rule 73: the two inputs `open` derived the segment list from,
     /// so a live shaping update can re-derive exactly the same list.
-    decode_from: TimeCode,
+    decode_from: u64,
     output_rate: u32,
 }
 
@@ -3888,11 +4026,11 @@ fn audio_segment_samples(
     segment: &crate::timeline::TimelineAudioSegment,
     source_rate: Rational,
     project_rate: Rational,
-    decode_from: TimeCode,
+    decode_from: u64,
     output_rate: u32,
 ) -> AudioSampleSpan {
     let run_start = frame_to_samples(segment.project.start, output_rate, project_rate);
-    let project_start = run_start.max(frame_to_samples(decode_from, output_rate, project_rate));
+    let project_start = run_start.max(decode_from);
     AudioSampleSpan {
         project_start,
         project_end: frame_to_samples(segment.project.end, output_rate, project_rate),
@@ -3929,22 +4067,18 @@ impl AudioMixer {
         inputs: Option<&crate::owned_io::PlaybackInputs>,
     ) -> Result<Self, MediaError> {
         let project_end = document.duration;
-        let needs_preroll = needs_seek_preroll(document, project_from);
-        let decode_from = if needs_preroll {
-            TimeCode::ZERO
-        } else {
-            project_from
-        };
-        if decode_from < TimeCode::ZERO || project_end <= decode_from {
+        if project_from < TimeCode::ZERO || project_end <= project_from {
             return Err(MediaError::Backend(format!(
                 "timeline audio range must be non-empty and non-negative: {}..{}",
-                decode_from.0, project_end.0
+                project_from.0, project_end.0
             )));
         }
+        let target_sample = frame_to_samples(project_from, output_rate, document.fps);
+        let decode_from = seek_decode_start(document, target_sample, output_rate);
         let segments = timeline_audio_segments(document, TimeCode::ZERO..project_end)?;
         let mut sources = Vec::with_capacity(segments.len());
         for segment in segments {
-            if segment.project.end <= decode_from {
+            if frame_to_samples(segment.project.end, output_rate, document.fps) <= decode_from {
                 continue;
             }
             let clip = document.clip(segment.clip).ok_or_else(|| {
@@ -3958,6 +4092,13 @@ impl AudioMixer {
             let clip_duration = document
                 .clip_duration(clip)
                 .map_err(|error| MediaError::Backend(error.to_string()))?;
+            let run_origin = if document.audio_mix.buses.is_empty()
+                && document.audio_mix.master.effects.is_empty()
+            {
+                samples.source_start
+            } else {
+                frame_to_samples(segment.source.start, output_rate, asset.fps)
+            };
             sources.push(AudioMixSource {
                 legacy_media: crate::locator::capture(),
                 track: segment.track,
@@ -3967,6 +4108,7 @@ impl AudioMixer {
                 output_rate,
                 output_channels,
                 source_sample_start: samples.source_start,
+                run_origin,
                 source_sample_end: samples.source_end,
                 project_sample_start: samples.project_start,
                 project_sample_end: samples.project_end,
@@ -3980,7 +4122,6 @@ impl AudioMixer {
                 finished: false,
             });
         }
-        let target_sample = frame_to_samples(project_from, output_rate, document.fps);
         let latency = u64::try_from(graph_latency_frames(
             &document.audio_mix.lookahead_milliseconds(),
             output_rate,
@@ -3996,7 +4137,7 @@ impl AudioMixer {
             ),
             sources,
             output_channels: usize::from(output_channels),
-            cursor_sample: frame_to_samples(decode_from, output_rate, document.fps),
+            cursor_sample: decode_from,
             end_sample: frame_to_samples(project_end, output_rate, document.fps)
                 .saturating_add(latency),
             latency,
@@ -4060,14 +4201,16 @@ impl AudioMixer {
     fn update_clip_shaping(&mut self, document: &Document) -> bool {
         let output_rate = self.output_rate;
         let project_end = document.duration;
-        if project_end <= self.decode_from {
+        if frame_to_samples(project_end, output_rate, document.fps) <= self.decode_from {
             return false;
         }
         let Ok(mut segments) = timeline_audio_segments(document, TimeCode::ZERO..project_end)
         else {
             return false;
         };
-        segments.retain(|segment| segment.project.end > self.decode_from);
+        segments.retain(|segment| {
+            frame_to_samples(segment.project.end, output_rate, document.fps) > self.decode_from
+        });
         if segments.len() != self.sources.len() {
             return false;
         }
@@ -4887,10 +5030,10 @@ impl AudioDecoder {
             path,
             output_rate,
             output_channels,
-            target_sample,
-            end_sample,
+            target_sample..end_sample,
             source,
             None,
+            target_sample,
         )
     }
 
@@ -4898,11 +5041,12 @@ impl AudioDecoder {
         path: &Path,
         output_rate: u32,
         output_channels: u16,
-        target_sample: u64,
-        end_sample: u64,
+        range: std::ops::Range<u64>,
         source: Option<&crate::owned_io::CertifiedSource>,
         cancel: Option<Arc<AtomicBool>>,
+        run_origin: u64,
     ) -> Result<Self, MediaError> {
+        let end_sample = range.end;
         let mut input = if let Some(source) = source {
             crate::owned_io::DecodeInput::open(
                 source,
@@ -4934,6 +5078,20 @@ impl AudioDecoder {
             .decoder()
             .audio()
             .map_err(|error| media_error(path, "could not open the audio decoder", error))?;
+        let target_sample = if run_origin == range.start
+            || (decoder.id().name().starts_with("pcm_") && decoder.rate() == output_rate)
+        {
+            range.start
+        } else if decoder.id().name().starts_with("pcm_") && input.format().name() == "wav" {
+            // WAV seeks to a PCM sample. Integral seconds relative to the original
+            // anchor preserve the resampler phase at both rates; prime its filter.
+            let rate = u64::from(output_rate).max(1);
+            run_origin + ((range.start - run_origin) / rate).saturating_sub(1) * rate
+        } else {
+            // AAC noise synthesis, for example, depends on decoder history even
+            // after overlap priming. Preserve this segment’s original decode.
+            run_origin
+        };
         let target_us = i64::try_from(
             u128::from(target_sample).saturating_mul(u128::from(AV_TIME_BASE as u64))
                 / u128::from(output_rate),
@@ -6492,7 +6650,7 @@ mod tests {
         let mut document = processor_document(fps, 30, Vec::new());
         document.audio_mix.tracks = vec![track_mix(1, -60, 25, false, false)];
 
-        assert!(!needs_seek_preroll(&document, TimeCode(5)));
+        assert_eq!(seek_decode_start(&document, 24_000, 48_000), 24_000);
         let mixer = AudioMixer::open(&document, TimeCode(5), 48_000, 2, None).unwrap();
         assert_eq!(
             mixer.cursor_sample,
@@ -6509,8 +6667,8 @@ mod tests {
             ducking_sidechain_tracks: Vec::new(),
             gain_curve: None,
         }];
-        assert!(needs_seek_preroll(&with_bus, TimeCode(5)));
-        assert!(!needs_seek_preroll(&with_bus, TimeCode::ZERO));
+        assert_eq!(seek_decode_start(&with_bus, 24_000, 48_000), 24_000);
+        assert_eq!(seek_decode_start(&with_bus, 0, 48_000), 0);
     }
 
     fn loud_sine(label: &str, frequency: u16) -> GeneratedMedia {
@@ -8380,6 +8538,95 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg_attr(
+        not(feature = "slow-tests"),
+        ignore = "slow tier: cargo test --features slow-tests"
+    )]
+    fn late_seek_preserves_the_denoise_block_grid_and_output() {
+        crate::initialize_ffmpeg().unwrap();
+        let fps = Rational::new(30, 1).unwrap();
+        let pcm = (0_i32..192_000)
+            .map(|i| {
+                let saw = i16::try_from(i % 151).unwrap() - 75;
+                f32::from(saw) / 100.0
+            })
+            .collect::<Vec<_>>();
+        let source = GeneratedMedia::from_bytes("seek-denoise", "wav", &wav_f32(&pcm, 48_000, 1));
+        let mut document = processor_document(fps, 120, Vec::new());
+        let mut asset = audio_asset(1, source.path(), "saw", fps);
+        asset.duration = TimeCode(120);
+        document.media_pool.push(asset);
+        document.tracks[0].clips.push(audio_clip(1, 1, 0..120, 0));
+        document.audio_mix.master.effects = vec![denoise_effect(1, 180, Some(-600))];
+        document.validate().unwrap();
+        let reference = AudioMixer::open(&document, TimeCode::ZERO, 48_000, 1, None)
+            .unwrap()
+            .render_remaining()
+            .unwrap();
+        let target = TimeCode(95);
+        let mut seek = AudioMixer::open(&document, target, 48_000, 1, None).unwrap();
+        assert!(seek.sources[0].project_sample_start > 0);
+        let output = seek.render_remaining().unwrap();
+        let expected =
+            &reference[usize::try_from(frame_to_samples(target, 48_000, fps)).unwrap()..];
+        assert_eq!(output.len(), expected.len());
+        assert!(output.iter().any(|sample| sample.abs() > 0.05));
+        let residual = expected
+            .iter()
+            .zip(&output)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(residual <= 1.0e-6, "seek error {residual}");
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "slow-tests"),
+        ignore = "slow tier: cargo test --features slow-tests"
+    )]
+    fn resampled_pcm_and_aac_keep_their_continuous_decode_on_a_late_seek() {
+        let fps = Rational::new(30, 1).unwrap();
+        for (rate, extension, codec) in [(44100, "wav", "pcm_s16le"), (48000, "m4a", "aac")] {
+            let source = GeneratedMedia::ffmpeg(
+                "seek-codec",
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("sine=frequency=873:sample_rate={rate}:duration=4"),
+                    "-c:a",
+                    codec,
+                ],
+                extension,
+            );
+            let mut doc = processor_document(fps, 120, Vec::new());
+            let mut asset = audio_asset(1, source.path(), "long", fps);
+            asset.duration = TimeCode(120);
+            doc.media_pool = vec![asset];
+            doc.tracks[0].clips = vec![audio_clip(1, 1, 0..120, 0)];
+            doc.audio_mix.master.effects =
+                vec![audio_effect(1, "audio_eq", &[("mid_gain_tenth_db", -20)])];
+            let a = AudioMixer::open(&doc, TimeCode(0), 48000, 1, None)
+                .unwrap()
+                .render_remaining()
+                .unwrap();
+            let b = AudioMixer::open(&doc, TimeCode(95), 48000, 1, None)
+                .unwrap()
+                .render_remaining()
+                .unwrap();
+            let start = usize::try_from(frame_to_samples(TimeCode(95), 48000, fps)).unwrap();
+            let diff = a[start..]
+                .iter()
+                .zip(&b)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert_eq!(a.len() - start, b.len());
+            assert!(b.iter().any(|sample| sample.abs() > 0.01));
+            assert!(diff <= 1.0e-6, "{codec}/{rate} differed by {diff}");
+        }
+    }
+
     /// AU2 §7 item A16 (A2): `measure_mix_levels` over a range containing one
     /// impulse reports it in the track stem, the bus stem, and the master, and
     /// all three report the same `sample_frames`. AU3 §3.3 / A11: the range is
@@ -8740,8 +8987,8 @@ mod tests {
         document.validate().expect("the fixture should validate");
 
         assert!(document.audio_mix.buses.is_empty());
-        assert!(needs_seek_preroll(&document, TimeCode(5)));
-        assert!(!needs_seek_preroll(&document, TimeCode::ZERO));
+        assert_eq!(seek_decode_start(&document, 24_000, 48_000), 0);
+        assert_eq!(seek_decode_start(&document, 0, 48_000), 0);
         let mixer = AudioMixer::open(&document, TimeCode(5), 48_000, 2, None).unwrap();
         assert_eq!(mixer.sources.len(), 1);
         assert_eq!(mixer.sources[0].project_sample_start, 0);
@@ -8754,7 +9001,7 @@ mod tests {
         let mut faded = document.clone();
         faded.audio_mix.master.effects.clear();
         faded.audio_mix.master.gain_tenth_db = -60;
-        assert!(!needs_seek_preroll(&faded, TimeCode(5)));
+        assert_eq!(seek_decode_start(&faded, 24_000, 48_000), 24_000);
     }
 
     /// AU2 §7 item B8 / §5.10(e): the two laws, their exact cardinals, and the

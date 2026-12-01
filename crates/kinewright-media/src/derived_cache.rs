@@ -12,8 +12,6 @@ use crossbeam_channel::{Receiver, Sender};
 use kinewright_core::{ExportCancellation, MediaError};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::sha256::sha256_file;
-
 /// A cache keeps the application boundary, including across later reads/writes.
 #[derive(Clone)]
 pub(crate) struct CacheDirectory {
@@ -119,6 +117,7 @@ impl<S> StatusReporter<S> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn update(&self, path: &Path, status: S) {
         if let Ok(mut states) = self.states.write() {
             let key = MediaPath::current(path);
@@ -166,16 +165,9 @@ impl<S> StatusReporter<S> {
             states.retain(|key, _| key.authority != Some(authority));
         }
     }
-
-    pub(crate) fn should_queue(&self, path: &Path, blocks_queue: impl FnOnce(&S) -> bool) -> bool {
-        self.states.read().map_or(true, |states| {
-            states
-                .get(&MediaPath::current(path))
-                .is_none_or(|status| !blocks_queue(status))
-        })
-    }
 }
 
+#[cfg(test)]
 impl<S: Clone> StatusReporter<S> {
     pub(crate) fn get_or(&self, path: &Path, default: S) -> S {
         self.states
@@ -183,6 +175,149 @@ impl<S: Clone> StatusReporter<S> {
             .ok()
             .and_then(|states| states.get(&MediaPath::current(path)).cloned())
             .unwrap_or(default)
+    }
+}
+
+enum JobState<S> {
+    Active(ExportCancellation, S),
+    Done(S),
+}
+
+impl<S> JobState<S> {
+    fn done(&self) -> bool {
+        matches!(self, Self::Done(_))
+    }
+
+    fn cancel(&self) -> bool {
+        if let Self::Active(token, _) = self {
+            token.cancel();
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct JobStates<S> {
+    entries: StatusReporter<JobState<S>>,
+    cancelled: S,
+}
+
+impl<S: Clone> JobStates<S> {
+    pub(crate) fn new(cancelled: S) -> Self {
+        Self {
+            entries: StatusReporter::new(),
+            cancelled,
+        }
+    }
+
+    pub(crate) fn start(
+        &self,
+        path: &Path,
+        queued: S,
+        complete: impl FnOnce(&S) -> bool,
+    ) -> Option<ExportCancellation> {
+        self.entries
+            .change(path, JobState::done, |previous| {
+                let blocked = match &previous {
+                    Some(JobState::Active(token, _)) => !token.is_cancelled(),
+                    Some(JobState::Done(status)) => complete(status),
+                    None => false,
+                };
+                if blocked {
+                    return (previous, None);
+                }
+                let token = ExportCancellation::default();
+                (Some(JobState::Active(token.clone(), queued)), Some(token))
+            })
+            .flatten()
+    }
+
+    pub(crate) fn get_or(&self, path: &Path, default: S) -> S {
+        self.entries
+            .read(path, |entry| {
+                entry.map(|entry| match entry {
+                    JobState::Active(token, _) if token.is_cancelled() => self.cancelled.clone(),
+                    JobState::Active(_, status) | JobState::Done(status) => status.clone(),
+                })
+            })
+            .flatten()
+            .unwrap_or(default)
+    }
+
+    fn update_active(
+        &self,
+        path: &Path,
+        token: &ExportCancellation,
+        next: impl FnOnce(ExportCancellation) -> JobState<S>,
+    ) {
+        self.entries
+            .change(path, JobState::done, |previous| match previous {
+                Some(JobState::Active(current, _)) if &current == token => {
+                    (Some(next(current)), ())
+                }
+                other => (other, ()),
+            });
+    }
+
+    pub(crate) fn progress(&self, path: &Path, token: &ExportCancellation, status: S) {
+        self.update_active(path, token, |current| JobState::Active(current, status));
+    }
+
+    pub(crate) fn finish(&self, path: &Path, token: &ExportCancellation, status: S) {
+        self.update_active(path, token, |current| {
+            JobState::Done(if current.is_cancelled() {
+                self.cancelled.clone()
+            } else {
+                status
+            })
+        });
+    }
+
+    /// Activation can cancel a queued job before the worker observes its revoked grant.
+    pub(crate) fn refuse_admission(&self, path: &Path, token: &ExportCancellation, status: S) {
+        self.update_active(path, token, |_| JobState::Done(status));
+    }
+
+    pub(crate) fn register(&self, path: &Path, status: S) {
+        self.entries.change(path, JobState::done, |previous| {
+            if let Some(entry) = previous {
+                entry.cancel();
+            }
+            (Some(JobState::Done(status)), ())
+        });
+    }
+
+    pub(crate) fn cancel(&self, path: &Path) -> bool {
+        self.entries
+            .read(path, |entry| entry.is_some_and(JobState::cancel))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn cancel_all(&self, all_authorities: bool) {
+        let authority = crate::locator::capture()
+            .as_ref()
+            .map(kinewright_core::LegacyMediaGrant::identity);
+        if let Ok(entries) = self.entries.states.read() {
+            for (key, entry) in entries.iter() {
+                if all_authorities || key.authority == authority {
+                    entry.cancel();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn retire(&self, authority: kinewright_core::LegacyMediaIdentity) {
+        if let Ok(mut entries) = self.entries.states.write() {
+            entries.retain(|key, entry| {
+                if key.authority == Some(authority) {
+                    entry.cancel();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
     }
 }
 
@@ -194,6 +329,7 @@ pub(crate) struct CancellationRegistry {
 
 impl CancellationRegistry {
     /// Start one job unless the same asset is already queued or running.
+    #[cfg(test)]
     pub(crate) fn start(&self, path: &Path) -> Option<ExportCancellation> {
         let mut active = self.active.lock().ok()?;
         if active.contains_key(&MediaPath::current(path)) {
@@ -273,16 +409,46 @@ impl CancellationRegistry {
     }
 }
 
-/// Content hashes are deliberately recomputed for every request. File size
-/// and modification time are useful diagnostics but are not a source identity:
-/// a same-size replacement can preserve both values on some filesystems.
+/// Worker-local digests bound to the opened file and its native change time.
 #[derive(Default)]
-pub(crate) struct ContentHashes;
+pub(crate) struct ContentHashes {
+    entries: HashMap<MediaPath, (crate::sha256::FileStamp, String)>,
+}
 
 impl ContentHashes {
-    #[allow(clippy::unused_self)]
     pub(crate) fn get(&mut self, path: &Path) -> Result<String, MediaError> {
-        sha256_file(path)
+        let (mut file, _) = crate::sha256::open_regular_file(path)?;
+        let Some(before) = crate::sha256::FileStamp::read(&file)
+            .ok()
+            .filter(crate::sha256::FileStamp::supports_digest_reuse)
+        else {
+            // Some filesystems do not supply a native ID or change timestamp.
+            return crate::sha256::sha256_file(path);
+        };
+        let key = MediaPath::current(path);
+        if let Some((generation, digest)) = self.entries.get(&key)
+            && *generation == before
+        {
+            return Ok(digest.clone());
+        }
+        let digest = crate::sha256::hash_reader(&mut file, path)?;
+        if before
+            != crate::sha256::FileStamp::read(&file)
+                .map_err(|error| cache_error("inspect source generation", &error))?
+        {
+            return Err(MediaError::Backend(format!(
+                "media {} changed while hashing",
+                path.display()
+            )));
+        }
+        if self.entries.len() >= 4096
+            && !self.entries.contains_key(&key)
+            && let Some(evicted) = self.entries.keys().next().cloned()
+        {
+            self.entries.remove(&evicted);
+        }
+        self.entries.insert(key, (before, digest.clone()));
+        Ok(digest)
     }
 }
 
@@ -611,7 +777,7 @@ mod tests {
         let directory = TempDirectory::new("content-hash-stale");
         let path = directory.path("source.bin");
         fs::write(&path, b"first").unwrap();
-        let mut hashes = ContentHashes;
+        let mut hashes = ContentHashes::default();
         let first = hashes.get(&path).unwrap();
         assert_eq!(first, sha256_file(&path).unwrap());
 
@@ -627,7 +793,7 @@ mod tests {
         let path = directory.path("source.bin");
         fs::write(&path, b"first").unwrap();
         let original_modified = fs::metadata(&path).unwrap().modified().unwrap();
-        let mut hashes = ContentHashes;
+        let mut hashes = ContentHashes::default();
         let first = hashes.get(&path).unwrap();
 
         fs::write(&path, b"other").unwrap();

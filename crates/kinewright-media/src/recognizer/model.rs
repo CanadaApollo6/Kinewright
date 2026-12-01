@@ -111,45 +111,8 @@ impl From<io::Error> for Error {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileStamp {
-    length: u64,
-    identity: [u64; 2],
-    modified: [i64; 2],
-    changed: [i64; 2],
-}
-impl FileStamp {
-    fn read(file: &File) -> Result<Self, Error> {
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(Error::Model(ModelError::InvalidSpec));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            Ok(Self {
-                length: metadata.len(),
-                identity: [metadata.dev(), metadata.ino()],
-                modified: [metadata.mtime(), metadata.mtime_nsec()],
-                changed: [metadata.ctime(), metadata.ctime_nsec()],
-            })
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt as _;
-            let info = winapi_util::file::information(file)?;
-            let modified = i64::try_from(metadata.last_write_time())
-                .map_err(|_| Error::Model(ModelError::Changed))?;
-            Ok(Self {
-                length: metadata.len(),
-                identity: [info.volume_serial_number(), info.file_index()],
-                modified: [modified, 0],
-                changed: [crate::nemo::file_change_time(file)?, 0],
-            })
-        }
-    }
-}
+use crate::sha256::FileStamp;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
