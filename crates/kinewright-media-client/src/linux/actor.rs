@@ -491,56 +491,67 @@ impl Actor {
                 continue;
             };
             self.generation = next;
-            item.request.explicit_retry = false;
-            item.degraded |= !control.handle.available;
-            let mode = if item.degraded {
-                Mode::Degraded
-            } else {
-                Mode::Scope
-            };
-            self.status.degraded.store(item.degraded, Ordering::Release);
-            if item.degraded {
-                eprintln!(
-                    "MS2_RESOURCE_MODE degraded rss_poll_ms=100 admitted={} address_space={}",
-                    self.config.limits.private_memory, self.config.limits.address_space
-                );
+            let control = control.handle.clone();
+            self.launch_pending(item, control);
+        }
+    }
+    fn launch_pending(&mut self, mut item: Pending, control: super::controller::Handle) {
+        item.request.explicit_retry = false;
+        item.degraded |= !control.available;
+        let mode = if item.degraded {
+            Mode::Degraded
+        } else {
+            Mode::Scope
+        };
+        self.status.degraded.store(item.degraded, Ordering::Release);
+        if item.degraded {
+            eprintln!(
+                "MS2_RESOURCE_MODE degraded rss_poll_ms=100 admitted={} address_space={}",
+                self.config.limits.private_memory, self.config.limits.address_space
+            );
+        }
+        let launch = worker::Launch {
+            helper: &self.config.helper,
+            limits: self.config.limits,
+            mode,
+            controller: control,
+            generation: self.generation,
+            selected: [item.request.video, item.request.audio],
+            source: item.request.source.file(),
+            spawner: self.spawner.as_ref().map(std::os::fd::AsFd::as_fd),
+            // Measurement observers really are shared across independent
+            // I/O workers; no observer or extra sharing ships by default.
+            #[cfg(feature = "slow-tests")]
+            observer: self.config.observer.as_ref().map(Arc::clone),
+            #[cfg(feature = "slow-tests")]
+            held_cleanup: self.config.held_cleanup.as_ref().map(Arc::clone),
+            #[cfg(feature = "slow-tests")]
+            scope_seam: self.config.scope_seam,
+        };
+        let launch_started = Instant::now();
+        match worker::start(launch) {
+            Ok(running) => {
+                let launched = Instant::now();
+                item.earlier_timing.launch += launched.saturating_duration_since(launch_started);
+                #[cfg(feature = "slow-tests")]
+                self.status.launches.fetch_add(1, Ordering::AcqRel);
+                // Start the decode window after spawn completes so a slow
+                // helper launch on a busy host does not expire before the
+                // I/O thread leaves Phase::Launch (AF-T10).
+                self.active.push(Job::launched(item, running, launched));
             }
-            let launch = worker::Launch {
-                helper: &self.config.helper,
-                limits: self.config.limits,
-                mode,
-                controller: control.handle.clone(),
-                generation: self.generation,
-                selected: [item.request.video, item.request.audio],
-                source: item.request.source.file(),
-                spawner: self.spawner.as_ref().map(std::os::fd::AsFd::as_fd),
-                // Measurement observers really are shared across independent
-                // I/O workers; no observer or extra sharing ships by default.
-                #[cfg(feature = "slow-tests")]
-                observer: self.config.observer.as_ref().map(Arc::clone),
-                #[cfg(feature = "slow-tests")]
-                held_cleanup: self.config.held_cleanup.as_ref().map(Arc::clone),
-                #[cfg(feature = "slow-tests")]
-                scope_seam: self.config.scope_seam,
-            };
-            match worker::start(launch) {
-                Ok(running) => {
-                    #[cfg(feature = "slow-tests")]
-                    self.status.launches.fetch_add(1, Ordering::AcqRel);
-                    self.active.push(Job::launched(item, running, now));
+            Err(error) => {
+                let failed_at = Instant::now();
+                let result = Err(error.into());
+                let identity = item.request.source.identity();
+                let recorded = self
+                    .queue
+                    .circuit
+                    .record(identity, Health::of(&result), failed_at);
+                if recorded.paused {
+                    self.queue.clear_for_pause(&self.status, failed_at);
                 }
-                Err(error) => {
-                    let result = Err(error.into());
-                    let identity = item.request.source.identity();
-                    let recorded = self
-                        .queue
-                        .circuit
-                        .record(identity, Health::of(&result), now);
-                    if recorded.paused {
-                        self.queue.clear_for_pause(&self.status, now);
-                    }
-                    let _ = item.reply.send(result);
-                }
+                let _ = item.reply.send(result);
             }
         }
     }
@@ -851,5 +862,46 @@ mod tests {
         assert!(sample.observe(None, deadline).is_err());
         assert_eq!(sample.observe(Some(0), deadline).unwrap(), Some(0));
         assert_eq!(sample.observe(None, deadline + TICK).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn af_t10_post_spawn_launch_timestamp_keeps_full_decode_window() {
+        use std::{sync::mpsc, time::Duration};
+        struct NullInput(std::fs::File);
+        impl super::super::Source for NullInput {
+            fn file(&self) -> &std::fs::File {
+                &self.0
+            }
+            fn identity(&self) -> [u8; 32] {
+                [0; 32]
+            }
+            fn check(&self) -> Result<(), kinewright_core::MediaError> {
+                Ok(())
+            }
+        }
+        let queued = Instant::now();
+        let slow_spawn = super::super::INITIAL_DEADLINE + Duration::from_secs(1);
+        let launched = queued + slow_spawn;
+        let (reply, _rx) = mpsc::sync_channel(1);
+        let mut item = Pending {
+            request: Request {
+                source: Box::new(NullInput(std::fs::File::open("/dev/null").unwrap())),
+                video: None,
+                audio: None,
+                cancel: Arc::default(),
+                explicit_retry: false,
+            },
+            reply,
+            queued,
+            degraded: false,
+            earlier_timing: ProbeTiming::default(),
+        };
+        item.earlier_timing.launch += launched.saturating_duration_since(queued);
+        let (running, finish_cleanup) = worker::cleanup_fixture(false, None);
+        let job = Job::launched(item, running, launched);
+        assert_eq!(job.deadline, launched + super::super::INITIAL_DEADLINE);
+        assert_eq!(job.pending.earlier_timing.launch, slow_spawn);
+        let _ = finish_cleanup.send(());
+        let _ = job.running.thread.join();
     }
 }
