@@ -25,7 +25,7 @@ use crate::{
     color_pipeline::{
         PrimaryCorrection, encode_delivery_for_description, encode_monitor_rgba8_for_description,
     },
-    conversion::monitor_rgba8,
+    conversion::{delivery_rgba16, monitor_rgba8},
     frame::WorkingFrame,
     lut::{CubeLut, parse_cube_lut},
     lut_store::LutLibrary,
@@ -3055,6 +3055,19 @@ impl Compositor {
                 .saturating_mul(usize::try_from(height).unwrap_or_default())
                 .saturating_mul(8),
         );
+        if delivery.transfer == ColorTransfer::Bt709 {
+            self.for_each_pixel_bits(width, height, output, encoder, frame, |bits| {
+                for channel in delivery_rgba16(bits) {
+                    rgba64le.extend_from_slice(&channel.to_le_bytes());
+                }
+                Ok(())
+            })?;
+            return Ok(DeliveryFrame {
+                width,
+                height,
+                rgba64le,
+            });
+        }
         self.for_each_linear_pixel(width, height, output, encoder, frame, |linear| {
             let delivery_code =
                 encode_delivery_for_description(linear, delivery).map_err(|error| {

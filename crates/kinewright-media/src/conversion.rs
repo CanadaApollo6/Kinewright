@@ -19,8 +19,8 @@ use kinewright_core::{
 };
 
 use crate::color_pipeline::{
-    ColorPipelineError, decode_transfer, encode_monitor_rgba8, expand_native_range,
-    rgba64_normalization_max,
+    ColorPipelineError, decode_transfer, encode_delivery_rgba16, encode_monitor_rgba8,
+    expand_native_range, rgba64_normalization_max,
 };
 
 const CODES: usize = 1 << 16;
@@ -142,6 +142,24 @@ pub(crate) static MONITOR: LazyLock<(Vec<u8>, Vec<u8>)> = LazyLock::new(|| {
 /// Exactly `encode_monitor_rgba8` of the f16 working pixel `bits`.
 pub(crate) fn monitor_rgba8(bits: [u16; 4]) -> [u8; 4] {
     let (rgb, alpha) = &*MONITOR;
+    let [r, g, b, a] = bits.map(usize::from);
+    [rgb[r], rgb[g], rgb[b], alpha[a]]
+}
+
+/// Exact BT.709 delivery RGBA16 codes per f16 bit pattern, RGB then alpha,
+/// each entry computed by `encode_delivery_rgba16`'s own f32 math.
+static DELIVERY: LazyLock<(Vec<u16>, Vec<u16>)> = LazyLock::new(|| {
+    (0..=u16::MAX)
+        .map(|bits| {
+            let [rgb, _, _, alpha] = encode_delivery_rgba16([f16::from_bits(bits).to_f32(); 4]);
+            (rgb, alpha)
+        })
+        .unzip()
+});
+
+/// Exactly `encode_delivery_rgba16` of the f16 working pixel `bits`.
+pub(crate) fn delivery_rgba16(bits: [u16; 4]) -> [u16; 4] {
+    let (rgb, alpha) = &*DELIVERY;
     let [r, g, b, a] = bits.map(usize::from);
     [rgb[r], rgb[g], rgb[b], alpha[a]]
 }
@@ -528,5 +546,23 @@ mod tests {
         }
         assert_eq!(monitor_rgba8([f16::INFINITY.to_bits(); 4]), [255; 4]);
         assert_eq!(monitor_rgba8([f16::NEG_INFINITY.to_bits(); 4]), [0; 4]);
+    }
+
+    #[test]
+    fn delivery_table_equals_the_f32_encode_for_every_f16_pattern() {
+        for bits in 0..=u16::MAX {
+            let linear = f16::from_bits(bits).to_f32();
+            let rotated = [bits, bits.rotate_left(5), !bits, bits ^ 0x3C00];
+            let expected = encode_delivery_rgba16(rotated.map(|b| f16::from_bits(b).to_f32()));
+            assert_eq!(delivery_rgba16(rotated), expected, "{bits:#06x}");
+            if linear.is_nan() || linear <= 0.0 {
+                assert_eq!(delivery_rgba16([bits; 4]), [0; 4], "{bits:#06x}");
+            }
+        }
+        assert_eq!(
+            delivery_rgba16([f16::INFINITY.to_bits(); 4]),
+            [crate::color_pipeline::DELIVERY_INTERMEDIATE_WHITE; 4]
+        );
+        assert_eq!(delivery_rgba16([f16::NEG_INFINITY.to_bits(); 4]), [0; 4]);
     }
 }

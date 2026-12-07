@@ -566,7 +566,8 @@ fn encode_document(
     if settings.video_codec == DELIVERY_VIDEO_CODEC {
         video_options.set("preset", "medium");
         video_options.set("x264-params", DELIVERY_X264_PARAMS);
-        video_options.set("threads", "1");
+        let threads = delivery_x264_threads().to_string();
+        video_options.set("threads", &threads);
     }
     let mut video_encoder = video_encoder
         .open_as_with(video_codec, video_options)
@@ -624,7 +625,7 @@ fn encode_document(
         .ok_or_else(|| MediaError::Backend("audio output stream disappeared".to_owned()))?
         .time_base();
 
-    let mut renderer = FrameRenderer::new(gpu);
+    let mut renderer = FrameRenderer::new_export(gpu);
     match source {
         ExportSource::Legacy(context) => {
             renderer.set_legacy_media(Some(context.grant));
@@ -867,6 +868,14 @@ const DELIVERY_INTERMEDIATE_BYTES_PER_PIXEL: usize = 8;
 
 /// The only video encoder that may carry the managed delivery tags.
 const DELIVERY_VIDEO_CODEC: &str = "libx264";
+
+/// Bounded x264 encoder threads: enough to parallelize 1080p/4K delivery
+/// without unbounded frame-thread memory growth on high-core hosts.
+fn delivery_x264_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(8)
+}
 
 /// The x264 parameter string both delivery lanes encode with (CC6 4.3).
 ///

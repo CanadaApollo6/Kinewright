@@ -767,10 +767,26 @@ impl Drop for PreviewAside<'_> {
     }
 }
 
+/// Decoder slot identity inside [`FrameRenderer`]. Preview and seek renders
+/// always use `slot = 0`; sequential export allocates distinct slots when
+/// overlapping tracks read the same source asset at different timestamps so
+/// they do not ping-pong a single decoder.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DecoderSlotKey {
+    source: VideoSourceKey,
+    slot: u32,
+}
+
+impl DecoderSlotKey {
+    const fn primary(source: VideoSourceKey) -> Self {
+        Self { source, slot: 0 }
+    }
+}
+
 /// The single frame-rendering path used by both playback preview and export.
 pub(crate) struct FrameRenderer {
-    video_sources: HashMap<VideoSourceKey, VideoSource>,
-    source_order: VecDeque<VideoSourceKey>,
+    video_sources: HashMap<DecoderSlotKey, VideoSource>,
+    source_order: VecDeque<DecoderSlotKey>,
     compositor: Compositor,
     title_rasterizer: crate::title::TitleRasterizer,
     title_cache: HashMap<TitleCacheKey, WorkingFrame>,
@@ -783,8 +799,12 @@ pub(crate) struct FrameRenderer {
     pub(crate) rasterized: usize,
     cache_budget: usize,
     /// PF1 K-6: `Some` for the preview renderer (window cap and eviction by
-    /// distance); `None` keeps today's policy for proofs, export and benches.
+    /// distance); `None` keeps today's policy for proofs and benches.
     preview: Option<PreviewDemand>,
+    /// Sequential delivery export: split cache prefetch across active video
+    /// streams and assign distinct decoder slots when overlapping tracks read
+    /// one asset at different source timestamps.
+    sequential_export: bool,
     /// CC4 2.4: the verified lattices every `technical_lut` / `creative_look`
     /// node resolves against. Bound by the caller to the asset hashes of the
     /// document it is about to render; the renderer never opens a LUT file for
@@ -865,6 +885,7 @@ impl FrameRenderer {
             rasterized: 0,
             cache_budget: FRAME_CACHE_BYTE_BUDGET,
             preview: None,
+            sequential_export: false,
             lut_library: Arc::new(LutLibrary::default()),
             inputs: None,
             export_stop: None,
@@ -878,6 +899,23 @@ impl FrameRenderer {
             preview: Some(PreviewDemand::default()),
             ..Self::new(gpu)
         }
+    }
+
+    /// Sequential delivery export renderer: splits prefetch across concurrent
+    /// video streams and keeps separate decoder slots when overlapping clips
+    /// read the same source asset at different timestamps.
+    pub(crate) fn new_export(gpu: GpuContext) -> Self {
+        Self {
+            sequential_export: true,
+            ..Self::new(gpu)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn legacy_export_fixture(gpu: GpuContext) -> Self {
+        let mut renderer = Self::new_export(gpu);
+        renderer.set_legacy_media(Some(crate::locator::fixture_grant()));
+        renderer
     }
 
     /// Bind the verified LUT library this renderer resolves LUT nodes against
@@ -1079,7 +1117,10 @@ impl FrameRenderer {
     /// Amendment R41's witness: the sources a synchronous decoder is open on.
     #[cfg(test)]
     pub(crate) fn source_keys(&self) -> Vec<VideoSourceKey> {
-        self.video_sources.keys().cloned().collect()
+        self.video_sources
+            .keys()
+            .map(|key| key.source.clone())
+            .collect()
     }
 
     /// H-7: whether a synchronous decoder is open.
@@ -1282,8 +1323,15 @@ impl FrameRenderer {
             };
             merge_boundary_placement(&mut spec, &placement_spec);
         }
-        let layer =
-            self.stage_one_layer(document, spec, resolution, scale, Video::Decode(strategy))?;
+        let layer = self.stage_one_layer(
+            document,
+            spec,
+            resolution,
+            scale,
+            Video::Decode(strategy),
+            0,
+            1,
+        )?;
         Ok(Some(StagedClipLayer {
             track_order: clip_track_order(document, clip_id),
             layer,
@@ -1486,13 +1534,88 @@ impl FrameRenderer {
         if let Video::Decode(_) = video {
             self.set_demand(document, &layer_specs, resolution, scale);
         }
+        let (layer_slots, active_streams) =
+            self.plan_sequential_slots(document, &layer_specs, scale, video);
         let mut decoded_layers = Vec::with_capacity(layer_specs.len());
-        for layer in layer_specs {
-            decoded_layers.push(self.stage_one_layer(document, layer, resolution, scale, video)?);
+        for (layer, slot) in layer_specs.into_iter().zip(layer_slots) {
+            decoded_layers.push(self.stage_one_layer(
+                document,
+                layer,
+                resolution,
+                scale,
+                video,
+                slot,
+                active_streams,
+            )?);
         }
         Ok(decoded_layers)
     }
 
+    /// Assign per-layer decoder slots and active stream count for one frame.
+    /// Preview and seek renders keep slot 0; sequential non-preview renders
+    /// give overlapping layers reading the same asset at different source times
+    /// separate slots so each stream preserves its sequential continuation.
+    fn plan_sequential_slots(
+        &self,
+        document: &Document,
+        layer_specs: &[TimelineVisualLayer],
+        scale: RenderScale,
+        video: Video<'_>,
+    ) -> (Vec<u32>, usize) {
+        if !self.sequential_export || !matches!(video, Video::Decode(DecodeStrategy::Sequential)) {
+            return (vec![0; layer_specs.len()], 1);
+        }
+        let mut assigned: HashMap<(VideoSourceKey, TimeCode), u32> = HashMap::new();
+        let mut claimed: HashMap<VideoSourceKey, HashSet<u32>> = HashMap::new();
+        let mut slots = Vec::with_capacity(layer_specs.len());
+        for layer in layer_specs {
+            let TimelineVisualLayer::Video(layer) = layer else {
+                slots.push(0);
+                continue;
+            };
+            let Some(asset) = document.asset(layer.source.asset) else {
+                slots.push(0);
+                continue;
+            };
+            let key = source_key(
+                asset,
+                scale,
+                self.inputs.as_deref(),
+                self.legacy_media.as_ref(),
+            );
+            let demand = (key.clone(), layer.source.source_at);
+            if let Some(&slot) = assigned.get(&demand) {
+                slots.push(slot);
+                continue;
+            }
+            let used = claimed.entry(key.clone()).or_default();
+            let preferred = self
+                .video_sources
+                .iter()
+                .filter(|(slot_key, source)| {
+                    slot_key.source == key
+                        && !used.contains(&slot_key.slot)
+                        && (source.cache.contains(layer.source.source_at)
+                            || source.decoder.is_continuation(layer.source.source_at))
+                })
+                .map(|(slot_key, _)| slot_key.slot)
+                .min();
+            let slot = preferred.unwrap_or_else(|| {
+                (0..=u32::MAX)
+                    .find(|candidate| !used.contains(candidate))
+                    .unwrap_or(0)
+            });
+            used.insert(slot);
+            assigned.insert(demand, slot);
+            slots.push(slot);
+        }
+        (slots, assigned.len().max(1))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Stages one resolved layer with its sequential slot and active stream count"
+    )]
     fn stage_one_layer(
         &mut self,
         document: &Document,
@@ -1500,6 +1623,8 @@ impl FrameRenderer {
         resolution: (u32, u32),
         scale: RenderScale,
         video: Video<'_>,
+        slot: u32,
+        active_streams: usize,
     ) -> Result<DecodedLayer, MediaError> {
         match layer {
             TimelineVisualLayer::Video(layer) => {
@@ -1527,6 +1652,8 @@ impl FrameRenderer {
                         strategy,
                         &asset.source_fingerprint,
                         &asset.color_description,
+                        slot,
+                        active_streams,
                     )?,
                     Video::Supplied(frames) => {
                         let at = layer.source.source_at;
@@ -1642,6 +1769,8 @@ impl FrameRenderer {
         strategy: DecodeStrategy,
         fingerprint: &MediaSourceFingerprint,
         description: &ColorDescription,
+        slot: u32,
+        active_streams: usize,
     ) -> Result<WorkingFrame, MediaError> {
         let _access = if self.inputs.is_none() {
             Some(crate::locator::LocatorAccess::enter(
@@ -1663,6 +1792,10 @@ impl FrameRenderer {
             scale.max_width(),
         )
         .with_authority(self.inputs.as_deref(), self.legacy_media.as_ref());
+        let slot_key = DecoderSlotKey {
+            source: key.clone(),
+            slot,
+        };
         // Delivery walks the timeline once. Bound its decoded-frame residency
         // while keeping a short forward window for the shared sequential decoder.
         let capacity = if self.export_stop.is_some() {
@@ -1671,7 +1804,7 @@ impl FrameRenderer {
             FRAME_CACHE_CAPACITY
         };
         if let std::collections::hash_map::Entry::Vacant(entry) =
-            self.video_sources.entry(key.clone())
+            self.video_sources.entry(slot_key.clone())
         {
             let threads = crate::decode::default_threads();
             let decoder = if let Some(inputs) = &self.inputs {
@@ -1722,13 +1855,13 @@ impl FrameRenderer {
         }
 
         self.video_sources
-            .get_mut(&key)
+            .get_mut(&slot_key)
             .expect("opened source")
             .decoder
             .check_certified()?;
         let cache_miss = !self
             .video_sources
-            .get(&key)
+            .get(&slot_key)
             .is_some_and(|source| source.cache.contains(source_at));
         if cache_miss {
             let frame_bytes = source_resolution
@@ -1738,6 +1871,9 @@ impl FrameRenderer {
                 DecodeStrategy::Seek => 0,
                 DecodeStrategy::Sequential => match &self.preview {
                     Some(demand) => demand.prefetch(self.cache_budget, frame_bytes),
+                    None if self.sequential_export => {
+                        prefetch_frames_for_streams(self.cache_budget, frame_bytes, active_streams)
+                    }
                     None => prefetch_frames(frame_bytes),
                 },
             };
@@ -1751,10 +1887,10 @@ impl FrameRenderer {
             let window_frames =
                 usize::try_from(end.0.saturating_sub(source_at.0).saturating_add(1))
                     .unwrap_or(usize::MAX);
-            self.reserve_for(frame_bytes.saturating_mul(window_frames), Some(&key));
+            self.reserve_for(frame_bytes.saturating_mul(window_frames), Some(&slot_key));
             let source = self
                 .video_sources
-                .get_mut(&key)
+                .get_mut(&slot_key)
                 .ok_or_else(|| MediaError::Backend("video decoder cache disappeared".to_owned()))?;
             match strategy {
                 DecodeStrategy::Seek => {
@@ -1772,15 +1908,15 @@ impl FrameRenderer {
 
         let frame = self
             .video_sources
-            .get_mut(&key)
+            .get_mut(&slot_key)
             .and_then(|source| {
                 source
                     .cache
                     .frame_at_or_before_bounded(source_at, self.cache_budget)
             })
             .ok_or_else(|| no_frame(asset, source_at))?;
-        self.touch_source(key.clone());
-        self.reserve_for(0, Some(&key));
+        self.touch_source(slot_key);
+        self.reserve_for(0, None);
         Ok(frame)
     }
 
@@ -1828,14 +1964,14 @@ impl FrameRenderer {
     fn pin_demand(&mut self) {
         let demand = self.preview.as_ref().map(|demand| &demand.sources);
         for (key, source) in &mut self.video_sources {
-            match demand.and_then(|sources| sources.get(key)) {
+            match demand.and_then(|sources| sources.get(&key.source)) {
                 Some(points) => source.cache.set_demand(points),
                 None => source.cache.clear_demand(),
             }
         }
     }
 
-    fn touch_source(&mut self, key: VideoSourceKey) {
+    fn touch_source(&mut self, key: DecoderSlotKey) {
         self.source_order.retain(|entry| entry != &key);
         self.source_order.push_back(key);
     }
@@ -1885,7 +2021,7 @@ impl FrameRenderer {
     }
 
     /// Make room for `incoming` bytes that `requesting` is about to decode.
-    fn reserve_for(&mut self, incoming: usize, requesting: Option<&VideoSourceKey>) {
+    fn reserve_for(&mut self, incoming: usize, requesting: Option<&DecoderSlotKey>) {
         while self.total_cache_bytes().saturating_add(incoming) > self.cache_budget {
             if self.evict_video_frame(incoming, requesting) || self.evict_oldest_title_frame() {
                 continue;
@@ -1896,14 +2032,13 @@ impl FrameRenderer {
 
     /// Today's round-robin eviction, or (K-6, preview) inactive sources
     /// first, then the sources over their share, farthest frame first.
-    fn evict_video_frame(&mut self, incoming: usize, requesting: Option<&VideoSourceKey>) -> bool {
+    fn evict_video_frame(&mut self, incoming: usize, requesting: Option<&DecoderSlotKey>) -> bool {
         let Some(demand) = &self.preview else {
             return self.evict_oldest_video_frame();
         };
-        let inactive = self
-            .video_sources
-            .iter_mut()
-            .find(|(key, source)| !demand.sources.contains_key(*key) && source.cache.len() > 0);
+        let inactive = self.video_sources.iter_mut().find(|(key, source)| {
+            !demand.sources.contains_key(&key.source) && source.cache.len() > 0
+        });
         if let Some((_, source)) = inactive {
             return source.cache.evict_oldest();
         }
@@ -1913,15 +2048,20 @@ impl FrameRenderer {
             .sources
             .keys()
             .filter_map(|key| {
-                let held = self.video_sources.get(key)?.cache.byte_len();
-                let bytes = held.saturating_add(if requesting == Some(key) { incoming } else { 0 });
-                (bytes > share).then_some((bytes, key))
+                let slot_key = DecoderSlotKey::primary(key.clone());
+                let held = self.video_sources.get(&slot_key)?.cache.byte_len();
+                let bytes = held.saturating_add(if requesting == Some(&slot_key) {
+                    incoming
+                } else {
+                    0
+                });
+                (bytes > share).then_some((bytes, slot_key))
             })
             .collect::<Vec<_>>();
         over.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
         over.into_iter().any(|(_, key)| {
             self.video_sources
-                .get_mut(key)
+                .get_mut(&key)
                 .is_some_and(|source| source.cache.evict_farthest())
         })
     }
@@ -2249,10 +2389,15 @@ pub(crate) fn d65_assumption(
 }
 
 fn prefetch_frames(frame_bytes: usize) -> i64 {
+    prefetch_frames_for_streams(FRAME_CACHE_BYTE_BUDGET, frame_bytes, 1)
+}
+
+fn prefetch_frames_for_streams(budget: usize, frame_bytes: usize, streams: usize) -> i64 {
     if frame_bytes == 0 {
         return 0;
     }
-    let budget_frames = (FRAME_CACHE_BYTE_BUDGET / frame_bytes).clamp(1, FRAME_CACHE_CAPACITY);
+    let per_stream = frame_bytes.saturating_mul(streams.max(1));
+    let budget_frames = (budget / per_stream).clamp(1, FRAME_CACHE_CAPACITY);
     i64::try_from(budget_frames.saturating_sub(1))
         .unwrap_or(i64::MAX)
         .min(PREFETCH_FRAMES)
@@ -3394,6 +3539,76 @@ mod tests {
         assert!(
             seeks_after_warm_up(FrameRenderer::legacy_fixture(gpu)) > 0,
             "the control"
+        );
+    }
+
+    #[test]
+    fn sequential_export_of_overlapping_same_source_layers_avoids_ping_pong_seeks() {
+        initialize_ffmpeg().expect("FFmpeg should initialize");
+        let Some(gpu) = fixture_gpu_or_skip() else {
+            return;
+        };
+        let (_media, asset) = small_source("export-slots", "testsrc2", 1, 3);
+        let clip_at = |id: u64, source_start: i64| Clip {
+            id: ClipId(id),
+            asset: asset.id,
+            source_range: TimeCode(source_start)..TimeCode(source_start + 15),
+            timeline_start: TimeCode(0),
+            content: ClipContent::Media,
+            effects: Vec::new(),
+            transition_in: None,
+            link: None,
+            audio_gain_tenth_db: 0,
+            audio_fade_in_frames: TimeCode::ZERO,
+            audio_fade_out_frames: TimeCode::ZERO,
+            speed_percent: 100,
+            audio_gain_curve: None,
+            enabled: true,
+            enabled_curve: None,
+            blend_mode: kinewright_core::BlendMode::Normal,
+        };
+        let document = Document {
+            resolution: (64, 36),
+            duration: TimeCode(15),
+            tracks: vec![
+                Track {
+                    id: TrackId(1),
+                    kind: TrackKind::Video,
+                    name: None,
+                    sync_lock: true,
+                    clips: vec![clip_at(1, 0)],
+                },
+                Track {
+                    id: TrackId(2),
+                    kind: TrackKind::Video,
+                    name: None,
+                    sync_lock: true,
+                    clips: vec![clip_at(2, 45)],
+                },
+            ],
+            media_pool: vec![asset],
+            ..Document::default()
+        };
+        document.validate().expect("valid");
+        let mut renderer = FrameRenderer::legacy_export_fixture(gpu);
+        // Tight budget that holds 4 frames across the 2 streams (2 frames each)
+        // so both streams must share the budget without evicting one another.
+        renderer.set_cache_budget(4 * working_bytes((64, 36)));
+        for frame in 0..15 {
+            renderer
+                .render_delivery(
+                    &document,
+                    TimeCode(frame),
+                    (64, 36),
+                    RenderScale::FullResolution,
+                    DecodeStrategy::Sequential,
+                )
+                .expect("sequential delivery render");
+        }
+        assert_eq!(
+            renderer.video_seek_count(),
+            2,
+            "each overlapping sequential stream should seek once instead of ping-ponging"
         );
     }
 }

@@ -2343,6 +2343,11 @@ impl VideoDecoder {
             .map(|pending| pending.first_grid_frame)
     }
 
+    /// Whether `start` continues directly from this decoder's prior sequential window.
+    pub(crate) fn is_continuation(&self, start: TimeCode) -> bool {
+        self.continuation_at == Some(start)
+    }
+
     /// The seeks this decoder made (S2c-1: P-seek's `drag_seeks`).
     pub(crate) fn seek_count(&self) -> u64 {
         self.seek_count
