@@ -78,6 +78,7 @@ use self::tracking::{
     MATTE_INVERT_PARAMETER, MATTE_TRACK_DEAD_ZONE_BASIS_POINTS, MATTE_TRACK_MAX_STEP_BASIS_POINTS,
     MATTE_TRACKING_BOUNDARY,
 };
+#[cfg(any(test, feature = "eval-harness"))]
 pub(crate) use self::tracking::{
     ReframeSubjectProvenance, TrackedSubjectBounds, decode_reframe_subject_provenance,
 };

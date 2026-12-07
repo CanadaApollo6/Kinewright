@@ -1326,3 +1326,193 @@ fn certified_offset_same_source_export_reuses_primary_decoder_under_tight_budget
     );
     fs::remove_file(&offset_out).unwrap();
 }
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "Verifies S13: a late-entering primary decoder reclaims earlier optional slots"
+)]
+fn certified_late_entering_asset_releases_earlier_optional_slot_under_tight_budget() {
+    use kinewright_hash::Sha256;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct DropCharge {
+        live: Arc<AtomicU64>,
+        bytes: u64,
+    }
+    impl Drop for DropCharge {
+        fn drop(&mut self) {
+            self.live.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+
+    fn hash(bytes: &[u8]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(bytes);
+        h.finalize()
+    }
+
+    fn verify_with_budget(
+        path: &Path,
+        live: &Arc<AtomicU64>,
+        peak: Option<&Arc<AtomicU64>>,
+        cap: Option<(u64, &Arc<AtomicU64>)>,
+    ) -> CertifiedSource {
+        let bytes = fs::read(path).unwrap();
+        let chunks: Vec<_> = bytes.chunks(CHUNK_BYTES).map(hash).collect();
+        let table = chunks.as_flattened().to_vec();
+        let live_cb = Arc::clone(live);
+        let peak_cb = peak.map(Arc::clone);
+        let cap_cb = cap.map(|(limit, refusals)| (limit, Arc::clone(refusals)));
+        CertifiedSource::verify(
+            File::open(path).unwrap(),
+            hash(&bytes),
+            bytes.len() as u64,
+            hash(&table),
+            chunks.into(),
+            Arc::new(()),
+            Arc::new(move |n| {
+                let mut current = live_cb.load(Ordering::Acquire);
+                loop {
+                    let next = current.saturating_add(n);
+                    if let Some((limit, refusals)) = &cap_cb
+                        && next > *limit
+                    {
+                        refusals.fetch_add(1, Ordering::AcqRel);
+                        return Err(format!("budget {limit} exceeded by {next}"));
+                    }
+                    match live_cb.compare_exchange_weak(
+                        current,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            if let Some(peak) = &peak_cb {
+                                peak.fetch_max(next, Ordering::AcqRel);
+                            }
+                            return Ok(Arc::new(DropCharge {
+                                live: Arc::clone(&live_cb),
+                                bytes: n,
+                            }) as LifetimeGuard);
+                        }
+                        Err(actual) => current = actual,
+                    }
+                }
+            }),
+        )
+        .unwrap()
+        .with_selected_streams(Some(0), Some(1))
+        .unwrap()
+    }
+
+    let gpu = fallback_gpu().context();
+    let dir = TempDirectory::new("s13-owned-late-asset-budget");
+    let av_a = dir.path("a.mp4");
+    let av_b = dir.path("b.mp4");
+    generate_av(&av_a, "blue", "440");
+    generate_av(&av_b, "green", "660");
+
+    // Measure single-decoder peak so a 2-decoder cap allows A0+A1 on frames 0..6,
+    // then forces B0 at frame 6 to reclaim A1 and continue in single-slot mode.
+    let measure_live = Arc::new(AtomicU64::new(0));
+    let measure_peak = Arc::new(AtomicU64::new(0));
+    let single_source = verify_with_budget(&av_a, &measure_live, Some(&measure_peak), None);
+    let asset_a = probed(&av_a, 1);
+    let asset_b = probed(&av_b, 2);
+    let mut single_doc = simple_document(asset_a.clone(), RESOLUTION);
+    single_doc.tracks[0].clips[0].source_range = TimeCode(0)..TimeCode(14);
+    single_doc.duration = TimeCode(14);
+    single_doc.validate().unwrap();
+    let fonts = crate::owned_io::ManifestFonts::bind([]);
+    let single_inputs = Arc::new(
+        PlaybackInputs::admit(
+            Arc::new(single_doc.clone()),
+            BTreeMap::from([(AssetId(1), single_source)]),
+            Arc::new(LutLibrary::default()),
+            Arc::new(()),
+            fonts.clone(),
+        )
+        .unwrap(),
+    );
+    let settings = DeliveryProfile::SourceMaster.export_settings(
+        &single_doc,
+        DeliveryEncodeDepth::Eight,
+        ExportCancellation::default(),
+    );
+    let (progress, _events) = crossbeam_channel::unbounded();
+    let baseline_out = dir.path("single.mp4");
+    let _baseline = export_owned_document(
+        &single_inputs,
+        target(&baseline_out),
+        &settings,
+        &progress,
+        gpu.clone(),
+    )
+    .unwrap();
+    let two_decoder_budget = measure_peak.load(Ordering::Acquire).saturating_mul(2);
+    assert!(two_decoder_budget > 0);
+    fs::remove_file(&baseline_out).unwrap();
+
+    // Shared budget across A and B: enough for 2 decoders (A0+A1 or A0+B0), not 3 (A0+A1+B0).
+    let shared_live = Arc::new(AtomicU64::new(0));
+    let refusals = Arc::new(AtomicU64::new(0));
+    let source_a = verify_with_budget(
+        &av_a,
+        &shared_live,
+        None,
+        Some((two_decoder_budget, &refusals)),
+    );
+    let source_b = verify_with_budget(
+        &av_b,
+        &shared_live,
+        None,
+        Some((two_decoder_budget, &refusals)),
+    );
+
+    let mut doc = single_doc;
+    doc.media_pool.push(asset_b);
+    let mut upper_a = doc.tracks[0].clips[0].clone();
+    upper_a.id = ClipId(2);
+    upper_a.source_range = TimeCode(4)..TimeCode(18);
+    let mut late_b = doc.tracks[0].clips[0].clone();
+    late_b.id = ClipId(3);
+    late_b.asset = AssetId(2);
+    late_b.timeline_start = TimeCode(6);
+    late_b.source_range = TimeCode(0)..TimeCode(8);
+    doc.tracks.push(Track {
+        id: TrackId(2),
+        kind: TrackKind::Video,
+        name: None,
+        sync_lock: true,
+        clips: vec![upper_a],
+    });
+    doc.tracks.push(Track {
+        id: TrackId(3),
+        kind: TrackKind::Video,
+        name: None,
+        sync_lock: true,
+        clips: vec![late_b],
+    });
+    doc.validate().unwrap();
+    let inputs = Arc::new(
+        PlaybackInputs::admit(
+            Arc::new(doc),
+            BTreeMap::from([(AssetId(1), source_a), (AssetId(2), source_b)]),
+            Arc::new(LutLibrary::default()),
+            Arc::new(()),
+            fonts,
+        )
+        .unwrap(),
+    );
+    let out = dir.path("late_b.mp4");
+    let _export = export_owned_document(&inputs, target(&out), &settings, &progress, gpu)
+        .expect("primary open for late asset B should reclaim optional slot A1 and succeed");
+    assert_eq!(crate::verify::presented_frame_count(&out).unwrap(), 14);
+    assert_eq!(
+        refusals.load(Ordering::Acquire),
+        1,
+        "B0 should refuse once against A1, evict A1, and succeed on retry"
+    );
+    fs::remove_file(&out).unwrap();
+}

@@ -95,8 +95,7 @@ struct IndexedClip<'a> {
 pub(crate) fn changed_project_spans(old: &Document, new: &Document) -> Vec<ChangedSpan> {
     let old_clips = clip_index(old);
     let new_clips = clip_index(new);
-    let old_tracks = track_clip_order(old);
-    let new_tracks = track_clip_order(new);
+    let track_index = TrackDiffIndex::build(old, new, &old_clips, &new_clips);
     let maximum = new.duration.0.max(0);
     let mut raw: Vec<ChangedSpan> = Vec::new();
     let mut push = |from: i64, to: i64, kinds: ChangeKinds| {
@@ -115,7 +114,7 @@ pub(crate) fn changed_project_spans(old: &Document, new: &Document) -> Vec<Chang
     for (id, old_entry) in &old_clips {
         match new_clips.get(id) {
             None => {
-                let seam = removed_clip_seam(old_entry, &old_tracks, &new_clips);
+                let seam = track_index.removed_clip_seam(old_entry);
                 push(seam, seam, ChangeKinds::REMOVED);
             }
             Some(new_entry) => {
@@ -129,15 +128,7 @@ pub(crate) fn changed_project_spans(old: &Document, new: &Document) -> Vec<Chang
                 }
                 if content_equal
                     && same_track
-                    && shift_attributable_to_ripple(
-                        new,
-                        old_entry,
-                        new_entry,
-                        &old_tracks,
-                        &new_tracks,
-                        &old_clips,
-                        &new_clips,
-                    )
+                    && track_index.shift_attributable_to_ripple(old_entry, new_entry)
                 {
                     continue;
                 }
@@ -281,156 +272,228 @@ fn clip_index(document: &Document) -> BTreeMap<ClipId, IndexedClip<'_>> {
     index
 }
 
-fn track_clip_order(document: &Document) -> BTreeMap<TrackId, Vec<(ClipId, i64, i64)>> {
-    let mut by_track = BTreeMap::new();
-    for track in &document.tracks {
-        let mut ordered: Vec<(ClipId, i64, i64)> = track
-            .clips
-            .iter()
-            .map(|clip| {
-                let end = document
-                    .clip_duration(clip)
-                    .map_or(clip.timeline_start.0, |duration| {
-                        clip.timeline_start.0.saturating_add(duration.0)
-                    });
-                (clip.id, clip.timeline_start.0, end)
-            })
-            .collect();
-        ordered.sort_by_key(|(id, start, _)| (*start, id.0));
-        by_track.insert(track.id, ordered);
-    }
-    by_track
+struct TrackPrefixData {
+    /// Surviving clips staying on this track, sorted by `(old_start, old_end)`.
+    /// Each entry is `(old_start, old_end, new_start, new_end)`.
+    survivors: Vec<(i64, i64, i64, i64)>,
+    /// Prefix sums of removed clip durations keyed by `old_end`.
+    removed_prefix: Vec<(i64, i64)>,
+    /// Prefix sums of old-timeline length deltas (deletions and trims) keyed by `old_end`.
+    old_delta_prefix: Vec<(i64, i64)>,
+    /// Prefix sums of inserted clip lengths keyed by `new_end`.
+    new_delta_prefix: Vec<(i64, i64)>,
+    /// Whether this track has `sync_lock` enabled in the new document.
+    sync_lock: bool,
 }
 
-fn removed_clip_seam(
-    old_entry: &IndexedClip<'_>,
-    old_tracks: &BTreeMap<TrackId, Vec<(ClipId, i64, i64)>>,
-    new_clips: &BTreeMap<ClipId, IndexedClip<'_>>,
-) -> i64 {
-    let old_start = old_entry.clip.timeline_start.0;
-    let Some(ordered) = old_tracks.get(&old_entry.track) else {
-        return old_start;
-    };
-    let Some(position) = ordered
-        .iter()
-        .position(|(id, _, _)| *id == old_entry.clip.id)
-    else {
-        return old_start;
-    };
-    let prev = ordered[..position].iter().rev().find_map(|(id, _, end)| {
-        new_clips
-            .get(id)
-            .filter(|entry| entry.track == old_entry.track)
-            .map(|entry| (*end, entry.end))
-    });
-    let next = ordered[position + 1..].iter().find_map(|(id, _, _)| {
-        new_clips
-            .get(id)
-            .filter(|entry| entry.track == old_entry.track)
-            .map(|entry| entry.clip.timeline_start.0)
-    });
-    match (prev, next) {
-        (Some((prev_old_end, prev_new_end)), Some(next_new_start)) => {
-            let projected = old_start.saturating_add(prev_new_end - prev_old_end);
-            projected.clamp(
-                prev_new_end.min(next_new_start),
-                prev_new_end.max(next_new_start),
-            )
-        }
-        (Some((prev_old_end, prev_new_end)), None) => {
-            old_start.saturating_add(prev_new_end - prev_old_end)
-        }
-        (None, Some(next_new_start)) => old_start.min(next_new_start),
-        (None, None) => old_start,
+impl TrackPrefixData {
+    fn has_length_changes(&self) -> bool {
+        !self.old_delta_prefix.is_empty() || !self.new_delta_prefix.is_empty()
+    }
+
+    fn removed_before(&self, cutoff: i64) -> i64 {
+        prefix_sum_at(&self.removed_prefix, cutoff)
+    }
+
+    fn length_delta_before(&self, old_cutoff: i64, new_cutoff: i64) -> i64 {
+        prefix_sum_at(&self.old_delta_prefix, old_cutoff)
+            .saturating_add(prefix_sum_at(&self.new_delta_prefix, new_cutoff))
     }
 }
 
-fn track_length_delta_before(
-    track_id: TrackId,
-    old_cutoff: i64,
-    new_cutoff: i64,
-    old_tracks: &BTreeMap<TrackId, Vec<(ClipId, i64, i64)>>,
-    new_tracks: &BTreeMap<TrackId, Vec<(ClipId, i64, i64)>>,
-    old_clips: &BTreeMap<ClipId, IndexedClip<'_>>,
-    new_clips: &BTreeMap<ClipId, IndexedClip<'_>>,
-) -> i64 {
-    let mut delta = 0_i64;
-    if let Some(ordered) = old_tracks.get(&track_id) {
-        for &(id, start, end) in ordered {
-            if start >= old_cutoff {
-                break;
-            }
-            let old_len = end.saturating_sub(start);
-            match new_clips.get(&id) {
-                None => delta = delta.saturating_sub(old_len),
-                Some(new_entry)
-                    if new_entry.track == track_id
-                        && new_entry.clip.timeline_start.0 < new_cutoff =>
-                {
-                    let new_len = new_entry
-                        .end
-                        .saturating_sub(new_entry.clip.timeline_start.0);
-                    delta = delta.saturating_add(new_len.saturating_sub(old_len));
+struct TrackDiffIndex {
+    tracks: BTreeMap<TrackId, TrackPrefixData>,
+    changed_tracks: Vec<TrackId>,
+}
+
+impl TrackDiffIndex {
+    fn build(
+        old: &Document,
+        new: &Document,
+        old_clips: &BTreeMap<ClipId, IndexedClip<'_>>,
+        new_clips: &BTreeMap<ClipId, IndexedClip<'_>>,
+    ) -> Self {
+        let mut tracks: BTreeMap<TrackId, TrackPrefixData> = BTreeMap::new();
+        for track in &old.tracks {
+            tracks.entry(track.id).or_insert_with(|| TrackPrefixData {
+                survivors: Vec::new(),
+                removed_prefix: Vec::new(),
+                old_delta_prefix: Vec::new(),
+                new_delta_prefix: Vec::new(),
+                sync_lock: false,
+            });
+        }
+        for track in &new.tracks {
+            let entry = tracks.entry(track.id).or_insert_with(|| TrackPrefixData {
+                survivors: Vec::new(),
+                removed_prefix: Vec::new(),
+                old_delta_prefix: Vec::new(),
+                new_delta_prefix: Vec::new(),
+                sync_lock: track.sync_lock,
+            });
+            entry.sync_lock = track.sync_lock;
+        }
+
+        for (id, old_entry) in old_clips {
+            let Some(data) = tracks.get_mut(&old_entry.track) else {
+                continue;
+            };
+            let old_start = old_entry.clip.timeline_start.0;
+            let old_end = old_entry.end;
+            let old_len = old_end.saturating_sub(old_start);
+            match new_clips.get(id) {
+                None => {
+                    data.removed_prefix.push((old_end, old_len));
+                    data.old_delta_prefix.push((old_end, -old_len));
+                }
+                Some(new_entry) if new_entry.track == old_entry.track => {
+                    let new_start = new_entry.clip.timeline_start.0;
+                    let new_end = new_entry.end;
+                    data.survivors
+                        .push((old_start, old_end, new_start, new_end));
+                    let new_len = new_end.saturating_sub(new_start);
+                    let delta = new_len.saturating_sub(old_len);
+                    if delta != 0 {
+                        data.old_delta_prefix.push((old_end, delta));
+                    }
                 }
                 Some(_) => {}
             }
         }
-    }
-    if let Some(ordered) = new_tracks.get(&track_id) {
-        for &(id, start, end) in ordered {
-            if start >= new_cutoff {
-                break;
-            }
-            if !old_clips.contains_key(&id) {
-                delta = delta.saturating_add(end.saturating_sub(start));
+        for (id, new_entry) in new_clips {
+            if !old_clips.contains_key(id)
+                && let Some(data) = tracks.get_mut(&new_entry.track)
+            {
+                let new_start = new_entry.clip.timeline_start.0;
+                let new_end = new_entry.end;
+                let new_len = new_end.saturating_sub(new_start);
+                if new_len != 0 {
+                    data.new_delta_prefix.push((new_end, new_len));
+                }
             }
         }
+
+        let mut changed_tracks = Vec::new();
+        for (&track_id, data) in &mut tracks {
+            data.survivors.sort_by_key(|&(s, e, _, _)| (s, e));
+            build_prefix_sums(&mut data.removed_prefix);
+            build_prefix_sums(&mut data.old_delta_prefix);
+            build_prefix_sums(&mut data.new_delta_prefix);
+            if data.has_length_changes() {
+                changed_tracks.push(track_id);
+            }
+        }
+        Self {
+            tracks,
+            changed_tracks,
+        }
     }
-    delta
+
+    fn removed_clip_seam(&self, old_entry: &IndexedClip<'_>) -> i64 {
+        let old_start = old_entry.clip.timeline_start.0;
+        let old_end = old_entry.end;
+        let Some(data) = self.tracks.get(&old_entry.track) else {
+            return old_start;
+        };
+        let prev_idx = data
+            .survivors
+            .partition_point(|&(_, e, _, _)| e <= old_start);
+        let prev = prev_idx
+            .checked_sub(1)
+            .map(|i| data.survivors[i])
+            .map(|(_, prev_old_end, _, prev_new_end)| (prev_old_end, prev_new_end));
+        let next_idx = data.survivors.partition_point(|&(s, _, _, _)| s < old_end);
+        let next = data
+            .survivors
+            .get(next_idx)
+            .map(|&(next_old_start, _, next_new_start, _)| (next_old_start, next_new_start));
+        match (prev, next) {
+            (Some((prev_old_end, prev_new_end)), Some((next_old_start, next_new_start))) => {
+                let prev_shift = prev_new_end - prev_old_end;
+                let gap_closed = (next_old_start - prev_old_end)
+                    .saturating_sub(next_new_start - prev_new_end)
+                    .max(0);
+                let removed_between = data
+                    .removed_before(old_start)
+                    .saturating_sub(data.removed_before(prev_old_end));
+                old_start
+                    .saturating_add(prev_shift)
+                    .saturating_sub(removed_between.min(gap_closed))
+                    .clamp(
+                        prev_new_end.min(next_new_start),
+                        prev_new_end.max(next_new_start),
+                    )
+            }
+            (Some((prev_old_end, prev_new_end)), None) => {
+                let prev_shift = prev_new_end - prev_old_end;
+                old_start.saturating_add(prev_shift)
+            }
+            (None, Some((next_old_start, next_new_start))) => {
+                let gap_closed = next_old_start.saturating_sub(next_new_start).max(0);
+                let removed_before = data.removed_before(old_start);
+                old_start
+                    .saturating_sub(removed_before.min(gap_closed))
+                    .clamp(0, next_new_start.max(0))
+            }
+            (None, None) => old_start,
+        }
+    }
+
+    fn shift_attributable_to_ripple(
+        &self,
+        old_entry: &IndexedClip<'_>,
+        new_entry: &IndexedClip<'_>,
+    ) -> bool {
+        let old_start = old_entry.clip.timeline_start.0;
+        let new_start = new_entry.clip.timeline_start.0;
+        let shift = new_start - old_start;
+        if shift == 0 {
+            return true;
+        }
+        let Some(track) = self.tracks.get(&old_entry.track) else {
+            return false;
+        };
+        if track.length_delta_before(old_start, new_start) == shift {
+            return true;
+        }
+        if !track.sync_lock {
+            return false;
+        }
+        // Core ripples every sync-locked receiving track regardless of whether
+        // the source track itself has sync-lock enabled (`operation.rs`).
+        self.changed_tracks.iter().any(|&other_id| {
+            other_id != old_entry.track
+                && self
+                    .tracks
+                    .get(&other_id)
+                    .is_some_and(|other| other.length_delta_before(old_start, new_start) == shift)
+        })
+    }
 }
 
-fn shift_attributable_to_ripple(
-    new: &Document,
-    old_entry: &IndexedClip<'_>,
-    new_entry: &IndexedClip<'_>,
-    old_tracks: &BTreeMap<TrackId, Vec<(ClipId, i64, i64)>>,
-    new_tracks: &BTreeMap<TrackId, Vec<(ClipId, i64, i64)>>,
-    old_clips: &BTreeMap<ClipId, IndexedClip<'_>>,
-    new_clips: &BTreeMap<ClipId, IndexedClip<'_>>,
-) -> bool {
-    let old_start = old_entry.clip.timeline_start.0;
-    let new_start = new_entry.clip.timeline_start.0;
-    let shift = new_start - old_start;
-    if shift == 0 {
-        return true;
+fn build_prefix_sums(events: &mut Vec<(i64, i64)>) {
+    if events.is_empty() {
+        return;
     }
-    if track_length_delta_before(
-        old_entry.track,
-        old_start,
-        new_start,
-        old_tracks,
-        new_tracks,
-        old_clips,
-        new_clips,
-    ) == shift
-    {
-        return true;
+    events.sort_by_key(|&(at, _)| at);
+    let mut write = 0_usize;
+    let mut running = 0_i64;
+    for read in 0..events.len() {
+        let (at, delta) = events[read];
+        running = running.saturating_add(delta);
+        if write > 0 && events[write - 1].0 == at {
+            events[write - 1].1 = running;
+        } else {
+            events[write] = (at, running);
+            write += 1;
+        }
     }
-    let sync_locked = new
-        .tracks
-        .iter()
-        .find(|track| track.id == old_entry.track)
-        .is_some_and(|track| track.sync_lock);
-    if !sync_locked {
-        return false;
-    }
-    new.tracks.iter().any(|other| {
-        other.id != old_entry.track
-            && other.sync_lock
-            && track_length_delta_before(
-                other.id, old_start, new_start, old_tracks, new_tracks, old_clips, new_clips,
-            ) == shift
-    })
+    events.truncate(write);
+}
+
+fn prefix_sum_at(prefix: &[(i64, i64)], cutoff: i64) -> i64 {
+    let idx = prefix.partition_point(|&(at, _)| at <= cutoff);
+    idx.checked_sub(1).map_or(0, |i| prefix[i].1)
 }
 
 /// Everything that affects rendered output, ignoring absolute position.
@@ -1057,5 +1120,151 @@ mod tests {
         assert_eq!(adjacent_spans[0].end, TimeCode(100));
         assert_eq!(adjacent_spans[1].start, TimeCode(100));
         assert_eq!(adjacent_spans[1].end, TimeCode(200));
+    }
+
+    #[test]
+    fn adjacent_ripple_deletes_with_gaps_project_both_exact_seams() {
+        let mut old = fixture();
+        let template = old.tracks[0].clips[0].clone();
+        old.tracks[0].clips = (1_u64..=4)
+            .map(|id| {
+                let start = i64::try_from((id - 1) * 125).unwrap();
+                Clip {
+                    id: ClipId(id),
+                    timeline_start: TimeCode(start),
+                    source_range: TimeCode(0)..TimeCode(100),
+                    ..template.clone()
+                }
+            })
+            .collect();
+        old.duration = TimeCode(475);
+        let mut new = old.clone();
+        Operation::RippleDeleteClip { clip: ClipId(2) }
+            .apply(&mut new)
+            .unwrap();
+        Operation::RippleDeleteClip { clip: ClipId(3) }
+            .apply(&mut new)
+            .unwrap();
+
+        let spans = changed_project_spans(&old, &new);
+        assert_eq!(
+            spans,
+            vec![
+                ChangedSpan {
+                    start: TimeCode(125),
+                    end: TimeCode(125),
+                    kinds: ChangeKinds::REMOVED,
+                },
+                ChangedSpan {
+                    start: TimeCode(150),
+                    end: TimeCode(150),
+                    kinds: ChangeKinds::REMOVED,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_delete_does_not_hide_cross_track_move_starting_inside_deleted_interval() {
+        let mut old = fixture();
+        let mut other = old.tracks[0].clips[0].clone();
+        other.id = ClipId(10);
+        other.timeline_start = TimeCode(150);
+        old.tracks.push(Track {
+            id: TrackId(2),
+            kind: TrackKind::Video,
+            name: None,
+            sync_lock: true,
+            clips: vec![other],
+        });
+        let mut new = old.clone();
+        Operation::DeleteClip { clip: ClipId(2) }
+            .apply(&mut new)
+            .unwrap();
+        Operation::MoveClip {
+            clip: ClipId(10),
+            to_track: TrackId(2),
+            to: TimeCode(50),
+        }
+        .apply(&mut new)
+        .unwrap();
+
+        let spans = changed_project_spans(&old, &new);
+        assert_eq!(
+            spans,
+            vec![ChangedSpan {
+                start: TimeCode(50),
+                end: TimeCode(150),
+                kinds: ChangeKinds::MOVED.union(ChangeKinds::REMOVED),
+            }]
+        );
+    }
+
+    #[test]
+    fn ripple_delete_on_unlocked_source_suppresses_shifted_locked_receiving_track() {
+        let mut old = fixture();
+        old.tracks[0].sync_lock = false;
+        let mut locked_clip = old.tracks[0].clips[2].clone();
+        locked_clip.id = ClipId(10);
+        old.tracks.push(Track {
+            id: TrackId(2),
+            kind: TrackKind::Video,
+            name: None,
+            sync_lock: true,
+            clips: vec![locked_clip],
+        });
+        let mut new = old.clone();
+        Operation::RippleDeleteClip { clip: ClipId(2) }
+            .apply(&mut new)
+            .unwrap();
+
+        let spans = changed_project_spans(&old, &new);
+        assert_eq!(
+            spans,
+            vec![ChangedSpan {
+                start: TimeCode(100),
+                end: TimeCode(100),
+                kinds: ChangeKinds::REMOVED,
+            }]
+        );
+    }
+
+    #[test]
+    fn head_ripple_delete_on_4096_clip_track_stays_sublinear_and_exact() {
+        let mut old = fixture();
+        let template = old.tracks[0].clips[0].clone();
+        old.media_pool[0].duration = TimeCode(100_000);
+        old.tracks[0].clips = (1_u64..=4_096)
+            .map(|id| {
+                let start = i64::try_from((id - 1) * 10).unwrap();
+                Clip {
+                    id: ClipId(id),
+                    timeline_start: TimeCode(start),
+                    source_range: TimeCode(0)..TimeCode(10),
+                    ..template.clone()
+                }
+            })
+            .collect();
+        old.duration = TimeCode(40_960);
+        let mut new = old.clone();
+        Operation::RippleDeleteClip { clip: ClipId(1) }
+            .apply(&mut new)
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let spans = changed_project_spans(&old, &new);
+        let elapsed = started.elapsed();
+        assert_eq!(
+            spans,
+            vec![ChangedSpan {
+                start: TimeCode(0),
+                end: TimeCode(0),
+                kinds: ChangeKinds::REMOVED,
+            }]
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "4096-clip ripple diff should stay O(N log N), took {elapsed:?}"
+        );
     }
 }

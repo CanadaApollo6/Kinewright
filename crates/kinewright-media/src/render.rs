@@ -1763,6 +1763,26 @@ impl FrameRenderer {
         Ok(frame)
     }
 
+    /// Release every optional extra sequential-export decoder slot (`slot > 0`)
+    /// so its certified cursor/decoder reservation returns to the shared budget.
+    fn release_optional_slots(&mut self) -> bool {
+        let optional: Vec<DecoderSlotKey> = self
+            .video_sources
+            .keys()
+            .filter(|key| key.slot > 0)
+            .cloned()
+            .collect();
+        if optional.is_empty() {
+            return false;
+        }
+        for key in optional {
+            self.video_sources.remove(&key);
+            self.source_order.retain(|existing| existing != &key);
+            self.single_slot_sources.insert(key.source);
+        }
+        true
+    }
+
     #[allow(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -1803,9 +1823,14 @@ impl FrameRenderer {
             scale.max_width(),
         )
         .with_authority(self.inputs.as_deref(), self.legacy_media.as_ref());
+        let effective_slot = if self.single_slot_sources.contains(&key) {
+            0
+        } else {
+            slot
+        };
         let mut slot_key = DecoderSlotKey {
             source: key.clone(),
-            slot,
+            slot: effective_slot,
         };
         // Delivery walks the timeline once. Bound its decoded-frame residency
         // while keeping a short forward window for the shared sequential decoder.
@@ -1818,6 +1843,14 @@ impl FrameRenderer {
             let threads = crate::decode::default_threads();
             let opened = if let Some(inputs) = &self.inputs {
                 let certified = inputs.source(asset)?;
+                let is_export = self.export_stop.is_some();
+                let wrap_refusal = |error| {
+                    if is_export {
+                        crate::export::name_owned_refusal(error, asset)
+                    } else {
+                        error
+                    }
+                };
                 match VideoDecoder::open_certified(
                     path,
                     fps,
@@ -1840,13 +1873,25 @@ impl FrameRenderer {
                         slot_key.slot = 0;
                         None
                     }
-                    Err(error) => {
-                        return Err(if self.export_stop.is_some() {
-                            crate::export::name_owned_refusal(error, asset)
-                        } else {
-                            error
-                        });
+                    Err(error)
+                        if slot_key.slot == 0
+                            && crate::owned_io::is_capacity_error(&error)
+                            && self.release_optional_slots() =>
+                    {
+                        Some(
+                            VideoDecoder::open_certified(
+                                path,
+                                fps,
+                                scale.max_width(),
+                                description,
+                                d65_assumption(description),
+                                &certified,
+                                self.export_stop.as_ref(),
+                            )
+                            .map_err(wrap_refusal)?,
+                        )
                     }
+                    Err(error) => return Err(wrap_refusal(error)),
                 }
             } else {
                 self.legacy_media
