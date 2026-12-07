@@ -1533,3 +1533,53 @@ fn ja1_s6_c4_a_click_selects_only_its_exact_receipt() {
         "S6C4_FOREIGN_VERSION"
     );
 }
+
+#[test]
+fn studio_version_switch_caches_changed_spans_and_clears_when_identical() {
+    let fixtures = fixtures();
+    let (mut app, _) = in1_harness(Document::default());
+    let first = Arc::clone(&fixtures.contexts[0]);
+    let second = Arc::clone(&fixtures.contexts[1]);
+
+    // Switching from an empty Current edit to a populated version populates version_diff.
+    app.install_studio_context(Arc::clone(&first)).unwrap();
+    let diff_from_current = app
+        .focused()
+        .studio
+        .version_diff
+        .clone()
+        .expect("switching from empty Current edit to a populated version records changes");
+    assert_eq!(diff_from_current.base_label, "Current edit");
+    assert!(!diff_from_current.spans.is_empty());
+
+    // Re-installing the exact same version preserves the cached diff instead of erasing it.
+    app.install_studio_context(Arc::clone(&first)).unwrap();
+    assert_eq!(
+        app.focused().studio.version_diff.as_ref(),
+        Some(&diff_from_current)
+    );
+
+    // Switching to another version whose document differs records the base version label.
+    app.install_studio_context(Arc::clone(&second)).unwrap();
+    if let Some(diff) = &app.focused().studio.version_diff {
+        assert_eq!(
+            diff.base_label,
+            KinewrightApp::studio_version_label(Some(&first))
+        );
+        assert_eq!(
+            diff.spans,
+            crate::edit_diff::changed_project_spans(&first.document, &second.document)
+        );
+    }
+
+    // Returning to Current edit diffs against the previously viewed version.
+    app.return_to_current_edit();
+    let diff_back = app.focused().studio.version_diff.as_ref();
+    let expected =
+        crate::edit_diff::changed_project_spans(&second.document, &app.focused().document);
+    assert_eq!(
+        diff_back.map(|diff| diff.spans.as_slice()),
+        (!expected.is_empty()).then_some(expected.as_slice())
+    );
+    in1_shutdown(&mut app);
+}

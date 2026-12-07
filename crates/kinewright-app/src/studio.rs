@@ -140,6 +140,14 @@ impl Drop for StillImage {
         }
     }
 }
+/// Cached content-visible deltas between the previously viewed version and the
+/// active Studio document, computed once on version switch rather than per paint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VersionDiff {
+    pub(crate) base_label: String,
+    pub(crate) spans: Vec<crate::edit_diff::ChangedSpan>,
+}
+
 #[derive(Default)]
 #[allow(
     clippy::struct_excessive_bools,
@@ -148,6 +156,7 @@ impl Drop for StillImage {
 pub(crate) struct Studio {
     pub(crate) mode: Mode,
     pub(crate) selection: Option<Arc<FrozenContext>>,
+    pub(crate) version_diff: Option<VersionDiff>,
     return_to: Option<Arc<FrozenContext>>,
     return_at: TimeCode,
     compare_open: bool,
@@ -629,10 +638,38 @@ impl KinewrightApp {
             self.focused_mut().position = position;
         }
     }
+    fn studio_version_label(selection: Option<&Arc<FrozenContext>>) -> String {
+        match selection {
+            Some(context) if context.snapshot.descriptor.number > 0 => {
+                kinewright_project::studio_records::version_label(
+                    context.snapshot.descriptor.number,
+                )
+            }
+            Some(context) => context.snapshot.descriptor.key.version.as_str().to_owned(),
+            None => "Current edit".to_owned(),
+        }
+    }
+
     pub(crate) fn install_studio_context(
         &mut self,
         context: Arc<FrozenContext>,
     ) -> Result<(), String> {
+        let same_version = self
+            .focused()
+            .studio
+            .selection
+            .as_ref()
+            .is_some_and(|current| {
+                current.snapshot.descriptor.key == context.snapshot.descriptor.key
+            });
+        let computed_diff = if same_version {
+            None
+        } else {
+            let base_label = Self::studio_version_label(self.focused().studio.selection.as_ref());
+            let spans =
+                crate::edit_diff::changed_project_spans(self.program_document(), &context.document);
+            Some((!spans.is_empty()).then_some(VersionDiff { base_label, spans }))
+        };
         let inputs = context
             .playback_inputs()
             .map_err(|error| error.to_string())?;
@@ -649,6 +686,9 @@ impl KinewrightApp {
         );
         let studio = &mut self.focused_mut().studio;
         studio.selection = Some(context);
+        if let Some(diff) = computed_diff {
+            studio.version_diff = diff;
+        }
         studio.position = TimeCode::ZERO;
         studio.failure = None;
         self.playing = false;
@@ -1178,7 +1218,18 @@ impl KinewrightApp {
         }
     }
     pub(crate) fn return_to_current_edit(&mut self) {
+        let computed_diff = self.focused().studio.selection.as_ref().map(|previous| {
+            let base_label = Self::studio_version_label(Some(previous));
+            let spans = crate::edit_diff::changed_project_spans(
+                &previous.document,
+                &self.focused().document,
+            );
+            (!spans.is_empty()).then_some(VersionDiff { base_label, spans })
+        });
         self.focused_mut().studio.selection = None;
+        if let Some(diff) = computed_diff {
+            self.focused_mut().studio.version_diff = diff;
+        }
         if self.focused().studio.failure.is_some() {
             self.focused_mut().studio.manual_inputs = None;
         }
@@ -1626,7 +1677,84 @@ impl KinewrightApp {
         });
         ui.add_space(space::THREE);
     }
+    fn studio_version_diff_bar(&mut self, ui: &mut egui::Ui) {
+        let Some(diff) = self.focused().studio.version_diff.clone() else {
+            return;
+        };
+        if diff.spans.is_empty() {
+            return;
+        }
+        let fps = self.program_document().fps;
+        let position = self.program_position();
+        let prev = crate::edit_diff::prev_changed_span(&diff.spans, position);
+        let next = crate::edit_diff::next_changed_span(&diff.spans, position);
+        let mut seek_target: Option<TimeCode> = None;
+        let mut dismiss = false;
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Changes vs {} ({})",
+                    diff.base_label,
+                    diff.spans.len()
+                ))
+                .font(theme::semibold(11.5))
+                .color(po0::WARNING),
+            );
+            if ui
+                .add_enabled(prev.is_some(), egui::Button::new("Prev").small())
+                .clicked()
+            {
+                seek_target = prev.map(|span| span.start);
+            }
+            if ui
+                .add_enabled(next.is_some(), egui::Button::new("Next").small())
+                .clicked()
+            {
+                seek_target = next.map(|span| span.start);
+            }
+            if ui
+                .add(egui::Button::new("\u{00d7}").small())
+                .on_hover_text("Dismiss changes")
+                .clicked()
+            {
+                dismiss = true;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            const MAX_CHIPS: usize = 12;
+            for span in diff.spans.iter().take(MAX_CHIPS) {
+                let (at, _) = clock(span.start, fps);
+                let active = position >= span.start && position <= span.end;
+                let text = format!("{at} · {}", span.kinds.label());
+                let button = egui::Button::new(egui::RichText::new(text).font(theme::medium(11.0)))
+                    .small()
+                    .selected(active);
+                if ui
+                    .add(button)
+                    .on_hover_text(format!(
+                        "{}–{}",
+                        crate::timeline_ui::format_timecode(span.start, fps),
+                        crate::timeline_ui::format_timecode(span.end, fps),
+                    ))
+                    .clicked()
+                {
+                    seek_target = Some(span.start);
+                }
+            }
+            if diff.spans.len() > MAX_CHIPS {
+                ui.small(format!("+{} more", diff.spans.len() - MAX_CHIPS));
+            }
+        });
+        ui.add_space(space::TWO);
+        if dismiss {
+            self.focused_mut().studio.version_diff = None;
+        } else if let Some(target) = seek_target {
+            self.seek_to(target);
+        }
+    }
+
     fn studio_rail_content(&mut self, ui: &mut egui::Ui) {
+        self.studio_version_diff_bar(ui);
         if self.focused().studio.tab == Tab::Notes {
             if let Some(snapshot) = &self.focused().studio.draft_snapshot {
                 ui.small(format!("Draft on {}", snapshot.version.as_str()));
@@ -1735,6 +1863,9 @@ impl KinewrightApp {
         };
         let ruler = Rect::from_min_size(content.min, egui::vec2(content.width(), 24.0));
         paint_ruler(&painter, ruler, duration, document.fps);
+        if let Some(diff) = &self.focused().studio.version_diff {
+            paint_version_diff_marks(&painter, ruler, content, duration, &diff.spans);
+        }
         let picture_lane = Rect::from_min_size(
             egui::pos2(content.left(), ruler.bottom() + 6.0),
             egui::vec2(content.width(), 40.0),
@@ -1895,7 +2026,7 @@ impl KinewrightApp {
             _charge: charge,
         });
     }
-    fn studio_compare(&self, ui: &mut egui::Ui) {
+    fn studio_compare(&mut self, ui: &mut egui::Ui) {
         ui.columns(2, |columns| {
             for (slot, column) in columns.iter_mut().enumerate() {
                 column.label(if slot == 0 {
@@ -1917,6 +2048,7 @@ impl KinewrightApp {
             }
         });
         ui.small("Separate timecodes · no verified unique source moment alignment");
+        let mut seek_target: Option<TimeCode> = None;
         if let [Some(a), Some(b)] = &self.focused().studio.stills
             && let (Some(a), Some(b)) = (&a.cell.context, &b.cell.context)
         {
@@ -1937,13 +2069,71 @@ impl KinewrightApp {
             if a.media_pool != b.media_pool {
                 ui.label("Source media or interpretation changed");
             }
-            if let Some(range) = crate::edit_diff::changed_project_range(a, b) {
-                ui.label(format!(
-                    "Changed range in B: {}–{}",
-                    range.start.0, range.end.0
-                ));
+            let spans = crate::edit_diff::changed_project_spans(a, b);
+            if !spans.is_empty() {
+                let position = self.program_position();
+                let prev = crate::edit_diff::prev_changed_span(&spans, position);
+                let next = crate::edit_diff::next_changed_span(&spans, position);
+                ui.horizontal(|ui| {
+                    ui.label(format!("Changed spans in B ({}):", spans.len()));
+                    if ui
+                        .add_enabled(prev.is_some(), egui::Button::new("Prev change").small())
+                        .clicked()
+                    {
+                        seek_target = prev.map(|span| span.start);
+                    }
+                    if ui
+                        .add_enabled(next.is_some(), egui::Button::new("Next change").small())
+                        .clicked()
+                    {
+                        seek_target = next.map(|span| span.start);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for span in &spans {
+                        let (at, _) = clock(span.start, b.fps);
+                        if ui
+                            .small_button(format!("{at} · {}", span.kinds.label()))
+                            .on_hover_text(format!(
+                                "Jump to {}–{} (frames {}–{})",
+                                crate::timeline_ui::format_timecode(span.start, b.fps),
+                                crate::timeline_ui::format_timecode(span.end, b.fps),
+                                span.start.0,
+                                span.end.0,
+                            ))
+                            .clicked()
+                        {
+                            seek_target = Some(span.start);
+                        }
+                    }
+                });
             }
         }
+        if let Some(target) = seek_target {
+            self.seek_to(target);
+        }
+    }
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "frame counts map to screen points well inside f32 precision"
+)]
+fn paint_version_diff_marks(
+    painter: &egui::Painter,
+    ruler: Rect,
+    content: Rect,
+    duration: i64,
+    spans: &[crate::edit_diff::ChangedSpan],
+) {
+    let x_of = |frame: i64| {
+        content.left() + content.width() * (frame.clamp(0, duration) as f32 / duration as f32)
+    };
+    for span in spans {
+        let left = x_of(span.start.0);
+        let right = x_of(span.end.0).max(left + 4.0).min(content.right());
+        let mark = Rect::from_x_y_ranges(left..=right, (ruler.bottom() - 3.0)..=ruler.bottom());
+        painter.rect_filled(mark, 1.5, po0::WARNING);
     }
 }
 

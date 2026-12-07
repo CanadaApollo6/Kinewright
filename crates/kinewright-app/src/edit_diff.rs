@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use kinewright_core::{AutomationCurve, Clip, ClipId, Document, TimeCode};
+use kinewright_core::{AutomationCurve, Clip, ClipContent, ClipId, Document, TimeCode};
 
 /// The project-frame span in the NEW document that a change affects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,30 +14,92 @@ pub(crate) struct ChangedRange {
     pub end: TimeCode,
 }
 
-/// Compare two documents and return the span covering real content changes.
+/// Bitmask of content-visible edit categories affecting one changed span.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ChangeKinds(u8);
+
+impl ChangeKinds {
+    pub(crate) const ADDED: Self = Self(1 << 0);
+    pub(crate) const REMOVED: Self = Self(1 << 1);
+    pub(crate) const TRIMMED: Self = Self(1 << 2);
+    pub(crate) const MOVED: Self = Self(1 << 3);
+    pub(crate) const EFFECTS: Self = Self(1 << 4);
+    pub(crate) const AUDIO: Self = Self(1 << 5);
+    pub(crate) const TITLE: Self = Self(1 << 6);
+    pub(crate) const MIX: Self = Self(1 << 7);
+
+    #[must_use]
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[must_use]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[must_use]
+    pub(crate) const fn label(self) -> &'static str {
+        match self.0 {
+            x if x == Self::ADDED.0 => "Added",
+            x if x == Self::REMOVED.0 => "Cut",
+            x if x == Self::TRIMMED.0 => "Trimmed",
+            x if x == Self::MOVED.0 => "Moved",
+            x if x == Self::EFFECTS.0 => "Effects",
+            x if x == Self::AUDIO.0 => "Audio",
+            x if x == Self::TITLE.0 => "Title",
+            x if x == Self::MIX.0 => "Mix",
+            x if x == (Self::ADDED.0 | Self::TITLE.0) => "Added title",
+            _ => "Multiple edits",
+        }
+    }
+}
+
+/// One distinct content-visible changed region in the NEW document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChangedSpan {
+    pub start: TimeCode,
+    pub end: TimeCode,
+    pub kinds: ChangeKinds,
+}
+
+/// Compare two documents and return every distinct content-visible changed span
+/// in timeline order, merging overlapping spans while keeping separate edits
+/// jumpable on their own.
 ///
 /// A ripple edit shifts every downstream clip, which a naive field diff would
 /// report as "everything after the cut changed". Clips that are identical
 /// when aligned from the document END (same content, same distance from the
 /// end) are treated as an unchanged, shifted suffix and excluded, so the
-/// range covers the seams a reviewer actually needs to watch. Returns `None`
+/// spans cover the seams a reviewer actually needs to watch. Returns empty
 /// when nothing content-visible changed (for example marker or sync-lock
 /// edits).
-pub(crate) fn changed_project_range(old: &Document, new: &Document) -> Option<ChangedRange> {
+pub(crate) fn changed_project_spans(old: &Document, new: &Document) -> Vec<ChangedSpan> {
     let old_clips = clip_index(old);
     let new_clips = clip_index(new);
-
-    let mut start: Option<i64> = None;
-    let mut end: Option<i64> = None;
-    let mut cover = |from: i64, to: i64| {
-        start = Some(start.map_or(from, |value| value.min(from)));
-        end = Some(end.map_or(to, |value| value.max(to)));
+    let maximum = new.duration.0.max(0);
+    let mut raw: Vec<ChangedSpan> = Vec::new();
+    let mut push = |from: i64, to: i64, kinds: ChangeKinds| {
+        if kinds.is_empty() {
+            return;
+        }
+        let clamped_start = from.clamp(0, maximum);
+        let clamped_end = to.clamp(0, maximum).max(clamped_start);
+        raw.push(ChangedSpan {
+            start: TimeCode(clamped_start),
+            end: TimeCode(clamped_end),
+            kinds,
+        });
     };
 
     for (id, (old_clip, old_end)) in &old_clips {
         match new_clips.get(id) {
             None => {
-                cover(old_clip.timeline_start.0, old_clip.timeline_start.0);
+                push(
+                    old_clip.timeline_start.0,
+                    old_clip.timeline_start.0,
+                    ChangeKinds::REMOVED,
+                );
             }
             Some((new_clip, new_end)) => {
                 let content_equal = clip_content_equal(old_clip, new_clip);
@@ -49,24 +111,97 @@ pub(crate) fn changed_project_range(old: &Document, new: &Document) -> Option<Ch
                 if content_equal && old_tail == new_tail {
                     continue; // unchanged suffix, merely shifted by the edit
                 }
-                cover(new_clip.timeline_start.0, *new_end);
+                let kinds = classify_clip_delta(old_clip, new_clip);
+                push(new_clip.timeline_start.0, *new_end, kinds);
             }
         }
     }
     for (id, (new_clip, new_end)) in &new_clips {
         if !old_clips.contains_key(id) {
-            cover(new_clip.timeline_start.0, *new_end);
+            let kinds = if matches!(new_clip.content, ClipContent::Title(_)) {
+                ChangeKinds::ADDED.union(ChangeKinds::TITLE)
+            } else {
+                ChangeKinds::ADDED
+            };
+            push(new_clip.timeline_start.0, *new_end, kinds);
         }
     }
 
-    cover_mix_edits(old, new, &mut cover);
+    cover_mix_edits(old, new, &mut |from, to| push(from, to, ChangeKinds::MIX));
 
-    let (start, end) = (start?, end?);
-    let maximum = new.duration.0.max(0);
-    Some(ChangedRange {
-        start: TimeCode(start.clamp(0, maximum)),
-        end: TimeCode(end.clamp(0, maximum).max(start.clamp(0, maximum))),
-    })
+    raw.sort_by_key(|span| (span.start.0, span.end.0));
+    let mut merged: Vec<ChangedSpan> = Vec::with_capacity(raw.len());
+    for span in raw {
+        if let Some(last) = merged.last_mut() {
+            let overlaps = span.start.0 < last.end.0
+                || (span.start.0 == last.start.0 && span.end.0 == last.end.0);
+            if overlaps {
+                last.end = TimeCode(last.end.0.max(span.end.0));
+                last.kinds = last.kinds.union(span.kinds);
+                continue;
+            }
+        }
+        merged.push(span);
+    }
+    merged
+}
+
+/// Compare two documents and return the overall bounding span covering all
+/// content-visible changes, or `None` when nothing content-visible changed.
+pub(crate) fn changed_project_range(old: &Document, new: &Document) -> Option<ChangedRange> {
+    let spans = changed_project_spans(old, new);
+    let start = spans.first()?.start;
+    let end = spans.iter().map(|span| span.end).max()?;
+    Some(ChangedRange { start, end })
+}
+
+/// The last changed span starting strictly before `at`.
+pub(crate) fn prev_changed_span(spans: &[ChangedSpan], at: TimeCode) -> Option<ChangedSpan> {
+    spans.iter().rev().find(|span| span.start < at).copied()
+}
+
+/// The first changed span starting strictly after `at`.
+pub(crate) fn next_changed_span(spans: &[ChangedSpan], at: TimeCode) -> Option<ChangedSpan> {
+    spans.iter().find(|span| span.start > at).copied()
+}
+
+fn classify_clip_delta(old: &Clip, new: &Clip) -> ChangeKinds {
+    let mut kinds = ChangeKinds::default();
+    if old.timeline_start != new.timeline_start {
+        kinds = kinds.union(ChangeKinds::MOVED);
+    }
+    if old.asset != new.asset
+        || old.source_range != new.source_range
+        || old.speed_percent != new.speed_percent
+    {
+        kinds = kinds.union(ChangeKinds::TRIMMED);
+    }
+    if old.effects != new.effects
+        || old.transition_in != new.transition_in
+        || old.blend_mode != new.blend_mode
+        || old.enabled != new.enabled
+        || old.enabled_curve != new.enabled_curve
+    {
+        kinds = kinds.union(ChangeKinds::EFFECTS);
+    }
+    if old.audio_gain_tenth_db != new.audio_gain_tenth_db
+        || old.audio_fade_in_frames != new.audio_fade_in_frames
+        || old.audio_fade_out_frames != new.audio_fade_out_frames
+        || old.audio_gain_curve != new.audio_gain_curve
+    {
+        kinds = kinds.union(ChangeKinds::AUDIO);
+    }
+    if old.content != new.content {
+        let kind = if matches!(new.content, ClipContent::Title(_))
+            || matches!(old.content, ClipContent::Title(_))
+        {
+            ChangeKinds::TITLE
+        } else {
+            ChangeKinds::EFFECTS
+        };
+        kinds = kinds.union(kind);
+    }
+    kinds
 }
 
 fn clip_index(document: &Document) -> BTreeMap<ClipId, (&Clip, i64)> {
@@ -94,6 +229,9 @@ fn clip_content_equal(left: &Clip, right: &Clip) -> bool {
         && left.audio_fade_in_frames == right.audio_fade_in_frames
         && left.audio_fade_out_frames == right.audio_fade_out_frames
         && left.audio_gain_curve == right.audio_gain_curve
+        && left.blend_mode == right.blend_mode
+        && left.enabled == right.enabled
+        && left.enabled_curve == right.enabled_curve
 }
 
 fn curve_span(curve: &AutomationCurve, duration: i64) -> (i64, i64) {
@@ -446,5 +584,64 @@ mod tests {
         let range = changed_project_range(&old, &new).unwrap();
         assert_eq!(range.start, TimeCode(10));
         assert_eq!(range.end, TimeCode(90));
+    }
+
+    #[test]
+    fn disjoint_edits_stay_separate_and_navigable() {
+        let old = fixture();
+        let mut new = old.clone();
+        Operation::TrimClip {
+            clip: ClipId(1),
+            new_source: TimeCode(0)..TimeCode(60),
+        }
+        .apply(&mut new)
+        .unwrap();
+        Operation::AddEffect {
+            clip: ClipId(3),
+            effect: kinewright_core::Effect {
+                enabled: true,
+                enabled_curve: None,
+                id: kinewright_core::EffectId(1),
+                name: "brightness".to_owned(),
+                parameters: [(
+                    "percent".to_owned(),
+                    kinewright_core::ParamValue::Integer(15),
+                )]
+                .into_iter()
+                .collect(),
+                keyframes: BTreeMap::default(),
+            },
+        }
+        .apply(&mut new)
+        .unwrap();
+
+        let spans = changed_project_spans(&old, &new);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].start, TimeCode(0));
+        assert_eq!(spans[0].end, TimeCode(60));
+        assert_eq!(spans[0].kinds.label(), "Trimmed");
+        assert_eq!(spans[1].start, TimeCode(200));
+        assert_eq!(spans[1].end, TimeCode(300));
+        assert_eq!(spans[1].kinds.label(), "Effects");
+
+        assert_eq!(next_changed_span(&spans, TimeCode(0)), Some(spans[1]));
+        assert_eq!(next_changed_span(&spans, TimeCode(200)), None);
+        assert_eq!(prev_changed_span(&spans, TimeCode(250)), Some(spans[1]));
+        assert_eq!(prev_changed_span(&spans, TimeCode(200)), Some(spans[0]));
+        assert_eq!(prev_changed_span(&spans, TimeCode(0)), None);
+    }
+
+    #[test]
+    fn overlapping_edits_merge_with_combined_label() {
+        let old = fixture();
+        let mut new = old.clone();
+        new.tracks[0].clips[1].audio_gain_tenth_db = -30;
+        new.tracks[0].clips[1].enabled = false;
+
+        let spans = changed_project_spans(&old, &new);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].start, TimeCode(100));
+        assert_eq!(spans[0].end, TimeCode(200));
+        assert_eq!(spans[0].kinds.label(), "Multiple edits");
     }
 }
