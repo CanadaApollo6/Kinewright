@@ -195,6 +195,12 @@ impl DecodeInput {
         Ok(context)
     }
 }
+const CAPACITY_ERROR_PREFIX: &str = "input cursor capacity refused: ";
+
+pub(crate) fn is_capacity_error(error: &kinewright_core::MediaError) -> bool {
+    matches!(error, kinewright_core::MediaError::Backend(message) if message.starts_with(CAPACITY_ERROR_PREFIX))
+}
+
 #[allow(
     clippy::needless_pass_by_value,
     reason = "map_err transfers the owned decoder error"
@@ -227,7 +233,7 @@ impl fmt::Display for OwnedIoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidCertificate(message) => write!(f, "invalid input certificate: {message}"),
-            Self::Capacity(message) => write!(f, "input cursor capacity refused: {message}"),
+            Self::Capacity(message) => write!(f, "{CAPACITY_ERROR_PREFIX}{message}"),
             Self::Damaged(message) => write!(f, "damaged certified input: {message}"),
             Self::Unavailable(message) => write!(f, "certified input unavailable: {message}"),
             Self::TemporarilyUnavailable => f.write_str("certified input temporarily unavailable"),

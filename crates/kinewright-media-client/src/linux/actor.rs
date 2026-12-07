@@ -495,7 +495,15 @@ impl Actor {
             self.launch_pending(item, control);
         }
     }
-    fn launch_pending(&mut self, mut item: Pending, control: super::controller::Handle) {
+    fn launch_pending(&mut self, item: Pending, control: super::controller::Handle) {
+        self.launch_pending_with(item, control, worker::start);
+    }
+    fn launch_pending_with(
+        &mut self,
+        mut item: Pending,
+        control: super::controller::Handle,
+        start: impl FnOnce(worker::Launch<'_>) -> Result<worker::Running, Unavailable>,
+    ) {
         item.request.explicit_retry = false;
         item.degraded |= !control.available;
         let mode = if item.degraded {
@@ -510,6 +518,10 @@ impl Actor {
                 self.config.limits.private_memory, self.config.limits.address_space
             );
         }
+        // Start one Phase::Launch clock before spawn; worker::Shared owns it
+        // through the transition into the first post-launch phase so startup is
+        // counted once.
+        let started = Instant::now();
         let launch = worker::Launch {
             helper: &self.config.helper,
             limits: self.config.limits,
@@ -519,6 +531,7 @@ impl Actor {
             selected: [item.request.video, item.request.audio],
             source: item.request.source.file(),
             spawner: self.spawner.as_ref().map(std::os::fd::AsFd::as_fd),
+            started,
             // Measurement observers really are shared across independent
             // I/O workers; no observer or extra sharing ships by default.
             #[cfg(feature = "slow-tests")]
@@ -528,11 +541,9 @@ impl Actor {
             #[cfg(feature = "slow-tests")]
             scope_seam: self.config.scope_seam,
         };
-        let launch_started = Instant::now();
-        match worker::start(launch) {
+        match start(launch) {
             Ok(running) => {
                 let launched = Instant::now();
-                item.earlier_timing.launch += launched.saturating_duration_since(launch_started);
                 #[cfg(feature = "slow-tests")]
                 self.status.launches.fetch_add(1, Ordering::AcqRel);
                 // Start the decode window after spawn completes so a slow
@@ -866,7 +877,7 @@ mod tests {
 
     #[test]
     fn af_t10_post_spawn_launch_timestamp_keeps_full_decode_window() {
-        use std::{sync::mpsc, time::Duration};
+        use std::{path::PathBuf, sync::mpsc, time::Duration};
         struct NullInput(std::fs::File);
         impl super::super::Source for NullInput {
             fn file(&self) -> &std::fs::File {
@@ -879,11 +890,19 @@ mod tests {
                 Ok(())
             }
         }
-        let queued = Instant::now();
-        let slow_spawn = super::super::INITIAL_DEADLINE + Duration::from_secs(1);
-        let launched = queued + slow_spawn;
+        let (_sender, receiver) = mpsc::sync_channel(1);
+        let mut actor = Actor::new(
+            Config::new(
+                PathBuf::from("/dev/null"),
+                PathBuf::from("/dev/null"),
+                super::super::Limits::PROBE,
+            ),
+            receiver,
+            Arc::default(),
+        );
         let (reply, _rx) = mpsc::sync_channel(1);
-        let mut item = Pending {
+        let queued = Instant::now();
+        let item = Pending {
             request: Request {
                 source: Box::new(NullInput(std::fs::File::open("/dev/null").unwrap())),
                 video: None,
@@ -896,12 +915,44 @@ mod tests {
             degraded: false,
             earlier_timing: ProbeTiming::default(),
         };
-        item.earlier_timing.launch += launched.saturating_duration_since(queued);
-        let (running, finish_cleanup) = worker::cleanup_fixture(false, None);
-        let job = Job::launched(item, running, launched);
-        assert_eq!(job.deadline, launched + super::super::INITIAL_DEADLINE);
-        assert_eq!(job.pending.earlier_timing.launch, slow_spawn);
-        let _ = finish_cleanup.send(());
+        let pin = Arc::new(kinewright_job_sys::ProcessHandle::open(std::process::id()).unwrap());
+        let control = super::super::controller::Handle::disconnected_fixture(pin);
+        let delay = Duration::from_millis(40);
+        let mut finish_cleanup = None;
+        let mut post_delay = None;
+        let before_launch = Instant::now();
+        actor.launch_pending_with(item, control, |launch| {
+            std::thread::sleep(delay);
+            let (running, finish) = worker::cleanup_fixture_started_at(false, None, launch.started);
+            post_delay = Some(Instant::now());
+            finish_cleanup = Some(finish);
+            Ok(running)
+        });
+        let job = actor.active.pop().expect("launched job");
+        let post_delay = post_delay.expect("spawn ran");
+        assert!(
+            job.deadline >= post_delay + super::super::INITIAL_DEADLINE,
+            "decode deadline must start after spawn completes"
+        );
+        assert_eq!(
+            job.pending.earlier_timing.launch,
+            Duration::ZERO,
+            "actor must not double-count launch duration into earlier_timing"
+        );
+        let mut combined = job.running.shared.timing();
+        combined.add(job.pending.earlier_timing);
+        let wall = Instant::now().saturating_duration_since(before_launch);
+        assert!(
+            combined.launch >= delay,
+            "single launch clock must include spawn delay: {combined}"
+        );
+        assert!(
+            combined.launch <= wall,
+            "single launch clock must not double-count spawn time ({} vs wall {}): {combined}",
+            combined.launch.as_micros(),
+            wall.as_micros(),
+        );
+        let _ = finish_cleanup.unwrap().send(());
         let _ = job.running.thread.join();
     }
 }

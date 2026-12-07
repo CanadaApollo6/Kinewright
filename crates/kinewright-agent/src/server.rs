@@ -12244,29 +12244,58 @@ mod tests {
         );
     }
 
+    fn server_production_sources() -> &'static str {
+        concat!(
+            include_str!("server.rs"),
+            "\n",
+            include_str!("server/audio_planning.rs"),
+            "\n",
+            include_str!("server/color_looks.rs"),
+            "\n",
+            include_str!("server/media_analysis.rs"),
+            "\n",
+            include_str!("server/schemas.rs"),
+            "\n",
+            include_str!("server/storyboards.rs"),
+            "\n",
+            include_str!("server/tracking.rs"),
+        )
+    }
+
+    fn defines_constant_prefix(line: &str, prefix: &str) -> bool {
+        let trimmed = line.trim_start();
+        let after_vis = if let Some(rest) = trimmed.strip_prefix("pub") {
+            let rest = if let Some(paren) = rest.strip_prefix('(') {
+                let Some((_, after_paren)) = paren.split_once(')') else {
+                    return false;
+                };
+                after_paren
+            } else {
+                rest
+            };
+            rest.trim_start()
+        } else {
+            trimmed
+        };
+        after_vis
+            .strip_prefix("const ")
+            .is_some_and(|rest| rest.trim_start().starts_with(prefix))
+    }
+
     /// AU3 §2.3 / A2: the agent keeps no second copy of the lossy-codec
     /// headroom. The normalization planner reads core's
     /// `LOSSY_CODEC_TRUE_PEAK_HEADROOM_HUNDREDTHS`, the same constant the
     /// export step holds under a target's ceiling, so the two cannot drift.
     #[test]
     fn au3_the_agent_has_no_second_lossy_codec_headroom_constant() {
-        let source = concat!(
-            include_str!("server.rs"),
-            "\n",
-            include_str!("server/audio_planning.rs")
-        );
+        let source = server_production_sources();
         let defined = source
             .lines()
-            .filter(|line| {
-                let line = line.trim_start();
-                line.starts_with("const LOSSY_CODEC")
-                    || line.starts_with("pub const LOSSY_CODEC")
-                    || line.starts_with("pub(crate) const LOSSY_CODEC")
-            })
+            .filter(|line| defines_constant_prefix(line, "LOSSY_CODEC"))
             .collect::<Vec<_>>();
         assert!(
             defined.is_empty(),
-            "server.rs must not define its own headroom constant: {defined:?}"
+            "server modules must not define their own headroom constant: {defined:?}"
         );
         assert!(
             source.contains("LOSSY_CODEC_TRUE_PEAK_HEADROOM_HUNDREDTHS"),
@@ -12279,23 +12308,14 @@ mod tests {
     /// constants, not a second copy, so the two cannot drift.
     #[test]
     fn au6_normalization_gain_guard_is_shared_with_export() {
-        let source = concat!(
-            include_str!("server.rs"),
-            "\n",
-            include_str!("server/audio_planning.rs")
-        );
+        let source = server_production_sources();
         let defined = source
             .lines()
-            .filter(|line| {
-                let line = line.trim_start();
-                line.starts_with("const NORMALIZATION_")
-                    || line.starts_with("pub const NORMALIZATION_")
-                    || line.starts_with("pub(crate) const NORMALIZATION_")
-            })
+            .filter(|line| defines_constant_prefix(line, "NORMALIZATION_"))
             .collect::<Vec<_>>();
         assert!(
             defined.is_empty(),
-            "server.rs must not define its own normalization gain constants: {defined:?}"
+            "server modules must not define their own normalization gain constants: {defined:?}"
         );
         assert!(
             source.contains("NORMALIZATION_MINIMUM_GAIN_HUNDREDTHS"),

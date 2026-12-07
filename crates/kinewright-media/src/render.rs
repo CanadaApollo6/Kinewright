@@ -805,6 +805,9 @@ pub(crate) struct FrameRenderer {
     /// streams and assign distinct decoder slots when overlapping tracks read
     /// one asset at different source timestamps.
     sequential_export: bool,
+    /// Certified sources whose memory budget did not fit an extra sequential
+    /// decoder slot; reuse slot 0 rather than retrying and failing the export.
+    single_slot_sources: HashSet<VideoSourceKey>,
     /// CC4 2.4: the verified lattices every `technical_lut` / `creative_look`
     /// node resolves against. Bound by the caller to the asset hashes of the
     /// document it is about to render; the renderer never opens a LUT file for
@@ -886,6 +889,7 @@ impl FrameRenderer {
             cache_budget: FRAME_CACHE_BYTE_BUDGET,
             preview: None,
             sequential_export: false,
+            single_slot_sources: HashSet::new(),
             lut_library: Arc::new(LutLibrary::default()),
             inputs: None,
             export_stop: None,
@@ -968,6 +972,7 @@ impl FrameRenderer {
         self.compositor.clear_residency();
         self.video_sources.clear();
         self.source_order.clear();
+        self.single_slot_sources.clear();
         self.title_cache.clear();
         self.title_order.clear();
         stats
@@ -1133,6 +1138,7 @@ impl FrameRenderer {
     pub(crate) fn release_sources(&mut self) {
         self.video_sources.clear();
         self.source_order.clear();
+        self.single_slot_sources.clear();
     }
 
     /// K-1: the bytes of the title rasters cached now.
@@ -1583,6 +1589,11 @@ impl FrameRenderer {
                 self.inputs.as_deref(),
                 self.legacy_media.as_ref(),
             );
+            if self.single_slot_sources.contains(&key) {
+                assigned.insert((key, layer.source.source_at), 0);
+                slots.push(0);
+                continue;
+            }
             let demand = (key.clone(), layer.source.source_at);
             if let Some(&slot) = assigned.get(&demand) {
                 slots.push(slot);
@@ -1792,7 +1803,7 @@ impl FrameRenderer {
             scale.max_width(),
         )
         .with_authority(self.inputs.as_deref(), self.legacy_media.as_ref());
-        let slot_key = DecoderSlotKey {
+        let mut slot_key = DecoderSlotKey {
             source: key.clone(),
             slot,
         };
@@ -1803,13 +1814,11 @@ impl FrameRenderer {
         } else {
             FRAME_CACHE_CAPACITY
         };
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            self.video_sources.entry(slot_key.clone())
-        {
+        if !self.video_sources.contains_key(&slot_key) {
             let threads = crate::decode::default_threads();
-            let decoder = if let Some(inputs) = &self.inputs {
+            let opened = if let Some(inputs) = &self.inputs {
                 let certified = inputs.source(asset)?;
-                VideoDecoder::open_certified(
+                match VideoDecoder::open_certified(
                     path,
                     fps,
                     scale.max_width(),
@@ -1817,41 +1826,60 @@ impl FrameRenderer {
                     d65_assumption(description),
                     &certified,
                     self.export_stop.as_ref(),
-                )
-                .map_err(|error| {
-                    if self.export_stop.is_some() {
-                        crate::export::name_owned_refusal(error, asset)
-                    } else {
-                        error
+                ) {
+                    Ok(decoder) => Some(decoder),
+                    Err(error)
+                        if slot_key.slot > 0
+                            && crate::owned_io::is_capacity_error(&error)
+                            && self.video_sources.contains_key(&DecoderSlotKey {
+                                source: key.clone(),
+                                slot: 0,
+                            }) =>
+                    {
+                        self.single_slot_sources.insert(key.clone());
+                        slot_key.slot = 0;
+                        None
                     }
-                })?
+                    Err(error) => {
+                        return Err(if self.export_stop.is_some() {
+                            crate::export::name_owned_refusal(error, asset)
+                        } else {
+                            error
+                        });
+                    }
+                }
             } else {
                 self.legacy_media
                     .as_ref()
                     .ok_or(MediaError::MediaAdmissionRequired)?
                     .check()?;
-                open_managed(
+                Some(open_managed(
                     asset,
                     path,
                     fps,
                     key.max_width,
                     description,
                     (threads, None),
-                )?
+                )?)
             };
-            let mut cache = FrameCache::new(capacity);
-            let demand = self
-                .preview
-                .as_ref()
-                .and_then(|demand| demand.sources.get(&key));
-            if let Some(points) = demand {
-                cache.set_demand(points);
+            if let Some(decoder) = opened {
+                let mut cache = FrameCache::new(capacity);
+                let demand = self
+                    .preview
+                    .as_ref()
+                    .and_then(|demand| demand.sources.get(&key));
+                if let Some(points) = demand {
+                    cache.set_demand(points);
+                }
+                self.video_sources.insert(
+                    slot_key.clone(),
+                    VideoSource {
+                        decoder,
+                        cache,
+                        _counted: self.decoders.as_ref().map(DecoderGauge::hold),
+                    },
+                );
             }
-            entry.insert(VideoSource {
-                decoder,
-                cache,
-                _counted: self.decoders.as_ref().map(DecoderGauge::hold),
-            });
         }
 
         self.video_sources

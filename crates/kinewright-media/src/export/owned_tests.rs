@@ -1147,3 +1147,182 @@ fn s5_owned_export_reserves_peak_generated_layers_before_rendering() {
     fs::remove_file(out).unwrap();
     drop(receipt);
 }
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "Measures single-decoder budget and verifies certified two-layer fallback end to end"
+)]
+fn certified_offset_same_source_export_reuses_primary_decoder_under_tight_budget() {
+    use kinewright_hash::Sha256;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct DropCharge {
+        live: Arc<AtomicU64>,
+        bytes: u64,
+    }
+    impl Drop for DropCharge {
+        fn drop(&mut self) {
+            self.live.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+
+    fn hash(bytes: &[u8]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(bytes);
+        h.finalize()
+    }
+
+    let gpu = fallback_gpu().context();
+    let dir = TempDirectory::new("s5-owned-offset-budget");
+    let av = dir.path("av.mp4");
+    generate_av(&av, "blue", "440");
+    let bytes = fs::read(&av).unwrap();
+    let chunks: Vec<_> = bytes.chunks(CHUNK_BYTES).map(hash).collect();
+    let table = chunks.as_flattened().to_vec();
+
+    // First measure the exact live cursor/decoder peak of a single-layer certified export.
+    let live = Arc::new(AtomicU64::new(0));
+    let peak = Arc::new(AtomicU64::new(0));
+    let live_measure = Arc::clone(&live);
+    let peak_measure = Arc::clone(&peak);
+    let single_source = CertifiedSource::verify(
+        File::open(&av).unwrap(),
+        hash(&bytes),
+        bytes.len() as u64,
+        hash(&table),
+        chunks.clone().into(),
+        Arc::new(()),
+        Arc::new(move |n| {
+            let after = live_measure.fetch_add(n, Ordering::AcqRel) + n;
+            peak_measure.fetch_max(after, Ordering::AcqRel);
+            Ok(Arc::new(DropCharge {
+                live: Arc::clone(&live_measure),
+                bytes: n,
+            }) as LifetimeGuard)
+        }),
+    )
+    .unwrap()
+    .with_selected_streams(Some(0), Some(1))
+    .unwrap();
+
+    let asset = probed(&av, 1);
+    let mut single_doc = simple_document(asset, RESOLUTION);
+    single_doc.tracks[0].clips[0].source_range = TimeCode(0)..TimeCode(14);
+    single_doc.duration = TimeCode(14);
+    single_doc.validate().unwrap();
+    let fonts = crate::owned_io::ManifestFonts::bind([]);
+    let single_inputs = Arc::new(
+        PlaybackInputs::admit(
+            Arc::new(single_doc.clone()),
+            BTreeMap::from([(AssetId(1), single_source)]),
+            Arc::new(LutLibrary::default()),
+            Arc::new(()),
+            fonts.clone(),
+        )
+        .unwrap(),
+    );
+    let settings = DeliveryProfile::SourceMaster.export_settings(
+        &single_doc,
+        DeliveryEncodeDepth::Eight,
+        ExportCancellation::default(),
+    );
+    let (progress, _events) = crossbeam_channel::unbounded();
+    let baseline_out = dir.path("single.mp4");
+    let _baseline = export_owned_document(
+        &single_inputs,
+        target(&baseline_out),
+        &settings,
+        &progress,
+        gpu.clone(),
+    )
+    .unwrap();
+    let budget = peak.load(Ordering::Acquire);
+    assert!(budget > 0);
+    fs::remove_file(&baseline_out).unwrap();
+
+    // Now export two overlapping layers of the same certified source at a 4-frame offset
+    // capped at the single-decoder peak budget. Opening a second decoder slot must hit
+    // capacity, fall back to slot 0, and complete the export cleanly.
+    let capped_live = Arc::new(AtomicU64::new(0));
+    let capacity_refusals = Arc::new(AtomicU64::new(0));
+    let capped_live_cb = Arc::clone(&capped_live);
+    let refusals_cb = Arc::clone(&capacity_refusals);
+    let capped_source = CertifiedSource::verify(
+        File::open(&av).unwrap(),
+        hash(&bytes),
+        bytes.len() as u64,
+        hash(&table),
+        chunks.into(),
+        Arc::new(()),
+        Arc::new(move |n| {
+            let mut current = capped_live_cb.load(Ordering::Acquire);
+            loop {
+                let next = current.saturating_add(n);
+                if next > budget {
+                    refusals_cb.fetch_add(1, Ordering::AcqRel);
+                    return Err(format!("budget {budget} exceeded by {next}"));
+                }
+                match capped_live_cb.compare_exchange_weak(
+                    current,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        return Ok(Arc::new(DropCharge {
+                            live: Arc::clone(&capped_live_cb),
+                            bytes: n,
+                        }) as LifetimeGuard);
+                    }
+                    Err(actual) => current = actual,
+                }
+            }
+        }),
+    )
+    .unwrap()
+    .with_selected_streams(Some(0), Some(1))
+    .unwrap();
+
+    let mut offset_doc = single_doc;
+    let mut upper = offset_doc.tracks[0].clips[0].clone();
+    upper.id = ClipId(2);
+    upper.source_range = TimeCode(4)..TimeCode(18);
+    offset_doc.tracks.push(Track {
+        id: TrackId(2),
+        kind: TrackKind::Video,
+        name: None,
+        sync_lock: true,
+        clips: vec![upper],
+    });
+    offset_doc.validate().unwrap();
+    let offset_inputs = Arc::new(
+        PlaybackInputs::admit(
+            Arc::new(offset_doc),
+            BTreeMap::from([(AssetId(1), capped_source)]),
+            Arc::new(LutLibrary::default()),
+            Arc::new(()),
+            fonts,
+        )
+        .unwrap(),
+    );
+    let offset_out = dir.path("offset.mp4");
+    let _offset = export_owned_document(
+        &offset_inputs,
+        target(&offset_out),
+        &settings,
+        &progress,
+        gpu,
+    )
+    .expect("second decoder slot capacity refusal should fall back to slot 0");
+    assert_eq!(
+        crate::verify::presented_frame_count(&offset_out).unwrap(),
+        14
+    );
+    assert_eq!(
+        capacity_refusals.load(Ordering::Acquire),
+        1,
+        "extra slot should refuse once and cache single-slot fallback for remaining frames"
+    );
+    fs::remove_file(&offset_out).unwrap();
+}

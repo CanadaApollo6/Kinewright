@@ -148,6 +148,13 @@ pub(super) struct Shared {
     pub contained: AtomicBool,
 }
 impl Shared {
+    pub(super) fn started_at(entered: Instant) -> Self {
+        Self {
+            progress: Mutex::new(Progress::started_at(entered)),
+            ..Self::default()
+        }
+    }
+
     fn enter(&self, phase: Phase) {
         self.progress.lock().unwrap().enter(phase);
     }
@@ -186,6 +193,15 @@ pub(super) fn cleanup_fixture(
     unproven: bool,
     failure: Option<Error>,
 ) -> (Running, std::sync::mpsc::SyncSender<()>) {
+    cleanup_fixture_started_at(unproven, failure, Instant::now())
+}
+
+#[cfg(test)]
+pub(super) fn cleanup_fixture_started_at(
+    unproven: bool,
+    failure: Option<Error>,
+    launch_started: Instant,
+) -> (Running, std::sync::mpsc::SyncSender<()>) {
     static NEXT_GENERATION: AtomicU64 = AtomicU64::new(u64::MAX);
     // Native cleanup observes a nonzero exit even if the probe produced metadata.
     let lifetime = File::open("/dev/null").unwrap();
@@ -209,7 +225,7 @@ pub(super) fn cleanup_fixture(
         #[cfg(feature = "slow-tests")]
         seams: Seams::new(None, None),
     };
-    let shared = Arc::new(Shared::default());
+    let shared = Arc::new(Shared::started_at(launch_started));
     let worker_shared = Arc::clone(&shared);
     let (finish_cleanup, wait) = std::sync::mpsc::sync_channel(1);
     let thread = std::thread::spawn(move || {
@@ -249,6 +265,7 @@ pub(super) struct Launch<'a> {
     pub selected: [Option<u32>; 2],
     pub source: &'a File,
     pub spawner: Option<BorrowedFd<'a>>,
+    pub started: Instant,
     #[cfg(feature = "slow-tests")]
     pub observer: Option<Arc<super::ProbeObserver>>,
     #[cfg(feature = "slow-tests")]
@@ -371,7 +388,7 @@ pub(super) fn start(launch: Launch<'_>) -> Result<Running, Unavailable> {
     // Actor signalling and worker cleanup share the same pinned identity. Neither
     // resolves a numeric PID to signal it after this point.
     let observed_pin = Arc::clone(&pin);
-    let shared = Arc::new(Shared::default());
+    let shared = Arc::new(Shared::started_at(launch.started));
     let observed_shared = Arc::clone(&shared);
     let trace = Trace::claim(pin.pid());
     let mut lease = Lease {

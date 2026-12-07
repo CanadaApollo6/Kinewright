@@ -566,7 +566,7 @@ fn encode_document(
     if settings.video_codec == DELIVERY_VIDEO_CODEC {
         video_options.set("preset", "medium");
         video_options.set("x264-params", DELIVERY_X264_PARAMS);
-        let threads = delivery_x264_threads().to_string();
+        let threads = delivery_x264_threads(delivery_depth).to_string();
         video_options.set("threads", &threads);
     }
     let mut video_encoder = video_encoder
@@ -869,12 +869,16 @@ const DELIVERY_INTERMEDIATE_BYTES_PER_PIXEL: usize = 8;
 /// The only video encoder that may carry the managed delivery tags.
 const DELIVERY_VIDEO_CODEC: &str = "libx264";
 
-/// Bounded x264 encoder threads: enough to parallelize 1080p/4K delivery
-/// without unbounded frame-thread memory growth on high-core hosts.
-fn delivery_x264_threads() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(8)
+/// Bounded x264 encoder threads: parallelize 8-bit delivery without unbounded
+/// frame-thread memory growth, while keeping 10-bit delivery single-threaded so
+/// x264's rate-control output meets the pinned CC7 ten-bit gate.
+fn delivery_x264_threads(depth: DeliveryEncodeDepth) -> usize {
+    match depth {
+        DeliveryEncodeDepth::Ten => 1,
+        DeliveryEncodeDepth::Eight => std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(8),
+    }
 }
 
 /// The x264 parameter string both delivery lanes encode with (CC6 4.3).
@@ -3745,5 +3749,12 @@ mod tests {
             (level + 301).abs() <= 5,
             "a full-scale sine reads {level} hundredths dBFS, not -301"
         );
+    }
+
+    #[test]
+    fn delivery_x264_threads_keeps_ten_bit_single_threaded() {
+        assert_eq!(delivery_x264_threads(DeliveryEncodeDepth::Ten), 1);
+        let eight = delivery_x264_threads(DeliveryEncodeDepth::Eight);
+        assert!((1..=8).contains(&eight), "unexpected thread count {eight}");
     }
 }

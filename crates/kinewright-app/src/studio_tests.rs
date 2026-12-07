@@ -1581,5 +1581,32 @@ fn studio_version_switch_caches_changed_spans_and_clears_when_identical() {
         diff_back.map(|diff| diff.spans.as_slice()),
         (!expected.is_empty()).then_some(expected.as_slice())
     );
+
+    // Mutating Current edit invalidates cached version_diff marks instead of leaving stale chips.
+    assert!(app.focused().studio.version_diff.is_some());
+    app.focused_mut()
+        .studio
+        .update_manual_document(Arc::new(Document::default()));
+    assert_eq!(app.focused().studio.version_diff, None);
+
+    // Entering Editor while viewing a frozen version also clears its cached version_diff.
+    app.install_studio_context(Arc::clone(&first)).unwrap();
+    assert!(app.focused().studio.version_diff.is_some());
+    app.enter_editor_from_studio();
+    assert_eq!(app.focused().studio.version_diff, None);
     in1_shutdown(&mut app);
+}
+
+#[test]
+fn end_of_program_diff_mark_draws_inward_with_visible_width() {
+    let content = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(200.0, 20.0));
+    let span = crate::edit_diff::ChangedSpan {
+        start: TimeCode(200),
+        end: TimeCode(200),
+        kinds: crate::edit_diff::ChangeKinds::REMOVED,
+    };
+    let rect = version_diff_mark_rect(content, content, 200, span);
+    assert!(rect.width() >= 4.0, "expected >= 4 px width, got {rect:?}");
+    assert!(rect.left() >= content.left());
+    assert!(rect.right() <= content.right());
 }

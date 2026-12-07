@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use kinewright_core::{AutomationCurve, Clip, ClipContent, ClipId, Document, TimeCode};
+use kinewright_core::{AutomationCurve, Clip, ClipContent, ClipId, Document, TimeCode, TrackId};
 
 /// The project-frame span in the NEW document that a change affects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,20 +63,40 @@ pub(crate) struct ChangedSpan {
     pub kinds: ChangeKinds,
 }
 
+impl ChangedSpan {
+    /// Nearest playable frame in a document of `duration` frames.
+    ///
+    /// An end-of-programme cut lands at `duration`, whereas playback seeks
+    /// clamp to `0..=duration - 1`. Stepping and jumping use this target so
+    /// navigation reaches the cut and terminates cleanly.
+    #[must_use]
+    pub(crate) fn seek_target(self, duration: TimeCode) -> TimeCode {
+        let last_playable = duration.0.saturating_sub(1).max(0);
+        TimeCode(self.start.0.clamp(0, last_playable))
+    }
+}
+
+struct IndexedClip<'a> {
+    track: TrackId,
+    clip: &'a Clip,
+    end: i64,
+}
+
 /// Compare two documents and return every distinct content-visible changed span
 /// in timeline order, merging overlapping spans while keeping separate edits
 /// jumpable on their own.
 ///
-/// A ripple edit shifts every downstream clip, which a naive field diff would
-/// report as "everything after the cut changed". Clips that are identical
-/// when aligned from the document END (same content, same distance from the
-/// end) are treated as an unchanged, shifted suffix and excluded, so the
-/// spans cover the seams a reviewer actually needs to watch. Returns empty
-/// when nothing content-visible changed (for example marker or sync-lock
-/// edits).
+/// Ripple edits shift downstream clips without modifying their content. Only
+/// shifts attributable to earlier deletions, insertions, or trims on the same
+/// track (or another sync-locked track) are suppressed, so genuine moves remain
+/// visible and multiple ripple cuts locate their exact seams in the new
+/// timeline. Returns empty when nothing content-visible changed (for example
+/// marker or sync-lock edits).
 pub(crate) fn changed_project_spans(old: &Document, new: &Document) -> Vec<ChangedSpan> {
     let old_clips = clip_index(old);
     let new_clips = clip_index(new);
+    let old_tracks = track_clip_order(old);
+    let new_tracks = track_clip_order(new);
     let maximum = new.duration.0.max(0);
     let mut raw: Vec<ChangedSpan> = Vec::new();
     let mut push = |from: i64, to: i64, kinds: ChangeKinds| {
@@ -92,38 +112,53 @@ pub(crate) fn changed_project_spans(old: &Document, new: &Document) -> Vec<Chang
         });
     };
 
-    for (id, (old_clip, old_end)) in &old_clips {
+    for (id, old_entry) in &old_clips {
         match new_clips.get(id) {
             None => {
-                push(
-                    old_clip.timeline_start.0,
-                    old_clip.timeline_start.0,
-                    ChangeKinds::REMOVED,
-                );
+                let seam = removed_clip_seam(old_entry, &old_tracks, &new_clips);
+                push(seam, seam, ChangeKinds::REMOVED);
             }
-            Some((new_clip, new_end)) => {
-                let content_equal = clip_content_equal(old_clip, new_clip);
-                if content_equal && old_clip.timeline_start == new_clip.timeline_start {
-                    continue; // identical in place
+            Some(new_entry) => {
+                let content_equal = clip_content_equal(old_entry.clip, new_entry.clip);
+                let same_track = old_entry.track == new_entry.track;
+                if content_equal
+                    && same_track
+                    && old_entry.clip.timeline_start == new_entry.clip.timeline_start
+                {
+                    continue;
                 }
-                let old_tail = old.duration.0 - old_end;
-                let new_tail = new.duration.0 - new_end;
-                if content_equal && old_tail == new_tail {
-                    continue; // unchanged suffix, merely shifted by the edit
+                if content_equal
+                    && same_track
+                    && shift_attributable_to_ripple(
+                        new,
+                        old_entry,
+                        new_entry,
+                        &old_tracks,
+                        &new_tracks,
+                        &old_clips,
+                        &new_clips,
+                    )
+                {
+                    continue;
                 }
-                let kinds = classify_clip_delta(old_clip, new_clip);
-                push(new_clip.timeline_start.0, *new_end, kinds);
+                let kinds = classify_clip_delta(
+                    old_entry.track,
+                    old_entry.clip,
+                    new_entry.track,
+                    new_entry.clip,
+                );
+                push(new_entry.clip.timeline_start.0, new_entry.end, kinds);
             }
         }
     }
-    for (id, (new_clip, new_end)) in &new_clips {
+    for (id, new_entry) in &new_clips {
         if !old_clips.contains_key(id) {
-            let kinds = if matches!(new_clip.content, ClipContent::Title(_)) {
+            let kinds = if matches!(new_entry.clip.content, ClipContent::Title(_)) {
                 ChangeKinds::ADDED.union(ChangeKinds::TITLE)
             } else {
                 ChangeKinds::ADDED
             };
-            push(new_clip.timeline_start.0, *new_end, kinds);
+            push(new_entry.clip.timeline_start.0, new_entry.end, kinds);
         }
     }
 
@@ -134,7 +169,7 @@ pub(crate) fn changed_project_spans(old: &Document, new: &Document) -> Vec<Chang
     for span in raw {
         if let Some(last) = merged.last_mut() {
             let overlaps = span.start.0 < last.end.0
-                || (span.start.0 == last.start.0 && span.end.0 == last.end.0);
+                || (last.start.0 == last.end.0 && span.start.0 == last.start.0);
             if overlaps {
                 last.end = TimeCode(last.end.0.max(span.end.0));
                 last.kinds = last.kinds.union(span.kinds);
@@ -155,19 +190,39 @@ pub(crate) fn changed_project_range(old: &Document, new: &Document) -> Option<Ch
     Some(ChangedRange { start, end })
 }
 
-/// The last changed span starting strictly before `at`.
-pub(crate) fn prev_changed_span(spans: &[ChangedSpan], at: TimeCode) -> Option<ChangedSpan> {
-    spans.iter().rev().find(|span| span.start < at).copied()
+/// The last changed span whose playable seek target is strictly before `at`.
+pub(crate) fn prev_changed_span(
+    spans: &[ChangedSpan],
+    at: TimeCode,
+    duration: TimeCode,
+) -> Option<ChangedSpan> {
+    spans
+        .iter()
+        .rev()
+        .find(|span| span.seek_target(duration) < at)
+        .copied()
 }
 
-/// The first changed span starting strictly after `at`.
-pub(crate) fn next_changed_span(spans: &[ChangedSpan], at: TimeCode) -> Option<ChangedSpan> {
-    spans.iter().find(|span| span.start > at).copied()
+/// The first changed span whose playable seek target is strictly after `at`.
+pub(crate) fn next_changed_span(
+    spans: &[ChangedSpan],
+    at: TimeCode,
+    duration: TimeCode,
+) -> Option<ChangedSpan> {
+    spans
+        .iter()
+        .find(|span| span.seek_target(duration) > at)
+        .copied()
 }
 
-fn classify_clip_delta(old: &Clip, new: &Clip) -> ChangeKinds {
+fn classify_clip_delta(
+    old_track: TrackId,
+    old: &Clip,
+    new_track: TrackId,
+    new: &Clip,
+) -> ChangeKinds {
     let mut kinds = ChangeKinds::default();
-    if old.timeline_start != new.timeline_start {
+    if old_track != new_track || old.timeline_start != new.timeline_start {
         kinds = kinds.union(ChangeKinds::MOVED);
     }
     if old.asset != new.asset
@@ -204,17 +259,178 @@ fn classify_clip_delta(old: &Clip, new: &Clip) -> ChangeKinds {
     kinds
 }
 
-fn clip_index(document: &Document) -> BTreeMap<ClipId, (&Clip, i64)> {
+fn clip_index(document: &Document) -> BTreeMap<ClipId, IndexedClip<'_>> {
     let mut index = BTreeMap::new();
-    for clip in document.tracks.iter().flat_map(|track| &track.clips) {
-        let end = document
-            .clip_duration(clip)
-            .map_or(clip.timeline_start.0, |duration| {
-                clip.timeline_start.0.saturating_add(duration.0)
-            });
-        index.insert(clip.id, (clip, end));
+    for track in &document.tracks {
+        for clip in &track.clips {
+            let end = document
+                .clip_duration(clip)
+                .map_or(clip.timeline_start.0, |duration| {
+                    clip.timeline_start.0.saturating_add(duration.0)
+                });
+            index.insert(
+                clip.id,
+                IndexedClip {
+                    track: track.id,
+                    clip,
+                    end,
+                },
+            );
+        }
     }
     index
+}
+
+fn track_clip_order(document: &Document) -> BTreeMap<TrackId, Vec<(ClipId, i64, i64)>> {
+    let mut by_track = BTreeMap::new();
+    for track in &document.tracks {
+        let mut ordered: Vec<(ClipId, i64, i64)> = track
+            .clips
+            .iter()
+            .map(|clip| {
+                let end = document
+                    .clip_duration(clip)
+                    .map_or(clip.timeline_start.0, |duration| {
+                        clip.timeline_start.0.saturating_add(duration.0)
+                    });
+                (clip.id, clip.timeline_start.0, end)
+            })
+            .collect();
+        ordered.sort_by_key(|(id, start, _)| (*start, id.0));
+        by_track.insert(track.id, ordered);
+    }
+    by_track
+}
+
+fn removed_clip_seam(
+    old_entry: &IndexedClip<'_>,
+    old_tracks: &BTreeMap<TrackId, Vec<(ClipId, i64, i64)>>,
+    new_clips: &BTreeMap<ClipId, IndexedClip<'_>>,
+) -> i64 {
+    let old_start = old_entry.clip.timeline_start.0;
+    let Some(ordered) = old_tracks.get(&old_entry.track) else {
+        return old_start;
+    };
+    let Some(position) = ordered
+        .iter()
+        .position(|(id, _, _)| *id == old_entry.clip.id)
+    else {
+        return old_start;
+    };
+    let prev = ordered[..position].iter().rev().find_map(|(id, _, end)| {
+        new_clips
+            .get(id)
+            .filter(|entry| entry.track == old_entry.track)
+            .map(|entry| (*end, entry.end))
+    });
+    let next = ordered[position + 1..].iter().find_map(|(id, _, _)| {
+        new_clips
+            .get(id)
+            .filter(|entry| entry.track == old_entry.track)
+            .map(|entry| entry.clip.timeline_start.0)
+    });
+    match (prev, next) {
+        (Some((prev_old_end, prev_new_end)), Some(next_new_start)) => {
+            let projected = old_start.saturating_add(prev_new_end - prev_old_end);
+            projected.clamp(
+                prev_new_end.min(next_new_start),
+                prev_new_end.max(next_new_start),
+            )
+        }
+        (Some((prev_old_end, prev_new_end)), None) => {
+            old_start.saturating_add(prev_new_end - prev_old_end)
+        }
+        (None, Some(next_new_start)) => old_start.min(next_new_start),
+        (None, None) => old_start,
+    }
+}
+
+fn track_length_delta_before(
+    track_id: TrackId,
+    old_cutoff: i64,
+    new_cutoff: i64,
+    old_tracks: &BTreeMap<TrackId, Vec<(ClipId, i64, i64)>>,
+    new_tracks: &BTreeMap<TrackId, Vec<(ClipId, i64, i64)>>,
+    old_clips: &BTreeMap<ClipId, IndexedClip<'_>>,
+    new_clips: &BTreeMap<ClipId, IndexedClip<'_>>,
+) -> i64 {
+    let mut delta = 0_i64;
+    if let Some(ordered) = old_tracks.get(&track_id) {
+        for &(id, start, end) in ordered {
+            if start >= old_cutoff {
+                break;
+            }
+            let old_len = end.saturating_sub(start);
+            match new_clips.get(&id) {
+                None => delta = delta.saturating_sub(old_len),
+                Some(new_entry)
+                    if new_entry.track == track_id
+                        && new_entry.clip.timeline_start.0 < new_cutoff =>
+                {
+                    let new_len = new_entry
+                        .end
+                        .saturating_sub(new_entry.clip.timeline_start.0);
+                    delta = delta.saturating_add(new_len.saturating_sub(old_len));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    if let Some(ordered) = new_tracks.get(&track_id) {
+        for &(id, start, end) in ordered {
+            if start >= new_cutoff {
+                break;
+            }
+            if !old_clips.contains_key(&id) {
+                delta = delta.saturating_add(end.saturating_sub(start));
+            }
+        }
+    }
+    delta
+}
+
+fn shift_attributable_to_ripple(
+    new: &Document,
+    old_entry: &IndexedClip<'_>,
+    new_entry: &IndexedClip<'_>,
+    old_tracks: &BTreeMap<TrackId, Vec<(ClipId, i64, i64)>>,
+    new_tracks: &BTreeMap<TrackId, Vec<(ClipId, i64, i64)>>,
+    old_clips: &BTreeMap<ClipId, IndexedClip<'_>>,
+    new_clips: &BTreeMap<ClipId, IndexedClip<'_>>,
+) -> bool {
+    let old_start = old_entry.clip.timeline_start.0;
+    let new_start = new_entry.clip.timeline_start.0;
+    let shift = new_start - old_start;
+    if shift == 0 {
+        return true;
+    }
+    if track_length_delta_before(
+        old_entry.track,
+        old_start,
+        new_start,
+        old_tracks,
+        new_tracks,
+        old_clips,
+        new_clips,
+    ) == shift
+    {
+        return true;
+    }
+    let sync_locked = new
+        .tracks
+        .iter()
+        .find(|track| track.id == old_entry.track)
+        .is_some_and(|track| track.sync_lock);
+    if !sync_locked {
+        return false;
+    }
+    new.tracks.iter().any(|other| {
+        other.id != old_entry.track
+            && other.sync_lock
+            && track_length_delta_before(
+                other.id, old_start, new_start, old_tracks, new_tracks, old_clips, new_clips,
+            ) == shift
+    })
 }
 
 /// Everything that affects rendered output, ignoring absolute position.
@@ -259,15 +475,23 @@ fn cover_curve_change(
     duration: i64,
     cover: &mut impl FnMut(i64, i64),
 ) {
+    if old == new {
+        return;
+    }
     match (old, new) {
         (None, None) => {}
         (Some(old), None) => {
             let (start, end) = curve_span(old, duration);
             cover(start, end);
         }
-        (_, Some(new)) => {
+        (None, Some(new)) => {
             let (start, end) = curve_span(new, duration);
             cover(start, end);
+        }
+        (Some(old), Some(new)) => {
+            let (old_start, old_end) = curve_span(old, duration);
+            let (new_start, new_end) = curve_span(new, duration);
+            cover(old_start.min(new_start), old_end.max(new_end));
         }
     }
 }
@@ -624,11 +848,20 @@ mod tests {
         assert_eq!(spans[1].end, TimeCode(300));
         assert_eq!(spans[1].kinds.label(), "Effects");
 
-        assert_eq!(next_changed_span(&spans, TimeCode(0)), Some(spans[1]));
-        assert_eq!(next_changed_span(&spans, TimeCode(200)), None);
-        assert_eq!(prev_changed_span(&spans, TimeCode(250)), Some(spans[1]));
-        assert_eq!(prev_changed_span(&spans, TimeCode(200)), Some(spans[0]));
-        assert_eq!(prev_changed_span(&spans, TimeCode(0)), None);
+        assert_eq!(
+            next_changed_span(&spans, TimeCode(0), new.duration),
+            Some(spans[1])
+        );
+        assert_eq!(next_changed_span(&spans, TimeCode(200), new.duration), None);
+        assert_eq!(
+            prev_changed_span(&spans, TimeCode(250), new.duration),
+            Some(spans[1])
+        );
+        assert_eq!(
+            prev_changed_span(&spans, TimeCode(200), new.duration),
+            Some(spans[0])
+        );
+        assert_eq!(prev_changed_span(&spans, TimeCode(0), new.duration), None);
     }
 
     #[test]
@@ -643,5 +876,186 @@ mod tests {
         assert_eq!(spans[0].start, TimeCode(100));
         assert_eq!(spans[0].end, TimeCode(200));
         assert_eq!(spans[0].kinds.label(), "Multiple edits");
+    }
+
+    #[test]
+    fn two_ripple_cuts_report_exact_seams_without_marking_survivor_moved() {
+        let mut old = fixture();
+        let template = old.tracks[0].clips[0].clone();
+        old.tracks[0].clips = (1_u64..=5)
+            .map(|id| {
+                let start = i64::try_from((id - 1) * 100).unwrap();
+                Clip {
+                    id: ClipId(id),
+                    timeline_start: TimeCode(start),
+                    source_range: TimeCode(start)..TimeCode(start + 100),
+                    ..template.clone()
+                }
+            })
+            .collect();
+        old.duration = TimeCode(500);
+        let mut new = old.clone();
+        Operation::RippleDeleteClip { clip: ClipId(2) }
+            .apply(&mut new)
+            .unwrap();
+        Operation::RippleDeleteClip { clip: ClipId(4) }
+            .apply(&mut new)
+            .unwrap();
+
+        let spans = changed_project_spans(&old, &new);
+        assert_eq!(
+            spans,
+            vec![
+                ChangedSpan {
+                    start: TimeCode(100),
+                    end: TimeCode(100),
+                    kinds: ChangeKinds::REMOVED,
+                },
+                ChangedSpan {
+                    start: TimeCode(200),
+                    end: TimeCode(200),
+                    kinds: ChangeKinds::REMOVED,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn genuine_move_of_final_clip_is_not_hidden_as_shifted_suffix() {
+        let old = fixture();
+        let mut new = old.clone();
+        Operation::MoveClip {
+            clip: ClipId(3),
+            to_track: TrackId(1),
+            to: TimeCode(250),
+        }
+        .apply(&mut new)
+        .unwrap();
+
+        let spans = changed_project_spans(&old, &new);
+        assert_eq!(
+            spans,
+            vec![ChangedSpan {
+                start: TimeCode(250),
+                end: TimeCode(350),
+                kinds: ChangeKinds::MOVED,
+            }]
+        );
+    }
+
+    #[test]
+    fn cross_track_move_at_same_timestamp_reports_moved() {
+        let mut old = fixture();
+        old.tracks.push(Track {
+            id: TrackId(2),
+            kind: TrackKind::Video,
+            name: None,
+            sync_lock: true,
+            clips: Vec::new(),
+        });
+        let mut new = old.clone();
+        Operation::MoveClip {
+            clip: ClipId(2),
+            to_track: TrackId(2),
+            to: TimeCode(100),
+        }
+        .apply(&mut new)
+        .unwrap();
+
+        let spans = changed_project_spans(&old, &new);
+        assert_eq!(
+            spans,
+            vec![ChangedSpan {
+                start: TimeCode(100),
+                end: TimeCode(200),
+                kinds: ChangeKinds::MOVED,
+            }]
+        );
+    }
+
+    #[test]
+    fn unchanged_gain_curve_does_not_report_mix_change() {
+        let mut document = fixture();
+        Operation::SetTrackAutomation {
+            track: TrackId(1),
+            parameter: "gain_tenth_db".to_owned(),
+            curve: Some(AutomationCurve {
+                keyframes: vec![
+                    kinewright_core::Keyframe {
+                        at: TimeCode(40),
+                        value: -120,
+                        interpolation: kinewright_core::KeyframeInterpolation::Linear,
+                        tangent_in: 0,
+                        tangent_out: 0,
+                    },
+                    kinewright_core::Keyframe {
+                        at: TimeCode(80),
+                        value: 0,
+                        interpolation: kinewright_core::KeyframeInterpolation::Linear,
+                        tangent_in: 0,
+                        tangent_out: 0,
+                    },
+                ],
+            }),
+        }
+        .apply(&mut document)
+        .unwrap();
+
+        assert!(changed_project_spans(&document, &document.clone()).is_empty());
+        assert_eq!(changed_project_range(&document, &document.clone()), None);
+    }
+
+    #[test]
+    fn deleting_last_clip_uses_playable_seek_target_so_next_terminates() {
+        let old = fixture();
+        let mut new = old.clone();
+        Operation::DeleteClip { clip: ClipId(3) }
+            .apply(&mut new)
+            .unwrap();
+        assert_eq!(new.duration, TimeCode(200));
+
+        let spans = changed_project_spans(&old, &new);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].start, TimeCode(200));
+        assert_eq!(spans[0].seek_target(new.duration), TimeCode(199));
+        assert_eq!(
+            next_changed_span(&spans, TimeCode(0), new.duration),
+            Some(spans[0])
+        );
+        assert_eq!(
+            next_changed_span(&spans, TimeCode(199), new.duration),
+            None,
+            "once seek clamps to the last playable frame, Next must disable"
+        );
+    }
+
+    #[test]
+    fn in_place_replacement_merges_cut_and_added_while_adjacent_ranges_stay_separate() {
+        let old = fixture();
+        let mut replaced = old.clone();
+        let mut replacement = replaced.tracks[0].clips[1].clone();
+        replacement.id = ClipId(99);
+        replacement.source_range = TimeCode(300)..TimeCode(400);
+        replaced.tracks[0].clips[1] = replacement;
+
+        let spans = changed_project_spans(&old, &replaced);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].start, TimeCode(100));
+        assert_eq!(spans[0].end, TimeCode(200));
+        assert_eq!(
+            spans[0].kinds,
+            ChangeKinds::REMOVED.union(ChangeKinds::ADDED)
+        );
+
+        // Adjacent nonempty edited ranges still stay distinct jump stops.
+        let mut adjacent = old.clone();
+        adjacent.tracks[0].clips[0].audio_gain_tenth_db = -20;
+        adjacent.tracks[0].clips[1].audio_gain_tenth_db = -40;
+        let adjacent_spans = changed_project_spans(&old, &adjacent);
+        assert_eq!(adjacent_spans.len(), 2);
+        assert_eq!(adjacent_spans[0].start, TimeCode(0));
+        assert_eq!(adjacent_spans[0].end, TimeCode(100));
+        assert_eq!(adjacent_spans[1].start, TimeCode(100));
+        assert_eq!(adjacent_spans[1].end, TimeCode(200));
     }
 }

@@ -148,6 +148,15 @@ pub(crate) struct VersionDiff {
     pub(crate) spans: Vec<crate::edit_diff::ChangedSpan>,
 }
 
+/// Cached content-visible deltas between the two captured Compare stills,
+/// invalidated whenever still A or B is replaced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompareDiff {
+    a_key: SnapshotKey,
+    b_key: SnapshotKey,
+    spans: Vec<crate::edit_diff::ChangedSpan>,
+}
+
 #[derive(Default)]
 #[allow(
     clippy::struct_excessive_bools,
@@ -157,6 +166,7 @@ pub(crate) struct Studio {
     pub(crate) mode: Mode,
     pub(crate) selection: Option<Arc<FrozenContext>>,
     pub(crate) version_diff: Option<VersionDiff>,
+    compare_diff: Option<CompareDiff>,
     return_to: Option<Arc<FrozenContext>>,
     return_at: TimeCode,
     compare_open: bool,
@@ -319,6 +329,9 @@ impl Studio {
     }
 
     pub(crate) fn update_manual_document(&mut self, document: Arc<Document>) {
+        if self.selection.is_none() {
+            self.version_diff = None;
+        }
         self.manual_inputs = self
             .manual_inputs
             .as_ref()
@@ -695,6 +708,17 @@ impl KinewrightApp {
         self.playback.request_frame(TimeCode::ZERO);
         Ok(())
     }
+    pub(crate) fn enter_editor_from_studio(&mut self) {
+        self.presenter.suspend();
+        self.playback.pause();
+        self.playing = false;
+        let studio = &mut self.focused_mut().studio;
+        studio.return_at = studio.position;
+        studio.return_to = studio.selection.take();
+        studio.version_diff = None;
+        studio.mode = Mode::Editor;
+        studio.manual_inputs = None;
+    }
     fn return_to_original_version(&mut self) {
         let Some(context) = self.focused().studio.return_to.clone() else {
             return;
@@ -883,14 +907,7 @@ impl KinewrightApp {
             }
         }
         if editing {
-            self.presenter.suspend();
-            self.playback.pause();
-            self.playing = false;
-            let studio = &mut self.focused_mut().studio;
-            studio.return_at = studio.position;
-            studio.return_to = studio.selection.take();
-            studio.mode = Mode::Editor;
-            self.focused_mut().studio.manual_inputs = None;
+            self.enter_editor_from_studio();
         }
         if self.focused().studio.selection.is_none()
             && self.focused().studio.manual_inputs.is_none()
@@ -1684,10 +1701,12 @@ impl KinewrightApp {
         if diff.spans.is_empty() {
             return;
         }
-        let fps = self.program_document().fps;
+        let program = self.program_document();
+        let fps = program.fps;
+        let duration = program.duration;
         let position = self.program_position();
-        let prev = crate::edit_diff::prev_changed_span(&diff.spans, position);
-        let next = crate::edit_diff::next_changed_span(&diff.spans, position);
+        let prev = crate::edit_diff::prev_changed_span(&diff.spans, position, duration);
+        let next = crate::edit_diff::next_changed_span(&diff.spans, position, duration);
         let mut seek_target: Option<TimeCode> = None;
         let mut dismiss = false;
         ui.horizontal(|ui| {
@@ -1704,13 +1723,13 @@ impl KinewrightApp {
                 .add_enabled(prev.is_some(), egui::Button::new("Prev").small())
                 .clicked()
             {
-                seek_target = prev.map(|span| span.start);
+                seek_target = prev.map(|span| span.seek_target(duration));
             }
             if ui
                 .add_enabled(next.is_some(), egui::Button::new("Next").small())
                 .clicked()
             {
-                seek_target = next.map(|span| span.start);
+                seek_target = next.map(|span| span.seek_target(duration));
             }
             if ui
                 .add(egui::Button::new("\u{00d7}").small())
@@ -1723,8 +1742,9 @@ impl KinewrightApp {
         ui.horizontal_wrapped(|ui| {
             const MAX_CHIPS: usize = 12;
             for span in diff.spans.iter().take(MAX_CHIPS) {
+                let target = span.seek_target(duration);
                 let (at, _) = clock(span.start, fps);
-                let active = position >= span.start && position <= span.end;
+                let active = position >= target && position <= span.end;
                 let text = format!("{at} · {}", span.kinds.label());
                 let button = egui::Button::new(egui::RichText::new(text).font(theme::medium(11.0)))
                     .small()
@@ -1738,7 +1758,7 @@ impl KinewrightApp {
                     ))
                     .clicked()
                 {
-                    seek_target = Some(span.start);
+                    seek_target = Some(target);
                 }
             }
             if diff.spans.len() > MAX_CHIPS {
@@ -2025,6 +2045,7 @@ impl KinewrightApp {
             image,
             _charge: charge,
         });
+        self.focused_mut().studio.compare_diff = None;
     }
     fn studio_compare(&mut self, ui: &mut egui::Ui) {
         ui.columns(2, |columns| {
@@ -2048,70 +2069,145 @@ impl KinewrightApp {
             }
         });
         ui.small("Separate timecodes · no verified unique source moment alignment");
-        let mut seek_target: Option<TimeCode> = None;
-        if let [Some(a), Some(b)] = &self.focused().studio.stills
+        let pair = if let [Some(a), Some(b)] = &self.focused().studio.stills
             && let (Some(a), Some(b)) = (&a.cell.context, &b.cell.context)
         {
-            let (a, b) = (a.inputs.document(), b.inputs.document());
-            ui.label(format!(
-                "Duration: {} → {} frames",
-                a.duration.0, b.duration.0
-            ));
-            if a.resolution != b.resolution {
-                ui.label(format!(
-                    "Resolution: {:?} → {:?}",
-                    a.resolution, b.resolution
-                ));
-            }
-            if a.lut_assets != b.lut_assets {
-                ui.label("Colour look resources changed");
-            }
-            if a.media_pool != b.media_pool {
-                ui.label("Source media or interpretation changed");
-            }
-            let spans = crate::edit_diff::changed_project_spans(a, b);
-            if !spans.is_empty() {
-                let position = self.program_position();
-                let prev = crate::edit_diff::prev_changed_span(&spans, position);
-                let next = crate::edit_diff::next_changed_span(&spans, position);
-                ui.horizontal(|ui| {
-                    ui.label(format!("Changed spans in B ({}):", spans.len()));
-                    if ui
-                        .add_enabled(prev.is_some(), egui::Button::new("Prev change").small())
-                        .clicked()
-                    {
-                        seek_target = prev.map(|span| span.start);
-                    }
-                    if ui
-                        .add_enabled(next.is_some(), egui::Button::new("Next change").small())
-                        .clicked()
-                    {
-                        seek_target = next.map(|span| span.start);
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    for span in &spans {
-                        let (at, _) = clock(span.start, b.fps);
-                        if ui
-                            .small_button(format!("{at} · {}", span.kinds.label()))
-                            .on_hover_text(format!(
-                                "Jump to {}–{} (frames {}–{})",
-                                crate::timeline_ui::format_timecode(span.start, b.fps),
-                                crate::timeline_ui::format_timecode(span.end, b.fps),
-                                span.start.0,
-                                span.end.0,
-                            ))
-                            .clicked()
-                        {
-                            seek_target = Some(span.start);
-                        }
-                    }
-                });
-            }
+            Some((Arc::clone(a), Arc::clone(b)))
+        } else {
+            None
+        };
+        if let Some((a_ctx, b_ctx)) = pair {
+            self.studio_compare_diff(ui, &a_ctx, &b_ctx);
         }
-        if let Some(target) = seek_target {
+    }
+    fn studio_compare_diff(
+        &mut self,
+        ui: &mut egui::Ui,
+        a_ctx: &Arc<PresentationContext>,
+        b_ctx: &Arc<PresentationContext>,
+    ) {
+        let (a, b) = (a_ctx.inputs.document(), b_ctx.inputs.document());
+        paint_compare_summary(ui, a, b);
+        let spans = self.cached_compare_spans(a_ctx, b_ctx);
+        if spans.is_empty() {
+            return;
+        }
+        let b_active = self.studio_selected_key().as_ref() == Some(&b_ctx.snapshot);
+        let position = self.program_position();
+        let prev = b_active
+            .then(|| crate::edit_diff::prev_changed_span(&spans, position, b.duration))
+            .flatten();
+        let next = b_active
+            .then(|| crate::edit_diff::next_changed_span(&spans, position, b.duration))
+            .flatten();
+        let mut seek_target: Option<TimeCode> = None;
+        let mut select_b: Option<SnapshotKey> = None;
+        ui.horizontal(|ui| {
+            ui.label(format!("Changed spans in B ({}):", spans.len()));
+            if b_active {
+                if ui
+                    .add_enabled(prev.is_some(), egui::Button::new("Prev change").small())
+                    .clicked()
+                {
+                    seek_target = prev.map(|span| span.seek_target(b.duration));
+                }
+                if ui
+                    .add_enabled(next.is_some(), egui::Button::new("Next change").small())
+                    .clicked()
+                {
+                    seek_target = next.map(|span| span.seek_target(b.duration));
+                }
+            } else {
+                let idle = self.focused().ja1_job.is_none();
+                if ui
+                    .add_enabled(idle, egui::Button::new("Show B").small())
+                    .on_hover_text("Switch Studio to version B to jump through its changes")
+                    .clicked()
+                {
+                    select_b = Some(b_ctx.snapshot.clone());
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for span in &spans {
+                let target = span.seek_target(b.duration);
+                let (at, _) = clock(span.start, b.fps);
+                let hover = if b_active {
+                    format!(
+                        "Jump to {}–{} (frames {}–{})",
+                        crate::timeline_ui::format_timecode(span.start, b.fps),
+                        crate::timeline_ui::format_timecode(span.end, b.fps),
+                        span.start.0,
+                        span.end.0,
+                    )
+                } else {
+                    "Show version B first to jump to this change".to_owned()
+                };
+                if ui
+                    .add_enabled(
+                        b_active,
+                        egui::Button::new(format!("{at} · {}", span.kinds.label())).small(),
+                    )
+                    .on_hover_text(hover)
+                    .clicked()
+                {
+                    seek_target = Some(target);
+                }
+            }
+        });
+        if let Some(key) = select_b {
+            self.select_studio_version(key);
+        } else if let Some(target) = seek_target {
             self.seek_to(target);
         }
+    }
+    fn cached_compare_spans(
+        &mut self,
+        a_ctx: &PresentationContext,
+        b_ctx: &PresentationContext,
+    ) -> Vec<crate::edit_diff::ChangedSpan> {
+        let cached_matches = self
+            .focused()
+            .studio
+            .compare_diff
+            .as_ref()
+            .is_some_and(|diff| diff.a_key == a_ctx.snapshot && diff.b_key == b_ctx.snapshot);
+        if !cached_matches {
+            let spans = crate::edit_diff::changed_project_spans(
+                a_ctx.inputs.document(),
+                b_ctx.inputs.document(),
+            );
+            self.focused_mut().studio.compare_diff = Some(CompareDiff {
+                a_key: a_ctx.snapshot.clone(),
+                b_key: b_ctx.snapshot.clone(),
+                spans,
+            });
+        }
+        self.focused()
+            .studio
+            .compare_diff
+            .as_ref()
+            .map(|diff| diff.spans.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn paint_compare_summary(ui: &mut egui::Ui, a: &Document, b: &Document) {
+    ui.label(format!(
+        "Duration: {} → {} frames",
+        a.duration.0, b.duration.0
+    ));
+    if a.resolution != b.resolution {
+        ui.label(format!(
+            "Resolution: {:?} → {:?}",
+            a.resolution, b.resolution
+        ));
+    }
+    if a.lut_assets != b.lut_assets {
+        ui.label("Colour look resources changed");
+    }
+    if a.media_pool != b.media_pool {
+        ui.label("Source media or interpretation changed");
     }
 }
 
@@ -2119,6 +2215,24 @@ impl KinewrightApp {
     clippy::cast_precision_loss,
     reason = "frame counts map to screen points well inside f32 precision"
 )]
+fn version_diff_mark_rect(
+    ruler: Rect,
+    content: Rect,
+    duration: i64,
+    span: crate::edit_diff::ChangedSpan,
+) -> Rect {
+    let x_of = |frame: i64| {
+        content.left() + content.width() * (frame.clamp(0, duration) as f32 / duration as f32)
+    };
+    let mut left = x_of(span.start.0);
+    let mut right = x_of(span.end.0);
+    if right - left < 4.0 {
+        right = (left + 4.0).min(content.right());
+        left = (right - 4.0).max(content.left());
+    }
+    Rect::from_x_y_ranges(left..=right, (ruler.bottom() - 3.0)..=ruler.bottom())
+}
+
 fn paint_version_diff_marks(
     painter: &egui::Painter,
     ruler: Rect,
@@ -2126,13 +2240,8 @@ fn paint_version_diff_marks(
     duration: i64,
     spans: &[crate::edit_diff::ChangedSpan],
 ) {
-    let x_of = |frame: i64| {
-        content.left() + content.width() * (frame.clamp(0, duration) as f32 / duration as f32)
-    };
-    for span in spans {
-        let left = x_of(span.start.0);
-        let right = x_of(span.end.0).max(left + 4.0).min(content.right());
-        let mark = Rect::from_x_y_ranges(left..=right, (ruler.bottom() - 3.0)..=ruler.bottom());
+    for &span in spans {
+        let mark = version_diff_mark_rect(ruler, content, duration, span);
         painter.rect_filled(mark, 1.5, po0::WARNING);
     }
 }

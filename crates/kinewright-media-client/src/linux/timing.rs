@@ -84,15 +84,19 @@ pub(super) struct Progress {
 
 impl Default for Progress {
     fn default() -> Self {
-        Self {
-            timing: ProbeTiming::default(),
-            entered: Instant::now(),
-            terminal_failure: None,
-        }
+        Self::started_at(Instant::now())
     }
 }
 
 impl Progress {
+    pub(super) fn started_at(entered: Instant) -> Self {
+        Self {
+            timing: ProbeTiming::default(),
+            entered,
+            terminal_failure: None,
+        }
+    }
+
     pub(super) fn begin_cleanup(
         &mut self,
         finished: Instant,
