@@ -13,7 +13,7 @@
 
 Kinewright is a **native desktop** video editor written in Rust — the same fast binary on **Windows and Linux**, not a web wrapper, Electron shell, or VM. At its core it is an **agentic harness for video editing**. Type "cut the first three seconds and tighten the pauses" into the chat panel, and the agent CLI you already pay for — Claude Code, Codex, Cursor, Muse, OpenCode, Qwen, Kimi, Kiro, Devin, or Copilot — makes the edits on your timeline, using the exact same operations you'd use by hand. Every agent edit lands on the same undo stack as yours: **Ctrl+Z reverses the robot.**
 
-> Early development. The editor works end to end — import, cut, grade, mix, composite, animate, export, agent editing, transcript editing — but expect rough edges. The product goal is an open-source, agent-native Premiere-class editor, built slice by slice. Current work is preview playback performance (full-rate 1080p preview is not there yet — see [PF1](docs/PF1-PLAYBACK-PERFORMANCE.md)), followed by more of the motion and compositing programme.
+> Early development. The editor works end to end (import, cut, grade, mix, composite, animate, export, agent editing, transcript editing), with rough edges remaining. The product goal is an open-source, agent-native editor that handles full cuts for non-editors while keeping Premiere-class timeline control underneath. Preview playback now runs near 30 fps on lavapipe and passes RTX 3090 playback targets on typical 1080p, explainer, reel, and talk timelines (one talk-hold bug remains tracked in [PF1](docs/PF1-PLAYBACK-PERFORMANCE.md)). Manual editing and single-session agent editing run on Windows and Linux; the multi-agent Studio orchestration and sealed review flow ([JA-1](docs/JA1-STUDIO-ORCHESTRATION.md)) is currently Linux-only while Windows Studio parity waits for its own pass.
 
 <p align="center">
   <img src="docs/assets/kinewright-editor.png" width="960" alt="Kinewright with an Iceland landscape cut on the timeline, program monitor, and agent chat">
@@ -94,7 +94,7 @@ Linux:
 git clone https://github.com/CanadaApollo6/Kinewright.git
 cd Kinewright
 ./scripts/install-linux-deps.sh
-source ./scripts/setup-ffmpeg.sh   # provisions a pinned FFmpeg 8.x shared GPL build
+source ./scripts/setup-ffmpeg.sh   # provisions a pinned minimal FFmpeg 9.0.2 shared GPL build
 cargo build --workspace
 cargo run -p kinewright-app
 ```
@@ -110,20 +110,34 @@ Claude Code and Codex sessions run with their built-in shell/file/web tools disa
 
 Details: [roadmap and development workflows](docs/ROADMAP-AND-WORKFLOWS.md) · [agent harnesses](docs/agent-harnesses.md) · [M36 agent runtime efficiency](docs/M36-AGENT-RUNTIME-EFFICIENCY.md) · [M37 human-acceptable first cut](docs/M37-HUMAN-ACCEPTABLE-FIRST-CUT.md) · [model-first editor](docs/MODEL-FIRST-EDITOR.md) · [M35 product-position snapshot](docs/PRODUCT-POSITION-M35-2026-08.md) · [transcription](docs/TRANSCRIPTION.md)
 
-Programmes: colour ([CC1](docs/CC1-MANAGED-SDR-PRIMARY.md) managed SDR · [CC2](docs/CC2-SCOPES-AND-MATCHING.md) scopes and matching · [CC3](docs/CC3-CURVES-AND-WHEELS.md) curves and wheels · [CC4](docs/CC4-LOOK-MANAGEMENT.md) looks · [CC5](docs/CC5-SECONDARIES.md) secondaries · [CC6](docs/CC6-QC-AND-MANAGED-DELIVERY.md) QC and delivery · [CC7](docs/CC7-WORKFLOW-EVALUATION.md) evaluation · [CC8](docs/CC8-FLEXIBLE-COLOUR-AND-YOUTUBE-HDR.md) HDR, in progress) · audio ([AU1](docs/AU1-MANUAL-MIX.md)–[AU6](docs/AU6-WORKFLOW-EVALUATION.md)) · motion ([MO0](docs/MO0-MOTION-PROGRAMME.md) programme · [MO1](docs/MO1-KEYFRAMES-TRANSFORM-STILLS.md) keyframes and transform · [MO2](docs/MO2-BLEND-ADJUSTMENT-TRANSITIONS-SOLIDS.md) blend, adjustment, transitions, solids) · investigator ([IN1](docs/IN1-INCIDENTS-AND-THE-COLOUR-CASE.md) incidents · [IN2](docs/IN2-INVESTIGATOR-SESSIONS.md) investigator sessions · [IN2 Part B](docs/IN2B-INCIDENT-PERSISTENCE.md) persistence) · agent workbench ([AW0](docs/AW0-AGENT-WORKBENCH.md) programme · [AW1](docs/AW1-HEADLESS-KINEWRIGHT.md) headless Kinewright) · performance ([PF1](docs/PF1-PLAYBACK-PERFORMANCE.md) playback, in progress).
+Programmes: colour ([CC1](docs/CC1-MANAGED-SDR-PRIMARY.md) managed SDR · [CC2](docs/CC2-SCOPES-AND-MATCHING.md) scopes and matching · [CC3](docs/CC3-CURVES-AND-WHEELS.md) curves and wheels · [CC4](docs/CC4-LOOK-MANAGEMENT.md) looks · [CC5](docs/CC5-SECONDARIES.md) secondaries · [CC6](docs/CC6-QC-AND-MANAGED-DELIVERY.md) QC and delivery · [CC7](docs/CC7-WORKFLOW-EVALUATION.md) evaluation · [CC8](docs/CC8-FLEXIBLE-COLOUR-AND-YOUTUBE-HDR.md) HDR, kernel only) · audio ([AU1](docs/AU1-MANUAL-MIX.md)–[AU6](docs/AU6-WORKFLOW-EVALUATION.md)) · motion ([MO0](docs/MO0-MOTION-PROGRAMME.md) programme · [MO1](docs/MO1-KEYFRAMES-TRANSFORM-STILLS.md) keyframes and transform · [MO2](docs/MO2-BLEND-ADJUSTMENT-TRANSITIONS-SOLIDS.md) blend, adjustment, transitions, solids) · investigator ([IN1](docs/IN1-INCIDENTS-AND-THE-COLOUR-CASE.md) incidents · [IN2](docs/IN2-INVESTIGATOR-SESSIONS.md) investigator sessions · [IN2 Part B](docs/IN2B-INCIDENT-PERSISTENCE.md) persistence) · agent workbench ([AW0](docs/AW0-AGENT-WORKBENCH.md) programme · [AW1](docs/AW1-HEADLESS-KINEWRIGHT.md) headless Kinewright) · performance ([PF1](docs/PF1-PLAYBACK-PERFORMANCE.md) playback, qualified closure) · Studio orchestration ([JA-1](docs/JA1-STUDIO-ORCHESTRATION.md) Linux host, review, sealing) · media security ([MS1](docs/MS1-MINIMAL-FFMPEG.md) minimal FFmpeg · [MS2](docs/MS2-MEDIA-SANDBOX.md) sandboxed probing).
 
 M38: [editorial truth, independent output scoring, and caption correction](docs/M38-EDITORIAL-TRUTH.md). M39: [normalized filler bridges and independently scored dialogue pacing](docs/M39-DIALOGUE-PACING.md). M40: [licensed real-footage generalization across interview, event/multicam, and montage tasks](docs/M40-GENERALIZATION-GAUNTLET.md).
 
 ## Architecture
 
-Five crates, two trait boundaries, one message bus:
+Fourteen crates, two trait boundaries, one message bus:
 
 ```
-kinewright-core    document model, operations, undo, the Core actor  (pure logic)
-kinewright-media   FFmpeg decode/encode, wgpu compositor, audio, NeMo-Speech recognition
-kinewright-agent   MCP server, tool generation, agent CLI drivers
-kinewright-project project IO shared by the app and the coming headless mode: save/load, locking, sidecars, recovery
-kinewright-app     the native egui desktop app (Windows and Linux)
+Core and editing
+  kinewright-core             document model, operations, undo, the Core actor (pure logic)
+  kinewright-media            FFmpeg decode/encode, wgpu compositor, audio, NeMo-Speech recognition
+  kinewright-project          shared project IO, durable bundles, locking, sidecars, recovery
+  kinewright-agent            MCP server, tool generation, CLI drivers, Studio writer host
+  kinewright-app              native egui desktop app (Windows and Linux; Studio orchestration Linux-only)
+
+Sandboxed media probing and process isolation (MS2)
+  kinewright-media-client     probe queue, deadlines, and admission control
+  kinewright-media-helper     confined FFmpeg probe worker
+  kinewright-media-supervisor Linux scope supervisor and cleanup verification
+  kinewright-media-ipc        framed probe IPC protocol and validation
+  kinewright-media-input      bounded cursor I/O for probe workers
+  kinewright-job-sys          OS job objects, Landlock/seccomp/LPAC process confinement
+
+Interchange and desktop utilities
+  kinewright-interchange      bounded OTIO and FCPXML import with loss reports
+  kinewright-hash             streaming SHA-256 with x86 SHA-NI acceleration
+  kinewright-desktop-notify   D-Bus desktop notifications for sealed Studio versions
 ```
 
 The full design doc — including why every mutation is an operation, why undo is snapshots, and why the audio callback owns the clock — is [Kinewright-Architecture.md](Kinewright-Architecture.md). The visual language is specified in [docs/DESIGN.md](docs/DESIGN.md).
