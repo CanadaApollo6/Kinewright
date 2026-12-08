@@ -165,7 +165,7 @@ with `--exact --ignored --nocapture`. Its AMI8 and AMI30 measurement tests use t
 same fixture variables above. For Cohere Transcribe 2, set
 `KINEWRIGHT_COHERE_NANO_MODEL_DIR` or `KINEWRIGHT_COHERE_2B_MODEL_DIR` and run
 `recognizer::real::cohere_real_nano_` or
-`recognizer::real::cohere_real_2b_vulkan_ami_short_keeps_um_and_known_words`
+`recognizer::real::cohere_real_2b_vulkan_ami_short_keeps_um_and_word_boundaries`
 with `--ignored --nocapture --test-threads=1`. These tests always use explicit
 model and fixture paths and temporary verification receipts.
 

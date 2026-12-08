@@ -104,14 +104,18 @@ pub struct GpuInfo {
 pub fn gpu_info() -> &'static GpuInfo {
     static INFO: OnceLock<GpuInfo> = OnceLock::new();
     INFO.get_or_init(|| {
-        ffi::probe_gpu().unwrap_or(GpuInfo {
+        let unavailable = || GpuInfo {
             compiled_with_vulkan: false,
             available: false,
             is_discrete: false,
             memory_free_bytes: 0,
             memory_total_bytes: 0,
             name: String::new(),
-        })
+        };
+        if check_cpu().is_err() {
+            return unavailable();
+        }
+        ffi::probe_gpu().unwrap_or_else(|_| unavailable())
     })
 }
 

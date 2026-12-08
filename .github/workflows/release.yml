@@ -76,6 +76,11 @@ jobs:
             Write-Warning 'WiX was not detected, but it is not used by this release job.'
           }
 
+      - name: Provision Windows LunarG Vulkan SDK
+        uses: ./.github/actions/ci-vulkan-windows
+        with:
+          use-cache: 'false'
+
       - name: Compile verified FFmpeg source without binary cache
         uses: ./.github/actions/ffmpeg
         with:

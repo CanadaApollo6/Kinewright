@@ -75,7 +75,26 @@ index d1b3b26..359cb55 100644
              return false;
          }
          out.push_back(it->second);
-@@ -2364,23 +2366,23 @@ extern "C" struct cohere_v2_context* cohere_v2_init_from_file(const char* path,
+@@ -2303,10 +2305,15 @@ extern "C" struct cohere_v2_context* cohere_v2_init_from_file(const char* path,
+-extern "C" struct cohere_v2_context* cohere_v2_init_from_file(const char* path,
+-                                                              struct cohere_v2_context_params params) {
++extern "C" struct cohere_v2_context* cohere_v2_init_from_file_on_dev(const char* path,
++                                                                     struct cohere_v2_context_params params,
++                                                                     ggml_backend_dev_t gpu_dev) {
+     auto* c = new cohere_v2_context();
+     c->params = params;
+     c->backend_cpu = core_cpu_backend::init();
+     core_cpu_backend::set_n_threads(c->backend_cpu, params.n_threads > 0 ? params.n_threads : 4);
+-    c->backend = params.use_gpu ? crispasr_init_gpu_backend() : nullptr;
++    if (params.use_gpu) {
++        c->backend = gpu_dev ? ggml_backend_dev_init(gpu_dev, nullptr) : crispasr_init_gpu_backend();
++    } else {
++        c->backend = nullptr;
++    }
+     if (!c->backend)
+         c->backend = c->backend_cpu;
+     c->compute_meta.resize(ggml_tensor_overhead() * kGraphNodes + ggml_graph_overhead_custom(kGraphNodes, false));
+@@ -2364,23 +2371,23 @@ extern "C" struct cohere_v2_context* cohere_v2_init_from_file(const char* path,
      if (const char* v = std::getenv("CRISPASR_COHERE_V2_BATCH"); v && *v)
          c->batch = std::max(1, std::atoi(v));
      if (!load(c->m, path, c->backend)) {
@@ -104,10 +123,15 @@ index d1b3b26..359cb55 100644
                  kTag, c->kstep, c->kstep_batch, c->step_cache.enabled, c->enc_flash, c->fused_glu,
                  c->backend_blas != nullptr);
      }
-@@ -2417,6 +2419,10 @@ extern "C" void cohere_v2_free(struct cohere_v2_context* c) {
+@@ -2417,6 +2424,15 @@ extern "C" void cohere_v2_free(struct cohere_v2_context* c) {
      delete c;
  }
  
++extern "C" struct cohere_v2_context* cohere_v2_init_from_file(const char* path,
++                                                              struct cohere_v2_context_params params) {
++    return cohere_v2_init_from_file_on_dev(path, params, nullptr);
++}
++
 +extern "C" bool cohere_v2_is_gpu(const struct cohere_v2_context* c) {
 +    return c && c->backend && !ggml_backend_is_cpu(c->backend);
 +}
@@ -115,7 +139,7 @@ index d1b3b26..359cb55 100644
  extern "C" void cohere_v2_set_beam_size(struct cohere_v2_context* c, int beam_size) {
      c->params.beam_size = beam_size > 1 ? beam_size : 1;
  }
-@@ -2516,7 +2522,7 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct
+@@ -2516,7 +2532,7 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct
      const auto& hp = c->m.hp;
      std::vector<int32_t> prompt;
      if (!build_prompt(c->m, language, mode, prompt)) {
@@ -124,7 +148,7 @@ index d1b3b26..359cb55 100644
                  mode ? mode : "");
          return nullptr;
      }
-@@ -2596,7 +2602,7 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct
+@@ -2596,7 +2612,7 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct
              const auto t_ts = clk::now();
              const std::string t = detok(c->m, st.ids);
              if (c->params.verbosity > 1)
@@ -133,7 +157,7 @@ index d1b3b26..359cb55 100644
                          st.a / (double)hp.sample_rate, st.b / (double)hp.sample_rate, st.T_enc, st.ids.size(),
                          t.c_str());
              if (!t.empty())
-@@ -2613,21 +2619,21 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct
+@@ -2613,21 +2629,21 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct
                  }
              }
              if (bench) {
@@ -162,7 +186,17 @@ diff --git i/src/cohere_v2.h w/src/cohere_v2.h
 index 01a5883..3e07e32 100644
 --- i/src/cohere_v2.h
 +++ w/src/cohere_v2.h
-@@ -70,6 +70,7 @@ char* cohere_v2_transcribe(struct cohere_v2_context* ctx, const float* samples,
+@@ -55,6 +55,9 @@ struct cohere_v2_result {
+ 
+ struct cohere_v2_context_params cohere_v2_context_default_params(void);
+ struct cohere_v2_context* cohere_v2_init_from_file(const char* path, struct cohere_v2_context_params params);
++struct ggml_backend_device;
++struct cohere_v2_context* cohere_v2_init_from_file_on_dev(
++    const char* path, struct cohere_v2_context_params params, struct ggml_backend_device* gpu_dev);
+ void cohere_v2_free(struct cohere_v2_context* ctx);
+ 
+ // language: one of the supported codes, "auto" or NULL (= auto).
+@@ -70,6 +73,7 @@ char* cohere_v2_transcribe(struct cohere_v2_context* ctx, const float* samples,
  
  void cohere_v2_set_beam_size(struct cohere_v2_context* ctx, int beam_size); // <= 1: greedy
  bool cohere_v2_is_supported_language(struct cohere_v2_context* ctx, const char* language);

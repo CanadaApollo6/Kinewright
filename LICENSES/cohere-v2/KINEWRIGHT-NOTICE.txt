@@ -8,6 +8,8 @@ Pinned upstream sources (scripts/cohere-v2-pins.json):
   commit 2e486a9792eab6850a2c0f5f8590d21bf495125d
 - ggml (MIT): https://github.com/CrispStrobe/ggml
   commit 1c9bc9943061adb75142f0b1385f779c76379539
+- llamafile_sgemm (MIT, Copyright 2024 Mozilla Foundation), compiled from ggml
+  src/ggml-cpu/llamafile/sgemm.cpp.
 - Vulkan-Headers / Vulkan-Hpp (Apache-2.0) and SPIRV-Headers (MIT), build-time headers only.
 
-License texts are included beside this notice as CrispASR-MIT.txt and ggml-MIT.txt.
+License texts are included beside this notice as CrispASR-MIT.txt, ggml-MIT.txt, and llamafile-MIT.txt.

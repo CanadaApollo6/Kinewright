@@ -34,8 +34,8 @@ Local speech recognition
 ------------------------
 
 This package includes an isolated Cohere Transcribe 2 runtime (cohere_v2_c)
-built from pinned CrispASR and ggml sources under the MIT license. The complete
-licenses and source pins are in cohere-v2/ beside this file.
+built from pinned CrispASR, ggml, and llamafile_sgemm sources under the MIT
+license. The complete licenses and source pins are in cohere-v2/ beside this file.
 Cohere Transcribe 2 (2B) and Cohere Transcribe 2 Nano (456M) GGUF weights are
 downloaded separately under Apache-2.0; see Cohere-models-NOTICE.txt.
 

@@ -3,6 +3,8 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -81,6 +83,86 @@ bool vulkan_runtime_available() {
 }
 #endif
 
+constexpr uint64_t kMinVramFor2bBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+
+struct SelectedGpu {
+    ggml_backend_dev_t dev = nullptr;
+    bool available = false;
+    bool is_discrete = false;
+    uint64_t memory_free_bytes = 0;
+    uint64_t memory_total_bytes = 0;
+    std::string name;
+};
+
+bool is_better_gpu(bool cand_discrete, uint64_t cand_total, bool cur_discrete, uint64_t cur_total) {
+    const bool cand_qualifies = cand_total >= kMinVramFor2bBytes;
+    const bool cur_qualifies = cur_total >= kMinVramFor2bBytes;
+    if (cand_qualifies != cur_qualifies) {
+        return cand_qualifies;
+    }
+    if (cand_discrete != cur_discrete) {
+        return cand_discrete;
+    }
+    return cand_total > cur_total;
+}
+
+SelectedGpu select_best_hardware_gpu() {
+    SelectedGpu best{};
+#if defined(GGML_USE_VULKAN)
+    if (!vulkan_runtime_available()) {
+        return best;
+    }
+    try {
+        const size_t count = ggml_backend_dev_count();
+        for (size_t i = 0; i < count; ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (!dev) {
+                continue;
+            }
+            ggml_backend_dev_props props{};
+            ggml_backend_dev_get_props(dev, &props);
+            if (props.type != GGML_BACKEND_DEVICE_TYPE_GPU &&
+                props.type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                continue;
+            }
+            const bool discrete = (props.type == GGML_BACKEND_DEVICE_TYPE_GPU);
+            const uint64_t total = static_cast<uint64_t>(props.memory_total);
+            if (!best.available ||
+                is_better_gpu(discrete, total, best.is_discrete, best.memory_total_bytes)) {
+                best.dev = dev;
+                best.available = true;
+                best.is_discrete = discrete;
+                best.memory_free_bytes = static_cast<uint64_t>(props.memory_free);
+                best.memory_total_bytes = total;
+                const char* label = props.description ? props.description : props.name;
+                best.name = label ? label : "";
+            }
+        }
+    } catch (...) {
+        best = SelectedGpu{};
+    }
+#endif
+    return best;
+}
+
+bool is_oom_message(const std::string& text) {
+    if (text.empty()) {
+        return false;
+    }
+    std::string lower;
+    lower.reserve(text.size());
+    for (unsigned char ch : text) {
+        lower.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    return lower.find("out of memory") != std::string::npos ||
+           lower.find("outofdevicememory") != std::string::npos ||
+           lower.find("outofhostmemory") != std::string::npos ||
+           lower.find("graph alloc failed") != std::string::npos ||
+           lower.find("failed to allocate") != std::string::npos ||
+           lower.find("allocation failed") != std::string::npos ||
+           lower.find("alloc failed") != std::string::npos;
+}
+
 }  // namespace
 
 extern "C" void kinewright_cohere_v2_capture_log(const char* fmt, ...) {
@@ -136,44 +218,15 @@ size_t kinewright_cohere_v2_probe_gpu(kinewright_cohere_v2_gpu_info* out, size_t
     out->size = expected;
 #if defined(GGML_USE_VULKAN)
     out->compiled_with_vulkan = true;
-    if (!vulkan_runtime_available()) {
-        return expected;
-    }
-    try {
-        const size_t count = ggml_backend_dev_count();
-        size_t best_total = 0;
-        bool found_discrete = false;
-        for (size_t i = 0; i < count; ++i) {
-            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-            if (!dev) {
-                continue;
-            }
-            ggml_backend_dev_props props{};
-            ggml_backend_dev_get_props(dev, &props);
-            if (props.type != GGML_BACKEND_DEVICE_TYPE_GPU &&
-                props.type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                continue;
-            }
-            const bool discrete = (props.type == GGML_BACKEND_DEVICE_TYPE_GPU);
-            const bool better =
-                !out->available ||
-                (discrete && !found_discrete) ||
-                (discrete == found_discrete && props.memory_total > best_total);
-            if (better) {
-                out->available = true;
-                out->is_discrete = discrete;
-                out->memory_free_bytes = static_cast<uint64_t>(props.memory_free);
-                out->memory_total_bytes = static_cast<uint64_t>(props.memory_total);
-                const char* label = props.description ? props.description : props.name;
-                if (label) {
-                    std::snprintf(out->name, sizeof(out->name), "%s", label);
-                }
-                found_discrete = discrete;
-                best_total = props.memory_total;
-            }
+    const SelectedGpu best = select_best_hardware_gpu();
+    if (best.available) {
+        out->available = true;
+        out->is_discrete = best.is_discrete;
+        out->memory_free_bytes = best.memory_free_bytes;
+        out->memory_total_bytes = best.memory_total_bytes;
+        if (!best.name.empty()) {
+            std::snprintf(out->name, sizeof(out->name), "%s", best.name.c_str());
         }
-    } catch (...) {
-        out->available = false;
     }
 #else
     out->compiled_with_vulkan = false;
@@ -207,19 +260,30 @@ kinewright_cohere_v2_status kinewright_cohere_v2_create(
     params.word_timestamps = config->word_timestamps;
     params.timestamp_mode = COHERE_V2_TIMESTAMPS_BOUNDARY;
     params.beam_size = config->beam_size;
+    ggml_backend_dev_t selected_dev = nullptr;
 #if defined(GGML_USE_VULKAN)
-    params.use_gpu = config->use_gpu && vulkan_runtime_available();
+    if (config->use_gpu && vulkan_runtime_available()) {
+        const SelectedGpu best = select_best_hardware_gpu();
+        if (best.available && best.dev != nullptr) {
+            selected_dev = best.dev;
+            params.use_gpu = true;
+        } else {
+            params.use_gpu = false;
+        }
+    } else {
+        params.use_gpu = false;
+    }
 #else
     params.use_gpu = false;
 #endif
 
     try {
-        cohere_v2_context* ctx = cohere_v2_init_from_file(model_path, params);
+        cohere_v2_context* ctx = cohere_v2_init_from_file_on_dev(model_path, params, selected_dev);
         if (!ctx) {
             if (g_last_error.empty()) {
                 set_error("failed to load Cohere Transcribe 2 GGUF model");
             }
-            return KW_COHERE_V2_RUNTIME;
+            return is_oom_message(g_last_error) ? KW_COHERE_V2_OUT_OF_MEMORY : KW_COHERE_V2_RUNTIME;
         }
         auto* holder = new (std::nothrow) kinewright_cohere_v2_recognizer();
         if (!holder) {
@@ -236,7 +300,7 @@ kinewright_cohere_v2_status kinewright_cohere_v2_create(
         return KW_COHERE_V2_OUT_OF_MEMORY;
     } catch (const std::exception& e) {
         set_error(e.what());
-        return KW_COHERE_V2_RUNTIME;
+        return is_oom_message(g_last_error) ? KW_COHERE_V2_OUT_OF_MEMORY : KW_COHERE_V2_RUNTIME;
     } catch (...) {
         set_error("unknown native exception during model creation");
         return KW_COHERE_V2_RUNTIME;
@@ -294,7 +358,7 @@ kinewright_cohere_v2_status kinewright_cohere_v2_recognize_f32(
             if (g_last_error.empty()) {
                 set_error("Cohere Transcribe 2 inference failed");
             }
-            return KW_COHERE_V2_RUNTIME;
+            return is_oom_message(g_last_error) ? KW_COHERE_V2_OUT_OF_MEMORY : KW_COHERE_V2_RUNTIME;
         }
         auto* holder = new (std::nothrow) kinewright_cohere_v2_result();
         if (!holder) {
@@ -310,7 +374,7 @@ kinewright_cohere_v2_status kinewright_cohere_v2_recognize_f32(
         return KW_COHERE_V2_OUT_OF_MEMORY;
     } catch (const std::exception& e) {
         set_error(e.what());
-        return KW_COHERE_V2_RUNTIME;
+        return is_oom_message(g_last_error) ? KW_COHERE_V2_OUT_OF_MEMORY : KW_COHERE_V2_RUNTIME;
     } catch (...) {
         set_error("unknown native exception during inference");
         return KW_COHERE_V2_RUNTIME;

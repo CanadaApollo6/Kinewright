@@ -154,7 +154,9 @@ find "$ffmpeg_lib_dir" -maxdepth 1 \( -name 'libav*.so*' -o -name 'libsw*.so*' \
 cp -a "$nemo_dir"/lib/libnemo_speech_asr*.so* "$stage_dir/lib/"
 cp -a "$cohere_dir"/lib/libcohere_v2_c.so* "$stage_dir/lib/"
 
-nice -n 19 python3 -I "$repo_root/scripts/copy-ffmpeg-deps.py" "$ffmpeg_dir" "$repo_root/third_party/ffmpeg-recorder" "$stage_dir/lib"
+nice -n 19 python3 -I "$repo_root/scripts/copy-ffmpeg-deps.py" \
+    "$ffmpeg_dir" "$repo_root/third_party/ffmpeg-recorder" "$stage_dir/lib" \
+    "$stage_dir/lib/libcohere_v2_c.so" "$stage_dir/lib/libnemo_speech_asr_c.so" "$stage_dir/lib/libnemo_speech_asr.so"
 
 for binary in Kinewright kinewright-media-helper ffmpeg; do
     patchelf --set-rpath '$ORIGIN/lib' "$stage_dir/$binary"

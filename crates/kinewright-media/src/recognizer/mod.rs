@@ -53,6 +53,17 @@ impl fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+impl Error {
+    pub(crate) fn is_cohere_gpu_oom(&self) -> bool {
+        matches!(
+            self,
+            Self::CohereNative(
+                crate::cohere_v2::Error::Native(error)
+                    | crate::cohere_v2::Error::InvalidModel(error)
+            ) if error.status == crate::cohere_v2::Status::OutOfMemory
+        )
+    }
+}
 impl From<crate::nemo::Error> for Error {
     fn from(e: crate::nemo::Error) -> Self {
         Self::Native(e)
@@ -111,7 +122,7 @@ pub(crate) fn route_language(
 ) -> Result<LanguageRoute, Error> {
     let language = language.unwrap_or("").trim();
     let cohere = default_model_for_gpu(has_gpu_for_2b);
-    if language.is_empty() {
+    if language.is_empty() || language.eq_ignore_ascii_case("auto") {
         return Ok(LanguageRoute {
             model: cohere,
             prompt_language: None,

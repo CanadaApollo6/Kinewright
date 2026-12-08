@@ -3585,7 +3585,7 @@ pub(crate) mod feedback_capture {
             let root = TempDirectory::new_in(&workspace_target_dir(), control);
             let cache = root.path("voice-control-cache");
             std::fs::create_dir_all(cache.join("models").join(spec.id)).unwrap();
-            std::os::unix::fs::symlink(
+            std::fs::copy(
                 &model,
                 cache.join("models").join(spec.id).join(spec.files[0].name),
             )

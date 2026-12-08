@@ -27,7 +27,7 @@ Kinewright is a **native desktop** video editor written in Rust — the same fas
 - **Not a video generator.** Models never create footage here. They edit footage *you shot*. The source of truth is your media plus an inspectable edit log — never model output.
 - **Bring your own subscription.** Kinewright drives the agent CLIs already installed on your machine (Claude Code, Codex CLI, Cursor Agent, Muse, OpenCode, Qwen Code, Kimi, Kiro, Devin, or Copilot). No API keys to paste, no account, no server, no markup. The CLI handles auth; Kinewright never sees a credential.
 - **Human/agent parity by construction.** Every Kinewright mutation — human or agent — is an `Operation` flowing through one core actor. The agent's editing tools are *generated from the operation set*, so it receives the same validated, undoable editing vocabulary as the GUI.
-- **Edit by transcript.** Local NVIDIA Nemotron Speech Streaming EN and Parakeet transcription (CPU, one-time model download) gives the agent token-duration word timestamps. These times lag sound; measured cut boundaries are a separate step.
+- **Edit by transcript.** Local Cohere Transcribe 2 (2B Q8_0 on a hardware Vulkan GPU with at least 4 GiB VRAM, Nano 456M Q8_0 on CPU-only machines; one-time model download) gives the agent 10 ms word-boundary timestamps across 14 languages with automatic language detection, with Parakeet TDT v3 covering 16 additional European languages on CPU. Measured cut boundaries remain a separate step.
 - **Free forever.** GPLv3. No paid tier, no telemetry, no plans to monetize.
 
 ## Features
@@ -68,7 +68,7 @@ Kinewright is a **native desktop** video editor written in Rust — the same fas
   - [Kiro CLI](https://kiro.dev/docs/cli) (Kiro subscription)
   - [Devin](https://docs.devin.ai) (Devin subscription)
   - [Copilot CLI](https://docs.github.com/copilot/how-tos/copilot-cli) (Copilot subscription)
-- Everything else (FFmpeg, NeMo-Speech) is bundled or downloaded automatically
+- Everything else (FFmpeg, Cohere Transcribe 2 runtime, NeMo-Speech) is bundled or downloaded automatically
 
 **Install**
 
@@ -121,7 +121,7 @@ Fourteen crates, two trait boundaries, one message bus:
 ```
 Core and editing
   kinewright-core             document model, operations, undo, the Core actor (pure logic)
-  kinewright-media            FFmpeg decode/encode, wgpu compositor, audio, NeMo-Speech recognition
+  kinewright-media            FFmpeg decode/encode, wgpu compositor, audio, Cohere Transcribe 2 and NeMo-Speech recognition
   kinewright-project          shared project IO, durable bundles, locking, sidecars, recovery
   kinewright-agent            MCP server, tool generation, CLI drivers, Studio writer host
   kinewright-app              native egui desktop app (Windows and Linux; Studio orchestration Linux-only)
@@ -150,7 +150,7 @@ Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for the bui
 
 ## License
 
-[GPL-3.0-only](LICENSE). Kinewright bundles a GPL build of [FFmpeg](https://ffmpeg.org/) (which is why the GPL is a feature here, not a constraint), the [Inter](https://rsms.me/inter/) and [JetBrains Mono](https://www.jetbrains.com/lp/mono/) typefaces (SIL OFL 1.1), and the Apache-2.0 [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) runtime. It downloads NVIDIA Nemotron Speech Streaming EN weights under the [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/) on first use, or Parakeet TDT v3 weights under CC-BY-4.0 for other language hints; see [transcription assets](docs/TRANSCRIPTION.md) and [licence notices](LICENSES/NVIDIA-models-NOTICE.txt).
+[GPL-3.0-only](LICENSE). Kinewright bundles a GPL build of [FFmpeg](https://ffmpeg.org/) (which is why the GPL is a feature here, not a constraint), the [Inter](https://rsms.me/inter/) and [JetBrains Mono](https://www.jetbrains.com/lp/mono/) typefaces (SIL OFL 1.1), an isolated MIT-licensed Cohere Transcribe 2 runtime (`cohere_v2_c`, built from CrispASR, ggml, and llamafile_sgemm), and the Apache-2.0 [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) runtime. It downloads Cohere Transcribe 2 (2B or Nano) GGUF weights under Apache-2.0 on first use, or NVIDIA Parakeet TDT v3 weights under CC-BY-4.0 for 16 additional European language hints; see [transcription assets](docs/TRANSCRIPTION.md), [Cohere model notices](LICENSES/Cohere-models-NOTICE.txt), and [NVIDIA model notices](LICENSES/NVIDIA-models-NOTICE.txt).
 
 ---
 

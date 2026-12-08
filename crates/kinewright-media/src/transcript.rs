@@ -404,7 +404,7 @@ impl TranscriptService {
             return Ok(None);
         };
         Ok(TranscriptStore::new(self.root.clone())
-            .load(
+            .load_or_cpu_fallback(
                 content,
                 &recipe.identity,
                 asset.fps,
@@ -570,7 +570,7 @@ impl TranscriptWorker {
             self.update(job, TranscriptStatus::NoSpeech);
             return Ok(());
         }
-        if let Some(cached) = self.store.load(
+        if let Some(cached) = self.store.load_or_cpu_fallback(
             &content_sha256,
             identity,
             asset.fps,
@@ -1002,6 +1002,24 @@ impl TranscriptStore {
             },
         )
     }
+    fn load_or_cpu_fallback(
+        &self,
+        content: &str,
+        identity: &Identity,
+        fps: Rational,
+        frames: TimeCode,
+        language: Option<&str>,
+    ) -> Result<Option<StoredTranscript>, MediaError> {
+        if let Some(stored) = self.load(content, identity, fps, frames, language)? {
+            return Ok(Some(stored));
+        }
+        if identity.compute_backend == recognizer::ComputeBackend::Vulkan {
+            let mut fallback = identity.clone();
+            fallback.compute_backend = recognizer::ComputeBackend::Cpu;
+            return self.load(content, &fallback, fps, frames, language);
+        }
+        Ok(None)
+    }
     fn save_completed(
         &self,
         result: Result<StoredTranscript, MediaError>,
@@ -1052,7 +1070,7 @@ pub fn stored_source_transcript(
     let store = TranscriptStore::new(cache_root(data_dir, "transcripts", CACHE_VERSION)?);
     let identity = Identity::default_recognizer();
     Ok(store
-        .load(content_sha256, &identity, fps, frames, None)?
+        .load_or_cpu_fallback(content_sha256, &identity, fps, frames, None)?
         .map(|stored| StoredSourceTranscript {
             audio_stream: stored.audio_stream,
             recogniser_key: stored.identity.cache_key(),
@@ -1142,7 +1160,7 @@ pub(crate) fn transcribe_voice_wav(
     let frames = TimeCode(i64::try_from(duration).map_err(|e| MediaError::Backend(e.to_string()))?);
     let model = default_model();
     let identity = Identity::for_model(model);
-    let cached = store.load(content_sha256, &identity, fps, frames, Some("en"))?;
+    let cached = store.load_or_cpu_fallback(content_sha256, &identity, fps, frames, None)?;
     let stored = if let Some(cached) = cached {
         cached
     } else {
@@ -1170,7 +1188,7 @@ pub(crate) fn transcribe_voice_wav(
             samples,
             cancellation.clone(),
             identity,
-            Some("en".into()),
+            None,
         )
         .map_err(MediaError::from)?;
         StoredTranscript {
@@ -1180,7 +1198,7 @@ pub(crate) fn transcribe_voice_wav(
             source_frames: frames,
             // A voice note is a single-stream WAV.
             audio_stream: 0,
-            language: Some("en".into()),
+            language: None,
             recognition: result.recognition,
         }
     };
@@ -1577,6 +1595,100 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+    #[test]
+    fn cohere_v2_vulkan_lookup_reuses_cpu_fallback_cache_entry() {
+        let data = TempDirectory::new("cohere-v2-fallback-cache");
+        let store = TranscriptStore::new(CacheDirectory::new(data.root(), Path::new("")).unwrap());
+        let content = crate::sha256::sha256_bytes(b"fallback audio");
+        let vulkan_id = Identity::for_model_with_backend(
+            &recognizer::COHERE_2B_MODEL,
+            recognizer::ComputeBackend::Vulkan,
+        );
+        let cpu_id = Identity::for_model_with_backend(
+            &recognizer::COHERE_2B_MODEL,
+            recognizer::ComputeBackend::Cpu,
+        );
+        let cpu_entry = StoredTranscript {
+            content_sha256: content.clone(),
+            identity: cpu_id.clone(),
+            source_fps: Rational::new(24, 1).unwrap(),
+            source_frames: TimeCode(48),
+            audio_stream: 0,
+            language: None,
+            recognition: Recognition {
+                timing_source: recognizer::TimingSource::WordBoundaryAlignment,
+                words: vec![recognizer::Word {
+                    text: "fallback".into(),
+                    start_us: 100_000,
+                    end_us: 400_000,
+                }],
+            },
+        };
+        store
+            .save(&cpu_entry, &ExportCancellation::default())
+            .unwrap();
+        let hit = store
+            .load_or_cpu_fallback(
+                &content,
+                &vulkan_id,
+                cpu_entry.source_fps,
+                cpu_entry.source_frames,
+                None,
+            )
+            .unwrap()
+            .expect("Vulkan lookup should reuse CPU-fallback entry");
+        assert_eq!(hit.identity, cpu_id);
+        assert_eq!(hit.recognition, cpu_entry.recognition);
+
+        // Changing another recipe field must still miss.
+        let mut altered = vulkan_id.clone();
+        altered.verbatim = false;
+        assert!(
+            store
+                .load_or_cpu_fallback(
+                    &content,
+                    &altered,
+                    cpu_entry.source_fps,
+                    cpu_entry.source_frames,
+                    None,
+                )
+                .unwrap()
+                .is_none()
+        );
+
+        // When a Vulkan entry exists, it takes precedence over the CPU fallback.
+        let vk_entry = StoredTranscript {
+            content_sha256: content.clone(),
+            identity: vulkan_id.clone(),
+            source_fps: cpu_entry.source_fps,
+            source_frames: cpu_entry.source_frames,
+            audio_stream: 0,
+            language: None,
+            recognition: Recognition {
+                timing_source: recognizer::TimingSource::WordBoundaryAlignment,
+                words: vec![recognizer::Word {
+                    text: "vulkan".into(),
+                    start_us: 100_000,
+                    end_us: 400_000,
+                }],
+            },
+        };
+        store
+            .save(&vk_entry, &ExportCancellation::default())
+            .unwrap();
+        let preferred = store
+            .load_or_cpu_fallback(
+                &content,
+                &vulkan_id,
+                cpu_entry.source_fps,
+                cpu_entry.source_frames,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(preferred.identity, vulkan_id);
+        assert_eq!(preferred.recognition.words[0].text, "vulkan");
     }
     #[test]
     fn dq1_cancelled_recognition_leaves_no_cache_entry() {

@@ -614,7 +614,14 @@ fn dq1_cancel_during_a_backend_call_discards_the_result() {
 #[test]
 fn dq1_language_rule_routes_cohere_and_parakeet_and_selects_the_pinned_identity() {
     for (has_gpu, expected_cohere) in [(true, &COHERE_2B_MODEL), (false, &COHERE_NANO_MODEL)] {
-        for language in [None, Some(""), Some("   ")] {
+        for language in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("auto"),
+            Some("AUTO"),
+            Some(" auto "),
+        ] {
             let route = route_language(language, has_gpu).unwrap();
             assert_eq!(route.model.id, expected_cohere.id);
             assert_eq!(route.prompt_language, None);
@@ -640,7 +647,7 @@ fn dq1_language_rule_routes_cohere_and_parakeet_and_selects_the_pinned_identity(
             assert_eq!(identity.lookahead, None);
             assert_eq!(identity.piece_policy, PiecePolicy::cohere_v2());
         }
-        // Parakeet handles the 15 extra European languages Cohere 2 does not cover.
+        // Parakeet handles the 16 extra European languages Cohere 2 does not cover.
         let parakeet_only: Vec<&str> = PARAKEET_MODEL
             .languages
             .iter()
@@ -916,8 +923,8 @@ fn dq1_offline_driver_preserves_every_audio_sample() {
 #[test]
 fn dq1_unsupported_language_is_typed_and_never_guessed() {
     for code in [
-        "hi", "sw", "th", "he", "auto", "engg", "French", "en.US", "en/US", "en US", "en–US",
-        "fr:FR", "en-", "-en",
+        "hi", "sw", "th", "he", "engg", "French", "en.US", "en/US", "en US", "en–US", "fr:FR",
+        "en-", "-en",
     ] {
         let error = model_for_language(Some(code)).unwrap_err();
         assert!(

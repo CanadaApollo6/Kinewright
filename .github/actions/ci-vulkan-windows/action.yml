@@ -1,0 +1,37 @@
+name: Windows LunarG Vulkan SDK
+description: Provision the pinned LunarG Vulkan SDK (1.4.363.0) on Windows runners for Cohere-v2 shader compilation and linking.
+inputs:
+  use-cache:
+    description: Restore and save the installed Vulkan SDK via actions/cache (disabled in release jobs).
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    - name: Restore Windows LunarG Vulkan SDK (1.4.363.0)
+      if: runner.os == 'Windows' && inputs.use-cache == 'true'
+      id: vulkan-sdk-cache
+      uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+      with:
+        key: vulkan-sdk-windows-1.4.363.0
+        path: C:\VulkanSDK\1.4.363.0
+    - name: Install Windows LunarG Vulkan SDK (1.4.363.0) when absent
+      if: runner.os == 'Windows' && (inputs.use-cache != 'true' || steps.vulkan-sdk-cache.outputs.cache-hit != 'true')
+      shell: pwsh
+      run: |
+        $ver = '1.4.363.0'
+        $sdk = "C:\VulkanSDK\$ver"
+        if (-not (Test-Path -LiteralPath "$sdk\Bin\glslc.exe") -or -not (Test-Path -LiteralPath "$sdk\Lib\vulkan-1.lib")) {
+            $installer = Join-Path $env:RUNNER_TEMP "vulkansdk-windows-X64-$ver.exe"
+            curl.exe -fsSL --retry 3 -o $installer "https://sdk.lunarg.com/sdk/download/$ver/windows/vulkansdk-windows-X64-$ver.exe"
+            if ($LASTEXITCODE -ne 0) { throw 'Vulkan SDK download failed' }
+            & $installer --accept-licenses --default-answer --confirm-command install
+            if ($LASTEXITCODE -ne 0) { throw 'Vulkan SDK install failed' }
+            Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
+        }
+        if (-not (Test-Path -LiteralPath "$sdk\Bin\glslc.exe")) { throw "glslc.exe missing under $sdk" }
+        if (-not (Test-Path -LiteralPath "$sdk\Lib\vulkan-1.lib")) { throw "vulkan-1.lib missing under $sdk" }
+    - name: Export Windows VULKAN_SDK
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        "VULKAN_SDK=C:\VulkanSDK\1.4.363.0" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append

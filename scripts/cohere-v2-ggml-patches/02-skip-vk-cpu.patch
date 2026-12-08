@@ -1,0 +1,30 @@
+# Never expose Vulkan CPU software renderers (e.g. llvmpipe/lavapipe) even when
+# GGML_VK_VISIBLE_DEVICES explicitly names their device index.
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -5994,17 +5994,25 @@
+     char * devices_env = getenv("GGML_VK_VISIBLE_DEVICES");
+     if (devices_env != nullptr) {
++        const auto & vk_devices = devices;
+         size_t num_available_devices = devices.size();
+ 
+         std::string devices(devices_env);
+         std::replace(devices.begin(), devices.end(), ',', ' ');
+ 
+         std::stringstream ss(devices);
+         size_t tmp;
+         while (ss >> tmp) {
+             if(tmp >= num_available_devices) {
+                 std::cerr << "ggml_vulkan: Invalid device index " << tmp << " in GGML_VK_VISIBLE_DEVICES." << std::endl;
+                 throw std::runtime_error("Invalid Vulkan device index");
+             }
++            if (vk_devices[tmp].getProperties().deviceType == vk::PhysicalDeviceType::eCpu) {
++                continue;
++            }
+             vk_instance.device_indices.push_back(tmp);
+         }
++        if (vk_instance.device_indices.empty()) {
++            GGML_LOG_INFO("ggml_vulkan: No non-CPU devices selected.\n");
++            return;
++        }
+     } else {

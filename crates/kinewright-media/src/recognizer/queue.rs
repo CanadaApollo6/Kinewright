@@ -44,6 +44,48 @@ impl<C> Models<C> {
         };
         Ok(&mut self.value.insert((key, requested, next)).2)
     }
+    fn run_with_gpu_fallback(
+        &mut self,
+        key: &'static str,
+        identity: &Identity,
+        cancel: &ExportCancellation,
+        valid: impl FnOnce(&C) -> bool,
+        mut load: impl FnMut(&Identity) -> Result<C, Error>,
+        mut work: impl FnMut(&mut dyn Recognizer) -> Result<Recognition, Error>,
+    ) -> Result<Recognized, Error>
+    where
+        C: Recognizer,
+    {
+        let loaded = self.resolve(key, identity, valid, || load(identity))?;
+        match work(loaded) {
+            Ok(recognition) => {
+                cancelled(cancel)?;
+                Ok(Recognized {
+                    identity: loaded.identity().clone(),
+                    recognition,
+                })
+            }
+            Err(error)
+                if loaded.identity().compute_backend == super::ComputeBackend::Vulkan
+                    && error.is_cohere_gpu_oom() =>
+            {
+                cancelled(cancel)?;
+                // Drop GPU weights before loading CPU fallback to keep one resident model.
+                self.value = None;
+                let mut cpu_identity = identity.clone();
+                cpu_identity.compute_backend = super::ComputeBackend::Cpu;
+                let fallback = load(&cpu_identity)?;
+                let loaded = &mut self.value.insert((key, identity.clone(), fallback)).2;
+                let recognition = work(loaded)?;
+                cancelled(cancel)?;
+                Ok(Recognized {
+                    identity: loaded.identity().clone(),
+                    recognition,
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 type Task<C, R> = Box<dyn FnOnce(&mut Option<C>) -> Result<R, Error> + Send>;
@@ -111,7 +153,7 @@ pub(crate) fn queued(
     receipts: PathBuf,
     cancel: ExportCancellation,
     identity: Identity,
-    work: impl FnOnce(&mut dyn Recognizer) -> Result<Recognition, Error> + Send + 'static,
+    mut work: impl FnMut(&mut dyn Recognizer) -> Result<Recognition, Error> + Send + 'static,
 ) -> Result<Recognized, Error> {
     cancelled(&cancel)?;
     let grant = crate::locator::capture();
@@ -119,33 +161,28 @@ pub(crate) fn queued(
     sender()?
         .send(Work {
             task: Box::new(move |current| {
-                let operation = || -> Result<Recognized, Error> {
+                let mut operation = || -> Result<Recognized, Error> {
                     let _authority = grant.as_ref().map(crate::locator::LocatorAuthority::enter);
                     let _access = crate::locator::enter_retained(grant.as_ref())?;
                     cancelled(&cancel)?;
                     let spec = identity.model()?;
                     let models = current.get_or_insert_with(Models::new);
-                    let loaded = models.resolve(
+                    models.run_with_gpu_fallback(
                         spec.id,
                         &identity,
+                        &cancel,
                         |loaded| loaded.verified.path() == path && loaded.verified.check().is_ok(),
-                        || {
+                        |target_identity| {
                             BuiltinRecognizer::load_identity(
                                 &path,
                                 &receipts,
                                 &cancel,
-                                identity.clone(),
+                                target_identity.clone(),
                                 Some(&data_root),
                             )
                         },
-                    )?;
-                    let recognition = work(loaded)?;
-                    cancelled(&cancel)?;
-                    // The cache result owns this identity after the queued model is released.
-                    Ok(Recognized {
-                        identity: loaded.identity().clone(),
-                        recognition,
-                    })
+                        &mut work,
+                    )
                 };
                 operation()
             }),
@@ -251,9 +288,9 @@ pub(crate) fn file(
     cancel: ExportCancellation,
     identity: Identity,
     language: Option<String>,
-    profile: Option<crate::sound_profile::ProfileTarget>,
+    mut profile: Option<crate::sound_profile::ProfileTarget>,
     source: Option<crate::owned_io::CertifiedSource>,
-    progress: impl FnMut(u64) + Send + 'static,
+    mut progress: impl FnMut(u64) + Send + 'static,
 ) -> Result<Recognized, Error> {
     let request_cancel = cancel.clone();
     queued(
@@ -270,9 +307,9 @@ pub(crate) fn file(
                 end,
                 &request_cancel,
                 language.as_deref(),
-                profile,
+                &mut profile,
                 source.as_ref(),
-                progress,
+                &mut progress,
             )
         },
     )
@@ -285,9 +322,9 @@ fn drive_file(
     end: u64,
     cancel: &ExportCancellation,
     language: Option<&str>,
-    profile: Option<crate::sound_profile::ProfileTarget>,
+    profile: &mut Option<crate::sound_profile::ProfileTarget>,
     source: Option<&crate::owned_io::CertifiedSource>,
-    progress: impl FnMut(u64),
+    progress: &mut dyn FnMut(u64),
 ) -> Result<Recognition, Error> {
     let mut decoder = crate::audio::AudioDecoder::open_with_source(
         path,
@@ -327,7 +364,7 @@ fn drive_file(
         progress,
         true,
     )?;
-    if let (Some(target), Some(measurement)) = (profile, measurement) {
+    if let (Some(target), Some(measurement)) = (profile.take(), measurement) {
         target.save(measurement.finish()?, cancel)?;
     }
     Ok(recognition)
@@ -672,6 +709,112 @@ mod tests {
         assert!(reloaded, "changed recipe field must still reload");
     }
     #[test]
+    fn cohere_v2_gpu_oom_during_inference_restarts_once_on_cpu() {
+        let live = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut models = Models::new();
+        let requested = Identity::for_model_with_backend(
+            &super::super::COHERE_2B_MODEL,
+            super::super::ComputeBackend::Vulkan,
+        );
+        let cancel = ExportCancellation::default();
+        let mut load_backends = Vec::new();
+        let mut attempts = 0;
+        let recognized = models
+            .run_with_gpu_fallback(
+                super::super::COHERE_2B_MODEL.id,
+                &requested,
+                &cancel,
+                |_| true,
+                |target| {
+                    load_backends.push(target.compute_backend);
+                    Ok(TrackedModel::load(target.clone(), &live))
+                },
+                |recognizer| {
+                    attempts += 1;
+                    if recognizer.identity().compute_backend == super::super::ComputeBackend::Vulkan
+                    {
+                        Err(Error::CohereNative(crate::cohere_v2::Error::Native(
+                            crate::cohere_v2::NativeError {
+                                status: crate::cohere_v2::Status::OutOfMemory,
+                                message: "cohere-v2: encoder graph alloc failed".into(),
+                            },
+                        )))
+                    } else {
+                        Ok(Recognition {
+                            timing_source: super::super::TimingSource::WordBoundaryAlignment,
+                            words: Vec::new(),
+                        })
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(
+            load_backends,
+            vec![
+                super::super::ComputeBackend::Vulkan,
+                super::super::ComputeBackend::Cpu,
+            ]
+        );
+        assert_eq!(
+            recognized.identity.compute_backend,
+            super::super::ComputeBackend::Cpu
+        );
+        assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Next queued job for the same requested Vulkan identity reuses the CPU fallback model.
+        let second = models
+            .run_with_gpu_fallback(
+                super::super::COHERE_2B_MODEL.id,
+                &requested,
+                &cancel,
+                |_| true,
+                |_| panic!("queued successor should reuse CPU fallback model"),
+                |recognizer| {
+                    assert_eq!(
+                        recognizer.identity().compute_backend,
+                        super::super::ComputeBackend::Cpu
+                    );
+                    Ok(Recognition {
+                        timing_source: super::super::TimingSource::WordBoundaryAlignment,
+                        words: Vec::new(),
+                    })
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            second.identity.compute_backend,
+            super::super::ComputeBackend::Cpu
+        );
+
+        // Non-OOM GPU error does not trigger CPU retry.
+        let mut fresh = Models::new();
+        let mut runtime_attempts = 0;
+        let runtime_err = fresh.run_with_gpu_fallback(
+            super::super::COHERE_2B_MODEL.id,
+            &requested,
+            &cancel,
+            |_| true,
+            |target| {
+                Ok(TrackedModel::load(
+                    target.clone(),
+                    &std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                ))
+            },
+            |_| {
+                runtime_attempts += 1;
+                Err(Error::CohereNative(crate::cohere_v2::Error::Native(
+                    crate::cohere_v2::NativeError {
+                        status: crate::cohere_v2::Status::Runtime,
+                        message: "unrelated failure".into(),
+                    },
+                )))
+            },
+        );
+        assert!(runtime_err.is_err());
+        assert_eq!(runtime_attempts, 1);
+    }
+    #[test]
     fn dq1_error_and_cancel_answer_their_requester_and_run_the_successor() {
         for cancelled in [false, true] {
             let (send, receive) = bounded::<Work<(), &'static str>>(1);
@@ -792,15 +935,17 @@ mod measurement_tests {
             fed: Vec::new(),
             finished: false,
         };
+        let mut target = Some(target);
+        let mut progress = |_| {};
         drive_file(
             &mut backend,
             source.path(),
             1600,
             &ExportCancellation::default(),
             None,
-            Some(target),
+            &mut target,
             None,
-            |_| {},
+            &mut progress,
         )
         .unwrap();
         assert_eq!(backend.fed, samples[..1600], "DQ_MEDIA_ASR_PCM_AND_BOUND");
