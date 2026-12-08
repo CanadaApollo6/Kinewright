@@ -1,0 +1,95 @@
+# Clear compile_pending, release partial Vulkan pipeline objects, and wake waiters
+# when shader pipeline compilation throws (e.g. VK_ERROR_OUT_OF_DEVICE_MEMORY).
+diff --git i/src/ggml-vulkan/ggml-vulkan.cpp w/src/ggml-vulkan/ggml-vulkan.cpp
+index 04d7df7..33ff298 100644
+--- i/src/ggml-vulkan/ggml-vulkan.cpp
++++ w/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -581,6 +581,34 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
+     GGML_ASSERT(parameter_count <= MAX_PARAMETER_COUNT);
+     GGML_ASSERT(wg_denoms[0] > 0 && wg_denoms[1] > 0 && wg_denoms[2] > 0); // NOLINT
+ 
++    struct PipelineCompileGuard {
++        vk_device & device;
++        vk_pipeline & pipeline;
++        bool committed = false;
++        ~PipelineCompileGuard() {
++            if (committed) {
++                return;
++            }
++            if (pipeline->pipeline) {
++                device->device.destroyPipeline(pipeline->pipeline);
++                pipeline->pipeline = nullptr;
++            }
++            if (pipeline->layout) {
++                device->device.destroyPipelineLayout(pipeline->layout);
++                pipeline->layout = nullptr;
++            }
++            if (pipeline->shader_module) {
++                device->device.destroyShaderModule(pipeline->shader_module);
++                pipeline->shader_module = nullptr;
++            }
++            {
++                std::lock_guard<std::mutex> guard(device->compile_mutex);
++                pipeline->compile_pending = false;
++            }
++            device->compile_cv.notify_all();
++        }
++    } compile_guard{device, pipeline};
++
+     vk::ShaderModuleCreateInfo shader_module_create_info({}, spv_size, reinterpret_cast<const uint32_t *>(spv_data));
+ 
+     // Patch SPIR-V to enable supported FP16 float controls, avoiding the need
+@@ -829,6 +857,7 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
+         device->all_pipelines.push_back(pipeline);
+         pipeline->compiled = true;
+         pipeline->compile_pending = false;
++        compile_guard.committed = true;
+     }
+     device->compile_cv.notify_all();
+ }
+@@ -2026,6 +2055,24 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     // lock until we're done deciding what to compile.
+     std::unique_lock<std::mutex> compile_lock(device->compile_mutex);
+ 
++    struct ClaimedTaskGuard {
++        vk_device & device;
++        std::unique_lock<std::mutex> & compile_lock;
++        CompileTask & task;
++        bool & has_claimed;
++        bool handed_off = false;
++        ~ClaimedTaskGuard() {
++            if (!handed_off && has_claimed && task.pipeline) {
++                if (!compile_lock.owns_lock()) {
++                    compile_lock.lock();
++                }
++                task.pipeline->compile_pending = false;
++                compile_lock.unlock();
++                device->compile_cv.notify_all();
++            }
++        }
++    } claimed_guard{device, compile_lock, claimed_task, has_claimed_task};
++
+     if (device->coopmat2) {
+         // spec constants and tile sizes for non-quant matmul/matmul_id
+         l_warptile = { 256, 128, 256, 64, 1 };
+@@ -4513,6 +4560,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     // at the end to flip compile_pending/compiled and notify waiters.
+     if (has_claimed_task) {
+         auto & task = claimed_task;
++        claimed_guard.handed_off = true;
+         ggml_vk_create_pipeline_func(device, task.pipeline, task.spv_size, task.spv_data,
+                                      task.entrypoint, task.parameter_count, task.wg_denoms,
+                                      task.specialization_constants, task.disable_robustness,
+@@ -4523,8 +4571,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     if (wait_pipeline) {
+         std::unique_lock<std::mutex> wait_lock(device->compile_mutex);
+         device->compile_cv.wait(wait_lock, [&] {
+-            return wait_pipeline->compiled.load();
++            return wait_pipeline->compiled.load() || !wait_pipeline->compile_pending;
+         });
++        if (!wait_pipeline->compiled.load()) {
++            throw std::runtime_error("ggml_vulkan: shader pipeline compilation failed");
++        }
+     }
+ }
+ 

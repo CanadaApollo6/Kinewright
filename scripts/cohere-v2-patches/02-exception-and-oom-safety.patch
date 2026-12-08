@@ -1,0 +1,520 @@
+# Preserve GGML_STATUS_ALLOC_FAILED from graph compute and guard cohere_v2_context,
+# WeightLoad, gguf_context, FILE, split buffers, and temporary CPU backend across exceptions.
+diff --git i/src/cohere_v2.cpp w/src/cohere_v2.cpp
+index a886b8c..fdc1125 100644
+--- i/src/cohere_v2.cpp
++++ w/src/cohere_v2.cpp
+@@ -39,6 +39,7 @@
+ extern "C" void kinewright_cohere_v2_capture_log(const char* fmt, ...);
+ #include <cstdlib>
+ #include <cstring>
++#include <memory>
+ #include <string>
+ #include <unordered_map>
+ #include <vector>
+@@ -259,13 +260,14 @@ void fold_batchnorm(model& m) {
+ }
+ 
+ bool load(model& m, const char* path, ggml_backend_t backend) {
+-    gguf_context* g = core_gguf::open_metadata(path);
++    std::unique_ptr<gguf_context, decltype(&core_gguf::free_metadata)> g_guard(
++        core_gguf::open_metadata(path), &core_gguf::free_metadata);
++    gguf_context* g = g_guard.get();
+     if (!g)
+         return false;
+     const std::string arch = core_gguf::kv_str(g, "general.architecture", "");
+     if (arch != "cohere-transcribe-v2") {
+         kinewright_cohere_v2_capture_log( "%s: '%s' has architecture '%s', expected 'cohere-transcribe-v2'\n", kTag, path, arch.c_str());
+-        core_gguf::free_metadata(g);
+         return false;
+     }
+     auto& hp = m.hp;
+@@ -334,7 +336,7 @@ bool load(model& m, const char* path, ggml_backend_t backend) {
+     m.modes = core_gguf::kv_str_array(g, key("transcript_modes").c_str());
+     m.prompt_template = core_gguf::kv_str_array(g, key("prompt_template").c_str());
+     m.auto_lang_token = core_gguf::kv_str(g, key("auto_language_token").c_str(), "<|unklang|>");
+-    core_gguf::free_metadata(g);
++    g_guard.reset();
+     if ((int)m.vocab.size() != hp.vocab || m.prompt_template.empty()) {
+         kinewright_cohere_v2_capture_log( "%s: bad tokenizer/prompt metadata (vocab %zu, template %zu)\n", kTag, m.vocab.size(),
+                 m.prompt_template.size());
+@@ -371,6 +373,15 @@ bool load(model& m, const char* path, ggml_backend_t backend) {
+         return false;
+     };
+     core_gguf::WeightLoad wl;
++    struct WeightLoadGuard {
++        core_gguf::WeightLoad& wl;
++        bool transferred = false;
++        ~WeightLoadGuard() {
++            if (!transferred) {
++                core_gguf::free_weights(wl);
++            }
++        }
++    } wl_guard{wl};
+     int n_repacked = 0;
+     const bool loaded =
+         core_cpu_backend::is_cpu(backend)
+@@ -381,6 +392,7 @@ bool load(model& m, const char* path, ggml_backend_t backend) {
+     m.ctx = wl.ctx;
+     m.buf = wl.buf;
+     m.buf_cpu = wl.buf_cpu;
++    wl_guard.transferred = true;
+     m.n_repacked = n_repacked;
+     m.tensors = std::move(wl.tensors);
+ 
+@@ -603,8 +615,13 @@ bool compute(cohere_v2_context* c, ggml_cgraph* gf, const char* what) {
+ 
+ bool run(cohere_v2_context* c, ggml_cgraph* gf, const char* what) {
+     // CRISPASR_SCHED_PROFILE=1: per-node wall-clock profile of every graph (relative hotspots only).
+-    if (core_sched_prof::compute(c->sched, gf, what) != GGML_STATUS_SUCCESS) {
+-        kinewright_cohere_v2_capture_log( "%s: %s compute failed\n", kTag, what);
++    const enum ggml_status st = core_sched_prof::compute(c->sched, gf, what);
++    if (st != GGML_STATUS_SUCCESS) {
++        kinewright_cohere_v2_capture_log(
++            "%s: %s compute failed%s\n",
++            kTag,
++            what,
++            st == GGML_STATUS_ALLOC_FAILED ? " (out of memory: graph alloc failed)" : "");
+         return false;
+     }
+     return true;
+@@ -1157,8 +1174,16 @@ bool decoder_step_cached(cohere_v2_context* c, int32_t tok, int n_past, std::vec
+         dc.cross_gen = c->cross_gen;
+     }
+     set_decoder_inputs(dc.gf, {tok}, n_past, lk);
+-    if (core_sched_prof::compute(dc.sched, dc.gf, "decoder-cached") != GGML_STATUS_SUCCESS)
+-        return false;
++    {
++        const enum ggml_status st = core_sched_prof::compute(dc.sched, dc.gf, "decoder-cached");
++        if (st != GGML_STATUS_SUCCESS) {
++            kinewright_cohere_v2_capture_log(
++                "%s: decoder-cached compute failed%s\n",
++                kTag,
++                st == GGML_STATUS_ALLOC_FAILED ? " (out of memory: graph alloc failed)" : "");
++            return false;
++        }
++    }
+     logits.resize(c->m.hp.vocab);
+     get(dc.gf, "logits", logits.data(), logits.size());
+     return true;
+@@ -1180,11 +1205,21 @@ bool decoder_step_persistent(cohere_v2_context* c, int32_t tok, int n_past, std:
+             build_decoder(c, g, gf, 1, n_past, lk);
+             return gf;
+         });
+-    if (!e || !ggml_gallocr_alloc_graph(e->galloc, e->graph))
++    if (!e || !ggml_gallocr_alloc_graph(e->galloc, e->graph)) {
++        kinewright_cohere_v2_capture_log("%s: step-cache graph alloc failed\n", kTag);
+         return false;
++    }
+     set_decoder_inputs(e->graph, {tok}, n_past, e->lk); // every input, every call (gallocr reuses buffers)
+-    if (ggml_backend_graph_compute(c->backend, e->graph) != GGML_STATUS_SUCCESS)
+-        return false;
++    {
++        const enum ggml_status st = ggml_backend_graph_compute(c->backend, e->graph);
++        if (st != GGML_STATUS_SUCCESS) {
++            kinewright_cohere_v2_capture_log(
++                "%s: step-cache compute failed%s\n",
++                kTag,
++                st == GGML_STATUS_ALLOC_FAILED ? " (out of memory: graph alloc failed)" : "");
++            return false;
++        }
++    }
+     logits.resize(c->m.hp.vocab);
+     get(e->graph, "logits", logits.data(), logits.size());
+     auto& sp = c->step_prof;
+@@ -1225,8 +1260,16 @@ bool decoder_kstep(cohere_v2_context* c, int32_t tok, int n_past, std::vector<st
+         snprintf(nm, sizeof(nm), "mask_%d", j);
+         ggml_backend_tensor_set(ggml_graph_get_tensor(e->graph, nm), mk.data(), 0, mk.size() * sizeof(float));
+     }
+-    if (ggml_backend_graph_compute(c->backend, e->graph) != GGML_STATUS_SUCCESS)
+-        return false;
++    {
++        const enum ggml_status st = ggml_backend_graph_compute(c->backend, e->graph);
++        if (st != GGML_STATUS_SUCCESS) {
++            kinewright_cohere_v2_capture_log(
++                "%s: kstep compute failed%s\n",
++                kTag,
++                st == GGML_STATUS_ALLOC_FAILED ? " (out of memory: graph alloc failed)" : "");
++            return false;
++        }
++    }
+     const int V = c->m.hp.vocab;
+     L.assign(K, std::vector<float>(V));
+     D.assign(K, 0);
+@@ -2305,7 +2348,9 @@ extern "C" struct cohere_v2_context_params cohere_v2_context_default_params(void
+ extern "C" struct cohere_v2_context* cohere_v2_init_from_file_on_dev(const char* path,
+                                                                      struct cohere_v2_context_params params,
+                                                                      ggml_backend_dev_t gpu_dev) {
+-    auto* c = new cohere_v2_context();
++    std::unique_ptr<cohere_v2_context, decltype(&cohere_v2_free)> c_guard(
++        new cohere_v2_context(), &cohere_v2_free);
++    cohere_v2_context* c = c_guard.get();
+     c->params = params;
+     c->backend_cpu = core_cpu_backend::init();
+     core_cpu_backend::set_n_threads(c->backend_cpu, params.n_threads > 0 ? params.n_threads : 4);
+@@ -2372,7 +2417,6 @@ extern "C" struct cohere_v2_context* cohere_v2_init_from_file_on_dev(const char*
+         c->batch = std::max(1, std::atoi(v));
+     if (!load(c->m, path, c->backend)) {
+         kinewright_cohere_v2_capture_log( "%s: failed to load '%s'\n", kTag, path);
+-        cohere_v2_free(c);
+         return nullptr;
+     }
+     if (params.verbosity > 0) {
+@@ -2391,7 +2435,7 @@ extern "C" struct cohere_v2_context* cohere_v2_init_from_file_on_dev(const char*
+                 kTag, c->kstep, c->kstep_batch, c->step_cache.enabled, c->enc_flash, c->fused_glu,
+                 c->backend_blas != nullptr);
+     }
+-    return c;
++    return c_guard.release();
+ }
+ 
+ extern "C" void cohere_v2_free(struct cohere_v2_context* c) {
+diff --git i/src/core/gguf_loader.cpp w/src/core/gguf_loader.cpp
+index cc75e3b..7aee291 100644
+--- i/src/core/gguf_loader.cpp
++++ w/src/core/gguf_loader.cpp
+@@ -18,6 +18,7 @@ extern "C" void kinewright_cohere_v2_capture_log(const char* fmt, ...);
+ #include <cstdlib>
+ #include <cstring>
+ #include <limits>
++#include <memory>
+ #include <map>
+ #include <mutex>
+ #include <set>
+@@ -514,11 +515,11 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+ 
+     ggml_context* source_ctx = nullptr;
+     gguf_init_params gp = {/*.no_alloc=*/true, /*.ctx=*/&source_ctx};
+-    gguf_context* gctx = gguf_init_from_file(path, gp);
++    std::unique_ptr<gguf_context, decltype(&gguf_free)> gctx_guard(
++        gguf_init_from_file(path, gp), &gguf_free);
++    gguf_context* gctx = gctx_guard.get();
+     if (!gctx || !source_ctx) {
+         kinewright_cohere_v2_capture_log( "%s: failed to load tensor metadata from '%s'\n", tag, path);
+-        if (gctx)
+-            gguf_free(gctx);
+         if (source_ctx)
+             ggml_free(source_ctx);
+         return false;
+@@ -532,16 +533,14 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+         }
+         if (n_selected == 0) {
+             kinewright_cohere_v2_capture_log( "%s: tensor filter selected no weights from '%s'\n", tag, path);
+-            gguf_free(gctx);
+-            ggml_free(source_ctx);
++                ggml_free(source_ctx);
+             return false;
+         }
+ 
+         const size_t tensor_overhead = ggml_tensor_overhead();
+         if (tensor_overhead != 0 && n_selected > (std::numeric_limits<size_t>::max() - 1024) / tensor_overhead) {
+             kinewright_cohere_v2_capture_log( "%s: filtered tensor metadata size overflow\n", tag);
+-            gguf_free(gctx);
+-            ggml_free(source_ctx);
++                ggml_free(source_ctx);
+             return false;
+         }
+         ggml_init_params fp = {
+@@ -552,8 +551,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+         out.ctx = ggml_init(fp);
+         if (!out.ctx) {
+             kinewright_cohere_v2_capture_log( "%s: failed to create filtered tensor context\n", tag);
+-            gguf_free(gctx);
+-            ggml_free(source_ctx);
++                ggml_free(source_ctx);
+             return false;
+         }
+         for (ggml_tensor* t = ggml_get_first_tensor(source_ctx); t; t = ggml_get_next_tensor(source_ctx, t)) {
+@@ -562,8 +560,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+             ggml_tensor* selected = ggml_dup_tensor(out.ctx, t);
+             if (!selected) {
+                 kinewright_cohere_v2_capture_log( "%s: failed to duplicate filtered tensor metadata for '%s'\n", tag, ggml_get_name(t));
+-                gguf_free(gctx);
+-                ggml_free(source_ctx);
++                        ggml_free(source_ctx);
+                 ggml_free(out.ctx);
+                 out.ctx = nullptr;
+                 return false;
+@@ -593,8 +590,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+             if (data_off > mmap_size) {
+                 kinewright_cohere_v2_capture_log( "%s: GGUF data offset %zu exceeds file size %zu - file truncated?\n", tag, data_off,
+                         mmap_size);
+-                gguf_free(gctx);
+-                ggml_free(out.ctx);
++                        ggml_free(out.ctx);
+                 out.ctx = nullptr;
+                 return false;
+             }
+@@ -635,8 +631,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+                 ::munmap(mctx->mmap_base, mctx->mmap_size);
+ #endif
+                 delete mctx;
+-                gguf_free(gctx);
+-                ggml_free(out.ctx);
++                        ggml_free(out.ctx);
+                 out.ctx = nullptr;
+                 return false;
+             }
+@@ -672,8 +667,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+                     const size_t off = gguf_get_tensor_offset(gctx, tid);
+                     ggml_backend_tensor_alloc(out.buf, t, tensor_base + off);
+                 }
+-                gguf_free(gctx);
+-                return true;
++                        return true;
+             }
+             // Bounds check failed — release the mmap buffer and fall through to
+             // the legacy alloc+copy path below.
+@@ -716,8 +710,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+                 if (data_off > mf.size) {
+                     kinewright_cohere_v2_capture_log( "%s: GGUF data offset %zu exceeds file size %zu - file truncated?\n", tag, data_off,
+                             mf.size);
+-                    gguf_free(gctx);
+-                    ggml_free(out.ctx);
++                                ggml_free(out.ctx);
+                     out.ctx = nullptr;
+                     return false;
+                 }
+@@ -810,8 +803,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+                             ggml_backend_tensor_alloc(out.buf, t, tensor_base + off);
+                         }
+ 
+-                        gguf_free(gctx);
+-                        return true;
++                                        return true;
+                     }
+                 }
+                 // buffer_from_host_ptr returned null — release mmap and fall
+@@ -837,7 +829,6 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+                 "  If this is a GPU, the model does not fit in VRAM. Try a smaller quantization\n"
+                 "  (--model-quant q4_k), or run on CPU with --no-gpu.\n",
+                 tag, (double)wanted / 1e9, ggml_backend_name(backend));
+-        gguf_free(gctx);
+         ggml_free(out.ctx);
+         out.ctx = nullptr;
+         return false;
+@@ -863,10 +854,10 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+         // Fallback: read via FILE* pread/fseek. This is the rare path —
+         // most systems have working mmap. We implement it inline here so
+         // models don't have to.
+-        FILE* fp = detail::open_read(path);
++        std::unique_ptr<FILE, decltype(&fclose)> fp_guard(detail::open_read(path), &fclose);
++        FILE* fp = fp_guard.get();
+         if (!fp) {
+             kinewright_cohere_v2_capture_log( "%s: cannot open '%s' for fread fallback\n", tag, path);
+-            gguf_free(gctx);
+             release_weight_buffer(out.buf);
+             ggml_free(out.ctx);
+             out.ctx = nullptr;
+@@ -905,11 +896,10 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+             }
+             ggml_backend_tensor_set(t, tbuf.data(), 0, nbytes);
+         }
+-        fclose(fp);
++        fp_guard.reset();
+         if (!load_ok) {
+             kinewright_cohere_v2_capture_log( "%s: legacy loader failed — model file may be truncated or corrupt\n", tag);
+-            gguf_free(gctx);
+-            release_weight_buffer(out.buf);
++                release_weight_buffer(out.buf);
+             ggml_free(out.ctx);
+             out.ctx = nullptr;
+             return false;
+@@ -932,8 +922,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+                         "%s: mmap legacy path: tensor '%s' exceeds file bounds "
+                         "(off=%zu + nbytes=%zu > file_size=%zu) — file truncated?\n",
+                         tag, ggml_get_name(t), data_off + off, nbytes, mf.size);
+-                gguf_free(gctx);
+-                release_weight_buffer(out.buf);
++                        release_weight_buffer(out.buf);
+                 ggml_free(out.ctx);
+                 out.ctx = nullptr;
+                 return false;
+@@ -942,7 +931,6 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+         }
+     }
+ 
+-    gguf_free(gctx);
+     return true;
+ }
+ 
+@@ -960,10 +948,11 @@ bool load_weights(const char* path, ggml_backend_t backend, const char* model_ta
+         if (!fit.cpu.empty()) {
+             const char* tag = model_tag ? model_tag : "core_gguf";
+             log_unbindable(tag, fit, backend);
+-            ggml_backend_t cpu = core_cpu_backend::init();
++            std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> cpu_guard(
++                core_cpu_backend::init(), &ggml_backend_free);
++            ggml_backend_t cpu = cpu_guard.get();
+             const bool ok = cpu && load_weights_split(path, backend, cpu, fit_is_gpu, &fit, model_tag, out, usage);
+-            if (cpu)
+-                ggml_backend_free(cpu); // the CPU buffers do not depend on the backend instance
++            cpu_guard.reset(); // the CPU buffers do not depend on the backend instance
+             if (ok && out.buf_cpu) {
+                 if (out.buf) {
+                     std::vector<ggml_backend_buffer_t> owned = take_split_extra(out.buf_cpu);
+@@ -1090,11 +1079,10 @@ bool load_weights_split(const char* path, ggml_backend_t gpu_backend, ggml_backe
+ 
+     // Open metadata + create ggml_context with all tensor metadata (no_alloc).
+     gguf_init_params gp = {/*.no_alloc=*/true, /*.ctx=*/&out.ctx};
+-    gguf_context* gctx = gguf_init_from_file(path, gp);
++    std::unique_ptr<gguf_context, decltype(&gguf_free)> gctx_guard(gguf_init_from_file(path, gp), &gguf_free);
++    gguf_context* gctx = gctx_guard.get();
+     if (!gctx || !out.ctx) {
+         kinewright_cohere_v2_capture_log( "%s: failed to load tensor metadata from '%s'\n", tag, path);
+-        if (gctx)
+-            gguf_free(gctx);
+         return false;
+     }
+ 
+@@ -1202,8 +1190,20 @@ bool load_weights_split(const char* path, ggml_backend_t gpu_backend, ggml_backe
+     };
+ 
+     std::vector<ggml_backend_buffer_t> gpu_bufs, cpu_bufs;
++    struct SplitBufGuard {
++        std::vector<ggml_backend_buffer_t>& gpu;
++        std::vector<ggml_backend_buffer_t>& cpu;
++        bool transferred = false;
++        ~SplitBufGuard() {
++            if (!transferred) {
++                for (auto& b : gpu)
++                    release_weight_buffer(b);
++                for (auto& b : cpu)
++                    release_weight_buffer(b);
++            }
++        }
++    } split_buf_guard{gpu_bufs, cpu_bufs};
+     if (!bind_partition(gpu_backend, gpu_tensors, gpu_bufs)) {
+-        gguf_free(gctx);
+         ggml_free(out.ctx);
+         out.ctx = nullptr;
+         return false;
+@@ -1211,7 +1211,6 @@ bool load_weights_split(const char* path, ggml_backend_t gpu_backend, ggml_backe
+     if (!bind_partition(cpu_backend, cpu_tensors, cpu_bufs)) {
+         for (auto& b : gpu_bufs)
+             release_weight_buffer(b);
+-        gguf_free(gctx);
+         ggml_free(out.ctx);
+         out.ctx = nullptr;
+         return false;
+@@ -1233,16 +1232,18 @@ bool load_weights_split(const char* path, ggml_backend_t gpu_backend, ggml_backe
+         out.split_bufs.insert(out.split_bufs.end(), extra.begin(), extra.end());
+     }
+ 
++    split_buf_guard.transferred = true;
++
+     // Copy tensor data from the file. Use mmap when available for zero-
+     // copy where the kernel will demand-page; fall back to pread.
+     MappedFile mf(path);
+     if (!mf.ok) {
+-        FILE* fp = detail::open_read(path);
++        std::unique_ptr<FILE, decltype(&fclose)> fp_guard(detail::open_read(path), &fclose);
++        FILE* fp = fp_guard.get();
+         if (!fp) {
+             kinewright_cohere_v2_capture_log( "%s: cannot open '%s' for fread fallback\n", tag, path);
+             free_weights(out);
+-            gguf_free(gctx);
+-            return false;
++                return false;
+         }
+         const size_t data_off = gguf_get_data_offset(gctx);
+         std::vector<uint8_t> tbuf;
+@@ -1265,7 +1266,7 @@ bool load_weights_split(const char* path, ggml_backend_t gpu_backend, ggml_backe
+                 break;
+             ggml_backend_tensor_set(t, tbuf.data(), 0, nbytes);
+         }
+-        fclose(fp);
++        fp_guard.reset();
+     } else {
+         const size_t data_off = gguf_get_data_offset(gctx);
+         for (ggml_tensor* t = ggml_get_first_tensor(out.ctx); t; t = ggml_get_next_tensor(out.ctx, t)) {
+@@ -1287,15 +1288,13 @@ bool load_weights_split(const char* path, ggml_backend_t gpu_backend, ggml_backe
+                         "(off=%zu + nbytes=%zu > file_size=%zu) — file truncated?\n",
+                         tag, ggml_get_name(t), data_off + off, nbytes, mf.size);
+                 free_weights(out);
+-                gguf_free(gctx);
+-                return false;
++                        return false;
+             }
+             ggml_backend_tensor_set(t, (const char*)mf.base + data_off + off, 0, nbytes);
+         }
+     }
+ 
+ 
+-    gguf_free(gctx);
+     return true;
+ }
+ 
+@@ -1411,11 +1410,10 @@ bool load_weights_repack(const char* path, ggml_backend_t cpu_backend, IsMatmulW
+         return load_weights(path, cpu_backend, model_tag, out, usage);
+ 
+     gguf_init_params gp = {/*.no_alloc=*/true, /*.ctx=*/&out.ctx};
+-    gguf_context* gctx = gguf_init_from_file(path, gp);
++    std::unique_ptr<gguf_context, decltype(&gguf_free)> gctx_guard(gguf_init_from_file(path, gp), &gguf_free);
++    gguf_context* gctx = gctx_guard.get();
+     if (!gctx || !out.ctx) {
+         kinewright_cohere_v2_capture_log( "%s: failed to load tensor metadata from '%s'\n", tag, path);
+-        if (gctx)
+-            gguf_free(gctx);
+         return false;
+     }
+ 
+@@ -1456,7 +1454,6 @@ bool load_weights_repack(const char* path, ggml_backend_t cpu_backend, IsMatmulW
+     if (rep_tensors.empty()) {
+         // Nothing to gain. Throw the partition away and take the normal path,
+         // which keeps the zero-copy mmap this one would have cost.
+-        gguf_free(gctx);
+         ggml_free(out.ctx);
+         out.ctx = nullptr;
+         out.tensors.clear();
+@@ -1490,7 +1487,6 @@ bool load_weights_repack(const char* path, ggml_backend_t cpu_backend, IsMatmulW
+ 
+     if (!bind_partition(rbuft, rep_tensors, out.buf) || !bind_partition(dbuft, def_tensors, out.buf_cpu)) {
+         free_weights(out);
+-        gguf_free(gctx);
+         return false;
+     }
+ 
+@@ -1500,12 +1496,12 @@ bool load_weights_repack(const char* path, ggml_backend_t cpu_backend, IsMatmulW
+     MappedFile mf(path);
+     const size_t data_off = gguf_get_data_offset(gctx);
+     if (!mf.ok) {
+-        FILE* fp = detail::open_read(path);
++        std::unique_ptr<FILE, decltype(&fclose)> fp_guard(detail::open_read(path), &fclose);
++        FILE* fp = fp_guard.get();
+         if (!fp) {
+             kinewright_cohere_v2_capture_log( "%s: cannot open '%s' for fread fallback\n", tag, path);
+             free_weights(out);
+-            gguf_free(gctx);
+-            return false;
++                return false;
+         }
+         std::vector<uint8_t> tbuf;
+         for (ggml_tensor* t = ggml_get_first_tensor(out.ctx); t; t = ggml_get_next_tensor(out.ctx, t)) {
+@@ -1527,7 +1523,7 @@ bool load_weights_repack(const char* path, ggml_backend_t cpu_backend, IsMatmulW
+                 break;
+             ggml_backend_tensor_set(t, tbuf.data(), 0, nbytes);
+         }
+-        fclose(fp);
++        fp_guard.reset();
+     } else {
+         for (ggml_tensor* t = ggml_get_first_tensor(out.ctx); t; t = ggml_get_next_tensor(out.ctx, t)) {
+             const int64_t tid = gguf_find_tensor(gctx, ggml_get_name(t));
+@@ -1542,8 +1538,7 @@ bool load_weights_repack(const char* path, ggml_backend_t cpu_backend, IsMatmulW
+                         "(off=%zu + nbytes=%zu > file_size=%zu) — file truncated?\n",
+                         tag, ggml_get_name(t), data_off + off, nbytes, mf.size);
+                 free_weights(out);
+-                gguf_free(gctx);
+-                return false;
++                        return false;
+             }
+             ggml_backend_tensor_set(t, (const char*)mf.base + data_off + off, 0, nbytes);
+         }
+@@ -1557,7 +1552,6 @@ bool load_weights_repack(const char* path, ggml_backend_t cpu_backend, IsMatmulW
+             ggml_backend_buft_name(rbuft), rep_size / 1048576, rep_tensors.size(), def_size / 1048576,
+             def_tensors.size());
+ 
+-    gguf_free(gctx);
+     return true;
+ }
+ 

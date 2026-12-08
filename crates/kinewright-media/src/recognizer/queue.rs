@@ -69,9 +69,10 @@ impl<C> Models<C> {
                 if loaded.identity().compute_backend == super::ComputeBackend::Vulkan
                     && error.is_cohere_gpu_oom() =>
             {
-                cancelled(cancel)?;
-                // Drop GPU weights before loading CPU fallback to keep one resident model.
+                // Drop the failing GPU model before checking cancellation so a
+                // cancelled request never leaves it resident for a queued sibling.
                 self.value = None;
+                cancelled(cancel)?;
                 let mut cpu_identity = identity.clone();
                 cpu_identity.compute_backend = super::ComputeBackend::Cpu;
                 let fallback = load(&cpu_identity)?;
@@ -293,6 +294,7 @@ pub(crate) fn file(
     mut progress: impl FnMut(u64) + Send + 'static,
 ) -> Result<Recognized, Error> {
     let request_cancel = cancel.clone();
+    let mut high_water_us = 0_u64;
     queued(
         data_root.to_path_buf(),
         model_root.join(identity.model()?.files[0].name),
@@ -301,6 +303,10 @@ pub(crate) fn file(
         identity,
         move |recognizer| {
             let end = crate::clock::frame_to_samples(frames, SAMPLE_RATE, fps);
+            let mut monotonic_progress = |us: u64| {
+                high_water_us = high_water_us.max(us);
+                progress(high_water_us);
+            };
             drive_file(
                 recognizer,
                 &path,
@@ -309,7 +315,7 @@ pub(crate) fn file(
                 language.as_deref(),
                 &mut profile,
                 source.as_ref(),
-                &mut progress,
+                &mut monotonic_progress,
             )
         },
     )
@@ -813,6 +819,39 @@ mod tests {
         );
         assert!(runtime_err.is_err());
         assert_eq!(runtime_attempts, 1);
+    }
+    #[test]
+    fn cohere_v2_cancelled_gpu_oom_drops_model_before_returning() {
+        let requested = Identity::for_model_with_backend(
+            &super::super::COHERE_2B_MODEL,
+            super::super::ComputeBackend::Vulkan,
+        );
+        let live = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut models = Models::new();
+        let cancel = ExportCancellation::default();
+        let cancel_handle = cancel.clone();
+        let err = models.run_with_gpu_fallback(
+            super::super::COHERE_2B_MODEL.id,
+            &requested,
+            &cancel,
+            |_| true,
+            |target| Ok(TrackedModel::load(target.clone(), &live)),
+            |_| {
+                cancel_handle.cancel();
+                Err(Error::CohereNative(crate::cohere_v2::Error::Native(
+                    crate::cohere_v2::NativeError {
+                        status: crate::cohere_v2::Status::OutOfMemory,
+                        message: "cohere-v2: encoder graph alloc failed".into(),
+                    },
+                )))
+            },
+        );
+        assert!(matches!(err, Err(Error::Cancelled)));
+        assert_eq!(
+            live.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "failing GPU model must be dropped even when cancelled"
+        );
     }
     #[test]
     fn dq1_error_and_cancel_answer_their_requester_and_run_the_successor() {
