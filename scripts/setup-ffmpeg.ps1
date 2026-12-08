@@ -4,6 +4,7 @@ param(
     [double]$BuildCacheLimitGiB = 6,
     [switch]$SkipBuildCachePrune,
     [switch]$NemoCacheKeyOnly,
+    [switch]$CohereCacheKeyOnly,
     [switch]$ToolsOnly,
     [switch]$NoBinaryCache,
     # The CI FFmpeg producer builds only the FFmpeg profiles; consumers add NeMo-Speech.
@@ -23,7 +24,7 @@ $ffmpegRoot = [System.IO.Path]::GetFullPath((Join-Path $thirdParty 'ffmpeg'))
 $pkgconfRoot = [System.IO.Path]::GetFullPath((Join-Path $thirdParty 'pkgconf'))
 $libclangRoot = [System.IO.Path]::GetFullPath((Join-Path $thirdParty 'libclang'))
 
-if (-not $ToolsOnly -and -not $SkipBuildCachePrune -and -not $NemoCacheKeyOnly) {
+if (-not $ToolsOnly -and -not $SkipBuildCachePrune -and -not $NemoCacheKeyOnly -and -not $CohereCacheKeyOnly) {
     & (Join-Path $PSScriptRoot 'clean-build-cache.ps1') -MaximumGiB $BuildCacheLimitGiB
 }
 
@@ -102,6 +103,11 @@ if ($NemoCacheKeyOnly) {
     if ($LASTEXITCODE -ne 0) { throw 'NeMo cache key failed.' }
     return
 }
+if ($CohereCacheKeyOnly) {
+    & $python.Source -I (Join-Path $PSScriptRoot 'cohere_v2.py') --print-key
+    if ($LASTEXITCODE -ne 0) { throw 'Cohere-v2 cache key failed.' }
+    return
+}
 
 New-Item -ItemType Directory -Path $thirdParty -Force | Out-Null
 
@@ -158,7 +164,7 @@ foreach ($name in @('Path', 'INCLUDE', 'LIB', 'LIBPATH')) {
 $env:VSLANG = '1033'
 function Export-BuildEnvironment {
     if ($env:GITHUB_ENV) {
-        foreach ($name in @('Path','INCLUDE','LIB','LIBPATH','WindowsSdkDir','WindowsSDKVersion','VCToolsVersion','VSCMD_ARG_TGT_ARCH','VSLANG','PKG_CONFIG','PKG_CONFIG_PATH','LIBCLANG_PATH','FFMPEG_DIR','KINEWRIGHT_NEMO_DIR','BINDGEN_EXTRA_CLANG_ARGS')) {
+        foreach ($name in @('Path','INCLUDE','LIB','LIBPATH','WindowsSdkDir','WindowsSDKVersion','VCToolsVersion','VSCMD_ARG_TGT_ARCH','VSLANG','PKG_CONFIG','PKG_CONFIG_PATH','LIBCLANG_PATH','FFMPEG_DIR','KINEWRIGHT_NEMO_DIR','KINEWRIGHT_COHERE_V2_DIR','BINDGEN_EXTRA_CLANG_ARGS')) {
             $value = [Environment]::GetEnvironmentVariable($name, 'Process')
             if ($value) { "$name=$value" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
         }
@@ -201,7 +207,10 @@ $env:FFMPEG_DIR = $ffmpegRoot
 $env:Path = "$ffmpegDlls;$ffmpegBin;$pkgConfigBin;$env:Path"
 $env:BINDGEN_EXTRA_CLANG_ARGS = (($env:INCLUDE -split ';' | Where-Object { $_ }) | ForEach-Object { '-I"{0}"' -f $_ }) -join ' '
 
-if (-not $FfmpegOnly) { & (Join-Path $PSScriptRoot 'setup-nemo-speech.ps1') }
+if (-not $FfmpegOnly) {
+    & (Join-Path $PSScriptRoot 'setup-nemo-speech.ps1')
+    & (Join-Path $PSScriptRoot 'setup-cohere-v2.ps1')
+}
 
 if ($env:CI -eq 'true') {
     & $python.Source (Join-Path $PSScriptRoot 'build-ffmpeg.py') --log-digests

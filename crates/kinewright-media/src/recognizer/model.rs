@@ -11,31 +11,75 @@ use std::{
     sync::Mutex,
 };
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    Nemo,
+    CohereV2,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct ModelFile {
     pub name: &'static str,
     pub url: &'static str,
     pub bytes: u64,
     pub sha256: &'static str,
 }
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ModelSpec {
     pub id: &'static str,
     pub name: &'static str,
     pub licence: &'static str,
     pub licence_url: &'static str,
     pub notice: &'static str,
+    pub engine: Engine,
     pub files: &'static [ModelFile],
     pub streaming: bool,
     pub languages: &'static [&'static str],
 }
 
+pub const COHERE_2B_MODEL: ModelSpec = ModelSpec {
+    id: "cohere-transcribe-2.0",
+    name: "Cohere Transcribe 2 (2B)",
+    licence: "Apache-2.0",
+    licence_url: "https://www.apache.org/licenses/LICENSE-2.0",
+    notice: "Cohere Transcribe 2 by Cohere and Cohere Labs, licensed under Apache 2.0. GGUF quantization by CrispASR.",
+    engine: Engine::CohereV2,
+    streaming: false,
+    languages: &[
+        "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
+    ],
+    files: &[ModelFile {
+        name: "cohere-transcribe-2-q8_0.gguf",
+        url: "https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF/resolve/2965d8452a2b9f951439f66bc287ec469a4118af/cohere-transcribe-2-q8_0.gguf",
+        bytes: 2_313_732_064,
+        sha256: "4f9e7fa9b5af1f4f993d6984f2218ffa38502a8578dc821f99aecefbea561820",
+    }],
+};
+pub const COHERE_NANO_MODEL: ModelSpec = ModelSpec {
+    id: "cohere-transcribe-2.0-nano",
+    name: "Cohere Transcribe 2 Nano",
+    licence: "Apache-2.0",
+    licence_url: "https://www.apache.org/licenses/LICENSE-2.0",
+    notice: "Cohere Transcribe 2 Nano by Cohere and Cohere Labs, licensed under Apache 2.0. GGUF quantization by CrispASR.",
+    engine: Engine::CohereV2,
+    streaming: false,
+    languages: &[
+        "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
+    ],
+    files: &[ModelFile {
+        name: "cohere-transcribe-2-nano-q8_0.gguf",
+        url: "https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF/resolve/9a191d6b52e9f34aeb69411cb801c0ec4931f857/cohere-transcribe-2-nano-q8_0.gguf",
+        bytes: 504_498_240,
+        sha256: "190d17c4cc5eb57cea55d4b8dae41ec1c033c6f7e8a7bd1efcd526d0cc4e9037",
+    }],
+};
 pub const ENGLISH_MODEL: ModelSpec = ModelSpec {
     id: "nemotron-speech-streaming-en-0.6b",
     name: "NVIDIA Nemotron Speech Streaming EN 0.6B",
     licence: "NVIDIA Open Model License",
     licence_url: "https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/",
     notice: "Licensed by NVIDIA Corporation under the NVIDIA Open Model License",
+    engine: Engine::Nemo,
     streaming: true,
     languages: &["en"],
     files: &[ModelFile {
@@ -51,6 +95,7 @@ pub const PARAKEET_MODEL: ModelSpec = ModelSpec {
     licence: "CC-BY-4.0",
     licence_url: "https://creativecommons.org/licenses/by/4.0/",
     notice: "Parakeet TDT 0.6B v3 by NVIDIA, licensed under CC BY 4.0.",
+    engine: Engine::Nemo,
     streaming: false,
     // Language metadata in the same pinned model card as the GGUF below.
     languages: &[
@@ -64,6 +109,13 @@ pub const PARAKEET_MODEL: ModelSpec = ModelSpec {
         sha256: "e3880d0aaaaf2c308ea2c35016b2b895c423eb3fda924c1b463d1c19b7f4d32e",
     }],
 };
+
+pub(crate) const ALL_MODELS: [&ModelSpec; 4] = [
+    &COHERE_2B_MODEL,
+    &COHERE_NANO_MODEL,
+    &ENGLISH_MODEL,
+    &PARAKEET_MODEL,
+];
 
 #[derive(Debug)]
 pub enum ModelError {
@@ -530,6 +582,7 @@ mod tests {
         licence: "test",
         licence_url: "",
         notice: "",
+        engine: Engine::Nemo,
         streaming: true,
         languages: &["en"],
         files: &[FILE],

@@ -5,7 +5,10 @@ mod offline;
 mod pause;
 pub(crate) mod queue;
 use kinewright_core::ExportCancellation;
-pub use model::{ENGLISH_MODEL, ModelError, ModelFile, ModelSpec, PARAKEET_MODEL, provision};
+pub use model::{
+    COHERE_2B_MODEL, COHERE_NANO_MODEL, ENGLISH_MODEL, Engine, ModelError, ModelFile, ModelSpec,
+    PARAKEET_MODEL, provision,
+};
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::Path};
 
@@ -22,6 +25,7 @@ pub enum Error {
     Clock(&'static str),
     Model(ModelError),
     Native(crate::nemo::Error),
+    CohereNative(crate::cohere_v2::Error),
     Decode(kinewright_core::MediaError),
     QueueClosed,
     WorkerPanicked,
@@ -40,6 +44,7 @@ impl fmt::Display for Error {
             Self::Clock(reason) => write!(f, "recognition source clock: {reason}"),
             Self::Model(e) => e.fmt(f),
             Self::Native(e) => e.fmt(f),
+            Self::CohereNative(e) => e.fmt(f),
             Self::Decode(e) => e.fmt(f),
             Self::QueueClosed => f.write_str("recognition worker stopped"),
             Self::WorkerPanicked => f.write_str("recognition job panicked; retry the request"),
@@ -51,6 +56,11 @@ impl std::error::Error for Error {}
 impl From<crate::nemo::Error> for Error {
     fn from(e: crate::nemo::Error) -> Self {
         Self::Native(e)
+    }
+}
+impl From<crate::cohere_v2::Error> for Error {
+    fn from(e: crate::cohere_v2::Error) -> Self {
+        Self::CohereNative(e)
     }
 }
 impl From<kinewright_core::MediaError> for Error {
@@ -72,10 +82,40 @@ impl From<Error> for kinewright_core::MediaError {
     }
 }
 
-pub(crate) fn model_for_language(language: Option<&str>) -> Result<&'static ModelSpec, Error> {
+/// Default Cohere Transcribe 2 tier for this machine: 2B when a hardware Vulkan
+/// GPU with at least 4 GiB memory is available, otherwise Nano for fast CPU runs.
+#[must_use]
+pub const fn default_model_for_gpu(has_gpu_for_2b: bool) -> &'static ModelSpec {
+    if has_gpu_for_2b {
+        &COHERE_2B_MODEL
+    } else {
+        &COHERE_NANO_MODEL
+    }
+}
+
+/// Default recognition model for this machine.
+#[must_use]
+pub fn default_model() -> &'static ModelSpec {
+    default_model_for_gpu(crate::cohere_v2::has_usable_gpu_for_2b())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LanguageRoute {
+    pub model: &'static ModelSpec,
+    pub prompt_language: Option<&'static str>,
+}
+
+pub(crate) fn route_language(
+    language: Option<&str>,
+    has_gpu_for_2b: bool,
+) -> Result<LanguageRoute, Error> {
     let language = language.unwrap_or("").trim();
+    let cohere = default_model_for_gpu(has_gpu_for_2b);
     if language.is_empty() {
-        return Ok(&ENGLISH_MODEL);
+        return Ok(LanguageRoute {
+            model: cohere,
+            prompt_language: None,
+        });
     }
     let mut parts = language.split(['-', '_']);
     let primary = parts.next().unwrap_or("");
@@ -87,17 +127,44 @@ pub(crate) fn model_for_language(language: Option<&str>) -> Result<&'static Mode
             .iter()
             .any(|alias| primary.eq_ignore_ascii_case(alias))
         {
-            return Ok(&ENGLISH_MODEL);
+            return Ok(LanguageRoute {
+                model: cohere,
+                prompt_language: Some("en"),
+            });
+        }
+        if let Some(&canonical) = cohere
+            .languages
+            .iter()
+            .find(|code| primary.eq_ignore_ascii_case(code))
+        {
+            return Ok(LanguageRoute {
+                model: cohere,
+                prompt_language: Some(canonical),
+            });
         }
         if PARAKEET_MODEL
             .languages
             .iter()
             .any(|code| primary.eq_ignore_ascii_case(code))
         {
-            return Ok(&PARAKEET_MODEL);
+            return Ok(LanguageRoute {
+                model: &PARAKEET_MODEL,
+                prompt_language: None,
+            });
         }
     }
     Err(Error::UnsupportedLanguage(language.into()))
+}
+
+pub(crate) fn model_for_language(language: Option<&str>) -> Result<&'static ModelSpec, Error> {
+    route_language(language, crate::cohere_v2::has_usable_gpu_for_2b()).map(|route| route.model)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeBackend {
+    Cpu,
+    Vulkan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +187,19 @@ impl Default for PiecePolicy {
         }
     }
 }
+impl PiecePolicy {
+    /// Cohere Transcribe 2 maximum single-chunk window is 35 s with a 5 s quiet split search.
+    #[must_use]
+    pub const fn cohere_v2() -> Self {
+        Self {
+            target_us: 32_500_000,
+            search_us: 2_500_000,
+            level_window_us: 10_000,
+            quiet_span_us: 300_000,
+            pause_revision: 1,
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
@@ -127,6 +207,7 @@ pub struct Identity {
     pub file_sha256: String,
     pub runtime_version: String,
     pub build_key: String,
+    pub compute_backend: ComputeBackend,
     pub lookahead: Option<u8>,
     pub threads: u8,
     pub feed_samples: usize,
@@ -139,22 +220,58 @@ impl Identity {
     pub fn english() -> Self {
         Self::for_model(&ENGLISH_MODEL)
     }
+    #[must_use]
+    pub fn default_recognizer() -> Self {
+        Self::for_model(default_model())
+    }
     pub(crate) fn for_model(model: &ModelSpec) -> Self {
-        Self {
-            model_id: model.id.into(),
-            file_sha256: model.files[0].sha256.into(),
-            runtime_version: crate::nemo::runtime_version(),
-            build_key: crate::nemo::BUILD_KEY.into(),
-            lookahead: model.streaming.then_some(13),
-            threads: crate::nemo::CPU_THREADS,
-            feed_samples: FEED_SAMPLES,
-            punctuation: crate::nemo::Options::default().punctuation,
-            verbatim: crate::nemo::Options::default().verbatim,
-            piece_policy: PiecePolicy::default(),
+        let compute_backend = match model.engine {
+            Engine::Nemo => ComputeBackend::Cpu,
+            Engine::CohereV2 => {
+                if crate::cohere_v2::gpu_info().available {
+                    ComputeBackend::Vulkan
+                } else {
+                    ComputeBackend::Cpu
+                }
+            }
+        };
+        Self::for_model_with_backend(model, compute_backend)
+    }
+    pub(crate) fn for_model_with_backend(
+        model: &ModelSpec,
+        compute_backend: ComputeBackend,
+    ) -> Self {
+        match model.engine {
+            Engine::Nemo => Self {
+                model_id: model.id.into(),
+                file_sha256: model.files[0].sha256.into(),
+                runtime_version: crate::nemo::runtime_version(),
+                build_key: crate::nemo::BUILD_KEY.into(),
+                compute_backend: ComputeBackend::Cpu,
+                lookahead: model.streaming.then_some(13),
+                threads: crate::nemo::CPU_THREADS,
+                feed_samples: FEED_SAMPLES,
+                punctuation: crate::nemo::Options::default().punctuation,
+                verbatim: crate::nemo::Options::default().verbatim,
+                piece_policy: PiecePolicy::default(),
+            },
+            Engine::CohereV2 => Self {
+                model_id: model.id.into(),
+                file_sha256: model.files[0].sha256.into(),
+                runtime_version: crate::cohere_v2::runtime_version(),
+                build_key: crate::cohere_v2::BUILD_KEY.into(),
+                compute_backend,
+                lookahead: None,
+                threads: crate::cohere_v2::CPU_THREADS,
+                feed_samples: FEED_SAMPLES,
+                punctuation: true,
+                verbatim: true,
+                piece_policy: PiecePolicy::cohere_v2(),
+            },
         }
     }
-    fn model(&self) -> Result<&'static ModelSpec, Error> {
-        for model in [&ENGLISH_MODEL, &PARAKEET_MODEL] {
+    pub(crate) fn model(&self) -> Result<&'static ModelSpec, Error> {
+        for model in model::ALL_MODELS {
             if self.model_id == model.id && self.file_sha256 == model.files[0].sha256 {
                 return Ok(model);
             }
@@ -167,7 +284,17 @@ impl Identity {
                 "feed size must be positive and within the native step bound",
             ));
         }
-        self.piece_policy.buffer_samples().map(|_| ())
+        let samples = self.piece_policy.buffer_samples()?;
+        if self
+            .model()
+            .is_ok_and(|spec| spec.engine == Engine::CohereV2)
+            && samples > 35 * SAMPLE_RATE as usize
+        {
+            return Err(Error::InvalidPolicy(
+                "Cohere Transcribe 2 piece window must not exceed 35 seconds",
+            ));
+        }
+        Ok(())
     }
     #[must_use]
     /// # Panics
@@ -181,13 +308,14 @@ impl Identity {
     }
 }
 
-/// Approximate decoder alignment, never measured speech boundaries. RNN-T uses
-/// first/last lexical-token emission frames (one 80 ms frame for a single token);
-/// TDT uses predicted token skips. Neither establishes acoustic word ends.
-/// Measured sound, not these intervals, determines safe cut edges.
+/// Provenance of recognizer word intervals. Measured sound, not neural word
+/// intervals alone, still governs safe dialogue cut edges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimingSource {
+    /// Approximate RNN-T/TDT decoder token emission frames (Nemotron / Parakeet).
     DecoderTokenEstimates,
+    /// Dedicated 10 ms CTC + dilated-convolution word boundary alignment head (Cohere Transcribe 2).
+    WordBoundaryAlignment,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -237,12 +365,24 @@ pub trait Session {
 pub trait Recognizer {
     fn identity(&self) -> &Identity;
     fn supports_streaming(&self) -> bool;
+    fn timing_source(&self) -> TimingSource {
+        TimingSource::DecoderTokenEstimates
+    }
     /// The session borrows its loaded model, which must outlive the native stream.
     fn session(
         &mut self,
         origin_us: u64,
         cancel: ExportCancellation,
     ) -> Result<Box<dyn Session + '_>, Error>;
+    /// Start a session with an optional normalized language hint (or `None` for auto-detect).
+    fn session_with_language(
+        &mut self,
+        origin_us: u64,
+        cancel: ExportCancellation,
+        _language: Option<&str>,
+    ) -> Result<Box<dyn Session + '_>, Error> {
+        self.session(origin_us, cancel)
+    }
 }
 
 // Backends report times relative to the last commit window. Negative offsets
@@ -555,14 +695,19 @@ fn checked_session<S>(
     open()
 }
 
+enum NativeEngine {
+    Nemo(crate::nemo::Recognizer),
+    CohereV2(crate::cohere_v2::Recognizer),
+}
+
 pub struct BuiltinRecognizer {
-    native: crate::nemo::Recognizer,
+    native: NativeEngine,
     identity: Identity,
     verified: model::VerifiedFile,
 }
 impl BuiltinRecognizer {
     pub fn load(path: &Path, receipts: &Path, cancel: &ExportCancellation) -> Result<Self, Error> {
-        Self::load_for_language(path, receipts, cancel, None)
+        Self::load_model(path, receipts, cancel, &ENGLISH_MODEL, ComputeBackend::Cpu)
     }
     pub fn load_for_language(
         path: &Path,
@@ -578,11 +723,26 @@ impl BuiltinRecognizer {
             None,
         )
     }
+    pub fn load_model(
+        path: &Path,
+        receipts: &Path,
+        cancel: &ExportCancellation,
+        model: &'static ModelSpec,
+        backend: ComputeBackend,
+    ) -> Result<Self, Error> {
+        Self::load_identity(
+            path,
+            receipts,
+            cancel,
+            Identity::for_model_with_backend(model, backend),
+            None,
+        )
+    }
     fn load_identity(
         path: &Path,
         receipts: &Path,
         cancel: &ExportCancellation,
-        identity: Identity,
+        mut identity: Identity,
         data_root: Option<&Path>,
     ) -> Result<Self, Error> {
         identity.validate()?;
@@ -591,11 +751,35 @@ impl BuiltinRecognizer {
             Some(root) => model::verify_at(root, &spec.files[0], path, receipts, cancel)?,
             None => model::verify(&spec.files[0], path, receipts, cancel)?,
         };
-        let native = crate::nemo::Recognizer::load_config(
-            verified.path(),
-            identity.threads,
-            identity.lookahead,
-        )?;
+        let native = match spec.engine {
+            Engine::Nemo => NativeEngine::Nemo(crate::nemo::Recognizer::load_config(
+                verified.path(),
+                identity.threads,
+                identity.lookahead,
+            )?),
+            Engine::CohereV2 => {
+                let want_gpu = matches!(identity.compute_backend, ComputeBackend::Vulkan);
+                let loaded = match crate::cohere_v2::Recognizer::load_config(
+                    verified.path(),
+                    identity.threads,
+                    want_gpu,
+                ) {
+                    Ok(rec) => rec,
+                    Err(_) if want_gpu => crate::cohere_v2::Recognizer::load_config(
+                        verified.path(),
+                        identity.threads,
+                        false,
+                    )?,
+                    Err(error) => return Err(error.into()),
+                };
+                identity.compute_backend = if loaded.is_using_gpu() {
+                    ComputeBackend::Vulkan
+                } else {
+                    ComputeBackend::Cpu
+                };
+                NativeEngine::CohereV2(loaded)
+            }
+        };
         verified.check()?;
         Ok(Self {
             native,
@@ -609,35 +793,108 @@ impl Recognizer for BuiltinRecognizer {
         &self.identity
     }
     fn supports_streaming(&self) -> bool {
-        self.identity.lookahead.is_some()
+        matches!(self.native, NativeEngine::Nemo(_)) && self.identity.lookahead.is_some()
+    }
+    fn timing_source(&self) -> TimingSource {
+        match self.native {
+            NativeEngine::Nemo(_) => TimingSource::DecoderTokenEstimates,
+            NativeEngine::CohereV2(_) => TimingSource::WordBoundaryAlignment,
+        }
     }
     fn session(
         &mut self,
         origin_us: u64,
         cancel: ExportCancellation,
     ) -> Result<Box<dyn Session + '_>, Error> {
+        self.session_with_language(origin_us, cancel, None)
+    }
+    fn session_with_language(
+        &mut self,
+        origin_us: u64,
+        cancel: ExportCancellation,
+        language: Option<&str>,
+    ) -> Result<Box<dyn Session + '_>, Error> {
         cancelled(&cancel)?;
         self.identity.validate()?;
         let feed_samples = self.identity.feed_samples;
         let policy = self.identity.piece_policy;
         let streaming = self.supports_streaming();
-        checked_session(&self.verified, || {
-            if streaming {
-                let backend = NativeBackend::open(&self.identity, |options| {
-                    self.native.stream(options).map_err(Into::into)
-                })?;
-                Ok(
-                    Box::new(Driver::new(backend, origin_us, cancel, feed_samples))
-                        as Box<dyn Session + '_>,
-                )
-            } else {
-                let native = &mut self.native;
-                let options = crate::nemo::Options {
-                    punctuation: self.identity.punctuation,
-                    verbatim: self.identity.verbatim,
-                };
+        let verbatim = self.identity.verbatim;
+        let options = crate::nemo::Options {
+            punctuation: self.identity.punctuation,
+            verbatim,
+        };
+        let prompt_language = match &self.native {
+            NativeEngine::CohereV2(_) => {
+                let route = route_language(language, true)?;
+                if route.model.engine != Engine::CohereV2 {
+                    return Err(Error::UnsupportedLanguage(
+                        language.unwrap_or("").to_owned(),
+                    ));
+                }
+                route.prompt_language
+            }
+            NativeEngine::Nemo(_) => None,
+        };
+        let verified = &self.verified;
+        let identity = &self.identity;
+        let native = &mut self.native;
+        checked_session(verified, || match native {
+            NativeEngine::Nemo(native) => {
+                if streaming {
+                    let backend = NativeBackend::open(identity, |opts| {
+                        native.stream(opts).map_err(Into::into)
+                    })?;
+                    Ok(
+                        Box::new(Driver::new(backend, origin_us, cancel, feed_samples))
+                            as Box<dyn Session + '_>,
+                    )
+                } else {
+                    let backend = offline::Offline::new(
+                        move |samples| {
+                            let raw = native.recognize(samples, options)?;
+                            Ok(Frame {
+                                final_result: raw.final_result,
+                                text: raw.text,
+                                words: raw
+                                    .words
+                                    .into_iter()
+                                    .map(|word| WindowWord {
+                                        text: word.text,
+                                        start_us: word.start_us,
+                                        end_us: word.end_us,
+                                    })
+                                    .collect(),
+                                processed_us: raw.audio_processed_us,
+                            })
+                        },
+                        &policy,
+                    )?;
+                    Ok(
+                        Box::new(Driver::new(backend, origin_us, cancel, feed_samples))
+                            as Box<dyn Session + '_>,
+                    )
+                }
+            }
+            NativeEngine::CohereV2(native) => {
                 let backend = offline::Offline::new(
-                    move |samples| native.recognize(samples, options).map_err(Into::into),
+                    move |samples| {
+                        let raw = native.recognize(samples, prompt_language, verbatim)?;
+                        Ok(Frame {
+                            final_result: true,
+                            text: raw.text,
+                            words: raw
+                                .words
+                                .into_iter()
+                                .map(|word| WindowWord {
+                                    text: word.text,
+                                    start_us: word.start_us,
+                                    end_us: word.end_us,
+                                })
+                                .collect(),
+                            processed_us: raw.audio_processed_us,
+                        })
+                    },
                     &policy,
                 )?;
                 Ok(

@@ -192,7 +192,11 @@ fn c5_fix2_compile_probe(
             .arg("--extern")
             .arg(format!("{library}={}", path.display()));
     }
-    for variable in ["FFMPEG_DIR", "KINEWRIGHT_NEMO_DIR"] {
+    for variable in [
+        "FFMPEG_DIR",
+        "KINEWRIGHT_NEMO_DIR",
+        "KINEWRIGHT_COHERE_V2_DIR",
+    ] {
         if let Some(root) = std::env::var_os(variable) {
             command.arg("-L").arg(format!(
                 "native={}",

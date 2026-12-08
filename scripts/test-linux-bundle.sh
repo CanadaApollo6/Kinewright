@@ -52,7 +52,7 @@ scratch_parent="$(cd -- "${scratch_parent:-$(dirname -- "$bundle_dir")}" && pwd 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
 shopt -s nullglob
-for library in libavcodec.so libavformat.so libavutil.so libswresample.so libswscale.so libnemo_speech_asr.so libnemo_speech_asr_c.so; do
+for library in libavcodec.so libavformat.so libavutil.so libswresample.so libswscale.so libnemo_speech_asr.so libnemo_speech_asr_c.so libcohere_v2_c.so; do
     matches=("$bundle_dir/lib/$library"*)
     if [[ "${#matches[@]}" -eq 0 ]]; then
         echo "Bundle is missing required library: $library" >&2

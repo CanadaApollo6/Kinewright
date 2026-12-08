@@ -13,11 +13,11 @@ pub fn copy_pinned_english_model(
     source: &Path,
     data: &Path,
 ) -> Result<(), kinewright_core::MediaError> {
-    use crate::recognizer::{ENGLISH_MODEL, model};
+    use crate::recognizer::{default_model, model};
+    let spec_model = default_model();
     let data = crate::data_dir::ensure_root(data)?;
-    let root =
-        crate::data_dir::ensure_directory(&data, &Path::new("models").join(ENGLISH_MODEL.id))?;
-    for spec in ENGLISH_MODEL.files {
+    let root = crate::data_dir::ensure_directory(&data, &Path::new("models").join(spec_model.id))?;
+    for spec in spec_model.files {
         let verified = model::verify(
             spec,
             &source.join(spec.name),

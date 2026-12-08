@@ -23,7 +23,8 @@ $requiredDllPatterns = @(
     'swresample-*.dll',
     'swscale-*.dll',
     'nemo_speech_asr.dll',
-    'nemo_speech_asr_c.dll'
+    'nemo_speech_asr_c.dll',
+    'cohere_v2_c.dll'
 )
 foreach ($pattern in $requiredDllPatterns) {
     if (-not (Get-ChildItem -LiteralPath $BundleDir -File -Filter $pattern)) {

@@ -273,12 +273,18 @@ pub(crate) fn interrupted_recognition(cancel: &ExportCancellation) -> Result<Rec
     result
 }
 
-pub(crate) fn identity_mutations() -> [fn(&mut Identity); 14] {
+pub(crate) fn identity_mutations() -> [fn(&mut Identity); 15] {
     [
         |v| v.model_id.push('x'),
         |v| v.file_sha256.push('x'),
         |v| v.runtime_version.push('x'),
         |v| v.build_key.push('x'),
+        |v| {
+            v.compute_backend = match v.compute_backend {
+                ComputeBackend::Cpu => ComputeBackend::Vulkan,
+                ComputeBackend::Vulkan => ComputeBackend::Cpu,
+            };
+        },
         |v| v.lookahead = Some(12),
         |v| v.threads = if v.threads == 1 { 2 } else { 1 },
         |v| v.feed_samples -= 1,
@@ -606,34 +612,66 @@ fn dq1_cancel_during_a_backend_call_discards_the_result() {
 }
 
 #[test]
-fn dq1_language_rule_has_no_detection_and_selects_the_pinned_identity() {
-    for language in [
-        None,
-        Some(""),
-        Some(" en "),
-        Some("EN-us"),
-        Some("en_GB"),
-        Some("English"),
-        Some("eng"),
-        Some("ENG-us"),
-        Some("English_GB"),
-    ] {
-        let model = model_for_language(language).unwrap();
-        assert_eq!(model.id, ENGLISH_MODEL.id);
-        assert_eq!(Identity::for_model(model).lookahead, Some(13));
+fn dq1_language_rule_routes_cohere_and_parakeet_and_selects_the_pinned_identity() {
+    for (has_gpu, expected_cohere) in [(true, &COHERE_2B_MODEL), (false, &COHERE_NANO_MODEL)] {
+        for language in [None, Some(""), Some("   ")] {
+            let route = route_language(language, has_gpu).unwrap();
+            assert_eq!(route.model.id, expected_cohere.id);
+            assert_eq!(route.prompt_language, None);
+        }
+        for language in [
+            Some(" en "),
+            Some("EN-us"),
+            Some("en_GB"),
+            Some("English"),
+            Some("eng"),
+            Some("ENG-us"),
+            Some("English_GB"),
+        ] {
+            let route = route_language(language, has_gpu).unwrap();
+            assert_eq!(route.model.id, expected_cohere.id);
+            assert_eq!(route.prompt_language, Some("en"));
+        }
+        for &code in COHERE_2B_MODEL.languages {
+            let route = route_language(Some(code), has_gpu).unwrap();
+            assert_eq!(route.model.id, expected_cohere.id);
+            assert_eq!(route.prompt_language, Some(code));
+            let identity = Identity::for_model(route.model);
+            assert_eq!(identity.lookahead, None);
+            assert_eq!(identity.piece_policy, PiecePolicy::cohere_v2());
+        }
+        // Parakeet handles the 15 extra European languages Cohere 2 does not cover.
+        let parakeet_only: Vec<&str> = PARAKEET_MODEL
+            .languages
+            .iter()
+            .copied()
+            .filter(|code| !COHERE_2B_MODEL.languages.contains(code))
+            .collect();
+        assert_eq!(parakeet_only.len(), 16);
+        for code in parakeet_only {
+            let route = route_language(Some(code), has_gpu).unwrap();
+            assert_eq!(route.model.id, PARAKEET_MODEL.id);
+            assert_eq!(route.prompt_language, None);
+            let identity = Identity::for_model(route.model);
+            assert_eq!(identity.lookahead, None);
+            assert_eq!(identity.compute_backend, ComputeBackend::Cpu);
+            assert_ne!(
+                identity.cache_key(),
+                Identity::for_model(expected_cohere).cache_key()
+            );
+        }
     }
-    for language in PARAKEET_MODEL
-        .languages
-        .iter()
-        .copied()
-        .filter(|code| *code != "en")
-    {
-        let model = model_for_language(Some(language)).unwrap();
-        assert_eq!(model.id, PARAKEET_MODEL.id);
-        let identity = Identity::for_model(model);
-        assert_eq!(identity.lookahead, None);
-        assert_ne!(identity.cache_key(), Identity::english().cache_key());
-    }
+    assert_eq!(Identity::for_model(&ENGLISH_MODEL).lookahead, Some(13));
+    assert_eq!(COHERE_2B_MODEL.languages.len(), 14);
+    assert_eq!(COHERE_NANO_MODEL.languages.len(), 14);
+}
+
+#[test]
+fn cohere_v2_identity_rejects_piece_policy_above_35_seconds() {
+    let mut identity = Identity::for_model_with_backend(&COHERE_NANO_MODEL, ComputeBackend::Cpu);
+    identity.validate().unwrap();
+    identity.piece_policy = PiecePolicy::default();
+    assert!(matches!(identity.validate(), Err(Error::InvalidPolicy(_))));
 }
 
 #[test]
@@ -642,15 +680,15 @@ fn dq1_offline_session_defers_inference_and_keeps_one_source_clock() {
     let native = |samples: &[f32]| {
         calls.set(calls.get() + 1);
         assert_eq!(samples.len(), 1600);
-        Ok(crate::nemo::Frame {
+        Ok(Frame {
             final_result: true,
             text: "Word.".into(),
-            words: vec![crate::nemo::Word {
+            words: vec![WindowWord {
                 text: "Word.".into(),
                 start_us: 10_000,
                 end_us: 90_000,
             }],
-            audio_processed_us: 100_000,
+            processed_us: 100_000,
         })
     };
     let backend = offline::Offline::new(native, &PiecePolicy::default()).unwrap();
@@ -717,7 +755,7 @@ fn dq1_offline_piece_storage_is_bounded_by_the_policy() {
         ..PiecePolicy::default()
     };
     let mut backend = offline::Offline::new(
-        |_| -> Result<crate::nemo::Frame, Error> { panic!("no inference before commit") },
+        |_| -> Result<Frame, Error> { panic!("no inference before commit") },
         &policy,
     )
     .unwrap();
@@ -751,15 +789,15 @@ fn dq1_offline_trailing_silence_fractional_sample_and_empty_finish() {
     let native = |samples: &[f32]| {
         calls.set(calls.get() + 1);
         assert_eq!(samples.len(), 1601);
-        Ok(crate::nemo::Frame {
+        Ok(Frame {
             final_result: true,
             text: "word".into(),
-            words: vec![crate::nemo::Word {
+            words: vec![WindowWord {
                 text: "word".into(),
                 start_us: 1000,
                 end_us: 2000,
             }],
-            audio_processed_us: 2000,
+            processed_us: 2000,
         })
     };
     let mut s = Driver::new(
@@ -831,11 +869,11 @@ fn dq1_offline_driver_preserves_every_audio_sample() {
                 }
                 *consumed += samples.len();
                 lengths.push(samples.len());
-                Ok(crate::nemo::Frame {
+                Ok(Frame {
                     final_result: true,
                     text: String::new(),
                     words: vec![],
-                    audio_processed_us: 0,
+                    processed_us: 0,
                 })
             };
             Ok(Box::new(Driver::new(
@@ -878,8 +916,8 @@ fn dq1_offline_driver_preserves_every_audio_sample() {
 #[test]
 fn dq1_unsupported_language_is_typed_and_never_guessed() {
     for code in [
-        "zh", "ja", "ko", "auto", "engg", "French", "en.US", "en/US", "en US", "en–US", "fr:FR",
-        "en-", "-en",
+        "hi", "sw", "th", "he", "auto", "engg", "French", "en.US", "en/US", "en US", "en–US",
+        "fr:FR", "en-", "-en",
     ] {
         let error = model_for_language(Some(code)).unwrap_err();
         assert!(
@@ -897,10 +935,21 @@ fn dq1_unsupported_language_is_typed_and_never_guessed() {
             Err(Error::UnsupportedLanguage(_))
         ));
     }
-    for code in ["FR-fr", "de_DE", "uK-UA", "es-419"] {
+    let expected_cohere = default_model().id;
+    for code in [
+        "FR-fr", "de_DE", "es-419", "zh-CN", "ja_JP", "ar-EG", "ko-KR", "vi-VN",
+    ] {
         assert_eq!(
             model_for_language(Some(code)).unwrap().id,
-            PARAKEET_MODEL.id
+            expected_cohere,
+            "Cohere 2 handles {code}"
+        );
+    }
+    for code in ["uK-UA", "ru_RU", "sv-SE", "fi_FI", "cs-CZ"] {
+        assert_eq!(
+            model_for_language(Some(code)).unwrap().id,
+            PARAKEET_MODEL.id,
+            "Parakeet handles {code}"
         );
     }
     assert_eq!(PARAKEET_MODEL.languages.len(), 25);

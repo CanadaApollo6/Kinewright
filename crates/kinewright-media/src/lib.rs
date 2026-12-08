@@ -11,6 +11,7 @@ mod compositor;
 mod conversion;
 mod display;
 pub use display::{DisplayConfig, DisplayFrame, DisplaySession, DisplayStatus, DisplayTiming};
+pub mod cohere_v2;
 mod decode;
 mod derived;
 mod derived_cache;

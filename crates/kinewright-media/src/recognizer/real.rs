@@ -42,13 +42,24 @@ impl Recognizer for Measured<'_> {
     fn supports_streaming(&self) -> bool {
         self.model.supports_streaming()
     }
+    fn timing_source(&self) -> TimingSource {
+        self.model.timing_source()
+    }
     fn session(
         &mut self,
         origin: u64,
         cancel: ExportCancellation,
     ) -> Result<Box<dyn Session + '_>, Error> {
+        self.session_with_language(origin, cancel, None)
+    }
+    fn session_with_language(
+        &mut self,
+        origin: u64,
+        cancel: ExportCancellation,
+        language: Option<&str>,
+    ) -> Result<Box<dyn Session + '_>, Error> {
         Ok(Box::new(MeasuredSession {
-            inner: self.model.session(origin, cancel)?,
+            inner: self.model.session_with_language(origin, cancel, language)?,
             stats: self.stats,
         }))
     }
@@ -324,7 +335,7 @@ fn dq1_real_parakeet_ami_short_keeps_um_and_known_words() {
         &parakeet_model_path(),
         receipts.root(),
         &ExportCancellation::default(),
-        Some("fr"),
+        Some("ru"),
     )
     .unwrap();
     assert!(!model.supports_streaming());
@@ -444,7 +455,7 @@ fn parakeet_measurement(seconds: u64, label: &str) {
         &parakeet_model_path(),
         receipts.root(),
         &ExportCancellation::default(),
-        Some("de"),
+        Some("ru"),
     )
     .unwrap();
     let load = stats.start.elapsed();
@@ -530,4 +541,229 @@ fn dq1_real_parakeet_ami8_measurements() {
 #[ignore = "on-demand: pinned Parakeet model and KINEWRIGHT_ASR_AMI30; memory measurement"]
 fn dq1_real_parakeet_ami30_bounded_memory() {
     parakeet_measurement(1800, "AMI30");
+}
+
+fn cohere_model_path(env_var: &str, model: &'static ModelSpec) -> PathBuf {
+    PathBuf::from(std::env::var_os(env_var).unwrap_or_else(|| {
+        panic!(
+            "set {env_var} to the directory holding {}",
+            model.files[0].name
+        )
+    }))
+    .join(model.files[0].name)
+}
+
+fn assert_cohere_short(result: &Recognition) {
+    let words = result
+        .words
+        .iter()
+        .map(|word| kinewright_core::normalize_transcript_word(&word.text))
+        .collect::<Vec<_>>();
+    for expected in ["okay", "so", "designing", "new", "remote", "control", "um"] {
+        assert!(
+            words.iter().any(|word| word == expected),
+            "missing {expected}: {words:?}"
+        );
+    }
+    for (text, expected) in [("remote", 4_320_000_u64), ("um", 5_760_000)] {
+        assert!(
+            result.words.iter().any(
+                |word| kinewright_core::normalize_transcript_word(&word.text) == text
+                    && word.start_us.abs_diff(expected) <= 800_000
+            ),
+            "{text}: {:?}",
+            result.words
+        );
+    }
+    assert_eq!(result.timing_source, TimingSource::WordBoundaryAlignment);
+    assert!(
+        result
+            .words
+            .iter()
+            .all(|word| word.start_us < word.end_us && word.end_us <= 12_000_000)
+    );
+    assert!(
+        result
+            .words
+            .windows(2)
+            .all(|w| w[0].start_us <= w[1].start_us && w[0].end_us <= w[1].end_us)
+    );
+}
+
+#[test]
+#[ignore = "on-demand: pinned Cohere Transcribe 2 Nano model; set KINEWRIGHT_COHERE_NANO_MODEL_DIR"]
+fn cohere_real_nano_cpu_ami_short_keeps_um_and_word_boundaries() {
+    let receipts = TempDirectory::new("cohere-nano-cpu-short");
+    let mut stats = Stats::new();
+    let mut model = BuiltinRecognizer::load_model(
+        &cohere_model_path("KINEWRIGHT_COHERE_NANO_MODEL_DIR", &COHERE_NANO_MODEL),
+        receipts.root(),
+        &ExportCancellation::default(),
+        &COHERE_NANO_MODEL,
+        ComputeBackend::Cpu,
+    )
+    .unwrap();
+    assert!(!model.supports_streaming());
+    assert_eq!(model.identity().model_id, COHERE_NANO_MODEL.id);
+    assert_eq!(model.identity().compute_backend, ComputeBackend::Cpu);
+    assert_eq!(model.timing_source(), TimingSource::WordBoundaryAlignment);
+    let result = recognize(
+        &mut Measured {
+            model: &mut model,
+            stats: &mut stats,
+        },
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ami-es2002a-90-102.wav"),
+        12,
+        true,
+    )
+    .unwrap();
+    assert_cohere_short(&result);
+    println!(
+        "COHERE_NANO_CPU_SHORT words={} elapsed={:?} longest_step={:?} words_sample={:?}",
+        result.words.len(),
+        stats.start.elapsed(),
+        stats.longest_step,
+        &result.words[..result.words.len().min(8)]
+    );
+    drop(model);
+    #[cfg(target_os = "linux")]
+    assert!(
+        !std::fs::read_to_string("/proc/self/maps")
+            .unwrap()
+            .contains(COHERE_NANO_MODEL.files[0].name),
+        "no weights mapped after Cohere Nano drop"
+    );
+}
+
+#[test]
+#[ignore = "on-demand: pinned Cohere Transcribe 2 (2B) model and Vulkan GPU; set KINEWRIGHT_COHERE_2B_MODEL_DIR"]
+fn cohere_real_2b_vulkan_ami_short_keeps_um_and_word_boundaries() {
+    let gpu = crate::cohere_v2::gpu_info();
+    assert!(
+        crate::cohere_v2::gpu_supports_2b(gpu),
+        "expected usable Vulkan GPU for 2B test, got {gpu:?}"
+    );
+    let receipts = TempDirectory::new("cohere-2b-vk-short");
+    let mut stats = Stats::new();
+    let mut model = BuiltinRecognizer::load_model(
+        &cohere_model_path("KINEWRIGHT_COHERE_2B_MODEL_DIR", &COHERE_2B_MODEL),
+        receipts.root(),
+        &ExportCancellation::default(),
+        &COHERE_2B_MODEL,
+        ComputeBackend::Vulkan,
+    )
+    .unwrap();
+    assert!(!model.supports_streaming());
+    assert_eq!(model.identity().model_id, COHERE_2B_MODEL.id);
+    assert_eq!(model.identity().compute_backend, ComputeBackend::Vulkan);
+    assert_eq!(model.timing_source(), TimingSource::WordBoundaryAlignment);
+    let result = recognize(
+        &mut Measured {
+            model: &mut model,
+            stats: &mut stats,
+        },
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ami-es2002a-90-102.wav"),
+        12,
+        true,
+    )
+    .unwrap();
+    assert_cohere_short(&result);
+    println!(
+        "COHERE_2B_VULKAN_SHORT gpu={} words={} elapsed={:?} longest_step={:?} words_sample={:?}",
+        gpu.name,
+        result.words.len(),
+        stats.start.elapsed(),
+        stats.longest_step,
+        &result.words[..result.words.len().min(8)]
+    );
+    drop(model);
+    #[cfg(target_os = "linux")]
+    assert!(
+        !std::fs::read_to_string("/proc/self/maps")
+            .unwrap()
+            .contains(COHERE_2B_MODEL.files[0].name),
+        "no weights mapped after Cohere 2B drop"
+    );
+}
+
+#[test]
+#[ignore = "on-demand: pinned Cohere Transcribe 2 Nano model; set KINEWRIGHT_COHERE_NANO_MODEL_DIR"]
+fn cohere_real_nano_ami_short_repeated_crosses_commit() {
+    crate::initialize_ffmpeg().unwrap();
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ami-es2002a-90-102.wav");
+    let mut decoder =
+        crate::audio::AudioDecoder::open(&path, SAMPLE_RATE, 1, 0, 12 * u64::from(SAMPLE_RATE))
+            .unwrap();
+    let mut clip = Vec::new();
+    while let Some(chunk) = decoder.next_chunk().unwrap() {
+        clip.extend(chunk);
+    }
+    assert_eq!(clip.len(), 12 * 16_000);
+    let receipts = TempDirectory::new("cohere-nano-ci-commit");
+    let mut stats = Stats::new();
+    let mut model = BuiltinRecognizer::load_model(
+        &cohere_model_path("KINEWRIGHT_COHERE_NANO_MODEL_DIR", &COHERE_NANO_MODEL),
+        receipts.root(),
+        &ExportCancellation::default(),
+        &COHERE_NANO_MODEL,
+        ComputeBackend::Cpu,
+    )
+    .unwrap();
+    let mut repeats = 0;
+    let mut cursor = 0;
+    let result = queue::drive_with_language(
+        &mut Measured {
+            model: &mut model,
+            stats: &mut stats,
+        },
+        &ExportCancellation::default(),
+        Some("en"),
+        |window| {
+            if repeats == 4 {
+                return Ok(false);
+            }
+            let end = (cursor + FEED_SAMPLES).min(clip.len());
+            window.extend_from_slice(&clip[cursor..end]);
+            cursor = end;
+            if cursor == clip.len() {
+                cursor = 0;
+                repeats += 1;
+            }
+            Ok(true)
+        },
+        |_| {},
+        true,
+    )
+    .unwrap();
+    assert!(!stats.cuts.is_empty(), "COHERE_REQUESTED_COMMIT");
+    assert!(stats.cuts[0] <= 35_000_000, "cut respects 35 s window");
+    assert!(stats.committed_updates > stats.cuts.len());
+    assert!(stats.progress.windows(2).all(|p| p[1] >= p[0]));
+    assert_eq!(stats.progress.last().copied(), Some(48_000_000));
+    assert_eq!(result.timing_source, TimingSource::WordBoundaryAlignment);
+    assert!(
+        result
+            .words
+            .windows(2)
+            .all(|w| w[0].start_us <= w[1].start_us && w[0].end_us <= w[1].end_us)
+    );
+    assert!(
+        result
+            .words
+            .iter()
+            .all(|w| w.start_us < w.end_us && w.end_us <= 48_000_000)
+    );
+    assert!(
+        result.words.iter().any(|w| w.start_us > 35_000_000),
+        "COHERE_WORDS_AFTER_35S_COMMIT"
+    );
+    println!(
+        "COHERE_NANO_COMMITS cuts={:?} finals={} words={} elapsed={:?} longest_step={:?}",
+        stats.cuts,
+        stats.committed_updates,
+        result.words.len(),
+        stats.start.elapsed(),
+        stats.longest_step
+    );
 }

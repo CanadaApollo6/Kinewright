@@ -1,0 +1,6 @@
+{
+    global:
+        kinewright_cohere_v2_*;
+    local:
+        *;
+};

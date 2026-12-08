@@ -9,7 +9,7 @@ pub(super) struct Offline<F> {
     pending: bool,
     closed: bool,
 }
-impl<F: FnMut(&[f32]) -> Result<crate::nemo::Frame, Error>> Offline<F> {
+impl<F: FnMut(&[f32]) -> Result<Frame, Error>> Offline<F> {
     pub(super) fn new(recognize: F, policy: &PiecePolicy) -> Result<Self, Error> {
         Ok(Self {
             recognize,
@@ -20,7 +20,7 @@ impl<F: FnMut(&[f32]) -> Result<crate::nemo::Frame, Error>> Offline<F> {
         })
     }
 }
-impl<F: FnMut(&[f32]) -> Result<crate::nemo::Frame, Error>> Backend for Offline<F> {
+impl<F: FnMut(&[f32]) -> Result<Frame, Error>> Backend for Offline<F> {
     fn feed(&mut self, samples: &[f32]) -> Result<(), Error> {
         if self.closed || self.pending {
             return Err(Error::SessionOrder(
@@ -51,35 +51,22 @@ impl<F: FnMut(&[f32]) -> Result<crate::nemo::Frame, Error>> Backend for Offline<
         if !self.pending {
             return Ok(None);
         }
-        let raw = if self.samples.is_empty() {
-            crate::nemo::Frame {
+        let frame = if self.samples.is_empty() {
+            Frame {
                 final_result: true,
                 text: String::new(),
                 words: Vec::new(),
-                audio_processed_us: 0,
+                processed_us: 0,
             }
         } else {
             (self.recognize)(&self.samples)?
         };
-        if !raw.final_result {
+        if !frame.final_result {
             return Err(Error::SessionOrder("offline recognition omitted its final"));
         }
         self.samples.clear();
         self.pending = false;
-        Ok(Some(Frame {
-            final_result: true,
-            text: raw.text,
-            words: raw
-                .words
-                .into_iter()
-                .map(|word| super::WindowWord {
-                    text: word.text,
-                    start_us: word.start_us,
-                    end_us: word.end_us,
-                })
-                .collect(),
-            processed_us: raw.audio_processed_us,
-        }))
+        Ok(Some(frame))
     }
     fn close(&mut self) {
         self.closed = true;

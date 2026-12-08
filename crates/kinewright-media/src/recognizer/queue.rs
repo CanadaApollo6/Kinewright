@@ -2,7 +2,7 @@
 //! requests reuse the model; an empty queue releases it before waiting again.
 use super::{
     BuiltinRecognizer, Error, FEED_SAMPLES, Identity, Recognition, Recognizer, SAMPLE_RATE,
-    Session, TimingSource, Update, cancelled, pause, samples_us,
+    Session, Update, cancelled, pause, samples_us,
 };
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use kinewright_core::ExportCancellation;
@@ -13,7 +13,7 @@ use std::{
 
 // Taking the slot drops the previous model before a replacement is loaded.
 struct Models<C> {
-    value: Option<(&'static str, C)>,
+    value: Option<(&'static str, Identity, C)>,
 }
 impl<C> Models<C> {
     fn new() -> Self {
@@ -29,18 +29,20 @@ impl<C> Models<C> {
     where
         C: Recognizer,
     {
-        let next = match self.value.take() {
-            Some((previous_key, loaded))
-                if previous_key == key && loaded.identity() == identity && valid(&loaded) =>
+        let (requested, next) = match self.value.take() {
+            Some((previous_key, previous_requested, loaded))
+                if previous_key == key
+                    && (loaded.identity() == identity || &previous_requested == identity)
+                    && valid(&loaded) =>
             {
-                loaded
+                (previous_requested, loaded)
             }
             previous => {
                 drop(previous);
-                load()?
+                (identity.clone(), load()?)
             }
         };
-        Ok(&mut self.value.insert((key, next)).1)
+        Ok(&mut self.value.insert((key, requested, next)).2)
     }
 }
 
@@ -172,9 +174,21 @@ fn drain(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn drive(
     recognizer: &mut dyn Recognizer,
     cancel: &ExportCancellation,
+    audio: impl FnMut(&mut Vec<f32>) -> Result<bool, Error>,
+    progress: impl FnMut(u64),
+    commits: bool,
+) -> Result<Recognition, Error> {
+    drive_with_language(recognizer, cancel, None, audio, progress, commits)
+}
+
+pub(crate) fn drive_with_language(
+    recognizer: &mut dyn Recognizer,
+    cancel: &ExportCancellation,
+    language: Option<&str>,
     mut audio: impl FnMut(&mut Vec<f32>) -> Result<bool, Error>,
     mut progress: impl FnMut(u64),
     commits: bool,
@@ -182,8 +196,9 @@ pub(crate) fn drive(
     recognizer.identity().validate()?;
     let policy = recognizer.identity().piece_policy;
     let feed_samples = recognizer.identity().feed_samples;
+    let timing_source = recognizer.timing_source();
     let window_samples = policy.buffer_samples()?;
-    let mut session = recognizer.session(0, cancel.clone())?;
+    let mut session = recognizer.session_with_language(0, cancel.clone(), language)?;
     let mut words = Vec::new();
     let mut window = Vec::new();
     let mut eof = false;
@@ -218,7 +233,7 @@ pub(crate) fn drive(
     drain(session.as_mut(), &mut words, &mut progress)?;
     cancelled(cancel)?;
     Ok(Recognition {
-        timing_source: TimingSource::DecoderTokenEstimates,
+        timing_source,
         words,
     })
 }
@@ -235,6 +250,7 @@ pub(crate) fn file(
     fps: kinewright_core::Rational,
     cancel: ExportCancellation,
     identity: Identity,
+    language: Option<String>,
     profile: Option<crate::sound_profile::ProfileTarget>,
     source: Option<crate::owned_io::CertifiedSource>,
     progress: impl FnMut(u64) + Send + 'static,
@@ -253,6 +269,7 @@ pub(crate) fn file(
                 &path,
                 end,
                 &request_cancel,
+                language.as_deref(),
                 profile,
                 source.as_ref(),
                 progress,
@@ -261,11 +278,13 @@ pub(crate) fn file(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drive_file(
     recognizer: &mut dyn Recognizer,
     path: &Path,
     end: u64,
     cancel: &ExportCancellation,
+    language: Option<&str>,
     profile: Option<crate::sound_profile::ProfileTarget>,
     source: Option<&crate::owned_io::CertifiedSource>,
     progress: impl FnMut(u64),
@@ -282,9 +301,10 @@ fn drive_file(
         .as_ref()
         .map(|_| crate::sound_profile::Measurement::new());
     let mut remaining = end;
-    let recognition = drive(
+    let recognition = drive_with_language(
         recognizer,
         cancel,
+        language,
         |window| {
             let chunk = if let Some(measurement) = &mut measurement {
                 decoder.next_measured_chunk(measurement)?
@@ -319,6 +339,7 @@ pub(crate) fn samples(
     samples: Vec<f32>,
     cancel: ExportCancellation,
     identity: Identity,
+    language: Option<String>,
 ) -> Result<Recognized, Error> {
     let request_cancel = cancel.clone();
     queued(
@@ -330,9 +351,10 @@ pub(crate) fn samples(
         move |recognizer| {
             let mut chunks = samples.chunks(FEED_SAMPLES);
             // Voice notes are already bounded PCM; only the rolling pause window owns a copy.
-            drive(
+            drive_with_language(
                 recognizer,
                 &request_cancel,
+                language.as_deref(),
                 |window| {
                     if let Some(chunk) = chunks.next() {
                         window.extend_from_slice(chunk);
@@ -604,6 +626,52 @@ mod tests {
         assert!(loaded, "DQ1_CHANGED_IDENTITY_LOAD_CALLED");
     }
     #[test]
+    fn cohere_v2_queued_gpu_fallback_reuses_loaded_model_in_batch() {
+        let live = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut models = Models::new();
+        let requested = Identity::for_model_with_backend(
+            &super::super::COHERE_2B_MODEL,
+            super::super::ComputeBackend::Vulkan,
+        );
+        let fallback = Identity::for_model_with_backend(
+            &super::super::COHERE_2B_MODEL,
+            super::super::ComputeBackend::Cpu,
+        );
+        let first = models
+            .resolve(
+                super::super::COHERE_2B_MODEL.id,
+                &requested,
+                |_| true,
+                || Ok(TrackedModel::load(fallback.clone(), &live)),
+            )
+            .unwrap();
+        assert_eq!(first.identity(), &fallback);
+        let second = models
+            .resolve(
+                super::super::COHERE_2B_MODEL.id,
+                &requested,
+                |_| true,
+                || panic!("queued Vulkan request after CPU fallback should reuse loaded model"),
+            )
+            .unwrap();
+        assert_eq!(second.identity(), &fallback);
+        let mut changed = requested.clone();
+        changed.verbatim = false;
+        let mut reloaded = false;
+        models
+            .resolve(
+                super::super::COHERE_2B_MODEL.id,
+                &changed,
+                |_| true,
+                || {
+                    reloaded = true;
+                    Ok(TrackedModel::load(changed.clone(), &live))
+                },
+            )
+            .unwrap();
+        assert!(reloaded, "changed recipe field must still reload");
+    }
+    #[test]
     fn dq1_error_and_cancel_answer_their_requester_and_run_the_successor() {
         for cancelled in [false, true] {
             let (send, receive) = bounded::<Work<(), &'static str>>(1);
@@ -729,6 +797,7 @@ mod measurement_tests {
             source.path(),
             1600,
             &ExportCancellation::default(),
+            None,
             Some(target),
             None,
             |_| {},

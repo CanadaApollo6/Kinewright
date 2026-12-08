@@ -32,6 +32,7 @@ apt_packages=(
     libclang-dev
     libgtk-3-dev
     libvulkan-dev
+    glslc
     mesa-vulkan-drivers
     libx11-dev
     libxrandr-dev
@@ -104,6 +105,8 @@ elif command -v pacman >/dev/null 2>&1; then
         gtk3
         vulkan-headers
         vulkan-icd-loader
+        shaderc
+        spirv-headers
         vulkan-swrast
         libx11
         libxrandr

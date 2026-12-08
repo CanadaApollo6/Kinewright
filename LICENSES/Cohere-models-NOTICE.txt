@@ -1,0 +1,21 @@
+Cohere Transcribe 2 (2B)
+Developed by Cohere and Cohere Labs. Licensed under Apache License 2.0:
+https://www.apache.org/licenses/LICENSE-2.0
+
+Upstream checkpoint: https://huggingface.co/CohereLabs/cohere-transcribe-2.0
+GGUF quantization source: https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF
+Pinned revision: 2965d8452a2b9f951439f66bc287ec469a4118af
+File: cohere-transcribe-2-q8_0.gguf
+SHA-256: 4f9e7fa9b5af1f4f993d6984f2218ffa38502a8578dc821f99aecefbea561820
+Weights are downloaded separately on first use. Kinewright does not alter them.
+
+Cohere Transcribe 2 Nano (456M)
+Developed by Cohere and Cohere Labs. Licensed under Apache License 2.0:
+https://www.apache.org/licenses/LICENSE-2.0
+
+Upstream checkpoint: https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano
+GGUF quantization source: https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF
+Pinned revision: 9a191d6b52e9f34aeb69411cb801c0ec4931f857
+File: cohere-transcribe-2-nano-q8_0.gguf
+SHA-256: 190d17c4cc5eb57cea55d4b8dae41ec1c033c6f7e8a7bd1efcd526d0cc4e9037
+Weights are downloaded separately on first use. Kinewright does not alter them.

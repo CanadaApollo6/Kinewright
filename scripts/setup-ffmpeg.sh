@@ -74,6 +74,7 @@ export LD_LIBRARY_PATH="$ffmpeg_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 if [[ "$ffmpeg_with_nemo" -eq 1 ]]; then
     source "$script_dir/setup-nemo-speech.sh" || { return 1 2>/dev/null || exit 1; }
+    source "$script_dir/setup-cohere-v2.sh" || { return 1 2>/dev/null || exit 1; }
 fi
 
 # Native crates such as alsa-sys can publish /usr/lib as a global Cargo linker
@@ -91,7 +92,10 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
     {
         echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH"
         echo "FFMPEG_DIR=$FFMPEG_DIR"
-        if [[ "$ffmpeg_with_nemo" -eq 1 ]]; then echo "KINEWRIGHT_NEMO_DIR=$KINEWRIGHT_NEMO_DIR"; fi
+        if [[ "$ffmpeg_with_nemo" -eq 1 ]]; then
+            echo "KINEWRIGHT_NEMO_DIR=$KINEWRIGHT_NEMO_DIR"
+            echo "KINEWRIGHT_COHERE_V2_DIR=$KINEWRIGHT_COHERE_V2_DIR"
+        fi
         echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
         echo "RUSTFLAGS=$RUSTFLAGS"
         echo "PATH=$PATH"

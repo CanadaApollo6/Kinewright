@@ -22,9 +22,9 @@ use crate::{
     sha256::sha256_file,
 };
 
-// Version 7 records the audio stream each transcript was recognised from.
-const CACHE_VERSION: u32 = 7;
-use crate::recognizer::{self, ENGLISH_MODEL, Identity, Recognition};
+// Version 8 records Cohere Transcribe 2 compute backend and 10 ms word-boundary timing.
+const CACHE_VERSION: u32 = 8;
+use crate::recognizer::{self, Identity, Recognition, default_model};
 #[cfg(any(test, feature = "test-util"))]
 type InferenceGate = Arc<std::sync::Mutex<Option<(Sender<()>, crossbeam_channel::Receiver<()>)>>>;
 
@@ -163,7 +163,7 @@ impl TranscriptService {
             &self.requests
         };
         let recipe = Recipe {
-            identity: Identity::english(),
+            identity: Identity::default_recognizer(),
             language: None,
         };
         let admitted = if profile_only {
@@ -181,7 +181,7 @@ impl TranscriptService {
                     source: Some(source),
                     profile_only,
                     asset,
-                    model: &ENGLISH_MODEL,
+                    model: default_model(),
                     recipe,
                     cancellation,
                 },
@@ -395,7 +395,7 @@ impl TranscriptService {
                     return Ok(None);
                 }
                 Recipe {
-                    identity: Identity::english(),
+                    identity: Identity::default_recognizer(),
                     language: None,
                 }
             }
@@ -444,7 +444,7 @@ impl TranscriptService {
             TranscriptStatus::NotRequested
         ) {
             let recipe = Recipe {
-                identity: Identity::english(),
+                identity: Identity::default_recognizer(),
                 language: None,
             };
             if let Some(cancellation) = self.profiles.admit(&asset.path, &recipe) {
@@ -454,7 +454,7 @@ impl TranscriptService {
                         source: None,
                         profile_only: true,
                         asset,
-                        model: &ENGLISH_MODEL,
+                        model: default_model(),
                         recipe,
                         cancellation,
                     },
@@ -628,6 +628,7 @@ impl TranscriptWorker {
             asset.fps,
             cancellation.clone(),
             identity.clone(),
+            language.map(str::to_owned),
             profile_target,
             // Model work retains the certified descriptor until decoding finishes.
             job.source.clone(),
@@ -1049,7 +1050,7 @@ pub fn stored_source_transcript(
     frames: TimeCode,
 ) -> Result<Option<StoredSourceTranscript>, MediaError> {
     let store = TranscriptStore::new(cache_root(data_dir, "transcripts", CACHE_VERSION)?);
-    let identity = Identity::english();
+    let identity = Identity::default_recognizer();
     Ok(store
         .load(content_sha256, &identity, fps, frames, None)?
         .map(|stored| StoredSourceTranscript {
@@ -1084,13 +1085,13 @@ pub fn test_store_source_transcript(
     store.save(
         &StoredTranscript {
             content_sha256: content_sha256.into(),
-            identity: Identity::english(),
+            identity: Identity::default_recognizer(),
             source_fps: fps,
             source_frames: frames,
             audio_stream,
             language: None,
             recognition: Recognition {
-                timing_source: recognizer::TimingSource::DecoderTokenEstimates,
+                timing_source: recognizer::TimingSource::WordBoundaryAlignment,
                 words: words
                     .iter()
                     .map(|word| recognizer::Word {
@@ -1112,15 +1113,16 @@ pub fn provision_voice_model(
     data_dir: &Path,
     cancellation: &ExportCancellation,
 ) -> Result<PathBuf, MediaError> {
-    recognizer::provision(&ENGLISH_MODEL, data_dir, cancellation, |_, _| {})
-        .map(|root| root.join(ENGLISH_MODEL.files[0].name))
+    let model = default_model();
+    recognizer::provision(model, data_dir, cancellation, |_, _| {})
+        .map(|root| root.join(model.files[0].name))
         .map_err(Into::into)
 }
 fn cancelled(cancel: &ExportCancellation) -> Result<(), MediaError> {
     recognizer::cancelled(cancel).map_err(Into::into)
 }
 
-/// Bounded, CPU-only note inference. Missing or altered models require explicit preparation.
+/// Bounded note inference. Missing or altered models require explicit preparation.
 pub(crate) fn transcribe_voice_wav(
     data_dir: &Path,
     content_sha256: &str,
@@ -1138,16 +1140,17 @@ pub(crate) fn transcribe_voice_wav(
     let store = TranscriptStore::new(cache_root(data_dir, "voice-transcripts", CACHE_VERSION)?);
     let fps = Rational::new(1_000_000, 1).expect("positive rate");
     let frames = TimeCode(i64::try_from(duration).map_err(|e| MediaError::Backend(e.to_string()))?);
-    let identity = Identity::english();
+    let model = default_model();
+    let identity = Identity::for_model(model);
     let cached = store.load(content_sha256, &identity, fps, frames, Some("en"))?;
     let stored = if let Some(cached) = cached {
         cached
     } else {
-        let root = data_dir.join("models").join(ENGLISH_MODEL.id);
-        let path = root.join(ENGLISH_MODEL.files[0].name);
+        let root = data_dir.join("models").join(model.id);
+        let path = root.join(model.files[0].name);
         match recognizer::model::verify_at(
             data_dir,
-            &ENGLISH_MODEL.files[0],
+            &model.files[0],
             &path,
             &root.join("verified"),
             cancellation,
@@ -1161,9 +1164,15 @@ pub(crate) fn transcribe_voice_wav(
             )) => return Ok(VoiceTranscript::AwaitingModel),
             Err(error) => return Err(error.into()),
         }
-        let result =
-            recognizer::queue::samples(data_dir, &root, samples, cancellation.clone(), identity)
-                .map_err(MediaError::from)?;
+        let result = recognizer::queue::samples(
+            data_dir,
+            &root,
+            samples,
+            cancellation.clone(),
+            identity,
+            Some("en".into()),
+        )
+        .map_err(MediaError::from)?;
         StoredTranscript {
             content_sha256: content_sha256.into(),
             identity: result.identity,
@@ -1238,13 +1247,13 @@ mod tests {
         let store = TranscriptStore::new(service.root.clone());
         let mut stored = StoredTranscript {
             content_sha256: "a".repeat(64),
-            identity: Identity::english(),
+            identity: Identity::default_recognizer(),
             source_fps: job.asset.fps,
             source_frames: job.asset.duration,
             audio_stream: 0,
             language: None,
             recognition: Recognition {
-                timing_source: recognizer::TimingSource::DecoderTokenEstimates,
+                timing_source: recognizer::TimingSource::WordBoundaryAlignment,
                 words: vec![recognizer::Word {
                     text: "exact".into(),
                     start_us: 12_345,
@@ -1262,7 +1271,7 @@ mod tests {
         assert_eq!(words.recogniser_key, stored.identity.cache_key());
         let recipe = Recipe {
             identity: Identity::for_model(&recognizer::PARAKEET_MODEL),
-            language: Some("fr".into()),
+            language: Some("ru".into()),
         };
         let changed = service.requests.admit(&job.asset.path, &recipe).unwrap();
         assert!(
@@ -1280,7 +1289,7 @@ mod tests {
 
     fn worker_job(requests: &Requests, path: &Path, id: u64) -> TranscriptJob {
         let recipe = Recipe {
-            identity: Identity::english(),
+            identity: Identity::default_recognizer(),
             language: None,
         };
         TranscriptJob {
@@ -1299,7 +1308,7 @@ mod tests {
                 color_description: kinewright_core::ColorDescription::default(),
                 assumed_from: None,
             },
-            model: &ENGLISH_MODEL,
+            model: default_model(),
             cancellation: requests.admit(path, &recipe).unwrap(),
             recipe,
         }
@@ -1393,7 +1402,7 @@ mod tests {
                 .admit(
                     &first_path,
                     &Recipe {
-                        identity: Identity::english(),
+                        identity: Identity::default_recognizer(),
                         language: None
                     }
                 )
@@ -1415,21 +1424,21 @@ mod tests {
         let _authority = crate::locator::LocatorAuthority::enter(&grant);
         let requests = Requests::new();
         let job = worker_job(&requests, Path::new("missing.wav"), 1);
-        service.request(job.asset.clone(), Some("ja".into()), grant.clone());
+        service.request(job.asset.clone(), Some("hi".into()), grant.clone());
         assert!(
-            matches!(service.status(&job.asset.path), TranscriptStatus::Failed(reason) if reason == "language not supported: ja")
+            matches!(service.status(&job.asset.path), TranscriptStatus::Failed(reason) if reason == "language not supported: hi")
         );
         assert!(
             !root.path("models").exists(),
             "DQ1_UNSUPPORTED_LANGUAGE_NEVER_PROVISIONS"
         );
         let recipe = Recipe {
-            identity: Identity::english(),
+            identity: Identity::default_recognizer(),
             language: None,
         };
         assert!(service.requests.admit(&job.asset.path, &recipe).is_some());
         service.register(&job.asset.path, empty_transcript(&job));
-        service.request(job.asset.clone(), Some("ko".into()), grant);
+        service.request(job.asset.clone(), Some("sw".into()), grant);
         assert!(
             matches!(service.status(&job.asset.path), TranscriptStatus::Ready(_)),
             "DQ1_LANGUAGE_REFUSAL_PRESERVES_AUTHORED"
@@ -1887,7 +1896,7 @@ mod measurement_tests {
             .unwrap();
         let _authority = crate::locator::LocatorAuthority::enter(&grant);
         let recipe = Recipe {
-            identity: Identity::english(),
+            identity: Identity::default_recognizer(),
             language: None,
         };
         let mut worker = TranscriptWorker::new(
@@ -1901,7 +1910,7 @@ mod measurement_tests {
             profile_only: true,
             cancellation: service.profiles.admit(&asset.path, &recipe).unwrap(),
             asset: asset.clone(),
-            model: &ENGLISH_MODEL,
+            model: default_model(),
             recipe,
         };
         *service.before_profile_status.lock().unwrap() = Some(Box::new(move || {
@@ -1937,7 +1946,7 @@ mod measurement_tests {
         let content = sha256_file(audio.path()).unwrap();
         let requests = Requests::new();
         let recipe = Recipe {
-            identity: Identity::english(),
+            identity: Identity::default_recognizer(),
             language: None,
         };
         let cancellation = requests.admit(&asset.path, &recipe).unwrap();
@@ -1945,7 +1954,7 @@ mod measurement_tests {
             source: None,
             profile_only: false,
             asset,
-            model: &ENGLISH_MODEL,
+            model: default_model(),
             recipe,
             cancellation,
         };
@@ -1959,13 +1968,13 @@ mod measurement_tests {
             .save_completed(
                 Ok(StoredTranscript {
                     content_sha256: content,
-                    identity: Identity::english(),
+                    identity: Identity::default_recognizer(),
                     source_fps: job.asset.fps,
                     source_frames: job.asset.duration,
                     audio_stream: 0,
                     language: None,
                     recognition: Recognition {
-                        timing_source: recognizer::TimingSource::DecoderTokenEstimates,
+                        timing_source: recognizer::TimingSource::WordBoundaryAlignment,
                         words: Vec::new(),
                     },
                 }),

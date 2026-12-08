@@ -107,12 +107,17 @@ fi
 
 required_libs=(libavcodec.so libavfilter.so libavformat.so libavutil.so libswresample.so libswscale.so)
 nemo_dir="${KINEWRIGHT_NEMO_DIR:?Source scripts/setup-ffmpeg.sh before packaging}"
+cohere_dir="${KINEWRIGHT_COHERE_V2_DIR:?Source scripts/setup-ffmpeg.sh before packaging}"
 for lib in libnemo_speech_asr.so libnemo_speech_asr_c.so; do
     if [[ ! -f "$nemo_dir/lib/$lib" ]]; then
         echo "NeMo SDK is missing required library: $lib" >&2
         exit 1
     fi
 done
+if [[ ! -f "$cohere_dir/lib/libcohere_v2_c.so" ]]; then
+    echo "Cohere-v2 SDK is missing required library: libcohere_v2_c.so" >&2
+    exit 1
+fi
 for lib in "${required_libs[@]}"; do
     if [[ ! -e "$ffmpeg_lib_dir/$lib" ]]; then
         echo "Pinned FFmpeg build is missing required library: $lib" >&2
@@ -147,6 +152,7 @@ install -m 755 "$ffmpeg_cli" "$stage_dir/ffmpeg"
 # Copy the libav family and every SONAME symlink the loader needs.
 find "$ffmpeg_lib_dir" -maxdepth 1 \( -name 'libav*.so*' -o -name 'libsw*.so*' \) -exec cp -a {} "$stage_dir/lib/" \;
 cp -a "$nemo_dir"/lib/libnemo_speech_asr*.so* "$stage_dir/lib/"
+cp -a "$cohere_dir"/lib/libcohere_v2_c.so* "$stage_dir/lib/"
 
 nice -n 19 python3 -I "$repo_root/scripts/copy-ffmpeg-deps.py" "$ffmpeg_dir" "$repo_root/third_party/ffmpeg-recorder" "$stage_dir/lib"
 

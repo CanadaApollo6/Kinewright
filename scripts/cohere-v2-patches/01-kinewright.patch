@@ -1,0 +1,510 @@
+# Quiet native error capture into thread-local storage and GPU residency query.
+diff --git i/src/cohere_v2.cpp w/src/cohere_v2.cpp
+index d1b3b26..359cb55 100644
+--- i/src/cohere_v2.cpp
++++ w/src/cohere_v2.cpp
+@@ -35,6 +35,8 @@
+ #include <chrono>
+ #include <cmath>
+ #include <cstdio>
++
++extern "C" void kinewright_cohere_v2_capture_log(const char* fmt, ...);
+ #include <cstdlib>
+ #include <cstring>
+ #include <string>
+@@ -262,7 +264,7 @@ bool load(model& m, const char* path, ggml_backend_t backend) {
+         return false;
+     const std::string arch = core_gguf::kv_str(g, "general.architecture", "");
+     if (arch != "cohere-transcribe-v2") {
+-        fprintf(stderr, "%s: '%s' has architecture '%s', expected 'cohere-transcribe-v2'\n", kTag, path, arch.c_str());
++        kinewright_cohere_v2_capture_log( "%s: '%s' has architecture '%s', expected 'cohere-transcribe-v2'\n", kTag, path, arch.c_str());
+         core_gguf::free_metadata(g);
+         return false;
+     }
+@@ -334,7 +336,7 @@ bool load(model& m, const char* path, ggml_backend_t backend) {
+     m.auto_lang_token = core_gguf::kv_str(g, key("auto_language_token").c_str(), "<|unklang|>");
+     core_gguf::free_metadata(g);
+     if ((int)m.vocab.size() != hp.vocab || m.prompt_template.empty()) {
+-        fprintf(stderr, "%s: bad tokenizer/prompt metadata (vocab %zu, template %zu)\n", kTag, m.vocab.size(),
++        kinewright_cohere_v2_capture_log( "%s: bad tokenizer/prompt metadata (vocab %zu, template %zu)\n", kTag, m.vocab.size(),
+                 m.prompt_template.size());
+         return false;
+     }
+@@ -593,7 +595,7 @@ bool compute(cohere_v2_context* c, ggml_cgraph* gf, const char* what) {
+                 c->sched, n, wide && ggml_backend_supports_op(c->backend_blas, n) ? c->backend_blas : c->backend_cpu);
+         }
+     if (!ggml_backend_sched_alloc_graph(c->sched, gf)) {
+-        fprintf(stderr, "%s: %s graph alloc failed\n", kTag, what);
++        kinewright_cohere_v2_capture_log( "%s: %s graph alloc failed\n", kTag, what);
+         return false;
+     }
+     return true;
+@@ -602,7 +604,7 @@ bool compute(cohere_v2_context* c, ggml_cgraph* gf, const char* what) {
+ bool run(cohere_v2_context* c, ggml_cgraph* gf, const char* what) {
+     // CRISPASR_SCHED_PROFILE=1: per-node wall-clock profile of every graph (relative hotspots only).
+     if (core_sched_prof::compute(c->sched, gf, what) != GGML_STATUS_SUCCESS) {
+-        fprintf(stderr, "%s: %s compute failed\n", kTag, what);
++        kinewright_cohere_v2_capture_log( "%s: %s compute failed\n", kTag, what);
+         return false;
+     }
+     return true;
+@@ -1147,7 +1149,7 @@ bool decoder_step_cached(cohere_v2_context* c, int32_t tok, int n_past, std::vec
+         build_decoder(c, dc.g, dc.gf, 1, n_past, lk);
+         ggml_backend_sched_reset(dc.sched);
+         if (!ggml_backend_sched_alloc_graph(dc.sched, dc.gf)) {
+-            fprintf(stderr, "%s: cached decoder graph alloc failed\n", kTag);
++            kinewright_cohere_v2_capture_log( "%s: cached decoder graph alloc failed\n", kTag);
+             dc.gf = nullptr;
+             return false;
+         }
+@@ -1675,7 +1677,7 @@ bool greedy(cohere_v2_context* c, const float* enc, int T_enc, const std::vector
+             np += (int)adv;
+         }
+         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+-        std::fprintf(stderr,
++        kinewright_cohere_v2_capture_log(
+                      "%s: spec-oracle K=%d: %zu tokens in %d verify forwards, %.0f ms (%.2f ms/tok), %d/%zu accepted\n",
+                      kTag, K, out.size(), fwd, ms, ms / out.size(), acc, out.size() - 1);
+     }
+@@ -1842,7 +1844,7 @@ bool build_prompt(const model& m, const char* language, const char* mode, std::v
+             piece = "<|" + md + "|>";
+         auto it = m.tok2id.find(piece);
+         if (it == m.tok2id.end()) {
+-            fprintf(stderr, "%s: prompt token '%s' not in vocab\n", kTag, piece.c_str());
++            kinewright_cohere_v2_capture_log( "%s: prompt token '%s' not in vocab\n", kTag, piece.c_str());
+             return false;
+         }
+         out.push_back(it->second);
+@@ -2364,23 +2366,23 @@ extern "C" struct cohere_v2_context* cohere_v2_init_from_file(const char* path,
+     if (const char* v = std::getenv("CRISPASR_COHERE_V2_BATCH"); v && *v)
+         c->batch = std::max(1, std::atoi(v));
+     if (!load(c->m, path, c->backend)) {
+-        fprintf(stderr, "%s: failed to load '%s'\n", kTag, path);
++        kinewright_cohere_v2_capture_log( "%s: failed to load '%s'\n", kTag, path);
+         cohere_v2_free(c);
+         return nullptr;
+     }
+     if (params.verbosity > 0) {
+         const auto& hp = c->m.hp;
+-        fprintf(stderr, "%s: encoder %d x d=%d, decoder %d x d=%d (%d/%d heads), vocab %d, %zu languages, backend %s\n",
++        kinewright_cohere_v2_capture_log( "%s: encoder %d x d=%d, decoder %d x d=%d (%d/%d heads), vocab %d, %zu languages, backend %s\n",
+                 kTag, hp.enc_layers, hp.enc_d, hp.dec_layers, hp.dec_d, hp.dec_heads, hp.dec_kv_heads, hp.vocab,
+                 c->m.langs.size(), ggml_backend_name(c->backend));
+         if (c->m.n_repacked > 0)
+-            fprintf(stderr, "%s: %d matmul weights in the CPU repack buffer\n", kTag, c->m.n_repacked);
+-        fprintf(stderr,
++            kinewright_cohere_v2_capture_log( "%s: %d matmul weights in the CPU repack buffer\n", kTag, c->m.n_repacked);
++        kinewright_cohere_v2_capture_log(
+                 "%s: options: direct_conv=%d gqa_broadcast=%d batch=%d batch_beam=%d graph_cache=%d flash=%d "
+                 "cross_f16=%d\n",
+                 kTag, c->direct_conv, c->gqa_broadcast, c->batch, c->batch_beam, c->graph_cache, c->flash,
+                 c->cross_f16);
+-        fprintf(stderr, "%s: options: kstep=%d kstep_batch=%d step_cache=%d enc_flash=%d fused_glu=%d cpu_blas=%d\n",
++        kinewright_cohere_v2_capture_log( "%s: options: kstep=%d kstep_batch=%d step_cache=%d enc_flash=%d fused_glu=%d cpu_blas=%d\n",
+                 kTag, c->kstep, c->kstep_batch, c->step_cache.enabled, c->enc_flash, c->fused_glu,
+                 c->backend_blas != nullptr);
+     }
+@@ -2417,6 +2419,10 @@ extern "C" void cohere_v2_free(struct cohere_v2_context* c) {
+     delete c;
+ }
+ 
++extern "C" bool cohere_v2_is_gpu(const struct cohere_v2_context* c) {
++    return c && c->backend && !ggml_backend_is_cpu(c->backend);
++}
++
+ extern "C" void cohere_v2_set_beam_size(struct cohere_v2_context* c, int beam_size) {
+     c->params.beam_size = beam_size > 1 ? beam_size : 1;
+ }
+@@ -2516,7 +2522,7 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct
+     const auto& hp = c->m.hp;
+     std::vector<int32_t> prompt;
+     if (!build_prompt(c->m, language, mode, prompt)) {
+-        fprintf(stderr, "%s: unsupported language '%s' or mode '%s'\n", kTag, language ? language : "",
++        kinewright_cohere_v2_capture_log( "%s: unsupported language '%s' or mode '%s'\n", kTag, language ? language : "",
+                 mode ? mode : "");
+         return nullptr;
+     }
+@@ -2596,7 +2602,7 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct
+             const auto t_ts = clk::now();
+             const std::string t = detok(c->m, st.ids);
+             if (c->params.verbosity > 1)
+-                fprintf(stderr, "%s: chunk %.2f-%.2f s, %d frames, %zu tokens: %s\n", kTag,
++                kinewright_cohere_v2_capture_log( "%s: chunk %.2f-%.2f s, %d frames, %zu tokens: %s\n", kTag,
+                         st.a / (double)hp.sample_rate, st.b / (double)hp.sample_rate, st.T_enc, st.ids.size(),
+                         t.c_str());
+             if (!t.empty())
+@@ -2613,21 +2619,21 @@ extern "C" struct cohere_v2_result* cohere_v2_transcribe_with_timestamps(struct
+                 }
+             }
+             if (bench) {
+-                fprintf(stderr,
++                kinewright_cohere_v2_capture_log(
+                         "%s: bench %.2f s audio: mel %.0f ms, encoder %.0f ms, decode %.0f ms (%zu tokens, %.1f "
+                         "ms/token), timestamps %.0f ms\n",
+                         kTag, (st.b - st.a) / (double)hp.sample_rate, st.mel_ms, st.enc_ms, st.dec_ms, st.ids.size(),
+                         st.ids.empty() ? 0.0 : st.dec_ms / (double)(st.ids.size() + 1), ms(t_ts, clk::now()));
+                 auto& sp = c->step_prof;
+                 if (sp.steps > 0)
+-                    fprintf(stderr,
++                    kinewright_cohere_v2_capture_log(
+                             "%s: bench decoder steps %d (uncached path): build %.2f, sched alloc %.2f, set inputs "
+                             "%.2f, compute %.2f, logits read %.2f ms/step\n",
+                             kTag, sp.steps, sp.build / sp.steps, sp.alloc / sp.steps, sp.set / sp.steps,
+                             sp.run / sp.steps, sp.get / sp.steps);
+                 sp = {};
+                 if (c->kstep_runs > 0)
+-                    fprintf(stderr, "%s: bench kstep K=%d: %d blocks, %d steps from blocks\n", kTag, c->kstep,
++                    kinewright_cohere_v2_capture_log( "%s: bench kstep K=%d: %d blocks, %d steps from blocks\n", kTag, c->kstep,
+                             c->kstep_runs, c->kstep_used);
+                 c->kstep_runs = c->kstep_used = 0;
+             }
+diff --git i/src/cohere_v2.h w/src/cohere_v2.h
+index 01a5883..3e07e32 100644
+--- i/src/cohere_v2.h
++++ w/src/cohere_v2.h
+@@ -70,6 +70,7 @@ char* cohere_v2_transcribe(struct cohere_v2_context* ctx, const float* samples,
+ 
+ void cohere_v2_set_beam_size(struct cohere_v2_context* ctx, int beam_size); // <= 1: greedy
+ bool cohere_v2_is_supported_language(struct cohere_v2_context* ctx, const char* language);
++bool cohere_v2_is_gpu(const struct cohere_v2_context* ctx);
+ int cohere_v2_n_enc_layers(struct cohere_v2_context* ctx);
+ int cohere_v2_n_mels(struct cohere_v2_context* ctx);
+ int cohere_v2_d_enc(struct cohere_v2_context* ctx);
+diff --git i/src/core/gguf_loader.cpp w/src/core/gguf_loader.cpp
+index 07f631d..cc75e3b 100644
+--- i/src/core/gguf_loader.cpp
++++ w/src/core/gguf_loader.cpp
+@@ -13,6 +13,8 @@
+ #include <cerrno>
+ #include <cstdarg>
+ #include <cstdio>
++
++extern "C" void kinewright_cohere_v2_capture_log(const char* fmt, ...);
+ #include <cstdlib>
+ #include <cstring>
+ #include <limits>
+@@ -63,7 +65,7 @@ gguf_context* open_metadata(const char* path) {
+     gguf_init_params gp = {/*.no_alloc=*/true, /*.ctx=*/nullptr};
+     gguf_context* g = gguf_init_from_file(path, gp);
+     if (!g) {
+-        fprintf(stderr, "core_gguf: failed to open '%s' for metadata read\n", path);
++        kinewright_cohere_v2_capture_log( "core_gguf: failed to open '%s' for metadata read\n", path);
+     }
+     return g;
+ }
+@@ -406,7 +408,7 @@ FitSet scan_unbindable(const char* path, ggml_backend_t backend) {
+ }
+ void log_unbindable(const char* tag, const FitSet& fit, ggml_backend_t backend) {
+     for (const auto& n : fit.cpu)
+-        fprintf(stderr, "%s: '%s' exceeds what %s can bind; keeping it on the CPU\n", tag, n.c_str(),
++        kinewright_cohere_v2_capture_log( "%s: '%s' exceeds what %s can bind; keeping it on the CPU\n", tag, n.c_str(),
+                 ggml_backend_name(backend));
+ }
+ } // namespace
+@@ -474,7 +476,7 @@ static bool mlock_enabled() {
+ static void try_mlock(const char* tag, void* base, size_t size) {
+ #if !defined(_WIN32)
+     if (::mlock(base, size) != 0) {
+-        fprintf(stderr,
++        kinewright_cohere_v2_capture_log(
+                 "%s: mlock(%zu MiB) failed (errno=%d) — pages may still be evicted under "
+                 "memory pressure. Raise RLIMIT_MEMLOCK (`ulimit -l unlimited`) if you want "
+                 "the pin to take effect.\n",
+@@ -501,7 +503,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+     // (GGML_ASSERT(backend), ggml-backend.cpp:471). Fail the load cleanly so
+     // the caller's init path reports an error instead.
+     if (!backend) {
+-        fprintf(stderr,
++        kinewright_cohere_v2_capture_log(
+                 "%s: no ggml backend available to load '%s' into.\n"
+                 "%s: if this is a packaged (dynamic-backend) build, the shipped libggml-cpu\n"
+                 "%s: modules may all require CPU features this host lacks — use the\n"
+@@ -514,7 +516,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+     gguf_init_params gp = {/*.no_alloc=*/true, /*.ctx=*/&source_ctx};
+     gguf_context* gctx = gguf_init_from_file(path, gp);
+     if (!gctx || !source_ctx) {
+-        fprintf(stderr, "%s: failed to load tensor metadata from '%s'\n", tag, path);
++        kinewright_cohere_v2_capture_log( "%s: failed to load tensor metadata from '%s'\n", tag, path);
+         if (gctx)
+             gguf_free(gctx);
+         if (source_ctx)
+@@ -529,7 +531,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+                 n_selected++;
+         }
+         if (n_selected == 0) {
+-            fprintf(stderr, "%s: tensor filter selected no weights from '%s'\n", tag, path);
++            kinewright_cohere_v2_capture_log( "%s: tensor filter selected no weights from '%s'\n", tag, path);
+             gguf_free(gctx);
+             ggml_free(source_ctx);
+             return false;
+@@ -537,7 +539,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+ 
+         const size_t tensor_overhead = ggml_tensor_overhead();
+         if (tensor_overhead != 0 && n_selected > (std::numeric_limits<size_t>::max() - 1024) / tensor_overhead) {
+-            fprintf(stderr, "%s: filtered tensor metadata size overflow\n", tag);
++            kinewright_cohere_v2_capture_log( "%s: filtered tensor metadata size overflow\n", tag);
+             gguf_free(gctx);
+             ggml_free(source_ctx);
+             return false;
+@@ -549,7 +551,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+         };
+         out.ctx = ggml_init(fp);
+         if (!out.ctx) {
+-            fprintf(stderr, "%s: failed to create filtered tensor context\n", tag);
++            kinewright_cohere_v2_capture_log( "%s: failed to create filtered tensor context\n", tag);
+             gguf_free(gctx);
+             ggml_free(source_ctx);
+             return false;
+@@ -559,7 +561,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+                 continue;
+             ggml_tensor* selected = ggml_dup_tensor(out.ctx, t);
+             if (!selected) {
+-                fprintf(stderr, "%s: failed to duplicate filtered tensor metadata for '%s'\n", tag, ggml_get_name(t));
++                kinewright_cohere_v2_capture_log( "%s: failed to duplicate filtered tensor metadata for '%s'\n", tag, ggml_get_name(t));
+                 gguf_free(gctx);
+                 ggml_free(source_ctx);
+                 ggml_free(out.ctx);
+@@ -589,7 +591,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+             const size_t data_off = gguf_get_data_offset(gctx);
+             const size_t mmap_size = mf.size;
+             if (data_off > mmap_size) {
+-                fprintf(stderr, "%s: GGUF data offset %zu exceeds file size %zu - file truncated?\n", tag, data_off,
++                kinewright_cohere_v2_capture_log( "%s: GGUF data offset %zu exceeds file size %zu - file truncated?\n", tag, data_off,
+                         mmap_size);
+                 gguf_free(gctx);
+                 ggml_free(out.ctx);
+@@ -626,7 +628,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+ 
+             out.buf = ggml_backend_buffer_init(core_cpu_backend::buffer_type(), mmap_buffer_iface, mctx, buf_size);
+             if (!out.buf) {
+-                fprintf(stderr, "%s: failed to wrap mmap in backend buffer\n", tag);
++                kinewright_cohere_v2_capture_log( "%s: failed to wrap mmap in backend buffer\n", tag);
+ #if defined(_WIN32)
+                 UnmapViewOfFile(mctx->mmap_base);
+ #else
+@@ -652,7 +654,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+                 const size_t off = gguf_get_tensor_offset(gctx, tid);
+                 const size_t nbytes = ggml_nbytes(t);
+                 if (off > buf_size || nbytes > buf_size - off) {
+-                    fprintf(stderr,
++                    kinewright_cohere_v2_capture_log(
+                             "%s: mmap bounds check failed for tensor '%s' "
+                             "(off=%zu + nbytes=%zu > buf_size=%zu) - "
+                             "falling back to legacy loader\n",
+@@ -712,7 +714,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+             if (mf.ok) {
+                 const size_t data_off = gguf_get_data_offset(gctx);
+                 if (data_off > mf.size) {
+-                    fprintf(stderr, "%s: GGUF data offset %zu exceeds file size %zu - file truncated?\n", tag, data_off,
++                    kinewright_cohere_v2_capture_log( "%s: GGUF data offset %zu exceeds file size %zu - file truncated?\n", tag, data_off,
+                             mf.size);
+                     gguf_free(gctx);
+                     ggml_free(out.ctx);
+@@ -773,7 +775,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+                         // live fix: refuse into the legacy copy path instead of
+                         // silently overrunning if that ever changes.
+                         if (ggml_backend_buft_get_alloc_size(ggml_backend_buffer_get_type(out.buf), t) != nb) {
+-                            fprintf(stderr,
++                            kinewright_cohere_v2_capture_log(
+                                     "%s: backend pads '%s' beyond its packed size — "
+                                     "mmap binding impossible, using legacy loader\n",
+                                     tag, ggml_get_name(t));
+@@ -782,7 +784,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+                         }
+                         if (data_off > leaked_size || off > leaked_size - data_off ||
+                             nb > leaked_size - data_off - off) {
+-                            fprintf(stderr,
++                            kinewright_cohere_v2_capture_log(
+                                     "%s: GPU mmap bounds check failed for tensor '%s' "
+                                     "(data_off=%zu + off=%zu + nbytes=%zu > file_size=%zu) — "
+                                     "falling back to legacy loader\n",
+@@ -830,7 +832,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+         ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
+         for (ggml_tensor* t = ggml_get_first_tensor(out.ctx); t; t = ggml_get_next_tensor(out.ctx, t))
+             wanted += ggml_backend_buft_get_alloc_size(buft, t);
+-        fprintf(stderr,
++        kinewright_cohere_v2_capture_log(
+                 "%s: failed to allocate %.2f GB on '%s' for the model weights.\n"
+                 "  If this is a GPU, the model does not fit in VRAM. Try a smaller quantization\n"
+                 "  (--model-quant q4_k), or run on CPU with --no-gpu.\n",
+@@ -863,7 +865,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+         // models don't have to.
+         FILE* fp = detail::open_read(path);
+         if (!fp) {
+-            fprintf(stderr, "%s: cannot open '%s' for fread fallback\n", tag, path);
++            kinewright_cohere_v2_capture_log( "%s: cannot open '%s' for fread fallback\n", tag, path);
+             gguf_free(gctx);
+             release_weight_buffer(out.buf);
+             ggml_free(out.ctx);
+@@ -884,19 +886,19 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+                 tbuf.resize(nbytes);
+ #if defined(_WIN32)
+             if (_fseeki64(fp, (int64_t)(data_off + off), SEEK_SET) != 0) {
+-                fprintf(stderr, "%s: fseek failed for tensor '%s' — file truncated?\n", tag, ggml_get_name(t));
++                kinewright_cohere_v2_capture_log( "%s: fseek failed for tensor '%s' — file truncated?\n", tag, ggml_get_name(t));
+                 load_ok = false;
+                 break;
+             }
+ #else
+             if (fseeko(fp, (off_t)(data_off + off), SEEK_SET) != 0) {
+-                fprintf(stderr, "%s: fseek failed for tensor '%s' — file truncated?\n", tag, ggml_get_name(t));
++                kinewright_cohere_v2_capture_log( "%s: fseek failed for tensor '%s' — file truncated?\n", tag, ggml_get_name(t));
+                 load_ok = false;
+                 break;
+             }
+ #endif
+             if (fread(tbuf.data(), 1, nbytes, fp) != nbytes) {
+-                fprintf(stderr, "%s: short read for tensor '%s' (%zu bytes expected) — file truncated?\n", tag,
++                kinewright_cohere_v2_capture_log( "%s: short read for tensor '%s' (%zu bytes expected) — file truncated?\n", tag,
+                         ggml_get_name(t), nbytes);
+                 load_ok = false;
+                 break;
+@@ -905,7 +907,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+         }
+         fclose(fp);
+         if (!load_ok) {
+-            fprintf(stderr, "%s: legacy loader failed — model file may be truncated or corrupt\n", tag);
++            kinewright_cohere_v2_capture_log( "%s: legacy loader failed — model file may be truncated or corrupt\n", tag);
+             gguf_free(gctx);
+             release_weight_buffer(out.buf);
+             ggml_free(out.ctx);
+@@ -926,7 +928,7 @@ static bool load_weights_impl(const char* path, ggml_backend_t backend, IncludeT
+             // additive data_off+off+nbytes wraps and passes the check. Compare
+             // subtractively (each subtraction is valid once the prior guard holds).
+             if (data_off > mf.size || off > mf.size - data_off || nbytes > mf.size - data_off - off) {
+-                fprintf(stderr,
++                kinewright_cohere_v2_capture_log(
+                         "%s: mmap legacy path: tensor '%s' exceeds file bounds "
+                         "(off=%zu + nbytes=%zu > file_size=%zu) — file truncated?\n",
+                         tag, ggml_get_name(t), data_off + off, nbytes, mf.size);
+@@ -981,7 +983,7 @@ bool load_weights(const char* path, ggml_backend_t backend, const char* model_ta
+ bool load_weights_filtered(const char* path, ggml_backend_t backend, IncludeTensor include_tensor, void* user,
+                            const char* model_tag, WeightLoad& out, WeightUsagePolicy usage) {
+     if (!include_tensor) {
+-        fprintf(stderr, "%s: load_weights_filtered requires a non-null tensor predicate\n",
++        kinewright_cohere_v2_capture_log( "%s: load_weights_filtered requires a non-null tensor predicate\n",
+                 model_tag ? model_tag : "core_gguf");
+         return false;
+     }
+@@ -1078,11 +1080,11 @@ bool load_weights_split(const char* path, ggml_backend_t gpu_backend, ggml_backe
+     const char* tag = model_tag ? model_tag : "core_gguf";
+ 
+     if (!gpu_backend || !cpu_backend) {
+-        fprintf(stderr, "%s: load_weights_split requires both gpu and cpu backends\n", tag);
++        kinewright_cohere_v2_capture_log( "%s: load_weights_split requires both gpu and cpu backends\n", tag);
+         return false;
+     }
+     if (!is_gpu) {
+-        fprintf(stderr, "%s: load_weights_split requires a non-null is_gpu predicate\n", tag);
++        kinewright_cohere_v2_capture_log( "%s: load_weights_split requires a non-null is_gpu predicate\n", tag);
+         return false;
+     }
+ 
+@@ -1090,7 +1092,7 @@ bool load_weights_split(const char* path, ggml_backend_t gpu_backend, ggml_backe
+     gguf_init_params gp = {/*.no_alloc=*/true, /*.ctx=*/&out.ctx};
+     gguf_context* gctx = gguf_init_from_file(path, gp);
+     if (!gctx || !out.ctx) {
+-        fprintf(stderr, "%s: failed to load tensor metadata from '%s'\n", tag, path);
++        kinewright_cohere_v2_capture_log( "%s: failed to load tensor metadata from '%s'\n", tag, path);
+         if (gctx)
+             gguf_free(gctx);
+         return false;
+@@ -1181,7 +1183,7 @@ bool load_weights_split(const char* path, ggml_backend_t gpu_backend, ggml_backe
+         for (auto& chunk : chunks) {
+             ggml_backend_buffer_t buf = ggml_backend_alloc_buffer(be, chunk.aligned_total);
+             if (!buf) {
+-                fprintf(stderr, "%s: failed to allocate %zu MiB backend buffer\n", tag, chunk.aligned_total / 1048576);
++                kinewright_cohere_v2_capture_log( "%s: failed to allocate %zu MiB backend buffer\n", tag, chunk.aligned_total / 1048576);
+                 for (auto& b : out_bufs)
+                     release_weight_buffer(b);
+                 out_bufs.clear();
+@@ -1237,7 +1239,7 @@ bool load_weights_split(const char* path, ggml_backend_t gpu_backend, ggml_backe
+     if (!mf.ok) {
+         FILE* fp = detail::open_read(path);
+         if (!fp) {
+-            fprintf(stderr, "%s: cannot open '%s' for fread fallback\n", tag, path);
++            kinewright_cohere_v2_capture_log( "%s: cannot open '%s' for fread fallback\n", tag, path);
+             free_weights(out);
+             gguf_free(gctx);
+             return false;
+@@ -1280,7 +1282,7 @@ bool load_weights_split(const char* path, ggml_backend_t gpu_backend, ggml_backe
+             // additive data_off+off+nbytes wraps and passes the check. Compare
+             // subtractively (each subtraction is valid once the prior guard holds).
+             if (data_off > mf.size || off > mf.size - data_off || nbytes > mf.size - data_off - off) {
+-                fprintf(stderr,
++                kinewright_cohere_v2_capture_log(
+                         "%s: split mmap path: tensor '%s' exceeds file bounds "
+                         "(off=%zu + nbytes=%zu > file_size=%zu) — file truncated?\n",
+                         tag, ggml_get_name(t), data_off + off, nbytes, mf.size);
+@@ -1292,8 +1294,6 @@ bool load_weights_split(const char* path, ggml_backend_t gpu_backend, ggml_backe
+         }
+     }
+ 
+-    fprintf(stderr, "%s: weight residency: gpu=%zu MiB (%zu tensors), cpu=%zu MiB (%zu tensors)\n", tag,
+-            gpu_size / 1048576, gpu_tensors.size(), cpu_size / 1048576, cpu_tensors.size());
+ 
+     gguf_free(gctx);
+     return true;
+@@ -1392,7 +1392,7 @@ bool load_weights_repack(const char* path, ggml_backend_t cpu_backend, IsMatmulW
+         *n_repacked = 0;
+ 
+     if (!cpu_backend) {
+-        fprintf(stderr, "%s: load_weights_repack requires a backend\n", tag);
++        kinewright_cohere_v2_capture_log( "%s: load_weights_repack requires a backend\n", tag);
+         return false;
+     }
+     // Repack is a CPU-backend concept. On anything else, and when the host
+@@ -1413,7 +1413,7 @@ bool load_weights_repack(const char* path, ggml_backend_t cpu_backend, IsMatmulW
+     gguf_init_params gp = {/*.no_alloc=*/true, /*.ctx=*/&out.ctx};
+     gguf_context* gctx = gguf_init_from_file(path, gp);
+     if (!gctx || !out.ctx) {
+-        fprintf(stderr, "%s: failed to load tensor metadata from '%s'\n", tag, path);
++        kinewright_cohere_v2_capture_log( "%s: failed to load tensor metadata from '%s'\n", tag, path);
+         if (gctx)
+             gguf_free(gctx);
+         return false;
+@@ -1474,7 +1474,7 @@ bool load_weights_repack(const char* path, ggml_backend_t cpu_backend, IsMatmulW
+             total = round_up(total, align) + ggml_backend_buft_get_alloc_size(buft, t);
+         out_buf = ggml_backend_buft_alloc_buffer(buft, total);
+         if (!out_buf) {
+-            fprintf(stderr, "%s: failed to allocate %zu MiB %s buffer\n", tag, total / 1048576,
++            kinewright_cohere_v2_capture_log( "%s: failed to allocate %zu MiB %s buffer\n", tag, total / 1048576,
+                     ggml_backend_buft_name(buft));
+             return false;
+         }
+@@ -1502,7 +1502,7 @@ bool load_weights_repack(const char* path, ggml_backend_t cpu_backend, IsMatmulW
+     if (!mf.ok) {
+         FILE* fp = detail::open_read(path);
+         if (!fp) {
+-            fprintf(stderr, "%s: cannot open '%s' for fread fallback\n", tag, path);
++            kinewright_cohere_v2_capture_log( "%s: cannot open '%s' for fread fallback\n", tag, path);
+             free_weights(out);
+             gguf_free(gctx);
+             return false;
+@@ -1537,7 +1537,7 @@ bool load_weights_repack(const char* path, ggml_backend_t cpu_backend, IsMatmulW
+             const size_t nbytes = ggml_nbytes(t);
+             // Same overflow-safe bounds check as the split mmap path.
+             if (data_off > mf.size || off > mf.size - data_off || nbytes > mf.size - data_off - off) {
+-                fprintf(stderr,
++                kinewright_cohere_v2_capture_log(
+                         "%s: repack path: tensor '%s' exceeds file bounds "
+                         "(off=%zu + nbytes=%zu > file_size=%zu) — file truncated?\n",
+                         tag, ggml_get_name(t), data_off + off, nbytes, mf.size);
+@@ -1553,7 +1553,7 @@ bool load_weights_repack(const char* path, ggml_backend_t cpu_backend, IsMatmulW
+         *n_repacked = (int)rep_tensors.size();
+     // Name the buffer type. An A/B that does not say which extra buffer type
+     // it selected is not reproducible — see the note on repack_buft().
+-    fprintf(stderr, "%s: extra buffer type '%s': %zu MiB (%zu tensors) repacked, %zu MiB (%zu tensors) default\n", tag,
++    kinewright_cohere_v2_capture_log( "%s: extra buffer type '%s': %zu MiB (%zu tensors) repacked, %zu MiB (%zu tensors) default\n", tag,
+             ggml_backend_buft_name(rbuft), rep_size / 1048576, rep_tensors.size(), def_size / 1048576,
+             def_tensors.size());
+ 
+@@ -1611,7 +1611,7 @@ ggml_tensor* try_get(const tensor_map& tensors, const char* name) {
+ ggml_tensor* require(const tensor_map& tensors, const char* name, const char* model_tag) {
+     auto it = tensors.find(name);
+     if (it == tensors.end()) {
+-        fprintf(stderr, "%s: required tensor '%s' not found in GGUF\n", model_tag ? model_tag : "core_gguf", name);
++        kinewright_cohere_v2_capture_log( "%s: required tensor '%s' not found in GGUF\n", model_tag ? model_tag : "core_gguf", name);
+         return nullptr;
+     }
+     return it->second;

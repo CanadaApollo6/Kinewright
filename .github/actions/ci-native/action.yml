@@ -1,23 +1,27 @@
 name: Native CI dependencies
-description: Restore the project's FFmpeg build, NeMo-Speech and cached Linux native dependencies.
+description: Restore the project's FFmpeg build, NeMo-Speech, Cohere-v2 and cached Linux native dependencies.
 inputs:
   ffmpeg-key:
     description: >-
       Producer fingerprint of the minimal FFmpeg profiles (ffmpeg.yml). When set, the
-      profiles are restored by this key and provisioned with NeMo-Speech. When empty,
+      profiles are restored by this key and provisioned with NeMo-Speech and Cohere-v2. When empty,
       the caller provisions FFmpeg itself (release jobs compile without binary cache).
     default: ''
 runs:
   using: composite
   steps:
     - uses: ./.github/actions/ci-apt
-    - name: Verify NeMo SDK cleanup on this runner
+    - name: Verify NeMo and Cohere-v2 SDK cleanup on this runner
       shell: bash
-      run: python -I -B scripts/nemo_speech_selftest.py
+      run: |
+        python -I -B scripts/nemo_speech_selftest.py
+        python -I -B scripts/cohere_v2_selftest.py
 
-    - name: Locate shared NeMo cache
+    - name: Locate shared NeMo and Cohere-v2 caches
       shell: bash
-      run: echo "KINEWRIGHT_NEMO_CACHE=$RUNNER_TEMP/nemo-speech" >> "$GITHUB_ENV"
+      run: |
+        echo "KINEWRIGHT_NEMO_CACHE=$RUNNER_TEMP/nemo-speech" >> "$GITHUB_ENV"
+        echo "KINEWRIGHT_COHERE_V2_CACHE=$RUNNER_TEMP/cohere-v2" >> "$GITHUB_ENV"
     - name: Read Linux NeMo build key
       if: runner.os == 'Linux'
       id: nemo-linux
@@ -33,6 +37,48 @@ runs:
         $key = & .\scripts\setup-ffmpeg.ps1 -NemoCacheKeyOnly
         if ($LASTEXITCODE -ne 0) { throw 'NeMo cache key failed' }
         "key=$key" >> $env:GITHUB_OUTPUT
+    - name: Restore Windows LunarG Vulkan SDK (1.4.363.0)
+      if: runner.os == 'Windows'
+      id: vulkan-sdk-cache
+      uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+      with:
+        key: vulkan-sdk-windows-1.4.363.0
+        path: C:\VulkanSDK\1.4.363.0
+    - name: Install Windows LunarG Vulkan SDK (1.4.363.0) when absent
+      if: runner.os == 'Windows' && steps.vulkan-sdk-cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: |
+        $ver = '1.4.363.0'
+        $sdk = "C:\VulkanSDK\$ver"
+        if (-not (Test-Path -LiteralPath "$sdk\Bin\glslc.exe")) {
+            $installer = Join-Path $env:RUNNER_TEMP "vulkansdk-windows-X64-$ver.exe"
+            curl.exe -fsSL --retry 3 -o $installer "https://sdk.lunarg.com/sdk/download/$ver/windows/vulkansdk-windows-X64-$ver.exe"
+            if ($LASTEXITCODE -ne 0) { throw 'Vulkan SDK download failed' }
+            & $installer --accept-licenses --default-answer --confirm-command install
+            if ($LASTEXITCODE -ne 0) { throw 'Vulkan SDK install failed' }
+            Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
+        }
+        if (-not (Test-Path -LiteralPath "$sdk\Bin\glslc.exe")) { throw "glslc.exe missing under $sdk" }
+    - name: Export Windows VULKAN_SDK
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        "VULKAN_SDK=C:\VulkanSDK\1.4.363.0" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+    - name: Read Linux Cohere-v2 build key
+      if: runner.os == 'Linux'
+      id: cohere-linux
+      shell: bash
+      run: |
+        key=$(nice -n 19 python3 -I scripts/cohere_v2.py --print-key)
+        echo "key=$key" >> "$GITHUB_OUTPUT"
+    - name: Read MSVC Cohere-v2 build key
+      if: runner.os == 'Windows'
+      id: cohere-windows
+      shell: pwsh
+      run: |
+        $key = & .\scripts\setup-ffmpeg.ps1 -CohereCacheKeyOnly
+        if ($LASTEXITCODE -ne 0) { throw 'Cohere-v2 cache key failed' }
+        "key=$key" >> $env:GITHUB_OUTPUT
     - name: Read NeMo runner image identity
       id: nemo-image
       shell: bash
@@ -47,7 +93,17 @@ runs:
           ${{ runner.temp }}/nemo-speech/*/lib
           ${{ runner.temp }}/nemo-speech/*/include
           ${{ runner.temp }}/nemo-speech/*/share
-    - name: Restore and provision the minimal FFmpeg profiles and NeMo-Speech
+    - name: Restore built Cohere-v2 SDK by pins, patches, compiler and settings
+      uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+      with:
+        key: cohere-v2-${{ runner.os }}-${{ steps.nemo-image.outputs.key }}-${{ steps.cohere-linux.outputs.key || steps.cohere-windows.outputs.key }}
+        path: |
+          ${{ runner.temp }}/cohere-v2/*/.build-key
+          ${{ runner.temp }}/cohere-v2/*/bin
+          ${{ runner.temp }}/cohere-v2/*/lib
+          ${{ runner.temp }}/cohere-v2/*/include
+          ${{ runner.temp }}/cohere-v2/*/share
+    - name: Restore and provision the minimal FFmpeg profiles, NeMo-Speech and Cohere-v2
       if: inputs.ffmpeg-key != ''
       uses: ./.github/actions/ffmpeg
       with:

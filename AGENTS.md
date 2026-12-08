@@ -62,9 +62,13 @@ desktop GUI binary. The only "server" is an in-process, ephemeral, localhost MCP
 endpoint the app starts for agent sessions. Launching the GUI needs a display
 (`DISPLAY` is typically set on this VM).
 
-Recognition uses Nemotron Speech Streaming EN when no language or English is
-requested, otherwise Parakeet TDT v3 offline on pause-delimited pieces for its
-supported language codes. Unsupported hints return a typed error. No language
-detection runs. Both models use the same session interface and exact source clock.
-Real-model tests use explicit model roots; tests must never discover the person's
-application data. See `docs/TRANSCRIPTION.md`.
+Recognition defaults to Cohere Transcribe 2 (2B Q8_0 on a hardware Vulkan GPU
+with >= 4 GiB VRAM, Nano 456M Q8_0 on CPU-only machines) for empty/auto hints,
+English, and all 14 Cohere languages (`ar, de, el, en, es, fr, it, ja, ko, nl,
+pl, pt, vi, zh`), with 10 ms word-boundary alignment heads and automatic
+language detection on empty hints. Explicit hints for the 16 additional
+European languages supported by Parakeet TDT v3 use Parakeet offline on the CPU
+via NeMo-Speech.cpp. Unsupported hints return a typed error. All models use the
+same session interface and exact source clock. Real-model tests use explicit
+model roots; tests must never discover the person's application data. See
+`docs/TRANSCRIPTION.md`.

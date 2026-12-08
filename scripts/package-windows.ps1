@@ -6,6 +6,7 @@ param(
 
     [string]$FfmpegDir = $env:FFMPEG_DIR,
     [string]$NemoDir = $env:KINEWRIGHT_NEMO_DIR,
+    [string]$CohereDir = $env:KINEWRIGHT_COHERE_V2_DIR,
     [string]$TargetDir,
     [string]$OutputDir,
     [string]$IsccPath,
@@ -27,6 +28,8 @@ if ($FfmpegDir -and -not [System.IO.Path]::GetFullPath($FfmpegDir).Equals($owned
 # Mandatory source rebuild; cache marker/digest files cannot authorize a release.
 & (Join-Path $PSScriptRoot 'setup-ffmpeg.ps1') -NoBinaryCache -SkipBuildCachePrune
 $FfmpegDir = $env:FFMPEG_DIR
+$NemoDir = $env:KINEWRIGHT_NEMO_DIR
+$CohereDir = $env:KINEWRIGHT_COHERE_V2_DIR
 if ([string]::IsNullOrWhiteSpace($TargetDir)) {
     $TargetDir = Join-Path $repoRoot 'target\release'
 }
@@ -86,6 +89,13 @@ foreach ($name in $nemoDlls) {
         throw "NeMo SDK is missing required DLL: $name"
     }
 }
+if ([string]::IsNullOrWhiteSpace($CohereDir)) {
+    throw 'Source scripts/setup-ffmpeg.ps1 before packaging to locate the Cohere-v2 SDK'
+}
+$cohereDll = Join-Path $CohereDir 'bin/cohere_v2_c.dll'
+if (-not (Test-Path -LiteralPath $cohereDll -PathType Leaf)) {
+    throw 'Cohere-v2 SDK is missing required DLL: cohere_v2_c.dll'
+}
 
 if (Test-Path -LiteralPath $stageDir) {
     Remove-Item -LiteralPath $stageDir -Recurse -Force
@@ -102,6 +112,7 @@ foreach ($dll in $dlls) {
 foreach ($name in $nemoDlls) {
     Copy-Item -LiteralPath (Join-Path $NemoDir "bin/$name") -Destination $stageDir
 }
+Copy-Item -LiteralPath $cohereDll -Destination $stageDir
 
 # The FFmpeg CLI powers in-editor recording (screen/camera/mic capture).
 $ffmpegCli = Join-Path $repoRoot 'third_party/ffmpeg-recorder/bin/ffmpeg.exe'

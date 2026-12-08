@@ -2273,7 +2273,7 @@ pub(crate) mod feedback_capture {
                     .unwrap()
                     .sha256
                     .clone(),
-                model_sha256: kinewright_media::recognizer::ENGLISH_MODEL.files[0]
+                model_sha256: kinewright_media::recognizer::default_model().files[0]
                     .sha256
                     .into(),
                 transcript: asr(),
@@ -3532,7 +3532,7 @@ pub(crate) mod feedback_capture {
         }
         fn real_speech_control(commentary: bool) {
             use kinewright_media::{
-                recognizer::ENGLISH_MODEL,
+                recognizer::default_model,
                 sha256_file,
                 test_support::{SpeechClip, normalized_words, run_ffmpeg},
             };
@@ -3548,10 +3548,11 @@ pub(crate) mod feedback_capture {
                 );
                 return;
             };
+            let spec = default_model();
             let model = model_root
                 .join("models")
-                .join(kinewright_media::recognizer::ENGLISH_MODEL.id)
-                .join(ENGLISH_MODEL.files[0].name);
+                .join(spec.id)
+                .join(spec.files[0].name);
             let control = if commentary {
                 "s3_real_commentary_control"
             } else {
@@ -3572,29 +3573,21 @@ pub(crate) mod feedback_capture {
                     }
                 }
             }
-            if !model.is_file()
-                || sha256_file(&model).ok().as_deref() != Some(ENGLISH_MODEL.files[0].sha256)
+            if !model.is_file() || sha256_file(&model).ok().as_deref() != Some(spec.files[0].sha256)
             {
                 eprintln!(
-                    "NOT RUN {control}: pinned Nemotron Speech Streaming EN 0.6B is absent from {}",
+                    "NOT RUN {control}: pinned {} is absent from {}",
+                    spec.name,
                     model.display()
                 );
                 return;
             }
             let root = TempDirectory::new_in(&workspace_target_dir(), control);
             let cache = root.path("voice-control-cache");
-            std::fs::create_dir_all(
-                cache
-                    .join("models")
-                    .join(kinewright_media::recognizer::ENGLISH_MODEL.id),
-            )
-            .unwrap();
+            std::fs::create_dir_all(cache.join("models").join(spec.id)).unwrap();
             std::os::unix::fs::symlink(
                 &model,
-                cache
-                    .join("models")
-                    .join(kinewright_media::recognizer::ENGLISH_MODEL.id)
-                    .join(ENGLISH_MODEL.files[0].name),
+                cache.join("models").join(spec.id).join(spec.files[0].name),
             )
             .unwrap();
             let (mut owner, anchor) = setup(root.root());

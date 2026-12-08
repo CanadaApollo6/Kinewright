@@ -418,7 +418,7 @@ impl HostCommandOwner {
                                 job.progress = match &t {
                                     VoiceTranscript::AwaitingModel => format!(
                                         "{} is not installed. Audio is saved; install the model to transcribe.",
-                                        kinewright_media::recognizer::ENGLISH_MODEL.name
+                                        kinewright_media::recognizer::default_model().name
                                     ),
                                     VoiceTranscript::NoSpeech => {
                                         "No speech detected. Audio is saved.".into()

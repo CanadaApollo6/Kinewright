@@ -142,7 +142,7 @@ impl Requests {
             .change(path, Entry::evictable, |previous| {
                 let recipe = match &previous {
                     None => Recipe {
-                        identity: Identity::english(),
+                        identity: Identity::default_recognizer(),
                         language: None,
                     },
                     Some(Entry::Requested {
@@ -312,10 +312,10 @@ mod tests {
         let old = requests.admit(path, &english).unwrap();
         requests.update(path, &old, ready());
         assert!(requests.admit(path, &english).is_none());
-        let french = recipe(Some("fr"));
-        assert_eq!(french.identity.model_id, recognizer::PARAKEET_MODEL.id);
+        let russian = recipe(Some("ru"));
+        assert_eq!(russian.identity.model_id, recognizer::PARAKEET_MODEL.id);
         let current = requests
-            .admit(path, &french)
+            .admit(path, &russian)
             .expect("DQ1_LANGUAGE_REPLACES_READY");
         assert!(old.is_cancelled());
         requests.update(path, &old, ready());
@@ -331,7 +331,7 @@ mod tests {
         requests.update(path, &current, ready());
         assert!(matches!(requests.status(path), TranscriptStatus::Cancelled));
         assert!(
-            requests.admit(path, &french).is_some(),
+            requests.admit(path, &russian).is_some(),
             "cancelled request can retry"
         );
     }

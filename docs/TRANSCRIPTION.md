@@ -1,37 +1,63 @@
 # Local recognition
 
-Asset transcription and voice notes use NVIDIA NeMo-Speech.cpp 0.3.0 on the CPU.
-The native runtime is built separately from pinned source; `source
-scripts/setup-ffmpeg.sh` (Linux) or `scripts/setup-ffmpeg.ps1` (Windows) provisions
-it before cargo. See [BUILDING.md](BUILDING.md). AVX2, FMA, F16C, BMI2 and SSE4.2
-are required. Unsupported CPUs receive a typed error before model creation.
+Asset transcription and voice notes default to **Cohere Transcribe 2** (2.15B
+when a hardware Vulkan GPU with at least 4 GiB memory is available, or **Cohere
+Transcribe 2 Nano** 456M on CPU-only machines) through an isolated native
+`cohere_v2_c` library built from pinned CrispASR and ggml sources (Vulkan GPU
+with automatic AVX2 CPU fallback). Additional European language hints outside
+Cohere Transcribe 2's 14 languages use NVIDIA Parakeet TDT 0.6B v3 through
+NVIDIA NeMo-Speech.cpp 0.3.0 on the CPU. Both native runtimes are built
+separately from pinned source; `source scripts/setup-ffmpeg.sh` (Linux) or
+`scripts/setup-ffmpeg.ps1` (Windows) provisions both before cargo. See
+[BUILDING.md](BUILDING.md). AVX2, FMA, F16C, BMI2 and SSE4.2 are required on
+x86-64. Unsupported CPUs receive a typed error before model creation.
 
-## Model and licence
+## Models and licences
 
-No language hint, an empty hint, or English (`en`, `eng`, `english`, including regional tags) uses
-**NVIDIA Nemotron Speech Streaming EN 0.6B**. First-use asset
-transcription downloads its 699,872,960-byte Q8 GGUF from NVIDIA's Hugging Face
-repository, revision `ebe59e5a817142986528bbbee5dba8db7b38ed50`.
-SHA-256: `d9a01898d2a611c8764e23a1c2f45e70bbd5a425dc4de93692ac951dd603812d`.
-The authoritative file URL, size, digest, licence and notice live in
-`recognizer::ENGLISH_MODEL` in `kinewright-media`.
+No language hint, an empty hint, English (`en`, `eng`, `english`, including
+regional tags), or any of Cohere Transcribe 2's 14 supported languages (`ar`,
+`de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`)
+uses **Cohere Transcribe 2 (2B)** when a hardware Vulkan GPU with at least
+4 GiB total memory is available, otherwise **Cohere Transcribe 2 Nano (456M)**.
+An empty or omitted language hint runs automatic language detection across all
+14 languages; explicit language tags pass the normalized ISO 639-1 code to the
+decoder prompt. Both models run in verbatim mode with punctuation and dedicated
+10 ms word-boundary alignment heads.
 
-Licensed by NVIDIA Corporation under the
-[NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/).
-Runtime Apache-2.0 and third-party notices are in `LICENSES/nemo-speech/`;
-model notices and the AMI test-clip attribution are in `LICENSES/`.
+- **Cohere Transcribe 2 (2B)** (`recognizer::COHERE_2B_MODEL`): 2,313,732,064-byte
+  Q8_0 GGUF pinned to `cstr/cohere-transcribe-2.0-GGUF` revision
+  `2965d8452a2b9f951439f66bc287ec469a4118af`, SHA-256
+  `4f9e7fa9b5af1f4f993d6984f2218ffa38502a8578dc821f99aecefbea561820`.
+- **Cohere Transcribe 2 Nano (456M)** (`recognizer::COHERE_NANO_MODEL`):
+  504,498,240-byte Q8_0 GGUF pinned to `cstr/cohere-transcribe-2.0-nano-GGUF`
+  revision `9a191d6b52e9f34aeb69411cb801c0ec4931f857`, SHA-256
+  `190d17c4cc5eb57cea55d4b8dae41ec1c033c6f7e8a7bd1efcd526d0cc4e9037`.
 
-A supported non-English language hint uses **NVIDIA Parakeet TDT 0.6B v3**, offline.
-Its [pinned model card](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/blob/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/README.md)
-lists `en`, `es`, `fr`, `de`, `bg`, `hr`, `cs`, `da`, `nl`, `et`, `fi`, `el`, `hu`,
-`it`, `lv`, `lt`, `mt`, `pl`, `pt`, `ro`, `sk`, `sl`, `sv`, `ru` and `uk`.
-The primary subtag is compared without ASCII case after splitting on `-` or `_`.
-Other separators and unsupported codes return `UnsupportedLanguage` before any
-download or inference. No language detection runs. Its 713,975,456-byte Q8 GGUF is pinned to NVIDIA revision
-`541d1f99c6b0c3cd0b11a95167540bb8edefd82b`, SHA-256
-`e3880d0aaaaf2c308ea2c35016b2b895c423eb3fda924c1b463d1c19b7f4d32e`.
+Both checkpoints are licensed by Cohere and Cohere Labs under
+[Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0). Runtime MIT notices
+are in `LICENSES/cohere-v2/`; model attribution is in
+`LICENSES/Cohere-models-NOTICE.txt`.
+
+A supported European language hint outside Cohere Transcribe 2's 14 languages
+(`bg`, `hr`, `cs`, `da`, `et`, `fi`, `hu`, `lv`, `lt`, `mt`, `ro`, `sk`, `sl`,
+`sv`, `ru`, `uk`) uses **NVIDIA Parakeet TDT 0.6B v3**, offline on the CPU via
+NeMo-Speech.cpp. Its [pinned model card](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/blob/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/README.md)
+lists 25 languages. The primary subtag is compared without ASCII case after
+splitting on `-` or `_`. Other separators and unsupported codes return
+`UnsupportedLanguage` before any download or inference. Its 713,975,456-byte Q8
+GGUF is pinned to NVIDIA revision `541d1f99c6b0c3cd0b11a95167540bb8edefd82b`,
+SHA-256 `e3880d0aaaaf2c308ea2c35016b2b895c423eb3fda924c1b463d1c19b7f4d32e`.
 The file, attribution and [CC-BY-4.0 licence](https://creativecommons.org/licenses/by/4.0/)
 are described in `recognizer::PARAKEET_MODEL` and `LICENSES/NVIDIA-models-NOTICE.txt`.
+
+**NVIDIA Nemotron Speech Streaming EN 0.6B** (`recognizer::ENGLISH_MODEL`)
+remains available in `kinewright-media` for legacy/streaming NeMo tests. Its
+699,872,960-byte Q8 GGUF is pinned to NVIDIA revision
+`ebe59e5a817142986528bbbee5dba8db7b38ed50`, SHA-256
+`d9a01898d2a611c8764e23a1c2f45e70bbd5a425dc4de93692ac951dd603812d`, licensed
+under the [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/).
+Runtime Apache-2.0 and third-party notices are in `LICENSES/nemo-speech/`;
+model notices and the AMI test-clip attribution are in `LICENSES/`.
 
 Models, media caches, recordings, investigator settings, recovery journals and
 feedback captures share one root. Linux data lives in `$XDG_DATA_HOME/kinewright`
@@ -57,29 +83,26 @@ private model cache must not be edited during inference.
 
 The public `Recognizer` creates a borrowed `Session`: feed finite mono 16 kHz
 samples, step, commit at the fed source-clock position, then finish and drain.
-Feeds contain at most 2,560 samples (160 ms). EN uses explicit lookahead 13,
-verbatim output, punctuation and at most four CPU threads. Parakeet exposes
-its offline capability through the same session interface: it retains one piece,
-then decodes on the step after commit or finish. It has no streaming lookahead.
-Both adapters use the same configured feed size, pause policy and source clock.
+Feeds contain at most 2,560 samples (160 ms). Cohere Transcribe 2 (2B and Nano)
+runs offline on bounded pause-delimited pieces up to 35 seconds (`target_us =
+32.5 s`, `search_us = 2.5 s`, matching the model's 35-second window and 5-second
+quiet-split search), reusing one loaded model across language hints without
+reloading weights. Parakeet uses the same offline session interface with a
+65-second rolling pause window (`target_us = 60 s`, `search_us = 5 s`).
+Nemotron EN uses explicit lookahead 13, verbatim output, punctuation and at most
+four CPU threads. All adapters share the same configured feed size and exact
+source clock.
 
-Asset decoding retains about 65 seconds of PCM. A private pause finder measures
-10 ms mean-square levels and chooses the quietest 300 ms span within five seconds
-of the next 60-second boundary. One streaming session continues across these
-commits. Parakeet decodes each bounded piece separately. The streaming adapter
-normalises native stream-global times to window-relative times; the offline
-adapter returns piece-relative times. The session adds the window epoch exactly once. A commit never resets the
-source clock. Word times and audio progress are integer microseconds. Recognition
-is tagged `DecoderTokenEstimates`. Nemotron EN uses greedy RNN-T token-emission frames:
-its end is the final lexical token's frame plus one 80 ms encoder frame. A
-single-token word therefore has an 80 ms span, not a measured speech duration.
-Parakeet TDT uses predicted token durations. Both are approximate decoder
-alignments that can lag or miss sound; **neither end is a measured speech end or
-safe cut edge**. No longer end is invented from blanks or the next word.
-The check report's `hole_basis: approximate_transcript_intervals` labels both
-`holes` and `sounding_holes`: they depend on those approximate intervals. Sound
-in such a gap may be an aligned word's tail, not missing transcript speech. No confidence
-or speaker information is invented by the recogniser.
+A private pause finder measures 10 ms mean-square levels and chooses the quietest
+300 ms span inside the search window. The streaming adapter normalises native
+stream-global times to window-relative times; offline adapters return
+piece-relative times. The session adds the window epoch exactly once. A commit
+never resets the source clock. Word times and audio progress are integer
+microseconds. Cohere Transcribe 2 recognition is tagged `WordBoundaryAlignment`
+(10 ms CTC + dilated-convolution word boundary head); NeMo recognition is tagged
+`DecoderTokenEstimates`. Acoustic `SoundProfile` evidence still governs safe
+dialogue cut edges regardless of neural timing source. No confidence or speaker
+information is invented by the recogniser.
 
 A process-wide serial worker serves assets and voice notes. Queued work reuses
 one resident recogniser. Switching models drops the old model before loading
@@ -98,10 +121,11 @@ again before its result is published.
 ## Cache and voice notes
 
 Exact microsecond recognition and its timing source are stored under
-`transcripts/v6` and `voice-transcripts/v6`. Keys include source SHA-256, frame
+`transcripts/v8` and `voice-transcripts/v8`. Keys include source SHA-256, frame
 rate, duration, language request and the full recogniser identity: model id and
-file hash, runtime version, native build key, threads, lookahead, feed size,
-punctuation/verbatim settings and pause policy. The identity records the fixed
+file hash, runtime version, native build key, compute backend (`vulkan` or
+`cpu`), threads, lookahead, feed size, punctuation/verbatim settings and pause
+policy. The identity records the fixed
 four-thread configuration; only the native call clamps it to machine capacity.
 Changing the requested model replaces a ready result and cancels an older request.
 Live request entries are retained until the worker finishes them. Only completed
@@ -138,8 +162,12 @@ recognition within one build, measure steps, and check cancellation and release.
 
 For Parakeet, run `recognizer::real::dq1_real_parakeet_ami_short_keeps_um_and_known_words`
 with `--exact --ignored --nocapture`. Its AMI8 and AMI30 measurement tests use the
-same fixture variables above. These tests always use explicit model and fixture
-paths and temporary verification receipts.
+same fixture variables above. For Cohere Transcribe 2, set
+`KINEWRIGHT_COHERE_NANO_MODEL_DIR` or `KINEWRIGHT_COHERE_2B_MODEL_DIR` and run
+`recognizer::real::cohere_real_nano_` or
+`recognizer::real::cohere_real_2b_vulkan_ami_short_keeps_um_and_known_words`
+with `--ignored --nocapture --test-threads=1`. These tests always use explicit
+model and fixture paths and temporary verification receipts.
 
 Links above the chosen data or explicit model root are resolved through its parent;
 the root itself and entries below it must be real entries, never links or reparse points.

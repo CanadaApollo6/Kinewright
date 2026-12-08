@@ -268,24 +268,41 @@ PowerShell session before building, testing, or launching Kinewright.
 
 ## Recognition runtime
 
-The existing setup command also provisions NeMo-Speech.cpp v0.3.0 from commit
-`20999cc921d2b14aa58708f61756a8b2e787ba20`, llama.cpp
-`bd4f514db14d87fded667787a7a963bfbaa98e89` and SentencePiece
-`31646a467d2051eb904e0b45de3a73e91fe1c1e3`. Each source is fetched by its full
-commit hash from its official GitHub repository, and detached `HEAD` is checked
-against that pin. CMake builds against the
-prepared dependency prefix without fetching anything. The SDK cache key includes
-pins, patches, compiler and build settings; CI additionally keys by runner image.
-Missing CMake or Ninja is reported before compilation. Only `lib`, `bin`, `include`, `share`
-and `.build-key` remain after installation. Cargo's media `build.rs` only links.
+The existing setup command also provisions two isolated native recognition
+runtimes from pinned source:
 
-The CPU build uses `GGML_NATIVE=OFF`; it requires AVX2, FMA, F16C, BMI2 and SSE4.2.
-Model loading checks these features before calling the native library. Set up each
-shell before cargo so `KINEWRIGHT_NEMO_DIR`, the native search path and the runtime
-loader path are present. Direct rustc probes linking workspace crates also need
-`-L native=$KINEWRIGHT_NEMO_DIR/lib`.
+- **Cohere Transcribe 2 (`cohere_v2_c`)** from pinned CrispASR (`2e486a97...`),
+  ggml (`1c9bc994...`), and Khronos Vulkan/SPIR-V headers
+  (`scripts/cohere-v2-pins.json`), with Vulkan GPU acceleration (automatic CPU
+  AVX2 fallback when no hardware Vulkan GPU is present) and strict symbol
+  hiding so its static `ggml` never collides with NeMo's `ggml`. Requires
+  `glslc` on Linux (`glslc` on Ubuntu, `shaderc` on Arch) or the LunarG Vulkan
+  SDK on Windows (`KINEWRIGHT_COHERE_V2_CPU_ONLY=1` disables Vulkan for
+  CPU-only builds). Exported as `KINEWRIGHT_COHERE_V2_DIR`.
+- **NeMo-Speech.cpp v0.3.0** from commit
+  `20999cc921d2b14aa58708f61756a8b2e787ba20`, llama.cpp
+  `bd4f514db14d87fded667787a7a963bfbaa98e89` and SentencePiece
+  `31646a467d2051eb904e0b45de3a73e91fe1c1e3`, used for Parakeet's 16 European
+  languages outside Cohere Transcribe 2's 14 languages. Exported as
+  `KINEWRIGHT_NEMO_DIR`.
 
-Packaging copies both NeMo shared libraries and the notices under `LICENSES/`.
+Each source is fetched by its full commit hash from its official GitHub
+repository, and detached `HEAD` is checked against that pin. CMake builds
+against the prepared dependency prefix without fetching anything. Each SDK
+cache key includes pins, patches, compiler and build settings; CI additionally
+keys by runner image. Missing CMake or Ninja is reported before compilation.
+Only `lib`, `bin`, `include`, `share` and `.build-key` remain after
+installation. Cargo's media `build.rs` only links.
+
+Both CPU paths use `GGML_NATIVE=OFF`; they require AVX2, FMA, F16C, BMI2 and
+SSE4.2. Model loading checks these features before calling either native
+library. Set up each shell before cargo so `KINEWRIGHT_NEMO_DIR`,
+`KINEWRIGHT_COHERE_V2_DIR`, the native search paths and the runtime loader path
+are present. Direct rustc probes linking workspace crates also need
+`-L native=$KINEWRIGHT_NEMO_DIR/lib -L native=$KINEWRIGHT_COHERE_V2_DIR/lib`.
+
+Packaging copies both NeMo shared libraries, `cohere_v2_c`, and the notices
+under `LICENSES/`.
 Linux additionally requires the system OpenMP runtime (`libgomp.so.1`). Windows
 OpenMP installer work remains the follow-up noted above. Recognition uses CPU
 inference on both platforms. Model files and licences, cache identity, session

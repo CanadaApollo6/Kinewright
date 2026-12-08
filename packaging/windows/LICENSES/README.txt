@@ -33,13 +33,18 @@ the FFmpeg project.
 Local speech recognition
 ------------------------
 
-This package includes NVIDIA NeMo-Speech.cpp v0.3.0, built from pinned source
-under Apache-2.0. The complete licence and upstream third-party notices are in
-nemo-speech/ beside this file. Source: https://github.com/NVIDIA/NeMo-Speech.cpp
+This package includes an isolated Cohere Transcribe 2 runtime (cohere_v2_c)
+built from pinned CrispASR and ggml sources under the MIT license. The complete
+licenses and source pins are in cohere-v2/ beside this file.
+Cohere Transcribe 2 (2B) and Cohere Transcribe 2 Nano (456M) GGUF weights are
+downloaded separately under Apache-2.0; see Cohere-models-NOTICE.txt.
 
-The NVIDIA Nemotron Speech Streaming EN 0.6B weights are downloaded separately.
-Licensed by NVIDIA Corporation under the NVIDIA Open Model License:
-https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/
+This package also includes NVIDIA NeMo-Speech.cpp v0.3.0, built from pinned
+source under Apache-2.0, for additional European language hints. The complete
+licence and upstream third-party notices are in nemo-speech/ beside this file.
+Source: https://github.com/NVIDIA/NeMo-Speech.cpp
+
+The NVIDIA Nemotron and Parakeet weights are downloaded separately.
 See NVIDIA-models-NOTICE.txt for the pinned model sources and attribution.
 
 Embedded fonts

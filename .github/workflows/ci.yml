@@ -87,6 +87,7 @@ jobs:
           session python scripts/slow_tests.py lint
           session python scripts/slow_tests_selftest.py
           session python scripts/nemo_speech_selftest.py
+          session python scripts/cohere_v2_selftest.py
           session python scripts/ci_shards_selftest.py
           session python scripts/ms2_client_boundary.py
           session python scripts/ms2_client_boundary_selftest.py
@@ -266,6 +267,7 @@ jobs:
           set -euo pipefail
           cargo build -p kinewright-media --features test-util --bin nemo-load-probe
           echo "sha=$(target/debug/nemo-load-probe model-key)" >> "$GITHUB_OUTPUT"
+          echo "cohere_sha=$(target/debug/nemo-load-probe cohere-nano-model-key)" >> "$GITHUB_OUTPUT"
       - name: Read EN model pin from the application spec (Windows)
         if: runner.os == 'Windows'
         id: model-windows
@@ -277,11 +279,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Model installer build failed' }
           $sha = & .\target\debug\nemo-load-probe.exe model-key
           if ($LASTEXITCODE -ne 0) { throw 'Model pin failed' }
+          $cohereSha = & .\target\debug\nemo-load-probe.exe cohere-nano-model-key
+          if ($LASTEXITCODE -ne 0) { throw 'Cohere model pin failed' }
           "sha=$sha" >> $env:GITHUB_OUTPUT
+          "cohere_sha=$cohereSha" >> $env:GITHUB_OUTPUT
       - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ runner.temp }}/asr-models
-          key: asr-en-${{ runner.os }}-${{ steps.model-linux.outputs.sha || steps.model-windows.outputs.sha }}
+          key: asr-en-${{ runner.os }}-${{ steps.model-linux.outputs.sha || steps.model-windows.outputs.sha }}-${{ steps.model-linux.outputs.cohere_sha || steps.model-windows.outputs.cohere_sha }}
       - uses: ./.github/actions/ci-user-session
         if: runner.os == 'Linux'
       - name: Verify or download EN and recognise the committed AMI clip (Linux)
@@ -292,10 +297,14 @@ jobs:
           set -euo pipefail
           model_dir=$(target/debug/nemo-load-probe provision "$RUNNER_TEMP/asr-models")
           export KINEWRIGHT_ASR_MODEL_DIR="$model_dir"
+          cohere_dir=$(target/debug/nemo-load-probe provision-cohere-nano "$RUNNER_TEMP/asr-models")
+          export KINEWRIGHT_COHERE_NANO_MODEL_DIR="$cohere_dir"
           session() { systemd-run --user --scope --quiet --collect -- "$@"; }
           session cat /proc/self/cgroup | sed 's/^/test cgroup: /'
           session cargo test -p kinewright-media --lib recognizer::real::dq1_real_ami_short_ -- --ignored --nocapture --test-threads=1 | tee recognition.log
           nice -n 19 python3 -I -c 'from pathlib import Path; assert "test result: ok. 2 passed; 0 failed; 0 ignored;" in Path("recognition.log").read_text()'
+          session cargo test -p kinewright-media --lib recognizer::real::cohere_real_nano_ -- --ignored --nocapture --test-threads=1 | tee cohere-recognition.log
+          nice -n 19 python3 -I -c 'from pathlib import Path; assert "test result: ok. 2 passed; 0 failed; 0 ignored;" in Path("cohere-recognition.log").read_text()'
       - name: Verify or download EN and recognise the committed AMI clip (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -304,9 +313,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Native setup failed' }
           $env:KINEWRIGHT_ASR_MODEL_DIR = & .\target\debug\nemo-load-probe.exe provision (Join-Path $env:RUNNER_TEMP 'asr-models')
           if ($LASTEXITCODE -ne 0) { throw 'Model installation failed' }
+          $env:KINEWRIGHT_COHERE_NANO_MODEL_DIR = & .\target\debug\nemo-load-probe.exe provision-cohere-nano (Join-Path $env:RUNNER_TEMP 'asr-models')
+          if ($LASTEXITCODE -ne 0) { throw 'Cohere Nano installation failed' }
           cargo test -p kinewright-media --lib recognizer::real::dq1_real_ami_short_ -- --ignored --nocapture --test-threads=1 | Tee-Object recognition.log
           if ($LASTEXITCODE -ne 0) { throw 'Real EN recognition failed' }
           if ((Get-Content recognition.log -Raw) -notmatch 'test result: ok\. 2 passed; 0 failed; 0 ignored;') { throw 'Expected exactly two real recognition tests' }
+          cargo test -p kinewright-media --lib recognizer::real::cohere_real_nano_ -- --ignored --nocapture --test-threads=1 | Tee-Object cohere-recognition.log
+          if ($LASTEXITCODE -ne 0) { throw 'Real Cohere Nano recognition failed' }
+          if ((Get-Content cohere-recognition.log -Raw) -notmatch 'test result: ok\. 2 passed; 0 failed; 0 ignored;') { throw 'Expected exactly two real Cohere Nano tests' }
 
   result:
     name: CI result

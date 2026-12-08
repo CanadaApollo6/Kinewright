@@ -2554,19 +2554,19 @@ mod tests {
             );
             return;
         };
+        let spec = kinewright_media::recognizer::default_model();
         let model = std::path::PathBuf::from(model_data)
             .join("models")
-            .join(kinewright_media::recognizer::ENGLISH_MODEL.id)
-            .join(kinewright_media::recognizer::ENGLISH_MODEL.files[0].name);
-        if kinewright_media::sha256_file(&model).ok().as_deref()
-            != Some(kinewright_media::recognizer::ENGLISH_MODEL.files[0].sha256)
-        {
+            .join(spec.id)
+            .join(spec.files[0].name);
+        if kinewright_media::sha256_file(&model).ok().as_deref() != Some(spec.files[0].sha256) {
             assert!(
                 std::env::var_os("KINEWRIGHT_C9_CONTROL_REQUIRED").is_none(),
                 "C9_REAL_MODEL_REQUIRED"
             );
             eprintln!(
-                "NOT RUN c9_studio_real_spoken_note_edit_and_batch: pinned Nemotron Speech Streaming EN 0.6B is not installed"
+                "NOT RUN c9_studio_real_spoken_note_edit_and_batch: pinned {} is not installed",
+                spec.name
             );
             return;
         }
@@ -2630,10 +2630,7 @@ mod tests {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(240);
         let mut capture_path = None;
-        eprintln!(
-            "C9_G11_MODEL_SHA256 {}",
-            kinewright_media::recognizer::ENGLISH_MODEL.files[0].sha256
-        );
+        eprintln!("C9_G11_MODEL_SHA256 {}", spec.files[0].sha256);
         loop {
             app.voice_frame();
             if let State::Upload { captured, .. } = &app.focused().studio.voice.state {
