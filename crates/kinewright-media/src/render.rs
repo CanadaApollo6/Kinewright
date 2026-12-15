@@ -91,6 +91,12 @@ struct DecodedLayer {
     mode: LayerMode,
 }
 
+impl Drop for DecodedLayer {
+    fn drop(&mut self) {
+        self.frame.recycle_in_place();
+    }
+}
+
 impl CompositorInput for DecodedLayer {
     const FORMAT: wgpu::TextureFormat = WorkingFrame::FORMAT;
     const BYTES_PER_PIXEL: u32 = WorkingFrame::BYTES_PER_PIXEL;
@@ -829,6 +835,12 @@ pub(crate) struct FrameRenderer {
     decoders: Option<DecoderGauge>,
 }
 
+impl Drop for FrameRenderer {
+    fn drop(&mut self) {
+        crate::frame::clear_working_buffer_pool();
+    }
+}
+
 impl FrameRenderer {
     #[cfg(test)]
     pub(crate) fn legacy_preview_fixture(gpu: GpuContext) -> Self {
@@ -899,20 +911,18 @@ impl FrameRenderer {
 
     /// PF1 K-6: the playback preview's renderer.
     pub(crate) fn new_preview(gpu: GpuContext) -> Self {
-        Self {
-            preview: Some(PreviewDemand::default()),
-            ..Self::new(gpu)
-        }
+        let mut renderer = Self::new(gpu);
+        renderer.preview = Some(PreviewDemand::default());
+        renderer
     }
 
     /// Sequential delivery export renderer: splits prefetch across concurrent
     /// video streams and keeps separate decoder slots when overlapping clips
     /// read the same source asset at different timestamps.
     pub(crate) fn new_export(gpu: GpuContext) -> Self {
-        Self {
-            sequential_export: true,
-            ..Self::new(gpu)
-        }
+        let mut renderer = Self::new(gpu);
+        renderer.sequential_export = true;
+        renderer
     }
 
     #[cfg(test)]
@@ -1139,6 +1149,7 @@ impl FrameRenderer {
         self.video_sources.clear();
         self.source_order.clear();
         self.single_slot_sources.clear();
+        crate::frame::clear_working_buffer_pool();
     }
 
     /// K-1: the bytes of the title rasters cached now.
@@ -1411,6 +1422,37 @@ impl FrameRenderer {
                 &layers,
                 &document.color_context.delivery,
                 Some(&self.lut_library),
+            )
+            .map_err(attribute_layer(&decoded_layers, project_at))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_delivery_into(
+        &mut self,
+        document: &Document,
+        project_at: TimeCode,
+        resolution: (u32, u32),
+        scale: RenderScale,
+        strategy: DecodeStrategy,
+        dst: &mut [u8],
+        dst_stride: usize,
+    ) -> Result<(), MediaError> {
+        let decoded_layers = self.decoded_layers(
+            document,
+            project_at,
+            resolution,
+            scale,
+            Video::Decode(strategy),
+        )?;
+        let layers = compositor_layers(&decoded_layers);
+        self.compositor
+            .render_delivery_into_with_luts(
+                resolution,
+                &layers,
+                &document.color_context.delivery,
+                Some(&self.lut_library),
+                dst,
+                dst_stride,
             )
             .map_err(attribute_layer(&decoded_layers, project_at))
     }

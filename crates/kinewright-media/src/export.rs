@@ -625,54 +625,145 @@ fn encode_document(
         .ok_or_else(|| MediaError::Backend("audio output stream disappeared".to_owned()))?
         .time_base();
 
-    let mut renderer = FrameRenderer::new_export(gpu);
-    match source {
-        ExportSource::Legacy(context) => {
-            renderer.set_legacy_media(Some(context.grant));
-            renderer.set_lut_library(context.library);
-        }
-        ExportSource::Owned(inputs) => {
-            renderer.set_inputs(Some(Arc::clone(inputs)));
-            renderer.set_lut_library(Arc::clone(&inputs.lut));
-            renderer.set_export_stop(&settings.cancellation);
-        }
-    }
     let mut delivery_filter = delivery_filter_graph(settings.resolution, delivery_depth)?;
-    for output_frame in 0..total_frames {
-        checks.check()?;
-        let output_at = TimeCode(i64::try_from(output_frame).unwrap_or(i64::MAX));
-        let project_at =
-            map_frames_with_rounding(output_at, settings.fps, document.fps, FrameRounding::Floor)
-                .map_err(|error| MediaError::Backend(error.to_string()))?;
-        let project_at = TimeCode(project_at.0.min(document.duration.0.saturating_sub(1)));
-        let composed = renderer.render_delivery(
-            document,
-            project_at,
-            settings.resolution,
-            crate::render::RenderScale::FullResolution,
-            crate::render::DecodeStrategy::Sequential,
-        )?;
-        let mut rgba = ffmpeg::frame::Video::new(
-            DELIVERY_INTERMEDIATE_PIXEL,
-            settings.resolution.0,
-            settings.resolution.1,
-        );
-        stamp_rgba_color(&mut rgba);
-        copy_rgba64_to_frame(&composed.rgba64le, &mut rgba)?;
-        let mut yuv = delivery_filter.run(&rgba)?;
-        stamp_delivery_yuv_color(&mut yuv);
-        yuv.set_pts(Some(i64::try_from(output_frame).unwrap_or(i64::MAX)));
-        video_encoder.send_frame(&yuv).map_err(backend)?;
-        drain_packets(
-            &mut video_encoder,
-            &mut muxer,
-            video_stream_index,
-            video_time_base,
-            video_output_time_base,
-            packet_duration,
-            checks,
-        )?;
-        send_progress(progress, output_frame.saturating_add(1), total_frames);
+    if total_frames > 0 {
+        let (rendered_tx, rendered_rx) =
+            crossbeam_channel::bounded::<Result<(u64, ffmpeg::frame::Video), MediaError>>(2);
+        let (recycle_tx, recycle_rx) = crossbeam_channel::bounded::<ffmpeg::frame::Video>(2);
+        for _ in 0..2 {
+            let mut rgba = ffmpeg::frame::Video::new(
+                DELIVERY_INTERMEDIATE_PIXEL,
+                settings.resolution.0,
+                settings.resolution.1,
+            );
+            stamp_rgba_color(&mut rgba);
+            let _ = recycle_tx.send(rgba);
+        }
+        let abort = std::sync::atomic::AtomicBool::new(false);
+        let abort_ref = &abort;
+        let encode_result: Result<(), MediaError> = std::thread::scope(|scope| {
+            let render_handle = scope.spawn(move || {
+                let mut renderer = FrameRenderer::new_export(gpu);
+                let owned_inputs = match source {
+                    ExportSource::Legacy(context) => {
+                        renderer.set_legacy_media(Some(context.grant));
+                        renderer.set_lut_library(context.library);
+                        None
+                    }
+                    ExportSource::Owned(inputs) => {
+                        renderer.set_inputs(Some(Arc::clone(inputs)));
+                        renderer.set_lut_library(Arc::clone(&inputs.lut));
+                        renderer.set_export_stop(&settings.cancellation);
+                        Some(Arc::clone(inputs))
+                    }
+                };
+                for output_frame in 0..total_frames {
+                    if abort_ref.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    if let Some(inputs) = &owned_inputs
+                        && let Err(error) = inputs.check_read_authority()
+                    {
+                        let _ = rendered_tx.send(Err(error));
+                        return;
+                    }
+                    if let Err(error) = check_cancelled(settings) {
+                        let _ = rendered_tx.send(Err(error));
+                        return;
+                    }
+                    let Ok(mut rgba) = recycle_rx.recv() else {
+                        break;
+                    };
+                    let output_at = TimeCode(i64::try_from(output_frame).unwrap_or(i64::MAX));
+                    let project_at = match map_frames_with_rounding(
+                        output_at,
+                        settings.fps,
+                        document.fps,
+                        FrameRounding::Floor,
+                    ) {
+                        Ok(frame) => TimeCode(frame.0.min(document.duration.0.saturating_sub(1))),
+                        Err(error) => {
+                            let _ = rendered_tx.send(Err(MediaError::Backend(error.to_string())));
+                            return;
+                        }
+                    };
+                    let stride = rgba.stride(0);
+                    let render_res = renderer.render_delivery_into(
+                        document,
+                        project_at,
+                        settings.resolution,
+                        crate::render::RenderScale::FullResolution,
+                        crate::render::DecodeStrategy::Sequential,
+                        rgba.data_mut(0),
+                        stride,
+                    );
+                    match render_res {
+                        Ok(()) => {
+                            if rendered_tx.send(Ok((output_frame, rgba))).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = rendered_tx.send(Err(error));
+                            return;
+                        }
+                    }
+                }
+            });
+
+            let mut main_result = Ok(());
+            for _ in 0..total_frames {
+                if let Err(error) = checks.check() {
+                    main_result = Err(error);
+                    break;
+                }
+                let Ok(item) = rendered_rx.recv() else {
+                    break;
+                };
+                let (output_frame, rgba) = match item {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        main_result = Err(error);
+                        break;
+                    }
+                };
+                let mut yuv = match delivery_filter.run(&rgba) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        main_result = Err(error);
+                        break;
+                    }
+                };
+                let _ = recycle_tx.send(rgba);
+                stamp_delivery_yuv_color(&mut yuv);
+                yuv.set_pts(Some(i64::try_from(output_frame).unwrap_or(i64::MAX)));
+                if let Err(error) = video_encoder.send_frame(&yuv).map_err(backend) {
+                    main_result = Err(error);
+                    break;
+                }
+                if let Err(error) = drain_packets(
+                    &mut video_encoder,
+                    &mut muxer,
+                    video_stream_index,
+                    video_time_base,
+                    video_output_time_base,
+                    packet_duration,
+                    checks,
+                ) {
+                    main_result = Err(error);
+                    break;
+                }
+                send_progress(progress, output_frame.saturating_add(1), total_frames);
+            }
+            if main_result.is_err() {
+                abort_ref.store(true, std::sync::atomic::Ordering::Release);
+            }
+            drop(rendered_rx);
+            drop(recycle_tx);
+            let _ = render_handle.join();
+            main_result
+        });
+        encode_result?;
     }
     video_encoder.send_eof().map_err(backend)?;
     drain_packets(
@@ -824,10 +915,12 @@ fn find_codec(name: &str, expected_id: ffmpeg::codec::Id) -> Result<ffmpeg::Code
 /// BT.709-coded 16-bit intermediate codes, on the
 /// [`DELIVERY_INTERMEDIATE_WHITE`](crate::color_pipeline::DELIVERY_INTERMEDIATE_WHITE)
 /// scale swscale expects, and must not be requantized or rescaled here.
+#[cfg(test)]
 fn copy_rgba64_to_frame(rgba: &[u8], frame: &mut ffmpeg::frame::Video) -> Result<(), MediaError> {
     copy_packed_rows(rgba, frame, DELIVERY_INTERMEDIATE_BYTES_PER_PIXEL)
 }
 
+#[cfg(test)]
 fn copy_packed_rows(
     rgba: &[u8],
     frame: &mut ffmpeg::frame::Video,
@@ -864,6 +957,7 @@ fn copy_packed_rows(
 /// to limited-range luma 236 instead of legal white 235 at 8 bits, and 943
 /// instead of 940 at 10 bits.
 const DELIVERY_INTERMEDIATE_PIXEL: ffmpeg::format::Pixel = ffmpeg::format::Pixel::RGBA64LE;
+#[cfg(test)]
 const DELIVERY_INTERMEDIATE_BYTES_PER_PIXEL: usize = 8;
 
 /// The only video encoder that may carry the managed delivery tags.
