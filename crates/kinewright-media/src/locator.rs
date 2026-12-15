@@ -54,6 +54,10 @@ impl Drop for DenyLocatorOpens {
     }
 }
 
+pub(crate) fn opens_denied() -> bool {
+    PATH_OPENS_DENIED.get()
+}
+
 pub(crate) fn before_file_open() -> Result<(), MediaError> {
     if PATH_OPENS_DENIED.get() {
         return Err(MediaError::Backend(

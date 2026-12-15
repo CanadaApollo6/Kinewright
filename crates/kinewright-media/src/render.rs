@@ -89,11 +89,14 @@ struct DecodedLayer {
     effects: Vec<Effect>,
     transition: TransitionRenderParams,
     mode: LayerMode,
+    recycle_on_drop: bool,
 }
 
 impl Drop for DecodedLayer {
     fn drop(&mut self) {
-        self.frame.recycle_in_place();
+        if self.recycle_on_drop {
+            self.frame.recycle_in_place();
+        }
     }
 }
 
@@ -697,6 +700,11 @@ thread_local! {
 }
 
 impl DecoderGauge {
+    /// The gauge active on the current thread, if any.
+    pub(crate) fn current() -> Option<Self> {
+        DECODER_GAUGE.with(|gauge| gauge.borrow().clone())
+    }
+
     /// Decoders open now.
     pub(crate) fn open(&self) -> u64 {
         self.0.load(std::sync::atomic::Ordering::Acquire)
@@ -1726,6 +1734,7 @@ impl FrameRenderer {
                     effects: layer.effects,
                     transition: layer.transition,
                     mode: pixels(layer.blend_mode),
+                    recycle_on_drop: matches!(video, Video::Decode(_)),
                 })
             }
             TimelineVisualLayer::Title(layer) => {
@@ -1740,6 +1749,7 @@ impl FrameRenderer {
                     effects: layer.effects,
                     transition: layer.transition,
                     mode: pixels(layer.blend_mode),
+                    recycle_on_drop: false,
                 })
             }
             TimelineVisualLayer::Solid(layer) => {
@@ -1754,6 +1764,7 @@ impl FrameRenderer {
                     effects: layer.effects,
                     transition: layer.transition,
                     mode: pixels(layer.blend_mode),
+                    recycle_on_drop: false,
                 })
             }
             // MO2 R18: the compositor ignores an adjustment's frame and
@@ -1768,6 +1779,7 @@ impl FrameRenderer {
                     blend: layer.blend_mode,
                     role: LayerRole::Adjustment,
                 },
+                recycle_on_drop: false,
             }),
         }
     }
@@ -2590,6 +2602,7 @@ mod tests {
                 effects: vec![],
                 transition: TransitionRenderParams::default(),
                 mode: LayerMode::NORMAL,
+                recycle_on_drop: false,
             }
             .residency()
             .unwrap()

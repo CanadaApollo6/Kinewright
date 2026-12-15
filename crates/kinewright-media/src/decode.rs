@@ -2008,6 +2008,49 @@ fn build_bilinear_taps(src_len: usize, dst_len: usize) -> Vec<BilinearTap> {
         .collect()
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn build_left_sited_chroma_horiz_taps(
+    src_luma_w: usize,
+    chroma_w: usize,
+    dst_w: usize,
+) -> Vec<BilinearTap> {
+    let max_idx = chroma_w.saturating_sub(1);
+    let luma_scale = (src_luma_w as f64) / (dst_w as f64);
+    (0..dst_w)
+        .map(|i| {
+            // Left-sited 4:2:0: chroma sample cx sits at luma column 2*cx.
+            let pos = (((i as f64) + 0.5) * luma_scale - 0.5) * 0.5;
+            if pos <= 0.0 {
+                BilinearTap {
+                    i0: 0,
+                    i1: 0,
+                    w1: 0,
+                }
+            } else {
+                let f = pos.floor() as usize;
+                if f >= max_idx {
+                    BilinearTap {
+                        i0: max_idx,
+                        i1: max_idx,
+                        w1: 0,
+                    }
+                } else {
+                    let frac = ((pos - (f as f64)) * 256.0).round() as u32;
+                    BilinearTap {
+                        i0: f,
+                        i1: f + 1,
+                        w1: frac.min(256),
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
 #[inline]
 fn sample_bilinear_u8(r0: &[u8], r1: &[u8], x: BilinearTap, wy1: u32) -> usize {
     let wx0 = 256 - x.w1;
@@ -2041,7 +2084,7 @@ fn fill_direct_yuv420_scaled(
     }
     let luma_horiz = build_bilinear_taps(src_w, dst_w);
     let luma_vert = build_bilinear_taps(src_h, dst_h);
-    let chroma_horiz = build_bilinear_taps(cw, dst_w);
+    let chroma_horiz = build_left_sited_chroma_horiz_taps(src_w, cw, dst_w);
     let chroma_vert = build_bilinear_taps(ch, dst_h);
     let luts = Bt709YuvLuts::get(range);
 
@@ -5629,5 +5672,119 @@ mod tests {
         }
         } } } } } }
         assert!(separable > 0 && rejected > 0, "{separable} {rejected}");
+    }
+
+    fn random_yuv420p_frame(width: u32, height: u32, seed: u64) -> ffmpeg::frame::Video {
+        let mut yuv = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, width, height);
+        let mut state = seed;
+        let mut next_u8 = || -> u8 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 56) as u8
+        };
+        let (w, h) = (
+            usize::try_from(width).unwrap(),
+            usize::try_from(height).unwrap(),
+        );
+        for (plane, (pw, ph)) in [(0, (w, h)), (1, (w / 2, h / 2)), (2, (w / 2, h / 2))] {
+            let stride = yuv.stride(plane);
+            let data = yuv.data_mut(plane);
+            for row in 0..ph {
+                for col in 0..pw {
+                    data[row * stride + col] = next_u8();
+                }
+            }
+        }
+        yuv
+    }
+
+    #[test]
+    fn direct_yuv420_unscaled_matches_managed_filter_graph_bit_for_bit() {
+        ffmpeg::init().expect("ffmpeg init");
+        let (width, height) = (64_u32, 32_u32);
+
+        for (color_range, in_range_arg) in
+            [(ColorRange::Limited, "mpeg"), (ColorRange::Full, "jpeg")]
+        {
+            let seed =
+                0x517c_c1b7_2722_0a95_u64 ^ u64::from(matches!(color_range, ColorRange::Full));
+            let yuv = random_yuv420p_frame(width, height, seed);
+            let desc = described(
+                ColorPrimaries::Bt709,
+                ColorWhitePoint::D65,
+                ColorMatrix::Bt709,
+                color_range.clone(),
+                ColorBitDepth::Eight,
+                ColorTransfer::Bt709,
+            );
+            let managed = ManagedSource::with_conversion(&desc, None).expect("managed BT.709");
+
+            // Reference: FFmpeg libavfilter managed scale+format=rgba64le -> WorkingFrame.
+            let mut graph = ffmpeg::filter::Graph::new();
+            let src_args = format!(
+                "video_size={width}x{height}:pix_fmt=yuv420p:time_base=1/30:pixel_aspect=1/1:colorspace=bt709:range={in_range_arg}"
+            );
+            let scale_args = format!(
+                "w={width}:h={height}:flags=bicubic:in_color_matrix=bt709:out_color_matrix=bt709:in_range={in_range_arg}:out_range=jpeg"
+            );
+            let mut src_ctx = graph
+                .add(
+                    &ffmpeg::filter::find("buffer").unwrap(),
+                    "source",
+                    &src_args,
+                )
+                .unwrap();
+            let mut scale_ctx = graph
+                .add(
+                    &ffmpeg::filter::find("scale").unwrap(),
+                    "scale",
+                    &scale_args,
+                )
+                .unwrap();
+            let mut fmt_ctx = graph
+                .add(
+                    &ffmpeg::filter::find("format").unwrap(),
+                    "format",
+                    "pix_fmts=rgba64le",
+                )
+                .unwrap();
+            let mut sink_ctx = graph
+                .add(&ffmpeg::filter::find("buffersink").unwrap(), "sink", "")
+                .unwrap();
+            src_ctx.link(0, &mut scale_ctx, 0);
+            scale_ctx.link(0, &mut fmt_ctx, 0);
+            fmt_ctx.link(0, &mut sink_ctx, 0);
+            graph.validate().unwrap();
+            graph.get("source").unwrap().source().add(&yuv).unwrap();
+            let mut rgba = ffmpeg::frame::Video::empty();
+            graph.get("sink").unwrap().sink().frame(&mut rgba).unwrap();
+
+            let reference = WorkingFrame::from_rgba_frame(
+                &rgba,
+                width,
+                height,
+                VideoRotation::None,
+                false,
+                Some(&managed),
+            )
+            .expect("reference WorkingFrame");
+            let direct = WorkingFrame::from_direct_yuv420(
+                &yuv,
+                (width, height),
+                VideoRotation::None,
+                false,
+                Some(&managed),
+            )
+            .expect("direct eligible")
+            .expect("direct WorkingFrame");
+
+            let direct_bits: Vec<u16> = direct.pixels.iter().map(|v| v.to_bits()).collect();
+            let ref_bits: Vec<u16> = reference.pixels.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                direct_bits, ref_bits,
+                "direct YUV420p unscaled must match libswscale bit-for-bit for {color_range:?}"
+            );
+        }
     }
 }

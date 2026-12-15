@@ -641,9 +641,17 @@ fn encode_document(
         }
         let abort = std::sync::atomic::AtomicBool::new(false);
         let abort_ref = &abort;
+        let locator_opens_denied = crate::locator::opens_denied();
+        let decoder_gauge = crate::render::DecoderGauge::current();
         let encode_result: Result<(), MediaError> = std::thread::scope(|scope| {
             let render_handle = scope.spawn(move || {
-                let mut renderer = FrameRenderer::new_export(gpu);
+                let _deny_locators =
+                    locator_opens_denied.then(crate::locator::DenyLocatorOpens::enter);
+                let mut renderer = if let Some(gauge) = &decoder_gauge {
+                    gauge.scope(|| FrameRenderer::new_export(gpu))
+                } else {
+                    FrameRenderer::new_export(gpu)
+                };
                 let owned_inputs = match source {
                     ExportSource::Legacy(context) => {
                         renderer.set_legacy_media(Some(context.grant));
@@ -3863,5 +3871,61 @@ mod tests {
         assert_eq!(delivery_x264_threads(DeliveryEncodeDepth::Ten), 1);
         let eight = delivery_x264_threads(DeliveryEncodeDepth::Eight);
         assert!((1..=8).contains(&eight), "unexpected thread count {eight}");
+    }
+
+    #[test]
+    fn export_worker_inherits_locator_deny_and_decoder_gauge() {
+        let gpu = fallback_gpu().context();
+        crate::initialize_ffmpeg().expect("FFmpeg initializes");
+        let directory = TempDirectory::new("export-worker-tls-guards");
+        let source = generate_timing_source(&directory, "worker-tls-source.mkv", "30");
+        let asset = probe_path(&source, AssetId(2)).expect("source probes");
+        let document = simple_document(asset, TIMING_FIXTURE_SIZE);
+        document.validate().expect("document validates");
+        let settings = DeliveryProfile::SourceMaster.export_settings(
+            &document,
+            DeliveryEncodeDepth::Eight,
+            ExportCancellation::default(),
+        );
+
+        // 1. DenyLocatorOpens must propagate onto the export render worker thread.
+        let denied_out = directory.path("denied.mp4");
+        let (progress_tx, _progress_rx) = crossbeam_channel::unbounded();
+        let deny = crate::locator::DenyLocatorOpens::enter();
+        let denied_res =
+            export_document(&document, &denied_out, &settings, &progress_tx, gpu.clone());
+        drop(deny);
+        assert!(
+            matches!(
+                denied_res,
+                Err(MediaError::Backend(ref msg)) if msg.contains("locator opens are forbidden")
+            ),
+            "expected locator-deny error from export worker, got {denied_res:?}"
+        );
+
+        // 2. DecoderGauge must count decoders opened by the export render worker.
+        let ok_out = directory.path("gauged.mp4");
+        let gauge = crate::render::DecoderGauge::default();
+        let gauge_watch = gauge.clone();
+        let (progress_tx, progress_rx) = crossbeam_channel::unbounded();
+        let max_open = std::thread::scope(|scope| {
+            let watcher = scope.spawn(move || {
+                let mut peak = 0_u64;
+                while progress_rx.recv().is_ok() {
+                    peak = peak.max(gauge_watch.open());
+                }
+                peak
+            });
+            gauge
+                .scope(|| export_document(&document, &ok_out, &settings, &progress_tx, gpu.clone()))
+                .expect("gauged export succeeds");
+            drop(progress_tx);
+            watcher.join().expect("watcher joins")
+        });
+        assert!(
+            max_open >= 1,
+            "expected export worker decoder to register in DecoderGauge, observed peak={max_open}"
+        );
+        assert_eq!(gauge.open(), 0, "decoder gauge must release after export");
     }
 }
