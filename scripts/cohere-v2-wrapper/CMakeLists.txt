@@ -20,8 +20,10 @@ if (NOT DEFINED GGML_SRC_DIR OR NOT EXISTS "${GGML_SRC_DIR}/CMakeLists.txt")
 endif()
 
 # Static ggml inside our isolated shared library so symbols never collide with NeMo's ggml.
+# Keep GGML_STATIC OFF: ggml enables `-static` and `.a`-first lookup under GGML_STATIC,
+# which resolves OpenMP to non-PIC `libgomp.a` on GCC/Ubuntu and breaks linking the `.so`.
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-set(GGML_STATIC ON CACHE BOOL "" FORCE)
+set(GGML_STATIC OFF CACHE BOOL "" FORCE)
 set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
 set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
 set(GGML_CPU_ALL_VARIANTS OFF CACHE BOOL "" FORCE)

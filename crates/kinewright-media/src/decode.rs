@@ -1665,7 +1665,467 @@ impl ManagedSource {
 
 enum VideoConverter {
     Legacy(ffmpeg::software::scaling::Context),
-    Managed(ffmpeg::filter::Graph),
+    Managed(Option<ffmpeg::filter::Graph>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectYuvRange {
+    Limited,
+    Full,
+}
+
+struct Bt709YuvLuts {
+    y: [i32; 256],
+    cr_r: [i32; 256],
+    cb_g: [i32; 256],
+    cr_g: [i32; 256],
+    cb_b: [i32; 256],
+}
+
+impl Bt709YuvLuts {
+    #[allow(clippy::cast_possible_truncation)]
+    fn build(range: DirectYuvRange) -> Self {
+        const SCALE: f64 = 65_280.0 * 4096.0;
+        const KR: f64 = 0.2126;
+        const KG: f64 = 0.7152;
+        const KB: f64 = 0.0722;
+        const R_CR: f64 = 2.0 * (1.0 - KR);
+        const B_CB: f64 = 2.0 * (1.0 - KB);
+        const G_CB: f64 = -(KB / KG) * B_CB;
+        const G_CR: f64 = -(KR / KG) * R_CR;
+
+        let mut luts = Self {
+            y: [0; 256],
+            cr_r: [0; 256],
+            cb_g: [0; 256],
+            cr_g: [0; 256],
+            cb_b: [0; 256],
+        };
+        for code in 0..256 {
+            let v = f64::from(u32::try_from(code).unwrap_or(0));
+            let (y_norm, c_norm) = match range {
+                DirectYuvRange::Limited => ((v - 16.0) / 219.0, (v - 128.0) / 224.0),
+                DirectYuvRange::Full => (v / 255.0, (v - 128.0) / 255.0),
+            };
+            luts.y[code] = (y_norm * SCALE).round() as i32;
+            luts.cr_r[code] = (c_norm * R_CR * SCALE).round() as i32;
+            luts.cb_g[code] = (c_norm * G_CB * SCALE).round() as i32;
+            luts.cr_g[code] = (c_norm * G_CR * SCALE).round() as i32;
+            luts.cb_b[code] = (c_norm * B_CB * SCALE).round() as i32;
+        }
+        luts
+    }
+
+    fn get(range: DirectYuvRange) -> &'static Self {
+        static LIMITED: std::sync::LazyLock<Bt709YuvLuts> =
+            std::sync::LazyLock::new(|| Bt709YuvLuts::build(DirectYuvRange::Limited));
+        static FULL: std::sync::LazyLock<Bt709YuvLuts> =
+            std::sync::LazyLock::new(|| Bt709YuvLuts::build(DirectYuvRange::Full));
+        match range {
+            DirectYuvRange::Limited => &LIMITED,
+            DirectYuvRange::Full => &FULL,
+        }
+    }
+}
+
+fn direct_yuv420_range(
+    format: ffmpeg::format::Pixel,
+    (src_w, src_h): (u32, u32),
+    (dst_w, dst_h): (u32, u32),
+    rotation: VideoRotation,
+    flip_horizontal: bool,
+    source: &ManagedSource,
+) -> Option<DirectYuvRange> {
+    if rotation != VideoRotation::None || flip_horizontal {
+        return None;
+    }
+    if !matches!(
+        format,
+        ffmpeg::format::Pixel::YUV420P | ffmpeg::format::Pixel::YUVJ420P
+    ) {
+        return None;
+    }
+    if src_w < 2
+        || src_h < 14
+        || !src_w.is_multiple_of(2)
+        || !src_h.is_multiple_of(2)
+        || dst_w == 0
+        || dst_h == 0
+        || dst_w > src_w
+        || dst_h > src_h
+    {
+        return None;
+    }
+    if source.description.matrix != ColorMatrix::Bt709
+        || source.description.bit_depth != ColorBitDepth::Eight
+    {
+        return None;
+    }
+    if !matches!(&source.conversion, Conversion::Separable(table) if table.entries().is_ok()) {
+        return None;
+    }
+    match source.description.range {
+        ColorRange::Limited => Some(DirectYuvRange::Limited),
+        ColorRange::Full => Some(DirectYuvRange::Full),
+        ColorRange::Unknown => None,
+    }
+}
+
+fn conversion_worker_count(pixel_count: usize) -> usize {
+    if pixel_count < 262_144 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(8)
+}
+
+#[allow(clippy::cast_sign_loss)]
+#[inline]
+fn yuv_to_rgb_f16(
+    luma: usize,
+    cb: usize,
+    cr: usize,
+    luts: &Bt709YuvLuts,
+    rgb: &[half::f16; 65_536],
+) -> [half::f16; 4] {
+    let yv = luts.y[luma];
+    let red = ((yv + luts.cr_r[cr] + 2048) >> 12).clamp(0, 65_535) as usize;
+    let green = ((yv + luts.cb_g[cb] + luts.cr_g[cr] + 2048) >> 12).clamp(0, 65_535) as usize;
+    let blue = ((yv + luts.cb_b[cb] + 2048) >> 12).clamp(0, 65_535) as usize;
+    [rgb[red], rgb[green], rgb[blue], half::f16::ONE]
+}
+
+/// Exact `libswscale` fixed-point BT.709 coefficients (`yuv2rgb.c` /
+/// `output.c` `yuv2rgba64_X_c_template`) for unscaled `yuv420p -> rgba64le`
+/// (`flags=bicubic`, `out_range=jpeg`). Matches `FFmpeg`'s scalar fallback
+/// byte-for-byte while running parallel across CPU cores.
+struct SwsBt709Coeffs {
+    y_term: [i32; 256],
+    v2r: i32,
+    v2g: i32,
+    u2g: i32,
+    u2b: i32,
+}
+
+impl SwsBt709Coeffs {
+    fn build(range: DirectYuvRange) -> Self {
+        let (y_coeff, y_offset, v2r, v2g, u2g, u2b) = match range {
+            DirectYuvRange::Limited => (
+                9539_i32, 8192_i32, 14686_i32, -4366_i32, -1747_i32, 17305_i32,
+            ),
+            DirectYuvRange::Full => (8192_i32, 0_i32, 12901_i32, -3835_i32, -1534_i32, 15201_i32),
+        };
+        let mut y_term = [0_i32; 256];
+        for (idx, slot) in y_term.iter_mut().enumerate() {
+            let luma = i32::try_from(idx).unwrap_or(0);
+            *slot = ((luma << 9) - y_offset)
+                .wrapping_mul(y_coeff)
+                .wrapping_add((1 << 13) - (1 << 29));
+        }
+        Self {
+            y_term,
+            v2r,
+            v2g,
+            u2g,
+            u2b,
+        }
+    }
+
+    fn get(range: DirectYuvRange) -> &'static Self {
+        static LIMITED: std::sync::LazyLock<SwsBt709Coeffs> =
+            std::sync::LazyLock::new(|| SwsBt709Coeffs::build(DirectYuvRange::Limited));
+        static FULL: std::sync::LazyLock<SwsBt709Coeffs> =
+            std::sync::LazyLock::new(|| SwsBt709Coeffs::build(DirectYuvRange::Full));
+        match range {
+            DirectYuvRange::Limited => &LIMITED,
+            DirectYuvRange::Full => &FULL,
+        }
+    }
+}
+
+/// Exact `libswscale` 4-tap vertical bicubic chroma filter row (`initFilter`,
+/// `SWS_BICUBIC`, 4:2:0 left-sited) for any even `height >= 14` (`ch >= 7`).
+#[inline]
+fn sws_vchr_row_taps(row: usize, height: usize, ch: usize) -> (usize, [i32; 4]) {
+    if row == 0 {
+        (0, [4432, -336, 0, 0])
+    } else if row == 1 {
+        (0, [3226, 985, -115, 0])
+    } else if row == 2 {
+        (0, [959, 3473, -336, 0])
+    } else if row == height - 3 {
+        (ch - 4, [0, -346, 3572, 870])
+    } else if row == height - 2 {
+        (ch - 4, [0, -115, 985, 3226])
+    } else if row == height - 1 {
+        (ch - 4, [0, 0, -346, 4442])
+    } else if row.is_multiple_of(2) {
+        (row / 2 - 2, [-115, 985, 3572, -346])
+    } else {
+        (row / 2 - 1, [-346, 3572, 985, -115])
+    }
+}
+
+#[allow(clippy::cast_sign_loss)]
+fn fill_direct_yuv420_unscaled(
+    decoded: &ffmpeg::frame::Video,
+    w: usize,
+    h: usize,
+    range: DirectYuvRange,
+    rgb: &[half::f16; 65_536],
+) -> Result<Vec<half::f16>, MediaError> {
+    let cw = w / 2;
+    let ch = h / 2;
+    let (y_plane, y_stride) = (decoded.data(0), decoded.stride(0));
+    let (u_plane, u_stride) = (decoded.data(1), decoded.stride(1));
+    let (v_plane, v_stride) = (decoded.data(2), decoded.stride(2));
+    if y_stride < w
+        || u_stride < cw
+        || v_stride < cw
+        || y_plane.len() < (h - 1).saturating_mul(y_stride).saturating_add(w)
+        || u_plane.len() < (ch - 1).saturating_mul(u_stride).saturating_add(cw)
+        || v_plane.len() < (ch - 1).saturating_mul(v_stride).saturating_add(cw)
+    {
+        return Err(MediaError::Backend(
+            "decoded YUV420P frame has an invalid stride".to_owned(),
+        ));
+    }
+    let coeffs = SwsBt709Coeffs::get(range);
+    let mut pixels = crate::frame::take_working_buffer(w.saturating_mul(h).saturating_mul(4));
+    let workers = conversion_worker_count(w.saturating_mul(h));
+    let rows_per_chunk = h.div_ceil(workers).max(1);
+    let out_row_elems = w * 4;
+    let process_band = |row_start: usize, band_out: &mut [half::f16]| {
+        for (local_row, out_row) in band_out.chunks_exact_mut(out_row_elems).enumerate() {
+            let row = row_start + local_row;
+            let (pos, [w0, w1, w2, w3]) = sws_vchr_row_taps(row, h, ch);
+            let y_row = &y_plane[row * y_stride..row * y_stride + w];
+            let u0 = &u_plane[pos * u_stride..pos * u_stride + cw];
+            let u1 = &u_plane[(pos + 1) * u_stride..(pos + 1) * u_stride + cw];
+            let u2 = &u_plane[(pos + 2) * u_stride..(pos + 2) * u_stride + cw];
+            let u3 = &u_plane[(pos + 3) * u_stride..(pos + 3) * u_stride + cw];
+            let v0 = &v_plane[pos * v_stride..pos * v_stride + cw];
+            let v1 = &v_plane[(pos + 1) * v_stride..(pos + 1) * v_stride + cw];
+            let v2 = &v_plane[(pos + 2) * v_stride..(pos + 2) * v_stride + cw];
+            let v3 = &v_plane[(pos + 3) * v_stride..(pos + 3) * v_stride + cw];
+            let out_px = out_row.as_chunks_mut::<4>().0;
+
+            for cx in 0..cw {
+                let u_sum = i32::from(u0[cx]) * w0
+                    + i32::from(u1[cx]) * w1
+                    + i32::from(u2[cx]) * w2
+                    + i32::from(u3[cx]) * w3
+                    - (128 << 12);
+                let v_sum = i32::from(v0[cx]) * w0
+                    + i32::from(v1[cx]) * w1
+                    + i32::from(v2[cx]) * w2
+                    + i32::from(v3[cx]) * w3
+                    - (128 << 12);
+                let cb = u_sum >> 3;
+                let cr = v_sum >> 3;
+                let red_chr = cr.wrapping_mul(coeffs.v2r);
+                let green_chr = cr
+                    .wrapping_mul(coeffs.v2g)
+                    .wrapping_add(cb.wrapping_mul(coeffs.u2g));
+                let blue_chr = cb.wrapping_mul(coeffs.u2b);
+
+                let x0 = cx * 2;
+                let y_val0 = coeffs.y_term[usize::from(y_row[x0])];
+                let r0 = ((red_chr.wrapping_add(y_val0) >> 14) + 32_768).clamp(0, 65_535) as usize;
+                let g0 =
+                    ((green_chr.wrapping_add(y_val0) >> 14) + 32_768).clamp(0, 65_535) as usize;
+                let b0 = ((blue_chr.wrapping_add(y_val0) >> 14) + 32_768).clamp(0, 65_535) as usize;
+                out_px[x0] = [rgb[r0], rgb[g0], rgb[b0], half::f16::ONE];
+
+                let x1 = x0 + 1;
+                let y_val1 = coeffs.y_term[usize::from(y_row[x1])];
+                let r1 = ((red_chr.wrapping_add(y_val1) >> 14) + 32_768).clamp(0, 65_535) as usize;
+                let g1 =
+                    ((green_chr.wrapping_add(y_val1) >> 14) + 32_768).clamp(0, 65_535) as usize;
+                let b1 = ((blue_chr.wrapping_add(y_val1) >> 14) + 32_768).clamp(0, 65_535) as usize;
+                out_px[x1] = [rgb[r1], rgb[g1], rgb[b1], half::f16::ONE];
+            }
+        }
+    };
+
+    if workers <= 1 {
+        process_band(0, &mut pixels);
+    } else {
+        std::thread::scope(|scope| {
+            let chunk_elems = rows_per_chunk * out_row_elems;
+            for (idx, band) in pixels.chunks_mut(chunk_elems).enumerate() {
+                let row_start = idx * rows_per_chunk;
+                scope.spawn(move || process_band(row_start, band));
+            }
+        });
+    }
+    Ok(pixels)
+}
+
+#[derive(Clone, Copy)]
+struct BilinearTap {
+    i0: usize,
+    i1: usize,
+    w1: u32, // 0..=256
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn build_bilinear_taps(src_len: usize, dst_len: usize) -> Vec<BilinearTap> {
+    let max_idx = src_len.saturating_sub(1);
+    let scale = (src_len as f64) / (dst_len as f64);
+    (0..dst_len)
+        .map(|i| {
+            let pos = ((i as f64) + 0.5) * scale - 0.5;
+            if pos <= 0.0 {
+                BilinearTap {
+                    i0: 0,
+                    i1: 0,
+                    w1: 0,
+                }
+            } else {
+                let f = pos.floor() as usize;
+                if f >= max_idx {
+                    BilinearTap {
+                        i0: max_idx,
+                        i1: max_idx,
+                        w1: 0,
+                    }
+                } else {
+                    let frac = ((pos - (f as f64)) * 256.0).round() as u32;
+                    BilinearTap {
+                        i0: f,
+                        i1: f + 1,
+                        w1: frac.min(256),
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn build_left_sited_chroma_horiz_taps(
+    src_luma_w: usize,
+    chroma_w: usize,
+    dst_w: usize,
+) -> Vec<BilinearTap> {
+    let max_idx = chroma_w.saturating_sub(1);
+    let luma_scale = (src_luma_w as f64) / (dst_w as f64);
+    (0..dst_w)
+        .map(|i| {
+            // Left-sited 4:2:0: chroma sample cx sits at luma column 2*cx.
+            let pos = (((i as f64) + 0.5) * luma_scale - 0.5) * 0.5;
+            if pos <= 0.0 {
+                BilinearTap {
+                    i0: 0,
+                    i1: 0,
+                    w1: 0,
+                }
+            } else {
+                let f = pos.floor() as usize;
+                if f >= max_idx {
+                    BilinearTap {
+                        i0: max_idx,
+                        i1: max_idx,
+                        w1: 0,
+                    }
+                } else {
+                    let frac = ((pos - (f as f64)) * 256.0).round() as u32;
+                    BilinearTap {
+                        i0: f,
+                        i1: f + 1,
+                        w1: frac.min(256),
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+#[inline]
+fn sample_bilinear_u8(r0: &[u8], r1: &[u8], x: BilinearTap, wy1: u32) -> usize {
+    let wx0 = 256 - x.w1;
+    let wy0 = 256 - wy1;
+    let top = u32::from(r0[x.i0]) * wx0 + u32::from(r0[x.i1]) * x.w1;
+    let bot = u32::from(r1[x.i0]) * wx0 + u32::from(r1[x.i1]) * x.w1;
+    ((top * wy0 + bot * wy1 + 32_768) >> 16) as usize
+}
+
+fn fill_direct_yuv420_scaled(
+    decoded: &ffmpeg::frame::Video,
+    (src_w, src_h): (usize, usize),
+    (dst_w, dst_h): (usize, usize),
+    range: DirectYuvRange,
+    rgb: &[half::f16; 65_536],
+) -> Result<Vec<half::f16>, MediaError> {
+    let (cw, ch) = (src_w / 2, src_h / 2);
+    let (y_plane, y_stride) = (decoded.data(0), decoded.stride(0));
+    let (u_plane, u_stride) = (decoded.data(1), decoded.stride(1));
+    let (v_plane, v_stride) = (decoded.data(2), decoded.stride(2));
+    if y_stride < src_w
+        || u_stride < cw
+        || v_stride < cw
+        || y_plane.len() < (src_h - 1).saturating_mul(y_stride).saturating_add(src_w)
+        || u_plane.len() < (ch - 1).saturating_mul(u_stride).saturating_add(cw)
+        || v_plane.len() < (ch - 1).saturating_mul(v_stride).saturating_add(cw)
+    {
+        return Err(MediaError::Backend(
+            "decoded YUV420P frame has an invalid stride".to_owned(),
+        ));
+    }
+    let luma_horiz = build_bilinear_taps(src_w, dst_w);
+    let luma_vert = build_bilinear_taps(src_h, dst_h);
+    let chroma_horiz = build_left_sited_chroma_horiz_taps(src_w, cw, dst_w);
+    let chroma_vert = build_bilinear_taps(ch, dst_h);
+    let luts = Bt709YuvLuts::get(range);
+
+    let mut pixels =
+        crate::frame::take_working_buffer(dst_w.saturating_mul(dst_h).saturating_mul(4));
+    let workers = conversion_worker_count(dst_w.saturating_mul(dst_h));
+    let rows_per_chunk = dst_h.div_ceil(workers).max(1);
+    let out_row_elems = dst_w * 4;
+    let process_band = |y_start: usize, band_out: &mut [half::f16]| {
+        for (local_y, out_row) in band_out.chunks_exact_mut(out_row_elems).enumerate() {
+            let oy = y_start + local_y;
+            let yt = luma_vert[oy];
+            let ct = chroma_vert[oy];
+            let y_r0 = &y_plane[yt.i0 * y_stride..yt.i0 * y_stride + src_w];
+            let y_r1 = &y_plane[yt.i1 * y_stride..yt.i1 * y_stride + src_w];
+            let u_r0 = &u_plane[ct.i0 * u_stride..ct.i0 * u_stride + cw];
+            let u_r1 = &u_plane[ct.i1 * u_stride..ct.i1 * u_stride + cw];
+            let v_r0 = &v_plane[ct.i0 * v_stride..ct.i0 * v_stride + cw];
+            let v_r1 = &v_plane[ct.i1 * v_stride..ct.i1 * v_stride + cw];
+            let out_px = out_row.as_chunks_mut::<4>().0;
+            for ox in 0..dst_w {
+                let y = sample_bilinear_u8(y_r0, y_r1, luma_horiz[ox], yt.w1);
+                let u = sample_bilinear_u8(u_r0, u_r1, chroma_horiz[ox], ct.w1);
+                let v = sample_bilinear_u8(v_r0, v_r1, chroma_horiz[ox], ct.w1);
+                out_px[ox] = yuv_to_rgb_f16(y, u, v, luts, rgb);
+            }
+        }
+    };
+
+    if workers <= 1 {
+        process_band(0, &mut pixels);
+    } else {
+        std::thread::scope(|scope| {
+            let chunk_elems = rows_per_chunk * out_row_elems;
+            for (idx, band) in pixels.chunks_mut(chunk_elems).enumerate() {
+                let y_start = idx * rows_per_chunk;
+                scope.spawn(move || process_band(y_start, band));
+            }
+        });
+    }
+    Ok(pixels)
 }
 
 fn managed_filter_matrix(description: &ColorDescription) -> &'static str {
@@ -1785,6 +2245,16 @@ pub(crate) fn managed_filter_graph(
 }
 
 pub(crate) trait DecoderFrame: CachedFrame {
+    fn from_direct_yuv420(
+        _decoded: &ffmpeg::frame::Video,
+        _scaled: (u32, u32),
+        _rotation: VideoRotation,
+        _flip_horizontal: bool,
+        _managed_source: Option<&ManagedSource>,
+    ) -> Option<Result<Self, MediaError>> {
+        None
+    }
+
     fn from_rgba_frame(
         rgba: &ffmpeg::frame::Video,
         width: u32,
@@ -1828,6 +2298,49 @@ impl DecoderFrame for FrameTexture {
 }
 
 impl DecoderFrame for WorkingFrame {
+    fn from_direct_yuv420(
+        decoded: &ffmpeg::frame::Video,
+        (dst_w, dst_h): (u32, u32),
+        rotation: VideoRotation,
+        flip_horizontal: bool,
+        managed_source: Option<&ManagedSource>,
+    ) -> Option<Result<Self, MediaError>> {
+        let source = managed_source?;
+        let (src_w, src_h) = (decoded.width(), decoded.height());
+        let range = direct_yuv420_range(
+            decoded.format(),
+            (src_w, src_h),
+            (dst_w, dst_h),
+            rotation,
+            flip_horizontal,
+            source,
+        )?;
+        if decoded.planes() < 3 {
+            return None;
+        }
+        let Conversion::Separable(table) = &source.conversion else {
+            return None;
+        };
+        let Ok(rgb_slice) = table.entries() else {
+            return None;
+        };
+        let Ok(rgb_table) = <&[half::f16; 65_536]>::try_from(rgb_slice) else {
+            return None;
+        };
+        let (sw, sh) = (usize::try_from(src_w).ok()?, usize::try_from(src_h).ok()?);
+        let (dw, dh) = (usize::try_from(dst_w).ok()?, usize::try_from(dst_h).ok()?);
+        let pixels = if sw == dw && sh == dh {
+            fill_direct_yuv420_unscaled(decoded, dw, dh, range, rgb_table)
+        } else {
+            fill_direct_yuv420_scaled(decoded, (sw, sh), (dw, dh), range, rgb_table)
+        };
+        Some(pixels.map(|pixels| Self {
+            width: dst_w,
+            height: dst_h,
+            pixels: Arc::new(pixels),
+        }))
+    }
+
     fn from_rgba_frame(
         rgba: &ffmpeg::frame::Video,
         width: u32,
@@ -2180,14 +2693,27 @@ impl VideoDecoder {
             ffmpeg::format::Pixel::RGBA
         };
         let converter = if let Some(source) = &managed_source {
-            VideoConverter::Managed(managed_filter_graph(
-                path,
-                &decoder,
-                stream_time_base,
-                scaled_width,
-                scaled_height,
-                &source.description,
-            )?)
+            if direct_yuv420_range(
+                decoder.format(),
+                (source_width, source_height),
+                (scaled_width, scaled_height),
+                rotation,
+                flip_horizontal,
+                source,
+            )
+            .is_some()
+            {
+                VideoConverter::Managed(None)
+            } else {
+                VideoConverter::Managed(Some(managed_filter_graph(
+                    path,
+                    &decoder,
+                    stream_time_base,
+                    scaled_width,
+                    scaled_height,
+                    &source.description,
+                )?))
+            }
         } else {
             VideoConverter::Legacy(
                 ffmpeg::software::scaling::Context::get(
@@ -3038,6 +3564,113 @@ impl VideoDecoder {
         Ok(())
     }
 
+    fn try_convert_direct<T: DecoderFrame>(
+        &mut self,
+        decoded: &ffmpeg::frame::Video,
+        #[cfg(test)] clock: (std::time::Instant, u64),
+    ) -> Option<Result<T, MediaError>> {
+        #[cfg(test)]
+        let needs_rgba_tap = CONVERSION_TAP.with(std::cell::Cell::get) > 0
+            || matches!(
+                OUTPUT_FAULT.with(std::cell::Cell::get),
+                Some(OutputFault::Conversion | OutputFault::WorkingFrame)
+            );
+        #[cfg(not(test))]
+        let needs_rgba_tap = false;
+        if needs_rgba_tap || !matches!(self.converter, VideoConverter::Managed(_)) {
+            return None;
+        }
+        let direct = T::from_direct_yuv420(
+            decoded,
+            (self.scaled_width, self.scaled_height),
+            self.rotation,
+            self.flip_horizontal,
+            self.managed_source.as_ref(),
+        )?;
+        let frame = match direct {
+            Ok(frame) => frame,
+            Err(error) => return Some(Err(error)),
+        };
+        #[cfg(test)]
+        {
+            self.probe.conversions += 1;
+            self.probe.last_conversion = None;
+            let done = std::time::Instant::now();
+            let cpu = crate::pf1_clock::thread_cpu_ns().saturating_sub(clock.1);
+            crate::pf1_clock::converted(
+                self.probe.window_conversion,
+                done - clock.0,
+                std::time::Duration::ZERO,
+                cpu,
+            );
+        }
+        #[cfg(test)]
+        let frame = {
+            let mut frame = frame;
+            if OUTPUT_FAULT.with(std::cell::Cell::get) == Some(OutputFault::Nan) {
+                frame.poison_sample();
+            }
+            frame
+        };
+        Some(Ok(frame))
+    }
+
+    fn run_managed_graph(
+        &mut self,
+        decoded: &ffmpeg::frame::Video,
+        rgba: &mut ffmpeg::frame::Video,
+    ) -> Result<(), MediaError> {
+        let VideoConverter::Managed(graph_slot) = &mut self.converter else {
+            unreachable!("run_managed_graph called for non-managed converter");
+        };
+        let graph = if let Some(graph) = graph_slot {
+            graph
+        } else {
+            let source = self.managed_source.as_ref().ok_or_else(|| {
+                MediaError::Backend(
+                    "managed RGBA64 decoder output is missing source colour metadata".to_owned(),
+                )
+            })?;
+            let built = managed_filter_graph(
+                &self.path,
+                &self.decoder,
+                self.stream_time_base,
+                self.scaled_width,
+                self.scaled_height,
+                &source.description,
+            )?;
+            graph_slot.insert(built)
+        };
+        {
+            let mut source_context = graph.get("source").ok_or_else(|| {
+                MediaError::Backend(format!(
+                    "managed source filter disappeared for {}",
+                    self.path.display()
+                ))
+            })?;
+            let mut source = source_context.source();
+            source.add(decoded).map_err(|error| {
+                MediaError::Backend(format!(
+                    "managed source frame submission failed for {}: {error}",
+                    self.path.display()
+                ))
+            })?;
+        }
+        let mut sink_context = graph.get("sink").ok_or_else(|| {
+            MediaError::Backend(format!(
+                "managed sink filter disappeared for {}",
+                self.path.display()
+            ))
+        })?;
+        let mut sink = sink_context.sink();
+        sink.frame(rgba).map_err(|error| {
+            MediaError::Backend(format!(
+                "managed colour conversion failed for {} (output=rgba64le/full): {error}",
+                self.path.display()
+            ))
+        })
+    }
+
     fn convert<T: DecoderFrame>(
         &mut self,
         decoded: &ffmpeg::frame::Video,
@@ -3049,40 +3682,18 @@ impl VideoDecoder {
         }
         #[cfg(test)]
         let clock = (std::time::Instant::now(), crate::pf1_clock::thread_cpu_ns());
+        if let Some(direct) = self.try_convert_direct(
+            decoded,
+            #[cfg(test)]
+            clock,
+        ) {
+            return direct;
+        }
         match &mut self.converter {
             VideoConverter::Legacy(scaler) => scaler
                 .run(decoded, &mut rgba)
                 .map_err(|error| media_error(&self.path, "video pixel conversion failed", error))?,
-            VideoConverter::Managed(graph) => {
-                {
-                    let mut source_context = graph.get("source").ok_or_else(|| {
-                        MediaError::Backend(format!(
-                            "managed source filter disappeared for {}",
-                            self.path.display()
-                        ))
-                    })?;
-                    let mut source = source_context.source();
-                    source.add(decoded).map_err(|error| {
-                        MediaError::Backend(format!(
-                            "managed source frame submission failed for {}: {error}",
-                            self.path.display()
-                        ))
-                    })?;
-                }
-                let mut sink_context = graph.get("sink").ok_or_else(|| {
-                    MediaError::Backend(format!(
-                        "managed sink filter disappeared for {}",
-                        self.path.display()
-                    ))
-                })?;
-                let mut sink = sink_context.sink();
-                sink.frame(&mut rgba).map_err(|error| {
-                    MediaError::Backend(format!(
-                        "managed colour conversion failed for {} (output=rgba64le/full): {error}",
-                        self.path.display()
-                    ))
-                })?;
-            }
+            VideoConverter::Managed(_) => self.run_managed_graph(decoded, &mut rgba)?,
         }
         #[cfg(test)]
         let clock = (
@@ -3285,7 +3896,7 @@ fn fill_rows(
     (rgb, alpha): (&[half::f16], &[half::f16]),
 ) -> Vec<half::f16> {
     type Table<'a> = &'a [half::f16; 65_536];
-    let mut pixels = vec![half::f16::ZERO; w.saturating_mul(h).saturating_mul(4)];
+    let mut pixels = crate::frame::take_working_buffer(w.saturating_mul(h).saturating_mul(4));
     let (Ok(rgb), Ok(alpha)) = (Table::try_from(rgb), Table::try_from(alpha)) else {
         return pixels; // no pixel: a failed table is only taken for an empty frame
     };
@@ -3293,18 +3904,33 @@ fn fill_rows(
         return pixels;
     }
     let row_bytes = w * 8;
-    for (y, out) in pixels.chunks_exact_mut(w * 4).enumerate() {
-        let start = y * stride;
-        let row = &plane[start..start + row_bytes];
-        for (px, out) in row
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .zip(out.as_chunks_mut::<4>().0)
-        {
-            let code = |i: usize| usize::from(u16::from_le_bytes([px[i], px[i + 1]]));
-            *out = [rgb[code(0)], rgb[code(2)], rgb[code(4)], alpha[code(6)]];
+    let workers = conversion_worker_count(w.saturating_mul(h));
+    let process_band = |y_start: usize, band: &mut [half::f16]| {
+        for (local_y, out) in band.chunks_exact_mut(w * 4).enumerate() {
+            let start = (y_start + local_y) * stride;
+            let row = &plane[start..start + row_bytes];
+            for (px, out) in row
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0)
+            {
+                let code = |i: usize| usize::from(u16::from_le_bytes([px[i], px[i + 1]]));
+                *out = [rgb[code(0)], rgb[code(2)], rgb[code(4)], alpha[code(6)]];
+            }
         }
+    };
+    if workers <= 1 {
+        process_band(0, &mut pixels);
+    } else {
+        let rows_per_chunk = h.div_ceil(workers).max(1);
+        let chunk_elems = rows_per_chunk * w * 4;
+        std::thread::scope(|scope| {
+            for (idx, band) in pixels.chunks_mut(chunk_elems).enumerate() {
+                let y_start = idx * rows_per_chunk;
+                scope.spawn(move || process_band(y_start, band));
+            }
+        });
     }
     pixels
 }
@@ -5046,5 +5672,119 @@ mod tests {
         }
         } } } } } }
         assert!(separable > 0 && rejected > 0, "{separable} {rejected}");
+    }
+
+    fn random_yuv420p_frame(width: u32, height: u32, seed: u64) -> ffmpeg::frame::Video {
+        let mut yuv = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, width, height);
+        let mut state = seed;
+        let mut next_u8 = || -> u8 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 56) as u8
+        };
+        let (w, h) = (
+            usize::try_from(width).unwrap(),
+            usize::try_from(height).unwrap(),
+        );
+        for (plane, (pw, ph)) in [(0, (w, h)), (1, (w / 2, h / 2)), (2, (w / 2, h / 2))] {
+            let stride = yuv.stride(plane);
+            let data = yuv.data_mut(plane);
+            for row in 0..ph {
+                for col in 0..pw {
+                    data[row * stride + col] = next_u8();
+                }
+            }
+        }
+        yuv
+    }
+
+    #[test]
+    fn direct_yuv420_unscaled_matches_managed_filter_graph_bit_for_bit() {
+        ffmpeg::init().expect("ffmpeg init");
+        let (width, height) = (64_u32, 32_u32);
+
+        for (color_range, in_range_arg) in
+            [(ColorRange::Limited, "mpeg"), (ColorRange::Full, "jpeg")]
+        {
+            let seed =
+                0x517c_c1b7_2722_0a95_u64 ^ u64::from(matches!(color_range, ColorRange::Full));
+            let yuv = random_yuv420p_frame(width, height, seed);
+            let desc = described(
+                ColorPrimaries::Bt709,
+                ColorWhitePoint::D65,
+                ColorMatrix::Bt709,
+                color_range.clone(),
+                ColorBitDepth::Eight,
+                ColorTransfer::Bt709,
+            );
+            let managed = ManagedSource::with_conversion(&desc, None).expect("managed BT.709");
+
+            // Reference: FFmpeg libavfilter managed scale+format=rgba64le -> WorkingFrame.
+            let mut graph = ffmpeg::filter::Graph::new();
+            let src_args = format!(
+                "video_size={width}x{height}:pix_fmt=yuv420p:time_base=1/30:pixel_aspect=1/1:colorspace=bt709:range={in_range_arg}"
+            );
+            let scale_args = format!(
+                "w={width}:h={height}:flags=bicubic:in_color_matrix=bt709:out_color_matrix=bt709:in_range={in_range_arg}:out_range=jpeg"
+            );
+            let mut src_ctx = graph
+                .add(
+                    &ffmpeg::filter::find("buffer").unwrap(),
+                    "source",
+                    &src_args,
+                )
+                .unwrap();
+            let mut scale_ctx = graph
+                .add(
+                    &ffmpeg::filter::find("scale").unwrap(),
+                    "scale",
+                    &scale_args,
+                )
+                .unwrap();
+            let mut fmt_ctx = graph
+                .add(
+                    &ffmpeg::filter::find("format").unwrap(),
+                    "format",
+                    "pix_fmts=rgba64le",
+                )
+                .unwrap();
+            let mut sink_ctx = graph
+                .add(&ffmpeg::filter::find("buffersink").unwrap(), "sink", "")
+                .unwrap();
+            src_ctx.link(0, &mut scale_ctx, 0);
+            scale_ctx.link(0, &mut fmt_ctx, 0);
+            fmt_ctx.link(0, &mut sink_ctx, 0);
+            graph.validate().unwrap();
+            graph.get("source").unwrap().source().add(&yuv).unwrap();
+            let mut rgba = ffmpeg::frame::Video::empty();
+            graph.get("sink").unwrap().sink().frame(&mut rgba).unwrap();
+
+            let reference = WorkingFrame::from_rgba_frame(
+                &rgba,
+                width,
+                height,
+                VideoRotation::None,
+                false,
+                Some(&managed),
+            )
+            .expect("reference WorkingFrame");
+            let direct = WorkingFrame::from_direct_yuv420(
+                &yuv,
+                (width, height),
+                VideoRotation::None,
+                false,
+                Some(&managed),
+            )
+            .expect("direct eligible")
+            .expect("direct WorkingFrame");
+
+            let direct_bits: Vec<u16> = direct.pixels.iter().map(|v| v.to_bits()).collect();
+            let ref_bits: Vec<u16> = reference.pixels.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                direct_bits, ref_bits,
+                "direct YUV420p unscaled must match libswscale bit-for-bit for {color_range:?}"
+            );
+        }
     }
 }

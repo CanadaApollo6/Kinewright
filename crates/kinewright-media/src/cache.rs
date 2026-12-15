@@ -152,6 +152,7 @@ where
         self.retain_bytes(&frame);
         if let Some(replaced) = self.frames.insert(at, frame) {
             self.release_bytes(&replaced);
+            replaced.recycle();
             self.order.retain(|entry| *entry != at);
         }
         self.order.push_back(at);
@@ -174,6 +175,7 @@ where
     fn remove_entry(&mut self, at: TimeCode) {
         if let Some(frame) = self.frames.remove(&at) {
             self.release_bytes(&frame);
+            frame.recycle();
             #[cfg(test)]
             {
                 self.evictions = self.evictions.saturating_add(1);

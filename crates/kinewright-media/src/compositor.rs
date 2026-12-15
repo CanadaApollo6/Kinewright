@@ -662,16 +662,31 @@ fn write_upload_rows(
     stride: u32,
 ) -> Result<(), MediaError> {
     let row = width as usize * stride as usize;
-    if row == 0 || bytes.len() != row * height as usize {
+    let rows = height as usize;
+    if row == 0 || bytes.len() != row * rows {
         return Err(MediaError::Backend(
             "invalid compositor input frame".to_owned(),
         ));
+    }
+    if pitch == row {
+        mapped.slice(..bytes.len()).copy_from_slice(bytes);
+        return Ok(());
     }
     for (index, source) in bytes.chunks_exact(row).enumerate() {
         let start = index * pitch;
         mapped.slice(start..start + row).copy_from_slice(source);
     }
     Ok(())
+}
+
+fn readback_worker_count(pixel_count: usize) -> usize {
+    if pixel_count < 262_144 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(8)
+    }
 }
 
 impl CompositorInput for FrameTexture {
@@ -1709,6 +1724,32 @@ impl Compositor {
         let (width, height) = resolution;
         let (output, mut frame, encoder) = self.composite(width, height, layers, library, None)?;
         let readback = self.readback_rgba16(width, height, &output, encoder, &mut frame, delivery);
+        self.finish_frame(output, frame);
+        readback
+    }
+
+    /// [`Self::render_delivery_with_luts`] writing RGBA64LE rows directly into a
+    /// pre-allocated destination plane (such as a reused `FFmpeg` frame) with no
+    /// intermediate `Vec<u8>` allocation or second full-frame copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns a media error for invalid dimensions, an unsupported delivery
+    /// transfer, an unresolvable LUT node, or a GPU mapping failure.
+    pub fn render_delivery_into_with_luts<F: CompositorInput>(
+        &self,
+        resolution: (u32, u32),
+        layers: &[CompositorLayer<'_, F>],
+        delivery: &ColorDescription,
+        library: Option<&LutLibrary>,
+        dst: &mut [u8],
+        dst_stride: usize,
+    ) -> Result<(), MediaError> {
+        let (width, height) = resolution;
+        let (output, mut frame, encoder) = self.composite(width, height, layers, library, None)?;
+        let readback = self.readback_rgba16_into(
+            width, height, &output, encoder, &mut frame, delivery, dst, dst_stride,
+        );
         self.finish_frame(output, frame);
         readback
     }
@@ -2853,18 +2894,18 @@ impl Compositor {
         })
     }
 
-    /// The readback behind [`Self::for_each_linear_pixel`], visiting each
-    /// pixel's raw f16 bits (PF1 G-1 indexes its monitor table by them).
+    /// Submit the composite + full-frame readback, verify per-layer non-finite
+    /// validity flags, and pass the mapped pixel slice and row geometry to `f`.
     #[allow(clippy::too_many_lines)]
-    fn for_each_pixel_bits(
+    fn with_mapped_readback<R>(
         &self,
         width: u32,
         height: u32,
         output: &wgpu::Texture,
         mut encoder: wgpu::CommandEncoder,
         frame: &mut FrameResources,
-        mut visit: impl FnMut([u16; 4]) -> Result<(), MediaError>,
-    ) -> Result<(), MediaError> {
+        f: impl FnOnce(&[u8], usize, usize, usize) -> Result<R, MediaError>,
+    ) -> Result<R, MediaError> {
         self.gpu
             .full_frame_readbacks
             .fetch_add(1, Ordering::Relaxed);
@@ -2914,11 +2955,6 @@ impl Compositor {
         #[cfg(test)]
         let callback = ledger_probes::review4_callback(callback);
         buffer.slice(..).map_async(wgpu::MapMode::Read, callback);
-        // MO2 R28 (ME16, N26): wait for completion; hang detection is the
-        // driver watchdog's, surfacing as device loss or a poll error. The
-        // map callback, not the poll status, says done. After a completed
-        // wait the callback may still be running on another thread whose
-        // submit collected it, so only then block on it.
         let wait = wgpu::PollType::Wait {
             submission_index: Some(index),
             timeout: None,
@@ -2942,36 +2978,60 @@ impl Compositor {
             .map_err(|error| MediaError::Backend(format!("wgpu readback map failed: {error}")))?;
         let slice = buffer.slice(..);
         let mapped = slice.get_mapped_range();
-        let mut outcome = Ok(());
         let stride = usize::try_from(self.validity_stride).unwrap_or(usize::MAX);
-        let mut slots = mapped[usize::try_from(pixel_bytes).unwrap_or_default()..].chunks(stride);
-        if let Some(layer) = slots.position(|slot| slot[..4] != [0; 4]) {
-            outcome = Err(MediaError::NonFiniteRender {
+        let pixel_bytes_usize = usize::try_from(pixel_bytes).unwrap_or_default();
+        let mut slots = mapped[pixel_bytes_usize..].chunks(stride);
+        let outcome = if let Some(layer) = slots.position(|slot| slot[..4] != [0; 4]) {
+            Err(MediaError::NonFiniteRender {
                 layer,
                 clip: None,
                 at: None,
-            });
-        }
-        let rows = if outcome.is_ok() { height } else { 0 };
-        'rows: for row in 0..usize::try_from(rows).unwrap_or_default() {
-            let start = row.saturating_mul(usize::try_from(padded_row_bytes).unwrap_or_default());
-            let end = start.saturating_add(usize::try_from(row_bytes).unwrap_or_default());
-            for pixel in mapped[start..end].as_chunks::<8>().0 {
-                let bits = [
-                    u16::from_le_bytes([pixel[0], pixel[1]]),
-                    u16::from_le_bytes([pixel[2], pixel[3]]),
-                    u16::from_le_bytes([pixel[4], pixel[5]]),
-                    u16::from_le_bytes([pixel[6], pixel[7]]),
-                ];
-                if let Err(error) = visit(bits) {
-                    outcome = Err(error);
-                    break 'rows;
-                }
-            }
-        }
+            })
+        } else {
+            let src_stride = usize::try_from(padded_row_bytes).unwrap_or_default();
+            let row_len = usize::try_from(row_bytes).unwrap_or_default();
+            let rows = usize::try_from(height).unwrap_or_default();
+            f(&mapped[..pixel_bytes_usize], src_stride, row_len, rows)
+        };
         drop(mapped);
         buffer.unmap();
         outcome
+    }
+
+    /// The readback behind [`Self::for_each_linear_pixel`], visiting each
+    /// pixel's raw f16 bits (PF1 G-1 indexes its monitor table by them).
+    fn for_each_pixel_bits(
+        &self,
+        width: u32,
+        height: u32,
+        output: &wgpu::Texture,
+        encoder: wgpu::CommandEncoder,
+        frame: &mut FrameResources,
+        mut visit: impl FnMut([u16; 4]) -> Result<(), MediaError>,
+    ) -> Result<(), MediaError> {
+        self.with_mapped_readback(
+            width,
+            height,
+            output,
+            encoder,
+            frame,
+            |mapped, padded_row_bytes, row_bytes, rows| {
+                for row in 0..rows {
+                    let start = row.saturating_mul(padded_row_bytes);
+                    let end = start.saturating_add(row_bytes);
+                    for pixel in mapped[start..end].as_chunks::<8>().0 {
+                        let bits = [
+                            u16::from_le_bytes([pixel[0], pixel[1]]),
+                            u16::from_le_bytes([pixel[2], pixel[3]]),
+                            u16::from_le_bytes([pixel[4], pixel[5]]),
+                            u16::from_le_bytes([pixel[6], pixel[7]]),
+                        ];
+                        visit(bits)?;
+                    }
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Encode the composited working surface for the supplied monitoring
@@ -2996,25 +3056,69 @@ impl Compositor {
         monitoring: &ColorDescription,
         purpose: MonitorPurpose,
     ) -> Result<FrameTexture, MediaError> {
-        let mut rgba = Vec::with_capacity(
-            usize::try_from(width)
-                .unwrap_or_default()
-                .saturating_mul(usize::try_from(height).unwrap_or_default())
-                .saturating_mul(4),
-        );
         if purpose == MonitorPurpose::LiveMonitor && monitoring.transfer == ColorTransfer::Bt709 {
             #[cfg(test)]
             LIVE_TABLE_FRAMES.with(|frames| frames.set(frames.get() + 1));
-            self.for_each_pixel_bits(width, height, output, encoder, frame, |bits| {
-                rgba.extend_from_slice(&monitor_rgba8(bits));
-                Ok(())
-            })?;
+            let out_row_bytes = usize::try_from(width).unwrap_or_default().saturating_mul(4);
+            let total_rows = usize::try_from(height).unwrap_or_default();
+            let mut rgba = vec![0_u8; out_row_bytes.saturating_mul(total_rows)];
+            self.with_mapped_readback(
+                width,
+                height,
+                output,
+                encoder,
+                frame,
+                |mapped, src_stride, src_row_bytes, rows| {
+                    let workers = readback_worker_count(rows.saturating_mul(out_row_bytes / 4));
+                    let encode_band = |row_start: usize, dst_band: &mut [u8]| {
+                        for (local_row, dst_row) in
+                            dst_band.chunks_exact_mut(out_row_bytes).enumerate()
+                        {
+                            let start = (row_start + local_row) * src_stride;
+                            let src_row = &mapped[start..start + src_row_bytes];
+                            for (pixel, out) in src_row
+                                .as_chunks::<8>()
+                                .0
+                                .iter()
+                                .zip(dst_row.as_chunks_mut::<4>().0)
+                            {
+                                let bits = [
+                                    u16::from_le_bytes([pixel[0], pixel[1]]),
+                                    u16::from_le_bytes([pixel[2], pixel[3]]),
+                                    u16::from_le_bytes([pixel[4], pixel[5]]),
+                                    u16::from_le_bytes([pixel[6], pixel[7]]),
+                                ];
+                                *out = monitor_rgba8(bits);
+                            }
+                        }
+                    };
+                    if workers <= 1 || out_row_bytes == 0 {
+                        encode_band(0, &mut rgba);
+                    } else {
+                        let rows_per_chunk = rows.div_ceil(workers).max(1);
+                        let chunk_bytes = rows_per_chunk * out_row_bytes;
+                        std::thread::scope(|scope| {
+                            for (idx, dst_band) in rgba.chunks_mut(chunk_bytes).enumerate() {
+                                let row_start = idx * rows_per_chunk;
+                                scope.spawn(move || encode_band(row_start, dst_band));
+                            }
+                        });
+                    }
+                    Ok(())
+                },
+            )?;
             return Ok(FrameTexture {
                 width,
                 height,
                 rgba: Arc::new(rgba),
             });
         }
+        let mut rgba = Vec::with_capacity(
+            usize::try_from(width)
+                .unwrap_or_default()
+                .saturating_mul(usize::try_from(height).unwrap_or_default())
+                .saturating_mul(4),
+        );
         self.for_each_linear_pixel(width, height, output, encoder, frame, |linear| {
             let monitor_code =
                 encode_monitor_rgba8_for_description(linear, monitoring).map_err(|error| {
@@ -3049,25 +3153,111 @@ impl Compositor {
         frame: &mut FrameResources,
         delivery: &ColorDescription,
     ) -> Result<DeliveryFrame, MediaError> {
-        let mut rgba64le = Vec::with_capacity(
-            usize::try_from(width)
-                .unwrap_or_default()
-                .saturating_mul(usize::try_from(height).unwrap_or_default())
-                .saturating_mul(8),
-        );
+        let row_bytes = usize::try_from(width).unwrap_or_default().saturating_mul(8);
+        let rows = usize::try_from(height).unwrap_or_default();
+        let mut rgba64le = vec![0_u8; row_bytes.saturating_mul(rows)];
+        self.readback_rgba16_into(
+            width,
+            height,
+            output,
+            encoder,
+            frame,
+            delivery,
+            &mut rgba64le,
+            row_bytes,
+        )?;
+        Ok(DeliveryFrame {
+            width,
+            height,
+            rgba64le,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn readback_rgba16_into(
+        &self,
+        width: u32,
+        height: u32,
+        output: &wgpu::Texture,
+        encoder: wgpu::CommandEncoder,
+        frame: &mut FrameResources,
+        delivery: &ColorDescription,
+        dst: &mut [u8],
+        dst_stride: usize,
+    ) -> Result<(), MediaError> {
+        let out_row_bytes = usize::try_from(width).unwrap_or_default().saturating_mul(8);
+        let total_rows = usize::try_from(height).unwrap_or_default();
+        if dst_stride < out_row_bytes
+            || (total_rows > 0
+                && dst.len()
+                    < (total_rows - 1)
+                        .saturating_mul(dst_stride)
+                        .saturating_add(out_row_bytes))
+        {
+            return Err(MediaError::Backend(
+                "compositor delivery destination buffer is too small".to_owned(),
+            ));
+        }
         if delivery.transfer == ColorTransfer::Bt709 {
-            self.for_each_pixel_bits(width, height, output, encoder, frame, |bits| {
-                for channel in delivery_rgba16(bits) {
-                    rgba64le.extend_from_slice(&channel.to_le_bytes());
-                }
-                Ok(())
-            })?;
-            return Ok(DeliveryFrame {
+            return self.with_mapped_readback(
                 width,
                 height,
-                rgba64le,
-            });
+                output,
+                encoder,
+                frame,
+                |mapped, src_stride, src_row_bytes, rows| {
+                    let workers = readback_worker_count(rows.saturating_mul(out_row_bytes / 8));
+                    let encode_band = |row_start: usize, band_rows: usize, dst_band: &mut [u8]| {
+                        for local_row in 0..band_rows {
+                            let s0 = (row_start + local_row) * src_stride;
+                            let d0 = local_row * dst_stride;
+                            let src_row = &mapped[s0..s0 + src_row_bytes];
+                            let dst_row = &mut dst_band[d0..d0 + out_row_bytes];
+                            for (pixel, out) in src_row
+                                .as_chunks::<8>()
+                                .0
+                                .iter()
+                                .zip(dst_row.as_chunks_mut::<8>().0)
+                            {
+                                let bits = [
+                                    u16::from_le_bytes([pixel[0], pixel[1]]),
+                                    u16::from_le_bytes([pixel[2], pixel[3]]),
+                                    u16::from_le_bytes([pixel[4], pixel[5]]),
+                                    u16::from_le_bytes([pixel[6], pixel[7]]),
+                                ];
+                                let [r, g, b, a] = delivery_rgba16(bits);
+                                let rb = r.to_le_bytes();
+                                let gb = g.to_le_bytes();
+                                let bb = b.to_le_bytes();
+                                let ab = a.to_le_bytes();
+                                *out = [rb[0], rb[1], gb[0], gb[1], bb[0], bb[1], ab[0], ab[1]];
+                            }
+                        }
+                    };
+                    if workers <= 1 || out_row_bytes == 0 || total_rows == 0 {
+                        encode_band(0, rows, dst);
+                    } else {
+                        let rows_per_chunk = rows.div_ceil(workers).max(1);
+                        let chunk_bytes = rows_per_chunk * dst_stride;
+                        let used = total_rows.saturating_mul(dst_stride).min(dst.len());
+                        std::thread::scope(|scope| {
+                            for (idx, dst_band) in dst[..used].chunks_mut(chunk_bytes).enumerate() {
+                                let row_start = idx * rows_per_chunk;
+                                if row_start < rows {
+                                    let band_rows = (rows - row_start).min(rows_per_chunk);
+                                    scope
+                                        .spawn(move || encode_band(row_start, band_rows, dst_band));
+                                }
+                            }
+                        });
+                    }
+                    Ok(())
+                },
+            );
         }
+        let mut row = 0_usize;
+        let mut col = 0_usize;
+        let width_px = usize::try_from(width).unwrap_or_default();
         self.for_each_linear_pixel(width, height, output, encoder, frame, |linear| {
             let delivery_code =
                 encode_delivery_for_description(linear, delivery).map_err(|error| {
@@ -3076,15 +3266,20 @@ impl Compositor {
                         delivery.transfer
                     ))
                 })?;
-            for channel in delivery_code {
-                rgba64le.extend_from_slice(&channel.to_le_bytes());
+            let off = row * dst_stride + col * 8;
+            let [r, g, b, a] = delivery_code;
+            let rb = r.to_le_bytes();
+            let gb = g.to_le_bytes();
+            let bb = b.to_le_bytes();
+            let ab = a.to_le_bytes();
+            dst[off..off + 8]
+                .copy_from_slice(&[rb[0], rb[1], gb[0], gb[1], bb[0], bb[1], ab[0], ab[1]]);
+            col += 1;
+            if col == width_px {
+                col = 0;
+                row += 1;
             }
             Ok(())
-        })?;
-        Ok(DeliveryFrame {
-            width,
-            height,
-            rgba64le,
         })
     }
 

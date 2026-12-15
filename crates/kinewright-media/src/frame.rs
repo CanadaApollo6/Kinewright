@@ -1,6 +1,9 @@
 //! Media-owned working-frame storage for the managed SDR renderer.
 
-use std::sync::Arc;
+use std::{
+    cell::RefCell,
+    sync::{Arc, LazyLock},
+};
 
 use half::f16;
 use kinewright_core::{
@@ -178,6 +181,69 @@ impl WorkingFrame {
     }
 }
 
+/// Minimum buffer length (`2 Mi` `f16` elements = 4 MiB) eligible for
+/// thread-local recycling, avoiding `mmap`/`munmap` page-fault storms on HD/4K
+/// working frames while leaving tiny test frames untouched.
+const MIN_POOLED_WORKING_ELEMS: usize = 2 * 1024 * 1024;
+const MAX_POOLED_WORKING_BUFFERS: usize = 2;
+
+thread_local! {
+    static WORKING_BUFFER_POOL: RefCell<Vec<Vec<f16>>> = const { RefCell::new(Vec::new()) };
+}
+
+static EMPTY_WORKING_PIXELS: LazyLock<Arc<Vec<f16>>> = LazyLock::new(|| Arc::new(Vec::new()));
+
+pub(crate) fn take_working_buffer(len: usize) -> Vec<f16> {
+    if len >= MIN_POOLED_WORKING_ELEMS
+        && let Some(buf) = WORKING_BUFFER_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            let idx = pool.iter().position(|candidate| candidate.len() == len)?;
+            Some(pool.swap_remove(idx))
+        })
+    {
+        return buf;
+    }
+    vec![f16::ZERO; len]
+}
+
+pub(crate) fn recycle_working_buffer(pixels: Arc<Vec<f16>>) {
+    if pixels.len() < MIN_POOLED_WORKING_ELEMS {
+        return;
+    }
+    let Ok(buf) = Arc::try_unwrap(pixels) else {
+        return;
+    };
+    WORKING_BUFFER_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() >= MAX_POOLED_WORKING_BUFFERS {
+            if let Some(mismatch) = pool
+                .iter()
+                .position(|candidate| candidate.len() != buf.len())
+            {
+                pool.swap_remove(mismatch);
+            } else {
+                return;
+            }
+        }
+        pool.push(buf);
+    });
+}
+
+pub(crate) fn clear_working_buffer_pool() {
+    WORKING_BUFFER_POOL.with(|pool| pool.borrow_mut().clear());
+}
+
+impl WorkingFrame {
+    pub(crate) fn recycle(self) {
+        recycle_working_buffer(self.pixels);
+    }
+
+    pub(crate) fn recycle_in_place(&mut self) {
+        let pixels = std::mem::replace(&mut self.pixels, Arc::clone(&EMPTY_WORKING_PIXELS));
+        recycle_working_buffer(pixels);
+    }
+}
+
 pub(crate) trait CachedFrame: Clone {
     fn byte_len(&self) -> usize;
 
@@ -190,6 +256,8 @@ pub(crate) trait CachedFrame: Clone {
     /// allocation alive, so the address is a stable identity for as long as
     /// the cache holds it.
     fn shared_buffer_id(&self) -> usize;
+
+    fn recycle(self) {}
 }
 
 impl CachedFrame for FrameTexture {
@@ -209,6 +277,10 @@ impl CachedFrame for WorkingFrame {
 
     fn shared_buffer_id(&self) -> usize {
         Arc::as_ptr(&self.pixels) as usize
+    }
+
+    fn recycle(self) {
+        WorkingFrame::recycle(self);
     }
 }
 
