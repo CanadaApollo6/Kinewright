@@ -185,7 +185,7 @@ impl WorkingFrame {
 /// thread-local recycling, avoiding `mmap`/`munmap` page-fault storms on HD/4K
 /// working frames while leaving tiny test frames untouched.
 const MIN_POOLED_WORKING_ELEMS: usize = 2 * 1024 * 1024;
-const MAX_POOLED_WORKING_BUFFERS: usize = 4;
+const MAX_POOLED_WORKING_BUFFERS: usize = 2;
 
 thread_local! {
     static WORKING_BUFFER_POOL: RefCell<Vec<Vec<f16>>> = const { RefCell::new(Vec::new()) };

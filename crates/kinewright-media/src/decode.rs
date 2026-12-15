@@ -1880,7 +1880,10 @@ fn fill_direct_yuv420_unscaled(
     let (y_plane, y_stride) = (decoded.data(0), decoded.stride(0));
     let (u_plane, u_stride) = (decoded.data(1), decoded.stride(1));
     let (v_plane, v_stride) = (decoded.data(2), decoded.stride(2));
-    if y_plane.len() < (h - 1).saturating_mul(y_stride).saturating_add(w)
+    if y_stride < w
+        || u_stride < cw
+        || v_stride < cw
+        || y_plane.len() < (h - 1).saturating_mul(y_stride).saturating_add(w)
         || u_plane.len() < (ch - 1).saturating_mul(u_stride).saturating_add(cw)
         || v_plane.len() < (ch - 1).saturating_mul(v_stride).saturating_add(cw)
     {
@@ -2025,7 +2028,10 @@ fn fill_direct_yuv420_scaled(
     let (y_plane, y_stride) = (decoded.data(0), decoded.stride(0));
     let (u_plane, u_stride) = (decoded.data(1), decoded.stride(1));
     let (v_plane, v_stride) = (decoded.data(2), decoded.stride(2));
-    if y_plane.len() < (src_h - 1).saturating_mul(y_stride).saturating_add(src_w)
+    if y_stride < src_w
+        || u_stride < cw
+        || v_stride < cw
+        || y_plane.len() < (src_h - 1).saturating_mul(y_stride).saturating_add(src_w)
         || u_plane.len() < (ch - 1).saturating_mul(u_stride).saturating_add(cw)
         || v_plane.len() < (ch - 1).saturating_mul(v_stride).saturating_add(cw)
     {

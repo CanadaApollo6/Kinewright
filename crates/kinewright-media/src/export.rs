@@ -712,12 +712,14 @@ fn encode_document(
             });
 
             let mut main_result = Ok(());
+            let mut worker_disconnected = false;
             for _ in 0..total_frames {
                 if let Err(error) = checks.check() {
                     main_result = Err(error);
                     break;
                 }
                 let Ok(item) = rendered_rx.recv() else {
+                    worker_disconnected = true;
                     break;
                 };
                 let (output_frame, rgba) = match item {
@@ -760,7 +762,18 @@ fn encode_document(
             }
             drop(rendered_rx);
             drop(recycle_tx);
-            let _ = render_handle.join();
+            let worker_panicked = render_handle.join().is_err();
+            if main_result.is_ok() {
+                if worker_panicked {
+                    main_result = Err(MediaError::Backend(
+                        "export render worker panicked".to_owned(),
+                    ));
+                } else if worker_disconnected {
+                    main_result = Err(MediaError::Backend(
+                        "export render worker stopped before finishing all frames".to_owned(),
+                    ));
+                }
+            }
             main_result
         });
         encode_result?;
