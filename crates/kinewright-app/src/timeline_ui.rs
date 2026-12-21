@@ -1,3 +1,5 @@
+mod drag;
+
 use std::sync::Arc;
 
 use eframe::egui;
@@ -10,6 +12,8 @@ use kinewright_core::{
     map_frames_with_rounding, map_source_range_to_project,
 };
 use kinewright_media::{RoomToneStore, timeline_source_at};
+
+use drag::DragTarget;
 
 use crate::{
     app::KinewrightApp,
@@ -26,6 +30,12 @@ use crate::{
 /// the caption column and the sync-lock button.
 const TRACK_LABEL_WIDTH: f32 = 96.0;
 const EDGE_HANDLE_WIDTH: f32 = 6.0;
+/// The thinnest a clip is drawn, so a short clip stays visible when a long
+/// project is zoomed to fit.
+const MINIMUM_CLIP_WIDTH: f32 = 3.0;
+const MAXIMUM_ZOOM: f32 = 20.0;
+/// The zoom-out limit of a project that already fits at this scale.
+const MINIMUM_ZOOM: f32 = 0.25;
 const SNAP_TOLERANCE: f32 = 8.0;
 const FILMSTRIP_TILE_WIDTH: f32 = 96.0;
 const THUMBNAIL_WIDTH: u32 = 128;
@@ -1115,17 +1125,7 @@ impl KinewrightApp {
             self.send_operation(add_title(track));
             return;
         }
-        let Some(next_track) = self
-            .focused()
-            .document
-            .tracks
-            .iter()
-            .map(|track| track.id.0)
-            .max()
-            .unwrap_or(0)
-            .checked_add(1)
-            .map(TrackId)
-        else {
+        let Some(next_track) = next_track_id(&document) else {
             // Appendix B row 117, amended by erratum `IN1b`-C-R41: an id
             // space is document-wide and no `ClipId` is in scope.
             self.note_label(
@@ -1137,13 +1137,7 @@ impl KinewrightApp {
         };
         self.send_operations(vec![
             Operation::AddTrack {
-                track: kinewright_core::Track {
-                    id: next_track,
-                    kind: TrackKind::Video,
-                    name: None,
-                    sync_lock: true,
-                    clips: Vec::new(),
-                },
+                track: empty_track(next_track, TrackKind::Video),
             },
             add_title(next_track),
         ]);
@@ -1198,13 +1192,8 @@ impl KinewrightApp {
 
     pub(crate) fn split_at_playhead(&mut self) {
         let position = self.focused().position;
-        let clip = self.focused().selected_clip.or_else(|| {
-            timeline_source_at(&self.focused().document, position)
-                .ok()
-                .flatten()
-                .map(|source| source.clip)
-        });
-        let Some(clip) = clip else {
+        let document = Arc::clone(&self.focused().document);
+        let Some(clip) = clip_to_split(&document, self.focused().selected_clip, position) else {
             // Appendix B row 119, amended by erratum `IN1b`-C-R41: the site
             // fires because there is no clip.
             self.note_label(
@@ -1214,7 +1203,16 @@ impl KinewrightApp {
             );
             return;
         };
-        self.send_operation(Operation::SplitClip { clip, at: position });
+        match split_operations(&document, clip, position) {
+            Ok(operations) => self.send_operations(operations),
+            Err(error) => {
+                self.note_label(
+                    LabelIncident::Operations,
+                    IncidentSubject::Clip(clip),
+                    error,
+                );
+            }
+        }
     }
 
     pub(crate) fn delete_selected(&mut self) {
@@ -1328,6 +1326,8 @@ impl KinewrightApp {
         let mut scroll_target = self.focused().timeline_scroll_target;
         let project_duration = self.focused().document.duration;
         let mut show_envelopes = self.focused().show_envelopes;
+        let fit_zoom = fit_zoom(ui.available_width(), project_duration);
+        let minimum_zoom = fit_zoom.min(MINIMUM_ZOOM);
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), size::TIMELINE_TOOLBAR_HEIGHT),
             egui::Layout::left_to_right(egui::Align::Center),
@@ -1413,10 +1413,10 @@ impl KinewrightApp {
                     .on_hover_text("Zoom out")
                     .clicked()
                 {
-                    zoom_target = (zoom_target / 1.25).max(0.25);
+                    zoom_target = (zoom_target / 1.25).max(minimum_zoom);
                 }
                 ui.add(
-                    egui::Slider::new(&mut zoom_target, 0.25..=20.0)
+                    egui::Slider::new(&mut zoom_target, minimum_zoom..=MAXIMUM_ZOOM)
                         .logarithmic(true)
                         .show_value(false),
                 )
@@ -1426,16 +1426,14 @@ impl KinewrightApp {
                     .on_hover_text("Zoom in")
                     .clicked()
                 {
-                    zoom_target = (zoom_target * 1.25).min(20.0);
+                    zoom_target = (zoom_target * 1.25).min(MAXIMUM_ZOOM);
                 }
                 if ui
                     .button("Fit")
                     .on_hover_text("Fit the whole project in view")
                     .clicked()
                 {
-                    let frames = project_duration.0.max(1) as f32;
-                    let width = (ui.available_width() - 120.0).max(240.0);
-                    zoom_target = (width / frames).clamp(0.25, 20.0);
+                    zoom_target = fit_zoom;
                     scroll_target = 0.0;
                 }
             },
@@ -1494,6 +1492,9 @@ impl KinewrightApp {
             ((content_frames as f32) * pixels_per_frame + space::SIX).max(viewport_width);
         let (major_tick, minor_tick) = tick_density(pixels_per_frame, document.fps);
         let clip_bounds = collect_clip_bounds(&document);
+        let lanes = lane_order(&document);
+        let revision = self.focused().revision;
+        let mut finished_drag = None;
         let mut pending_operations = None;
         let mut envelope_edits = InspectorEdits::default();
         let mut envelope_drag = ui
@@ -1510,8 +1511,9 @@ impl KinewrightApp {
         let envelope_pointer = ui.input(|input| input.pointer.hover_pos());
 
         ui.horizontal_top(|ui| {
-            if let Some(operation) = paint_track_labels(ui, &document, total_height, track_height) {
-                pending_operations = Some(vec![operation]);
+            if let Some(operations) = paint_track_labels(ui, &document, total_height, track_height)
+            {
+                pending_operations = Some(operations);
             }
             let output = egui::ScrollArea::horizontal()
                 .id_salt("timeline-scroll")
@@ -1538,9 +1540,40 @@ impl KinewrightApp {
 
                     let mut clip_pointer_interaction = false;
                     let mut marker_pointer_interaction = false;
-                    for (track_index, track) in document.tracks.iter().enumerate() {
-                        let lane_top =
-                            rect.top() + size::RULER_HEIGHT + track_index as f32 * track_height;
+                    let frame_at = |x: f32| {
+                        f64::from(x - rect.left()) / f64::from(pixels_per_frame.max(f32::EPSILON))
+                    };
+                    let lane_top =
+                        |lane: usize| rect.top() + size::RULER_HEIGHT + lane as f32 * track_height;
+                    let drag = drag::frame(
+                        ui,
+                        &document,
+                        revision,
+                        ui.input(|input| input.pointer.interact_pos())
+                            .map(|pointer| drag::DragView {
+                                pointer_frame: frame_at(pointer.x),
+                                track: lanes
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(lane, _)| {
+                                        (lane_top(*lane)..lane_top(*lane + 1)).contains(&pointer.y)
+                                    })
+                                    .map(|(_, track)| document.tracks[*track].id),
+                                playhead: playhead_position.0,
+                                ruler_interval: minor_tick,
+                                pixels_per_frame,
+                                snapping_disabled,
+                            }),
+                    );
+                    snap_guide = drag.guide;
+                    // While a drag is held, every lane shows what releasing it
+                    // would produce.
+                    let document = Arc::clone(&drag.shown);
+                    for (lane_index, track_index) in lanes.iter().copied().enumerate() {
+                        let Some(track) = document.tracks.get(track_index) else {
+                            continue;
+                        };
+                        let lane_top = lane_top(lane_index);
                         let lane = egui::Rect::from_min_size(
                             egui::pos2(rect.left(), lane_top),
                             egui::vec2(rect.width(), track_height),
@@ -1563,20 +1596,9 @@ impl KinewrightApp {
                             if clip.content.references_asset() && asset.is_none() {
                                 continue;
                             }
-                            let (source_fps, maximum_source_end) = match &clip.content {
-                                ClipContent::Media => {
-                                    asset.map_or((document.fps, TimeCode(i64::MAX)), |asset| {
-                                        (
-                                            kinewright_core::clip_effective_fps(asset.fps, clip)
-                                                .unwrap_or(asset.fps),
-                                            asset.duration,
-                                        )
-                                    })
-                                }
-                                _ => (document.fps, TimeCode(i64::MAX)),
-                            };
                             let x = rect.left() + clip.timeline_start.0 as f32 * pixels_per_frame;
-                            let clip_width = (duration.0 as f32 * pixels_per_frame).max(24.0);
+                            let clip_width =
+                                (duration.0 as f32 * pixels_per_frame).max(MINIMUM_CLIP_WIDTH);
                             let clip_rect = egui::Rect::from_min_size(
                                 egui::pos2(x, lane.top() + space::ONE),
                                 egui::vec2(clip_width, lane.height() - space::TWO),
@@ -1584,26 +1606,27 @@ impl KinewrightApp {
                             if !clip_rect.intersects(ui.clip_rect()) {
                                 continue;
                             }
+                            let handle_width = edge_handle_width(clip_width);
                             let body_rect = egui::Rect::from_min_max(
-                                egui::pos2(clip_rect.left() + EDGE_HANDLE_WIDTH, clip_rect.top()),
-                                egui::pos2(
-                                    clip_rect.right() - EDGE_HANDLE_WIDTH,
-                                    clip_rect.bottom(),
-                                ),
+                                egui::pos2(clip_rect.left() + handle_width, clip_rect.top()),
+                                egui::pos2(clip_rect.right() - handle_width, clip_rect.bottom()),
                             );
-                            let body = ui
-                                .interact(
-                                    body_rect,
-                                    ui.make_persistent_id(("clip-body", clip.id.0)),
-                                    egui::Sense::click_and_drag(),
-                                )
-                                .on_hover_text("Select or drag clip");
+                            crate::mixer_ui::record_keyed_rect(
+                                "timeline_clip",
+                                clip.id.0,
+                                clip_rect,
+                            );
+                            let body = ui.interact(
+                                body_rect,
+                                ui.make_persistent_id(("clip-body", clip.id.0)),
+                                egui::Sense::click_and_drag(),
+                            );
                             let left = ui
                                 .interact(
                                     egui::Rect::from_min_max(
                                         clip_rect.min,
                                         egui::pos2(
-                                            clip_rect.left() + EDGE_HANDLE_WIDTH,
+                                            clip_rect.left() + handle_width,
                                             clip_rect.bottom(),
                                         ),
                                     ),
@@ -1615,7 +1638,7 @@ impl KinewrightApp {
                                 .interact(
                                     egui::Rect::from_min_max(
                                         egui::pos2(
-                                            clip_rect.right() - EDGE_HANDLE_WIDTH,
+                                            clip_rect.right() - handle_width,
                                             clip_rect.top(),
                                         ),
                                         clip_rect.max,
@@ -2004,6 +2027,18 @@ impl KinewrightApp {
                                 || left.dragged()
                                 || right.hovered()
                                 || right.dragged();
+                            for (response, target) in [
+                                (&body, DragTarget::Clip(clip.id)),
+                                (&left, DragTarget::ClipStart(clip.id)),
+                                (&right, DragTarget::ClipEnd(clip.id)),
+                            ] {
+                                if response.drag_started_by(egui::PointerButton::Primary) {
+                                    drag::start(ui, target, frame_at);
+                                    selected_clip = Some(clip.id);
+                                    selected_marker = None;
+                                    selected_asset = asset.map(|asset| asset.id);
+                                }
+                            }
                             if body.clicked() {
                                 selected_clip = Some(clip.id);
                                 selected_marker = None;
@@ -2038,142 +2073,9 @@ impl KinewrightApp {
                                 }
                             });
 
-                            let interacting = body.dragged()
-                                || body.drag_stopped()
-                                || left.dragged()
-                                || left.drag_stopped()
-                                || right.dragged()
-                                || right.drag_stopped();
-                            let candidates = if interacting {
-                                snap_candidates(
-                                    &clip_bounds,
-                                    &document.markers,
-                                    clip.id,
-                                    playhead_position.0,
-                                )
-                            } else {
-                                Vec::new()
-                            };
-                            let project_delta =
-                                (body.drag_delta().x / pixels_per_frame).round() as i64;
-                            let minimum_start = linked_minimum_primary_start(&document, clip.id);
-                            let raw_start = clip
-                                .timeline_start
-                                .0
-                                .saturating_add(project_delta)
-                                .max(minimum_start);
-                            let (snapped_start, body_guide) = if snapping_disabled {
-                                (raw_start, None)
-                            } else {
-                                snap_move(
-                                    raw_start,
-                                    duration.0,
-                                    &candidates,
-                                    minor_tick,
-                                    pixels_per_frame,
-                                )
-                            };
-                            if body.dragged() {
-                                snap_guide = body_guide.or(snap_guide);
-                            }
-                            if body.drag_stopped() && snapped_start != clip.timeline_start.0 {
-                                pending_operations = Some(linked_move_operations(
-                                    &document,
-                                    clip.id,
-                                    track.id,
-                                    TimeCode(snapped_start),
-                                ));
-                            }
-
-                            if left.drag_stopped() {
-                                let raw_edge = clip
-                                    .timeline_start
-                                    .0
-                                    .saturating_add(
-                                        (left.drag_delta().x / pixels_per_frame).round() as i64,
-                                    )
-                                    .max(0);
-                                let (edge, _) = if snapping_disabled {
-                                    (raw_edge, None)
-                                } else {
-                                    nearest_snap(
-                                        raw_edge,
-                                        &candidates,
-                                        minor_tick,
-                                        pixels_per_frame,
-                                    )
-                                };
-                                let source_delta = project_delta_to_source(
-                                    edge.saturating_sub(clip.timeline_start.0),
-                                    document.fps,
-                                    source_fps,
-                                );
-                                let new_start = TimeCode(
-                                    clip.source_range
-                                        .start
-                                        .0
-                                        .saturating_add(source_delta)
-                                        .clamp(0, clip.source_range.end.0.saturating_sub(1)),
-                                );
-                                if new_start != clip.source_range.start {
-                                    pending_operations = linked_trim_operations(
-                                        &document,
-                                        clip.id,
-                                        new_start..clip.source_range.end,
-                                        TrimEdge::Left,
-                                    )
-                                    .ok();
-                                }
-                            }
-                            if right.drag_stopped() {
-                                let clip_end = clip.timeline_start.0.saturating_add(duration.0);
-                                let raw_edge = clip_end.saturating_add(
-                                    (right.drag_delta().x / pixels_per_frame).round() as i64,
-                                );
-                                let (edge, _) = if snapping_disabled {
-                                    (raw_edge, None)
-                                } else {
-                                    nearest_snap(
-                                        raw_edge,
-                                        &candidates,
-                                        minor_tick,
-                                        pixels_per_frame,
-                                    )
-                                };
-                                let source_delta = project_delta_to_source(
-                                    edge.saturating_sub(clip_end),
-                                    document.fps,
-                                    source_fps,
-                                );
-                                let new_end = TimeCode(
-                                    clip.source_range.end.0.saturating_add(source_delta).clamp(
-                                        clip.source_range.start.0.saturating_add(1),
-                                        maximum_source_end.0,
-                                    ),
-                                );
-                                if new_end != clip.source_range.end {
-                                    pending_operations = linked_trim_operations(
-                                        &document,
-                                        clip.id,
-                                        clip.source_range.start..new_end,
-                                        TrimEdge::Right,
-                                    )
-                                    .ok();
-                                }
-                            }
-
-                            let draw_delta = if body.dragged() || body.drag_stopped() {
-                                egui::vec2(
-                                    (snapped_start - clip.timeline_start.0) as f32
-                                        * pixels_per_frame,
-                                    0.0,
-                                )
-                            } else {
-                                egui::Vec2::ZERO
-                            };
-                            let draw_rect = clip_rect.translate(draw_delta);
+                            let draw_rect = clip_rect;
                             let selected = selected_clip == Some(clip.id);
-                            let dragging = body.dragged() || left.dragged() || right.dragged();
+                            let dragging = drag.holds_clip(clip.id);
                             match (&clip.content, asset) {
                                 (ClipContent::Media, Some(asset)) => paint_clip(
                                     &painter,
@@ -2339,6 +2241,9 @@ impl KinewrightApp {
                             .on_hover_text(&marker.label);
                         marker_pointer_interaction |=
                             response.hovered() || response.dragged() || response.drag_stopped();
+                        if response.drag_started_by(egui::PointerButton::Primary) {
+                            drag::start(ui, DragTarget::Marker(marker.id), frame_at);
+                        }
                         if response.clicked() || response.drag_started() {
                             selected_marker = Some(marker.id);
                             selected_clip = None;
@@ -2349,41 +2254,13 @@ impl KinewrightApp {
                             pending_operations =
                                 Some(vec![Operation::RemoveMarker { marker: marker.id }]);
                         }
-                        let raw = marker.position.0.saturating_add(
-                            (response.drag_delta().x / pixels_per_frame).round() as i64,
-                        );
-                        let candidates = marker_snap_candidates(
-                            &clip_bounds,
-                            &document.markers,
-                            marker.id,
-                            playhead_position.0,
-                        );
-                        let (snapped, guide) = if snapping_disabled {
-                            (raw.max(0), None)
-                        } else {
-                            nearest_snap(raw.max(0), &candidates, minor_tick, pixels_per_frame)
-                        };
-                        if response.dragged() {
-                            snap_guide = guide.or(snap_guide);
-                        }
-                        if response.drag_stopped() && snapped != marker.position.0 {
-                            pending_operations = Some(vec![Operation::MoveMarker {
-                                marker: marker.id,
-                                to: TimeCode(snapped),
-                            }]);
-                        }
-                        let draw_position = if response.dragged() || response.drag_stopped() {
-                            snapped
-                        } else {
-                            marker.position.0
-                        };
                         paint_project_marker(
                             &painter,
                             rect,
-                            draw_position,
+                            marker.position.0,
                             marker.color_token,
                             selected_marker == Some(marker.id),
-                            response.dragged(),
+                            drag.held == Some(DragTarget::Marker(marker.id)),
                             pixels_per_frame,
                         );
                     }
@@ -2457,6 +2334,36 @@ impl KinewrightApp {
                         let frame = ((pointer.x - rect.left()) / pixels_per_frame).round() as i64;
                         seek = Some(TimeCode(frame.max(0)));
                         scrub_stopped = true;
+                        // Empty lane space lets go of the selection. The ruler
+                        // only moves the playhead.
+                        if pointer.y >= rect.top() + size::RULER_HEIGHT {
+                            selected_clip = None;
+                            selected_marker = None;
+                        }
+                    }
+
+                    if let Some(ghost) = drag.refused
+                        && let Some(lane) = lanes.iter().position(|track| {
+                            document.tracks.get(*track).map(|track| track.id) == Some(ghost.track)
+                        })
+                    {
+                        paint_refused_drop(
+                            &painter,
+                            egui::Rect::from_min_size(
+                                egui::pos2(
+                                    rect.left() + ghost.start as f32 * pixels_per_frame,
+                                    lane_top(lane) + space::ONE,
+                                ),
+                                egui::vec2(
+                                    (ghost.duration as f32 * pixels_per_frame)
+                                        .max(MINIMUM_CLIP_WIDTH),
+                                    track_height - space::TWO,
+                                ),
+                            ),
+                        );
+                    }
+                    if drag.commit.is_some() || drag.notice.is_some() {
+                        finished_drag = Some(drag);
                     }
 
                     if let Some(guide) = snap_guide {
@@ -2503,6 +2410,9 @@ impl KinewrightApp {
         if let Some(operations) = pending_operations {
             self.send_operations(operations);
         }
+        if let Some(drag) = finished_drag {
+            self.finish_timeline_drag(drag);
+        }
         self.submit_inspector_edits(envelope_edits);
         if scrub_started {
             self.resume_after_scrub = self.playing || self.pending_resume.take().is_some();
@@ -2540,6 +2450,49 @@ impl KinewrightApp {
     }
 }
 
+/// The zoom that shows the whole project, at most `MAXIMUM_ZOOM`.
+#[allow(clippy::cast_precision_loss)]
+fn fit_zoom(available_width: f32, duration: TimeCode) -> f32 {
+    let width = (available_width - TRACK_LABEL_WIDTH - space::EIGHT).max(240.0);
+    (width / duration.0.max(1) as f32).min(MAXIMUM_ZOOM)
+}
+
+/// A trim handle's width. A thin clip keeps at least half its width to grab.
+fn edge_handle_width(clip_width: f32) -> f32 {
+    EDGE_HANDLE_WIDTH.min(clip_width / 4.0)
+}
+
+/// Track indices from the top lane down: video with the topmost layer first,
+/// then audio in document order.
+///
+/// A later video track is drawn over an earlier one in the picture, so it sits
+/// above it here too.
+fn lane_order(document: &Document) -> Vec<usize> {
+    let of = |kind| {
+        document
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(move |(_, track)| track.kind == kind)
+            .map(|(index, _)| index)
+    };
+    let mut lanes = of(TrackKind::Video).collect::<Vec<_>>();
+    lanes.reverse();
+    lanes.extend(of(TrackKind::Audio));
+    lanes
+}
+
+/// Where a clip would land if the drop were allowed.
+fn paint_refused_drop(painter: &egui::Painter, rect: egui::Rect) {
+    painter.rect_filled(rect, radius::SM, color::STATUS_DANGER.gamma_multiply(0.24));
+    painter.rect_stroke(
+        rect,
+        radius::SM,
+        egui::Stroke::new(1.0, color::STATUS_DANGER),
+        egui::StrokeKind::Inside,
+    );
+}
+
 // Track indices are small and intentionally projected into egui's f32 coordinate space.
 #[allow(clippy::cast_precision_loss)]
 fn paint_track_labels(
@@ -2547,8 +2500,7 @@ fn paint_track_labels(
     document: &kinewright_core::Document,
     total_height: f32,
     track_height: f32,
-) -> Option<Operation> {
-    let mut pending_operation = None;
+) -> Option<Vec<Operation>> {
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(TRACK_LABEL_WIDTH, total_height),
         egui::Sense::hover(),
@@ -2565,12 +2517,25 @@ fn paint_track_labels(
         "TRACKS",
         color::TEXT_MUTED,
     );
-    for (index, track) in document.tracks.iter().enumerate() {
-        let top = rect.top() + size::RULER_HEIGHT + index as f32 * track_height;
+    let mut pending_operations = add_track_menu(ui, &painter, rect, document);
+    for (lane_index, index) in lane_order(document).into_iter().enumerate() {
+        let track = &document.tracks[index];
+        let top = rect.top() + size::RULER_HEIGHT + lane_index as f32 * track_height;
         let lane = egui::Rect::from_min_size(
             egui::pos2(rect.left(), top),
             egui::vec2(rect.width(), track_height),
         );
+        let header = ui.interact(
+            lane,
+            ui.make_persistent_id(("track-header", track.id.0)),
+            egui::Sense::click(),
+        );
+        crate::mixer_ui::record_keyed_rect("timeline_track", track.id.0, lane);
+        header.context_menu(|ui| {
+            if let Some(operations) = track_header_items(ui, document, track) {
+                pending_operations = Some(operations);
+            }
+        });
         painter.rect_filled(lane, radius::NONE, color::PANEL);
         painter.line_segment(
             [lane.left_bottom(), lane.right_bottom()],
@@ -2607,13 +2572,118 @@ fn paint_track_labels(
             .paint_at(ui, icon_rect);
 
         if let Some(operation) = paint_mix_toggles(ui, &painter, lane, document, track) {
-            pending_operation = Some(operation);
+            pending_operations = Some(vec![operation]);
         }
         if let Some(operation) = paint_sync_lock_toggle(ui, &painter, lane, track) {
-            pending_operation = Some(operation);
+            pending_operations = Some(vec![operation]);
         }
     }
-    pending_operation
+    pending_operations
+}
+
+/// The `+` in the header corner above the track names.
+fn add_track_menu(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    document: &Document,
+) -> Option<Vec<Operation>> {
+    let mut chosen = None;
+    let add_track = ui
+        .interact(
+            egui::Rect::from_min_size(
+                egui::pos2(rect.right() - size::ICON_BUTTON, rect.top()),
+                egui::vec2(size::ICON_BUTTON, size::RULER_HEIGHT),
+            ),
+            ui.make_persistent_id("timeline-add-track"),
+            egui::Sense::click(),
+        )
+        .on_hover_text("Add a track");
+    crate::mixer_ui::record_strip_rect("timeline_add_track", add_track.rect);
+    painter.text(
+        add_track.rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "+",
+        egui::FontId::new(type_size::TIMECODE, egui::FontFamily::Proportional),
+        if add_track.hovered() {
+            color::TEXT_PRIMARY
+        } else {
+            color::TEXT_MUTED
+        },
+    );
+    egui::Popup::menu(&add_track).show(|ui| {
+        if let Some(operations) = add_track_items(ui, document) {
+            chosen = Some(operations);
+        }
+    });
+    chosen
+}
+
+/// A track header's context menu: add a track, or delete this one.
+fn track_header_items(
+    ui: &mut egui::Ui,
+    document: &Document,
+    track: &kinewright_core::Track,
+) -> Option<Vec<Operation>> {
+    let mut chosen = add_track_items(ui, document);
+    ui.separator();
+    let label = match track.clips.len() {
+        0 => "Delete track".to_owned(),
+        1 => "Delete track and its clip".to_owned(),
+        count => format!("Delete track and its {count} clips"),
+    };
+    if ui
+        .add_enabled(document.tracks.len() > 1, egui::Button::new(label))
+        .clicked()
+    {
+        chosen = Some(vec![Operation::RemoveTrack { track: track.id }]);
+        ui.close();
+    }
+    chosen
+}
+
+/// The two "add track" menu items. A new track goes after the others, which
+/// puts a video track on top of the picture.
+fn add_track_items(ui: &mut egui::Ui, document: &Document) -> Option<Vec<Operation>> {
+    let mut chosen = None;
+    for (label, kind) in [
+        ("Add video track", TrackKind::Video),
+        ("Add audio track", TrackKind::Audio),
+    ] {
+        let id = next_track_id(document);
+        let item = ui.add_enabled(id.is_some(), egui::Button::new(label));
+        crate::mixer_ui::record_strip_rect(label, item.rect);
+        if item.clicked()
+            && let Some(id) = id
+        {
+            chosen = Some(vec![Operation::AddTrack {
+                track: empty_track(id, kind),
+            }]);
+            ui.close();
+        }
+    }
+    chosen
+}
+
+fn next_track_id(document: &Document) -> Option<TrackId> {
+    document
+        .tracks
+        .iter()
+        .map(|track| track.id.0)
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .map(TrackId)
+}
+
+const fn empty_track(id: TrackId, kind: TrackKind) -> kinewright_core::Track {
+    kinewright_core::Track {
+        id,
+        kind,
+        name: None,
+        sync_lock: true,
+        clips: Vec::new(),
+    }
 }
 
 /// The track header's mute and solo toggles (AU1 §5.2).
@@ -2889,7 +2959,8 @@ fn paint_clip(
         egui::pos2(rect.right(), (rect.top() + 19.0).min(rect.bottom())),
     );
     painter.rect_filled(label_strip, radius::SM, color::MEDIA_SCRIM_78);
-    painter.text(
+    // Clipped, so a short clip's name does not run over the next clip.
+    painter.with_clip_rect(rect.intersect(clip_bounds)).text(
         egui::pos2(rect.left() + space::TWO, rect.top() + space::ONE),
         egui::Align2::LEFT_TOP,
         &asset.name,
@@ -2915,17 +2986,18 @@ fn paint_clip(
     paint_derived_markers(painter, clip_bounds, media, asset, source_range, rect);
     paint_clip_chrome(painter, rect, hovered, selected, dragging);
     if hovered || selected || dragging {
+        let handle_width = edge_handle_width(rect.width());
         painter.rect_filled(
             egui::Rect::from_min_max(
                 rect.min,
-                egui::pos2(rect.left() + EDGE_HANDLE_WIDTH, rect.bottom()),
+                egui::pos2(rect.left() + handle_width, rect.bottom()),
             ),
             radius::XS,
             color::ACCENT_DIM_BORDER,
         );
         painter.rect_filled(
             egui::Rect::from_min_max(
-                egui::pos2(rect.right() - EDGE_HANDLE_WIDTH, rect.top()),
+                egui::pos2(rect.right() - handle_width, rect.top()),
                 rect.max,
             ),
             radius::XS,
@@ -2988,7 +3060,8 @@ fn paint_freeze_clip(
         egui::pos2(rect.right(), (rect.top() + 19.0).min(rect.bottom())),
     );
     painter.rect_filled(label_strip, radius::SM, color::MEDIA_SCRIM_78);
-    painter.text(
+    // Clipped, so a short clip's name does not run over the next clip.
+    painter.with_clip_rect(rect.intersect(clip_bounds)).text(
         egui::pos2(rect.left() + space::TWO, rect.top() + space::ONE),
         egui::Align2::LEFT_TOP,
         &asset.name,
@@ -3487,36 +3560,147 @@ fn paint_waveform(
     }
 }
 
+/// The clips that move, trim and delete together with `primary`.
+///
+/// A link id names one shot's picture and sound. A cut can leave several
+/// pieces of a track under one id (a transcript or agent cut does, and so did
+/// this app's own blade before it relinked), and then each piece keeps only
+/// the linked clips it covers. Otherwise deleting one piece would delete the
+/// whole shot.
 pub(crate) fn linked_members(document: &Document, primary: ClipId) -> Vec<(TrackId, Clip)> {
-    let Some(primary_clip) = document.clip(primary) else {
+    let Some((primary_track, primary_clip)) = document.tracks.iter().find_map(|track| {
+        let clip = track.clips.iter().find(|clip| clip.id == primary)?;
+        Some((track, clip))
+    }) else {
         return Vec::new();
     };
     let Some(link) = primary_clip.link else {
-        return document
-            .tracks
-            .iter()
-            .find_map(|track| {
-                track
-                    .clips
-                    .iter()
-                    .find(|clip| clip.id == primary)
-                    .cloned()
-                    .map(|clip| vec![(track.id, clip)])
-            })
-            .unwrap_or_default();
+        return vec![(primary_track.id, primary_clip.clone())];
     };
+    let span = |clip: &Clip| {
+        let start = clip.timeline_start.0;
+        let duration = document
+            .clip_duration(clip)
+            .map_or(0, |duration| duration.0);
+        start..start.saturating_add(duration)
+    };
+    let pieces = primary_track
+        .clips
+        .iter()
+        .filter(|clip| clip.link == Some(link))
+        .map(|clip| (clip.id, span(clip)))
+        .collect::<Vec<_>>();
     document
         .tracks
         .iter()
-        .flat_map(|track| {
-            track
-                .clips
-                .iter()
-                .filter(move |clip| clip.link == Some(link))
-                .cloned()
-                .map(move |clip| (track.id, clip))
+        .flat_map(|track| track.clips.iter().map(move |clip| (track, clip)))
+        .filter(|(track, clip)| {
+            clip.id == primary
+                || (clip.link == Some(link)
+                    && (pieces.len() == 1
+                        || (track.id != primary_track.id
+                            && piece_covering(&pieces, &span(clip)) == Some(primary))))
         })
+        .map(|(track, clip)| (track.id, clip.clone()))
         .collect()
+}
+
+/// Which of one track's `pieces` a linked clip at `span` belongs to: the piece
+/// over at least three quarters of what they cover of it, or the nearest when
+/// none touches it. A clip spread across several pieces belongs to none.
+fn piece_covering(
+    pieces: &[(ClipId, std::ops::Range<i64>)],
+    span: &std::ops::Range<i64>,
+) -> Option<ClipId> {
+    let shared = |piece: &std::ops::Range<i64>| {
+        (piece.end.min(span.end) - piece.start.max(span.start)).max(0)
+    };
+    let total = pieces.iter().map(|(_, piece)| shared(piece)).sum::<i64>();
+    if total == 0 {
+        return pieces
+            .iter()
+            .min_by_key(|(_, piece)| (piece.start - span.end).max(span.start - piece.end))
+            .map(|(id, _)| *id);
+    }
+    pieces
+        .iter()
+        .find(|(_, piece)| shared(piece).saturating_mul(4) >= total.saturating_mul(3))
+        .map(|(id, _)| *id)
+}
+
+/// The clip the blade cuts: the selected one when the playhead is inside it,
+/// else the topmost clip under the playhead, picture before sound.
+fn clip_to_split(document: &Document, selected: Option<ClipId>, at: TimeCode) -> Option<ClipId> {
+    let under = |clip: &&Clip| {
+        clip.timeline_start < at && clip_end(document, clip).is_some_and(|end| at < end)
+    };
+    let selected = selected.and_then(|id| document.clip(id));
+    if let Some(clip) = selected.filter(under) {
+        return Some(clip.id);
+    }
+    lane_order(document)
+        .into_iter()
+        .find_map(|track| document.tracks[track].clips.iter().find(under))
+        // Nothing to cut here. Name the selected clip so the refusal can.
+        .or(selected)
+        .map(|clip| clip.id)
+}
+
+fn clip_end(document: &Document, clip: &Clip) -> Option<TimeCode> {
+    clip.timeline_start
+        .checked_add(document.clip_duration(clip).ok()?)
+}
+
+/// Cut `clip` and every clip linked to it at `at`, as one undoable batch.
+///
+/// The pieces after the cut get a link of their own. Core copies the link id
+/// to the new piece, which would leave both halves of the shot moving and
+/// deleting as one.
+fn split_operations(
+    document: &Document,
+    clip: ClipId,
+    at: TimeCode,
+) -> Result<Vec<Operation>, String> {
+    let mut working = document.clone();
+    let mut operations = Vec::new();
+    let mut after = Vec::new();
+    let members = linked_members(document, clip);
+    let relink = members.len() > 1;
+    for (track, member) in members {
+        if member.id != clip {
+            if member.timeline_start >= at {
+                after.push(member.id);
+                continue;
+            }
+            if clip_end(document, &member).is_none_or(|end| end <= at) {
+                continue;
+            }
+        }
+        let split = Operation::SplitClip {
+            clip: member.id,
+            at,
+        };
+        split
+            .apply(&mut working)
+            .map_err(|error| error.to_string())?;
+        operations.push(split);
+        after.extend(
+            working
+                .tracks
+                .iter()
+                .find(|candidate| candidate.id == track)
+                .and_then(|track| track.clips.iter().find(|clip| clip.timeline_start == at))
+                .map(|clip| clip.id),
+        );
+    }
+    if relink {
+        operations.push(if after.len() > 1 {
+            Operation::LinkClips { clips: after }
+        } else {
+            Operation::UnlinkClips { clips: after }
+        });
+    }
+    Ok(operations)
 }
 
 fn linked_minimum_primary_start(document: &Document, primary: ClipId) -> i64 {
@@ -3679,10 +3863,9 @@ fn freeze_frame_operations(document: &Document, at: TimeCode) -> Result<Vec<Oper
     let duration = TimeCode(i64::from(nominal_fps(document.fps)).saturating_mul(2));
     let mut operations = Vec::with_capacity(3);
     if at > clip.timeline_start && at < source.timeline_end {
-        operations.push(Operation::SplitClip {
-            clip: source.clip,
-            at,
-        });
+        // The gap only shifts clips that start after the freeze. Linked sound
+        // left uncut would stay put and lose sync with the picture.
+        operations.extend(split_operations(document, source.clip, at)?);
     }
     operations.extend([
         Operation::RippleInsertGap {
@@ -5487,8 +5670,8 @@ mod tests {
         }
         assert!(
             source.matches("pending_operations = ").count() >= 5,
-            "clip move, both trims, the marker drag and the ripple path keep their \
-             `drag_stopped`-only batch"
+            "the discrete edits here still go through `pending_operations`; clip and \
+             marker drags are committed by `drag.rs`, once, on release"
         );
     }
 

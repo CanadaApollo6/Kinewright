@@ -262,6 +262,21 @@ ticks. Holding Alt during a drag disables snapping. A snap uses a 1 px `accent`
 guide through the timeline plus a 4 point `accent` diamond at the snapped edge.
 The snap tolerance is 8 screen points, independent of zoom.
 
+Video lanes stack with the top layer first and audio lanes sit below them, so
+the picture that covers the others is the highest lane. Track names keep their
+project order. The `+` above the headers adds a video or audio track, and a
+header's context menu deletes its track.
+
+A drag previews the edit on the lanes while the pointer is down and commits it
+once, on release, as one undo step with its linked clips. Escape abandons it. A
+clip moves to any lane of its own kind. A trim stops at the neighbouring clip or
+at the end of the source. A drop that would overlap another clip is refused: the
+ghost turns `status-danger`, nothing changes, and the status line says why.
+
+Split cuts the selected clip when the playhead is over it, and otherwise the
+topmost clip there, together with its linked sound. Clicking empty lane space
+clears the selection; the ruler only moves the playhead.
+
 Project markers are compact ruler flags using their stored marker color token.
 Hover reveals the marker label; selection and active drag use `accent`. The
 timeline toolbar's ripple-mode control uses the standard selected button fill

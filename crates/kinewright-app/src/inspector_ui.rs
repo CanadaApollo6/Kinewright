@@ -5769,6 +5769,9 @@ fn title_param_operation(clip: ClipId, name: &str, value: ParamValue) -> Operati
     }
 }
 
+/// The clip whose sound the inspector adjusts for `selected`: its own, then
+/// the sound that moves with it, then linked sound playing under it. The last
+/// case is a picture cut into pieces over one uncut sound clip.
 fn audio_target_clip(document: &kinewright_core::Document, selected: ClipId) -> Option<Clip> {
     let mut members = linked_members(document, selected);
     members.sort_by_key(|(_, clip)| clip.id != selected);
@@ -5776,6 +5779,26 @@ fn audio_target_clip(document: &kinewright_core::Document, selected: ClipId) -> 
         .into_iter()
         .map(|(_, clip)| clip)
         .find(|clip| clip_carries_audio(document, clip))
+        .or_else(|| {
+            let end = |clip: &Clip| {
+                let duration = document.clip_duration(clip).ok()?;
+                clip.timeline_start.checked_add(duration)
+            };
+            let piece = document.clip(selected)?;
+            let piece_end = end(piece)?;
+            document
+                .tracks
+                .iter()
+                .flat_map(|track| &track.clips)
+                .find(|clip| {
+                    clip.link.is_some()
+                        && clip.link == piece.link
+                        && clip.timeline_start < piece_end
+                        && end(clip).is_some_and(|end| piece.timeline_start < end)
+                        && clip_carries_audio(document, clip)
+                })
+                .cloned()
+        })
 }
 
 /// Whether this clip's media carries audio.
@@ -6965,6 +6988,20 @@ mod tests {
             Some(ClipId(12)),
             "a still linked to audio routes to that member"
         );
+        // Two pieces of one picture over sound that was never cut.
+        routed.tracks[0].clips[1].timeline_start = TimeCode(30);
+        routed.tracks[1].clips[0].source_range = TimeCode(0)..TimeCode(60);
+        routed.media_pool[1].duration = TimeCode(60);
+        for piece in [ClipId(10), ClipId(11)] {
+            assert_eq!(
+                audio_target_clip(&routed, piece).map(|clip| clip.id),
+                Some(ClipId(12)),
+                "each piece adjusts the sound playing under it"
+            );
+        }
+        // Sound that has moved away is no longer this piece's sound.
+        routed.tracks[1].clips[0].timeline_start = TimeCode(500);
+        assert_eq!(audio_target_clip(&routed, ClipId(10)), None);
     }
 
     /// N5 K5: Reset on a fitted still keeps the baked fit — the scale triple
