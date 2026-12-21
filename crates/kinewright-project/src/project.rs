@@ -443,6 +443,16 @@ fn write_file_atomic_with_rename(
     write_file_at(&target, path, contents, rename)
 }
 
+/// Replace a file's bytes where it stands and sync them. Unlike
+/// [`crate::sidecar::write_synced`] a failure removes nothing: here `path` may
+/// be the person's project, not a temp.
+fn overwrite_synced(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = fs::File::create(path)?;
+    file.write_all(contents)?;
+    file.sync_all()
+}
+
 pub(crate) fn write_file_at(
     target: &Path,
     fallback: &Path,
@@ -474,16 +484,23 @@ pub(crate) fn write_file_at(
         None => fs::rename(&temp, target),
     };
     if let Err(error) = renamed {
-        let _ = fs::remove_file(&temp);
-        if is_permission_or_sharing(&error) {
-            let result = fs::write(fallback, contents);
-            #[cfg(any(test, feature = "test-util"))]
-            if result.is_ok() {
-                crate::io_observer::note("in_place_fallback", fallback);
-            }
-            return result;
+        if !is_permission_or_sharing(&error) {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
         }
-        return Err(error);
+        // Writing in place empties the old file first. The synced temp stays
+        // until the new bytes are on disk, so a full disk, a pulled drive or a
+        // crash here cannot leave the person with neither version.
+        if let Err(error) = overwrite_synced(fallback, contents) {
+            return Err(std::io::Error::new(
+                error.kind(),
+                format!("{error}. Your latest version is safe in {}", temp.display()),
+            ));
+        }
+        let _ = fs::remove_file(&temp);
+        #[cfg(any(test, feature = "test-util"))]
+        crate::io_observer::note("in_place_fallback", fallback);
+        return Ok(());
     }
     #[cfg(any(test, feature = "test-util"))]
     crate::io_observer::note("rename", target);
@@ -704,6 +721,64 @@ mod tests {
                 entry.file_name().to_string_lossy()
             );
         }
+    }
+
+    /// The in-place fallback empties the old file before writing the new one.
+    /// If that write fails, the new version must still be on disk somewhere
+    /// and the person must be told where.
+    #[test]
+    fn a_failed_in_place_save_keeps_the_new_version_and_names_it() {
+        let dir = TempDirectory::new("save-fallback-keeps-copy");
+        let project = dir.path("edit.kinewright");
+        fs::write(&project, b"old").expect("the file writes");
+        // A directory cannot be opened for writing, on any system.
+        let blocked = dir.path("blocked");
+        fs::create_dir(&blocked).expect("the directory is made");
+        let refused = |_: &Path, _: &Path| -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        };
+        let error = write_file_at(&project, &blocked, b"new", Some(&refused))
+            .expect_err("the fallback cannot land");
+        let kept = fs::read_dir(dir.root())
+            .expect("the dir reads")
+            .map(|entry| entry.expect("a readable entry").path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "tmp"))
+            .expect("the synced copy stays");
+        assert_eq!(fs::read(&kept).expect("the copy reads"), b"new");
+        assert!(
+            error.to_string().contains(&kept.display().to_string()),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read(&project).expect("the project reads"),
+            b"old",
+            "and the saved project is untouched"
+        );
+    }
+
+    /// Studio's record quotas are not for ordinary projects. A long edit must
+    /// open, and so save, whatever its size.
+    #[test]
+    fn a_large_ordinary_project_is_admitted_past_the_studio_quota() {
+        let clips = (0..60_000_i64)
+            .map(|index| {
+                serde_json::json!({
+                    "id": index + 1, "asset": 0,
+                    "source_range": {"start": 0, "end": 30},
+                    "content": {"solid": {"r": 0, "g": 0, "b": 255}},
+                    "timeline_start": index * 30, "effects": [], "transition_in": null,
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut project = serde_json::to_value(Document::default()).expect("a document");
+        project["format_version"] = kinewright_core::PROJECT_FORMAT_VERSION.into();
+        project["duration"] = (60_000 * 30).into();
+        project["tracks"] = serde_json::json!([{"id": 1, "kind": "Video", "clips": clips}]);
+        let bytes = serde_json::to_vec(&project).expect("the project serialises");
+        let admitted = crate::bundle::BundleWriteAdmission::from_bytes(None, bytes)
+            .expect("an ordinary project has no record quota");
+        let document = admitted.legacy_document().expect("it reads back");
+        assert_eq!(document.tracks[0].clips.len(), 60_000);
     }
 
     /// F4: the identity resolves an existing file fully, a missing target

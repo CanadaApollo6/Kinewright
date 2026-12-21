@@ -389,7 +389,7 @@ impl BundleWriteAdmission {
         let mut probe = serde_json::Deserializer::from_slice(&bytes);
         let legacy = legacy_envelope(&mut probe)?;
         let holds = if legacy {
-            // v1/v2 keep their pre-S1 size contract. Studio quotas apply only to Studio roots.
+            // Ordinary projects keep their pre-S1 size contract. Studio quotas apply only to Studio roots.
             let mut scan_limits = limits.clone();
             scan_limits.decoded_record_bytes = u64::MAX;
             crate::store::preflight_record(&bytes, &scan_limits)?;
@@ -621,7 +621,9 @@ fn legacy_envelope<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<
                     map.next_value::<IgnoredAny>()?;
                 }
             }
-            Ok(version <= 2 && !studio)
+            // Only format 3 is a Studio root. Every other format this build
+            // reads is an ordinary project, the current one included.
+            Ok(!studio && version != 3 && version <= PROJECT_FORMAT_VERSION)
         }
     }
     deserializer
