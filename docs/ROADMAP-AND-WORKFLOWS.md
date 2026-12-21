@@ -1,48 +1,39 @@
 # Roadmap and development workflows
 
-Status: active operating plan, September 2026; order revised 2026-10-20. **The
+Status: active operating plan; reworked 2026-12-21. **The
 [product brief](PRODUCT-BRIEF-2026-10.md) sets who Kinewright is for, what done
 means, and the job order; where they conflict, the brief wins.** This is the
-forward-looking companion to the numbered milestone documents. Those documents preserve what was attempted
-and verified; this document defines what Kinewright works on next and how a
-capability becomes part of the editor.
+forward-looking companion to the numbered milestone documents. Those documents preserve
+what was attempted and verified; this document defines what Kinewright works on next
+and how a capability becomes part of the editor.
+
+**Next up: [composite shots](#1-composite-shots-mo3).**
 
 ## The outcome
 
-**First user (2026-10-20).** Kinewright is built first for a person who does not
-edit: they bring the script, voice, and face, and the agent does the editing,
-design, and polish. The Premiere-class goal below stays the long-term bar for
-professional editors, and it holds because everything the agent makes is an
-ordinary editable edit. See the [product brief](PRODUCT-BRIEF-2026-10.md).
+Kinewright is the video editor Riel builds for Riel (2026-12-21). Others are welcome to
+use it, but nothing is built, generalised or scheduled on their behalf, and there is no
+alpha or release to prepare for. The [product brief](PRODUCT-BRIEF-2026-10.md) has the
+full statement.
 
-Kinewright should give an editor a strong, editable starting point quickly **and**
-support the technical work required to finish it. Editorial taste is an important
-advantage, but it is not a substitute for trim tools, colour correction, audio
-control, compositing, media management, reliable playback, or delivery.
+It has two equally necessary outcomes:
 
-The programme therefore has two equally necessary product outcomes:
-
-1. **High-leverage assistance.** A model can inspect unfamiliar footage, propose a
+1. **High-leverage assistance.** An agent can inspect unfamiliar footage, propose a
    credible edit, explain its choices, and save meaningful setup time.
-2. **A capable editor.** A person can correct, reshape, polish, verify, and deliver
-   that edit without leaving Kinewright for routine technical work.
+2. **A capable editor.** Riel can correct, reshape, composite, polish, verify and
+   deliver that edit without leaving Kinewright.
 
-**The long-term goal is a full, open-source, agent-native competitor to Adobe
-Premiere Pro.** Not a lighter tool for a niche and not a demonstration of agent
-editing: an editor a working picture editor can adopt for the whole job, in which
-every capability is equally available to the person and to the agent. That is why
-each programme (editing, colour, audio, and the ones still to come) is built as a
-series of deep vertical slices, each with a written contract, measured exit gates,
-and independent review, rather than as a wide layer of shallow controls. Depth per
-slice is the strategy, not overhead: a slice that stops at "preview only" or
-"agent only" leaves a gap a Premiere user would hit on day one, and gaps like that
-are what the competitive audit scored against.
+**Editing and compositing happen in one place.** The model is HitFilm, where layers and
+effects were built inside the editor and stayed on the timeline, rather than Premiere
+with After Effects beside it. This replaces two earlier statements in this document: the
+goal of a full Premiere Pro competitor, and the rule that After Effects-style work waits
+until that is done. There is no separate After Effects programme any more. The parts of
+it Riel wants are in the [order of work](#near-term-sequence), and the rest waits until Riel
+wants it.
 
-**After that Premiere-class depth holds, add After Effects tooling and
-capabilities.** That is a later programme: not a substitute for the Premiere-class
-editor, not a near-term slice, and not a reason to thin colour, audio, editorial,
-or media work that is already on the board. Do not start After Effects contracts
-or implementation now.
+Each capability is still built as a deep vertical slice with a written contract and
+measured exit gates. A slice that stops at "preview only" or "agent only" leaves a gap
+Riel hits the first time they use it.
 
 **Power available, expertise not required.** Every power tool stays reachable by
 hand, exactly as a developer can still edit code and run a terminal. But the default
@@ -57,10 +48,9 @@ without colour knowledge had no way to find it. A person must never be asked a
 recovery question; they may be asked a judgement question. The investigator
 programme below is how that rule becomes mechanism.
 
-We are pursuing workflow parity for valuable editing jobs, not copying another
-editor's feature count. A narrower tool that completes an entire job reliably is
-more useful than a wide collection of controls that stop at preview or cannot be
-used by both the person and the agent.
+We do not copy another editor's feature list. A narrower tool that completes an entire
+job reliably is more useful than a wide collection of controls that stop at preview or
+cannot be used by both the person and the agent.
 
 > Taste checks are acceptance tests, not the roadmap.
 
@@ -115,7 +105,7 @@ Two operating rules keep this balance honest:
 Every substantial capability follows the same path. The slice may be small, but it
 must be vertical.
 
-1. **Choose an editor job.** State the real task and the footage/project conditions
+1. **Choose a job Riel has.** State the real task and the footage/project conditions
    in which it matters. Prefer “match a two-camera interview” over “add a colour
    wheel.”
 2. **Write the contract.** Define inputs, outputs, units, defaults, limits, failure
@@ -153,9 +143,8 @@ A capability is not complete until all applicable items below are true:
 - Deterministic tests cover the contract and a rendered or decoded result where
   applicable.
 - Performance and memory are measured at a realistic project size.
-- Windows and Linux are covered, including the supported bundled FFmpeg path;
-  hands-on validation uses Windows and Omarchy rather than assuming Ubuntu CI alone
-  represents the supported desktop environments.
+- It works on Riel's Omarchy desktop, checked by hand there rather than assumed from
+  Ubuntu CI.
 - The user-facing workflow is documented, and known deferrals are stated without
   implying support that does not exist.
 - A creative workflow has a before/after proof and human acceptance; a purely
@@ -163,214 +152,139 @@ A capability is not complete until all applicable items below are true:
 
 ## Capability portfolio
 
-The order within each track is driven by complete user jobs and dependencies.
-Colour begins immediately, while non-colour work continues in parallel.
+This table says what exists and what each track could do next. The
+[order of work](#near-term-sequence) decides what is actually worked on.
 
-| Track | Existing base | Next workflow goals |
+| Track | Working today | Next, when it is needed |
 | --- | --- | --- |
-| Editorial and long-form | Three-point edits, slip/roll/slide, replace, fit-to-fill, bins, string-outs, sync groups, transcript editing | Dual source/program workflow, source patching and track targeting, compound/nested structure, long-sequence navigation and revision |
-| Media and interchange | Import, project media, verified source identity, offline/changed status, undoable relink, ephemeral scaled preview memory, scoped cache visibility/clearing, hostile-media policy, save/recovery | Generated playable proxies, richer metadata, managed/project-relative media, interchange that preserves supported edit semantics |
-| Colour | Managed SDR Rec.709 input → high-precision working → primary correction → monitor/delivery pipeline, typed source assumptions and metadata, ten primary controls, CPU/GPU/proof/export parity, four built-in looks, agent/core `.cube` LUT support, masks, chroma key, professional post-composite scopes, ROI/temporal evidence, and reference-shot matching proposals | Curves/wheels, grade-scoped secondaries, human LUT workflow, look management, delivery QC |
-| Audio | Multi-track mixing, buses, EQ/compression/ducking operations, waveform/transcript analysis, per-track gain/pan/mute/solo, track stage, per-track/bus/master meters, mixer panel, live mixing, measured levels | Bus and master control UI, parametric EQ/dynamics, loudness metering and loudness-aware delivery, clip envelopes/automation, repair and room tone |
-| Motion, compositing, and retiming | GPU compositor, effects, keyframes, masks/tracking, transitions, constant-speed controls | Keyframe editing UI, speed ramps, effect-scoped mattes, adjustment/compound layers, transform and compositing polish |
-| Multicam | Sync groups and agent speaker/angle planning primitives | Angle viewer, live switching and revision, audio-follow policy, explicit master-audio handling |
-| Delivery and performance | Shared render path, H.264/AAC export queue and profiles | Codec/preset breadth, colour/audio tags and QC, cache control, long-project responsiveness, interruption and recovery testing |
-| Creator workflows | Captions, titles, transcript operations, reframing primitives | Caption finishing, reusable packages/templates, aspect-ratio variants, reviewable batch versioning |
-| Agent harness and accessibility | Compact seven-tool runtime, capability directory, prepared plans bound to a revision, confirmation broker, agent branches, token telemetry | Typed incidents, investigator sessions on a default model, per-code recovery policy, task-scoped capability packs, measured token/latency/correction budgets per job |
-
-This table is intentionally broader than the current eval programme. A general
-video editor will not reach practical parity by optimizing montage taste alone.
-The Motion, compositing, and retiming track is Premiere-class editorial
-compositing (keyframes, ramps, mattes, adjustment layers). After Effects tooling
-is the later programme named in The outcome; it is not a row in this table and
-is not implied by the next-workflow-goals column.
+| Editorial and long-form | Three-point edits, slip/roll/slide, replace, fit-to-fill, bins, string-outs, sync groups, transcript editing, independent Source and Program viewers with track patching | Multi-select, copy and paste of clips, project resolution and frame-rate settings |
+| Motion, compositing, and retiming | GPU compositor, keyframe editing, full transform, blend modes, adjustment and solid clips, stills, transitions, masks, chroma key, a tracker, constant-speed controls | **Composite shots (first)**, behaviors and presets, attaching to a track, 3D, particles, speed ramps, track mattes |
+| Colour | Managed SDR Rec.709 from import to delivery, primaries, wheels, curves, project-owned LUTs, windows and qualifiers, scopes, shot matching, QC, 8- and 10-bit H.264 | HDR (CC8, CC9) in the background lane |
+| Audio | Track, bus and master mixing, parametric EQ, dynamics, loudness metering and delivery, clip envelopes and automation, noise, hum and click repair, room tone | Riel's listening sessions, outdoor audio repair for job A |
+| Media and interchange | Verified source identity, relink, scoped cache clearing, hostile-media policy, sandboxed decoding, OTIO and FCPXML import | Proxies and hardware decoding. More formats are parked |
+| Delivery and performance | Shared preview/export path, H.264/AAC export queue and profiles, decoded checks of the written file | Talk-playback holds (PF1-H item H-T), other codecs when a video needs one |
+| Creator workflows | Captions, titles, transcript operations, reframing | Titles and templates built on composite shots, styled cards, publish kit |
+| Agent and Studio | Compact seven-tool runtime, plans bound to a revision, agent branches, typed incidents and investigator sessions, Studio with versions, pointing and sealed review (Linux) | Person separation (JA-2), take choice (JA-4), code clips (AW2), task-scoped capability packs |
+| Multicam | Sync groups and angle-planning primitives | Parked |
 
 ## Near-term sequence
 
-Planning runs in target three-to-four-week cycles. The exit gate, not the calendar,
-decides whether a slice is complete. Each cycle names one primary capability slice
-and owner in its implementation brief, one bounded reliability improvement, and one
-focused eval update. With CC2 complete, colour and non-colour slices continue to
-alternate as the primary; dependency work may continue in the secondary lane but
-cannot silently become a second unbounded project.
+The exit gate, not the calendar, decides when a step is finished. One step at a time is
+the main work.
 
-The first three cycle intentions are:
+### 1. Composite shots (MO3)
 
-1. **CC0 colour contract — completed 2026-08-24.** The implementation now carries
-   explicit source/working/monitoring/delivery metadata through probe, project,
-   human and agent inspection, conformance, and tagged SDR Rec.709 export.
-2. **M41 offline/relink and cache visibility — completed 2026-08-24.** Projects
-   persist a verified source identity, report live availability, relink through one
-   revision-gated undoable operation, and expose honest scoped cache inspection and
-   clearing to both human and agent workflows. Ephemeral scaled preview memory is
-   explicitly distinguished from generated playable proxies, which remain deferred.
-3. **CC1 managed SDR primary correction — completed 2026-08-24.** Supported SDR
-   sources now enter an explicit high-precision working pipeline, retain recoverable
-   over-range values through primary correction, and share compatible CPU, GPU,
-   monitor-proof, and tagged H.264 delivery semantics. Editors and agents use the
-   same ten typed primary controls and receive explicit errors for unsupported or
-   ambiguous source profiles.
+*Decided by Riel, 2026-12-21.* Several layers become one clip on the timeline, and that
+clip can be opened, changed and closed again. The design is in
+[MO0 §4 and §8](MO0-MOTION-PROGRAMME.md#4-the-compositing-model), where it is called
+"compound clips". Nothing is built yet.
 
-4. **M42 source/program patching and track targeting — completed 2026-08-24.**
-   Source and Program are independently addressable, every video/audio route is
-   visible, and one revision-safe compound operation performs single- or dual-route
-   Insert and Overwrite without double-rippling. Human and agent edits fail closed
-   unless the referenced source has just been verified. The objective contract and
-   deferrals are recorded in `M42-SOURCE-PROGRAM-PATCHING.md`.
+When it is done, Riel can:
 
-5. **CC2 scopes and matching — completed 2026-08-24.** The shared deterministic
-   engine now supplies bounded waveform, RGB parade, vectorscope, histogram,
-   clipping, ROI, temporal, and signed comparison evidence. The editor captures a
-   full-raster reference asynchronously, while agent tools inspect shots and return
-   exact revision-gated primary-correction operations without applying them. The
-   implementation contract and remaining hands-on platform smoke gate are recorded
-   in `CC2-SCOPES-AND-MATCHING.md`.
+- select clips and turn them into a composite shot, or start an empty one;
+- open it, work on its layers on their own timeline, and step back out;
+- cut, trim, move, fade, colour and add effects to it like any other clip;
+- use the same one twice, so a change shows up in both places;
+- put one inside another, and break one apart again;
+- ask an agent to build one, then open it and change any layer by hand.
 
-6. **CC3 curves and wheels — implemented 2026-08-24, pending platform smoke.**
-   Two ordered managed colour nodes, `color_wheels` (ASC CDL-style slope/offset/
-   power with per-channel and master integer controls) and `color_curves`
-   (master/red/green/blue monotone cubic Hermite curves with integer points),
-   execute in `clip.effects` order inside the CC1 working pipeline through an
-   invertible `grade709` grading encoding. Both nodes are serialized as ordinary
-   integer parameters, carry a `bypass` token, keyframe under an explicit policy,
-   reset through existing operations, and are inspected, planned
-   (`plan_color_wheels`/`plan_color_curves`), and rendered on the GPU node stack
-   with an independent CPU reference and a fixture suite in `cc3_fixtures.rs`.
-   The contract is `CC3-CURVES-AND-WHEELS.md`.
+The work, in order:
 
-7. **CC4 look management — implemented 2026-08-25, pending platform smoke.**
-   LUT looks are project-owned, content-hashed assets in a project-relative
-   sidecar store (`<stem>.kinewright-assets/luts/<sha256>.cube`) with typed
-   availability and explicit restore/replace recovery; two ordered managed
-   nodes, `technical_lut` (input transform stage) and `creative_look` (look
-   stage), execute on the CC3 node stack with normative tetrahedral
-   interpolation, an additive out-of-domain rule, linear-light mix, and
-   bypass; a stage-ordering rule is enforced by Core rejection; the four
-   legacy built-in looks are deterministic, hash-pinned generated assets; the
-   GPU binds one `Rgba32Float` LUT atlas; the app gains the human `.cube`
-   import, a look browser, mix/bypass/A-B, and a dialog-free `write_project`
-   that carries the store on Save As; the agent gains `list_look_assets`,
-   confirmation-gated `import_lut_asset`, `plan_technical_lut`,
-   `plan_creative_look`, and look proofs. The contract is
-   `CC4-LOOK-MANAGEMENT.md`.
+1. **Count what has to change.** Kinewright assumes one flat list of tracks. On
+   2026-12-21 that touched about 1,250 lines in 108 files, tests included. MO0 guessed
+   about 1,000. The slice brief sorts these before any code changes.
+2. **One way to find a clip or track.** Route those places through a single resolver,
+   with no change in behaviour and no change to a rendered byte.
+3. **The model, picture and sound.** Nested sequences in the project file, IDs unique
+   across all of them, refusal of a shot that contains itself, a depth limit, frame-rate
+   mapping, and a mixdown of the sound inside.
+4. **The editor.** Selecting several clips comes first, because the timeline can only
+   select one today. Then make, open, step out and break apart.
+5. **The agent.** The same operations through the existing runtime, plus a solo preview
+   of a composite shot.
 
-8. **CC5 secondaries — implemented 2026-08-25, pending platform smoke.** A
-   matte belongs to its correction node: `primary_correction`, `color_wheels`,
-   `color_curves`, and `creative_look` carry an optional matte of up to four
-   aspect-corrected rotatable windows (rect/ellipse, symmetric feather,
-   per-window invert, union/intersection) and an HSL qualifier evaluated on
-   the node input in `grade709`, applied as `out = x + (node(x) − x)·m` with a
-   per-pixel exact identity at `m = 0`; alpha is never touched and the layer
-   `mask` effect is unchanged. The GPU node stack carries a 64-word matte
-   block per node and a matte-debug selector that renders coverage; an
-   independent CPU reference evaluates the same contract at pixel centres;
-   `matte_proof_for_document`, `inspect_grade_matte`, matte-scoped scopes
-   through the unchanged CC2 engine, `track_matte_window` on the existing
-   tracker with M40 smoothing, and `plan_secondary_correction` complete the
-   agent surface; the inspector gains a matte section, a preview overlay with
-   drag editing, and a matte view. The contract is `CC5-SECONDARIES.md`.
+It is finished when MO3's exit gate passes and both of these hold on Riel's desktop:
 
-9. **CC6 QC and managed delivery — implemented 2026-08-25, pending platform
-   smoke.** A named high-precision stage, `working_linear_post_composite`, and
-   `Analysis::working_proof_for_document` read the production `Rgba16Float`
-   composite back as linear f32 before any encode; a pure core QC engine
-   (`color_qc`) measures range (delivery-encoded clamp events per channel),
-   gamut (negative linear channels with the desaturation fraction), a forward
-   BT.709 limited-range Y′CbCr reference at 8 and 10 bits, region-scoped skin
-   diagnostics against a band derived from the CC5 skin patches, a two-mode
-   typed delivery tag check, and per-node clipping attribution by effect
-   removal — all integer-reported and evidence-only. Managed delivery widens
-   by exactly one lane (10-bit H.264, `yuv420p10le`) with typed
-   `DeliveryColorError` rejections, the delivery intermediate is quantized on
-   swscale's 16-bit RGB white (`65280`), and `Analysis::verify_delivery_output`
-   decodes a written file at sampled frames, compares the native luma plane
-   and RGB against the full-resolution delivery reference under named
-   per-lane budgets, measures decoded Y′CbCr legality (EBU R 103), and probes
-   tags — wired into the export queue, `get_export_jobs`, and the export
-   dialog. The agent gains `get_color_qc`; the app gains a Colour QC window,
-   a QC clipping mask view, absolute clipping in the scopes panel, a per-node
-   clipping line, and the 8/10-bit choice with a post-export verification
-   block. The exit gate is a synthetic 60-frame source exported at both
-   depths on both CI operating systems and gated on tag, range, and
-   visual-difference budgets. The contract is `CC6-QC-AND-MANAGED-DELIVERY.md`.
+- a composite shot plays on the main timeline as smoothly as the same layers laid out
+  flat, with no proxy or render step;
+- a composite shot built by an agent opens, edits and undoes like one made by hand.
 
-Before CC3 started, a six-lane review of CC1 and CC2 (2026-08-24) fixed the
-defects recorded in `CHANGELOG.md` and hardened both fixture suites so that
-every control has an analytic expected value and no parity case is vacuous.
-10. **CC7 workflow evaluation — implemented 2026-08-27, pending the real-harness
-   run and the blind review.** No colour feature and no MCP tool; CC7 consumes the
-   CC0–CC6 surface and records the margins. A core scenario authority
-   (`cc7_scenarios`) pins six synthetic scenarios with analytic expectations —
-   mixed-camera interview, wrong white balance and underexposure (recoverable
-   and beyond control authority), a BT.709-tagged log-like carrier undone by an
-   imported inverse `.cube`, qualifier-only product/skin containment plus a
-   window-only feather-edge case, the built-in `warm` look with an exact
-   out-of-gamut count, and a tracked secondary with a one-sample occlusion — and
-   test-support media generators (`cc7_sources`, compiled for tests and the
-   `test-util` feature) author every raster in Rust and mux
-   it lossless. Every objective claim is an ordinary `cargo test` on both CI
-   operating systems: media gates on the canonical document of each scenario
-   (neutral-patch spread, luma delta, skin band, matte coverage, gamut, track
-   confidence and containment, decoded delivery at both depths under CC6's
-   unchanged budgets), scripted `cc7_` MCP tests that complete every workflow
-   through the real endpoint and commit the canonical document, and app tests
-   that prove the person path expresses the same operations through the
-   inspector builders. The model path is a sixth eval suite,
-   `color-workflow-v6`, whose colour measurements are computed inside the
-   runner and carried on the outcome; its review package is blinded to machine
-   provenance (`blind/` artefacts and a review form keyed by a derived id, the
-   key outside), and `human-review.json` moves to schema 2 with per-task
-   questions. The exit gate is the technical gates green on both CI operating
-   systems with the human reviewer left only the matrix's creative questions.
-   The contract is `CC7-WORKFLOW-EVALUATION.md`.
+### 2. The rest of the compositing line
 
-With CC7 the SDR colour programme is complete. CC8 (flexible scene-referred
-colour management and the YouTube HLG lane, design accepted 2026-09-25) and CC9
-(the PQ/HDR10 lane) extend it to HDR; camera RAW, ACES/OCIO, calibrated-monitor
-output, and temporal noise reduction remain deliberate later programmes, and
-the M40 gauntlet continues to rotate colour tasks as regressions.
+*Proposed order. Each step gets its own short design first.*
 
-11. **AU1 manual mix — implemented 2026-09-07, pending platform smoke.** The
-   first slice of the audio programme (below). Every
-   track carries typed mix state: `TrackMix` entries in `audio_mix.tracks`
-   (tenth-dB gain, integer pan, mute, solo) set by one idempotent `SetTrackMix`.
-   The shared `AudioMixProcessor` gains a track stage — gate → gain → balance
-   pan — before routing and the master sum, and sums unrouted tracks in document
-   order, so playback and export add the same floats in the same order.
-   `MixMeters` reports per-track, per-bus, and master peaks through
-   `Playback::mix_peaks`; a live `update_audio_mix` path applies a mix-only
-   document without stopping the transport, filling the ring to a one-second
-   target so an edit is heard about a second after the gesture. The Mixer tab
-   (`Ctrl+Shift+M`) and the track-header M/S toggles are the person surface; the
-   agent gets the generated `set_track_mix` and the read-only `get_audio_levels`
-   over `Analysis::mix_levels`. The contract is `AU1-MANUAL-MIX.md`.
+| Step | What Riel gets | What it builds on |
+| --- | --- | --- |
+| 2. Behaviors and presets (MO6 Part 1) | Movement without keyframes: fade, slide, drift, spin, wiggle, pulse. Save any effect or move as a preset and reuse it. A behavior can be turned into ordinary keyframes | Keyframes and transforms, already built. Needs typed, repeatable motion rather than free-form expressions |
+| 3. Attach to a track (MO8) | Pin a title, card, effect or composite shot to something moving in the shot | The tracker exists but only drives masks, colour windows and reframing. MO5's tracked mattes use the same tracks, so the two are designed together |
+| 4. 3D in the scene | Layers with depth, a camera that can move, and 3D models beside the footage | BL3 in the [Blender design](BL0-BLENDER-PROGRAMME.md) covers models. BL0 puts it behind Remotion clips and background Blender renders, so the shorter design should check whether models can come in without those |
+| 5. Particles (MO9) | Dust, sparks, smoke, snow and similar, placed in the scene | Composite shots, and the camera from step 4 |
 
-12. **AU2–AU6 — completed 2026-09-14.** The audio programme table is complete;
-   the status paragraph in the audio programme section records what remains
-   owed (hands-on sessions and the real-harness `audio-workflow-v7` run).
+Speed ramps (MO4), mattes and keys (MO5), and titles and templates (MO6 Part 2) join
+when a video needs them. Templates are saved composite shots, so they get much cheaper
+after step 1.
 
-13. **IN1 incidents and the investigator — next primary slice (chosen
-   2026-09-15).** The first slice of the investigator and harness programme
-   below: typed incidents replace string errors at the app boundary, a per-code
-   recovery policy lives in core as data, and the untagged-source colour case
-   completes end to end with no recovery question asked of the person. Motion,
-   compositing, and retiming follow as the next capability programme; delivery
-   codec breadth is the bounded secondary lane alongside.
+### Job-driven order
 
-Within that cadence, three workstreams remain active:
+The five jobs (Riel, 2026-10-20) are unchanged. Each is finished when Riel makes and
+publishes a real video with it:
 
-1. **Colour foundation and correction.** Implement the staged workflow below,
-   beginning with explicit colour metadata and a managed SDR path.
-2. **Non-colour breadth.** On its primary cycles, start with media relink/proxy
-   control and long-form source/program usability, then deepen manual audio and
-   motion/retiming workflows according to the bottleneck observed in real edits.
-3. **Rotating evaluation.** Keep the M40 generalization gauntlet, but rotate across
-   interview, event/multicam, montage, dialogue, product, and colour tasks. Reuse
-   old candidates as regressions rather than the main creative target.
+1. talking head;
+2. video essay;
+3. MockingBoard football reels;
+4. screen demos;
+5. launch videos.
 
-The workstreams meet at shared infrastructure—typed operations, revision-gated
-plans, proofs, playback/render agreement, and cross-platform delivery—but they do
-not wait for another taste benchmark before progressing.
+*Proposed:* after composite shots, whatever Riel's next video needs goes first, whether it
+comes from this list or from the compositing line. If nothing is pressing, work continues
+down the compositing line.
+
+Job A is the furthest along. Studio (JA-1) is built on Linux through stage S6, with the S7
+practice video still to do. Person separation (JA-2) and take choice (JA-4) are designed
+but not started.
+
+PF1-H item H-T (talk-playback holds) belongs to job A. CC8 HDR and the rest of PF1-H stay
+in the background lane. More interchange formats, multicam, and features whose only
+reason is that Premiere has them are parked. The mapping is in the
+[product brief](PRODUCT-BRIEF-2026-10.md#programme-mapping).
+
+### Fixes for Riel's own machine
+
+These came out of the December 2026 review and can land beside step 1. None has been sized
+yet:
+
+- **Studio's agents do not start when mise has several Claude or Codex versions.** Studio
+  refuses to guess between them, and Riel's machine has many of each. The workaround
+  is to set `KINEWRIGHT_CLAUDE_EXECUTABLE` and `KINEWRIGHT_CODEX_EXECUTABLE` to full paths.
+- **Studio cannot open a project that was saved from the ordinary editor.**
+- **The speech model (0.5 to 2.3 GB) downloads at startup without asking.**
+- **Studio refuses camera files with extra tracks,** which the ordinary editor now imports.
+
+### Dropped on 2026-12-21
+
+- **Windows support.** CI, releases and new work are Linux only. The Windows code that
+  exists stays until it gets in the way of a change, and is then deleted rather than kept
+  working. Windows gates and lanes in older contracts no longer apply.
+- **Blender's consent service.** BL0's administrator-installed service, its password
+  prompts and its Windows lanes will not be built. The rest of BL0 needs a shorter design
+  without them before any Blender work starts.
+
+### Finished so far
+
+The contracts keep the detail, and the programme sections below keep what is still owed.
+
+| Finished | Slice |
+| --- | --- |
+| 2026-08-24 | CC0 colour contract; [M41](M41-OFFLINE-RELINK-CACHE-VISIBILITY.md) offline media and relink; [CC1](CC1-MANAGED-SDR-PRIMARY.md) managed SDR primaries; [M42](M42-SOURCE-PROGRAM-PATCHING.md) Source and Program patching; [CC2](CC2-SCOPES-AND-MATCHING.md) scopes and matching; [CC3](CC3-CURVES-AND-WHEELS.md) curves and wheels |
+| 2026-08-25 | [CC4](CC4-LOOK-MANAGEMENT.md) looks and LUTs; [CC5](CC5-SECONDARIES.md) secondaries; [CC6](CC6-QC-AND-MANAGED-DELIVERY.md) QC and delivery |
+| 2026-08-27 | [CC7](CC7-WORKFLOW-EVALUATION.md) colour workflow evaluation |
+| 2026-09-07 to 09-14 | [AU1](AU1-MANUAL-MIX.md) to [AU6](AU6-WORKFLOW-EVALUATION.md), the audio programme |
+| 2026-09-16 to 09-23 | [IN1](IN1-INCIDENTS-AND-THE-COLOUR-CASE.md) incidents; [IN2](IN2-INVESTIGATOR-SESSIONS.md) investigator sessions |
+| 2026-09-24 to 09-26 | [MO1](MO1-KEYFRAMES-TRANSFORM-STILLS.md) keyframes, transform and stills; [MO2](MO2-BLEND-ADJUSTMENT-TRANSITIONS-SOLIDS.md) blend modes, adjustment clips, transitions and solids |
+| 2026-10-17 | [PF1](PF1-PLAYBACK-PERFORMANCE.md) playback performance (qualified; H-T is still open) |
+| 2026-11-18 | [IX1](IX1-OTIO-FCPXML-IMPORT.md) OTIO and FCPXML import; [MS2](MS2-MEDIA-SANDBOX.md) media sandbox |
+| 2026-11-22 | [JA-1](JA1-STUDIO-ORCHESTRATION.md) stages S1 to S6: Studio, versions, pointing and sealed review, on Linux |
+| 2026-12-07 | [Speech recognition](TRANSCRIPTION.md) with Cohere Transcribe 2 |
 
 ## Colour correction programme
 
@@ -453,8 +367,8 @@ shot matching complete, CC3 expands the correction model with curves and wheels.
   reproducible after moving machines. Since CC4 they live in the project's
   `.kinewright-assets` sidecar store keyed by SHA-256; only the legacy
   `cube_lut` compatibility stage still resolves an external path.
-- Use the same transform definitions on Windows and Linux. Avoid results that depend
-  on undocumented FFmpeg/swscale defaults or one GPU backend.
+- Keep transform definitions explicit. Avoid results that depend on undocumented
+  FFmpeg/swscale defaults or one GPU backend.
 - Agent proposals include confidence, assumptions, before/after proofs, and scope
   deltas. No silent automatic correction.
 
@@ -628,19 +542,15 @@ lossy encoded-delivery tolerances are codec-specific and must be baselined rathe
 than reused as compositor tolerances. A phrase such as “within tolerance” is not an
 exit gate until that slice's brief supplies the number and sampling method.
 
-### Windows and Omarchy release evidence
+### Hands-on evidence
 
-Windows and Omarchy are the active hands-on systems. Ubuntu CI remains useful
-generic Linux coverage, but it is not evidence that the Omarchy desktop, GPU,
-audio, or packaging path works. Until an Arch-family CI job covers the same surface,
-a release that changes native media, GPU, audio, or packaging behaviour records a
-manual Omarchy smoke test using the repository's `pacman` dependency path and
-bundled FFmpeg setup. The record includes the Omarchy snapshot, kernel/GPU driver,
-FFmpeg build hash, Rust version, and results for workspace build/test, application
-launch, media import/playback, and a fixture render/export. Windows retains its CI
-coverage and receives the equivalent hands-on smoke test for release-affecting
-changes. An Arch-family automated build/test job should eventually replace the
-manual build portion when it can reproduce the supported runtime accurately.
+Riel's Omarchy desktop is the system that counts. Ubuntu CI remains useful generic Linux
+coverage, but it is not evidence that the Omarchy desktop, GPU, audio, or packaging path
+works. A change to native media, GPU, audio, or packaging behaviour records a manual
+smoke test there, using the repository's `pacman` dependency path and bundled FFmpeg
+setup: workspace build and tests, application launch, media import and playback, and a
+fixture render and export, with the Omarchy snapshot, kernel and GPU driver, FFmpeg build
+hash, and Rust version.
 
 ## Audio programme
 
@@ -752,58 +662,41 @@ and records deferrals explicitly, as the colour slices did.
 Analysis tools do not mutate. Plan tools return the exact operations they intend
 to apply and require the project revision they analyzed.
 
-## Motion and compositing programme` for `docs/ROADMAP-AND-WORKFLOWS.md`
-
-Proposed section mirroring the `## Colour correction programme` and
-`## Audio programme` sections. Intended placement: after the audio programme,
-before the investigator programme. Revision 2: renumbered MO1–MO7, scrubbed
-to idea-level inspiration with Premiere/AE grounding, future work listed.
-
----
-
 ## Motion and compositing programme
 
 Programme design: [`MO0-MOTION-PROGRAMME.md`](MO0-MOTION-PROGRAMME.md) (promoted
-2026-09-23; slices MO1–MO7; deferred-but-intended work in its §11).
+2026-09-23; slices MO1–MO7). MO8 and MO9 were added here on 2026-12-21 and have no design
+yet.
 
 ### Product boundary
 
-The motion programme makes Kinewright able to finish the movement of an
-ordinary edit without leaving the application: animate position, scale,
-rotation, opacity, and crop on any clip by hand or by agent; composite
-ordered tracks with blend modes, adjustment layers, and nested compound
-clips; ramp, reverse, hold, and blend retimed footage; shape editorial
-mattes and keys; and build animated titles from vector-only templates.
-It is Premiere-class editorial compositing for picture editors, not a
-shot-based compositing application. 3D layers, particles and simulation,
-mesh warps, rotoscoping, node-graph compositing, custom shader authoring,
-and parameter expressions are the deliberate later After Effects
-programme. Optical-flow retiming, Bezier handles, motion blur, and
-person/segmentation mattes are honestly Premiere gaps, deferred but
-intended, with owners recorded below — not silent rejections.
+The motion programme makes Kinewright able to finish the movement of an ordinary edit,
+and to build its composites, without leaving the application: animate position, scale,
+rotation, opacity, and crop on any clip by hand or by agent; composite ordered tracks
+with blend modes, adjustment layers, and composite shots; ramp, reverse, hold, and blend
+retimed footage; shape editorial mattes and keys; attach layers to tracked motion; and
+build animated titles from vector-only templates.
+
+Since 2026-12-21 the boundary includes shot-based compositing, which MO0 §1 left out. 3D
+layers, cameras and particles are now wanted and have a place in the order. Behaviors
+cover the common reasons for parameter expressions. Optical-flow retiming, motion blur,
+and person mattes are wanted, with owners recorded below. Mesh warps, rotoscoping,
+node-graph compositing, and custom shader authoring have no place in the order until Riel
+wants one of them.
 
 ### Current foundation and limits
 
-The base is one typed integer-fixed-point curve (`AutomationCurve` with
-five interpolation kinds) already shared by effect keyframes (whole-curve
-`SetEffectKeyframes` plus the CC3 scalar/curve policies) and the five
-AU4 audio owners with their survival rules; six motion effect descriptors
-(`opacity`, uniform-scale `transform`, `crop`, `reframe`, single-shape
-`mask`, `chroma_key`); a GPU compositor with one alpha-over blend over
-document-ordered tracks on a shared preview/export render path;
-constant-rate `Clip.speed_percent` on the effective-fps principle (audio
-muted, ramps deferred); unanimated `Title` clips; three
-transition-in-only transitions; an agent template-match tracker that
-prepares keyframe operations; and three `ClipContent` variants (`Media`,
-`Title`, `Freeze`).
+MO1, MO2 and PF1 are merged. The base is one typed integer-fixed-point curve
+(`AutomationCurve`) shared by effects, transforms, opacity and the audio owners, with
+single-key editing, timeline key lanes and auto-keying; a full `transform` with per-axis
+scale, rotation and anchor; seven blend modes, adjustment and solid clips, stills, and
+push, slide and wipe transitions; a GPU compositor on one shared preview/export path with
+CPU-reference twins; and an agent tracker that prepares keyframe operations.
 
-The limits are equally clear. No keyframe editor exists for video
-parameters; `transform` has no rotation, anchor, or per-axis scale; no
-blend mode, adjustment layer, compound clip, time remap, track matte, or
-still-image asset exists; titles cannot animate; video effects have no
-bypass; no presets, nest/unnest, or push/slide/wipe transitions exist.
-The competitive audit scored keyframes/motion at — for exactly these
-reasons — the curve model exists, the motion surface does not.
+The limits: a project is one flat list of tracks, so layers cannot be grouped, reused or
+opened on their own. Only masks, colour windows and reframing can follow a track. Speed is
+constant per clip, and sound is muted under it. Titles animate as a whole, with no
+presets or templates. Everything is flat, with no depth or camera.
 
 ### Motion architecture principles
 
@@ -817,8 +710,8 @@ reasons — the curve model exists, the motion surface does not.
   Retiming maps integer project frames to integer milli-frame source
   positions through one `ClipTimeMap`; no call site scales itself.
 - **Tracks stay the document model.** Compositor layers are per-frame
-  artifacts; adjustment and compound clips are clip kinds with ranges,
-  not a parallel hierarchy.
+  artifacts; adjustment clips and composite shots are clip kinds with ranges,
+  not a parallel hierarchy. A composite shot holds tracks of its own.
 - **Adjustment affects below; compound effects see precomposed
   children.** The Premiere adjustment/nest conventions, on tracks.
 - **Normal blends in the fixed-function pass;** anything else splits
@@ -841,75 +734,30 @@ reasons — the curve model exists, the motion surface does not.
 | --- | --- | --- |
 | MO1 — Keyframes, transform, stills, enable | Single-key upsert/remove; full `transform`; keep-outside video survival; per-effect `enabled` + clip enable; copy/paste attributes; keyframe editor with lanes and opacity rubber band; scale-to-frame; stills; motion planner; pure kernels with a stage-0 Kani probe | A push-in survives trim-in-then-out; split copies keys; Ken Burns renders (lavapipe); probe verdict recorded; served quad unchanged |
 | MO2 — Blend, adjustment, transitions, solids, solo | Per-clip blend modes through the sub-composite pass; adjustment clips; push/slide/wipe transitions; solids; `preview_solo` as an image-returning registry capability; CPU-reference twins; fps/VRAM budget | Normal bit-identical on both lanes; other modes match CPU twins; adjustment equals the hand-computed stack; transitions resolve midpoints; adjustment solo is a before/after pair; served quad unchanged |
-| MO3 — Compound clips | Call-site probe, then the resolver refactor; `Sequence` table with unique IDs and cycle validation; nested `map_frames`; audio mixdown; nest/unnest with step in/out | Probe sizes the brief; refactor changes no golden byte; a nest renders as its flat equivalent (both lanes); mixdown nulls; served quad unchanged |
+| **MO3 — Composite shots (next)**, designed as “compound clips” | Call-site probe, then the resolver refactor; `Sequence` table with unique IDs and cycle validation; nested `map_frames`; audio mixdown; nest/unnest with step in/out; multi-select on the timeline | Probe sizes the brief; refactor changes no golden byte; a nest renders as its flat equivalent (both lanes); mixdown nulls; plays on the main timeline as smoothly as the flat equivalent, without a proxy; served quad unchanged |
 | MO4 — Speed ramps and time remap | `ClipTimeMap`; `Clip.time_remap` with keep-outside survival; Nearest/Blend sampling; rubber-band retime editor; budgeted `plan_speed_ramp` | Ramps hold endpoints across trims; reverse mirrors the source walk; Hold-vs-Hide differ at the boundary; pinned blend-vs-nearest diff; served quad unchanged |
 | MO5 — Mattes and keys | Multi-window `mask`, track-nominated mattes, `chroma_key` polish, tracker-driven mask planner with decimation and refusal | Matte containment on both lanes; track mattes match references; tracked mask holds with pinned occlusion behaviour; served quad unchanged |
-| MO6 — Titles and graphics templates | Bezier keyframe handles (pulled forward from the AE programme, 2026-09-25); typewriter field, entrance/exit presets, templates-as-sequences with field bindings, effect/motion presets, built-in set, specified transparent-export shape | Animated lower third on both lanes; template round-trips bound; presets apply keys verbatim; built-ins match pinned renders; served quad unchanged |
+| MO6 — Behaviors, titles and templates | Part 1: behaviors, entrance/exit presets, effect/motion presets. Part 2: Bezier keyframe handles, typewriter field, templates-as-sequences with field bindings, built-in set, specified transparent-export shape | Animated lower third on both lanes; template round-trips bound; presets apply keys verbatim; a behavior renders the same every time and matches its keyframed version; built-ins match pinned renders; served quad unchanged |
 | MO7 — Workflow evaluation | Scenario authority with synthetic sources, technical gates as ordinary tests on both CI operating systems, scripted agent and person paths, a motion-workflow eval suite with blinded review, the IN3 post-render cut-boundary self-check over every scenario output, and an adversarial critic pass with timecoded evidence | All gates green on both OSes with lanes named; every workflow completable by agent and by hand; budgets green; human reviewer left only creative questions |
+| MO8 — Attach to a track | Saved tracks, and layers, effects or composite shots that follow them | Set by its design |
+| MO9 — Particles | Emitters placed in the scene, with a few presets | Set by its design |
 
-**Current status (2026-09-23): programme design promoted (revision 2 after an
-Opus `revise` verdict, incorporating the lead's rulings and Riel's answers)**
-(keys kept outside in/out; compound nests with mixdown; scene-linear
-blend; expressions to AE). MO1 merged 2026-09-24
-(`MO1-KEYFRAMES-TRANSFORM-STILLS.md`). **MO2 design accepted 2026-09-25**
-(`MO2-BLEND-ADJUSTMENT-TRANSITIONS-SOLIDS.md`: extended-domain Screen/Overlay
-in scene-linear, an opaque accumulator with snapshot-based specials, a
-fully specified Push backdrop, typed overflow refusal, and a shared format-v2
-owner with CC8); it lands after AW1 S1 and ahead of CC8's format and render
-stages. The inherited key-editor bundle moves to MO6.
-**MO2 merged 2026-09-26** (main 2bdafb2; errata ME1–ME16). R28 found the
-end-to-end preview decode-bound at about 2 fps on both lavapipe and the RTX
-3090. This predates MO2. The causes are frame-cache thrash under multiple
-sources, 38 ms per-source decode, and, on the 3090, 25.8 ms monitor encode
-plus 7.8 ms upload. MO2's gate therefore measures compositor frames with
-resident sources (ME13). The new standalone slice **PF1, playback
-performance**, owns the fix. It blocks the production session and is
-proposed next, ahead of AW2. The WARP 20 fps floor is measured on a local
-Windows VM, not in hosted CI (ME14).
-**PF1 design promoted 2026-09-27** (`docs/PF1-PLAYBACK-PERFORMANCE.md`,
-evidence in `docs/PF1-EVIDENCE.md`; Riel confirmed PF1 ahead of AW2).
-- *Diagnosis.* Typical two-source 1080p previews at 1.8 fps on both
-  lanes. The causes are:
-  - a 36 ms per-pixel CPU transfer decode;
-  - cross-source cache thrash;
-  - a 19–26 ms CPU monitor encode;
-  - synchronous rendering on the audio worker;
-  - an audio clock that advances through underruns.
-- *Fix, in stages.* The work lands in eight stages: S0, S1, S2a, S2b,
-  S2c, S3a, S3b and S4 (about 5,560 lines, harness included).
-  - Exact 16-bit SDR conversion tables, bit-identical to today.
-  - A preview-only scheduler with budgeted readers and decoder-thread
-    permits. Export and proofs keep today's path.
-  - Scrub continuation, used only where it provably matches a seek.
-  - A GPU display encode with paint-confirmed display slots.
-  - An audio clock that counts only the samples it actually played.
-- *Order and deferrals.* PF1 lands before CC8 S2, then CC8 S3.
-  Hardware decode and GPU YUV conversion are deferred with evidence.
+**Current status (2026-12-21): MO1 (2026-09-24), MO2 (2026-09-26) and PF1 (2026-10-17)
+are merged. MO3 is next and has no slice brief yet.** Decisions that carry forward: keys
+are kept outside in/out; a composite shot is a full editable sequence with its sound mixed
+down; blending is scene-linear. MO2 found preview limited by decoding at about 2 fps,
+which PF1 fixed (`PF1-PLAYBACK-PERFORMANCE.md`, evidence in `PF1-EVIDENCE.md`). PF1 left
+hardware decoding and GPU YUV conversion for later.
 
 Each slice writes its design doc (≤ ~600 lines) before implementation
 and records deferrals explicitly, as the colour and audio slices did.
 
-**Job-driven order (Riel 2026-10-20) supersedes the production-driven order
-of 2026-09-25.** Work follows five jobs, each finished when Riel makes and
-publishes a real video with it:
+The order of the remaining slices is in the [near-term sequence](#near-term-sequence).
 
-1. talking head;
-2. video essay;
-3. MockingBoard football reels;
-4. screen demos;
-5. launch videos.
-
-MO3, MO4 and MO5 are not dropped. They land with the jobs that need them (B, C
-and E respectively). CC8 HDR and PF1-H run as a background lane; PF1-H item H-T
-(talk-playback holds) comes forward into job A. Interchange, multicam and
-Premiere-breadth work are parked. A lead dry run on a practice take replaces the
-planned hands-on verification session. The mapping is in the
-[product brief](PRODUCT-BRIEF-2026-10.md#programme-mapping).
-
-Deferred but intended, each with an owner: optical-flow retiming (a
-future retiming-depth slice); Bezier handles (moved into MO6 by Riel
-2026-09-25; tangent fields reserved in MO1); motion blur (AE programme); person/segmentation
-mattes (a future ML-matte slice); typed expressions (AE programme).
+Wanted later, each with an owner: optical-flow retiming (a future retiming-depth slice);
+motion blur (after 3D and cameras, shutter-accurate only); person mattes (JA-2 for the
+talking-head job, then a general matte slice); typed expressions (only if behaviors turn
+out not to be enough).
 
 ### Agent surface direction
 
@@ -944,13 +792,6 @@ Before implementation, every motion slice brief pins numeric thresholds
 for its fixtures and names the render lane per gate. Results pass three
 gates in order — structural, technical, creative — and passing the first
 two is never grounds for calling a result excellent.
-
-## Agent workbench programme` for `docs/ROADMAP-AND-WORKFLOWS.md`
-
-Intended placement: after the motion programme, before the investigator
-programme. Mirrors the colour/audio/motion sections.
-
----
 
 ## Agent workbench programme
 
@@ -1099,10 +940,11 @@ Undoability, revision gating, explainability, and GUI-openability are
 scored per task on both arms. Results pass structural, technical, then
 creative review in order.
 
-**Current status (2026-09-24): programme design at revision 2 (critic
-`revise` discharged per N1; Riel's answers recorded).** No slice
-briefed yet. AW1 is first, now a three-part slice (proxy + auth +
-shared-crate cutover + lifecycle + consent).
+**Current status (2026-12-21): AW1's first stages (S0–S1: project lock, discovery and
+journal identity) merged 2026-09-25.** The `kinewright` binary exists, but only as the
+host and connection Studio uses; the command-line editing in AW1 is not built. AW2, AW3
+and AW4 have not started. AW2 Part 1 (SVG clips) belongs to job A, and Part 2 (Remotion)
+waits for a video that needs it.
 
 ## Investigator and harness programme
 
@@ -1198,10 +1040,11 @@ slices own: the Cursor ACP driver reports no cost categories and the Codex drive
 reports categories but no dollar cost, so IN4's per-harness efficiency gate needs
 driver work that IN3 owns; and the confirmation broker carries only a tool name
 and a description, so approval cards with a typed incident payload are IN2's.
-IN2 is the current primary slice; its Part A contract is promoted
+IN2 followed (both parts are merged; IN3 and IN4 are not scheduled). Its Part A contract
+was promoted
 (`IN2-INVESTIGATOR-SESSIONS.md`, revision 2 after one brief critique, one
-contract critique and two probes) and lands in two parts on two contracts, Part B
-(`IN2B-INCIDENT-PERSISTENCE.md`) drafted after Part A lands. **Part A landed
+contract critique and two probes) and landed in two parts on two contracts, Part B
+(`IN2B-INCIDENT-PERSISTENCE.md`) drafted after Part A. **Part A landed
 2026-09-16 in three stages — core (2410fd6), agent (fbaf52e) and the app
 (branch `in2/stage-c`): the 54-code allowlist, headless sessions on a branch
 core inside three visible budgets, `propose_fix` and the approval card applied
@@ -1236,20 +1079,24 @@ montage:
 - Undo, revision-conflict, recovery, and portability failure rates.
 - Playback, scope, and render performance on long realistic projects.
 - Objective eval coverage versus subjective review time.
-- Generalization across footage, edit type, platform, and delivery target.
+- Share of Riel's own footage that imports, plays, and exports without trouble.
 - Recovery questions asked of the person per completed job (target: zero) and
   judgement questions asked, counted separately.
 - Tokens by category, tool calls, wall time, and corrections per completed job,
   per harness.
 
 Review this plan after each completed vertical slice. Update the portfolio and
-near-term sequence based on observed editor friction, while keeping the outcome,
+near-term sequence based on the friction Riel hits, while keeping the outcome,
 ownership boundary, and definition of done stable.
 
 ## Related documents
 
 - [Product brief, October 2026](PRODUCT-BRIEF-2026-10.md) — first user, done bar,
-  job order, and process (2026-10-20).
+  job order, and process (2026-10-20, revised 2026-12-21).
+- [MO0: motion programme](MO0-MOTION-PROGRAMME.md) — keyframes, compositing, retiming and
+  templates; composite shots are its §4 and slice MO3.
+- [BL0: Blender programme](BL0-BLENDER-PROGRAMME.md) — agent-driven Blender and native 3D
+  clips; design approved 2026-10-26.
 - [JA-1: Studio and orchestration](JA1-STUDIO-ORCHESTRATION.md) — job A single window,
   versions, pointing, Opus-led specialists and the durable run host; design accepted 2026-10-20.
 - [JA-2: person separation](JA2-PERSON-SEPARATION.md) — job A background blur or
@@ -1275,4 +1122,4 @@ ownership boundary, and definition of done stable.
 - [AU1 manual mix](AU1-MANUAL-MIX.md) — per-track mix state, the track stage,
   meters, and the Mixer panel.
 - [Media policy](MEDIA-POLICY.md) — hostile-media behaviour and invariants.
-- [Building Kinewright](BUILDING.md) — Windows, Linux, FFmpeg, and toolchain setup.
+- [Building Kinewright](BUILDING.md) — Linux, FFmpeg, and toolchain setup.

@@ -2,6 +2,8 @@
 
 > Committed copy of the approved design record (rev5, 2026-10-26). Round 4: Astra PROMOTE; round 5 narrow re-check: Muse Wonder Full PROMOTE. Riel's binding answers are folded in (§1, §5.1, §8, §11). Paths under `.review/` cite the lead's local review notes, which are not in the repository.
 
+> **Cut back 2026-12-21 (Riel).** The administrator-installed consent service and its password prompts (§5.1) and every Windows lane, BL1-W included, will not be built. They were designed for other people's machines. Write a shorter design without them before starting any slice; the clip model, scene format and rendering sections still stand.
+
 Status: **approved programme design, 2026-10-26**. Design only; every proposed gate is **NOT RUN**. BL1 builds after AW2 Part 2.
 Source inspection uses main `cb4f6e2586974fbd7da1ba935e7c4e77390aeca0`.
 The binding briefs are `.review/bl/task-bl0-design.md` and `task-bl0-rev2.md` through `task-bl0-rev5.md`, including Riel's answers.

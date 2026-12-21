@@ -1,28 +1,66 @@
 # Product brief, October 2026
 
-Status: agreed with Riel on 2026-10-20 through a structured interview. This brief
-sets who Kinewright is for, what "done" means, and the order of work. Where it
-conflicts with older planning text, this brief wins. `ROADMAP-AND-WORKFLOWS.md`
-keeps the programme detail.
+Status: agreed with Riel on 2026-10-20 through a structured interview; revised
+2026-12-21. This brief sets who Kinewright is for, what "done" means, and the order
+of work. Where it conflicts with older planning text, this brief wins.
+`ROADMAP-AND-WORKFLOWS.md` keeps the programme detail.
+
+The 2026-12-21 revision makes three changes:
+
+- Kinewright is built for Riel first, with no public alpha or release to plan for.
+- Editing and compositing belong in one editor, in the spirit of HitFilm.
+- Composite shots move to the front of the work.
 
 ## What Kinewright is
 
-An agentic video editor for people who don't edit. The person brings the script,
-the voice, and the face. The agent does the editing, design, and polish, to a
-standard that can stand next to the channels the person admires.
-
-The first user is Riel, who has never edited a video. Kinewright may always have
-just that one user, and the plan has to work if it does. Non-editor creators come
-later. Professional editors are a long-term bar, not the current priority: anything
-the agent makes is an ordinary editable edit (cuts, keyframes, layers, effects), so
-a pro can open the timeline and get Premiere-class control over it.
+An agentic video editor that Riel builds for Riel. Riel brings the script, the
+voice, and the face. The agent does the editing, design, and polish, to a standard
+that can stand next to the channels Riel admires. Anything the agent makes is an
+ordinary editable edit (cuts, keyframes, layers, effects), so Riel can open it and
+change it by hand. Riel is not a trained editor, so nothing may depend on already
+being one.
 
 Priorities when time is short:
 
 1. Riel's own videos.
-2. The engine thesis: a platform that makes AI agents genuinely capable at video,
+2. Editing and compositing in one place (see below).
+3. The engine thesis: a platform that makes AI agents genuinely capable at video,
    for any model.
-3. An open-source product other people use.
+
+### Built for Riel first
+
+The code is open and other people are welcome to use it. That is a good side effect,
+not a goal, and no work is done for it (Riel, 2026-12-21: "I want a project that works
+for me. Not a project that works for 'everyone.'"). In practice:
+
+- A feature earns its place because Riel wants to use it, not because Premiere,
+  Resolve or an imagined user has it.
+- Build for the case in hand. Generalise when a second real case turns up, not before.
+- No settings, platforms, formats or safeguards for people who aren't here yet.
+- Prefer a tool in Kinewright over relying on somebody else's product.
+- There is no release date, alpha checklist or feature-parity target.
+
+Quality is not what gets cut. Riel's footage, projects and undo history have to be
+safe, and preview has to match export, because Riel depends on them.
+
+### Edit and composite in one place
+
+HitFilm let one person cut a video and build its effects in the same editor. Premiere
+needs After Effects for that. Artlist discontinued HitFilm in February 2025, and these
+are the ideas worth carrying on:
+
+- **Composite shots.** Several layers become one clip on the timeline. Open it to work
+  on the layers, close it and keep cutting.
+- **Behaviors.** Things move without anyone setting keyframes.
+- **Attaching to a track.** A title, graphic or effect follows something in the shot.
+- **3D and particles** in the same scene as the footage.
+
+Kinewright adds two things:
+
+- **It stays live.** HitFilm's composite shots did not preview on the editing timeline
+  until they were proxied. Here they have to play like any other clip.
+- **The agent works in it too.** An agent builds a composite shot, and Riel opens it and
+  changes any layer.
 
 ## Why it exists
 
@@ -114,8 +152,8 @@ fixes, so Riel never has to file a report.
 - **Delivery:** a publish kit containing the video files, 2–3 vertical reels
   (optional), title options, a description, chapters, and thumbnail candidates.
   Riel uploads it; Kinewright never uploads.
-- **Platforms:** Riel's Linux (Hyprland/Wayland) desktop first, then Windows, then
-  macOS only if people actually use it.
+- **Platform:** Riel's Linux (Hyprland/Wayland) desktop. Windows support was dropped on
+  2026-12-21, and macOS is not planned.
 
 ## Creative boundary
 
@@ -133,6 +171,11 @@ fixes, so Riel never has to file a report.
   - 3D character animation in the Fern/Hoog style.
 
 ## Jobs, in build order
+
+The jobs are the videos Riel wants to make, and how the work is judged. Since
+2026-12-21, composite shots come before the rest of this list: titles, cards, charts,
+frames and launch graphics in every job are easier to build and revise as layers inside
+one clip.
 
 **A. Talking head.** Most of Riel's videos are some form of talking head
 (2026-10-26), at the desk or on location.
@@ -196,8 +239,8 @@ used only if licensed.
 
 **D. Screen demos,** in the Screen Studio class. This needs:
 
-- a new recorder: Wayland portal capture on Linux and Windows Graphics Capture,
-  recording without the cursor, plus a cursor/click/key log;
+- a new recorder: Wayland portal capture without the cursor, plus a cursor/click/key
+  log;
 - automatic zoom that follows clicks and typing;
 - a smooth re-drawn cursor;
 - styled frames with background, padding, rounded corners and a shadow;
@@ -232,17 +275,21 @@ blocks with C and E, and lands with them.
 
 ### Programme mapping
 
+**First: composite shots (MO3).** The steps after it, and how they fit with the jobs,
+are in the [roadmap](ROADMAP-AND-WORKFLOWS.md#near-term-sequence).
+
 | Job | Work |
 |---|---|
 | A | Studio layout, pointing and versions; Opus/ACP orchestration v1; person separation (background blur/replace); face-aware look correction; jump-cut and punch-in planning; AW2 Part 1 (SVG code clips) and MO6 titles and templates; styled on-screen cards; PF1-H item H-T (talk-playback holds); on location: take choice across shots (JA-4), cross-location colour and loudness matching, outdoor audio repair |
-| B | Slides (agent-made, plus PDF/PPTX import); MO3 compound clips; music and sound design; own-voice clone late |
+| B | Slides (agent-made, plus PDF/PPTX import); music and sound design; own-voice clone late |
 | C | Data-bound templates; AW2 Part 2 (Remotion) if data visualisation needs it; MO4 speed ramps |
 | D | Recorder rebuild, auto-zoom, smooth cursor, frame styling |
-| E | Depth/3D layers, device mockups, MO5 mattes and tracking, transitions library |
+| E | 3D layers and cameras, device mockups, MO5 mattes and tracking, transitions library |
 
 - **Background lane:** CC8 HDR and the rest of PF1-H, running alongside the jobs
   without blocking them.
-- **Parked:** interchange, multicam, and Premiere-breadth work.
+- **Parked:** more interchange formats, multicam, and features whose only reason is
+  that Premiere has them. Basic hand editing is not parked, because Riel uses it.
 
 ## Process
 
