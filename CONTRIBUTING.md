@@ -6,7 +6,6 @@ Thanks for your interest! Kinewright is early and moving fast, which means contr
 
 Follow [docs/BUILDING.md](docs/BUILDING.md). Short version:
 
-- **Windows:** MSVC Rust toolchain + Python, then `.\scripts\setup-ffmpeg.ps1` once per shell.
 - **Linux:** `./scripts/install-linux-deps.sh` once per machine, then `source ./scripts/setup-ffmpeg.sh` once per shell.
 
 No system FFmpeg, vcpkg, or LLVM install is required — everything is provisioned locally and pinned.
@@ -33,7 +32,7 @@ cargo test --workspace --features "$(python3 scripts/slow_tests.py features)"
 `slow-tests` markers on the tests agree. The fast tier also fails if any other test is skipped: a new `#[ignore]` on an ordinary test must be added, with the OS it is ignored on (`any`, `linux` or `windows`), a category (`hardware`, `on-demand` or `inherited-gap`) and its reason, to `ci/ignored-tests.txt` (the allowlist of hardware, audio-device, live-subscription, manual and on-demand tests), or the test fixed. The authority is the compiled run: on each OS the fast tier must observe every entry for that OS reported as ignored under its exact test path (a stale, fabricated or Linux-only ignore listed as `any` fails on Windows), and any unlisted skip fails; the lint only checks the file's format. `inherited-gap` marks a check that should run but is skipped for a pre-existing defect. Two software-renderer performance-evidence
 tests run only on demand (`-- --ignored cc5_performance_evidence`, likewise `cc6_`).
 
-CI runs the fast tier on clean Windows and Linux runners for every push and pull request that changes more than documentation (documentation-only pushes skip CI), and the slow tier on pushes to `main`, on a manual run, and on a push whose head commit message contains `[slow-tier]`. Your PR must keep both green. Kani proofs run in their own workflow, only when the files they cover change.
+CI runs the fast tier on clean Linux runners for every push and pull request that changes more than documentation (documentation-only pushes skip CI), and the slow tier on pushes to `main`, on a manual run, and on a push whose head commit message contains `[slow-tier]`. Your PR must keep it green. Kani proofs run in their own workflow, only when the files they cover change.
 
 ## The ground rules (short but firm)
 
@@ -61,7 +60,7 @@ The design system is specified in [docs/DESIGN.md](docs/DESIGN.md) ("Cut Room").
 
 ## Releases
 
-Maintainers cut releases by pushing a version tag (`v*`), which builds, tests, packages the Windows installer and Linux tarball, and publishes a GitHub Release. See [docs/RELEASING.md](docs/RELEASING.md).
+Maintainers cut releases by pushing a version tag (`v*`), which builds, tests, packages the Linux tarball, and publishes a GitHub Release. See [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Licensing
 

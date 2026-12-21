@@ -5,9 +5,6 @@ on:
       linux-key:
         description: Linux toolchain/dependency fingerprint.
         value: ${{ jobs.linux.outputs.key }}
-      windows-key:
-        description: MSVC toolchain/dependency fingerprint.
-        value: ${{ jobs.windows.outputs.key }}
 jobs:
   linux:
     name: Minimal FFmpeg (ubuntu-24.04)
@@ -25,38 +22,17 @@ jobs:
           producer: 'true'
       - name: Source admission witnesses
         run: python -B scripts/test_ffmpeg_build.py
-  windows:
-    name: Minimal FFmpeg (windows-2025)
-    # windows-2025, not windows-2022: the Server 2022 software renderer returns
-    # non-finite half-float pixels and fails the GPU tests. This image carries
-    # Visual Studio 2026, whose compiler rejects the pinned dav1d 1.5.4, so
-    # setup-ffmpeg.ps1 and prepare-ffmpeg-windows.ps1 select the Visual Studio
-    # 2022 toolset (14.4x) that the image also carries.
-    runs-on: windows-2025
-    timeout-minutes: 90
-    outputs:
-      key: ${{ steps.profiles.outputs.key }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Check profile CBS dependencies before compiling
-        run: python -B scripts/test_ffmpeg_build.py SourceAdmission.test_profiles_supply_a_type_for_libavformat_cbs SourceAdmission.test_cbs_check_catches_missing_av1_even_with_vp9_enabled
-      - uses: ./.github/actions/ffmpeg
-        id: profiles
-        with:
-          producer: 'true'
-      - name: Source admission witnesses
-        run: python -B scripts/test_ffmpeg_build.py
-  # Builds NeMo-Speech and Cohere-v2 once per OS and saves their caches. A cold
+  # Builds NeMo-Speech and Cohere-v2 once and saves their caches. A cold
   # Cohere-v2 build compiles about 380 Vulkan shader steps, longer than the 8-minute
   # setup limit of the jobs that use it, and actions/cache saves only when a job
   # succeeds. Without this producer a new runner image can never warm its own cache.
   speech:
     name: Speech SDKs (${{ matrix.os }})
-    needs: [linux, windows]
+    needs: linux
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025]
+        os: [ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -66,4 +42,4 @@ jobs:
           python-version: '3.13'
       - uses: ./.github/actions/ci-native
         with:
-          ffmpeg-key: ${{ matrix.os == 'ubuntu-24.04' && needs.linux.outputs.key || needs.windows.outputs.key }}
+          ffmpeg-key: ${{ needs.linux.outputs.key }}

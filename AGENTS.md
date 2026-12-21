@@ -2,11 +2,12 @@
 
 ## Cursor Cloud specific instructions
 
-### Platform reality: Windows/MSVC desktop app, Linux-native on this VM
+### Platform: Linux only
 
-Kinewright targets **64-bit Windows (MSVC)** and **64-bit Linux (glibc)** — see
-`docs/BUILDING.md`. This Cloud Agent VM is Linux, so the full workspace is
-buildable here after provisioning FFmpeg and the native desktop libraries:
+Kinewright targets **64-bit Linux (glibc)** — see `docs/BUILDING.md`. Windows support
+was dropped on 2026-12-21: do not add Windows code or keep it working, and delete what
+is there when it gets in the way of a change. The full workspace is buildable here after
+provisioning FFmpeg and the native desktop libraries:
 
 - `kinewright-core` — pure logic (document model, `Operation` set, the `Core` actor,
   undo/redo, `.kinewright` JSON serde). No extra system deps.
@@ -19,9 +20,7 @@ buildable here after provisioning FFmpeg and the native desktop libraries:
   Setup builds only the minimal shared libraries and recording CLI; provision
   the isolated fixture tools separately with the command below.
 
-Windows FFmpeg/GPU-dependent CI remains in `.github/workflows/ci.yml` on
-`windows-2025`. Linux CI runs the same workspace commands on `ubuntu-latest`.
-CI has a fast tier (every non-docs push) and a slow tier (push to `main`, manual
+CI runs the same workspace commands on `ubuntu-24.04`. It has a fast tier (every non-docs push) and a slow tier (push to `main`, manual
 run, or `[slow-tier]` in the head commit message); the slow tests are listed in
 `ci/slow-tests.txt` and gated by each crate's `slow-tests` feature. Kani runs in
 `.github/workflows/kani.yml`, only when its source files change.

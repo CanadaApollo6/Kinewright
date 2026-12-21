@@ -1,5 +1,8 @@
 # Releasing Kinewright
 
+> Windows support was dropped on 2026-12-21. The workflow builds only the Linux tarball. The
+> Windows sections below are kept for reference and no longer apply.
+
 Kinewright releases are built by `.github/workflows/release.yml`. A pushed tag matching `v*` runs the Windows and Linux workspace tests, then publishes:
 
 - a Windows installer that bundles the pinned GPL FFmpeg shared DLLs;
