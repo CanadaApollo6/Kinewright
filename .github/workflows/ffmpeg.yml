@@ -46,3 +46,24 @@ jobs:
           producer: 'true'
       - name: Source admission witnesses
         run: python -B scripts/test_ffmpeg_build.py
+  # Builds NeMo-Speech and Cohere-v2 once per OS and saves their caches. A cold
+  # Cohere-v2 build compiles about 380 Vulkan shader steps, longer than the 8-minute
+  # setup limit of the jobs that use it, and actions/cache saves only when a job
+  # succeeds. Without this producer a new runner image can never warm its own cache.
+  speech:
+    name: Speech SDKs (${{ matrix.os }})
+    needs: [linux, windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: ./.github/actions/ci-native
+        with:
+          ffmpeg-key: ${{ matrix.os == 'ubuntu-24.04' && needs.linux.outputs.key || needs.windows.outputs.key }}

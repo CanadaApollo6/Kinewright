@@ -312,8 +312,11 @@ jobs:
               raise SystemExit(f"Tests wrote to {directory}: {', '.join(names)}")
           PYTHON
       - name: Save successfully prepared display input
+        # Main only, like the Rust caches above: each ref saved its own ~1 GB copy and
+        # pushed the repository past its 10 GB cache limit.
         if: >-
-          !cancelled() && steps.requirements.outputs.display_workload != '' &&
+          !cancelled() && github.ref == 'refs/heads/main' &&
+          steps.requirements.outputs.display_workload != '' &&
           steps.display-cache.outputs.cache-hit != 'true' && hashFiles('ci-fixtures/**/ci-ready.json') != ''
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:

@@ -66,7 +66,9 @@ fi
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/.." && pwd)"
 target_dir="${target_dir:-$repo_root/target/release}"
-runtime_binaries=(kinewright-app kinewright-media-helper kinewright-media-supervisor)
+# `kinewright` is the Studio host and `kinewright-job-guardian` its process guard. The
+# app finds both beside its own executable, so a bundle without them has no Studio.
+runtime_binaries=(kinewright-app kinewright kinewright-job-guardian kinewright-media-helper kinewright-media-supervisor)
 for binary in "${runtime_binaries[@]}"; do
     if [[ ! -f "$target_dir/$binary" || ! -x "$target_dir/$binary" ]]; then
         echo "Required bundle executable is missing or not executable: $target_dir/$binary" >&2
@@ -158,7 +160,7 @@ nice -n 19 python3 -I "$repo_root/scripts/copy-ffmpeg-deps.py" \
     "$ffmpeg_dir" "$repo_root/third_party/ffmpeg-recorder" "$stage_dir/lib" \
     "$stage_dir/lib/libcohere_v2_c.so" "$stage_dir/lib/libnemo_speech_asr_c.so" "$stage_dir/lib/libnemo_speech_asr.so"
 
-for binary in Kinewright kinewright-media-helper ffmpeg; do
+for binary in Kinewright kinewright kinewright-job-guardian kinewright-media-helper ffmpeg; do
     patchelf --set-rpath '$ORIGIN/lib' "$stage_dir/$binary"
 done
 for lib in "$stage_dir/lib"/lib*.so*; do
