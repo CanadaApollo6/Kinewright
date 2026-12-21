@@ -4976,9 +4976,7 @@ pub(crate) fn selected_audio_stream(
     input: &ffmpeg::format::context::Input,
     path: &Path,
 ) -> Result<usize, MediaError> {
-    input
-        .streams()
-        .best(ffmpeg::media::Type::Audio)
+    crate::codec_policy::best_stream(input, ffmpeg::media::Type::Audio)
         .map(|stream| stream.index())
         .ok_or_else(|| MediaError::Backend(format!("media {} has no audio stream", path.display())))
 }

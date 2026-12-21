@@ -556,7 +556,7 @@ fn encode_document(
         usize::try_from(settings.video_bitrate)
             .map_err(|_| MediaError::Backend("video bitrate is too large".to_owned()))?,
     );
-    video_encoder.set_gop(settings.fps.numerator().saturating_mul(2));
+    video_encoder.set_gop(delivery_gop(settings.fps));
     if global_header {
         video_encoder.set_flags(ffmpeg::codec::Flags::GLOBAL_HEADER);
     }
@@ -1026,6 +1026,14 @@ const fn delivery_lane_pixel_format(depth: DeliveryEncodeDepth) -> ffmpeg::forma
         DeliveryEncodeDepth::Eight => ffmpeg::format::Pixel::YUV420P,
         DeliveryEncodeDepth::Ten => ffmpeg::format::Pixel::YUV420P10LE,
     }
+}
+
+/// A keyframe every two seconds, in frames. The rate is a ratio, so its
+/// numerator alone (30000 at 29.97 fps) is not a frame count.
+fn delivery_gop(fps: kinewright_core::Rational) -> u32 {
+    let (numerator, denominator) = (u64::from(fps.numerator()), u64::from(fps.denominator()));
+    let frames = (2 * numerator + denominator / 2) / denominator.max(1);
+    u32::try_from(frames.max(1)).unwrap_or(u32::MAX)
 }
 
 /// The delivery lane a delivery colour description selects.
@@ -2767,6 +2775,20 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn keyframes_are_two_seconds_apart_at_fractional_rates() {
+        for (rate, frames) in [
+            ((30, 1), 60),
+            ((25, 1), 50),
+            ((30_000, 1_001), 60),
+            ((24_000, 1_001), 48),
+            ((60_000, 1_001), 120),
+        ] {
+            let fps = kinewright_core::Rational::new(rate.0, rate.1).unwrap();
+            assert_eq!(delivery_gop(fps), frames, "{rate:?}");
+        }
     }
 
     /// CC6: an exported MP4 must present every frame it codes.
