@@ -43,7 +43,7 @@ source ./scripts/setup-ffmpeg.sh         # once per shell
 python3 scripts/build-ffmpeg.py --profile testgen  # test-only fixture tools
 cargo build --workspace
 cargo test  --workspace                  # fast tier: slow tests are skipped
-cargo test  --workspace --features kinewright-media/slow-tests,kinewright-agent/slow-tests,kinewright-app/slow-tests   # full suite
+cargo test  --workspace --features "$(python3 scripts/slow_tests.py features)"   # full suite
 python3 scripts/slow_tests.py lint       # slow-test manifest and markers agree
 cargo fmt   -- --check
 cargo clippy --workspace --all-targets -- -D warnings

@@ -43,6 +43,12 @@ with `sudo ./scripts/install-apparmor-profile.sh install "$PWD/target/debug/kine
 Set `KINEWRIGHT_MS2_USERNS_EXPECT=admitted` when running the fast tests with
 the profile installed.
 
+On distributions that mount `/tmp` as tmpfs (Arch and Fedora do), point
+`TMPDIR` at a folder on a real disk before running the tests, for example
+`mkdir -p target/tmp-disk && export TMPDIR="$PWD/target/tmp-disk"`. Studio's
+durable save refuses tmpfs, so about two dozen tests otherwise fail with
+`DurabilityUnsupported`.
+
 `cargo test --workspace` runs the fast tier. For the slow tier, build the
 helper witness and supervisor with their `slow-tests` features, then run the
 manifest tests in the user session.

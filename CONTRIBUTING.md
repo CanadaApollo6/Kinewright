@@ -25,7 +25,7 @@ as `ignored, slow tier: ...`. The full suite, before a merge or when you touch c
 they cover, is:
 
 ```bash
-cargo test --workspace --features kinewright-media/slow-tests,kinewright-agent/slow-tests,kinewright-app/slow-tests
+cargo test --workspace --features "$(python3 scripts/slow_tests.py features)"
 ```
 
 `python3 scripts/slow_tests.py features` prints that feature list, and
