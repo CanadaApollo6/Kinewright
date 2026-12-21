@@ -144,8 +144,8 @@ impl KinewrightApp {
     ///
     /// It does exactly what `KinewrightApp::record_error` did, for an incident
     /// rather than for a string: the status bar takes the incident's headline,
-    /// one audit line is written under the fixed source `"Incident"`, and the
-    /// window pops open. The source is a constant because the log is now an
+    /// one audit entry (the headline, then what was observed) is written under
+    /// the fixed source `"Incident"`, and the window pops open. The source is a constant because the log is now an
     /// audit view of the incident stream and nothing else — the per-label
     /// spellings the 17 source labels used are carried by the incident's own
     /// `code`, which says more than a label ever did.
@@ -156,7 +156,15 @@ impl KinewrightApp {
     pub(crate) fn note_incident(&mut self, incident: &Incident) {
         let headline = incident_headline(incident.code, incident.class);
         headline.clone_into(&mut self.status);
-        self.error_log.push("Incident", headline);
+        // The status bar has room for the headline only. The log also keeps
+        // what was observed, or the person never learns why.
+        let observed = incident.observed.trim();
+        if observed.is_empty() || observed == headline {
+            self.error_log.push("Incident", headline);
+        } else {
+            self.error_log
+                .push("Incident", format!("{headline}\n{observed}"));
+        }
         self.error_log_open = true;
     }
 

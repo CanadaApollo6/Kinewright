@@ -650,6 +650,12 @@ impl KinewrightApp {
             &data_dir,
         )
         .map_err(std::io::Error::other)?;
+        project.recovery.retire_untouched(|path| match path {
+            Some(path) => inspect_project_document(path)
+                .ok()
+                .map(|(document, ..)| document),
+            None => Some(default_project_document()),
+        });
         project.studio.mode = crate::studio::Mode::Studio;
         if project_path.is_some() {
             project.saved_document = Some(Arc::clone(&project.document));
@@ -3600,7 +3606,7 @@ impl KinewrightApp {
                 "Core actor stopped while applying the edit batch",
             );
         } else {
-            self.status = format!("Applying {count} batched editsâ€¦");
+            self.status = format!("Applying {count} batched edits…");
         }
     }
 
