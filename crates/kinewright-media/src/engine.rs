@@ -3038,6 +3038,9 @@ struct Worker {
     /// Bumped by every `set_document`, so the preview clears its caches.
     generation: u64,
     document: Arc<Document>,
+    /// A refused scene has no playable document. Its empty placeholder must
+    /// never produce a frame, even if a seek supersedes the initial refusal.
+    document_refused: bool,
     inputs: Option<Arc<crate::owned_io::PlaybackInputs>>,
     legacy_media: Option<kinewright_core::LegacyMediaGrant>,
     /// The engine's content-addressed lattice table, shared with the
@@ -3166,6 +3169,7 @@ impl Worker {
             preview: RefCell::new(PreviewThread::None),
             generation: 0,
             document: Arc::new(Document::default()),
+            document_refused: false,
             inputs: None,
             legacy_media: None,
             lut_lattices,
@@ -3284,29 +3288,22 @@ impl Worker {
                 self.take_requests_before(issued);
                 self.apply_control(issued);
                 self.inputs = None;
-                if grant.as_ref().is_none_or(|grant| grant.check().is_err()) {
-                    self.legacy_media = None;
-                    self.set_document(Arc::new(Document::default()), issued.stamp);
-                    self.fail(MediaError::MediaAdmissionRequired);
-                    return;
-                }
-                self.legacy_media = grant;
-                self.set_document(doc, issued.stamp);
+                self.legacy_media = grant.filter(|grant| grant.check().is_ok());
+                self.set_document(self.legacy_media.is_some().then_some(doc), issued.stamp);
             }
             Control::RefuseDocument(issued) => {
                 self.take_requests_before(issued);
                 self.apply_control(issued);
                 self.inputs = None;
                 self.legacy_media = None;
-                self.set_document(Arc::new(Document::default()), issued.stamp);
-                self.fail(MediaError::MediaAdmissionRequired);
+                self.set_document(None, issued.stamp);
             }
             Control::SetCertified(inputs, issued) => {
                 self.take_requests_before(issued);
                 self.apply_control(issued);
                 self.inputs = Some(Arc::clone(&inputs));
                 self.legacy_media = None;
-                self.set_document(Arc::clone(&inputs.document), issued.stamp);
+                self.set_document(Some(Arc::clone(&inputs.document)), issued.stamp);
             }
             Control::LutLatticesPublished => self.rebind_lut_library(),
             Control::UpdateCertifiedAudio(kind, inputs) => {
@@ -3339,7 +3336,9 @@ impl Worker {
                 let underruns = self.audio_diagnostics.underruns();
                 self.lane.clear_counters(underruns);
                 self.audio_diagnostics.reset_stall();
-                self.start_playback(from, issued.stamp);
+                if !self.document_refused {
+                    self.start_playback(from, issued.stamp);
+                }
                 if !self.playing {
                     self.post_resting(from, issued.stamp);
                 }
@@ -3503,6 +3502,15 @@ impl Worker {
     /// S-1: the paused slot's newest target, exact.
     fn post_paused(&self, at: TimeCode, stamp: FrameStamp) {
         self.last_paused.set(Some((at, stamp)));
+        if self.document_refused {
+            // The UI may drain this after a certified version has replaced
+            // the refused scene. Only the current request can suspend it.
+            self.emit(MediaEvent::StampedError(
+                stamp,
+                MediaError::MediaAdmissionRequired,
+            ));
+            return;
+        }
         self.post(JobKind::Paused(at), stamp);
     }
 
@@ -3593,6 +3601,11 @@ impl Worker {
     /// applied twice inside one control, so the two halves cannot interleave
     /// with each other or with a re-cue. `None` re-cues.
     fn update_audio(&mut self, kind: LiveAudioChange, doc: Arc<Document>) {
+        if self.document_refused {
+            // The newly admitted inputs have no previous scene to retarget.
+            self.set_document(Some(doc), self.handled);
+            return;
+        }
         match kind {
             LiveAudioChange::None => self.recue_audio(doc),
             LiveAudioChange::Mix => {
@@ -3630,7 +3643,7 @@ impl Worker {
     fn recue_audio(&mut self, doc: Arc<Document>) {
         let at = self.clock.position();
         let stamp = self.handled;
-        self.set_document(doc, stamp);
+        self.set_document(Some(doc), stamp);
         let at = TimeCode(at.0.clamp(0, self.document.duration.0.saturating_sub(1)));
         self.clock.set_frame(at);
         self.emit(MediaEvent::Position(at));
@@ -3662,8 +3675,10 @@ impl Worker {
         true
     }
 
-    fn set_document(&mut self, doc: Arc<Document>, stamp: FrameStamp) {
+    fn set_document(&mut self, doc: Option<Arc<Document>>, stamp: FrameStamp) {
         self.pause();
+        self.document_refused = doc.is_none();
+        let doc = doc.unwrap_or_default();
         // AU3 §3.9: a new document is a new programme.
         self.loudness.reset(None, doc.fps);
         let fps = doc.fps;
@@ -4028,7 +4043,13 @@ impl Worker {
             return;
         }
         self.pause();
-        self.emit(MediaEvent::Error(error));
+        // A grant can also be revoked while opening or updating audio. The
+        // latest issued stamp may already belong to the next document.
+        if error == MediaError::MediaAdmissionRequired {
+            self.emit(MediaEvent::StampedError(self.handled, error));
+        } else {
+            self.emit(MediaEvent::Error(error));
+        }
     }
 
     fn emit(&self, event: MediaEvent) {
@@ -5579,6 +5600,87 @@ mod tests {
         );
         let scene = worker.lane.lock().transport.as_ref().unwrap().scene.clone();
         assert_eq!(scene.document.duration, document.duration);
+    }
+
+    #[test]
+    fn document_refusals_follow_the_request_and_expire_on_replacement() {
+        for revoked in [false, true] {
+            let (mut worker, events) = test_worker();
+            let document = Arc::new(crate::perf_fixtures::title_card((64, 64), 9));
+            let refused = if revoked {
+                let origin = kinewright_core::MediaSourceOrigin::new_project();
+                let control = worker.lock_coalesced().set_document(
+                    Arc::clone(&document),
+                    &worker.clock,
+                    origin.legacy_media(),
+                );
+                origin.revoke_legacy_media();
+                control
+            } else {
+                Control::RefuseDocument(worker.lock_coalesced().control())
+            };
+            let original = refused.issued().unwrap().stamp;
+            worker.handle_control(refused);
+            assert_eq!(transport_job(&worker), None);
+            seek(&worker, TimeCode(1));
+            worker.lock_coalesced().request_frame(TimeCode(1));
+            worker.handle_coalesced_requests();
+            let requested = worker.lock_coalesced().latest;
+            assert_eq!(transport_job(&worker), None);
+            let play = worker.lock_coalesced().play(TimeCode(1), &worker.clock);
+            worker.handle_control(play);
+            let played = worker.lock_coalesced().latest;
+            assert!(!worker.playing);
+            assert_eq!(transport_job(&worker), None);
+            let replacement =
+                worker
+                    .lock_coalesced()
+                    .set_document(document, &worker.clock, fixture_grant());
+            worker.handle_control(replacement);
+            let latest = worker.lock_coalesced().latest;
+
+            // The UI drains the queued refusals only after the replacement is ready.
+            let errors: Vec<_> = events.try_iter().filter(|e| e.error().is_some()).collect();
+            assert_eq!(
+                errors,
+                [original, requested, played].map(|stamp| MediaEvent::StampedError(
+                    stamp,
+                    MediaError::MediaAdmissionRequired,
+                ))
+            );
+            assert!(!requested.is_current(latest));
+            assert_eq!(
+                transport_job(&worker),
+                Some((JobKind::Paused(TimeCode::ZERO), latest))
+            );
+        }
+    }
+
+    #[test]
+    fn revoked_audio_update_reports_the_applied_document_not_its_pending_replacement() {
+        let (mut worker, events) = test_worker();
+        let origin = kinewright_core::MediaSourceOrigin::new_project();
+        let grant = origin.legacy_media().unwrap();
+        let doc = Arc::new(Document::default());
+        let initial = worker.lock_coalesced().set_document(
+            Arc::clone(&doc),
+            &worker.clock,
+            Some(grant.clone()),
+        );
+        worker.handle_control(initial);
+        let applied = worker.handled;
+        let audio = Control::UpdateAudio(LiveAudioChange::Mix, Arc::clone(&doc), grant);
+        origin.revoke_legacy_media();
+        let replacement = worker
+            .lock_coalesced()
+            .set_document(doc, &worker.clock, fixture_grant());
+        worker.handle_control(audio);
+        worker.handle_control(replacement);
+        assert_eq!(
+            events.try_recv().unwrap(),
+            MediaEvent::StampedError(applied, MediaError::MediaAdmissionRequired)
+        );
+        assert!(!applied.is_current(worker.lock_coalesced().latest));
     }
 
     /// R-2: a stamped failure stops playback only while current and not

@@ -373,7 +373,16 @@ pub(crate) fn wait_frame(
         }
         assert!(
             Instant::now() < deadline,
-            "C2_FRAME_DEADLINE: {:?}",
+            "C2_FRAME_DEADLINE: expected {at:?} for {:?}, latest {:?}, position {:?}, bound {:?}, failure {:?}",
+            key.version,
+            app.playback.stamp(),
+            app.program_position(),
+            app.presenter.bound().map(|cell| (
+                cell.at,
+                cell.stamp,
+                cell.stale,
+                cell.context.as_ref().map(|c| c.snapshot.version.clone())
+            )),
             app.focused().studio.failure
         );
         std::thread::sleep(Duration::from_millis(5));
@@ -579,6 +588,12 @@ fn s3_bound_ab_identity() {
     app.frames = engine.controls().frames();
     app.media_events = engine.controls().events();
     let ctx = egui::Context::default();
+    // Queue a real refusal, then switch before the UI drains it. The old
+    // document's error must not suspend the newly certified A monitor.
+    let previous = Arc::clone(&app.focused().document);
+    engine
+        .unadmitted_media(Arc::clone(&previous))
+        .set_document(previous);
     app.install_studio_context(Arc::clone(&a)).unwrap();
     wait_frame(&mut app, &ctx, &a.snapshot.descriptor.key, TimeCode::ZERO);
     let first = app.presenter.bound().unwrap();
