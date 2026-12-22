@@ -1,4 +1,6 @@
 //! A short source, program or prepared-plan audition on one immutable snapshot.
+mod sound;
+
 use super::{
     Arc, BASE64, CallToolResult, ContentBlock, Document, KinewrightMcp, McpError, TimeCode,
     encode_png, error_text, revision_conflict_text,
@@ -9,7 +11,7 @@ use super::{
 };
 use base64::Engine as _;
 use kinewright_core::{ReviewFormat, ReviewMedia, TrackKind, apply_batch};
-use kinewright_media::{TimelineVisualLayer, visual_layers_at};
+use kinewright_media::{REVIEW_AUDIO_RATE, TimelineVisualLayer, visual_layers_at};
 use rmcp::model::ResourceContents;
 use serde_json::{Value, json};
 use std::ops::Range;
@@ -137,6 +139,8 @@ impl KinewrightMcp {
         } else {
             args.format
         };
+        let source = args.asset_id.is_some();
+        let sound = sound::review_sound(self.analysis.as_ref(), document, range.clone(), source)?;
         let media = self
             .analysis
             .review_range(Arc::clone(document), range.clone(), format)
@@ -148,7 +152,6 @@ impl KinewrightMcp {
             let slot = next.min(frames.len() - 2);
             frames[slot] = args.range.start;
         }
-        let source = args.asset_id.is_some();
         let target = if source {
             "source"
         } else if args.plan_id.is_some() {
@@ -173,11 +176,12 @@ impl KinewrightMcp {
             "resolution": media.resolution,
             "audio": {
                 "mix": if source {"source"} else {"program"},
-                "rate": 48000, "channels": 2, "sample_frames": media.sample_frames,
-                "frame_peak_dbfs": media.frame_peak_dbfs
+                "rate": REVIEW_AUDIO_RATE, "channels": 2, "sample_frames": media.sample_frames,
+                "frame_peak_dbfs": media.frame_peak_dbfs,
+                "inputs": sound.inputs
             },
             "landmarks": landmarks(document, &frames, source)?,
-            "cached_words": self.review_words(document, range.clone(), source),
+            "cached_words": sound.cached_words,
             "sheet_columns": (format == ReviewFormat::FramesAndAudio)
                 .then_some(STORYBOARD_COLUMNS.min(u32::from(count))),
         });
@@ -225,32 +229,6 @@ impl KinewrightMcp {
         let mut result = CallToolResult::success(content);
         result.structured_content = Some(manifest);
         Ok(result)
-    }
-
-    // The existing transcript view does not traverse shots. Keep the scope
-    // explicit, and never start a recognition job just to play a short cut.
-    fn review_words(&self, document: &Document, range: Range<TimeCode>, source: bool) -> Value {
-        let Ok(words) = self.analysis.timeline_transcript(document, Some(range)) else {
-            return Value::Null;
-        };
-        let entries = words
-            .iter()
-            .take(64)
-            .map(|word| {
-                json!({
-                    "text": word.text.chars().take(128).collect::<String>(),
-                    "asset_id": word.asset,
-                    "clip_id": (!source).then_some(word.clip),
-                    "start": word.project_start,
-                    "end": word.project_end,
-                })
-            })
-            .collect::<Vec<_>>();
-        json!({
-            "scope": if source {"asset"} else {"open_timeline_only"},
-            "truncated": words.len() > entries.len(),
-            "words": entries
-        })
     }
 }
 

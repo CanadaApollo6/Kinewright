@@ -166,7 +166,11 @@ fades. A clip whose speed is changed is silent, as any clip is.
 
 ## What only looks at the timeline you are on
 
-Transcripts, silences, scene changes, beats and the dialogue checks cover the recordings
+The [range review](AGENT-EDITING-REVIEW.md#trace-a-word-to-its-source) follows
+sound and cached words through each use of a shot. Its clip paths identify
+what played. Open the shot before editing the underlying recording.
+
+The editable transcript, silences, scene changes, beats and the dialogue checks cover the recordings
 on the timeline that is open, not those inside its shots. The review of a finished export
 and the matte tools do the same. Open the shot to use them on its clips.
 

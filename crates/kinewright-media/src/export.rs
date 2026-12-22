@@ -124,7 +124,7 @@ pub(crate) fn name_owned_refusal(error: MediaError, asset: kinewright_core::Asse
     }
 }
 
-const AUDIO_RATE: u32 = 48_000;
+pub(crate) const AUDIO_RATE: u32 = 48_000;
 const AUDIO_CHANNELS: u16 = 2;
 
 pub(crate) struct LegacyRenderContext {

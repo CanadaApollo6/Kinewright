@@ -21,7 +21,7 @@ the surrounding silence and the picture together.
 | --- | --- |
 | The ordinary agent can [audition a range](#audition-a-range) of source, program or proposed edit with sound. | The installed Codex CLI carries sampled images and audio. It can miss a flash or a gesture between samples. |
 | Studio keeps evidence tied to a revision, and its reviewer can request decoded stills from an output. | The Studio [source evidence reader](../crates/kinewright-agent/src/writer_host/task_context.rs) returns at most 2,048 bytes per frame or audio sample. For common YUV footage this is a prefix of the first plane. At 48 kHz stereo float it is about 5 ms of audio. These are useful decode checks. They cannot convey a performance. |
-| Studio editors can build a shot, carry a grade into it and edit inside it. | [Version review](../crates/kinewright-agent/src/writer_host/review_expectations.rs) refuses a visible composite. [Timeline analysis](MO3-COMPOSITE-SHOTS.md) covers the open timeline. Grouping a sequence can therefore hide the words and beats I was using to edit it. |
+| Range review follows picture, sound and cached words through nested shots. | [Studio version review](../crates/kinewright-agent/src/writer_host/review_expectations.rs) still refuses a visible composite. Open the shot to [edit its transcript or inspect its beats](MO3-COMPOSITE-SHOTS.md). |
 | A prepared plan can be checked against a project revision and applied as one undo step. The editor can [loop a branch against the live edit](#compare-two-cuts-in-the-desktop-editor) before merging. | The desktop player needs a branch or two retained Studio versions. A plan that exists only as a preview is available through the agent’s range review. |
 
 ### What I verified locally
@@ -75,8 +75,7 @@ Ranges include the start and exclude the end. Handles stop at the document
 boundaries. The covered interval can span at most six seconds and 360 frames.
 The manifest includes the rational frame rate, actual bounds, audio sample
 count and picture landmarks. Program landmarks identify contributing layers
-through nested shots at those instants. Cached words cover the open timeline
-or requested source only. A missing word list cannot establish silence.
+through nested shots at those instants. The audio map covers the whole interval.
 
 The selected agent receives the requested media through MCP. Review creates
 no named export. The normal rules for sharing footage with that provider apply.
@@ -97,12 +96,47 @@ no named export. The normal rules for sharing footage with that provider apply.
   original choice. The server leaves `model_receipt` unconfirmed. A client
   or model may omit sound or images. State what was actually available.
 
+### Trace a word to its source
+
+Find the word in `cached_words.words`. Use its zero-based `input` index
+in `audio.inputs` to find the recording and track. Follow `clip_path` from
+the outermost shot clip to the recording clip. Two uses of the same shot
+share a recording clip ID but have different paths. Use the path to identify
+the occurrence before editing. Source reviews have no clip path.
+
+Each input describes a continuous stretch of source audio routed into the mix.
+The map follows trims, enabled intervals, track mutes, solos and separate sound
+edits. It excludes sidechain-only signals, picture-only clips, retimed clips and
+padding after the source ends. Listen to the mix to judge audibility after
+gain, fades and effects.
+
+Use the frame bounds for editing and the sample bounds to check sync.
+
+- `start` and `end` bound the frames that overlap the interval in the reviewed
+  timeline. A source review uses the asset's frame rate.
+- `project_samples` and `source_samples` count stereo sample frames at 48 kHz
+  from the start of the timeline and the recording, respectively. Both
+  exclude the end. At fractional frame rates, use these values for sync.
+- On a word, `partial` means a cut, an enabled interval or the review window
+  clipped the word. The text and `source_word_frames` describe the full
+  original word at the input's `source_fps`.
+
+Review reads the transcript available to the current session. The input's `transcript`
+field reports `ready`, `no_speech`, `not_requested`, `pending` or `unavailable`.
+An empty word list cannot establish silence. Review starts no recognition job.
+If `cached_words.truncated` is true, the list contains the first 64 word
+occurrences in time order. Each text field holds up to 128 characters.
+If a review exceeds 256 audio intervals, request a shorter range.
+
 ### What reached the agent
 
 The [MCP tests](../crates/kinewright-agent/tests/mcp_server/review_range.rs)
 decode the returned media. Moving only the sound changes a tone from 250 ms
 before the picture change to 250 ms after. A nested shot preserves both cues.
-The proposed edit can still be committed after review.
+The proposed edit can still be committed after review. A second test plays
+the same shot twice and trims the second use mid-word. It checks the
+reported word fragments against the rendered peaks, then mutes the track
+in a prepared plan and checks that both the peaks and the words disappear.
 
 A local test with Codex CLI 0.179.0 and a recording endpoint found that the
 CLI prioritized structured JSON over media blocks, and converted an MP4
@@ -192,9 +226,7 @@ audio falls silent. Use the full-resolution monitor for finishing decisions.
 
 ## Next steps for the same cut
 
-- Trace audible ranges and words through nested shots, including trims,
-  repeated uses, muted tracks, retiming and independent sound edits.
-- Check the exported file against those ranges and identify any unchecked
+- Check the exported file against the reviewed ranges and identify any unchecked
   intervals. Keep Studio's existing composite review refusal until the
   evidence accounts for what played.
 
