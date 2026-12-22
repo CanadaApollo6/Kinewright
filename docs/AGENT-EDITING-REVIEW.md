@@ -22,7 +22,7 @@ the surrounding silence and the picture together.
 | The ordinary agent can [audition a range](#audition-a-range) of source, program or proposed edit with sound. | The installed Codex CLI carries sampled images and audio. It can miss a flash or a gesture between samples. |
 | Studio keeps evidence tied to a revision, and its reviewer can request decoded stills from an output. | The Studio [source evidence reader](../crates/kinewright-agent/src/writer_host/task_context.rs) returns at most 2,048 bytes per frame or audio sample. For common YUV footage this is a prefix of the first plane. At 48 kHz stereo float it is about 5 ms of audio. These are useful decode checks. They cannot convey a performance. |
 | Studio editors can build a shot, carry a grade into it and edit inside it. | [Version review](../crates/kinewright-agent/src/writer_host/review_expectations.rs) refuses a visible composite. [Timeline analysis](MO3-COMPOSITE-SHOTS.md) covers the open timeline. Grouping a sequence can therefore hide the words and beats I was using to edit it. |
-| A prepared plan can be checked against a project revision and applied as one undo step. | The agent can compare two plans at the same revision. A synchronized A/B loop for the human editor is still missing. |
+| A prepared plan can be checked against a project revision and applied as one undo step. The editor can [loop a branch against the live edit](#compare-two-cuts-in-the-desktop-editor) before merging. | The desktop player needs a branch or two retained Studio versions. A plan that exists only as a preview is available through the agent’s range review. |
 
 ### What I verified locally
 
@@ -128,10 +128,36 @@ used a separate audio measurement and motivated the per-frame peak readout.
 A live editing session still needs a performance test with representative
 footage.
 
+## Compare two cuts in the desktop editor
+
+To check whether a reaction lands on the right word, place the main playhead
+near that word. After the agent finishes editing its branch, choose **Play A/B**
+in the branch review. **A** plays the live edit and **B** plays the proposed
+branch. The edit stays on the branch until you merge it.
+
+In Studio, pause on one version and choose **A/B → Keep A still**. Switch to
+the second version, pause near the change and choose **Keep B still**. Open
+**Compare A/B → Play A/B**. The stills keep their individual capture times.
+Playback uses the frame kept for B as the centre for both cuts.
+
+| Control | Result |
+| --- | --- |
+| **A** or **B** | Switch picture and sound without restarting the loop. When paused, compare the exact same frame. |
+| **Space** | Pause or resume both cuts together. |
+| **←** or **→** | Pause and step one frame. |
+| Click or drag on either peak row | Pause at that frame. Each row shows the highest audio sample magnitude for each frame. |
+| **Previous loop**, **Next loop** or **Centre on** | Prepare another section of a longer edit. |
+| **Esc** or **Return** button | Leave review and return to the saved playhead, paused. |
+
+The player prepares up to four seconds or 240 frames per cut, whichever is
+shorter. It uses proxy pictures and the timeline mix on one audio device
+clock. Both cuts need the same frame rate. Matching uses timeline positions,
+so moving a shot or trimming a pause changes what you see and hear at the
+same timecode. Past the shorter cut’s end, its monitor goes blank and its
+audio falls silent. Use the full-resolution monitor for finishing decisions.
+
 ## Next steps for the same cut
 
-- Loop the original and proposed cuts in the native player with a shared
-  time reference. Preserve the playhead when leaving review.
 - Trace audible ranges and words through nested shots, including trims,
   repeated uses, muted tracks, retiming and independent sound edits.
 - Check the exported file against those ranges and identify any unchecked

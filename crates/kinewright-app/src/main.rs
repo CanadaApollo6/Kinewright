@@ -5,6 +5,7 @@ mod color_qc_ui;
 mod color_scopes_ui;
 mod color_ui;
 mod color_wheel_widget;
+mod comparison;
 mod curve_editor_widget;
 mod director_readiness;
 mod display_text;

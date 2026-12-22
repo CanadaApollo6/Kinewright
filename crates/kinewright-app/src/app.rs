@@ -480,6 +480,7 @@ pub(crate) struct KinewrightApp {
     /// review; an off-UI reply of an older one is discarded.
     pub(crate) cache_inventory_generation: u64,
     pub(crate) branch_review_generation: u64,
+    pub(crate) comparison: Option<crate::comparison::Review>,
     pub(crate) media_cache_clear_pending: Option<kinewright_core::MediaCacheFamily>,
     pub(crate) media_cache_clear_result: Option<kinewright_core::MediaCacheClearResult>,
     pub(crate) texture: Option<egui::TextureHandle>,
@@ -759,6 +760,7 @@ impl KinewrightApp {
             media_workers: Vec::new(),
             cache_inventory_generation: 0,
             branch_review_generation: 0,
+            comparison: None,
             media_cache_clear_pending: None,
             media_cache_clear_result: None,
             texture: None,
@@ -2577,6 +2579,7 @@ impl KinewrightApp {
     }
 
     fn join_native_owners(&mut self) {
+        self.comparison = None;
         // Also covers owner destruction without the GUI's ordinary Quit callback.
         self.finish_recording_on_exit();
         for project in &mut self.projects {
@@ -4544,11 +4547,17 @@ impl eframe::App for KinewrightApp {
         }
         let measured_frame = self.performance.as_ref().map(|_| std::time::Instant::now());
         self.update_window_title(ui.ctx());
+        if ui.input(|input| input.viewport().close_requested()) {
+            self.close_comparison();
+        }
         self.handle_close_request(ui.ctx());
         if self.projects.is_empty() {
             return;
         }
         self.poll_background(ui.ctx());
+        if self.show_comparison(ui) {
+            return;
+        }
         self.take_timeline_step(ui.ctx());
         if self.interchange_dialog.is_none() && !self.import_report_open {
             self.keyboard_shortcuts(ui.ctx());
@@ -7340,6 +7349,7 @@ pub(crate) mod in1_tests {
             media_workers: Vec::new(),
             cache_inventory_generation: 0,
             branch_review_generation: 0,
+            comparison: None,
             media_cache_clear_pending: None,
             media_cache_clear_result: None,
             texture: None,
@@ -12661,6 +12671,7 @@ mod in2b_tests {
             media_workers: Vec::new(),
             cache_inventory_generation: 0,
             branch_review_generation: 0,
+            comparison: None,
             media_cache_clear_pending: None,
             media_cache_clear_result: None,
             texture: None,

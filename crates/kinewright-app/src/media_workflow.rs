@@ -1346,6 +1346,10 @@ impl KinewrightApp {
         }
         if blocked
             && project_index == self.focused_project
+            // This response describes a locator in the manual document.
+            // A Studio selection reads its own retained snapshot, even when
+            // the same asset ID in the manual edit has gone offline.
+            && self.focused().studio.selection.is_none()
             && self.playhead_media_asset_id() == Some(response.asset_id)
         {
             self.clear_preview();

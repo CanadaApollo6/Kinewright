@@ -102,6 +102,11 @@ To compare the timing of a cut before committing it, ask the agent to
 of the source, timeline or prepared edit. Codex receives timed stills and
 a stereo mix. Review depends on the selected model’s media support.
 
+To hear the change yourself before merging an agent branch, choose
+[**Play A/B**](docs/AGENT-EDITING-REVIEW.md#compare-two-cuts-in-the-desktop-editor).
+Press **A** or **B** to switch picture and sound at the same timeline position.
+Studio offers the same player for two retained versions.
+
 Details: [roadmap and development workflows](docs/ROADMAP-AND-WORKFLOWS.md) · [agent harnesses](docs/agent-harnesses.md) · [M36 agent runtime efficiency](docs/M36-AGENT-RUNTIME-EFFICIENCY.md) · [M37 human-acceptable first cut](docs/M37-HUMAN-ACCEPTABLE-FIRST-CUT.md) · [model-first editor](docs/MODEL-FIRST-EDITOR.md) · [M35 product-position snapshot](docs/PRODUCT-POSITION-M35-2026-08.md) · [transcription](docs/TRANSCRIPTION.md)
 
 Programmes: colour ([CC1](docs/CC1-MANAGED-SDR-PRIMARY.md) managed SDR · [CC2](docs/CC2-SCOPES-AND-MATCHING.md) scopes and matching · [CC3](docs/CC3-CURVES-AND-WHEELS.md) curves and wheels · [CC4](docs/CC4-LOOK-MANAGEMENT.md) looks · [CC5](docs/CC5-SECONDARIES.md) secondaries · [CC6](docs/CC6-QC-AND-MANAGED-DELIVERY.md) QC and delivery · [CC7](docs/CC7-WORKFLOW-EVALUATION.md) evaluation · [CC8](docs/CC8-FLEXIBLE-COLOUR-AND-YOUTUBE-HDR.md) HDR, kernel only) · audio ([AU1](docs/AU1-MANUAL-MIX.md)–[AU6](docs/AU6-WORKFLOW-EVALUATION.md)) · motion ([MO0](docs/MO0-MOTION-PROGRAMME.md) programme · [MO1](docs/MO1-KEYFRAMES-TRANSFORM-STILLS.md) keyframes and transform · [MO2](docs/MO2-BLEND-ADJUSTMENT-TRANSITIONS-SOLIDS.md) blend, adjustment, transitions, solids) · investigator ([IN1](docs/IN1-INCIDENTS-AND-THE-COLOUR-CASE.md) incidents · [IN2](docs/IN2-INVESTIGATOR-SESSIONS.md) investigator sessions · [IN2 Part B](docs/IN2B-INCIDENT-PERSISTENCE.md) persistence) · agent workbench ([AW0](docs/AW0-AGENT-WORKBENCH.md) programme · [AW1](docs/AW1-HEADLESS-KINEWRIGHT.md) headless Kinewright) · performance ([PF1](docs/PF1-PLAYBACK-PERFORMANCE.md) playback, qualified closure) · Studio orchestration ([JA-1](docs/JA1-STUDIO-ORCHESTRATION.md) Linux host, review, sealing) · media security ([MS1](docs/MS1-MINIMAL-FFMPEG.md) minimal FFmpeg · [MS2](docs/MS2-MEDIA-SANDBOX.md) sandboxed probing).

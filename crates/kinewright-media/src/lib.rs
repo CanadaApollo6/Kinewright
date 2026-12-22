@@ -233,7 +233,7 @@ pub use derived::{
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use engine::{AgentLaneHold, PreviewDecodeHold};
-pub use engine::{FfmpegMediaEngine, SessionMedia};
+pub use engine::{ComparisonPlayer, ComparisonSide, FfmpegMediaEngine, SessionMedia};
 pub use export::{
     NORMALIZATION_MAXIMUM_GAIN_HUNDREDTHS, NORMALIZATION_MINIMUM_GAIN_HUNDREDTHS, OwnedExport,
     OwnedExportCleanup, OwnedExportCommitGate, OwnedExportError, OwnedExportReceipt,

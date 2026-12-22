@@ -437,6 +437,9 @@ impl Control {
     }
 }
 
+mod comparison;
+pub use comparison::{ComparisonPlayer, ComparisonSide};
+
 /// Media ports bound to one originating session's authority.
 ///
 /// The legacy port cannot be constructed without source authority.

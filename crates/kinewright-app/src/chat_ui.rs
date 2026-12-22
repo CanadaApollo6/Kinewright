@@ -381,6 +381,7 @@ pub(crate) struct BranchReview {
 }
 
 enum BranchReviewAction {
+    Compare,
     Review(Arc<Document>),
     Merge,
     CherryPick,
@@ -1986,7 +1987,7 @@ impl KinewrightApp {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn branch_review_panel(
+    pub(crate) fn branch_review_panel(
         &mut self,
         ui: &mut egui::Ui,
         project_index: usize,
@@ -2113,6 +2114,12 @@ impl KinewrightApp {
                         });
                 }
                 ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(
+                        !running && !comparison.operations.is_empty(),
+                        egui::Button::new("Play A/B"),
+                    ).on_hover_text("Loop the live edit and this branch around the main playhead before merging").clicked() {
+                        action = Some(BranchReviewAction::Compare);
+                    }
                     if ui
                         .add_enabled(
                             !running && comparison.document.duration > TimeCode::ZERO,
@@ -2176,6 +2183,9 @@ impl KinewrightApp {
         ui.add_space(space::ONE);
 
         match action {
+            Some(BranchReviewAction::Compare) => {
+                self.compare_branch(ui.ctx(), thread_index, &comparison);
+            }
             Some(BranchReviewAction::Review(document)) => {
                 self.review_agent_branch(ui.ctx(), project_index, thread_index, document);
             }
