@@ -4,16 +4,15 @@
 
 # Kinewright
 
-**An open-source agentic video editor.** Native on Windows and Linux. Your footage, your subscriptions, your timeline.
+**An open-source agentic video editor.** Native on Linux. Your footage, your subscriptions, your timeline.
 
 [![CI](https://github.com/CanadaApollo6/Kinewright/actions/workflows/ci.yml/badge.svg)](https://github.com/CanadaApollo6/Kinewright/actions/workflows/ci.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
-[![Windows](https://img.shields.io/badge/Windows-native-0078D4?logo=windows&logoColor=white)](docs/BUILDING.md)
 [![Linux](https://img.shields.io/badge/Linux-native-FCC624?logo=linux&logoColor=black)](docs/BUILDING.md)
 
-Kinewright is a **native desktop** video editor written in Rust — the same fast binary on **Windows and Linux**, not a web wrapper, Electron shell, or VM. At its core it is an **agentic harness for video editing**. Type "cut the first three seconds and tighten the pauses" into the chat panel, and the agent CLI you already pay for — Claude Code, Codex, Cursor, Muse, OpenCode, Qwen, Kimi, Kiro, Devin, or Copilot — makes the edits on your timeline, using the exact same operations you'd use by hand. Every agent edit lands on the same undo stack as yours: **Ctrl+Z reverses the robot.**
+Kinewright is a **native desktop** video editor for Linux, written in Rust, not a web wrapper, Electron shell, or VM. At its core it is an **agentic harness for video editing**. Type "cut the first three seconds and tighten the pauses" into the chat panel, and the agent CLI you already pay for — Claude Code, Codex, Cursor, Muse, OpenCode, Qwen, Kimi, Kiro, Devin, or Copilot — makes the edits on your timeline, using the exact same operations you'd use by hand. Every agent edit lands on the same undo stack as yours: **Ctrl+Z reverses the robot.**
 
-> Early development. The editor works end to end (import, cut, grade, mix, composite, animate, export, agent editing, transcript editing), with rough edges remaining. The product goal is an open-source, agent-native editor that handles full cuts for non-editors while keeping Premiere-class timeline control underneath. Preview playback now runs near 30 fps on lavapipe and passes RTX 3090 playback targets on typical 1080p, explainer, reel, and talk timelines (one talk-hold bug remains tracked in [PF1](docs/PF1-PLAYBACK-PERFORMANCE.md)). Manual editing and single-session agent editing run on Windows and Linux; the multi-agent Studio orchestration and sealed review flow ([JA-1](docs/JA1-STUDIO-ORCHESTRATION.md)) is currently Linux-only while Windows Studio parity waits for its own pass.
+> Early development. The editor works end to end (import, cut, grade, mix, composite, animate, export, agent editing, transcript editing), with rough edges remaining. The product goal is an open-source, agent-native editor that handles full cuts for non-editors while keeping Premiere-class timeline control underneath. Preview playback now runs near 30 fps on lavapipe and passes RTX 3090 playback targets on typical 1080p, explainer, reel, and talk timelines (one talk-hold bug remains tracked in [PF1](docs/PF1-PLAYBACK-PERFORMANCE.md)). Kinewright runs on Linux only.
 
 <p align="center">
   <img src="docs/assets/kinewright-editor.png" width="960" alt="Kinewright with an Iceland landscape cut on the timeline, program monitor, and agent chat">
@@ -23,7 +22,7 @@ Kinewright is a **native desktop** video editor written in Rust — the same fas
 
 ## What makes it different
 
-- **Native on Windows and Linux.** One Rust desktop app on both platforms — `eframe` / `wgpu` / FFmpeg, not a browser tab. Same editor, same agent harness, same undo stack.
+- **Native on Linux.** One Rust desktop app — `eframe` / `wgpu` / FFmpeg, not a browser tab. Windows is no longer supported or tested.
 - **Not a video generator.** Models never create footage here. They edit footage *you shot*. The source of truth is your media plus an inspectable edit log — never model output.
 - **Bring your own subscription.** Kinewright drives the agent CLIs already installed on your machine (Claude Code, Codex CLI, Cursor Agent, Muse, OpenCode, Qwen Code, Kimi, Kiro, Devin, or Copilot). No API keys to paste, no account, no server, no markup. The CLI handles auth; Kinewright never sees a credential.
 - **Human/agent parity by construction.** Every Kinewright mutation — human or agent — is an `Operation` flowing through one core actor. The agent's editing tools are *generated from the operation set*, so it receives the same validated, undoable editing vocabulary as the GUI.
@@ -56,7 +55,7 @@ Kinewright is a **native desktop** video editor written in Rust — the same fas
 
 **Requirements**
 
-- **Windows** 10/11, 64-bit, or **Linux** x86_64 (glibc 2.28+) — native desktop apps on both, with bundled FFmpeg
+- **Linux** x86_64 (glibc 2.28+), with bundled FFmpeg
 - At least one agent CLI installed and authenticated, if you want agent editing:
   - [Claude Code](https://docs.anthropic.com/en/docs/claude-code/getting-started) (any Claude subscription)
   - [Codex CLI](https://developers.openai.com/codex/cli) 0.147.0+ (ChatGPT subscription)
@@ -72,21 +71,11 @@ Kinewright is a **native desktop** video editor written in Rust — the same fas
 
 **Install**
 
-There is no published release yet, so build from source (below). When releases are cut, each one publishes a native Windows installer and a native Linux x64 tarball on [Releases](https://github.com/CanadaApollo6/Kinewright/releases) — see [docs/RELEASING.md](docs/RELEASING.md). Manual editing works with no setup; the chat panel lights up automatically when it detects an agent CLI.
+There is no published release yet, so build from source (below). When releases are cut, each one publishes a native Linux x64 tarball on [Releases](https://github.com/CanadaApollo6/Kinewright/releases) — see [docs/RELEASING.md](docs/RELEASING.md). Manual editing works with no setup; the chat panel lights up automatically when it detects an agent CLI.
 
 **Build from source**
 
 See [docs/BUILDING.md](docs/BUILDING.md) for the full walkthrough.
-
-Windows:
-
-```powershell
-git clone https://github.com/CanadaApollo6/Kinewright.git
-cd Kinewright
-.\scripts\setup-ffmpeg.ps1     # provisions a pinned FFmpeg + build tools locally
-cargo build --workspace
-cargo run -p kinewright-app
-```
 
 Linux:
 
@@ -108,6 +97,20 @@ Kinewright runs a local MCP (Model Context Protocol) server inside the app and s
 
 Claude Code and Codex sessions run with their built-in shell/file/web tools disabled or sandboxed away. Copilot gets Kinewright as its only MCP server, but its own shell and file tools stay available and run auto-approved, because Copilot cannot ask headlessly - the weakest boundary of the ten, and the settings panel says so. Cursor, Muse, OpenCode, Qwen, Kimi, Kiro, and Devin receive only the per-project Kinewright MCP endpoint and start in an empty scratch directory, but their agent servers may still expose vendor-owned tools; the settings panel states this weaker boundary explicitly. Destructive Kinewright operations pause for your approval in the chat panel. Costs are surfaced when the harness reports them, and turns are capped per session.
 
+To compare the timing of a cut before committing it, ask the agent to
+[audition a short range](docs/AGENT-EDITING-REVIEW.md#audition-a-range)
+of the source, timeline or prepared edit. Codex receives timed stills and
+a stereo mix. Review depends on the selected model’s media support.
+
+To hear the change yourself before merging an agent branch, choose
+[**Play A/B**](docs/AGENT-EDITING-REVIEW.md#compare-two-cuts-in-the-desktop-editor).
+Press **A** or **B** to switch picture and sound at the same timeline position.
+Studio offers the same player for two retained versions. Both panels prepare the
+first section in the background while paused. You can press Play during
+preparation or wait for **A/B ready**. **Continuous** plays through the
+edit as Kinewright prepares each upcoming section. Choose **Loop** to
+repeat the visible section while comparing a particular change.
+
 Details: [roadmap and development workflows](docs/ROADMAP-AND-WORKFLOWS.md) · [agent harnesses](docs/agent-harnesses.md) · [M36 agent runtime efficiency](docs/M36-AGENT-RUNTIME-EFFICIENCY.md) · [M37 human-acceptable first cut](docs/M37-HUMAN-ACCEPTABLE-FIRST-CUT.md) · [model-first editor](docs/MODEL-FIRST-EDITOR.md) · [M35 product-position snapshot](docs/PRODUCT-POSITION-M35-2026-08.md) · [transcription](docs/TRANSCRIPTION.md)
 
 Programmes: colour ([CC1](docs/CC1-MANAGED-SDR-PRIMARY.md) managed SDR · [CC2](docs/CC2-SCOPES-AND-MATCHING.md) scopes and matching · [CC3](docs/CC3-CURVES-AND-WHEELS.md) curves and wheels · [CC4](docs/CC4-LOOK-MANAGEMENT.md) looks · [CC5](docs/CC5-SECONDARIES.md) secondaries · [CC6](docs/CC6-QC-AND-MANAGED-DELIVERY.md) QC and delivery · [CC7](docs/CC7-WORKFLOW-EVALUATION.md) evaluation · [CC8](docs/CC8-FLEXIBLE-COLOUR-AND-YOUTUBE-HDR.md) HDR, kernel only) · audio ([AU1](docs/AU1-MANUAL-MIX.md)–[AU6](docs/AU6-WORKFLOW-EVALUATION.md)) · motion ([MO0](docs/MO0-MOTION-PROGRAMME.md) programme · [MO1](docs/MO1-KEYFRAMES-TRANSFORM-STILLS.md) keyframes and transform · [MO2](docs/MO2-BLEND-ADJUSTMENT-TRANSITIONS-SOLIDS.md) blend, adjustment, transitions, solids) · investigator ([IN1](docs/IN1-INCIDENTS-AND-THE-COLOUR-CASE.md) incidents · [IN2](docs/IN2-INVESTIGATOR-SESSIONS.md) investigator sessions · [IN2 Part B](docs/IN2B-INCIDENT-PERSISTENCE.md) persistence) · agent workbench ([AW0](docs/AW0-AGENT-WORKBENCH.md) programme · [AW1](docs/AW1-HEADLESS-KINEWRIGHT.md) headless Kinewright) · performance ([PF1](docs/PF1-PLAYBACK-PERFORMANCE.md) playback, qualified closure) · Studio orchestration ([JA-1](docs/JA1-STUDIO-ORCHESTRATION.md) Linux host, review, sealing) · media security ([MS1](docs/MS1-MINIMAL-FFMPEG.md) minimal FFmpeg · [MS2](docs/MS2-MEDIA-SANDBOX.md) sandboxed probing).
@@ -124,7 +127,7 @@ Core and editing
   kinewright-media            FFmpeg decode/encode, wgpu compositor, audio, Cohere Transcribe 2 and NeMo-Speech recognition
   kinewright-project          shared project IO, durable bundles, locking, sidecars, recovery
   kinewright-agent            MCP server, tool generation, CLI drivers, Studio writer host
-  kinewright-app              native egui desktop app (Windows and Linux; Studio orchestration Linux-only)
+  kinewright-app              native egui desktop app (Linux)
 
 Sandboxed media probing and process isolation (MS2)
   kinewright-media-client     probe queue, deadlines, and admission control

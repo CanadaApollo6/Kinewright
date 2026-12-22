@@ -395,6 +395,7 @@ checks (`operation.rs:5144`), by construction:
 - source ranges lie inside the asset (§8.2), source ends are derived (§4.2), and speeds lie in
   10..=1000;
 - video parts sit on video tracks and audio parts on audio tracks, with stills as freezes;
+- video parts of media are `picture_only`, so even after relinking, only audio parts play sound;
 - transitions and fade sums fit the derived length, gain keys lie inside the clip, and gain lies
   in −600..=120;
 - titles are ≤ 512 characters and on video tracks;

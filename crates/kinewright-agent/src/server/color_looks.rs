@@ -5,8 +5,8 @@ use super::{
     ClipId, ColorContextArgs, ColorNodeKind, ColorNodePlan, ColorNodePlanError, ColorProofError,
     ColorQcArgs, ColorSourceError, Command, ContentBlock, ConvertLegacyLookArgs, Document, Effect,
     Event, ImportLutAssetArgs, KinewrightMcp, LegacyLookConversion, LookAssetContext,
-    LookComparison, LutAsset, MATTE_INVERT_PARAMETER, MatteComparison, McpError, Operation,
-    ParamValue, PathBuf, PlanShotMatchArgs, PrimaryCorrectionPlanArgs, PrimaryPlanError,
+    LookComparison, LutAsset, MAIN_TIMELINE, MATTE_INVERT_PARAMETER, MatteComparison, McpError,
+    Operation, ParamValue, PathBuf, PlanShotMatchArgs, PrimaryCorrectionPlanArgs, PrimaryPlanError,
     RenderColorProofArgs, STORYBOARD_GUTTER, ScopeError, TimeCode, TimelineRevision,
     VideoScopesArgs, VideoScopesV2Args, active_layer_source_classification, analyze_color_shot,
     apply_batch, color_context_value_with_assumptions, color_context_value_with_options,
@@ -462,12 +462,18 @@ impl KinewrightMcp {
                     if let Some(asset) = register {
                         operations.push(Operation::AddLutAsset { asset });
                     }
-                    operations.push(Operation::ConvertLegacyLook {
-                        clip: args.clip_id,
-                        effect: args.effect_id,
-                        lut_asset,
-                        mix_basis_points,
-                    });
+                    let shot = document
+                        .timeline_of_clip(args.clip_id)
+                        .unwrap_or(MAIN_TIMELINE);
+                    operations.push(
+                        Operation::ConvertLegacyLook {
+                            clip: args.clip_id,
+                            effect: args.effect_id,
+                            lut_asset,
+                            mix_basis_points,
+                        }
+                        .inside(shot),
+                    );
                     let summary = serde_json::json!({
                         "source": "imported",
                         "source_path": path,
@@ -904,7 +910,7 @@ impl KinewrightMcp {
         let mut unsupported_layer_warnings = Vec::new();
         let mut blocking_layer_source: Option<(ClipId, AssetId, ColorSourceError)> = None;
         let mut selected_clip_is_rendered = false;
-        for layer in active_visual_layers {
+        for (inside, layer) in with_shot_layers(active_visual_layers) {
             let (track_id, clip_id, asset_id) = match &layer {
                 kinewright_media::TimelineVisualLayer::Video(layer) => (
                     layer.source.track,
@@ -918,6 +924,9 @@ impl KinewrightMcp {
                     (layer.track, layer.clip, None)
                 }
                 kinewright_media::TimelineVisualLayer::Adjustment(layer) => {
+                    (layer.track, layer.clip, None)
+                }
+                kinewright_media::TimelineVisualLayer::Composite(layer) => {
                     (layer.track, layer.clip, None)
                 }
             };
@@ -940,16 +949,21 @@ impl KinewrightMcp {
                     // and the stack the render runs.
                     let content = match &timeline_clip.content {
                         ClipContent::Solid(_) => "solid",
+                        ClipContent::Composite(_) => "composite",
                         _ => "adjustment",
                     };
-                    active_rendered_layers.push(serde_json::json!({
-                        "track_id": track_id.0,
-                        "clip_id": clip_id.0,
-                        "content": content,
-                        "effects": proof_effect_manifest(layer.effects()),
-                        "color_nodes": proof_color_node_manifest(layer.effects(), &looks),
-                        "legacy_stage_warnings": legacy_stage_warnings(timeline_clip),
-                    }));
+                    active_rendered_layers.push(placed_layer(
+                        inside,
+                        &layer,
+                        serde_json::json!({
+                            "track_id": track_id.0,
+                            "clip_id": clip_id.0,
+                            "content": content,
+                            "effects": proof_effect_manifest(layer.effects()),
+                            "color_nodes": proof_color_node_manifest(layer.effects(), &looks),
+                            "legacy_stage_warnings": legacy_stage_warnings(timeline_clip),
+                        }),
+                    ));
                     unsupported_layer_warnings.extend(Self::layer_compatibility_warnings(
                         track_id,
                         timeline_clip,
@@ -973,20 +987,24 @@ impl KinewrightMcp {
                         ),
                     }));
                 }
-                active_rendered_layers.push(serde_json::json!({
-                    "track_id": track_id.0,
-                    "clip_id": clip_id.0,
-                    "content": "title",
-                    "title": title_layer.title,
-                    "effects": proof_effect_manifest(&title_layer.effects),
-                    "color_nodes": proof_color_node_manifest(&title_layer.effects, &looks),
-                    "transition": {
-                        "alpha": title_layer.transition.alpha,
-                        "fade_mix": title_layer.transition.fade_mix,
-                        "fade_white": title_layer.transition.fade_white,
-                    },
-                    "legacy_stage_warnings": legacy_stage_warnings(timeline_clip),
-                }));
+                active_rendered_layers.push(placed_layer(
+                    inside,
+                    &layer,
+                    serde_json::json!({
+                        "track_id": track_id.0,
+                        "clip_id": clip_id.0,
+                        "content": "title",
+                        "title": title_layer.title,
+                        "effects": proof_effect_manifest(&title_layer.effects),
+                        "color_nodes": proof_color_node_manifest(&title_layer.effects, &looks),
+                        "transition": {
+                            "alpha": title_layer.transition.alpha,
+                            "fade_mix": title_layer.transition.fade_mix,
+                            "fade_white": title_layer.transition.fade_white,
+                        },
+                        "legacy_stage_warnings": legacy_stage_warnings(timeline_clip),
+                    }),
+                ));
                 unsupported_layer_warnings.extend(Self::layer_compatibility_warnings(
                     track_id,
                     timeline_clip,
@@ -1031,7 +1049,10 @@ impl KinewrightMcp {
             let content = match &timeline_clip.content {
                 ClipContent::Media => "media",
                 ClipContent::Freeze(_) => "freeze",
-                ClipContent::Title(_) | ClipContent::Adjustment | ClipContent::Solid(_) => {
+                ClipContent::Title(_)
+                | ClipContent::Adjustment
+                | ClipContent::Solid(_)
+                | ClipContent::Composite(_) => {
                     return Ok(color_proof_error_result(ColorProofError::RenderFailed {
                         stage: "visual_layer_resolution",
                         message: format!(
@@ -1052,7 +1073,7 @@ impl KinewrightMcp {
                 timeline_clip,
                 Some(timeline_asset.id),
             ));
-            active_rendered_layers.push(serde_json::json!({
+            active_rendered_layers.push(placed_layer(inside, &layer, serde_json::json!({
                 "track_id": track_id.0,
                 "clip_id": clip_id.0,
                 "content": content,
@@ -1076,7 +1097,7 @@ impl KinewrightMcp {
                     "fade_white": video_layer.transition.fade_white,
                 },
                 "legacy_stage_warnings": legacy_stage_warnings(timeline_clip),
-            }));
+            })));
             active_rendered_sources.push((track_id, timeline_clip, timeline_asset, availability));
         }
         if let Some((clip, asset, error)) = blocking_layer_source {
@@ -1431,6 +1452,7 @@ impl KinewrightMcp {
                         ClipContent::Title(_) => "title",
                         ClipContent::Adjustment => "adjustment",
                         ClipContent::Solid(_) => "solid",
+                        ClipContent::Composite(_) => "composite",
                     },
                     "asset_id": active_asset.id.0,
                     "source": {
@@ -1852,6 +1874,52 @@ pub(super) fn proof_color_node_manifest(
     looks: &LookAssetContext,
 ) -> Vec<serde_json::Value> {
     color_node_manifest(effects, looks)
+}
+
+/// Every layer of the picture in drawing order, each with the composite-shot
+/// clip it sits inside. A shot comes first, then its own layers, so the footage
+/// a shot shows is classified and reported like any other.
+fn with_shot_layers(
+    layers: Vec<kinewright_media::TimelineVisualLayer>,
+) -> Vec<(Option<ClipId>, kinewright_media::TimelineVisualLayer)> {
+    fn visit(
+        inside: Option<ClipId>,
+        layers: Vec<kinewright_media::TimelineVisualLayer>,
+        all: &mut Vec<(Option<ClipId>, kinewright_media::TimelineVisualLayer)>,
+    ) {
+        for mut layer in layers {
+            let nested = match &mut layer {
+                kinewright_media::TimelineVisualLayer::Composite(shot) => {
+                    Some((shot.clip, std::mem::take(&mut shot.layers)))
+                }
+                _ => None,
+            };
+            all.push((inside, layer));
+            if let Some((clip, layers)) = nested {
+                visit(Some(clip), layers, all);
+            }
+        }
+    }
+    let mut all = Vec::new();
+    visit(None, layers, &mut all);
+    all
+}
+
+/// Add which shot a proof layer shows, and which one it is drawn inside.
+/// Layers of a project without shots keep their existing shape.
+fn placed_layer(
+    inside: Option<ClipId>,
+    layer: &kinewright_media::TimelineVisualLayer,
+    mut entry: serde_json::Value,
+) -> serde_json::Value {
+    if let Some(clip) = inside {
+        entry["inside_clip_id"] = serde_json::json!(clip.0);
+    }
+    if let kinewright_media::TimelineVisualLayer::Composite(shot) = layer {
+        entry["composite_id"] = serde_json::json!(shot.composite.0);
+        entry["composite_frame"] = serde_json::json!(shot.at.0);
+    }
+    entry
 }
 
 #[allow(clippy::needless_pass_by_value)]

@@ -114,6 +114,7 @@ pub(crate) enum Tab {
 pub(crate) struct Still {
     pub(crate) cell: DisplayCell,
     image: StillImage,
+    owner: Arc<FrozenContext>,
     _charge: kinewright_media::owned_io::LifetimeGuard,
 }
 enum StillImage {
@@ -596,7 +597,7 @@ impl KinewrightApp {
     }
     pub(crate) fn update_owned_playback(
         &mut self,
-        doc: Arc<Document>,
+        doc: &Arc<Document>,
         change: kinewright_core::LiveAudioChange,
         position: TimeCode,
     ) -> bool {
@@ -608,10 +609,16 @@ impl KinewrightApp {
             .studio
             .manual_inputs
             .as_ref()
-            .and_then(|inputs| inputs.with_document(Arc::clone(&doc)).ok())
+            .and_then(|inputs| inputs.with_document(Arc::clone(doc)).ok())
             .map(Arc::new);
-        if let Some(inputs) = retarget {
+        // The bound inputs hold the whole project; the engine gets the timeline
+        // on screen.
+        let shown = retarget.and_then(|inputs| {
             self.focused_mut().studio.manual_inputs = Some(Arc::clone(&inputs));
+            self.focused().certified_view(inputs)
+        });
+        if let Some(inputs) = shown {
+            let doc = Arc::clone(self.focused().view());
             if change == kinewright_core::LiveAudioChange::None {
                 let stamp = self.lut_publisher.set_certified_document(inputs);
                 self.presenter.set_context(stamp.epoch, None);
@@ -635,7 +642,7 @@ impl KinewrightApp {
             .studio
             .selection
             .as_ref()
-            .map_or(&self.focused().document, |context| &context.document)
+            .map_or_else(|| &**self.focused().view(), |context| &context.document)
     }
     pub(crate) fn program_position(&self) -> TimeCode {
         if self.focused().studio.selection.is_some() {
@@ -651,7 +658,7 @@ impl KinewrightApp {
             self.focused_mut().position = position;
         }
     }
-    fn studio_version_label(selection: Option<&Arc<FrozenContext>>) -> String {
+    pub(crate) fn studio_version_label(selection: Option<&Arc<FrozenContext>>) -> String {
         match selection {
             Some(context) if context.snapshot.descriptor.number > 0 => {
                 kinewright_project::studio_records::version_label(
@@ -667,6 +674,8 @@ impl KinewrightApp {
         &mut self,
         context: Arc<FrozenContext>,
     ) -> Result<(), String> {
+        // A version is a whole programme.
+        self.leave_shots();
         let same_version = self
             .focused()
             .studio
@@ -899,7 +908,9 @@ impl KinewrightApp {
         {
             self.focused_mut().studio.manual_failure = None;
             self.focused_mut().studio.manual_inputs = Some(Arc::clone(&inputs));
-            if self.focused().studio.selection.is_none() {
+            if self.focused().studio.selection.is_none()
+                && let Some(inputs) = self.focused().certified_view(inputs)
+            {
                 let stamp = self.lut_publisher.set_certified_document(inputs);
                 self.presenter.set_context(stamp.epoch, None);
                 self.playback.seek(self.focused().position);
@@ -1009,7 +1020,7 @@ impl KinewrightApp {
             });
         let mut open = self.focused().studio.compare_open;
         if open {
-            egui::Window::new("A/B · paused versions")
+            egui::Window::new("Compare versions")
                 .open(&mut open)
                 .default_width(720.0)
                 .show(ui.ctx(), |ui| self.studio_compare(ui));
@@ -1260,6 +1271,7 @@ impl KinewrightApp {
             .manual_inputs
             .clone()
             .filter(|inputs| inputs.document() == &*self.focused().document)
+            .and_then(|inputs| self.focused().certified_view(inputs))
         {
             let stamp = self.lut_publisher.set_certified_document(inputs);
             self.presenter.set_context(stamp.epoch, None);
@@ -1271,7 +1283,7 @@ impl KinewrightApp {
             )));
         } else {
             self.playback
-                .set_document(Arc::clone(&self.focused().document));
+                .set_document(Arc::clone(self.focused().view()));
             self.presenter
                 .set_context(self.playback.stamp().epoch, None);
             self.playback.request_frame(self.focused().position);
@@ -1556,7 +1568,7 @@ impl KinewrightApp {
                 ui,
                 Icon::ChevronDown,
                 "A/B",
-                "Keep stills and compare A/B",
+                "Keep two versions for synchronized A/B playback",
                 26.0,
                 Round::Quiet,
                 true,
@@ -1978,7 +1990,7 @@ impl KinewrightApp {
         clippy::cast_precision_loss,
         reason = "dimensions come from admitted bounded integer image rasters"
     )]
-    fn capture_studio_still(&mut self, slot: usize, ctx: &egui::Context) {
+    pub(crate) fn capture_studio_still(&mut self, slot: usize, ctx: &egui::Context) {
         let Some(cell) = self
             .presenter
             .bound()
@@ -2040,14 +2052,16 @@ impl KinewrightApp {
                 egui::TextureOptions::LINEAR,
             ))
         };
+        let owner = Arc::clone(context);
         self.focused_mut().studio.stills[slot] = Some(Still {
+            owner,
             cell,
             image,
             _charge: charge,
         });
         self.focused_mut().studio.compare_diff = None;
     }
-    fn studio_compare(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn studio_compare(&mut self, ui: &mut egui::Ui) {
         ui.columns(2, |columns| {
             for (slot, column) in columns.iter_mut().enumerate() {
                 column.label(if slot == 0 {
@@ -2068,7 +2082,7 @@ impl KinewrightApp {
                 }
             }
         });
-        ui.small("Separate timecodes · no verified unique source moment alignment");
+        ui.small("Stills retain their own timecodes. Playback compares the same programme frames.");
         let pair = if let [Some(a), Some(b)] = &self.focused().studio.stills
             && let (Some(a), Some(b)) = (&a.cell.context, &b.cell.context)
         {
@@ -2077,6 +2091,11 @@ impl KinewrightApp {
             None
         };
         if let Some((a_ctx, b_ctx)) = pair {
+            if let [Some(a), Some(b)] = &self.focused().studio.stills {
+                let at = b.cell.at;
+                let owners = [Arc::clone(&a.owner), Arc::clone(&b.owner)];
+                self.compare_versions(ui, [Arc::clone(&a_ctx), Arc::clone(&b_ctx)], owners, at);
+            }
             self.studio_compare_diff(ui, &a_ctx, &b_ctx);
         }
     }
@@ -2409,6 +2428,10 @@ fn clip_label(document: &Document, clip: &kinewright_core::Clip) -> String {
         kinewright_core::ClipContent::Freeze(_) => "Freeze frame".to_owned(),
         kinewright_core::ClipContent::Solid(_) => "Colour".to_owned(),
         kinewright_core::ClipContent::Adjustment => "Adjustment".to_owned(),
+        kinewright_core::ClipContent::Composite(shot) => document
+            .composite_name(*shot)
+            .unwrap_or("Composite shot")
+            .to_owned(),
         #[allow(unreachable_patterns, reason = "future clip kinds read as plain clips")]
         _ => "Clip".to_owned(),
     }

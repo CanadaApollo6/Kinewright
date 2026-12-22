@@ -52,7 +52,7 @@ impl KinewrightApp {
         let words = match self
             .focused()
             .analysis()
-            .timeline_transcript(&self.focused().document, None)
+            .timeline_transcript(self.focused().view(), None)
         {
             Ok(words) => dedup_linked_timeline_words(words),
             Err(error) => {
@@ -66,11 +66,11 @@ impl KinewrightApp {
                 return;
             }
         };
-        match selected_transcript_word_cut_operations(&self.focused().document, &words, selection) {
+        match selected_transcript_word_cut_operations(self.focused().view(), &words, selection) {
             Ok(operations) if operations.is_empty() => {
                 // Appendix B row 126.
                 let subject =
-                    selected_transcript_cut_subject(&self.focused().document, &words, selection);
+                    selected_transcript_cut_subject(self.focused().view(), &words, selection);
                 self.note_label(
                     LabelIncident::TranscriptEdit,
                     subject,
@@ -81,7 +81,7 @@ impl KinewrightApp {
             Err(error) => {
                 // Appendix B row 127.
                 let subject =
-                    selected_transcript_cut_subject(&self.focused().document, &words, selection);
+                    selected_transcript_cut_subject(self.focused().view(), &words, selection);
                 self.note_label(LabelIncident::TranscriptEdit, subject, error);
             }
         }
@@ -105,7 +105,7 @@ impl KinewrightApp {
         let words = match self
             .focused()
             .analysis()
-            .timeline_transcript(&self.focused().document, None)
+            .timeline_transcript(self.focused().view(), None)
         {
             Ok(words) => dedup_linked_timeline_words(words),
             Err(error) => {
@@ -138,11 +138,11 @@ impl KinewrightApp {
             return;
         }
         let cuts =
-            transcript_cut_ranges_for_indices(&self.focused().document, &words, &selected_indices);
+            transcript_cut_ranges_for_indices(self.focused().view(), &words, &selected_indices);
         // Appendix B rows 130-131: the plan names its clips, so the incident
         // is stated against the first of them.
         let subject = transcript_cut_subject(&cuts);
-        match transcript_word_cut_operations(&self.focused().document, &cuts) {
+        match transcript_word_cut_operations(self.focused().view(), &cuts) {
             Ok(operations) if operations.is_empty() => {
                 self.note_label(
                     LabelIncident::TranscriptEdit,
@@ -449,6 +449,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -476,6 +477,8 @@ mod tests {
         Document {
             investigator: None,
             imported_from: Vec::new(),
+            composites: Vec::new(),
+            opened: None,
             catalog: kinewright_core::MediaCatalog::default(),
             audio_mix: kinewright_core::AudioMix::default(),
             color_context: kinewright_core::ColorContext::default(),

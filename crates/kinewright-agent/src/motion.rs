@@ -392,9 +392,7 @@ pub(crate) fn motion_response(plan: &MotionPlan, operations: Value) -> MotionPro
 /// colour planners' rule, so a planned id can never collide.
 fn next_effect_id(document: &Document) -> Option<EffectId> {
     document
-        .tracks
-        .iter()
-        .flat_map(|track| track.clips.iter())
+        .every_clip()
         .flat_map(|clip| clip.effects.iter())
         .map(|effect| effect.id.0)
         .max()
@@ -650,6 +648,8 @@ mod tests {
         Document {
             investigator: None,
             imported_from: Vec::new(),
+            composites: Vec::new(),
+            opened: None,
             catalog: MediaCatalog::default(),
             audio_mix: AudioMix::default(),
             tracks: vec![Track {
@@ -670,6 +670,7 @@ mod tests {
                     effects,
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,

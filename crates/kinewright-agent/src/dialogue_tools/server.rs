@@ -141,7 +141,7 @@ fn retimed_transcript_clips(
                 && clip.timeline_start < range.end
                 && dialogue::clip_end(doc, clip).is_ok_and(|end| end > range.start)
                 && doc.track_audible(track.id)
-                && clip.content.is_media()
+                && doc.clip_plays_media(clip)
                 && clip.speed_percent != 100
             {
                 unavailable.push(

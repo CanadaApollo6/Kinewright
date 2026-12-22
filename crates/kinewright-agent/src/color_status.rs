@@ -15,10 +15,10 @@ use kinewright_core::{
     ColorWheelsParams, ColorWhitePoint, CurvePoints, Document, Effect, EffectCompatibilityStage,
     EffectId, LUT_ASSET_ID_PARAMETER, LUT_INPUT_ENCODING_PARAMETER, LUT_MIX_BASIS_POINTS_MAX,
     LUT_MIX_PARAMETER, LUT_NODE_LIMIT_PER_LAYER, LutAsset, LutAssetId, LutAssetSource,
-    LutAvailabilityKind, LutAvailabilityStatus, LutNodeParams, MANAGED_COLOR_NODE_NAMES,
-    MATTE_MIX_BASIS_POINTS_MAX, MATTE_WINDOW_LIMIT, MatteParams, MatteWindowParams,
-    MediaAvailabilityStatus, MediaError, MediaKind, Operation, ParamValue, ResolvedCurves,
-    TimeCode, TimelineRevision, TrackKind, apply_batch, classify_color_node,
+    LutAvailabilityKind, LutAvailabilityStatus, LutNodeParams, MAIN_TIMELINE,
+    MANAGED_COLOR_NODE_NAMES, MATTE_MIX_BASIS_POINTS_MAX, MATTE_WINDOW_LIMIT, MatteParams,
+    MatteWindowParams, MediaAvailabilityStatus, MediaError, MediaKind, Operation, ParamValue,
+    ResolvedCurves, TimeCode, TimelineRevision, TrackKind, apply_batch, classify_color_node,
     classify_source_with_assumption, effect_compatibility_stage, effect_descriptor, lut_node_count,
     lut_node_may_be_active, managed_color_node_count,
 };
@@ -1139,16 +1139,25 @@ pub(crate) fn color_context_value_with_options(
         })
         .collect::<Vec<_>>();
 
+    // Clips inside a composite shot follow, each naming its shot. Their times
+    // and stacking order are the shot's own.
     let clips = document
-        .tracks
-        .iter()
-        .filter(|track| track.kind == TrackKind::Video)
-        .enumerate()
-        .flat_map(|(z_order, track)| {
-            track
-                .clips
+        .timelines()
+        .flat_map(|timeline| {
+            timeline
+                .tracks
                 .iter()
-                .map(move |clip| clip_status(track.id.0, z_order, clip, looks))
+                .filter(|track| track.kind == TrackKind::Video)
+                .enumerate()
+                .flat_map(move |(z_order, track)| {
+                    track.clips.iter().map(move |clip| {
+                        let mut status = clip_status(track.id.0, z_order, clip, looks);
+                        if timeline.id != MAIN_TIMELINE {
+                            status["inside_composite"] = json!(timeline.id.0);
+                        }
+                        status
+                    })
+                })
         })
         .collect::<Vec<_>>();
     let legacy_stage_warnings = legacy_stage_warnings_for_document(document);
@@ -1214,8 +1223,8 @@ pub(crate) fn color_context_value_with_options(
 
 fn referenced_visual_assets(document: &Document) -> BTreeSet<AssetId> {
     document
-        .tracks
-        .iter()
+        .reachable_tracks()
+        .into_iter()
         .filter(|track| track.kind == TrackKind::Video)
         .flat_map(|track| track.clips.iter())
         .filter(|clip| matches!(clip.content, ClipContent::Media | ClipContent::Freeze(_)))
@@ -1241,8 +1250,7 @@ fn referenced_visual_assets(document: &Document) -> BTreeSet<AssetId> {
 #[must_use]
 pub(crate) fn legacy_stage_warnings_for_document(document: &Document) -> Vec<Value> {
     document
-        .tracks
-        .iter()
+        .every_track()
         .filter(|track| track.kind == TrackKind::Video)
         .flat_map(|track| track.clips.iter().flat_map(legacy_stage_warnings))
         .collect()
@@ -1441,6 +1449,7 @@ fn clip_content_name(content: &ClipContent) -> &'static str {
         ClipContent::Freeze(_) => "freeze",
         ClipContent::Adjustment => "adjustment",
         ClipContent::Solid(_) => "solid",
+        ClipContent::Composite(_) => "composite",
     }
 }
 
@@ -1610,9 +1619,7 @@ pub(crate) fn plan_primary_correction(
 /// already carries. `None` means the id space is exhausted.
 fn next_effect_id(document: &Document) -> Option<EffectId> {
     document
-        .tracks
-        .iter()
-        .flat_map(|track| track.clips.iter())
+        .every_clip()
         .flat_map(|clip| clip.effects.iter())
         .map(|effect| effect.id.0)
         .max()
@@ -5275,8 +5282,7 @@ pub(crate) const LEGACY_LOOK_CONVERSION_IMPORT_RECOVERY_ACTION: &str = "Call con
 pub(crate) fn legacy_look_conversions_value(document: &Document) -> Vec<Value> {
     let mut conversions = Vec::new();
     for track in document
-        .tracks
-        .iter()
+        .every_track()
         .filter(|track| track.kind == TrackKind::Video)
     {
         for clip in &track.clips {
@@ -5352,8 +5358,13 @@ pub(crate) fn legacy_look_conversion(
     clip_id: ClipId,
     effect_id: EffectId,
 ) -> Result<LegacyLookConversion, LegacyLookConversionError> {
+    // A legacy look inside a composite shot converts there.
+    let shot = document
+        .timeline_of_clip(clip_id)
+        .ok_or(LegacyLookConversionError::MissingClip(clip_id))?;
     let clip = document
-        .clip(clip_id)
+        .every_clip()
+        .find(|clip| clip.id == clip_id)
         .ok_or(LegacyLookConversionError::MissingClip(clip_id))?;
     let effect = clip
         .effects
@@ -5387,12 +5398,15 @@ pub(crate) fn legacy_look_conversion(
             if let Some(asset) = register {
                 operations.push(Operation::AddLutAsset { asset });
             }
-            operations.push(Operation::ConvertLegacyLook {
-                clip: clip_id,
-                effect: effect_id,
-                lut_asset,
-                mix_basis_points,
-            });
+            operations.push(
+                Operation::ConvertLegacyLook {
+                    clip: clip_id,
+                    effect: effect_id,
+                    lut_asset,
+                    mix_basis_points,
+                }
+                .inside(shot),
+            );
             Ok(LegacyLookConversion::Builtin {
                 operations,
                 builtin_name: builtin.name(),
@@ -5456,6 +5470,8 @@ mod tests {
         Document {
             investigator: None,
             imported_from: Vec::new(),
+            composites: Vec::new(),
+            opened: None,
             tracks: vec![Track {
                 id: TrackId(1),
                 kind: TrackKind::Video,
@@ -5472,6 +5488,7 @@ mod tests {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: kinewright_core::TimeCode(0),
                     audio_fade_out_frames: kinewright_core::TimeCode(0),
@@ -5836,6 +5853,7 @@ mod tests {
                 }],
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: kinewright_core::TimeCode(0),
                 audio_fade_out_frames: kinewright_core::TimeCode(0),
@@ -7368,6 +7386,48 @@ mod tests {
         );
         // Compactness: no samples and no per-node payload ride along.
         assert!(assets[0].get("samples").is_none());
+    }
+
+    /// MO3: footage inside a composite shot is reported and converted there.
+    #[test]
+    fn mo3_color_reports_and_converts_what_is_inside_a_shot() {
+        let mut document = cc4_document(
+            vec![cc4_effect(7, "look_lut", &[("preset_token", 1)])],
+            Vec::new(),
+        );
+        let shot = kinewright_core::CompositeId(1);
+        apply_batch(
+            &mut document,
+            &[Operation::MakeComposite {
+                composite: shot,
+                name: "sky".to_owned(),
+                clips: vec![ClipId(1)],
+            }],
+        )
+        .unwrap();
+        assert_eq!(next_effect_id(&document).unwrap(), EffectId(8));
+        assert_eq!(
+            referenced_visual_assets(&document),
+            BTreeSet::from([AssetId(1)])
+        );
+        assert_eq!(legacy_stage_warnings_for_document(&document).len(), 1);
+
+        let LegacyLookConversion::Builtin { operations, .. } =
+            legacy_look_conversion(&document, ClipId(1), EffectId(7)).unwrap()
+        else {
+            panic!("preset_token 1 resolves to a built-in look");
+        };
+        assert!(matches!(operations[0], Operation::AddLutAsset { .. }));
+        assert!(matches!(
+            &operations[1],
+            Operation::InComposite { composite, .. } if *composite == shot
+        ));
+        apply_batch(&mut document, &operations).unwrap();
+        let converted = document
+            .every_clip()
+            .find(|clip| clip.id == ClipId(1))
+            .unwrap();
+        assert_eq!(converted.effects[0].name, "creative_look");
     }
 
     /// CC4 §9: a legacy `look_lut` converts through the explicit two-operation

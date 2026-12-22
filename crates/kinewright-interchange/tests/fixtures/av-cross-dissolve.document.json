@@ -14,7 +14,8 @@
           "timeline_start": 0,
           "effects": [],
           "transition_in": null,
-          "link": 13
+          "link": 13,
+          "picture_only": true
         },
         {
           "id": 8,
@@ -26,7 +27,8 @@
           "timeline_start": 27,
           "effects": [],
           "transition_in": null,
-          "link": 14
+          "link": 14,
+          "picture_only": true
         }
       ]
     },
@@ -47,7 +49,8 @@
             "name": "crossfade",
             "duration": 4
           },
-          "link": 15
+          "link": 15,
+          "picture_only": true
         }
       ]
     },

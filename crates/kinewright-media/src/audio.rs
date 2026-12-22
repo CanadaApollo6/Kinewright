@@ -11,14 +11,18 @@ use std::{
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ffmpeg_next as ffmpeg;
 use kinewright_core::{
+    AssetId,
     AudioBus,
     AudioBusId,
     AudioChain,
     AudioMaster,
+    AudioMix,
     AutomationCurve,
+    COMPOSITE_DEPTH_MAX,
     ChainLookahead,
     Clip,
     ClipId,
+    CompositeId,
     Document,
     Effect,
     EffectId,
@@ -33,7 +37,9 @@ use kinewright_core::{
     TRACK_MIX_PAN_MAX,
     TRACK_MIX_PAN_MIN,
     TimeCode,
+    Timeline,
     TrackId,
+    TrackKind,
     // AU5 §4.4 rule 84: hoisted to core, where the app reads the same one.
     has_gain_computer,
 };
@@ -48,12 +54,12 @@ use crate::{
     },
     loudness::LiveLoudnessMeter,
     spectrum::{Complex, forward_fft, hann_window, inverse_fft, third_octave_band_edges},
-    timeline::timeline_audio_segments,
+    timeline::{SoundSegment, SoundSource, sound_segments},
 };
 
 const AV_TIME_BASE: i64 = 1_000_000;
 const BUFFER_SECONDS: usize = 2;
-const MIX_CHUNK_SAMPLE_FRAMES: usize = 1_024;
+pub(crate) const MIX_CHUNK_SAMPLE_FRAMES: usize = 1_024;
 /// AU1 §5.3: the ring keeps [`BUFFER_SECONDS`] of capacity but the fill loop
 /// stops once this much audio is already queued, so a live mixer edit is heard
 /// about a second after the gesture instead of up to two.
@@ -2935,19 +2941,19 @@ pub(crate) fn pan_channel_ratios(law: PanLaw, pan_percent: i32) -> [f32; 2] {
 /// Returns `(audible, gain, per-channel target)`. A non-audible track targets
 /// exact zeros; a one-channel device hears no pan.
 fn track_stage_parameters(
-    document: &Document,
+    audio_mix: &AudioMix,
     track: TrackId,
     channels: usize,
 ) -> (bool, f32, [f32; 2]) {
-    if !document.track_audible(track) {
+    if !audio_mix.audible(track) {
         return (false, 0.0, [0.0, 0.0]);
     }
-    let mix = document.track_mix(track);
+    let mix = audio_mix.track(track);
     let gain = db_gain(i64::from(mix.gain_tenth_db));
     if channels < 2 {
         return (true, gain, [gain, gain]);
     }
-    let pan = pan_channel_ratios(document.audio_mix.pan_law, mix.pan_percent);
+    let pan = pan_channel_ratios(audio_mix.pan_law, mix.pan_percent);
     (true, gain, [gain * pan[0], gain * pan[1]])
 }
 
@@ -2985,14 +2991,14 @@ impl TrackStageRuntime {
     /// A freshly built stage is settled, so export and a newly opened playback
     /// mixer never ramp (AU1 §3.4).
     fn new(
-        document: &Document,
+        timeline: Timeline<'_>,
         track: TrackId,
         channels: usize,
         ramp_frames: usize,
         sample_rate: u32,
     ) -> Self {
-        let (audible, gain, target) = track_stage_parameters(document, track, channels);
-        let mix = document.track_mix(track);
+        let (audible, gain, target) = track_stage_parameters(timeline.audio_mix, track, channels);
+        let mix = timeline.audio_mix.track(track);
         Self {
             track,
             audible,
@@ -3003,7 +3009,7 @@ impl TrackStageRuntime {
             gain,
             gain_tenth_db: mix.gain_tenth_db,
             pan_percent: mix.pan_percent,
-            pan_law: document.audio_mix.pan_law,
+            pan_law: timeline.audio_mix.pan_law,
             gain_curve: mix.gain_curve,
             pan_curve: mix.pan_curve,
             curve_epoch: 0,
@@ -3011,7 +3017,7 @@ impl TrackStageRuntime {
             pan_memo: AnchorMemo::new(),
             channels,
             sample_rate,
-            project_fps: document.fps,
+            project_fps: timeline.fps,
         }
     }
 
@@ -3034,10 +3040,10 @@ impl TrackStageRuntime {
     /// because a law change moves the derived target without moving any
     /// per-track field; omitting it would make a live `Balance` / `ConstantPower`
     /// switch a no-op on every track.
-    fn retarget(&mut self, document: &Document) {
-        let (audible, gain, target) = track_stage_parameters(document, self.track, self.channels);
-        let mix = document.track_mix(self.track);
-        let pan_law = document.audio_mix.pan_law;
+    fn retarget(&mut self, audio_mix: &AudioMix) {
+        let (audible, gain, target) = track_stage_parameters(audio_mix, self.track, self.channels);
+        let mix = audio_mix.track(self.track);
+        let pan_law = audio_mix.pan_law;
         let unchanged = self.audible == audible
             && self.gain_tenth_db == mix.gain_tenth_db
             && self.pan_percent == mix.pan_percent
@@ -3299,7 +3305,7 @@ pub(crate) struct MixChunkStems {
 
 /// Stateful processor shared by real-time playback and export mixing.
 pub(crate) struct AudioMixProcessor {
-    /// `document.tracks` order: the deterministic summation order (AU1 §3.2).
+    /// The timeline's track order: the deterministic summation order (AU1 §3.2).
     track_order: Vec<TrackId>,
     /// Parallel to `track_order`.
     stages: Vec<TrackStageRuntime>,
@@ -3309,6 +3315,8 @@ pub(crate) struct AudioMixProcessor {
     /// AU2 §5.6: the master fader and the master chain, run on the summed mix.
     master: AudioMasterRuntime,
     routed_tracks: HashSet<TrackId>,
+    /// MO3: tracks that only key sidechains here and are not heard themselves.
+    key_tracks: HashSet<TrackId>,
     /// AU2 §3.6: the unrouted path is padded to the bus stage's latency, so it
     /// reaches the master sum aligned with every bus.
     unrouted_delay: DelayLine,
@@ -3326,20 +3334,21 @@ pub(crate) struct AudioMixProcessor {
 }
 
 impl AudioMixProcessor {
-    pub(crate) fn new(
-        document: &Document,
+    pub(crate) fn new<'a>(
+        timeline: impl Into<Timeline<'a>>,
         sample_rate: u32,
         channels: usize,
         meters: Option<Arc<MixMeters>>,
     ) -> Self {
-        let routed_tracks = document
-            .audio_mix
+        let timeline = timeline.into();
+        let audio_mix = timeline.audio_mix;
+        let routed_tracks = audio_mix
             .buses
             .iter()
             .flat_map(|bus| bus.tracks.iter().copied())
             .collect();
         let ramp_frames = track_mix_ramp_frames(sample_rate);
-        let track_order = document
+        let track_order = timeline
             .tracks
             .iter()
             .map(|track| track.id)
@@ -3347,19 +3356,18 @@ impl AudioMixProcessor {
         let stages = track_order
             .iter()
             .map(|track| {
-                TrackStageRuntime::new(document, *track, channels, ramp_frames, sample_rate)
+                TrackStageRuntime::new(timeline, *track, channels, ramp_frames, sample_rate)
             })
             .collect();
         let scratch = track_order.iter().map(|_| Vec::new()).collect();
-        let lookahead = document.audio_mix.lookahead_milliseconds();
+        let lookahead = audio_mix.lookahead_milliseconds();
         let bus_stage_frames = stage_latency_frames(lookahead.bus_stage, sample_rate);
         let master_stage_frames = stage_latency_frames(lookahead.master_stage, sample_rate);
         Self {
             track_order,
             stages,
             staged: scratch,
-            buses: document
-                .audio_mix
+            buses: audio_mix
                 .buses
                 .iter()
                 .map(|bus| {
@@ -3367,21 +3375,22 @@ impl AudioMixProcessor {
                         bus,
                         channels,
                         sample_rate,
-                        document.fps,
+                        timeline.fps,
                         ramp_frames,
                         bus_stage_frames,
                     )
                 })
                 .collect(),
             master: AudioMasterRuntime::new(
-                &document.audio_mix.master,
+                &audio_mix.master,
                 channels,
                 sample_rate,
-                document.fps,
+                timeline.fps,
                 ramp_frames,
                 master_stage_frames,
             ),
             routed_tracks,
+            key_tracks: HashSet::new(),
             unrouted_delay: DelayLine::new(bus_stage_frames, channels),
             bus_stage_frames,
             master_stage_frames,
@@ -3389,7 +3398,7 @@ impl AudioMixProcessor {
             ramp_frames,
             sample_rate,
             channels,
-            project_fps: document.fps,
+            project_fps: timeline.fps,
         }
     }
 
@@ -3416,24 +3425,23 @@ impl AudioMixProcessor {
     /// preserves filter memories, envelopes, delay lines, and RMS windows and
     /// is audible on the next sample frame (A13). Any other change rebuilds
     /// just that chain and accepts a momentary discontinuity.
-    pub(crate) fn update_audio_mix(&mut self, document: &Document) {
+    pub(crate) fn update_audio_mix<'a>(&mut self, timeline: impl Into<Timeline<'a>>) {
+        let audio_mix = timeline.into().audio_mix;
         let channels = self.channels;
         let ramp_frames = self.ramp_frames;
         let sample_rate = self.sample_rate;
         let project_fps = self.project_fps;
         for stage in &mut self.stages {
-            stage.retarget(document);
+            stage.retarget(audio_mix);
         }
-        self.routed_tracks = document
-            .audio_mix
+        self.routed_tracks = audio_mix
             .buses
             .iter()
             .flat_map(|bus| bus.tracks.iter().copied())
             .collect();
         let bus_stage_frames = self.bus_stage_frames;
         let mut existing = std::mem::take(&mut self.buses);
-        self.buses = document
-            .audio_mix
+        self.buses = audio_mix
             .buses
             .iter()
             .map(|bus| {
@@ -3479,11 +3487,11 @@ impl AudioMixProcessor {
                 }
             })
             .collect();
-        if chain_structure_matches(&self.master.effects, &document.audio_mix.master.effects) {
-            self.master.retarget(&document.audio_mix.master);
+        if chain_structure_matches(&self.master.effects, &audio_mix.master.effects) {
+            self.master.retarget(&audio_mix.master);
         } else {
             let mut master = AudioMasterRuntime::new(
-                &document.audio_mix.master,
+                &audio_mix.master,
                 channels,
                 sample_rate,
                 project_fps,
@@ -3495,8 +3503,8 @@ impl AudioMixProcessor {
                 GainRamp::settled(0, None, ramp_frames, sample_rate, project_fps),
             );
             master.gain.retarget(
-                document.audio_mix.master.gain_tenth_db,
-                document.audio_mix.master.gain_curve.as_ref(),
+                audio_mix.master.gain_tenth_db,
+                audio_mix.master.gain_curve.as_ref(),
             );
             self.master = master;
         }
@@ -3572,7 +3580,10 @@ impl AudioMixProcessor {
 
         let mut master = vec![0.0_f32; sample_count];
         for (index, track) in self.track_order.iter().enumerate() {
-            if !self.routed_tracks.contains(track) && track_buffers.contains_key(track) {
+            if !self.routed_tracks.contains(track)
+                && track_buffers.contains_key(track)
+                && !self.key_tracks.contains(track)
+            {
                 add_signal(&mut master, &self.staged[index]);
             }
         }
@@ -3583,6 +3594,7 @@ impl AudioMixProcessor {
             let mut signal = vec![0.0_f32; sample_count];
             for track in &bus.tracks {
                 if track_buffers.contains_key(track)
+                    && !self.key_tracks.contains(track)
                     && let Some(index) = self.track_order.iter().position(|id| id == track)
                 {
                     add_signal(&mut signal, &self.staged[index]);
@@ -3708,7 +3720,7 @@ fn db_gain(tenth_db: i64) -> f32 {
     10.0_f32.powf(tenth_db as f32 / 200.0)
 }
 
-fn amplitude_db(amplitude: f32) -> f32 {
+pub(crate) fn amplitude_db(amplitude: f32) -> f32 {
     20.0 * amplitude.max(0.000_001).log10()
 }
 
@@ -3743,25 +3755,47 @@ fn smooth_gain(
     *current = coefficient * *current + (1.0 - coefficient) * target;
 }
 
+/// What a mixer source plays its samples from.
+enum SoundFeed {
+    Media {
+        asset: AssetId,
+        path: PathBuf,
+        certified: Option<crate::owned_io::CertifiedSource>,
+        /// An export's cancel signal, which stops a read under way.
+        cancel: Option<Arc<AtomicBool>>,
+        run_origin: u64,
+        decoder: Option<Box<AudioDecoder>>,
+    },
+    /// MO3: a composite shot, mixed by a mixer of its own.
+    Shot {
+        composite: CompositeId,
+        mixer: Box<AudioMixer>,
+    },
+}
+
+fn check_cancel(cancel: Option<&Arc<AtomicBool>>) -> Result<(), MediaError> {
+    match cancel {
+        Some(cancel) if cancel.load(Ordering::Acquire) => Err(MediaError::Cancelled),
+        _ => Ok(()),
+    }
+}
+
 struct AudioMixSource {
     legacy_media: Option<kinewright_core::LegacyMediaGrant>,
     track: TrackId,
     /// AU4 §3.8 rule 73: the clip this segment came from, so a live shaping
     /// update can match the segment layout before rebuilding in place.
     clip: ClipId,
-    path: PathBuf,
-    certified: Option<crate::owned_io::CertifiedSource>,
+    feed: SoundFeed,
     output_rate: u32,
     output_channels: u16,
     source_sample_start: u64,
-    run_origin: u64,
     source_sample_end: u64,
     project_sample_start: u64,
     project_sample_end: u64,
     shaping: ClipAudioShaping,
     next_project_sample: u64,
     next_channel: usize,
-    decoder: Option<AudioDecoder>,
     opened: bool,
     pending: Vec<f32>,
     pending_index: usize,
@@ -3769,7 +3803,7 @@ struct AudioMixSource {
 }
 
 impl AudioMixSource {
-    fn open_decoder(&mut self) -> Result<(), MediaError> {
+    fn open(&mut self) -> Result<(), MediaError> {
         if self.opened {
             return Ok(());
         }
@@ -3779,18 +3813,31 @@ impl AudioMixSource {
             return Ok(());
         }
         let _access = crate::locator::enter_retained(self.legacy_media.as_ref())?;
+        let (path, certified, cancel, run_origin, feed) = match &mut self.feed {
+            SoundFeed::Shot { mixer, .. } => return mixer.preroll(),
+            SoundFeed::Media {
+                path,
+                certified,
+                cancel,
+                run_origin,
+                decoder,
+                ..
+            } => (path, certified, cancel, *run_origin, decoder),
+        };
         let mut decoder = AudioDecoder::open_with_source_and_cancel(
-            &self.path,
+            path,
             self.output_rate,
             self.output_channels,
             self.source_sample_start..self.source_sample_end,
-            self.certified.as_ref(),
-            None,
-            self.run_origin,
+            certified.as_ref(),
+            cancel.clone(),
+            run_origin,
         )?;
         let mut skip = (self.source_sample_start - decoder.target_sample)
             .saturating_mul(u64::from(self.output_channels));
         while skip > 0 {
+            // Reaching a late cue can mean decoding hours first.
+            check_cancel(cancel.as_ref())?;
             let Some(chunk) = decoder.next_chunk()? else {
                 self.finished = true;
                 return Ok(());
@@ -3802,16 +3849,46 @@ impl AudioMixSource {
             }
             skip -= chunk.len() as u64;
         }
-        self.decoder = Some(decoder);
+        *feed = Some(Box::new(decoder));
         Ok(())
     }
 
+    /// More samples: whatever the decoder has next, or from a shot no more
+    /// than are wanted, so nothing mixed before a live edit is left waiting.
+    fn next_chunk(&mut self, wanted: usize) -> Result<Option<Vec<f32>>, MediaError> {
+        match &mut self.feed {
+            SoundFeed::Media { decoder, .. } => decoder
+                .as_mut()
+                .map_or(Ok(None), |decoder| decoder.next_chunk()),
+            SoundFeed::Shot { mixer, .. } => {
+                mixer.mix_next(wanted.div_ceil(usize::from(self.output_channels).max(1)))
+            }
+        }
+    }
+
     fn add_samples(&mut self, destination: &mut [f32]) -> Result<(), MediaError> {
+        self.play_into(destination)
+            .map_err(|error| match &self.feed {
+                // An owned export reports which input it could not use.
+                SoundFeed::Media {
+                    asset,
+                    certified: Some(_),
+                    cancel: Some(_),
+                    ..
+                } => crate::export::name_owned_refusal(error, *asset),
+                _ => error,
+            })
+    }
+
+    fn play_into(&mut self, destination: &mut [f32]) -> Result<(), MediaError> {
         let _access = crate::locator::enter_retained(self.legacy_media.as_ref())?;
         if self.finished {
             return Ok(());
         }
-        self.open_decoder()?;
+        if let SoundFeed::Media { cancel, .. } = &self.feed {
+            check_cancel(cancel.as_ref())?;
+        }
+        self.open()?;
         let mut destination_index = 0;
         while destination_index < destination.len() {
             while self.pending_index < self.pending.len() && destination_index < destination.len() {
@@ -3830,11 +3907,7 @@ impl AudioMixSource {
             }
             self.pending.clear();
             self.pending_index = 0;
-            let Some(decoder) = &mut self.decoder else {
-                self.finished = true;
-                break;
-            };
-            if let Some(chunk) = decoder.next_chunk()? {
+            if let Some(chunk) = self.next_chunk(destination.len() - destination_index)? {
                 self.pending = chunk;
             } else {
                 self.finished = true;
@@ -3844,8 +3917,15 @@ impl AudioMixSource {
         Ok(())
     }
 
+    /// Let go of everything that decodes. A live update still compares the
+    /// layout of what is left.
     fn retire(&mut self) {
-        self.decoder = None;
+        match &mut self.feed {
+            SoundFeed::Media { decoder, .. } => *decoder = None,
+            SoundFeed::Shot { mixer, .. } => {
+                mixer.sources.iter_mut().for_each(Self::retire);
+            }
+        }
         self.pending.clear();
         self.pending_index = 0;
         self.finished = true;
@@ -3855,10 +3935,11 @@ impl AudioMixSource {
 /// Delay lines have finite memory. Envelopes and filters also need time to
 /// settle. Sum serial histories, take the longest parallel bus, and preserve
 /// the absolute STFT hop grid when beginning a denoise chain mid-project.
-fn seek_decode_start(document: &Document, target: u64, rate: u32) -> u64 {
+fn seek_decode_start<'a>(timeline: impl Into<Timeline<'a>>, target: u64, rate: u32) -> u64 {
     if target == 0 {
         return 0;
     }
+    let Timeline { audio_mix, fps, .. } = timeline.into();
     let mut alignment = 1;
     let mut chain_start = |effects: &[Effect], end| {
         effects.iter().rev().fold(end, |end, effect| {
@@ -3866,15 +3947,14 @@ fn seek_decode_start(document: &Document, target: u64, rate: u32) -> u64 {
                 effect.name.as_str(),
                 "audio_eq" | "audio_parametric_eq" | "audio_hum_removal"
             ) {
-                filter_seek_start(effect, end, rate, document.fps)
+                filter_seek_start(effect, end, rate, fps)
             } else {
                 end.saturating_sub(effect_history(effect, rate, &mut alignment) as u64)
             }
         })
     };
-    let master = chain_start(&document.audio_mix.master.effects, target);
-    let start = document
-        .audio_mix
+    let master = chain_start(&audio_mix.master.effects, target);
+    let start = audio_mix
         .buses
         .iter()
         .map(|bus| chain_start(&bus.effects, master))
@@ -3981,7 +4061,7 @@ fn filter_seek_start(effect: &Effect, mut end: u64, rate: u32, fps: Rational) ->
     0
 }
 
-struct AudioMixer {
+pub(crate) struct AudioMixer {
     legacy_media: Option<kinewright_core::LegacyMediaGrant>,
     sources: Vec<AudioMixSource>,
     output_channels: usize,
@@ -3996,6 +4076,26 @@ struct AudioMixer {
     /// so a live shaping update can re-derive exactly the same list.
     decode_from: u64,
     output_rate: u32,
+    /// The input cursor at which the first wanted sample comes out. What the
+    /// mixer produces before it only settles filters and delay lines.
+    preroll_end: u64,
+    /// MO3: which of a composite shot's tracks this plays. `None` for the
+    /// timeline being played, which plays all of them.
+    shot: Option<TrackKind>,
+}
+
+/// What every mixer of one playback or export shares.
+#[derive(Clone, Copy)]
+pub(crate) struct MixerSetup<'a> {
+    pub(crate) output_rate: u32,
+    pub(crate) output_channels: u16,
+    pub(crate) inputs: Option<&'a crate::owned_io::PlaybackInputs>,
+    pub(crate) cancel: Option<&'a Arc<AtomicBool>>,
+    /// Whether a timeline above has effects that remember earlier sound. The
+    /// decoders below them must then start where an export would.
+    pub(crate) has_effects: bool,
+    /// How many shots are being mixed around this one.
+    pub(crate) depth: usize,
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -4016,6 +4116,7 @@ pub(crate) fn test_certified_mix_samples(
 
 /// Keep the full enabled run's clock while cueing inside it. A seek is a
 /// sample offset, not a new edit quantised onto a source-frame boundary.
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct AudioSampleSpan {
     project_start: u64,
     project_end: u64,
@@ -4023,26 +4124,104 @@ struct AudioSampleSpan {
     source_end: u64,
 }
 fn audio_segment_samples(
-    segment: &crate::timeline::TimelineAudioSegment,
-    source_rate: Rational,
+    segment: &SoundSegment<'_>,
     project_rate: Rational,
     decode_from: u64,
     output_rate: u32,
 ) -> AudioSampleSpan {
+    let source_rate = segment.source_fps;
     let run_start = frame_to_samples(segment.project.start, output_rate, project_rate);
     let project_start = run_start.max(decode_from);
     AudioSampleSpan {
         project_start,
         project_end: frame_to_samples(segment.project.end, output_rate, project_rate),
-        source_start: frame_to_samples(segment.source.start, output_rate, source_rate)
+        source_start: frame_to_samples(segment.source_range.start, output_rate, source_rate)
             .saturating_add(project_start.saturating_sub(run_start)),
-        source_end: frame_to_samples(segment.source.end, output_rate, source_rate),
+        source_end: frame_to_samples(segment.source_range.end, output_rate, source_rate),
     }
+}
+
+/// Whether a bus listens to the tracks that key it. It keeps their names after
+/// its ducking effect is removed.
+pub(crate) fn ducks(bus: &AudioBus) -> bool {
+    (bus.effects.iter()).any(|effect| effect.name == "audio_ducking")
+}
+
+/// MO3: the tracks of a shot that are heard when it plays its `kind` tracks,
+/// and the ones that only key a sidechain of a bus carrying a heard track.
+///
+/// Without the second set a shot that ducks its music under its own dialogue
+/// would stop ducking as soon as the two came out of different clips.
+fn shot_track_roles(timeline: Timeline<'_>, kind: TrackKind) -> [HashSet<TrackId>; 2] {
+    let heard: HashSet<_> = (timeline.tracks.iter())
+        .filter(|track| track.kind == kind)
+        .map(|track| track.id)
+        .collect();
+    let keys = (timeline.audio_mix.buses.iter())
+        .filter(|bus| ducks(bus) && bus.tracks.iter().any(|track| heard.contains(track)))
+        .flat_map(|bus| &bus.ducking_sidechain_tracks)
+        .copied()
+        .filter(|track| !heard.contains(track))
+        .collect();
+    [heard, keys]
+}
+
+/// The clips a mixer plays between two input samples of one timeline.
+fn mixer_segments(
+    timeline: Timeline<'_>,
+    shot: Option<TrackKind>,
+    input: std::ops::Range<u64>,
+    output_rate: u32,
+) -> Result<Vec<SoundSegment<'_>>, MediaError> {
+    if timeline.duration <= TimeCode::ZERO {
+        return Ok(Vec::new());
+    }
+    let sample = |at| frame_to_samples(at, output_rate, timeline.fps);
+    let mut segments = sound_segments(timeline, TimeCode::ZERO..timeline.duration)?;
+    segments.retain(|segment| sample(segment.project.end) > input.start);
+    if let Some(kind) = shot {
+        let [heard, keys] = shot_track_roles(timeline, kind);
+        segments.retain(|segment| {
+            sample(segment.project.start) < input.end
+                && (heard.contains(&segment.track.id) || keys.contains(&segment.track.id))
+        });
+        if !(segments.iter()).any(|segment| heard.contains(&segment.track.id)) {
+            segments.clear();
+        }
+    }
+    Ok(segments)
+}
+
+/// Serialize a bounded, interleaved voice excerpt or short program review.
+pub(crate) fn pcm16_wav(selected: &[f32], rate: u32, channels: u16) -> Result<Vec<u8>, MediaError> {
+    let length =
+        u32::try_from(selected.len() * 2).map_err(|e| MediaError::Backend(e.to_string()))?;
+    let alignment = channels * 2;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + length).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16_u32.to_le_bytes());
+    wav.extend(1_u16.to_le_bytes());
+    wav.extend(channels.to_le_bytes());
+    wav.extend(rate.to_le_bytes());
+    wav.extend((rate * u32::from(alignment)).to_le_bytes());
+    wav.extend(alignment.to_le_bytes());
+    wav.extend(16_u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend(length.to_le_bytes());
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "float to signed PCM saturates at the 16-bit endpoints"
+    )]
+    for sample in selected {
+        wav.extend(((*sample * 32768.0) as i16).to_le_bytes());
+    }
+    Ok(wav)
 }
 
 impl AudioMixer {
     #[cfg(test)]
-    fn open(
+    pub(crate) fn open(
         document: &Document,
         project_from: TimeCode,
         output_rate: u32,
@@ -4073,90 +4252,186 @@ impl AudioMixer {
                 project_from.0, project_end.0
             )));
         }
-        let target_sample = frame_to_samples(project_from, output_rate, document.fps);
-        let decode_from = seek_decode_start(document, target_sample, output_rate);
-        let segments = timeline_audio_segments(document, TimeCode::ZERO..project_end)?;
+        let mut mixer = Self::for_range(
+            document,
+            project_from..project_end,
+            output_rate,
+            output_channels,
+            inputs,
+        )?;
+        mixer.meter = meter;
+        Ok(mixer)
+    }
+
+    /// The live seek path with a finite output window. Preserve preroll,
+    /// clip shaping and lookahead in the original timeline coordinates.
+    pub(crate) fn for_range(
+        document: &Document,
+        range: std::ops::Range<TimeCode>,
+        output_rate: u32,
+        output_channels: u16,
+        inputs: Option<&crate::owned_io::PlaybackInputs>,
+    ) -> Result<Self, MediaError> {
+        let sample = |at| frame_to_samples(at, output_rate, document.fps);
+        let mut mixer = Self::on_timeline(
+            document.timeline(),
+            None,
+            sample(range.start)..sample(range.end),
+            MixerSetup {
+                output_rate,
+                output_channels,
+                inputs,
+                cancel: None,
+                has_effects: false,
+                depth: 0,
+            },
+        )?;
+        mixer.preroll()?;
+        Ok(mixer)
+    }
+
+    /// MO3: what one clip of a composite shot plays, before the clip's own
+    /// gain and fades. `segment` names the shot, `samples` the part of it.
+    pub(crate) fn for_shot(
+        timeline: Timeline<'_>,
+        segment: &SoundSegment<'_>,
+        composite: CompositeId,
+        samples: std::ops::Range<u64>,
+        setup: MixerSetup<'_>,
+    ) -> Result<Self, MediaError> {
+        if setup.depth >= COMPOSITE_DEPTH_MAX {
+            return Err(MediaError::Backend(format!(
+                "composite shot {composite} is nested more than {COMPOSITE_DEPTH_MAX} deep"
+            )));
+        }
+        let shot = timeline
+            .project
+            .composite_timeline(composite)
+            .ok_or_else(|| {
+                MediaError::Backend(format!("composite shot {composite} disappeared"))
+            })?;
+        let setup = MixerSetup {
+            depth: setup.depth + 1,
+            ..setup
+        };
+        Self::on_timeline(shot, Some(segment.track.kind), samples, setup)
+    }
+
+    /// A mixer that will produce `samples` of `timeline` once prerolled.
+    fn on_timeline(
+        timeline: Timeline<'_>,
+        shot: Option<TrackKind>,
+        samples: std::ops::Range<u64>,
+        mut setup: MixerSetup<'_>,
+    ) -> Result<Self, MediaError> {
+        let MixerSetup {
+            output_rate,
+            output_channels,
+            inputs,
+            ..
+        } = setup;
+        let audio_mix = timeline.audio_mix;
+        setup.has_effects |= !audio_mix.buses.is_empty() || !audio_mix.master.effects.is_empty();
+        let latency = u64::try_from(graph_latency_frames(
+            &audio_mix.lookahead_milliseconds(),
+            output_rate,
+        ))
+        .unwrap_or(0);
+        let decode_from = seek_decode_start(timeline, samples.start, output_rate);
+        let end_sample = samples.end.saturating_add(latency);
+        let segments = mixer_segments(timeline, shot, decode_from..end_sample, output_rate)?;
         let mut sources = Vec::with_capacity(segments.len());
         for segment in segments {
-            if frame_to_samples(segment.project.end, output_rate, document.fps) <= decode_from {
-                continue;
-            }
-            let clip = document.clip(segment.clip).ok_or_else(|| {
-                MediaError::Backend(format!("timeline clip {} disappeared", segment.clip))
-            })?;
-            let asset = document.asset(segment.asset).ok_or_else(|| {
-                MediaError::Backend(format!("timeline asset {} disappeared", segment.asset))
-            })?;
-            let samples =
-                audio_segment_samples(&segment, asset.fps, document.fps, decode_from, output_rate);
-            let clip_duration = document
-                .clip_duration(clip)
-                .map_err(|error| MediaError::Backend(error.to_string()))?;
-            let run_origin = if document.audio_mix.buses.is_empty()
-                && document.audio_mix.master.effects.is_empty()
-            {
-                samples.source_start
-            } else {
-                frame_to_samples(segment.source.start, output_rate, asset.fps)
+            let samples = audio_segment_samples(&segment, timeline.fps, decode_from, output_rate);
+            let feed = match segment.source {
+                SoundSource::Media(id) => {
+                    let asset = timeline.project.asset(id).ok_or_else(|| {
+                        MediaError::Backend(format!("timeline asset {id} disappeared"))
+                    })?;
+                    SoundFeed::Media {
+                        asset: id,
+                        path: asset.path.clone(),
+                        certified: inputs.map(|inputs| inputs.source(id)).transpose()?,
+                        cancel: setup.cancel.cloned(),
+                        run_origin: if setup.has_effects {
+                            frame_to_samples(segment.source_range.start, output_rate, asset.fps)
+                        } else {
+                            samples.source_start
+                        },
+                        decoder: None,
+                    }
+                }
+                SoundSource::Shot(composite) => SoundFeed::Shot {
+                    composite,
+                    mixer: Box::new(Self::for_shot(
+                        timeline,
+                        &segment,
+                        composite,
+                        samples.source_start..samples.source_end,
+                        setup,
+                    )?),
+                },
             };
+            let clip_duration = timeline
+                .clip_duration(segment.clip)
+                .map_err(|error| MediaError::Backend(error.to_string()))?;
             sources.push(AudioMixSource {
                 legacy_media: crate::locator::capture(),
-                track: segment.track,
-                clip: segment.clip,
-                path: asset.path.clone(),
-                certified: inputs.map(|inputs| inputs.source(asset.id)).transpose()?,
+                track: segment.track.id,
+                clip: segment.clip.id,
+                feed,
                 output_rate,
                 output_channels,
                 source_sample_start: samples.source_start,
-                run_origin,
                 source_sample_end: samples.source_end,
                 project_sample_start: samples.project_start,
                 project_sample_end: samples.project_end,
-                shaping: ClipAudioShaping::new(clip, clip_duration, output_rate, document.fps),
+                shaping: ClipAudioShaping::new(
+                    segment.clip,
+                    clip_duration,
+                    output_rate,
+                    timeline.fps,
+                ),
                 next_project_sample: samples.project_start,
                 next_channel: 0,
-                decoder: None,
                 opened: false,
                 pending: Vec::new(),
                 pending_index: 0,
                 finished: false,
             });
         }
-        let latency = u64::try_from(graph_latency_frames(
-            &document.audio_mix.lookahead_milliseconds(),
-            output_rate,
-        ))
-        .unwrap_or(0);
-        let mut mixer = Self {
+        let mut processor =
+            AudioMixProcessor::new(timeline, output_rate, usize::from(output_channels), None);
+        if let Some(kind) = shot {
+            [_, processor.key_tracks] = shot_track_roles(timeline, kind);
+        }
+        Ok(Self {
             legacy_media: crate::locator::capture(),
-            processor: AudioMixProcessor::new(
-                document,
-                output_rate,
-                usize::from(output_channels),
-                None,
-            ),
+            processor,
             sources,
             output_channels: usize::from(output_channels),
             cursor_sample: decode_from,
-            end_sample: frame_to_samples(project_end, output_rate, document.fps)
-                .saturating_add(latency),
+            end_sample,
             latency,
             meter: None,
             decode_from,
             output_rate,
-        };
-        let discard_to = target_sample.saturating_add(latency);
-        while mixer.cursor_sample < discard_to {
-            let remaining = discard_to - mixer.cursor_sample;
-            let limit = usize::try_from(remaining)
+            preroll_end: samples.start.saturating_add(latency),
+            shot,
+        })
+    }
+
+    /// Run up to the first wanted sample.
+    pub(crate) fn preroll(&mut self) -> Result<(), MediaError> {
+        while self.cursor_sample < self.preroll_end {
+            let limit = usize::try_from(self.preroll_end - self.cursor_sample)
                 .unwrap_or(usize::MAX)
                 .min(MIX_CHUNK_SAMPLE_FRAMES);
-            if mixer.next_chunk_limited(limit)?.is_none() {
+            if self.mix_next(limit)?.is_none() {
                 break;
             }
         }
-        mixer.meter = meter;
-        Ok(mixer)
+        Ok(())
     }
 
     /// AU2 §3.7: the processor's input-to-output latency in sample frames.
@@ -4179,73 +4454,78 @@ impl AudioMixer {
     }
 
     /// AU2 §5.8: apply a new audio mix — track stages, bus chains, the master
-    /// chain, and the pan law — to a running mixer.
-    fn update_audio_mix(&mut self, document: &Document) {
-        self.processor.update_audio_mix(document);
+    /// chain, and the pan law — to a running mixer and the shots it plays.
+    pub(crate) fn update_audio_mix(&mut self, timeline: Timeline<'_>) {
+        self.processor.update_audio_mix(timeline);
+        for source in &mut self.sources {
+            if let SoundFeed::Shot { composite, mixer } = &mut source.feed
+                && let Some(shot) = timeline.project.composite_timeline(*composite)
+            {
+                mixer.update_audio_mix(shot);
+            }
+        }
     }
 
     /// AU4 §3.8 rule 73: rebuild each source's [`ClipAudioShaping`] **in
     /// place** from a new document, or refuse.
     ///
     /// The `chain_structure_matches` idiom one level over: the layout matches
-    /// when the source count, the `clip` ids in order, every segment's asset
-    /// path, and every segment's project and source sample bounds are
-    /// unchanged. `false` asks the caller to fall back to stop-and-re-cue,
-    /// exactly as the chain path already does.
+    /// when the source count, the `clip` ids in order, what every segment
+    /// plays, and every segment's project and source sample bounds are
+    /// unchanged, in this timeline and in the shots it plays. `false` asks the
+    /// caller to fall back to stop-and-re-cue, exactly as the chain path
+    /// already does, so a shot that was already rebuilt does no harm.
     /// Neither `SetClipAudio` nor `SetClipGainEnvelope` can change a clip
     /// boundary, an asset, or the declared lookahead (rule 74), so a `false`
     /// here means the batch carried something else.
     ///
     /// Rule 76: this runs on the worker thread, not the audio callback, so the
     /// per-source `Vec<Keyframe>` clone is not a realtime allocation.
-    fn update_clip_shaping(&mut self, document: &Document) -> bool {
+    pub(crate) fn update_clip_shaping(&mut self, timeline: Timeline<'_>) -> bool {
         let output_rate = self.output_rate;
-        let project_end = document.duration;
-        if frame_to_samples(project_end, output_rate, document.fps) <= self.decode_from {
+        if self.shot.is_none()
+            && frame_to_samples(timeline.duration, output_rate, timeline.fps) <= self.decode_from
+        {
             return false;
         }
-        let Ok(mut segments) = timeline_audio_segments(document, TimeCode::ZERO..project_end)
-        else {
+        let input = self.decode_from..self.end_sample;
+        let Ok(segments) = mixer_segments(timeline, self.shot, input, output_rate) else {
             return false;
         };
-        segments.retain(|segment| {
-            frame_to_samples(segment.project.end, output_rate, document.fps) > self.decode_from
-        });
         if segments.len() != self.sources.len() {
             return false;
         }
         let mut rebuilt = Vec::with_capacity(segments.len());
-        for (segment, source) in segments.iter().zip(&self.sources) {
-            if segment.clip != source.clip || segment.track != source.track {
+        for (segment, source) in segments.iter().zip(&mut self.sources) {
+            if segment.clip.id != source.clip || segment.track.id != source.track {
                 return false;
             }
-            let Some(clip) = document.clip(segment.clip) else {
-                return false;
+            let samples =
+                audio_segment_samples(segment, timeline.fps, self.decode_from, output_rate);
+            let playing = AudioSampleSpan {
+                project_start: source.project_sample_start,
+                project_end: source.project_sample_end,
+                source_start: source.source_sample_start,
+                source_end: source.source_sample_end,
             };
-            let Some(asset) = document.asset(segment.asset) else {
-                return false;
+            let plays_the_same = match (&mut source.feed, segment.source) {
+                (SoundFeed::Media { path, .. }, SoundSource::Media(id)) => {
+                    (timeline.project.asset(id)).is_some_and(|asset| asset.path == *path)
+                }
+                (SoundFeed::Shot { composite, mixer }, SoundSource::Shot(id)) => {
+                    *composite == id
+                        && (timeline.project.composite_timeline(id))
+                            .is_some_and(|shot| mixer.update_clip_shaping(shot))
+                }
+                _ => false,
             };
-            if asset.path != source.path {
+            if samples != playing || !plays_the_same {
                 return false;
             }
-            let samples = audio_segment_samples(
-                segment,
-                asset.fps,
-                document.fps,
-                self.decode_from,
-                output_rate,
-            );
-            if samples.project_start != source.project_sample_start
-                || samples.project_end != source.project_sample_end
-                || samples.source_start != source.source_sample_start
-                || samples.source_end != source.source_sample_end
-            {
-                return false;
-            }
-            let Ok(clip_duration) = document.clip_duration(clip) else {
+            let Ok(clip_duration) = timeline.clip_duration(segment.clip) else {
                 return false;
             };
-            rebuilt.push((clip, clip_duration));
+            rebuilt.push((segment.clip, clip_duration));
         }
         for (source, (clip, clip_duration)) in self.sources.iter_mut().zip(rebuilt) {
             source.shaping.rebuild(clip, clip_duration);
@@ -4253,7 +4533,7 @@ impl AudioMixer {
         true
     }
 
-    fn next_chunk(&mut self) -> Result<Option<Vec<f32>>, MediaError> {
+    pub(crate) fn next_chunk(&mut self) -> Result<Option<Vec<f32>>, MediaError> {
         self.next_chunk_limited(MIX_CHUNK_SAMPLE_FRAMES)
     }
 
@@ -4261,8 +4541,27 @@ impl AudioMixer {
         &mut self,
         maximum_sample_frames: usize,
     ) -> Result<Option<Vec<f32>>, MediaError> {
+        let Some(mut mixed) = self.mix_next(maximum_sample_frames)? else {
+            return Ok(None);
+        };
+        if let Some(meter) = &self.meter {
+            limit_and_meter_audio_mix(&mut mixed, self.output_channels, meter);
+        } else {
+            limit_audio_mix(&mut mixed);
+        }
+        Ok(Some(mixed))
+    }
+
+    /// The next chunk of the mix before the final limit, which only the
+    /// timeline being played applies: a shot inside it may run over and be
+    /// turned down later, exactly as its clips could on that timeline.
+    pub(crate) fn mix_next(
+        &mut self,
+        maximum_sample_frames: usize,
+    ) -> Result<Option<Vec<f32>>, MediaError> {
         let _access = crate::locator::enter_retained(self.legacy_media.as_ref())?;
-        if self.cursor_sample >= self.end_sample {
+        let silent = self.shot.is_some() && self.sources.is_empty();
+        if silent || self.cursor_sample >= self.end_sample {
             return Ok(None);
         }
         let remaining = self.end_sample.saturating_sub(self.cursor_sample);
@@ -4297,20 +4596,15 @@ impl AudioMixer {
                 source.retire();
             }
         }
-        let mut mixed =
-            self.processor
-                .mix_chunk(&track_buffers, self.cursor_sample, sample_frames)?;
-        if let Some(meter) = &self.meter {
-            limit_and_meter_audio_mix(&mut mixed, self.output_channels, meter);
-        } else {
-            limit_audio_mix(&mut mixed);
-        }
+        let mixed = self
+            .processor
+            .mix_chunk(&track_buffers, self.cursor_sample, sample_frames)?;
         self.cursor_sample = chunk_end;
         Ok(Some(mixed))
     }
 
     #[cfg(test)]
-    fn render_remaining(&mut self) -> Result<Vec<f32>, MediaError> {
+    pub(crate) fn render_remaining(&mut self) -> Result<Vec<f32>, MediaError> {
         let sample_frames = self.end_sample.saturating_sub(self.cursor_sample);
         let capacity = usize::try_from(sample_frames)
             .unwrap_or(usize::MAX)
@@ -4732,13 +5026,13 @@ impl AudioRuntime {
 
     /// AU2 §5.8: apply a new audio mix without stopping the stream.
     pub(crate) fn update_audio_mix(&mut self, document: &Document) {
-        self.mixer.update_audio_mix(document);
+        self.mixer.update_audio_mix(document.timeline());
     }
 
     /// AU4 §3.8 rule 73: apply new clip audio shaping without stopping the
     /// stream. `false` asks the worker to fall back to stop-and-re-cue.
     pub(crate) fn update_clip_shaping(&mut self, document: &Document) -> bool {
-        self.mixer.update_clip_shaping(document)
+        self.mixer.update_clip_shaping(document.timeline())
     }
 
     /// AU2 §5.8: install a rebuilt peak table on a running stream, in the same
@@ -4976,9 +5270,7 @@ pub(crate) fn selected_audio_stream(
     input: &ffmpeg::format::context::Input,
     path: &Path,
 ) -> Result<usize, MediaError> {
-    input
-        .streams()
-        .best(ffmpeg::media::Type::Audio)
+    crate::codec_policy::best_stream(input, ffmpeg::media::Type::Audio)
         .map(|stream| stream.index())
         .ok_or_else(|| MediaError::Backend(format!("media {} has no audio stream", path.display())))
 }
@@ -6027,6 +6319,8 @@ mod tests {
         Document {
             investigator: None,
             imported_from: Vec::new(),
+            composites: Vec::new(),
+            opened: None,
             catalog: kinewright_core::MediaCatalog::default(),
             audio_mix: kinewright_core::AudioMix::default(),
             color_context: kinewright_core::ColorContext::default(),
@@ -6047,6 +6341,7 @@ mod tests {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -6725,6 +7020,8 @@ mod tests {
         };
         let document = Document {
             imported_from: Vec::new(),
+            composites: Vec::new(),
+            opened: None,
             investigator: None,
             catalog: kinewright_core::MediaCatalog::default(),
             audio_mix: AudioMix::default(),
@@ -6754,6 +7051,8 @@ mod tests {
         Document {
             investigator: None,
             imported_from: Vec::new(),
+            composites: Vec::new(),
+            opened: None,
             catalog: kinewright_core::MediaCatalog::default(),
             audio_mix: AudioMix {
                 tracks: Vec::new(),
@@ -6955,6 +7254,8 @@ mod tests {
         Document {
             investigator: None,
             imported_from: Vec::new(),
+            composites: Vec::new(),
+            opened: None,
             catalog: kinewright_core::MediaCatalog::default(),
             audio_mix: AudioMix::default(),
             color_context: kinewright_core::ColorContext::default(),
@@ -7084,6 +7385,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -8450,6 +8752,8 @@ mod tests {
         Document {
             investigator: None,
             imported_from: Vec::new(),
+            composites: Vec::new(),
+            opened: None,
             catalog: kinewright_core::MediaCatalog::default(),
             audio_mix: AudioMix {
                 tracks: Vec::new(),
@@ -9055,7 +9359,7 @@ mod tests {
             document.audio_mix.pan_law = law;
             let gain = db_gain(30);
             assert_eq!(
-                track_stage_parameters(&document, TrackId(1), 1),
+                track_stage_parameters(&document.audio_mix, TrackId(1), 1),
                 (true, gain, [gain, gain]),
                 "a mono device must hear no pan under {law:?}"
             );
@@ -9726,6 +10030,8 @@ mod tests {
         Document {
             investigator: None,
             imported_from: Vec::new(),
+            composites: Vec::new(),
+            opened: None,
             catalog: kinewright_core::MediaCatalog::default(),
             audio_mix: AudioMix::default(),
             color_context: kinewright_core::ColorContext::default(),
@@ -10919,8 +11225,8 @@ mod tests {
             document.audio_mix.tracks = vec![track_mix(1, -37, 41, false, false)];
             document
         };
-        let (_, _, parked) = track_stage_parameters(&document, TrackId(1), 2);
-        let mut stage = TrackStageRuntime::new(&document, TrackId(1), 2, 240, rate);
+        let (_, _, parked) = track_stage_parameters(&document.audio_mix, TrackId(1), 2);
+        let mut stage = TrackStageRuntime::new(document.timeline(), TrackId(1), 2, 240, rate);
         stage.gain_curve = Some(au4_curve(&[(0, -37)], KeyframeInterpolation::Linear));
         stage.pan_curve = Some(au4_curve(&[(0, 41)], KeyframeInterpolation::Linear));
         let (_, automated) = stage.automated_target(0);
@@ -11559,7 +11865,7 @@ mod tests {
             )),
             ..TrackMix::neutral(TrackId(1))
         }];
-        let mut stage = TrackStageRuntime::new(&document, TrackId(1), 2, 240, rate);
+        let mut stage = TrackStageRuntime::new(document.timeline(), TrackId(1), 2, 240, rate);
 
         // Read the anchors mid-project-frame, so the memo is warm for frame 2.
         let frame = frame_to_samples(TimeCode(2), rate, fps);
@@ -11573,7 +11879,7 @@ mod tests {
             &[(0, -600), (10, 0)],
             KeyframeInterpolation::Linear,
         ));
-        stage.retarget(&edited);
+        stage.retarget(&edited.audio_mix);
         assert_eq!(stage.curve_epoch, epoch.wrapping_add(1));
 
         // The very next sample of the same project frame reads the new curve.
@@ -11593,14 +11899,14 @@ mod tests {
         );
 
         let running = stage.ramp_index;
-        stage.retarget(&edited);
+        stage.retarget(&edited.audio_mix);
         assert_eq!(
             stage.ramp_index, running,
             "an unchanged tuple leaves the ramp exactly where it was"
         );
         let mut moved = edited.clone();
         moved.audio_mix.pan_law = PanLaw::ConstantPower;
-        stage.retarget(&moved);
+        stage.retarget(&moved.audio_mix);
         assert_eq!(stage.ramp_index, 0, "a pan law change must retarget");
     }
 
@@ -11621,7 +11927,7 @@ mod tests {
             )),
             ..TrackMix::neutral(TrackId(1))
         }];
-        let mut stage = TrackStageRuntime::new(&document, TrackId(1), 2, 240, rate);
+        let mut stage = TrackStageRuntime::new(document.timeline(), TrackId(1), 2, 240, rate);
         // The parked scalar the pre-AU4 completion would have used.
         let parked = stage.target;
         assert_eq!(parked[0].to_bits(), db_gain(-600).to_bits());
@@ -11630,14 +11936,14 @@ mod tests {
         let frames = 1_024_usize;
         stage.skip_ramp(start, frames, 240);
         let last = start + u64::try_from(frames - 1).unwrap();
-        let mut probe = TrackStageRuntime::new(&document, TrackId(1), 2, 240, rate);
+        let mut probe = TrackStageRuntime::new(document.timeline(), TrackId(1), 2, 240, rate);
         let expected = probe.automated_target(last).1;
         assert_eq!(stage.current[0].to_bits(), expected[0].to_bits());
         assert_ne!(stage.current[0].to_bits(), parked[0].to_bits());
 
         // A curve-free stage keeps AU1's behaviour exactly.
         let plain = processor_document(fps, 20, Vec::new());
-        let mut plain_stage = TrackStageRuntime::new(&plain, TrackId(1), 2, 240, rate);
+        let mut plain_stage = TrackStageRuntime::new(plain.timeline(), TrackId(1), 2, 240, rate);
         let before = plain_stage.current;
         plain_stage.skip_ramp(start, frames, 240);
         assert_eq!(plain_stage.current, before);
@@ -11717,7 +12023,7 @@ mod tests {
         let mut gained = document.clone();
         gained.tracks[0].clips[0].audio_gain_tenth_db = -120;
         gained.validate().unwrap();
-        assert!(mixer.update_clip_shaping(&gained));
+        assert!(mixer.update_clip_shaping(gained.timeline()));
         let after_gain = mixer.next_chunk().unwrap().unwrap();
 
         let mut enveloped = gained.clone();
@@ -11726,7 +12032,7 @@ mod tests {
             KeyframeInterpolation::Linear,
         ));
         enveloped.validate().unwrap();
-        assert!(mixer.update_clip_shaping(&enveloped));
+        assert!(mixer.update_clip_shaping(enveloped.timeline()));
 
         let mut reference = AudioMixer::open(&document, TimeCode::ZERO, 48_000, 2, None).unwrap();
         let reference_first = reference.next_chunk().unwrap().unwrap();
@@ -11748,12 +12054,12 @@ mod tests {
         let mut moved = enveloped.clone();
         moved.tracks[0].clips[1].timeline_start = TimeCode(17);
         moved.validate().unwrap();
-        assert!(!mixer.update_clip_shaping(&moved));
+        assert!(!mixer.update_clip_shaping(moved.timeline()));
 
         let mut trimmed = enveloped.clone();
         trimmed.tracks[1].clips[0].source_range = TimeCode(4)..TimeCode(13);
         trimmed.validate().unwrap();
-        assert!(!mixer.update_clip_shaping(&trimmed));
+        assert!(!mixer.update_clip_shaping(trimmed.timeline()));
     }
 
     /// AU4 §0 E24 (rule 59): an owner whose document inputs did **not** change
@@ -11800,16 +12106,17 @@ mod tests {
         // The same for a track stage.
         let mut document = processor_document(fps, 20, Vec::new());
         document.audio_mix.tracks = vec![track_mix(1, 0, 0, false, false)];
-        let mut stage = TrackStageRuntime::new(&document, TrackId(1), 2, ramp_frames, rate);
+        let mut stage =
+            TrackStageRuntime::new(document.timeline(), TrackId(1), 2, ramp_frames, rate);
         let mut moved = document.clone();
         moved.audio_mix.tracks = vec![track_mix(1, -120, 0, false, false)];
-        stage.retarget(&moved);
+        stage.retarget(&moved.audio_mix);
         let mut source = vec![1.0_f32; 100 * 2];
         let mut destination = vec![0.0_f32; 100 * 2];
         stage.apply(&source, &mut destination, ramp_frames, 0);
         let mid = stage.current;
         assert_ne!(mid[0].to_bits(), stage.target[0].to_bits());
-        stage.retarget(&moved);
+        stage.retarget(&moved.audio_mix);
         assert_eq!(stage.current[0].to_bits(), mid[0].to_bits());
         source.resize(200 * 2, 1.0);
         destination.resize(200 * 2, 0.0);

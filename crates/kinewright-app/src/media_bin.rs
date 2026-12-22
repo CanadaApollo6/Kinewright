@@ -3,8 +3,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use eframe::egui;
 use kinewright_core::{
     AssetId, ClipId, Effect, EffectId, IncidentId, IncidentOutcome, IncidentState, IncidentSubject,
-    LabelIncident, MediaKind, Operation, ParamValue, RecoveryKind, TimeCode, Track, TrackId,
-    TrackKind,
+    LabelIncident, MediaKind, Operation, ParamValue, RecoveryKind, TimeCode, Track, TrackKind,
 };
 
 use crate::{
@@ -118,11 +117,13 @@ impl KinewrightApp {
             );
             return;
         };
-        let clip_start = project.document.duration;
+        let clip_start = project.view().duration;
+        let (mut operations, document) = first_track_in_shot(project, asset.kind);
         if asset.kind == MediaKind::Image {
             // MO1 R25: a still lands as a 5 s freeze with the R10 fit baked in.
-            match still_placement_operations(&self.projects[project_index].document, &asset) {
-                Ok(operations) => {
+            match still_placement_operations(&document, &asset) {
+                Ok(placement) => {
+                    operations.extend(placement);
                     if let Err(error) = self.projects[project_index]
                         .send_manual_command(kinewright_core::Command::DoBatch(operations))
                     {
@@ -144,14 +145,14 @@ impl KinewrightApp {
             return;
         }
         if asset.kind == MediaKind::AudioVideo {
-            if self.add_audio_video_asset_to_timeline(project_index, &asset) {
+            if self.add_audio_video_asset_to_timeline(project_index, &asset, &document, operations)
+            {
                 self.projects[project_index].position = clip_start;
             }
             self.projects[project_index].cue_source_asset(asset_id);
             return;
         }
-        let Some(track_id) = self.projects[project_index]
-            .document
+        let Some(track_id) = document
             .tracks
             .iter()
             .find(|track| asset.kind.supports(track.kind))
@@ -170,9 +171,13 @@ impl KinewrightApp {
             at: clip_start,
             source: TimeCode::ZERO..asset.duration,
         };
-        if let Err(error) = self.projects[project_index]
-            .send_manual_command(kinewright_core::Command::Do(operation))
-        {
+        let command = if operations.is_empty() {
+            kinewright_core::Command::Do(operation)
+        } else {
+            operations.push(operation);
+            kinewright_core::Command::DoBatch(operations)
+        };
+        if let Err(error) = self.projects[project_index].send_manual_command(command) {
             self.note_manual_send_error(
                 error,
                 IncidentSubject::Asset(asset_id),
@@ -187,9 +192,12 @@ impl KinewrightApp {
         &mut self,
         project_index: usize,
         asset: &kinewright_core::MediaAsset,
+        document: &kinewright_core::Document,
+        mut operations: Vec<Operation>,
     ) -> bool {
-        match audio_video_placement_operations(&self.projects[project_index].document, asset) {
-            Ok(operations) => {
+        match audio_video_placement_operations(document, asset) {
+            Ok(placement) => {
+                operations.extend(placement);
                 if let Err(error) = self.projects[project_index]
                     .send_manual_command(kinewright_core::Command::DoBatch(operations))
                 {
@@ -259,6 +267,7 @@ impl KinewrightApp {
         ui.separator();
         ui.add_space(space::ONE);
         self.source_monitor_controls(ui);
+        self.shot_list(ui);
         if self.focused().document.media_pool.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(space::EIGHT);
@@ -621,6 +630,43 @@ impl KinewrightApp {
     }
 }
 
+/// A new shot has no tracks. The track the first media of its kind goes on, and
+/// the timeline with that track in it.
+fn first_track_in_shot(
+    project: &crate::project::ProjectSession,
+    kind: MediaKind,
+) -> (Vec<Operation>, Arc<kinewright_core::Document>) {
+    let view = Arc::clone(project.view());
+    let track_kind = if kind == MediaKind::Audio {
+        TrackKind::Audio
+    } else {
+        TrackKind::Video
+    };
+    if view.timeline_id() == kinewright_core::MAIN_TIMELINE
+        || view.tracks.iter().any(|track| track.kind == track_kind)
+    {
+        return (Vec::new(), view);
+    }
+    let Ok(id) = view.next_track_id() else {
+        return (Vec::new(), view);
+    };
+    let track = Operation::AddTrack {
+        track: Track {
+            id,
+            kind: track_kind,
+            name: None,
+            sync_lock: true,
+            clips: Vec::new(),
+        },
+    };
+    let mut with_track = kinewright_core::Document::clone(&view);
+    match track.apply(&mut with_track) {
+        Ok(()) => (vec![track], Arc::new(with_track)),
+        // Core gives the same refusal to the placement that follows.
+        Err(_) => (Vec::new(), view),
+    }
+}
+
 fn audio_video_placement_operations(
     document: &kinewright_core::Document,
     asset: &kinewright_core::MediaAsset,
@@ -639,7 +685,9 @@ fn audio_video_placement_operations(
     {
         track.id
     } else {
-        let track_id = next_track_id(document).ok_or("Track id space is exhausted")?;
+        let track_id = document
+            .next_track_id()
+            .map_err(|_| "Track id space is exhausted")?;
         operations.push(Operation::AddTrack {
             track: Track {
                 id: track_id,
@@ -651,7 +699,9 @@ fn audio_video_placement_operations(
         });
         track_id
     };
-    let first_clip = next_clip_id(document).ok_or("Clip id space is exhausted")?;
+    let first_clip = document
+        .next_clip_id()
+        .map_err(|_| "Clip id space is exhausted")?;
     let second_clip = first_clip
         .0
         .checked_add(1)
@@ -692,7 +742,9 @@ fn still_placement_operations(
         .find(|track| track.kind == TrackKind::Video)
         .map(|track| track.id)
         .ok_or("No video track exists for the still")?;
-    let clip = next_clip_id(document).ok_or("Clip id space is exhausted")?;
+    let clip = document
+        .next_clip_id()
+        .map_err(|_| "Clip id space is exhausted")?;
     let nominal = i64::from(crate::timeline_ui::nominal_fps(document.fps).max(1));
     let (fit_x, fit_y, fit_fine) = asset.resolution.map_or((100, 100, 10_000), |still| {
         kinewright_core::scale_to_frame_fit(still, document.resolution)
@@ -738,29 +790,6 @@ fn still_placement_operations(
     ])
 }
 
-fn next_track_id(document: &kinewright_core::Document) -> Option<TrackId> {
-    document
-        .tracks
-        .iter()
-        .map(|track| track.id.0)
-        .max()
-        .unwrap_or(0)
-        .checked_add(1)
-        .map(TrackId)
-}
-
-fn next_clip_id(document: &kinewright_core::Document) -> Option<ClipId> {
-    document
-        .tracks
-        .iter()
-        .flat_map(|track| &track.clips)
-        .map(|clip| clip.id.0)
-        .max()
-        .unwrap_or(0)
-        .checked_add(1)
-        .map(ClipId)
-}
-
 fn asset_metadata(asset: &kinewright_core::MediaAsset) -> String {
     let kind = match asset.kind {
         MediaKind::Video => "VIDEO",
@@ -804,7 +833,7 @@ pub(crate) fn tests_still_placement(
 mod tests {
     use std::path::PathBuf;
 
-    use kinewright_core::{Document, MediaAsset, Rational};
+    use kinewright_core::{Document, MediaAsset, Rational, TrackId};
 
     use super::*;
 
@@ -827,6 +856,8 @@ mod tests {
         let document = Document {
             investigator: None,
             imported_from: Vec::new(),
+            composites: Vec::new(),
+            opened: None,
             catalog: kinewright_core::MediaCatalog::default(),
             audio_mix: kinewright_core::AudioMix::default(),
             color_context: kinewright_core::ColorContext::default(),
@@ -879,6 +910,8 @@ mod tests {
         Document {
             investigator: None,
             imported_from: Vec::new(),
+            composites: Vec::new(),
+            opened: None,
             catalog: kinewright_core::MediaCatalog::default(),
             audio_mix: kinewright_core::AudioMix::default(),
             color_context: kinewright_core::ColorContext::default(),

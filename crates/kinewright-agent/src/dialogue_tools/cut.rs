@@ -152,16 +152,9 @@ fn emit(
     op: Operation,
 ) -> Result<(), Refusal> {
     let split = if let Operation::SplitClip { clip, .. } = &op {
-        let next = doc
-            .tracks
-            .iter()
-            .flat_map(|t| &t.clips)
-            .map(|c| c.id.0)
-            .max()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| request("clip id overflow"))?;
-        Some((ClipId(next), *origins.get(clip).unwrap_or(clip)))
+        // The id Core will give the new half, which is unused in every shot too.
+        let next = doc.next_clip_id().map_err(|e| request(e.to_string()))?;
+        Some((next, *origins.get(clip).unwrap_or(clip)))
     } else {
         None
     };
@@ -304,7 +297,7 @@ fn resolve(
         .find(|t| t.clips.iter().any(|c| c.id == clip.id))
         .ok_or(Refusal::Clip { clip: first.clip })?;
     if !doc.track_audible(track.id)
-        || !clip.content.is_media()
+        || !doc.clip_plays_media(clip)
         || !clip.enabled
         || clip.enabled_curve.is_some()
     {

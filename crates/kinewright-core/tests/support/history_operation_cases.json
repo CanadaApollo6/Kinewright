@@ -334,6 +334,436 @@
       }
     }
   },
+  "AddComposite": {
+    "document": {
+      "color_context": {
+        "delivery": {
+          "bit_depth": 8,
+          "confidence_basis_points": 10000,
+          "matrix": "bt709",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "limited",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "monitoring": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "pipeline_state": "managed_sdr_v1",
+        "working": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "linear",
+          "white_point": "d65"
+        }
+      },
+      "duration": 90,
+      "fps": {
+        "denominator": 1,
+        "numerator": 30
+      },
+      "media_pool": [
+        {
+          "color_description": {
+            "bit_depth": "unknown",
+            "confidence_basis_points": 0,
+            "matrix": "unknown",
+            "primaries": "unknown",
+            "provenance": "unknown",
+            "range": "unknown",
+            "transfer": "unknown",
+            "white_point": "unknown"
+          },
+          "duration": 600,
+          "fps": {
+            "denominator": 1,
+            "numerator": 30
+          },
+          "id": 1,
+          "kind": "AudioVideo",
+          "name": "a1",
+          "path": "a1.mp4",
+          "resolution": [
+            1920,
+            1080
+          ]
+        }
+      ],
+      "resolution": [
+        1920,
+        1080
+      ],
+      "tracks": [
+        {
+          "clips": [
+            {
+              "asset": 1,
+              "effects": [],
+              "id": 1,
+              "source_range": {
+                "end": 60,
+                "start": 0
+              },
+              "timeline_start": 0,
+              "transition_in": null
+            }
+          ],
+          "id": 1,
+          "kind": "Video"
+        },
+        {
+          "clips": [
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [],
+              "id": 2,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 0,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": {
+                "solid": {
+                  "b": 56,
+                  "g": 34,
+                  "r": 12
+                }
+              },
+              "effects": [],
+              "id": 3,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 20,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [],
+              "id": 4,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 40,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [
+                {
+                  "id": 7,
+                  "name": "brightness",
+                  "parameters": {
+                    "percent": 20
+                  }
+                }
+              ],
+              "id": 5,
+              "source_range": {
+                "end": 30,
+                "start": 0
+              },
+              "timeline_start": 60,
+              "transition_in": null
+            }
+          ],
+          "id": 2,
+          "kind": "Video"
+        },
+        {
+          "clips": [],
+          "id": 3,
+          "kind": "Audio"
+        }
+      ]
+    },
+    "operation": {
+      "AddComposite": {
+        "composite": 1,
+        "name": "Lower third"
+      }
+    }
+  },
+  "AddCompositeClip": {
+    "document": {
+      "color_context": {
+        "delivery": {
+          "bit_depth": 8,
+          "confidence_basis_points": 10000,
+          "matrix": "bt709",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "limited",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "monitoring": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "pipeline_state": "managed_sdr_v1",
+        "working": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "linear",
+          "white_point": "d65"
+        }
+      },
+      "composites": [
+        {
+          "duration": 30,
+          "fps": {
+            "denominator": 1,
+            "numerator": 30
+          },
+          "id": 1,
+          "name": "Lower third",
+          "resolution": [
+            1920,
+            1080
+          ],
+          "tracks": [
+            {
+              "clips": [
+                {
+                  "asset": 1,
+                  "effects": [],
+                  "id": 11,
+                  "source_range": {
+                    "end": 30,
+                    "start": 0
+                  },
+                  "timeline_start": 0,
+                  "transition_in": null
+                }
+              ],
+              "id": 11,
+              "kind": "Video"
+            },
+            {
+              "clips": [
+                {
+                  "asset": 0,
+                  "content": {
+                    "solid": {
+                      "b": 56,
+                      "g": 34,
+                      "r": 12
+                    }
+                  },
+                  "effects": [
+                    {
+                      "id": 9,
+                      "name": "brightness",
+                      "parameters": {
+                        "percent": 20
+                      }
+                    }
+                  ],
+                  "id": 12,
+                  "source_range": {
+                    "end": 10,
+                    "start": 0
+                  },
+                  "timeline_start": 5,
+                  "transition_in": null
+                }
+              ],
+              "id": 12,
+              "kind": "Video"
+            },
+            {
+              "clips": [
+                {
+                  "asset": 1,
+                  "effects": [],
+                  "id": 13,
+                  "source_range": {
+                    "end": 30,
+                    "start": 0
+                  },
+                  "timeline_start": 0,
+                  "transition_in": null
+                }
+              ],
+              "id": 13,
+              "kind": "Audio"
+            }
+          ]
+        }
+      ],
+      "duration": 90,
+      "fps": {
+        "denominator": 1,
+        "numerator": 30
+      },
+      "media_pool": [
+        {
+          "color_description": {
+            "bit_depth": "unknown",
+            "confidence_basis_points": 0,
+            "matrix": "unknown",
+            "primaries": "unknown",
+            "provenance": "unknown",
+            "range": "unknown",
+            "transfer": "unknown",
+            "white_point": "unknown"
+          },
+          "duration": 600,
+          "fps": {
+            "denominator": 1,
+            "numerator": 30
+          },
+          "id": 1,
+          "kind": "AudioVideo",
+          "name": "a1",
+          "path": "a1.mp4",
+          "resolution": [
+            1920,
+            1080
+          ]
+        }
+      ],
+      "resolution": [
+        1920,
+        1080
+      ],
+      "tracks": [
+        {
+          "clips": [
+            {
+              "asset": 1,
+              "effects": [],
+              "id": 1,
+              "source_range": {
+                "end": 60,
+                "start": 0
+              },
+              "timeline_start": 0,
+              "transition_in": null
+            }
+          ],
+          "id": 1,
+          "kind": "Video"
+        },
+        {
+          "clips": [
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [],
+              "id": 2,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 0,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": {
+                "solid": {
+                  "b": 56,
+                  "g": 34,
+                  "r": 12
+                }
+              },
+              "effects": [],
+              "id": 3,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 20,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [],
+              "id": 4,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 40,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [
+                {
+                  "id": 7,
+                  "name": "brightness",
+                  "parameters": {
+                    "percent": 20
+                  }
+                }
+              ],
+              "id": 5,
+              "source_range": {
+                "end": 30,
+                "start": 0
+              },
+              "timeline_start": 60,
+              "transition_in": null
+            }
+          ],
+          "id": 2,
+          "kind": "Video"
+        },
+        {
+          "clips": [],
+          "id": 3,
+          "kind": "Audio"
+        }
+      ]
+    },
+    "operation": {
+      "AddCompositeClip": {
+        "at": 60,
+        "composite": 1,
+        "source": {
+          "end": 30,
+          "start": 0
+        },
+        "track": 1
+      }
+    }
+  },
   "AddEffect": {
     "document": {
       "color_context": {
@@ -1216,6 +1646,293 @@
       }
     }
   },
+  "BreakComposite": {
+    "document": {
+      "color_context": {
+        "delivery": {
+          "bit_depth": 8,
+          "confidence_basis_points": 10000,
+          "matrix": "bt709",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "limited",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "monitoring": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "pipeline_state": "managed_sdr_v1",
+        "working": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "linear",
+          "white_point": "d65"
+        }
+      },
+      "composites": [
+        {
+          "duration": 30,
+          "fps": {
+            "denominator": 1,
+            "numerator": 30
+          },
+          "id": 1,
+          "name": "Lower third",
+          "resolution": [
+            1920,
+            1080
+          ],
+          "tracks": [
+            {
+              "clips": [
+                {
+                  "asset": 1,
+                  "effects": [],
+                  "id": 11,
+                  "source_range": {
+                    "end": 30,
+                    "start": 0
+                  },
+                  "timeline_start": 0,
+                  "transition_in": null
+                }
+              ],
+              "id": 11,
+              "kind": "Video"
+            },
+            {
+              "clips": [
+                {
+                  "asset": 0,
+                  "content": {
+                    "solid": {
+                      "b": 56,
+                      "g": 34,
+                      "r": 12
+                    }
+                  },
+                  "effects": [
+                    {
+                      "id": 9,
+                      "name": "brightness",
+                      "parameters": {
+                        "percent": 20
+                      }
+                    }
+                  ],
+                  "id": 12,
+                  "source_range": {
+                    "end": 10,
+                    "start": 0
+                  },
+                  "timeline_start": 5,
+                  "transition_in": null
+                }
+              ],
+              "id": 12,
+              "kind": "Video"
+            },
+            {
+              "clips": [
+                {
+                  "asset": 1,
+                  "effects": [],
+                  "id": 13,
+                  "source_range": {
+                    "end": 30,
+                    "start": 0
+                  },
+                  "timeline_start": 0,
+                  "transition_in": null
+                }
+              ],
+              "id": 13,
+              "kind": "Audio"
+            }
+          ]
+        }
+      ],
+      "duration": 90,
+      "fps": {
+        "denominator": 1,
+        "numerator": 30
+      },
+      "media_pool": [
+        {
+          "color_description": {
+            "bit_depth": "unknown",
+            "confidence_basis_points": 0,
+            "matrix": "unknown",
+            "primaries": "unknown",
+            "provenance": "unknown",
+            "range": "unknown",
+            "transfer": "unknown",
+            "white_point": "unknown"
+          },
+          "duration": 600,
+          "fps": {
+            "denominator": 1,
+            "numerator": 30
+          },
+          "id": 1,
+          "kind": "AudioVideo",
+          "name": "a1",
+          "path": "a1.mp4",
+          "resolution": [
+            1920,
+            1080
+          ]
+        }
+      ],
+      "resolution": [
+        1920,
+        1080
+      ],
+      "tracks": [
+        {
+          "clips": [
+            {
+              "asset": 1,
+              "effects": [],
+              "id": 1,
+              "source_range": {
+                "end": 60,
+                "start": 0
+              },
+              "timeline_start": 0,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": {
+                "composite": 1
+              },
+              "effects": [],
+              "id": 20,
+              "link": 1,
+              "source_range": {
+                "end": 30,
+                "start": 0
+              },
+              "timeline_start": 60,
+              "transition_in": null
+            }
+          ],
+          "id": 1,
+          "kind": "Video"
+        },
+        {
+          "clips": [
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [],
+              "id": 2,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 0,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": {
+                "solid": {
+                  "b": 56,
+                  "g": 34,
+                  "r": 12
+                }
+              },
+              "effects": [],
+              "id": 3,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 20,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [],
+              "id": 4,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 40,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [
+                {
+                  "id": 7,
+                  "name": "brightness",
+                  "parameters": {
+                    "percent": 20
+                  }
+                }
+              ],
+              "id": 5,
+              "source_range": {
+                "end": 30,
+                "start": 0
+              },
+              "timeline_start": 60,
+              "transition_in": null
+            }
+          ],
+          "id": 2,
+          "kind": "Video"
+        },
+        {
+          "clips": [
+            {
+              "asset": 0,
+              "content": {
+                "composite": 1
+              },
+              "effects": [],
+              "id": 21,
+              "link": 1,
+              "source_range": {
+                "end": 30,
+                "start": 0
+              },
+              "timeline_start": 60,
+              "transition_in": null
+            }
+          ],
+          "id": 3,
+          "kind": "Audio"
+        }
+      ]
+    },
+    "operation": {
+      "BreakComposite": {
+        "clips": [
+          20,
+          21
+        ]
+      }
+    }
+  },
   "ClearEffectKeyframes": {
     "document": {
       "color_context": {
@@ -2073,6 +2790,302 @@
       }
     }
   },
+  "InComposite": {
+    "document": {
+      "color_context": {
+        "delivery": {
+          "bit_depth": 8,
+          "confidence_basis_points": 10000,
+          "matrix": "bt709",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "limited",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "monitoring": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "pipeline_state": "managed_sdr_v1",
+        "working": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "linear",
+          "white_point": "d65"
+        }
+      },
+      "composites": [
+        {
+          "duration": 30,
+          "fps": {
+            "denominator": 1,
+            "numerator": 30
+          },
+          "id": 1,
+          "name": "Lower third",
+          "resolution": [
+            1920,
+            1080
+          ],
+          "tracks": [
+            {
+              "clips": [
+                {
+                  "asset": 1,
+                  "effects": [],
+                  "id": 11,
+                  "source_range": {
+                    "end": 30,
+                    "start": 0
+                  },
+                  "timeline_start": 0,
+                  "transition_in": null
+                }
+              ],
+              "id": 11,
+              "kind": "Video"
+            },
+            {
+              "clips": [
+                {
+                  "asset": 0,
+                  "content": {
+                    "solid": {
+                      "b": 56,
+                      "g": 34,
+                      "r": 12
+                    }
+                  },
+                  "effects": [
+                    {
+                      "id": 9,
+                      "name": "brightness",
+                      "parameters": {
+                        "percent": 20
+                      }
+                    }
+                  ],
+                  "id": 12,
+                  "source_range": {
+                    "end": 10,
+                    "start": 0
+                  },
+                  "timeline_start": 5,
+                  "transition_in": null
+                }
+              ],
+              "id": 12,
+              "kind": "Video"
+            },
+            {
+              "clips": [
+                {
+                  "asset": 1,
+                  "effects": [],
+                  "id": 13,
+                  "source_range": {
+                    "end": 30,
+                    "start": 0
+                  },
+                  "timeline_start": 0,
+                  "transition_in": null
+                }
+              ],
+              "id": 13,
+              "kind": "Audio"
+            }
+          ]
+        }
+      ],
+      "duration": 90,
+      "fps": {
+        "denominator": 1,
+        "numerator": 30
+      },
+      "media_pool": [
+        {
+          "color_description": {
+            "bit_depth": "unknown",
+            "confidence_basis_points": 0,
+            "matrix": "unknown",
+            "primaries": "unknown",
+            "provenance": "unknown",
+            "range": "unknown",
+            "transfer": "unknown",
+            "white_point": "unknown"
+          },
+          "duration": 600,
+          "fps": {
+            "denominator": 1,
+            "numerator": 30
+          },
+          "id": 1,
+          "kind": "AudioVideo",
+          "name": "a1",
+          "path": "a1.mp4",
+          "resolution": [
+            1920,
+            1080
+          ]
+        }
+      ],
+      "resolution": [
+        1920,
+        1080
+      ],
+      "tracks": [
+        {
+          "clips": [
+            {
+              "asset": 1,
+              "effects": [],
+              "id": 1,
+              "source_range": {
+                "end": 60,
+                "start": 0
+              },
+              "timeline_start": 0,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": {
+                "composite": 1
+              },
+              "effects": [],
+              "id": 20,
+              "link": 1,
+              "source_range": {
+                "end": 30,
+                "start": 0
+              },
+              "timeline_start": 60,
+              "transition_in": null
+            }
+          ],
+          "id": 1,
+          "kind": "Video"
+        },
+        {
+          "clips": [
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [],
+              "id": 2,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 0,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": {
+                "solid": {
+                  "b": 56,
+                  "g": 34,
+                  "r": 12
+                }
+              },
+              "effects": [],
+              "id": 3,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 20,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [],
+              "id": 4,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 40,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [
+                {
+                  "id": 7,
+                  "name": "brightness",
+                  "parameters": {
+                    "percent": 20
+                  }
+                }
+              ],
+              "id": 5,
+              "source_range": {
+                "end": 30,
+                "start": 0
+              },
+              "timeline_start": 60,
+              "transition_in": null
+            }
+          ],
+          "id": 2,
+          "kind": "Video"
+        },
+        {
+          "clips": [
+            {
+              "asset": 0,
+              "content": {
+                "composite": 1
+              },
+              "effects": [],
+              "id": 21,
+              "link": 1,
+              "source_range": {
+                "end": 30,
+                "start": 0
+              },
+              "timeline_start": 60,
+              "transition_in": null
+            }
+          ],
+          "id": 3,
+          "kind": "Audio"
+        }
+      ]
+    },
+    "operation": {
+      "InComposite": {
+        "composite": 1,
+        "operation": {
+          "AddSolidClip": {
+            "color": {
+              "b": 3,
+              "g": 2,
+              "r": 1
+            },
+            "duration": 10,
+            "timeline_start": 20,
+            "track": 12
+          }
+        }
+      }
+    }
+  },
   "InsertEffect": {
     "document": {
       "color_context": {
@@ -2354,6 +3367,265 @@
       }
     }
   },
+  "MakeComposite": {
+    "document": {
+      "color_context": {
+        "delivery": {
+          "bit_depth": 8,
+          "confidence_basis_points": 10000,
+          "matrix": "bt709",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "limited",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "monitoring": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "pipeline_state": "managed_sdr_v1",
+        "working": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "linear",
+          "white_point": "d65"
+        }
+      },
+      "composites": [
+        {
+          "duration": 30,
+          "fps": {
+            "denominator": 1,
+            "numerator": 30
+          },
+          "id": 1,
+          "name": "Lower third",
+          "resolution": [
+            1920,
+            1080
+          ],
+          "tracks": [
+            {
+              "clips": [
+                {
+                  "asset": 1,
+                  "effects": [],
+                  "id": 11,
+                  "source_range": {
+                    "end": 30,
+                    "start": 0
+                  },
+                  "timeline_start": 0,
+                  "transition_in": null
+                }
+              ],
+              "id": 11,
+              "kind": "Video"
+            },
+            {
+              "clips": [
+                {
+                  "asset": 0,
+                  "content": {
+                    "solid": {
+                      "b": 56,
+                      "g": 34,
+                      "r": 12
+                    }
+                  },
+                  "effects": [
+                    {
+                      "id": 9,
+                      "name": "brightness",
+                      "parameters": {
+                        "percent": 20
+                      }
+                    }
+                  ],
+                  "id": 12,
+                  "source_range": {
+                    "end": 10,
+                    "start": 0
+                  },
+                  "timeline_start": 5,
+                  "transition_in": null
+                }
+              ],
+              "id": 12,
+              "kind": "Video"
+            },
+            {
+              "clips": [
+                {
+                  "asset": 1,
+                  "effects": [],
+                  "id": 13,
+                  "source_range": {
+                    "end": 30,
+                    "start": 0
+                  },
+                  "timeline_start": 0,
+                  "transition_in": null
+                }
+              ],
+              "id": 13,
+              "kind": "Audio"
+            }
+          ]
+        }
+      ],
+      "duration": 90,
+      "fps": {
+        "denominator": 1,
+        "numerator": 30
+      },
+      "media_pool": [
+        {
+          "color_description": {
+            "bit_depth": "unknown",
+            "confidence_basis_points": 0,
+            "matrix": "unknown",
+            "primaries": "unknown",
+            "provenance": "unknown",
+            "range": "unknown",
+            "transfer": "unknown",
+            "white_point": "unknown"
+          },
+          "duration": 600,
+          "fps": {
+            "denominator": 1,
+            "numerator": 30
+          },
+          "id": 1,
+          "kind": "AudioVideo",
+          "name": "a1",
+          "path": "a1.mp4",
+          "resolution": [
+            1920,
+            1080
+          ]
+        }
+      ],
+      "resolution": [
+        1920,
+        1080
+      ],
+      "tracks": [
+        {
+          "clips": [
+            {
+              "asset": 1,
+              "effects": [],
+              "id": 1,
+              "source_range": {
+                "end": 60,
+                "start": 0
+              },
+              "timeline_start": 0,
+              "transition_in": null
+            }
+          ],
+          "id": 1,
+          "kind": "Video"
+        },
+        {
+          "clips": [
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [],
+              "id": 2,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 0,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": {
+                "solid": {
+                  "b": 56,
+                  "g": 34,
+                  "r": 12
+                }
+              },
+              "effects": [],
+              "id": 3,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 20,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [],
+              "id": 4,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 40,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [
+                {
+                  "id": 7,
+                  "name": "brightness",
+                  "parameters": {
+                    "percent": 20
+                  }
+                }
+              ],
+              "id": 5,
+              "source_range": {
+                "end": 30,
+                "start": 0
+              },
+              "timeline_start": 60,
+              "transition_in": null
+            }
+          ],
+          "id": 2,
+          "kind": "Video"
+        },
+        {
+          "clips": [],
+          "id": 3,
+          "kind": "Audio"
+        }
+      ]
+    },
+    "operation": {
+      "MakeComposite": {
+        "clips": [
+          1,
+          2,
+          3
+        ],
+        "composite": 2,
+        "name": "Opening"
+      }
+    }
+  },
   "MoveClip": {
     "document": {
       "color_context": {
@@ -2600,6 +3872,158 @@
       "MoveMarker": {
         "marker": 2,
         "to": 3
+      }
+    }
+  },
+  "OverwriteMove": {
+    "document": {
+      "color_context": {
+        "delivery": {
+          "bit_depth": 8,
+          "confidence_basis_points": 10000,
+          "matrix": "bt709",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "limited",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "monitoring": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "pipeline_state": "managed_sdr_v1",
+        "working": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "linear",
+          "white_point": "d65"
+        }
+      },
+      "duration": 75,
+      "fps": {
+        "denominator": 1,
+        "numerator": 30
+      },
+      "media_pool": [
+        {
+          "color_description": {
+            "bit_depth": "unknown",
+            "confidence_basis_points": 0,
+            "matrix": "unknown",
+            "primaries": "unknown",
+            "provenance": "unknown",
+            "range": "unknown",
+            "transfer": "unknown",
+            "white_point": "unknown"
+          },
+          "duration": 300,
+          "fps": {
+            "denominator": 1,
+            "numerator": 30
+          },
+          "id": 1,
+          "kind": "Video",
+          "name": "asset-1",
+          "path": "asset-1.mp4",
+          "resolution": [
+            1920,
+            1080
+          ]
+        }
+      ],
+      "resolution": [
+        1920,
+        1080
+      ],
+      "tracks": [
+        {
+          "clips": [
+            {
+              "asset": 1,
+              "audio_gain_curve": {
+                "keyframes": [
+                  {
+                    "at": 0,
+                    "interpolation": "linear",
+                    "value": 0
+                  },
+                  {
+                    "at": 59,
+                    "interpolation": "linear",
+                    "value": -590
+                  }
+                ]
+              },
+              "effects": [
+                {
+                  "id": 1,
+                  "keyframes": {
+                    "exposure_milli_stops": {
+                      "keyframes": [
+                        {
+                          "at": 0,
+                          "interpolation": "linear",
+                          "value": 0
+                        },
+                        {
+                          "at": 59,
+                          "interpolation": "linear",
+                          "value": 4720
+                        }
+                      ]
+                    }
+                  },
+                  "name": "primary_correction",
+                  "parameters": {
+                    "exposure_milli_stops": 0
+                  }
+                }
+              ],
+              "id": 1,
+              "source_range": {
+                "end": 60,
+                "start": 0
+              },
+              "timeline_start": 0,
+              "transition_in": null
+            },
+            {
+              "asset": 1,
+              "effects": [],
+              "id": 2,
+              "source_range": {
+                "end": 15,
+                "start": 0
+              },
+              "timeline_start": 60,
+              "transition_in": null
+            }
+          ],
+          "id": 1,
+          "kind": "Video"
+        }
+      ]
+    },
+    "operation": {
+      "OverwriteMove": {
+        "moves": [
+          {
+            "clip": 2,
+            "to": 20,
+            "to_track": 1
+          }
+        ]
       }
     }
   },
@@ -3265,6 +4689,259 @@
     "operation": {
       "RemoveBin": {
         "bin": 1
+      }
+    }
+  },
+  "RemoveComposite": {
+    "document": {
+      "color_context": {
+        "delivery": {
+          "bit_depth": 8,
+          "confidence_basis_points": 10000,
+          "matrix": "bt709",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "limited",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "monitoring": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "pipeline_state": "managed_sdr_v1",
+        "working": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "linear",
+          "white_point": "d65"
+        }
+      },
+      "composites": [
+        {
+          "duration": 30,
+          "fps": {
+            "denominator": 1,
+            "numerator": 30
+          },
+          "id": 1,
+          "name": "Lower third",
+          "resolution": [
+            1920,
+            1080
+          ],
+          "tracks": [
+            {
+              "clips": [
+                {
+                  "asset": 1,
+                  "effects": [],
+                  "id": 11,
+                  "source_range": {
+                    "end": 30,
+                    "start": 0
+                  },
+                  "timeline_start": 0,
+                  "transition_in": null
+                }
+              ],
+              "id": 11,
+              "kind": "Video"
+            },
+            {
+              "clips": [
+                {
+                  "asset": 0,
+                  "content": {
+                    "solid": {
+                      "b": 56,
+                      "g": 34,
+                      "r": 12
+                    }
+                  },
+                  "effects": [
+                    {
+                      "id": 9,
+                      "name": "brightness",
+                      "parameters": {
+                        "percent": 20
+                      }
+                    }
+                  ],
+                  "id": 12,
+                  "source_range": {
+                    "end": 10,
+                    "start": 0
+                  },
+                  "timeline_start": 5,
+                  "transition_in": null
+                }
+              ],
+              "id": 12,
+              "kind": "Video"
+            },
+            {
+              "clips": [
+                {
+                  "asset": 1,
+                  "effects": [],
+                  "id": 13,
+                  "source_range": {
+                    "end": 30,
+                    "start": 0
+                  },
+                  "timeline_start": 0,
+                  "transition_in": null
+                }
+              ],
+              "id": 13,
+              "kind": "Audio"
+            }
+          ]
+        }
+      ],
+      "duration": 90,
+      "fps": {
+        "denominator": 1,
+        "numerator": 30
+      },
+      "media_pool": [
+        {
+          "color_description": {
+            "bit_depth": "unknown",
+            "confidence_basis_points": 0,
+            "matrix": "unknown",
+            "primaries": "unknown",
+            "provenance": "unknown",
+            "range": "unknown",
+            "transfer": "unknown",
+            "white_point": "unknown"
+          },
+          "duration": 600,
+          "fps": {
+            "denominator": 1,
+            "numerator": 30
+          },
+          "id": 1,
+          "kind": "AudioVideo",
+          "name": "a1",
+          "path": "a1.mp4",
+          "resolution": [
+            1920,
+            1080
+          ]
+        }
+      ],
+      "resolution": [
+        1920,
+        1080
+      ],
+      "tracks": [
+        {
+          "clips": [
+            {
+              "asset": 1,
+              "effects": [],
+              "id": 1,
+              "source_range": {
+                "end": 60,
+                "start": 0
+              },
+              "timeline_start": 0,
+              "transition_in": null
+            }
+          ],
+          "id": 1,
+          "kind": "Video"
+        },
+        {
+          "clips": [
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [],
+              "id": 2,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 0,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": {
+                "solid": {
+                  "b": 56,
+                  "g": 34,
+                  "r": 12
+                }
+              },
+              "effects": [],
+              "id": 3,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 20,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [],
+              "id": 4,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 40,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [
+                {
+                  "id": 7,
+                  "name": "brightness",
+                  "parameters": {
+                    "percent": 20
+                  }
+                }
+              ],
+              "id": 5,
+              "source_range": {
+                "end": 30,
+                "start": 0
+              },
+              "timeline_start": 60,
+              "transition_in": null
+            }
+          ],
+          "id": 2,
+          "kind": "Video"
+        },
+        {
+          "clips": [],
+          "id": 3,
+          "kind": "Audio"
+        }
+      ]
+    },
+    "operation": {
+      "RemoveComposite": {
+        "composite": 1
       }
     }
   },
@@ -4340,6 +6017,260 @@
     "operation": {
       "RemoveTransition": {
         "clip": 1
+      }
+    }
+  },
+  "RenameComposite": {
+    "document": {
+      "color_context": {
+        "delivery": {
+          "bit_depth": 8,
+          "confidence_basis_points": 10000,
+          "matrix": "bt709",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "limited",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "monitoring": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "pipeline_state": "managed_sdr_v1",
+        "working": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "linear",
+          "white_point": "d65"
+        }
+      },
+      "composites": [
+        {
+          "duration": 30,
+          "fps": {
+            "denominator": 1,
+            "numerator": 30
+          },
+          "id": 1,
+          "name": "Lower third",
+          "resolution": [
+            1920,
+            1080
+          ],
+          "tracks": [
+            {
+              "clips": [
+                {
+                  "asset": 1,
+                  "effects": [],
+                  "id": 11,
+                  "source_range": {
+                    "end": 30,
+                    "start": 0
+                  },
+                  "timeline_start": 0,
+                  "transition_in": null
+                }
+              ],
+              "id": 11,
+              "kind": "Video"
+            },
+            {
+              "clips": [
+                {
+                  "asset": 0,
+                  "content": {
+                    "solid": {
+                      "b": 56,
+                      "g": 34,
+                      "r": 12
+                    }
+                  },
+                  "effects": [
+                    {
+                      "id": 9,
+                      "name": "brightness",
+                      "parameters": {
+                        "percent": 20
+                      }
+                    }
+                  ],
+                  "id": 12,
+                  "source_range": {
+                    "end": 10,
+                    "start": 0
+                  },
+                  "timeline_start": 5,
+                  "transition_in": null
+                }
+              ],
+              "id": 12,
+              "kind": "Video"
+            },
+            {
+              "clips": [
+                {
+                  "asset": 1,
+                  "effects": [],
+                  "id": 13,
+                  "source_range": {
+                    "end": 30,
+                    "start": 0
+                  },
+                  "timeline_start": 0,
+                  "transition_in": null
+                }
+              ],
+              "id": 13,
+              "kind": "Audio"
+            }
+          ]
+        }
+      ],
+      "duration": 90,
+      "fps": {
+        "denominator": 1,
+        "numerator": 30
+      },
+      "media_pool": [
+        {
+          "color_description": {
+            "bit_depth": "unknown",
+            "confidence_basis_points": 0,
+            "matrix": "unknown",
+            "primaries": "unknown",
+            "provenance": "unknown",
+            "range": "unknown",
+            "transfer": "unknown",
+            "white_point": "unknown"
+          },
+          "duration": 600,
+          "fps": {
+            "denominator": 1,
+            "numerator": 30
+          },
+          "id": 1,
+          "kind": "AudioVideo",
+          "name": "a1",
+          "path": "a1.mp4",
+          "resolution": [
+            1920,
+            1080
+          ]
+        }
+      ],
+      "resolution": [
+        1920,
+        1080
+      ],
+      "tracks": [
+        {
+          "clips": [
+            {
+              "asset": 1,
+              "effects": [],
+              "id": 1,
+              "source_range": {
+                "end": 60,
+                "start": 0
+              },
+              "timeline_start": 0,
+              "transition_in": null
+            }
+          ],
+          "id": 1,
+          "kind": "Video"
+        },
+        {
+          "clips": [
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [],
+              "id": 2,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 0,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": {
+                "solid": {
+                  "b": 56,
+                  "g": 34,
+                  "r": 12
+                }
+              },
+              "effects": [],
+              "id": 3,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 20,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [],
+              "id": 4,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 40,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [
+                {
+                  "id": 7,
+                  "name": "brightness",
+                  "parameters": {
+                    "percent": 20
+                  }
+                }
+              ],
+              "id": 5,
+              "source_range": {
+                "end": 30,
+                "start": 0
+              },
+              "timeline_start": 60,
+              "transition_in": null
+            }
+          ],
+          "id": 2,
+          "kind": "Video"
+        },
+        {
+          "clips": [],
+          "id": 3,
+          "kind": "Audio"
+        }
+      ]
+    },
+    "operation": {
+      "RenameComposite": {
+        "composite": 1,
+        "name": "Lower third with the speaker's name and role"
       }
     }
   },

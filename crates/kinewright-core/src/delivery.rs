@@ -1,14 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    ClipContent, ColorBitDepth, ColorDescription, ColorMatrix, ColorPrimaries, ColorProvenance,
-    ColorRange, ColorSourceError, ColorSourceProfileAssumption, ColorTransfer, ColorWhitePoint,
-    Document, Effect, EffectId, ExportCancellation, ExportSettings, MediaKind, OpError, ParamValue,
-    QaIssue, QaSeverity, TrackKind, classify_source, classify_source_with_assumption, qa_document,
+    Clip, ClipContent, ColorBitDepth, ColorDescription, ColorMatrix, ColorPrimaries,
+    ColorProvenance, ColorRange, ColorSourceError, ColorSourceProfileAssumption, ColorTransfer,
+    ColorWhitePoint, CompositeId, Document, Effect, EffectId, ExportCancellation, ExportSettings,
+    MediaKind, OpError, ParamValue, QaIssue, QaSeverity, TrackKind, classify_source,
+    classify_source_with_assumption, qa_document,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -687,72 +688,162 @@ pub fn document_for_delivery_variant(
             y: variant.focus_y_percent,
         });
     }
-    let mut output = document.clone();
-    output.resolution = variant.aspect.resolution();
-    let mut next_effect_id = output
-        .tracks
-        .iter()
-        .flat_map(|track| &track.clips)
-        .flat_map(|clip| &clip.effects)
-        .map(|effect| effect.id.0)
-        .max()
-        .unwrap_or(0)
-        .checked_add(1)
-        .ok_or(DeliveryVariantError::EffectIdExhausted)?;
-    let (width, height) = output.resolution;
+    let resolution = variant.aspect.resolution();
+    let (width, height) = resolution;
     let aspect_basis_points = u64::from(width)
         .saturating_mul(10_000)
         .saturating_add(u64::from(height) / 2)
         / u64::from(height);
     let aspect_basis_points = i64::try_from(aspect_basis_points).unwrap_or(i64::MAX);
-    for clip in output.tracks.iter_mut().flat_map(|track| &mut track.clips) {
-        // Generated full-frame content (titles, MO2 adjustments and solids)
-        // is never auto-reframed.
-        if !clip.content.references_asset() {
-            continue;
-        }
-        let authored_reframe = clip
-            .effects
-            .iter()
-            .find(|effect| {
-                effect.name == "reframe"
-                    && !effect.keyframes.is_empty()
-                    && effect.parameters.get("target_aspect_basis_points")
-                        == Some(&ParamValue::Integer(aspect_basis_points))
-            })
-            .cloned();
-        clip.effects.retain(|effect| effect.name != "reframe");
-        if let Some(effect) = authored_reframe {
-            clip.effects.push(effect);
-            continue;
-        }
-        let mut parameters = BTreeMap::new();
-        parameters.insert(
-            "target_aspect_basis_points".to_owned(),
-            ParamValue::Integer(aspect_basis_points),
-        );
-        parameters.insert(
-            "focus_x_percent".to_owned(),
-            ParamValue::Integer(i64::from(variant.focus_x_percent)),
-        );
-        parameters.insert(
-            "focus_y_percent".to_owned(),
-            ParamValue::Integer(i64::from(variant.focus_y_percent)),
-        );
-        clip.effects.push(Effect {
-            enabled: true,
-            enabled_curve: None,
-            id: EffectId(next_effect_id),
-            name: "reframe".to_owned(),
-            parameters,
-            keyframes: BTreeMap::default(),
-        });
-        next_effect_id = next_effect_id
+    let mut reframes = DeliveryReframes {
+        aspect_basis_points,
+        variant,
+        laid_out: shots_laid_out_again(document, aspect_basis_points),
+        next_effect_id: document
+            .every_clip()
+            .flat_map(|clip| &clip.effects)
+            .map(|effect| effect.id.0)
+            .max()
+            .unwrap_or(0)
             .checked_add(1)
-            .ok_or(DeliveryVariantError::EffectIdExhausted)?;
+            .ok_or(DeliveryVariantError::EffectIdExhausted)?,
+    };
+    let mut output = document.clone();
+    output.resolution = resolution;
+    for clip in output.tracks.iter_mut().flat_map(|track| &mut track.clips) {
+        reframes.apply(clip)?;
+    }
+    for shot in &mut output.composites {
+        if !reframes.laid_out.contains(&shot.id) {
+            continue;
+        }
+        // A shot drawn at half the project's size stays at half of it.
+        let scaled = |new: u32, shot: u32, project: u32| {
+            let size = u64::from(new) * u64::from(shot) / u64::from(project.max(1));
+            u32::try_from(size).unwrap_or(new).max(1)
+        };
+        shot.resolution = (
+            scaled(width, shot.resolution.0, document.resolution.0),
+            scaled(height, shot.resolution.1, document.resolution.1),
+        );
+        for clip in shot.tracks.iter_mut().flat_map(|track| &mut track.clips) {
+            reframes.apply(clip)?;
+        }
     }
     output.validate()?;
     Ok(output)
+}
+
+/// The reframe a clip was given by hand for this delivery aspect, if any.
+fn authored_reframe(clip: &Clip, aspect_basis_points: i64) -> Option<&Effect> {
+    clip.effects.iter().find(|effect| {
+        effect.name == "reframe"
+            && !effect.keyframes.is_empty()
+            && effect.parameters.get("target_aspect_basis_points")
+                == Some(&ParamValue::Integer(aspect_basis_points))
+    })
+}
+
+/// The composite shots delivery lays out again in the new frame, so that they
+/// look the way their layers would flat (MO3).
+///
+/// These have the project's shape everywhere they are shown. Any other shot is a
+/// picture inside a frame, and so is one whose clip was reframed by hand; those
+/// are cropped like footage.
+fn shots_laid_out_again(document: &Document, aspect_basis_points: i64) -> BTreeSet<CompositeId> {
+    let project = document.timeline_id();
+    // Which timelines show each shot.
+    let mut shown = BTreeMap::<CompositeId, BTreeSet<CompositeId>>::new();
+    let mut pictures = BTreeSet::new();
+    let mut waiting = vec![document.timeline()];
+    while let Some(timeline) = waiting.pop() {
+        for clip in timeline.tracks.iter().flat_map(|track| &track.clips) {
+            let ClipContent::Composite(id) = clip.content else {
+                continue;
+            };
+            if authored_reframe(clip, aspect_basis_points).is_some() {
+                pictures.insert(id);
+            }
+            let first = !shown.contains_key(&id);
+            shown.entry(id).or_default().insert(timeline.id);
+            if first && let Some(shot) = document.composite_timeline(id) {
+                let (width, height) = shot.resolution;
+                if u64::from(width) * u64::from(document.resolution.1)
+                    != u64::from(height) * u64::from(document.resolution.0)
+                {
+                    pictures.insert(id);
+                }
+                waiting.push(shot);
+            }
+        }
+    }
+    let mut laid_out: BTreeSet<_> = shown
+        .keys()
+        .copied()
+        .filter(|id| !pictures.contains(id))
+        .collect();
+    loop {
+        let kept: BTreeSet<_> = laid_out
+            .iter()
+            .copied()
+            .filter(|id| {
+                shown[id]
+                    .iter()
+                    .all(|timeline| *timeline == project || laid_out.contains(timeline))
+            })
+            .collect();
+        if kept.len() == laid_out.len() {
+            return kept;
+        }
+        laid_out = kept;
+    }
+}
+
+struct DeliveryReframes {
+    aspect_basis_points: i64,
+    variant: DeliveryVariant,
+    laid_out: BTreeSet<CompositeId>,
+    next_effect_id: u64,
+}
+
+impl DeliveryReframes {
+    fn apply(&mut self, clip: &mut Clip) -> Result<(), DeliveryVariantError> {
+        let laid_out = match clip.content {
+            ClipContent::Composite(shot) => self.laid_out.contains(&shot),
+            // Generated full-frame content (titles, MO2 adjustments and solids)
+            // is never auto-reframed.
+            _ if !clip.content.references_asset() => return Ok(()),
+            _ => false,
+        };
+        let authored = authored_reframe(clip, self.aspect_basis_points).cloned();
+        clip.effects.retain(|effect| effect.name != "reframe");
+        if laid_out {
+            return Ok(());
+        }
+        if let Some(effect) = authored {
+            clip.effects.push(effect);
+            return Ok(());
+        }
+        let parameters = [
+            ("target_aspect_basis_points", self.aspect_basis_points),
+            ("focus_x_percent", i64::from(self.variant.focus_x_percent)),
+            ("focus_y_percent", i64::from(self.variant.focus_y_percent)),
+        ]
+        .map(|(name, value)| (name.to_owned(), ParamValue::Integer(value)));
+        clip.effects.push(Effect {
+            enabled: true,
+            enabled_curve: None,
+            id: EffectId(self.next_effect_id),
+            name: "reframe".to_owned(),
+            parameters: BTreeMap::from(parameters),
+            keyframes: BTreeMap::default(),
+        });
+        self.next_effect_id = self
+            .next_effect_id
+            .checked_add(1)
+            .ok_or(DeliveryVariantError::EffectIdExhausted)?;
+        Ok(())
+    }
 }
 
 /// A managed delivery encode refused for a typed colour reason.
@@ -1500,6 +1591,7 @@ mod tests {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -2082,6 +2174,7 @@ mod tests {
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,

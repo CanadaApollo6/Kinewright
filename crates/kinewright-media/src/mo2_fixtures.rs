@@ -67,6 +67,7 @@ pub(crate) fn clip(
         effects,
         transition_in: None,
         link: None,
+        picture_only: false,
         audio_gain_tenth_db: 0,
         audio_fade_in_frames: TimeCode::ZERO,
         audio_fade_out_frames: TimeCode::ZERO,
@@ -82,11 +83,11 @@ pub(crate) fn solid(id: u64, rgb: [u8; 3], blend_mode: BlendMode, effects: Vec<E
     clip(id, content, blend_mode, effects)
 }
 
-fn adjustment(id: u64, blend_mode: BlendMode, effects: Vec<Effect>) -> Clip {
+pub(crate) fn adjustment(id: u64, blend_mode: BlendMode, effects: Vec<Effect>) -> Clip {
     clip(id, ClipContent::Adjustment, blend_mode, effects)
 }
 
-fn title_clip(id: u64, position: TitlePosition, effects: Vec<Effect>) -> Clip {
+pub(crate) fn title_clip(id: u64, position: TitlePosition, effects: Vec<Effect>) -> Clip {
     let title = Title {
         text: "MO2".to_owned(),
         position,

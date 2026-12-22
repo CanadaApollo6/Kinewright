@@ -5,8 +5,8 @@ use super::{
     AudioBusId, AudioQcArgs, AudioRepairArgs, BTreeMap, BTreeSet, BeatMontageCadenceContract,
     COLOR_QC_DESCRIPTION, CallToolResult, CapabilityDescriptor, CapabilityKind, CaptionMotion,
     CaptionPreset, ClipId, ColorContextArgs, ColorCurvesPlanArgs, ColorNodeKind, ColorQcArgs,
-    ColorWheelsPlanArgs, DeliveryAspect, DeliveryEncodeDepth, DeliveryProfile, Deserialize,
-    EffectId, ExportJobId, IncidentOutcome, JsonSchema, LutNodePlanArgs,
+    ColorWheelsPlanArgs, CompositeId, DeliveryAspect, DeliveryEncodeDepth, DeliveryProfile,
+    Deserialize, EffectId, ExportJobId, IncidentOutcome, JsonSchema, LutNodePlanArgs,
     MATTE_TRACK_DEAD_ZONE_BASIS_POINTS, MATTE_TRACK_MAX_STEP_BASIS_POINTS, MATTE_TRACKING_BOUNDARY,
     MediaCacheFamily, MediaKind, MotionPlanArgs, Operation, PathBuf, PlanShotMatchArgs,
     PreparedPlanId, PrimaryCorrectionPlanArgs, RenderColorProofArgs, SecondaryCorrectionPlanArgs,
@@ -263,6 +263,17 @@ pub(super) fn open_capabilities(tools: &[Tool], args: CapabilityArgs) -> CallToo
 pub(super) struct ClipInfoArgs {
     /// Stable clip id shown by `get_timeline_state`.
     pub(super) clip_id: ClipId,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CompositeShotArgs {
+    /// Composite shot id, as listed by `get_timeline_state`.
+    pub(super) composite: CompositeId,
+    /// Also render this frame of the shot on its own, counted in the shot's
+    /// own frames from 0.
+    #[serde(default)]
+    pub(super) timecode: Option<TimeCode>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -793,6 +804,22 @@ pub(super) struct SourceProgramEditArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReviewRangeArgs {
+    pub(super) expected_revision: TimelineRevision,
+    /// Half-open frame interval on the source or program clock.
+    pub(super) range: TranscriptRangeArgs,
+    /// Omit for the current timeline. Cannot be combined with `plan_id`.
+    pub(super) asset_id: Option<AssetId>,
+    /// Audition an existing prepared edit without committing or discarding it.
+    pub(super) plan_id: Option<PreparedPlanId>,
+    /// Frames of context on each side, clipped at the media boundaries.
+    pub(super) handle_frames: Option<u32>,
+    /// Choose `mp4` for motion or `frames_and_audio` for timed stills plus stereo WAV.
+    pub(super) format: kinewright_core::ReviewFormat,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct SourceStoryboardArgs {
     /// Stable video asset id shown by `get_timeline_state`, `get_source_info`, or `search_media`.
     pub(super) asset_id: AssetId,
@@ -1319,6 +1346,26 @@ pub(super) struct EditPlanArgs {
     pub(super) operations: Vec<PlanOperation>,
 }
 
+/// Keep the complete Operation schema for persisted history. Only advertise
+/// operations the raw plan path can accept, including inside a shot.
+fn edit_plan_schema() -> std::sync::Arc<rmcp::model::JsonObject> {
+    let mut schema = schema_object::<EditPlanArgs>();
+    let definitions = std::sync::Arc::make_mut(&mut schema)
+        .get_mut("$defs")
+        .expect("edit plan schema definitions");
+    let variants = definitions["Operation"]["oneOf"]
+        .as_array_mut()
+        .expect("Operation variants");
+    variants.retain(|variant| {
+        variant["properties"]
+            .as_object()
+            .expect("tagged Operation")
+            .keys()
+            .all(|name| crate::schema::allowed_in_plan(name))
+    });
+    schema
+}
+
 /// The generated schema remains the authoritative `Operation` schema, while
 /// decoding also accepts the compact `{"op":"split_clip", ...}` shape that
 /// coding agents naturally emit.
@@ -1338,6 +1385,7 @@ impl<'de> Deserialize<'de> for PlanOperation {
 }
 
 pub(super) fn decode_plan_operation_value(value: serde_json::Value) -> Result<Operation, String> {
+    let value = crate::runtime::normalize_shot_edit(value)?;
     if let Ok(operation) = serde_json::from_value::<Operation>(value.clone()) {
         return Ok(operation);
     }
@@ -1988,7 +2036,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         Tool::new(
             "apply_edit_plan",
             "Atomically validate and apply ordered Kinewright Operations as one undo entry, only when expected_revision matches. Accepts the generated enum envelope and compact objects such as {\"op\":\"split_clip\",\"clip\":1,\"at\":30}.",
-            schema_object::<EditPlanArgs>(),
+            edit_plan_schema(),
         )
         .with_annotations(
             ToolAnnotations::new()
@@ -2004,6 +2052,12 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         )
         .with_annotations(read_only()),
         Tool::new(
+            "get_composite_shot",
+            "Open one composite shot (a nested timeline that clips can show) and return what is inside it, exactly as get_timeline_state reports the main timeline, with its timeline_revision, plus a PNG of the shot on its own when timecode is given. Every frame, track id and clip id is the shot's own. get_timeline_state lists the shots. Edit inside one with an in_composite operation in prepare_edit_plan; create, place and unpack shots with make_composite, add_composite, add_composite_clip and break_composite. Read-only.",
+            schema_object::<CompositeShotArgs>(),
+        )
+        .with_annotations(read_only()),
+        Tool::new(
             "get_source_info",
             "Inspect one asset as source media with optional exact source-frame in/out marks. Returns the evidence snapshot's timeline_revision, typed compatible video/audio destinations with track ids and sync-lock state, technical metadata, cached transcript words, speaker labels, scene boundaries, beats, and analysis lifecycle for that range.",
             schema_object::<SourceInfoArgs>(),
@@ -2013,6 +2067,12 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
             "plan_source_program_edit",
             "Prepare one revision-safe compound source/program edit from exactly three of source_in, source_out, timeline_in, and timeline_out. Destinations are explicit optional video_track and audio_track ids; Core derives the missing boundary once, inserts or overwrites atomically, and links a dual-route A/V pair. Returns resolved ranges, destinations, and an opaque prepared_edit_plan without changing the live timeline.",
             schema_object::<SourceProgramEditArgs>(),
+        )
+        .with_annotations(read_only()),
+        Tool::new(
+            "get_review_range",
+            "Watch and listen to synchronized video and audio from a source asset, the current program or a prepared edit. Request at most 6 seconds and 360 frames including handles. mp4 embeds a video resource. If unavailable use frames_and_audio for sampled pictures and a stereo mix. Only claim review of media you receive. No timeline or playback changes.",
+            schema_object::<ReviewRangeArgs>(),
         )
         .with_annotations(read_only()),
         Tool::new(

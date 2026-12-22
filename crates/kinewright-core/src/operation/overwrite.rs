@@ -1,0 +1,151 @@
+//! One timeline drop. All destinations are read from the original timeline,
+//! and project automation is clamped only after the whole selection has landed.
+use super::{
+    ClipId, Document, LinkId, OpError, TimeCode, Timeline, TrackId, find_clip, move_clip,
+    split_clip,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    ops::Range,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+pub struct ClipMove {
+    pub clip: ClipId,
+    pub to_track: TrackId,
+    pub to: TimeCode,
+}
+
+/// Ranges to clear, in time order. Merge touching destinations so an internal
+/// boundary need not be representable in the source being overwritten.
+pub(crate) fn coverage(
+    timeline: Timeline<'_>,
+    moves: &[ClipMove],
+) -> Result<BTreeMap<ClipId, Vec<Range<TimeCode>>>, OpError> {
+    if moves.is_empty() {
+        return Err(OpError::TooFewLinkedClips { minimum: 1 });
+    }
+    let clips: BTreeMap<_, _> = timeline
+        .tracks
+        .iter()
+        .flat_map(|track| &track.clips)
+        .map(|clip| (clip.id, clip))
+        .collect();
+    let mut moving = HashSet::new();
+    let mut targets = BTreeMap::<TrackId, Vec<Range<TimeCode>>>::new();
+    for movement in moves {
+        let ClipMove { clip, to_track, to } = *movement;
+        if !moving.insert(clip) {
+            return Err(OpError::DuplicateClipSelection(clip));
+        }
+        if to < TimeCode::ZERO {
+            return Err(OpError::NegativeTimelinePosition(to));
+        }
+        let duration =
+            timeline.clip_duration(clips.get(&clip).ok_or(OpError::MissingClip(clip))?)?;
+        let end = to.checked_add(duration).ok_or(OpError::TimeOverflow)?;
+        targets.entry(to_track).or_default().push(to..end);
+    }
+    let mut covered = BTreeMap::new();
+    for track in timeline.tracks {
+        let Some(ranges) = targets.get_mut(&track.id) else {
+            continue;
+        };
+        ranges.sort_unstable_by_key(|range| range.start);
+        ranges.dedup_by(|next, previous| {
+            if next.start > previous.end {
+                return false;
+            }
+            previous.end = previous.end.max(next.end);
+            true
+        });
+        for clip in &track.clips {
+            if moving.contains(&clip.id) {
+                continue;
+            }
+            let end = clip
+                .timeline_start
+                .checked_add(timeline.clip_duration(clip)?)
+                .ok_or(OpError::TimeOverflow)?;
+            let first = ranges.partition_point(|range| range.end <= clip.timeline_start);
+            let last = ranges.partition_point(|range| range.start < end);
+            if first < last {
+                covered.insert(clip.id, ranges[first..last].to_vec());
+            }
+        }
+    }
+    Ok(covered)
+}
+
+// Only pieces of the same link cut at the same boundaries stay paired.
+// A whole audio clip therefore never acquires two separate picture partners.
+type Survivors = BTreeMap<(LinkId, Option<TimeCode>, Option<TimeCode>), Vec<ClipId>>;
+
+pub(super) fn apply(doc: &mut Document, moves: &[ClipMove]) -> Result<(), OpError> {
+    let covered = coverage(doc.timeline(), moves)?;
+    let mut survivors = Survivors::new();
+    let mut removed = HashSet::new();
+    for (id, ranges) in covered {
+        let original = doc.clip(id).ok_or(OpError::MissingClip(id))?;
+        let start = original.timeline_start;
+        let mut end = doc.clip_end(original)?;
+        let link = original.link;
+        let mut keep = |piece, left, right| {
+            if let Some(link) = link {
+                survivors
+                    .entry((link, left, right))
+                    .or_default()
+                    .push(piece);
+            }
+        };
+        let mut next = None;
+        // The original id stays on the prefix. Defer deletion until after
+        // every split so a fresh piece never reuses a removed clip's id.
+        for range in ranges.iter().rev() {
+            if range.end < end {
+                let right = doc.next_clip_id()?;
+                split_clip(doc, id, range.end)?;
+                keep(right, Some(range.end), next);
+            }
+            if range.start <= start {
+                removed.insert(id);
+                break;
+            }
+            removed.insert(doc.next_clip_id()?);
+            split_clip(doc, id, range.start)?;
+            end = range.start;
+            next = Some(end);
+        }
+        if !removed.contains(&id) {
+            keep(id, None, next);
+            let (track, index) = find_clip(doc, id)?;
+            if let Some(transition) = &mut doc.tracks[track].clips[index].transition_in {
+                transition.duration = transition
+                    .duration
+                    .min(end.checked_sub(start).ok_or(OpError::TimeOverflow)?);
+            }
+        }
+    }
+    for track in &mut doc.tracks {
+        track.clips.retain(|clip| !removed.contains(&clip.id));
+    }
+    for group in survivors.values() {
+        let link = if group.len() > 1 {
+            Some(doc.next_link_id()?)
+        } else {
+            None
+        };
+        for id in group {
+            let (track, index) = find_clip(doc, *id)?;
+            doc.tracks[track].clips[index].link = link;
+        }
+    }
+    for movement in moves {
+        move_clip(doc, movement.clip, movement.to_track, movement.to)?;
+    }
+    Ok(())
+}

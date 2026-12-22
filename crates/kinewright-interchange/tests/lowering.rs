@@ -427,6 +427,16 @@ fn linked_transition_heads_and_bodies_have_separate_groups_in_both_formats() {
         assert!(main_video.clips[1].link.is_some());
         assert_eq!(main_video.clips[1].link, main_audio.clips[1].link);
         assert_ne!(video_head.link, main_video.clips[1].link);
+        // The sound is on the audio tracks, so the video tracks play none.
+        for track in &document.tracks {
+            for clip in &track.clips {
+                assert_eq!(
+                    document.clip_plays_media(clip),
+                    track.kind == TrackKind::Audio,
+                    "{clip:?}"
+                );
+            }
+        }
     }
 }
 
@@ -789,4 +799,61 @@ fn assert_music_dissolve_and_picture_cut(timeline: &Timeline, before_cut: i64) {
         .find(|row| row.code == LossCode::AudioCrossfadeLinear)
         .unwrap();
     assert_eq!(row.count, 1);
+}
+
+#[test]
+fn offline_picture_stays_silent_when_relinked_to_a_movie_with_sound() {
+    use kinewright_core::{MediaSourceFingerprint, Operation, RelinkCandidate};
+    let mut video = Track::new(TrackKind::Video);
+    video.items.push(clip(
+        "picture",
+        0,
+        Time::ZERO,
+        Time::ZERO,
+        Time::integer(1),
+        Playback::default(),
+    ));
+    let mut source = media("offline", Rational::new(30, 1).unwrap());
+    source.duration = None;
+    let (mut document, _) = lower(
+        &timeline(30, vec![video], vec![source]),
+        &MediaTable::default(),
+    )
+    .unwrap();
+    let asset = document.media_pool[0].id;
+    Operation::PatchedThreePointEdit {
+        asset,
+        source_in: Some(TimeCode(0)),
+        source_out: Some(TimeCode(15)),
+        timeline_in: Some(TimeCode(30)),
+        timeline_out: None,
+        mode: kinewright_core::ThreePointMode::Overwrite,
+        video_track: Some(document.tracks[0].id),
+        audio_track: None,
+    }
+    .apply(&mut document)
+    .unwrap();
+    let original = &document.media_pool[0];
+    assert_eq!(original.kind, MediaKind::Video);
+    Operation::RelinkAsset {
+        asset: original.id,
+        candidate: RelinkCandidate {
+            path: "/media/found.mov".into(),
+            fingerprint: MediaSourceFingerprint {
+                content_sha256: Some("a".repeat(64)),
+                byte_len: Some(400),
+            },
+            kind: MediaKind::AudioVideo,
+            fps: original.fps,
+            duration: TimeCode(900),
+            resolution: Some((1920, 1080)),
+        },
+        allow_unverified_source: true,
+    }
+    .apply(&mut document)
+    .unwrap();
+    assert_eq!(document.tracks[0].clips.len(), 2);
+    for clip in &document.tracks[0].clips {
+        assert!(!document.clip_plays_media(clip));
+    }
 }

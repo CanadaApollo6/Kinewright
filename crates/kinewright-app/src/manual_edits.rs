@@ -151,7 +151,7 @@ impl ManualEdits {
                 op: &kinewright_core::Operation,
                 clip: kinewright_core::ClipId,
             ) -> Option<kinewright_core::SolidColor> {
-                match op {
+                match op.edit() {
                     kinewright_core::Operation::SetSolidColor {
                         clip: target,
                         color,

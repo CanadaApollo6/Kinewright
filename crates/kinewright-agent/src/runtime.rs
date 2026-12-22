@@ -5,7 +5,10 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
-use kinewright_core::{AssetId, BatchError, Document, Operation, TimelineRevision, apply_batch};
+use kinewright_core::{
+    AssetId, BatchError, Document, IncidentSubject, MAIN_TIMELINE, Operation, TimelineRevision,
+    apply_batch,
+};
 use rmcp::model::Tool;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -220,7 +223,7 @@ pub(crate) fn first_sentence(description: &str) -> String {
     description[..end].to_owned()
 }
 
-/// The **seven** destructive `Operation` variants, in one place.
+/// The **eight** destructive `Operation` variants, in one place.
 ///
 /// Three readers, one list (IN2 §6 rule 3): [`EditPlanPreview`]'s reporting
 /// filter, `propose_fix`'s check (ii) over a branch's applied operations, and
@@ -229,11 +232,12 @@ pub(crate) fn first_sentence(description: &str) -> String {
 /// all seven separately, so `RemoveBin`, `RemoveStringOut`, `RemoveSyncGroup`
 /// and `RemoveAudioBus` destroyed a bin, a string-out, a sync group or a bus
 /// with no confirmation at all. A named predicate is what stops the two lists
-/// drifting apart again.
+/// drifting apart again. `RemoveComposite` is the eighth, and an edit inside a
+/// composite shot is as destructive as the same edit outside one.
 #[must_use]
 pub fn is_destructive_operation(operation: &Operation) -> bool {
     matches!(
-        operation,
+        operation.edit(),
         Operation::DeleteClip { .. }
             | Operation::RippleDeleteClip { .. }
             | Operation::RemoveTrack { .. }
@@ -241,6 +245,7 @@ pub fn is_destructive_operation(operation: &Operation) -> bool {
             | Operation::RemoveStringOut { .. }
             | Operation::RemoveSyncGroup { .. }
             | Operation::RemoveAudioBus { .. }
+            | Operation::RemoveComposite { .. }
     )
 }
 
@@ -276,6 +281,9 @@ impl std::fmt::Display for PreparedPlanId {
 pub struct EditPlanPreview {
     pub expected_revision: TimelineRevision,
     pub operation_count: usize,
+    /// Tracks and clips are counted across the main timeline and every
+    /// composite shot, so an edit inside a shot shows here too. The duration is
+    /// the main timeline's.
     pub before_tracks: usize,
     pub after_tracks: usize,
     pub before_clips: usize,
@@ -336,7 +344,15 @@ impl PreparedPlanStore {
         }
         if operations
             .iter()
-            .any(|operation| matches!(operation, Operation::RelinkAsset { .. }))
+            .any(|operation| matches!(operation.edit(), Operation::OverwriteMove { .. }))
+        {
+            return Err(PreparePlanError::UnsupportedOperation(
+                "OverwriteMove requires a timeline drop".into(),
+            ));
+        }
+        if operations
+            .iter()
+            .any(|operation| matches!(operation.edit(), Operation::RelinkAsset { .. }))
         {
             return Err(PreparePlanError::UnsupportedOperation(
                 "RelinkAsset is only available through relink_media, which probes and hashes the replacement path before applying it".to_owned(),
@@ -344,14 +360,19 @@ impl PreparedPlanStore {
         }
         if operations
             .iter()
-            .any(|operation| matches!(operation, Operation::AddLutAsset { .. }))
+            .any(|operation| matches!(operation.edit(), Operation::AddLutAsset { .. }))
         {
             return Err(PreparePlanError::UnsupportedOperation(
                 "AddLutAsset is only available through import_lut_asset, which parses, hashes, and stores the .cube bytes before registering the record".to_owned(),
             ));
         }
         let mut candidate = document.clone();
-        apply_batch(&mut candidate, &operations).map_err(PreparePlanError::InvalidPlan)?;
+        apply_batch(&mut candidate, &operations).map_err(|error| {
+            match misplaced_edit_hint(document, &operations, &error) {
+                Some(hint) => PreparePlanError::MisplacedEdit { error, hint },
+                None => PreparePlanError::InvalidPlan(error),
+            }
+        })?;
         let id = PreparedPlanId(self.next_id);
         self.next_id = self.next_id.saturating_add(1);
         let plan = PreparedEditPlan {
@@ -397,25 +418,22 @@ fn plan_preview(
     EditPlanPreview {
         expected_revision,
         operation_count: operations.len(),
-        before_tracks: before.tracks.len(),
-        after_tracks: after.tracks.len(),
-        before_clips: clip_count(before),
-        after_clips: clip_count(after),
+        before_tracks: before.every_track().count(),
+        after_tracks: after.every_track().count(),
+        before_clips: before.every_clip().count(),
+        after_clips: after.every_clip().count(),
         before_duration_frames: before.duration.0,
         after_duration_frames: after.duration.0,
         destructive_operations: operations
             .iter()
             .filter(|operation| is_destructive_operation(operation))
-            .map(|operation| crate::schema::operation_tool_name(operation).to_owned())
+            .map(|operation| crate::schema::operation_tool_name(operation.edit()).to_owned())
             .collect(),
     }
 }
 
-fn clip_count(document: &Document) -> usize {
-    document.tracks.iter().map(|track| track.clips.len()).sum()
-}
-
 pub(crate) fn decode_plan_operation_value(value: Value) -> Result<Operation, String> {
+    let value = normalize_shot_edit(value)?;
     if let Value::String(serialized) = &value {
         let parsed = serde_json::from_str::<Value>(serialized)
             .map_err(|error| format!("stringified operation is not valid JSON: {error}"))?;
@@ -447,6 +465,59 @@ pub(crate) fn decode_plan_operation_value(value: Value) -> Result<Operation, Str
     Err("operation must use the generated enum envelope or include an op field".to_owned())
 }
 
+/// Read the operation held by an `InComposite` with the same forgiving forms as
+/// one standing alone.
+pub(crate) fn normalize_shot_edit(mut value: Value) -> Result<Value, String> {
+    let Value::Object(object) = &mut value else {
+        return Ok(value);
+    };
+    let is_shot_edit = |name: &str| snake_to_pascal(name) == "InComposite";
+    let payload = if object
+        .get("op")
+        .and_then(Value::as_str)
+        .is_some_and(is_shot_edit)
+    {
+        Some(object)
+    } else if object.len() == 1 {
+        object
+            .iter_mut()
+            .next()
+            .filter(|(name, _)| is_shot_edit(name))
+            .and_then(|(_, payload)| payload.as_object_mut())
+    } else {
+        None
+    };
+    if let Some(inner) = payload.and_then(|payload| payload.get_mut("operation")) {
+        *inner = shot_edit_operation(inner.take())?;
+    }
+    Ok(value)
+}
+
+/// One operation to apply inside a composite shot, in its canonical form.
+///
+/// Another `InComposite` is refused here rather than read, so a deeply wrapped
+/// argument costs nothing. Core refuses it as well.
+pub(crate) fn shot_edit_operation(value: Value) -> Result<Value, String> {
+    let nested = |name: &str| snake_to_pascal(name) == "InComposite";
+    let value = match value {
+        Value::String(text) => serde_json::from_str::<Value>(&text)
+            .map_err(|error| format!("the operation inside in_composite is not JSON: {error}"))?,
+        value => value,
+    };
+    if let Value::Object(object) = &value
+        && (object.get("op").and_then(Value::as_str).is_some_and(nested)
+            || object.keys().any(|name| nested(name)))
+    {
+        return Err(
+            "in_composite cannot hold another in_composite; name the inner shot directly"
+                .to_owned(),
+        );
+    }
+    let operation = decode_plan_operation_value(value)
+        .map_err(|error| format!("the operation inside in_composite: {error}"))?;
+    serde_json::to_value(operation).map_err(|error| error.to_string())
+}
+
 pub(crate) fn decode_plan_operations(
     values: Vec<Value>,
 ) -> Result<Vec<Operation>, PreparePlanError> {
@@ -462,10 +533,68 @@ pub(crate) fn decode_plan_operations(
         .collect()
 }
 
+/// Why a refused plan could not find its clip or track, when the reason is that
+/// it lives on another timeline of the project.
+pub(crate) fn misplaced_edit_hint(
+    document: &Document,
+    operations: &[Operation],
+    error: &BatchError,
+) -> Option<String> {
+    let BatchError::OperationFailed { op_number, .. } = error else {
+        return None;
+    };
+    let index = op_number.checked_sub(1)?;
+    let mut candidate = document.clone();
+    if index > 0 {
+        apply_batch(&mut candidate, operations.get(..index)?).ok()?;
+    }
+    misplaced_operation_hint(&candidate, operations.get(index)?)
+}
+
+/// [`misplaced_edit_hint`] for one operation against `document` as it stands.
+pub(crate) fn misplaced_operation_hint(
+    document: &Document,
+    operation: &Operation,
+) -> Option<String> {
+    let (subject, found) = match operation.incident_subject() {
+        IncidentSubject::Clip(id) => (format!("Clip {id}"), document.timeline_of_clip(id)?),
+        IncidentSubject::Track(id) => (
+            format!("Track {id}"),
+            document
+                .timelines()
+                .find(|timeline| timeline.tracks.iter().any(|track| track.id == id))?
+                .id,
+        ),
+        _ => return None,
+    };
+    if found == operation.timeline(document.timeline_id()) {
+        return None;
+    }
+    Some(if found == MAIN_TIMELINE {
+        format!("{subject} is on the main timeline, so send this operation without in_composite.")
+    } else {
+        format!(
+            "{subject} is inside composite shot {found}, so wrap this operation in in_composite with composite {found}."
+        )
+    })
+}
+
+/// How an operation is named in a report: an edit inside a shot says which edit
+/// and which shot.
+pub(crate) fn operation_label(operation: &Operation) -> std::borrow::Cow<'static, str> {
+    let name = crate::schema::operation_tool_name(operation.edit());
+    match operation {
+        Operation::InComposite { composite, .. } => {
+            format!("{name} in composite {composite}").into()
+        }
+        _ => name.into(),
+    }
+}
+
 fn referenced_source_assets(operations: &[Operation]) -> BTreeSet<AssetId> {
     operations
         .iter()
-        .filter_map(|operation| match operation {
+        .filter_map(|operation| match operation.edit() {
             Operation::PatchedThreePointEdit { asset, .. } => Some(*asset),
             _ => None,
         })
@@ -498,6 +627,8 @@ pub(crate) enum PreparePlanError {
     UnsupportedOperation(String),
     #[error("edit plan is invalid: {0}")]
     InvalidPlan(BatchError),
+    #[error("edit plan is invalid: {error}. {hint}")]
+    MisplacedEdit { error: BatchError, hint: String },
 }
 
 /// Full serialized tool-result sizes. Provider request identities remain unobserved.

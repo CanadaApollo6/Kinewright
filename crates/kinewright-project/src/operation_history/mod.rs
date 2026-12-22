@@ -132,6 +132,9 @@ mod fold_tests;
 mod resource_cases;
 
 #[cfg(test)]
+mod shot_tests;
+
+#[cfg(test)]
 mod install_review_tests;
 
 #[cfg(test)]

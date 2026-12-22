@@ -35,6 +35,8 @@ fn empty(project_fps: u32) -> Document {
     Document {
         investigator: None,
         imported_from: Vec::new(),
+        composites: Vec::new(),
+        opened: None,
         catalog: MediaCatalog::default(),
         audio_mix: AudioMix::default(),
         color_context: ColorContext::default(),

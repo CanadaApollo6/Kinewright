@@ -59,8 +59,8 @@ impl ManifestFonts {
         }
         if !self.embedded
             && document
-                .tracks
-                .iter()
+                .reachable_tracks()
+                .into_iter()
                 .flat_map(|track| &track.clips)
                 .any(|clip| clip.content.title().is_some())
         {

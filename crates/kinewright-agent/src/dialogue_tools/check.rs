@@ -135,7 +135,16 @@ pub(crate) fn check(
     let mut recordings = BTreeMap::new();
     let mut not_checked = Vec::new();
     for c in &track.clips {
-        if c.content.is_media() && c.speed_percent != 100 {
+        let reason = if let Some(shot) = c.content.composite() {
+            crate::shots::has_sound(doc, shot).then_some(Refusal::CompositeShot {
+                clip: c.id.0,
+                composite: shot.0,
+            })
+        } else {
+            (doc.clip_plays_media(c) && c.speed_percent != 100)
+                .then_some(Refusal::Retimed { clip: c.id.0 })
+        };
+        if let Some(reason) = reason {
             let range = [c.timeline_start, clip_end(doc, c)?];
             if args
                 .range
@@ -146,7 +155,7 @@ pub(crate) fn check(
             not_checked.push(NotChecked {
                 clip: c.id.0,
                 range,
-                reason: Refusal::Retimed { clip: c.id.0 },
+                reason,
             });
         }
     }
@@ -303,20 +312,13 @@ fn other_audible(
         if track.id == selected || !doc.track_audible(track.id) {
             continue;
         }
-        for c in track
-            .clips
-            .iter()
-            .filter(|c| c.speed_percent != 100 && c.content.is_media())
-        {
+        for c in track.clips.iter().filter(|c| {
+            c.speed_percent != 100 && doc.clip_plays_media(c)
+                || c.content.composite().is_some() && doc.clip_has_sound(c, track.kind, true)
+        }) {
             if c.timeline_start <= at
                 && at < clip_end(doc, c)?
                 && c.is_enabled_at(TimeCode(at.0 - c.timeline_start.0))
-                && doc.asset(c.asset).is_some_and(|a| {
-                    matches!(
-                        a.kind,
-                        kinewright_core::MediaKind::Audio | kinewright_core::MediaKind::AudioVideo
-                    )
-                })
             {
                 count += 1;
             }

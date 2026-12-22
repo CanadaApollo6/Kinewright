@@ -573,6 +573,8 @@ fn fixture_document() -> Document {
     Document {
         investigator: None,
         imported_from: Vec::new(),
+        composites: Vec::new(),
+        opened: None,
         catalog: kinewright_core::MediaCatalog::default(),
         audio_mix: kinewright_core::AudioMix::default(),
         tracks: vec![Track {
@@ -592,6 +594,7 @@ fn fixture_document() -> Document {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -610,6 +613,7 @@ fn fixture_document() -> Document {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,

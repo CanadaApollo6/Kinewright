@@ -47,7 +47,7 @@ impl KinewrightApp {
     /// (Re)run `preview_solo` with the dialog's arguments on a worker.
     fn render_solo(&mut self) {
         let analysis = Arc::clone(&self.focused().analysis());
-        let document = Arc::clone(&self.focused().document);
+        let document = Arc::clone(self.focused().view());
         let revision = self.focused().revision;
         let Some(dialog) = self.solo_dialog.as_mut() else {
             return;
@@ -386,6 +386,7 @@ pub(crate) mod tests {
             effects: vec![],
             transition_in: None,
             link: None,
+            picture_only: false,
             enabled: true,
             enabled_curve: None,
             audio_gain_tenth_db: 0,
@@ -481,6 +482,7 @@ pub(crate) mod tests {
                 effects: vec![],
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 enabled: true,
                 enabled_curve: None,
                 audio_gain_tenth_db: 0,
@@ -552,6 +554,7 @@ pub(crate) mod tests {
             effects: vec![],
             transition_in: None,
             link: None,
+            picture_only: false,
             enabled: true,
             enabled_curve: None,
             audio_gain_tenth_db: 0,
@@ -683,6 +686,7 @@ pub(crate) mod tests {
             effects: vec![],
             transition_in: None,
             link: None,
+            picture_only: false,
             enabled: true,
             enabled_curve: None,
             audio_gain_tenth_db: 0,

@@ -27,7 +27,7 @@ impl KinewrightApp {
                 return;
             }
         };
-        match caption_title_operations(&self.focused().document, cues) {
+        match caption_title_operations(self.focused().view(), cues) {
             Ok(operations) => self.send_operations(operations),
             // Appendix B row 33: `caption_plan_rejected`, or
             // `operation_internal` for the two id-exhaustion variants, both

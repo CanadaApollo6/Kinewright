@@ -2,13 +2,14 @@
 use crate::undo::Error;
 use crate::{
     AssetId, AudioBus, AudioBusId, AudioMaster, AudioMix, AutomationCurve, BinId, BlendMode, Clip,
-    ClipContent, ClipId, ColorContext, ColorDescription, Document, Effect, EffectId, Fidelity,
-    FreezeFrame, ImportRecord, InterchangeFormat, InvestigatorPreferences, Keyframe, LinkId,
-    LossBound, LossCode, LossRow, LossSite, LutAsset, LutAssetId, LutAssetKind, LutAssetSource,
-    Marker, MarkerId, MediaAsset, MediaBin, MediaCatalog, MediaCounts, MediaKind,
-    MediaSourceFingerprint, Operation, PanLaw, ParamValue, Rational, RelinkCandidate,
-    RemoteLocator, SolidColor, SourceSelect, StringOut, StringOutId, SyncGroup, SyncGroupId,
-    SyncGroupMember, TimeCode, Title, Track, TrackId, TrackKind, TrackMix, Transition,
+    ClipContent, ClipId, ColorContext, ColorDescription, CompositeId, CompositeShot, Document,
+    Effect, EffectId, Fidelity, FreezeFrame, ImportRecord, InterchangeFormat,
+    InvestigatorPreferences, Keyframe, LinkId, LossBound, LossCode, LossRow, LossSite, LutAsset,
+    LutAssetId, LutAssetKind, LutAssetSource, Marker, MarkerId, MediaAsset, MediaBin, MediaCatalog,
+    MediaCounts, MediaKind, MediaSourceFingerprint, OpenComposite, Operation, PanLaw, ParamValue,
+    Rational, RelinkCandidate, RemoteLocator, SolidColor, SourceSelect, StringOut, StringOutId,
+    SyncGroup, SyncGroupId, SyncGroupMember, TimeCode, Title, Track, TrackId, TrackKind, TrackMix,
+    Transition,
 };
 use std::{collections::BTreeMap, mem::size_of, path::PathBuf};
 /// Source capacity and canonical wire replay capacity are both admitted.
@@ -62,6 +63,7 @@ impl Heap for $t {fn measured(&self, _layout: Allocation) ->Result<u64,Error>{co
 impl Preserve for $t {fn copied(&self, _layout: Allocation)->Self{inline_copy(self)}}
 )*};}
 inline!(
+    crate::ClipMove,
     bool,
     u8,
     u32,
@@ -80,6 +82,7 @@ inline!(
     AudioBusId,
     LutAssetId,
     LinkId,
+    CompositeId,
     TimeCode,
     Rational,
     MediaKind,
@@ -300,6 +303,7 @@ fields!(Clip {
     effects,
     transition_in,
     link,
+    picture_only,
     audio_gain_tenth_db,
     audio_fade_in_frames,
     audio_fade_out_frames,
@@ -395,10 +399,23 @@ fields!(Document {
     lut_assets,
     investigator,
     imported_from,
+    composites,
+    opened,
     fps,
     resolution,
     duration
 });
+fields!(CompositeShot {
+    id,
+    name,
+    tracks,
+    markers,
+    audio_mix,
+    fps,
+    resolution,
+    duration
+});
+fields!(OpenComposite { id, name });
 fields!(ImportRecord {
     format,
     format_version,
@@ -465,7 +482,11 @@ impl Heap for ClipContent {
     fn measured(&self, layout: Allocation) -> Result<u64, Error> {
         match self {
             Self::Title(v) => v.measured(layout),
-            Self::Media | Self::Freeze(_) | Self::Adjustment | Self::Solid(_) => Ok(0),
+            Self::Media
+            | Self::Freeze(_)
+            | Self::Adjustment
+            | Self::Solid(_)
+            | Self::Composite(_) => Ok(0),
         }
     }
 }
@@ -494,6 +515,7 @@ impl Preserve for ClipContent {
             Self::Title(v) => Self::Title(v.copied(layout)),
             Self::Freeze(v) => Self::Freeze(v.copied(layout)),
             Self::Solid(v) => Self::Solid(v.copied(layout)),
+            Self::Composite(v) => Self::Composite(v.copied(layout)),
         }
     }
 }
@@ -595,6 +617,7 @@ impl Heap for Operation {
             Self::TrimClip { clip, new_source } => {
                 sum([clip.measured(layout), new_source.measured(layout)])
             }
+            Self::OverwriteMove { moves } => moves.measured(layout),
             Self::MoveClip { clip, to_track, to } => sum([
                 clip.measured(layout),
                 to_track.measured(layout),
@@ -859,6 +882,40 @@ impl Heap for Operation {
             Self::SetSolidColor { clip, color } => {
                 sum([clip.measured(layout), color.measured(layout)])
             }
+            Self::AddComposite { composite, name } | Self::RenameComposite { composite, name } => {
+                sum([composite.measured(layout), name.measured(layout)])
+            }
+            Self::RemoveComposite { composite } => sum([composite.measured(layout)]),
+            Self::AddCompositeClip {
+                track,
+                composite,
+                at,
+                source,
+            } => sum([
+                track.measured(layout),
+                composite.measured(layout),
+                at.measured(layout),
+                source.measured(layout),
+            ]),
+            Self::MakeComposite {
+                composite,
+                name,
+                clips,
+            } => sum([
+                composite.measured(layout),
+                name.measured(layout),
+                clips.measured(layout),
+            ]),
+            Self::BreakComposite { clips } => sum([clips.measured(layout)]),
+            Self::InComposite {
+                composite,
+                operation,
+            } => sum([
+                composite.measured(layout),
+                allocation::<Self>(1),
+                Ok(16),
+                operation.measured(layout),
+            ]),
         }
     }
 }

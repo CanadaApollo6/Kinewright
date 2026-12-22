@@ -996,7 +996,7 @@ where
             if !clip.content.is_media() {
                 continue;
             }
-            if clip.speed_percent != 100 {
+            if clip.speed_percent != 100 || clip.picture_only {
                 continue;
             }
             let Some(asset) = document.asset(clip.asset) else {
@@ -1179,7 +1179,7 @@ where
     let mut mapped = Vec::new();
     for track in &document.tracks {
         for clip in &track.clips {
-            if !clip.content.is_media() || clip.speed_percent != 100 {
+            if !clip.content.is_media() || clip.speed_percent != 100 || clip.picture_only {
                 continue;
             }
             let Some(asset) = document.asset(clip.asset) else {
@@ -2043,6 +2043,8 @@ mod tests {
         Document {
             investigator: None,
             imported_from: Vec::new(),
+            composites: Vec::new(),
+            opened: None,
             catalog: kinewright_core::MediaCatalog::default(),
             audio_mix: kinewright_core::AudioMix::default(),
             color_context: kinewright_core::ColorContext::default(),
@@ -2063,6 +2065,7 @@ mod tests {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,

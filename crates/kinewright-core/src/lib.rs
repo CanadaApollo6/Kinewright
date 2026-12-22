@@ -27,6 +27,7 @@ pub mod cc7_scenarios;
 mod cc8_kernel;
 mod color;
 mod color_qc;
+mod composite;
 mod creator;
 mod delivery;
 pub mod dialogue;
@@ -227,6 +228,10 @@ pub use media_access::{LegacyMediaGrant, LegacyMediaIdentity, LegacyMediaWork, M
 mod refused_media;
 pub use refused_media::RefusedMedia;
 
+pub use composite::{
+    COMPOSITE_CLIPS_MAX, COMPOSITE_DEPTH_MAX, COMPOSITE_LAYERS_MAX, COMPOSITE_NAME_MAX_BYTES,
+    ClipSource, CompositeShot, MAIN_TIMELINE, OpenComposite, Timeline,
+};
 pub use media::{
     AgentCancel, Analysis, AnalysisJobStatus, AnalysisKind, AnalysisPhase, AssetBeats,
     AssetSceneChanges, AssetSilences, AssetTranscript, AudioChain, AudioLoudness, BeatMarker,
@@ -242,17 +247,18 @@ pub use media::{
     MixLevelRequest, MixNoiseProfileRequest, MixPeaks, MixSpectrumPoint, MixSpectrumReport,
     MixSpectrumRequest, MixWindowLevelReport, MixWindowRequest, MonitorProof, MonitorProofMetadata,
     MonitorProofRenderKind, NoiseProfileReport, Playback, PlaybackState, PlaybackStats,
-    PreviewFrame, ProbeEvent, ProbeObserver, ProgressSink, RgbaImage, SceneChange, SceneStatus,
-    SilenceSpan, SilenceStatus, SourceColorRefusal, SpectrumBand, ThumbnailFrame, ThumbnailKey,
-    TimelineBeat, TimelineSceneChange, TimelineSilenceSpan, TimelineTranscriptWord, TrackLevels,
-    TranscriptStatus, TranscriptWord, VisualAssetResult, VisualRequestKind, WORKING_PROOF_ENCODING,
-    WORKING_PROOF_STAGE, WaveformData, WaveformPeak, WorkingProof, WorkingProofMetadata,
-    export_lut_preflight_with, export_media_preflight, matte_coverage_statistics,
+    PreviewFrame, ProbeEvent, ProbeObserver, ProgressSink, ReviewFormat, ReviewMedia, RgbaImage,
+    SceneChange, SceneStatus, SilenceSpan, SilenceStatus, SourceColorRefusal, SpectrumBand,
+    ThumbnailFrame, ThumbnailKey, TimelineBeat, TimelineSceneChange, TimelineSilenceSpan,
+    TimelineTranscriptWord, TrackLevels, TranscriptStatus, TranscriptWord, VisualAssetResult,
+    VisualRequestKind, WORKING_PROOF_ENCODING, WORKING_PROOF_STAGE, WaveformData, WaveformPeak,
+    WorkingProof, WorkingProofMetadata, export_lut_preflight_with, export_media_preflight,
+    matte_coverage_statistics,
 };
 pub use model::{
     AUDIO_BUS_GAIN_MAX, AUDIO_BUS_GAIN_MIN, AUDIO_MASTER_GAIN_MAX, AUDIO_MASTER_GAIN_MIN, AssetId,
     AudioBus, AudioBusId, AudioMaster, AudioMix, BinId, BlendMode, CHAIN_LOOKAHEAD_MILLISECONDS,
-    CLIP_GAIN_MAX, CLIP_GAIN_MIN, ChainLookahead, Clip, ClipContent, ClipId, Document,
+    CLIP_GAIN_MAX, CLIP_GAIN_MIN, ChainLookahead, Clip, ClipContent, ClipId, CompositeId, Document,
     ENVELOPE_DISPLAY_MIN_TENTH_DB, Effect, EffectId, FreezeFrame, InvestigatorPreferences,
     LUT_ASSET_ID_MAX, LUT_SIZE_MAX, LUT_SIZE_MIN, LinkId, LutAsset, LutAssetId, LutAssetKind,
     LutAssetSource, MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId, MediaAsset, MediaBin, MediaCatalog,
@@ -274,7 +280,8 @@ pub use multicam::{
     plan_subject_reframe_basis_points_with_containment, stabilize_tracked_centres_basis_points,
 };
 pub use operation::{
-    ApplyOp, BatchError, IncidentFamily, OpError, Operation, apply_batch, is_hold_only_parameter,
+    ApplyOp, BatchError, ClipMove, IncidentFamily, OpError, Operation, apply_batch,
+    is_hold_only_parameter,
 };
 pub use qa::{QaIssue, QaReport, QaSeverity, qa_document};
 pub use scopes::{

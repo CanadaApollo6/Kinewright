@@ -1741,44 +1741,66 @@ impl Recovery {
     }
 
     fn remove_pending(&self, entry: &PendingJournal) -> bool {
-        if matches!(entry.state, PendingState::Unchecked(_)) {
-            return false;
-        }
-        let result = (|| -> Result<bool, String> {
-            use std::io::Read as _;
-            let directory = entry
-                .directory
-                .as_ref()
-                .ok_or("journal directory identity is unavailable")?;
-            let path = directory
-                .io_path()
-                .join(entry.journal_path.file_name().ok_or("journal filename")?);
-            let mut file = match LockedJournal::open_for_removal(&path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-                Err(error) if journal_removal_contended(&error) => return Ok(false),
-                Err(error) => return Err(error.to_string()),
-            };
-            let _owner = self.writer_for(entry.project_path.as_deref())?;
-            let mut bytes = vec![];
-            file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-            if entry.sha256.as_deref() != Some(&kinewright_media::sha256_bytes(&bytes)) {
-                return Err(
-                    "journal changed after the recovery scan; scan it again before discarding"
-                        .into(),
-                );
-            }
-            match file.unlink(&path) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-                Err(error) if journal_removal_contended(&error) => Ok(false),
-                result => result.map_err(|e| e.to_string()),
-            }
-        })();
-        match result {
+        match self.try_remove_pending(entry) {
             Ok(gone) => gone,
             Err(error) => {
                 *lock_unpoisoned(&self.runtime_error) = Some(error);
                 false
+            }
+        }
+    }
+
+    fn try_remove_pending(&self, entry: &PendingJournal) -> Result<bool, String> {
+        use std::io::Read as _;
+        if matches!(entry.state, PendingState::Unchecked(_)) {
+            return Ok(false);
+        }
+        let directory = entry
+            .directory
+            .as_ref()
+            .ok_or("journal directory identity is unavailable")?;
+        let path = directory
+            .io_path()
+            .join(entry.journal_path.file_name().ok_or("journal filename")?);
+        let mut file = match LockedJournal::open_for_removal(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) if journal_removal_contended(&error) => return Ok(false),
+            Err(error) => return Err(error.to_string()),
+        };
+        let _owner = self.writer_for(entry.project_path.as_deref())?;
+        let mut bytes = vec![];
+        file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if entry.sha256.as_deref() != Some(&kinewright_media::sha256_bytes(&bytes)) {
+            return Err(
+                "journal changed after the recovery scan; scan it again before discarding".into(),
+            );
+        }
+        match file.unlink(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) if journal_removal_contended(&error) => Ok(false),
+            result => result.map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Retire journals that hold no work: nothing was journaled, nothing is
+    /// damaged, and the starting document is one the person already has.
+    /// `saved` answers with the document a project path would open as, or the
+    /// blank project when there is no path. A journal that cannot be removed
+    /// cleanly stays pending, so the person still decides.
+    pub(crate) fn retire_untouched(&mut self, saved: impl Fn(Option<&Path>) -> Option<Document>) {
+        for entry in std::mem::take(&mut self.pending) {
+            let untouched = match &entry.state {
+                PendingState::Recoverable(report) => {
+                    report.recovered_commands == 0
+                        && report.damage.is_none()
+                        && saved(entry.project_path.as_deref())
+                            .is_some_and(|document| document == report.document)
+                }
+                PendingState::Unusable | PendingState::Unchecked(_) => false,
+            };
+            if !(untouched && self.try_remove_pending(&entry) == Ok(true)) {
+                self.pending.push(entry);
             }
         }
     }
@@ -3327,6 +3349,72 @@ mod tests {
         recovery.consume_pending(&journal_path);
         assert_eq!(recovery.pending.len(), 1);
         assert!(!journal_path.exists());
+    }
+
+    #[test]
+    fn journals_that_hold_no_work_are_retired_and_the_rest_are_still_offered() {
+        let directory = TestDirectory::new("retire-untouched");
+        let project = directory.0.join("Interview.kinewright");
+        let blank = Document::default();
+        let imported = Document {
+            markers: vec![Marker {
+                id: kinewright_core::MarkerId(1),
+                position: TimeCode(0),
+                label: "Only in the journal".to_owned(),
+                color_token: 0,
+            }],
+            ..Document::default()
+        };
+        let journal = |name: &str| directory.0.join(name);
+        let create = |name: &str, path: Option<&Path>, document: &Document| {
+            drop(JournalWriter::create(&journal(name), path, document).unwrap());
+        };
+        create("blank.journal", None, &blank);
+        create("content-without-commands.journal", None, &imported);
+        create("matches-its-file.journal", Some(&project), &blank);
+        create("differs-from-its-file.journal", Some(&project), &imported);
+        create(
+            "file-is-gone.journal",
+            Some(&directory.0.join("Gone.kinewright")),
+            &blank,
+        );
+        fs::write(
+            journal("edited.journal"),
+            encoded_journal_for(None, &blank, &representative_commands()),
+        )
+        .unwrap();
+        fs::write(journal("unreadable.journal"), b"not a journal").unwrap();
+
+        let core = Core::for_test(blank.clone()).unwrap();
+        let mut recovery = Recovery::start_in(directory.0.clone(), &core, None);
+        assert_eq!(recovery.pending.len(), 7);
+        recovery.retire_untouched(|path| match path {
+            None => Some(blank.clone()),
+            Some(path) => (path == project).then(|| blank.clone()),
+        });
+
+        let mut offered = recovery
+            .pending
+            .iter()
+            .map(|entry| entry.journal_path.file_stem().unwrap().to_str().unwrap())
+            .collect::<Vec<_>>();
+        offered.sort_unstable();
+        assert_eq!(
+            offered,
+            [
+                "content-without-commands",
+                "differs-from-its-file",
+                "edited",
+                "file-is-gone",
+                "unreadable",
+            ]
+        );
+        assert!(!journal("blank.journal").exists());
+        assert!(!journal("matches-its-file.journal").exists());
+        for name in offered {
+            assert!(journal(&format!("{name}.journal")).exists(), "{name}");
+        }
+        assert_eq!(recovery.runtime_warning(), None);
     }
 
     fn recovery_frame(

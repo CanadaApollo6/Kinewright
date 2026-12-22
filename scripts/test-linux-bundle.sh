@@ -61,7 +61,7 @@ for library in libavcodec.so libavformat.so libavutil.so libswresample.so libsws
 done
 shopt -u nullglob
 ffmpeg_dependency='^[[:space:]]*lib(avcodec|avdevice|avfilter|avformat|avutil|swresample|swscale|postproc)\.so[^[:space:]]*[[:space:]]+=>[[:space:]]+(.*[^[:space:]])[[:space:]]+\(0x[[:xdigit:]]+\)$'
-for binary in Kinewright kinewright-media-helper kinewright-media-supervisor ffmpeg; do
+for binary in Kinewright kinewright kinewright-job-guardian kinewright-media-helper kinewright-media-supervisor ffmpeg; do
     executable="$bundle_dir/$binary"
     if [[ ! -f "$executable" || ! -x "$executable" ]]; then
         echo "Bundle executable is missing or not executable: $executable" >&2

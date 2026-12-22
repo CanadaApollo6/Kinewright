@@ -19,8 +19,8 @@ use crate::{
     TimelineVisualLayer,
     cache::FrameCache,
     compositor::{
-        Compositor, CompositorInput, CompositorLayer, DeliveryFrame, GpuContext, LayerMode,
-        LayerRole, MatteRenderTarget, MonitorPurpose, ResidencyKey, ResidentContent,
+        CompositeSource, Compositor, CompositorInput, CompositorLayer, DeliveryFrame, GpuContext,
+        LayerMode, LayerRole, MatteRenderTarget, MonitorPurpose, ResidencyKey, ResidentContent,
     },
     decode::VideoDecoder,
     derived_cache::CacheStats,
@@ -35,7 +35,7 @@ use crate::{
 /// adjustment layer shares this 0×0 frame with no pixel buffer, so a render
 /// allocates nothing for one (review B F2, R38 D4: K-1 counts only what is
 /// allocated, and nothing is left uncounted).
-static ADJUSTMENT_FRAME: LazyLock<WorkingFrame> = LazyLock::new(|| WorkingFrame {
+static PLACEHOLDER_FRAME: LazyLock<WorkingFrame> = LazyLock::new(|| WorkingFrame {
     width: 0,
     height: 0,
     pixels: Arc::new(Vec::new()),
@@ -90,6 +90,14 @@ struct DecodedLayer {
     transition: TransitionRenderParams,
     mode: LayerMode,
     recycle_on_drop: bool,
+    /// MO3: a composite shot's layers and the raster they are drawn into.
+    /// `frame` is then unused.
+    shot: Option<DecodedShot>,
+}
+
+struct DecodedShot {
+    resolution: (u32, u32),
+    layers: Vec<DecodedLayer>,
 }
 
 impl Drop for DecodedLayer {
@@ -105,10 +113,20 @@ impl CompositorInput for DecodedLayer {
     const BYTES_PER_PIXEL: u32 = WorkingFrame::BYTES_PER_PIXEL;
     const LINEAR: bool = true;
     fn width(&self) -> u32 {
-        self.frame.width
+        self.shot
+            .as_ref()
+            .map_or(self.frame.width, |shot| shot.resolution.0)
     }
     fn height(&self) -> u32 {
-        self.frame.height
+        self.shot
+            .as_ref()
+            .map_or(self.frame.height, |shot| shot.resolution.1)
+    }
+    fn composite(&self) -> Option<CompositeSource<'_, Self>> {
+        self.shot.as_ref().map(|shot| CompositeSource {
+            resolution: shot.resolution,
+            layers: compositor_layers(&shot.layers),
+        })
     }
     fn upload_bytes(&self) -> Vec<u8> {
         self.frame.upload_bytes()
@@ -585,16 +603,24 @@ pub(crate) fn reader_demand_with_inputs(
     let mut generated = 0usize;
     let mut ahead: Vec<(VideoSourceKey, i64)> = Vec::new();
     let mut unmeasured: Vec<VideoSourceKey> = Vec::new();
+    let in_points: HashMap<ClipId, TimeCode> = document
+        .reachable_tracks()
+        .into_iter()
+        .flat_map(|track| &track.clips)
+        .filter(|clip| clip.content.is_media())
+        .map(|clip| (clip.id, clip.source_range.start))
+        .collect();
     let last = (at.0.saturating_add(horizon)).min(document.duration.0 - 1);
     for frame in at.0..=last.max(at.0) {
         let Ok(layers) = visual_layers_at(document, TimeCode(frame)) else {
             break;
         };
-        for layer in layers {
+        let rasters = content_rasters(&layers, document.resolution, resolution);
+        for (layer, resolution) in rasters {
             let video = match layer {
                 TimelineVisualLayer::Video(video) => video,
                 TimelineVisualLayer::Title(layer) if frame == at.0 => {
-                    let content = Generated::Title(layer.title);
+                    let content = Generated::Title(layer.title.clone());
                     demand
                         .generated_keys
                         .push((layer.clip, resolution, content));
@@ -650,9 +676,9 @@ pub(crate) fn reader_demand_with_inputs(
             }
             let time = video.source.source_at.0;
             if frame == at.0 {
-                let clip = document.clip(video.source.clip);
-                let clip = clip.filter(|clip| clip.content.is_media());
-                let floor = clip.map_or(time, |clip| clip.source_range.start.0);
+                let floor = in_points
+                    .get(&video.source.clip)
+                    .map_or(time, |start| start.0);
                 demand.in_points.insert(key.clone(), floor);
                 demand.required.push((key, time));
             } else if !ahead.contains(&(key.clone(), time)) {
@@ -1351,10 +1377,10 @@ impl FrameRenderer {
         let layer = self.stage_one_layer(
             document,
             spec,
-            resolution,
+            (document.resolution, resolution),
             scale,
             Video::Decode(strategy),
-            0,
+            &mut std::iter::repeat(0),
             1,
         )?;
         Ok(Some(StagedClipLayer {
@@ -1592,22 +1618,24 @@ impl FrameRenderer {
         }
         let (layer_slots, active_streams) =
             self.plan_sequential_slots(document, &layer_specs, scale, video);
+        let mut slots = layer_slots.into_iter();
         let mut decoded_layers = Vec::with_capacity(layer_specs.len());
-        for (layer, slot) in layer_specs.into_iter().zip(layer_slots) {
+        for layer in layer_specs {
             decoded_layers.push(self.stage_one_layer(
                 document,
                 layer,
-                resolution,
+                (document.resolution, resolution),
                 scale,
                 video,
-                slot,
+                &mut slots,
                 active_streams,
             )?);
         }
         Ok(decoded_layers)
     }
 
-    /// Assign per-layer decoder slots and active stream count for one frame.
+    /// Assign decoder slots and active stream count for one frame, one slot per
+    /// layer [`content_rasters`] lists.
     /// Preview and seek renders keep slot 0; sequential non-preview renders
     /// give overlapping layers reading the same asset at different source times
     /// separate slots so each stream preserves its sequential continuation.
@@ -1618,13 +1646,14 @@ impl FrameRenderer {
         scale: RenderScale,
         video: Video<'_>,
     ) -> (Vec<u32>, usize) {
+        let layer_specs = content_rasters(layer_specs, document.resolution, document.resolution);
         if !self.sequential_export || !matches!(video, Video::Decode(DecodeStrategy::Sequential)) {
             return (vec![0; layer_specs.len()], 1);
         }
         let mut assigned: HashMap<(VideoSourceKey, TimeCode), u32> = HashMap::new();
         let mut claimed: HashMap<VideoSourceKey, HashSet<u32>> = HashMap::new();
         let mut slots = Vec::with_capacity(layer_specs.len());
-        for layer in layer_specs {
+        for (layer, _) in layer_specs {
             let TimelineVisualLayer::Video(layer) = layer else {
                 slots.push(0);
                 continue;
@@ -1675,18 +1704,50 @@ impl FrameRenderer {
 
     #[allow(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "Stages one resolved layer with its sequential slot and active stream count"
     )]
     fn stage_one_layer(
         &mut self,
         document: &Document,
         layer: TimelineVisualLayer,
-        resolution: (u32, u32),
+        // The authored raster of the timeline the layer is on, and the one it
+        // is being drawn at.
+        (authored, resolution): ((u32, u32), (u32, u32)),
         scale: RenderScale,
         video: Video<'_>,
-        slot: u32,
+        slots: &mut impl Iterator<Item = u32>,
         active_streams: usize,
     ) -> Result<DecodedLayer, MediaError> {
+        if let TimelineVisualLayer::Composite(layer) = layer {
+            let raster = shot_raster(layer.resolution, authored, resolution);
+            let mut layers = Vec::with_capacity(layer.layers.len());
+            for inner in layer.layers {
+                layers.push(self.stage_one_layer(
+                    document,
+                    inner,
+                    (layer.resolution, raster),
+                    scale,
+                    video,
+                    slots,
+                    active_streams,
+                )?);
+            }
+            return Ok(DecodedLayer {
+                identity: None,
+                clip: layer.clip,
+                frame: PLACEHOLDER_FRAME.clone(),
+                effects: layer.effects,
+                transition: layer.transition,
+                mode: pixels(layer.blend_mode),
+                recycle_on_drop: false,
+                shot: Some(DecodedShot {
+                    resolution: raster,
+                    layers,
+                }),
+            });
+        }
+        let slot = slots.next().unwrap_or(0);
         match layer {
             TimelineVisualLayer::Video(layer) => {
                 let asset = document.asset(layer.source.asset).ok_or_else(|| {
@@ -1735,6 +1796,7 @@ impl FrameRenderer {
                     transition: layer.transition,
                     mode: pixels(layer.blend_mode),
                     recycle_on_drop: matches!(video, Video::Decode(_)),
+                    shot: None,
                 })
             }
             TimelineVisualLayer::Title(layer) => {
@@ -1750,6 +1812,7 @@ impl FrameRenderer {
                     transition: layer.transition,
                     mode: pixels(layer.blend_mode),
                     recycle_on_drop: false,
+                    shot: None,
                 })
             }
             TimelineVisualLayer::Solid(layer) => {
@@ -1765,6 +1828,7 @@ impl FrameRenderer {
                     transition: layer.transition,
                     mode: pixels(layer.blend_mode),
                     recycle_on_drop: false,
+                    shot: None,
                 })
             }
             // MO2 R18: the compositor ignores an adjustment's frame and
@@ -1772,7 +1836,7 @@ impl FrameRenderer {
             TimelineVisualLayer::Adjustment(layer) => Ok(DecodedLayer {
                 identity: None,
                 clip: layer.clip,
-                frame: ADJUSTMENT_FRAME.clone(),
+                frame: PLACEHOLDER_FRAME.clone(),
                 effects: layer.effects,
                 transition: layer.transition,
                 mode: LayerMode {
@@ -1780,7 +1844,9 @@ impl FrameRenderer {
                     role: LayerRole::Adjustment,
                 },
                 recycle_on_drop: false,
+                shot: None,
             }),
+            TimelineVisualLayer::Composite(_) => unreachable!("staged above"),
         }
     }
 
@@ -2059,7 +2125,8 @@ impl FrameRenderer {
     ) {
         if let Some(demand) = &mut self.preview {
             *demand = PreviewDemand::default();
-            for layer in layer_specs {
+            for (layer, resolution) in content_rasters(layer_specs, document.resolution, resolution)
+            {
                 match layer {
                     TimelineVisualLayer::Video(layer) => {
                         let Some(asset) = document.asset(layer.source.asset) else {
@@ -2077,7 +2144,7 @@ impl FrameRenderer {
                     TimelineVisualLayer::Title(_) | TimelineVisualLayer::Solid(_) => {
                         demand.generated += working_bytes(resolution);
                     }
-                    TimelineVisualLayer::Adjustment(_) => {}
+                    TimelineVisualLayer::Adjustment(_) | TimelineVisualLayer::Composite(_) => {}
                 }
             }
         }
@@ -2374,6 +2441,7 @@ fn layer_effects_and_transition_mut(
         TimelineVisualLayer::Title(t) => (&mut t.effects, &mut t.transition),
         TimelineVisualLayer::Solid(s) => (&mut s.effects, &mut s.transition),
         TimelineVisualLayer::Adjustment(a) => (&mut a.effects, &mut a.transition),
+        TimelineVisualLayer::Composite(c) => (&mut c.effects, &mut c.transition),
     }
 }
 
@@ -2385,6 +2453,7 @@ fn layer_effects_and_transition(
         TimelineVisualLayer::Title(t) => (&t.effects, &t.transition),
         TimelineVisualLayer::Solid(s) => (&s.effects, &s.transition),
         TimelineVisualLayer::Adjustment(a) => (&a.effects, &a.transition),
+        TimelineVisualLayer::Composite(c) => (&c.effects, &c.transition),
     }
 }
 
@@ -2434,6 +2503,50 @@ fn merge_boundary_placement(visibility: &mut TimelineVisualLayer, placement: &Ti
             }
         }
     }
+}
+
+/// MO3: the raster a composite shot is drawn at inside a timeline authored at
+/// `authored` and drawn at `drawn`. A shot of the timeline's own size takes
+/// exactly the timeline's raster, so its layers land on the same pixels they
+/// would without the shot.
+pub(crate) fn shot_raster(shot: (u32, u32), authored: (u32, u32), drawn: (u32, u32)) -> (u32, u32) {
+    let scale = |shot: u32, authored: u32, drawn: u32| {
+        let authored = u64::from(authored.max(1));
+        let scaled = (u64::from(shot) * u64::from(drawn) + authored / 2) / authored;
+        u32::try_from(scaled).unwrap_or(u32::MAX).max(1)
+    };
+    (
+        scale(shot.0, authored.0, drawn.0),
+        scale(shot.1, authored.1, drawn.1),
+    )
+}
+
+/// Every layer with content of its own and the raster it is drawn at, reaching
+/// into composite shots, in drawing order: a shot's layers stand where the
+/// shot does.
+fn content_rasters(
+    layers: &[TimelineVisualLayer],
+    authored: (u32, u32),
+    drawn: (u32, u32),
+) -> Vec<(&TimelineVisualLayer, (u32, u32))> {
+    fn add<'a>(
+        layers: &'a [TimelineVisualLayer],
+        authored: (u32, u32),
+        drawn: (u32, u32),
+        found: &mut Vec<(&'a TimelineVisualLayer, (u32, u32))>,
+    ) {
+        for layer in layers {
+            if let TimelineVisualLayer::Composite(shot) = layer {
+                let raster = shot_raster(shot.resolution, authored, drawn);
+                add(&shot.layers, shot.resolution, raster, found);
+            } else {
+                found.push((layer, drawn));
+            }
+        }
+    }
+    let mut found = Vec::with_capacity(layers.len());
+    add(layers, authored, drawn, &mut found);
+    found
 }
 
 /// Borrow the staged layers as compositor layers, preserving z-order.
@@ -2603,6 +2716,7 @@ mod tests {
                 transition: TransitionRenderParams::default(),
                 mode: LayerMode::NORMAL,
                 recycle_on_drop: false,
+                shot: None,
             }
             .residency()
             .unwrap()
@@ -2801,6 +2915,7 @@ mod tests {
                     effects,
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -3686,6 +3801,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,

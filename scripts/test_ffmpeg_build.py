@@ -428,8 +428,7 @@ class BuildIdentity(unittest.TestCase):
     def test_release_workflows_and_packagers_require_source_only_flag(self):
         release = (builder.ROOT/'.github/workflows/release.yml').read_text()
         self.assertNotIn('actions/cache', release)
-        self.assertEqual(release.count("no-binary-cache: 'true'"), 2)
-        self.assertIn('-NoBinaryCache', release)
+        self.assertEqual(release.count("no-binary-cache: 'true'"), 1)
         self.assertIn('--no-binary-cache', release)
         package = builder.ROOT/'scripts/package-linux.sh'
         # The Linux packager runs only on Linux; on Windows `bash` can resolve to the WSL launcher.

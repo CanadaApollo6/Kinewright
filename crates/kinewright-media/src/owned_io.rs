@@ -1865,9 +1865,24 @@ pub(crate) mod bridge {
         bounds: &[Option<DecoderBound>],
     ) -> Result<(), OwnedIoError> {
         prepare_stream_table(input)?;
-        for stream in input.streams() {
-            check_codec(stream.parameters().id())?;
-        }
+        // A certified source bounds every stream it holds and admits no other
+        // kind. An ordinary file only needs a picture or sound it can decode.
+        let certified = !bounds.is_empty();
+        let admit = |input: &ffmpeg::format::context::Input| {
+            if certified {
+                input
+                    .streams()
+                    .try_for_each(|stream| check_codec(stream.parameters().id()))
+            } else {
+                crate::codec_policy::admit(input).map_err(|error| match error {
+                    kinewright_core::MediaError::UnsupportedCodec { codec } => {
+                        OwnedIoError::UnsupportedCodec(codec)
+                    }
+                    error => decoder_error(error),
+                })
+            }
+        };
+        admit(input)?;
         let mut options = vec![ptr::null_mut(); input.nb_streams() as usize];
         // SAFETY: `input` wraps a live format context borrowed exclusively.
         // `options` holds one dictionary pointer per stream (FFmpeg's contract
@@ -1909,9 +1924,7 @@ pub(crate) mod bridge {
             if result == i32::from(ffmpeg::Error::Exit) {
                 return Err(OwnedIoError::Cancelled);
             }
-            for stream in input.streams() {
-                check_codec(stream.parameters().id())?;
-            }
+            admit(input)?;
             if result < 0 {
                 return Err(decoder_error(ffmpeg::Error::from(result)));
             }

@@ -14,7 +14,7 @@ use std::{
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use kinewright_core::{
     Analysis, AnalysisKind, AssetId, AssetTranscript, AudioLoudness, AudioQcReport, AudioQcRequest,
-    AudioRepairReport, AudioRepairRequest, BeatStatus, ClipContent, ClipId,
+    AudioRepairReport, AudioRepairRequest, BeatStatus, ClipContent, ClipId, CompositeShot,
     DeliveryAudioVerification, DeliveryVerification, DeliveryVerificationRequest, Document,
     EffectId, Export, ExportCancellation, ExportReport, ExportSettings, FrameStamp,
     LiveAudioChange, LoudnessSnapshot, LoudnessTarget, LutAvailabilityKind, LutAvailabilityStatus,
@@ -437,6 +437,9 @@ impl Control {
     }
 }
 
+mod comparison;
+pub use comparison::{ComparisonPlayer, ComparisonSide, ComparisonSource, PreparedComparison};
+
 /// Media ports bound to one originating session's authority.
 ///
 /// The legacy port cannot be constructed without source authority.
@@ -753,6 +756,7 @@ pub struct FfmpegMediaEngine {
     lane: Arc<Lane>,
     /// PF1 R-5 `sync_decoders`: decoders open in this engine's renderers.
     decoders: crate::render::DecoderGauge,
+    review_render: Mutex<()>,
     /// PF1 R-5: this engine's output-callback underrun counters.
     diagnostics: Arc<AudioDiagnostics>,
     clock: Arc<SharedClock>,
@@ -1197,6 +1201,7 @@ impl FfmpegMediaEngine {
             coalesced,
             lane,
             decoders,
+            review_render: Mutex::new(()),
             diagnostics,
             clock,
             meter,
@@ -2281,6 +2286,44 @@ impl Analysis for SessionMedia {
         self.thumbnail_for_document(document, at, max_width)
     }
 
+    fn review_range(
+        &self,
+        document: Arc<Document>,
+        range: std::ops::Range<TimeCode>,
+        format: kinewright_core::ReviewFormat,
+    ) -> Result<kinewright_core::ReviewMedia, MediaError> {
+        kinewright_core::ReviewMedia::validate_range(&document, &range)?;
+        let _review = self.review_render.try_lock().map_err(|_| {
+            MediaError::Backend(
+                "a range review is already rendering, retry after it finishes".into(),
+            )
+        })?;
+        let inputs = self.inputs_for(Arc::clone(&document))?;
+        let grant = if inputs.is_none() {
+            Some(self.legacy_grant()?)
+        } else {
+            None
+        };
+        let _access = crate::locator::enter_retained(grant.as_ref())?;
+        let source = if let Some(inputs) = &inputs {
+            crate::export::ExportSource::Owned(inputs)
+        } else {
+            crate::export::ExportSource::Legacy(crate::export::LegacyRenderContext {
+                library: self.document_lut_library(&document)?,
+                grant: self.legacy_grant()?,
+            })
+        };
+        let result = self.decoders.scope(|| {
+            crate::export::review_range(&document, range, format, self.gpu.clone(), source)
+        })?;
+        if let Some(inputs) = inputs {
+            inputs.check_read_authority()?;
+        } else {
+            self.legacy_grant()?;
+        }
+        Ok(result)
+    }
+
     /// In a certified scene, editorial changes reuse the admitted namespace.
     /// Different media or LUT assets require `thumbnail_for_inputs`; without
     /// that capability this operation returns `MediaError::NotImplemented`.
@@ -2995,6 +3038,9 @@ struct Worker {
     /// Bumped by every `set_document`, so the preview clears its caches.
     generation: u64,
     document: Arc<Document>,
+    /// A refused scene has no playable document. Its empty placeholder must
+    /// never produce a frame, even if a seek supersedes the initial refusal.
+    document_refused: bool,
     inputs: Option<Arc<crate::owned_io::PlaybackInputs>>,
     legacy_media: Option<kinewright_core::LegacyMediaGrant>,
     /// The engine's content-addressed lattice table, shared with the
@@ -3123,6 +3169,7 @@ impl Worker {
             preview: RefCell::new(PreviewThread::None),
             generation: 0,
             document: Arc::new(Document::default()),
+            document_refused: false,
             inputs: None,
             legacy_media: None,
             lut_lattices,
@@ -3241,29 +3288,22 @@ impl Worker {
                 self.take_requests_before(issued);
                 self.apply_control(issued);
                 self.inputs = None;
-                if grant.as_ref().is_none_or(|grant| grant.check().is_err()) {
-                    self.legacy_media = None;
-                    self.set_document(Arc::new(Document::default()), issued.stamp);
-                    self.fail(MediaError::MediaAdmissionRequired);
-                    return;
-                }
-                self.legacy_media = grant;
-                self.set_document(doc, issued.stamp);
+                self.legacy_media = grant.filter(|grant| grant.check().is_ok());
+                self.set_document(self.legacy_media.is_some().then_some(doc), issued.stamp);
             }
             Control::RefuseDocument(issued) => {
                 self.take_requests_before(issued);
                 self.apply_control(issued);
                 self.inputs = None;
                 self.legacy_media = None;
-                self.set_document(Arc::new(Document::default()), issued.stamp);
-                self.fail(MediaError::MediaAdmissionRequired);
+                self.set_document(None, issued.stamp);
             }
             Control::SetCertified(inputs, issued) => {
                 self.take_requests_before(issued);
                 self.apply_control(issued);
                 self.inputs = Some(Arc::clone(&inputs));
                 self.legacy_media = None;
-                self.set_document(Arc::clone(&inputs.document), issued.stamp);
+                self.set_document(Some(Arc::clone(&inputs.document)), issued.stamp);
             }
             Control::LutLatticesPublished => self.rebind_lut_library(),
             Control::UpdateCertifiedAudio(kind, inputs) => {
@@ -3296,7 +3336,9 @@ impl Worker {
                 let underruns = self.audio_diagnostics.underruns();
                 self.lane.clear_counters(underruns);
                 self.audio_diagnostics.reset_stall();
-                self.start_playback(from, issued.stamp);
+                if !self.document_refused {
+                    self.start_playback(from, issued.stamp);
+                }
                 if !self.playing {
                     self.post_resting(from, issued.stamp);
                 }
@@ -3460,6 +3502,15 @@ impl Worker {
     /// S-1: the paused slot's newest target, exact.
     fn post_paused(&self, at: TimeCode, stamp: FrameStamp) {
         self.last_paused.set(Some((at, stamp)));
+        if self.document_refused {
+            // The UI may drain this after a certified version has replaced
+            // the refused scene. Only the current request can suspend it.
+            self.emit(MediaEvent::StampedError(
+                stamp,
+                MediaError::MediaAdmissionRequired,
+            ));
+            return;
+        }
         self.post(JobKind::Paused(at), stamp);
     }
 
@@ -3550,6 +3601,11 @@ impl Worker {
     /// applied twice inside one control, so the two halves cannot interleave
     /// with each other or with a re-cue. `None` re-cues.
     fn update_audio(&mut self, kind: LiveAudioChange, doc: Arc<Document>) {
+        if self.document_refused {
+            // The newly admitted inputs have no previous scene to retarget.
+            self.set_document(Some(doc), self.handled);
+            return;
+        }
         match kind {
             LiveAudioChange::None => self.recue_audio(doc),
             LiveAudioChange::Mix => {
@@ -3587,7 +3643,7 @@ impl Worker {
     fn recue_audio(&mut self, doc: Arc<Document>) {
         let at = self.clock.position();
         let stamp = self.handled;
-        self.set_document(doc, stamp);
+        self.set_document(Some(doc), stamp);
         let at = TimeCode(at.0.clamp(0, self.document.duration.0.saturating_sub(1)));
         self.clock.set_frame(at);
         self.emit(MediaEvent::Position(at));
@@ -3619,8 +3675,10 @@ impl Worker {
         true
     }
 
-    fn set_document(&mut self, doc: Arc<Document>, stamp: FrameStamp) {
+    fn set_document(&mut self, doc: Option<Arc<Document>>, stamp: FrameStamp) {
         self.pause();
+        self.document_refused = doc.is_none();
+        let doc = doc.unwrap_or_default();
         // AU3 §3.9: a new document is a new programme.
         self.loudness.reset(None, doc.fps);
         let fps = doc.fps;
@@ -3985,7 +4043,13 @@ impl Worker {
             return;
         }
         self.pause();
-        self.emit(MediaEvent::Error(error));
+        // A grant can also be revoked while opening or updating audio. The
+        // latest issued stamp may already belong to the next document.
+        if error == MediaError::MediaAdmissionRequired {
+            self.emit(MediaEvent::StampedError(self.handled, error));
+        } else {
+            self.emit(MediaEvent::Error(error));
+        }
     }
 
     fn emit(&self, event: MediaEvent) {
@@ -4038,8 +4102,22 @@ pub(crate) fn send_latest<T: Send>(sender: &Sender<T>, drop_receiver: &Receiver<
 /// document whose declared lookahead differs cannot be retargeted onto a
 /// running one — the worker pauses and re-cues instead. Defensive: the app
 /// predicate already refuses the live path in that case (OPEN-3).
+///
+/// MO3: a composite shot that is playing keeps its lookahead too, and its bus
+/// wiring, which decides which of its tracks are decoded at all.
 fn can_retarget_audio_mix(current: &Document, incoming: &Document) -> bool {
+    fn wiring(shot: &CompositeShot) -> impl PartialEq + '_ {
+        let buses = &shot.audio_mix.buses;
+        let routes: Vec<_> = (buses.iter())
+            .map(|bus| {
+                let keys = crate::audio::ducks(bus).then_some(&bus.ducking_sidechain_tracks);
+                (bus.id, &bus.tracks, keys)
+            })
+            .collect();
+        (shot.id, shot.audio_mix.lookahead_milliseconds(), routes)
+    }
     current.audio_mix.lookahead_milliseconds() == incoming.audio_mix.lookahead_milliseconds()
+        && (current.composites.iter().map(wiring)).eq(incoming.composites.iter().map(wiring))
 }
 
 /// AU2 §5.8/R8: the peak table a live update needs, or `None` to keep the one
@@ -4337,6 +4415,7 @@ mod tests {
                     effects: vec![look],
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -5521,6 +5600,87 @@ mod tests {
         );
         let scene = worker.lane.lock().transport.as_ref().unwrap().scene.clone();
         assert_eq!(scene.document.duration, document.duration);
+    }
+
+    #[test]
+    fn document_refusals_follow_the_request_and_expire_on_replacement() {
+        for revoked in [false, true] {
+            let (mut worker, events) = test_worker();
+            let document = Arc::new(crate::perf_fixtures::title_card((64, 64), 9));
+            let refused = if revoked {
+                let origin = kinewright_core::MediaSourceOrigin::new_project();
+                let control = worker.lock_coalesced().set_document(
+                    Arc::clone(&document),
+                    &worker.clock,
+                    origin.legacy_media(),
+                );
+                origin.revoke_legacy_media();
+                control
+            } else {
+                Control::RefuseDocument(worker.lock_coalesced().control())
+            };
+            let original = refused.issued().unwrap().stamp;
+            worker.handle_control(refused);
+            assert_eq!(transport_job(&worker), None);
+            seek(&worker, TimeCode(1));
+            worker.lock_coalesced().request_frame(TimeCode(1));
+            worker.handle_coalesced_requests();
+            let requested = worker.lock_coalesced().latest;
+            assert_eq!(transport_job(&worker), None);
+            let play = worker.lock_coalesced().play(TimeCode(1), &worker.clock);
+            worker.handle_control(play);
+            let played = worker.lock_coalesced().latest;
+            assert!(!worker.playing);
+            assert_eq!(transport_job(&worker), None);
+            let replacement =
+                worker
+                    .lock_coalesced()
+                    .set_document(document, &worker.clock, fixture_grant());
+            worker.handle_control(replacement);
+            let latest = worker.lock_coalesced().latest;
+
+            // The UI drains the queued refusals only after the replacement is ready.
+            let errors: Vec<_> = events.try_iter().filter(|e| e.error().is_some()).collect();
+            assert_eq!(
+                errors,
+                [original, requested, played].map(|stamp| MediaEvent::StampedError(
+                    stamp,
+                    MediaError::MediaAdmissionRequired,
+                ))
+            );
+            assert!(!requested.is_current(latest));
+            assert_eq!(
+                transport_job(&worker),
+                Some((JobKind::Paused(TimeCode::ZERO), latest))
+            );
+        }
+    }
+
+    #[test]
+    fn revoked_audio_update_reports_the_applied_document_not_its_pending_replacement() {
+        let (mut worker, events) = test_worker();
+        let origin = kinewright_core::MediaSourceOrigin::new_project();
+        let grant = origin.legacy_media().unwrap();
+        let doc = Arc::new(Document::default());
+        let initial = worker.lock_coalesced().set_document(
+            Arc::clone(&doc),
+            &worker.clock,
+            Some(grant.clone()),
+        );
+        worker.handle_control(initial);
+        let applied = worker.handled;
+        let audio = Control::UpdateAudio(LiveAudioChange::Mix, Arc::clone(&doc), grant);
+        origin.revoke_legacy_media();
+        let replacement = worker
+            .lock_coalesced()
+            .set_document(doc, &worker.clock, fixture_grant());
+        worker.handle_control(audio);
+        worker.handle_control(replacement);
+        assert_eq!(
+            events.try_recv().unwrap(),
+            MediaEvent::StampedError(applied, MediaError::MediaAdmissionRequired)
+        );
+        assert!(!applied.is_current(worker.lock_coalesced().latest));
     }
 
     /// R-2: a stamped failure stops playback only while current and not

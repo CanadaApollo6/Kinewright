@@ -270,7 +270,7 @@ impl KinewrightApp {
         &self,
     ) -> (Arc<TimelineTranscript>, Vec<TranscriptStatus>) {
         let project = self.focused();
-        let document = &project.document;
+        let document = project.view();
         let authority = project.legacy_media().map(|grant| grant.identity());
         let analysis = project.analysis();
         let statuses = document
@@ -470,7 +470,7 @@ impl KinewrightApp {
                     let mapped = self
                         .focused()
                         .analysis()
-                        .timeline_transcript(&self.focused().document, None)
+                        .timeline_transcript(self.focused().view(), None)
                         .unwrap_or_default();
                     let selected_clip = self.focused().selected_clip;
                     let seek = mapped
@@ -571,8 +571,8 @@ impl KinewrightApp {
                 ui.label(
                     egui::RichText::new(format!(
                         "{} – {}",
-                        format_timecode(start, self.focused().document.fps),
-                        format_timecode(end, self.focused().document.fps)
+                        format_timecode(start, self.focused().view().fps),
+                        format_timecode(end, self.focused().view().fps)
                     ))
                     .monospace()
                     .color(color::TEXT_MUTED),
@@ -667,7 +667,7 @@ impl KinewrightApp {
     fn selected_transcript_asset(&self) -> Option<&MediaAsset> {
         self.focused()
             .selected_clip
-            .and_then(|clip| self.focused().document.clip(clip))
+            .and_then(|clip| self.focused().view().clip(clip))
             .and_then(|clip| self.focused().document.asset(clip.asset))
             .or_else(|| {
                 self.focused()

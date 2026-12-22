@@ -73,8 +73,9 @@ not a screenshot heuristic and does not depend on a selected proof frame.
 
 The benchmark also fails before artifact acceptance when the timeline has no
 real-time media clip backed by an audio or audio-video asset. Video-track A/V
-clips already feed Kinewright's mixer; requiring a duplicate audio-track copy
-would double the mix. After export, the independent probe must classify the MP4
+clips already feed Kinewright's mixer, so an audio-track copy is not required.
+(Until 2026-12-21 such a copy doubled the mix. Linking it to the video clip now
+moves the sound to the copy.) After export, the independent probe must classify the MP4
 as audio-video. This catches both editorial audio omission and mux failures;
 human review remains responsible for mix quality.
 

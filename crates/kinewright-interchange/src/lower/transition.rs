@@ -133,6 +133,7 @@ fn split(
     );
     head.asset = entering.clip.asset;
     head.link = entering.clip.link;
+    head.picture_only = entering.clip.picture_only;
     head.enabled = entering.clip.enabled;
     head.speed_percent = entering.clip.speed_percent;
     head.audio_gain_tenth_db = entering.clip.audio_gain_tenth_db;

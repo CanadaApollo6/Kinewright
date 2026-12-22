@@ -61,7 +61,9 @@ For a dual video/audio Insert, Core opens time once and places both components
 in the same derived range. It must not compose two independent inserts, which
 would ripple sync-locked material twice. A dual route creates one linked V/A
 pair. Overwrite clears only the selected destination tracks. Single video or
-audio routes affect only that component. The compound edit is one operation,
+audio routes affect only that component. When the source has sound or its
+metadata is estimated, the video clip is `picture_only`. Only a patch to an
+audio track plays the recording. The compound edit is one operation,
 one revision, one journal entry, and one undo step.
 
 ## Human workflow

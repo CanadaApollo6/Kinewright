@@ -381,6 +381,7 @@ pub(crate) struct BranchReview {
 }
 
 enum BranchReviewAction {
+    Compare,
     Review(Arc<Document>),
     Merge,
     CherryPick,
@@ -1181,8 +1182,9 @@ impl KinewrightApp {
                     cue,
                 });
             if project_index == self.focused_project {
-                self.projects[project_index].position =
-                    TimeCode(cue.0.min(after.duration.0.saturating_sub(1).max(0)));
+                self.projects[project_index].set_main_position(TimeCode(
+                    cue.0.min(after.duration.0.saturating_sub(1).max(0)),
+                ));
             }
         } else {
             self.projects[project_index].threads[thread_index]
@@ -1423,7 +1425,7 @@ impl KinewrightApp {
         }
         let at = TimeCode(
             self.projects[project_index]
-                .position
+                .main_position()
                 .0
                 .clamp(0, document.duration.0.saturating_sub(1)),
         );
@@ -1985,7 +1987,7 @@ impl KinewrightApp {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn branch_review_panel(
+    pub(crate) fn branch_review_panel(
         &mut self,
         ui: &mut egui::Ui,
         project_index: usize,
@@ -2112,6 +2114,9 @@ impl KinewrightApp {
                         });
                 }
                 ui.horizontal_wrapped(|ui| {
+                    if self.branch_play_button(ui, thread_index, &comparison, !running && !comparison.operations.is_empty()) {
+                        action = Some(BranchReviewAction::Compare);
+                    }
                     if ui
                         .add_enabled(
                             !running && comparison.document.duration > TimeCode::ZERO,
@@ -2175,6 +2180,9 @@ impl KinewrightApp {
         ui.add_space(space::ONE);
 
         match action {
+            Some(BranchReviewAction::Compare) => {
+                self.compare_branch(ui.ctx(), thread_index, &comparison);
+            }
             Some(BranchReviewAction::Review(document)) => {
                 self.review_agent_branch(ui.ctx(), project_index, thread_index, document);
             }
@@ -2416,6 +2424,8 @@ impl KinewrightApp {
             });
         match card_action {
             Some(EditCardAction::Review(cue)) => {
+                // The edit is on the main timeline.
+                self.leave_shots();
                 self.seek_to(cue);
                 self.play_program_from(self.projects[project_index].position);
             }
@@ -3547,6 +3557,7 @@ mod tests {
             effects: vec![],
             transition_in: None,
             link: None,
+            picture_only: false,
             enabled: true,
             enabled_curve: None,
             audio_gain_tenth_db: 0,

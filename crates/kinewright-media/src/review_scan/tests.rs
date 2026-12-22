@@ -581,6 +581,7 @@ fn clip(id: u64, asset: AssetId, source: Range<u64>, at: u64) -> Clip {
         effects: Vec::new(),
         transition_in: None,
         link: None,
+        picture_only: false,
         audio_gain_tenth_db: 0,
         audio_fade_in_frames: TimeCode::ZERO,
         audio_fade_out_frames: TimeCode::ZERO,
@@ -675,6 +676,8 @@ fn frozen(sources: &Sources, cut: &Cut) -> (Document, ReviewExpectations) {
     let document = Document {
         investigator: None,
         imported_from: Vec::new(),
+        composites: Vec::new(),
+        opened: None,
         catalog: kinewright_core::MediaCatalog::default(),
         audio_mix: AudioMix {
             tracks: mixes,

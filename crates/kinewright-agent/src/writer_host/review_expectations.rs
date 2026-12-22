@@ -70,6 +70,10 @@ pub enum ReviewExpectationError {
     AnnotationTextCard(ClipId),
     #[error("intended pause must be nonempty and contained in the project")]
     AnnotationPause,
+    #[error(
+        "clip {0} shows a composite shot, and version review cannot check what is inside one yet"
+    )]
+    CompositeShot(ClipId),
     #[error("the export raster must have positive dimensions within the review limit")]
     Raster,
     #[error("transcript for asset {0} does not match one admitted source and selected stream")]
@@ -188,6 +192,11 @@ fn validate_limits(
         clips += track.clips.len();
         bound("clips", clips, MAX_REVIEW_CLIPS)?;
         for clip in &track.clips {
+            // Leaving it out would call everything in the shot unexpected.
+            if clip.content.composite().is_some() && (clip.enabled || clip.enabled_curve.is_some())
+            {
+                return Err(ReviewExpectationError::CompositeShot(clip.id));
+            }
             if overlays::element_kind(input.document, clip).is_some() {
                 elements += 1;
                 bound("elements", elements, MAX_REVIEW_ELEMENTS)?;

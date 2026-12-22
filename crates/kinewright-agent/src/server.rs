@@ -5,6 +5,7 @@ mod dialogue_dispatch;
 #[path = "interchange.rs"]
 mod interchange;
 mod media_analysis;
+mod review_range;
 mod schemas;
 mod storyboards;
 mod tracking;
@@ -36,22 +37,22 @@ use self::schemas::{
     AudioSpectrumArgs, BeatMontagePlanArgs, BeatPacingPlanArgs, BeatsArgs, CancelAnalysisArgs,
     CapabilityArgs, CapabilitySearchArgs, CaptionCorrectionPlanArgs, CaptionIntent,
     CaptionListArgs, CaptureRoomToneArgs, ClearMediaCacheArgs, ClipFadesPlanArgs, ClipInfoArgs,
-    CommitEditPlanArgs, ConvertLegacyLookArgs, CutNeighborhoodsArgs, DeliveryConformanceArgs,
-    DeliveryStoryboardArgs, DialogueAssemblyPlanArgs, DialogueRepairPlanArgs, DiscardEditPlanArgs,
-    EditPlanArgs, EditorialReadinessArgs, ExportJobArgs, FrameAtArgs, GetIncidentsArgs,
-    ImportLutAssetArgs, ImportMediaArgs, InspectGradeMatteArgs, InvokeCapabilityArgs,
-    MediaSearchArgs, MusicFitPlanArgs, MusicStructureArgs, PrepareEditPlanArgs, ProposeFixArgs,
-    QueueExportArgs, RelinkMediaArgs, RequestAnalysisArgs, ResolveIncidentArgs,
-    ResolveIncidentOutcome, RoomToneFillPlanArgs, SceneChangesArgs, ShotBoardCandidateSelection,
-    SilencesArgs, SourceInfoArgs, SourceProgramEditArgs, SourceShotBoardArgs, SourceStoryboardArgs,
-    SpeakerMulticamPlanArgs, StoryboardArgs, StyledCaptionsArgs, TimelineBeatsArgs,
-    TimelineDerivedArgs, TimelineSilencesArgs, TrackMaskArgs, TrackMatteWindowArgs,
-    TrackReframeArgs, TranscriptArgs, TranscriptPageArgs, TranscriptRangeArgs, TranscriptsArgs,
-    VideoScopesArgs, caption_position, compact_commit_edit_plan_tool,
-    compact_discard_edit_plan_tool, compact_get_capability_tool, compact_get_timeline_state_tool,
-    compact_invoke_capability_tool, compact_prepare_edit_plan_tool,
-    compact_search_capabilities_tool, inspector_tools, open_capabilities, read_only_annotations,
-    search_capability_queries,
+    CommitEditPlanArgs, CompositeShotArgs, ConvertLegacyLookArgs, CutNeighborhoodsArgs,
+    DeliveryConformanceArgs, DeliveryStoryboardArgs, DialogueAssemblyPlanArgs,
+    DialogueRepairPlanArgs, DiscardEditPlanArgs, EditPlanArgs, EditorialReadinessArgs,
+    ExportJobArgs, FrameAtArgs, GetIncidentsArgs, ImportLutAssetArgs, ImportMediaArgs,
+    InspectGradeMatteArgs, InvokeCapabilityArgs, MediaSearchArgs, MusicFitPlanArgs,
+    MusicStructureArgs, PrepareEditPlanArgs, ProposeFixArgs, QueueExportArgs, RelinkMediaArgs,
+    RequestAnalysisArgs, ResolveIncidentArgs, ResolveIncidentOutcome, RoomToneFillPlanArgs,
+    SceneChangesArgs, ShotBoardCandidateSelection, SilencesArgs, SourceInfoArgs,
+    SourceProgramEditArgs, SourceShotBoardArgs, SourceStoryboardArgs, SpeakerMulticamPlanArgs,
+    StoryboardArgs, StyledCaptionsArgs, TimelineBeatsArgs, TimelineDerivedArgs,
+    TimelineSilencesArgs, TrackMaskArgs, TrackMatteWindowArgs, TrackReframeArgs, TranscriptArgs,
+    TranscriptPageArgs, TranscriptRangeArgs, TranscriptsArgs, VideoScopesArgs, caption_position,
+    compact_commit_edit_plan_tool, compact_discard_edit_plan_tool, compact_get_capability_tool,
+    compact_get_timeline_state_tool, compact_invoke_capability_tool,
+    compact_prepare_edit_plan_tool, compact_search_capabilities_tool, inspector_tools,
+    open_capabilities, read_only_annotations, search_capability_queries,
 };
 #[cfg(test)]
 use self::schemas::{
@@ -107,16 +108,16 @@ use kinewright_core::{
     AgentEvent, Analysis, AnalysisKind, AssetId, AssetSilences, AssetTranscript, AudioBusId,
     AutomationCurve, BeatMontageCadenceContract, BeatMontageSelect, BeatStatus, CaptionCue,
     CaptionMotion, CaptionPreset, Clip, ClipContent, ClipId, ColorNodeKind, ColorProvenance,
-    ColorSourceError, Command, DeliveryAspect, DeliveryEncodeDepth, DeliveryProfile,
+    ColorSourceError, Command, CompositeId, DeliveryAspect, DeliveryEncodeDepth, DeliveryProfile,
     DeliveryVariant, Document, Effect, EffectId, Event, Export, ExportCancellation,
     INVESTIGATOR_EXPLANATION_CEILING_BYTES, INVESTIGATOR_MAX_PROPOSAL_OPERATIONS, Incident,
     IncidentId, IncidentLog, IncidentOutcome, IncidentProposal, IncidentState, IncidentTelemetry,
     Keyframe, KeyframeInterpolation, LOSSY_CODEC_TRUE_PEAK_HEADROOM_HUNDREDTHS, LutAsset,
-    MUSIC_STRUCTURE_DEFAULT_METER_BEATS, MUSIC_STRUCTURE_DEFAULT_PHRASE_BARS, Marker, MarkerId,
-    MediaAsset, MediaAvailabilityKind, MediaCacheFamily, MediaCacheInventory, MediaKind,
-    MixLevelRequest, MixSpectrumPoint, MixSpectrumRequest, MixWindowRequest, Operation, ParamValue,
-    Playback, Query, QueryResult, ReframeFocusBounds, RelinkCandidate, SceneStatus, SilenceStatus,
-    SpeakerAngleAssignment, SpeakerMulticamSettings, SubjectCenterBasisPointSample,
+    MAIN_TIMELINE, MUSIC_STRUCTURE_DEFAULT_METER_BEATS, MUSIC_STRUCTURE_DEFAULT_PHRASE_BARS,
+    Marker, MarkerId, MediaAsset, MediaAvailabilityKind, MediaCacheFamily, MediaCacheInventory,
+    MediaKind, MixLevelRequest, MixSpectrumPoint, MixSpectrumRequest, MixWindowRequest, Operation,
+    ParamValue, Playback, Query, QueryResult, ReframeFocusBounds, RelinkCandidate, SceneStatus,
+    SilenceStatus, SpeakerAngleAssignment, SpeakerMulticamSettings, SubjectCenterBasisPointSample,
     SubjectFocusBasisPointConstraint, SubjectReframeSettings, SyncGroupId,
     TRACK_AUTOMATION_PARAMETERS, ThreePointMode, TimeCode, TimelineBeat, TimelineBeatAnalysisState,
     TimelineRevision, TimelineSceneChange, TimelineSilenceSpan, TitlePosition, Track, TrackId,
@@ -187,7 +188,7 @@ use crate::{
     runtime::{
         CapabilityDescriptor, CapabilityKind, PreparedEditPlan, PreparedPlanId, PreparedPlanStore,
         ToolSurfaceMetrics, capabilities, decode_plan_operations, is_invocable_capability,
-        search_capabilities,
+        operation_label, search_capabilities,
     },
     schema::{SchemaError, decode_operation, operation_tool_name, operation_tools, schema_object},
 };
@@ -1517,6 +1518,8 @@ struct KinewrightMcp {
     export_queue: Option<ExportQueue>,
     confirmations: ConfirmationBroker,
     publish_to_playback: bool,
+    // Set on a request-local clone after MCP initialization.
+    codex_media: bool,
     prepared_plans: Arc<Mutex<PreparedPlanStore>>,
     /// See [`McpServer::project_path_handle`].
     project_path: Arc<RwLock<Option<PathBuf>>>,
@@ -1597,6 +1600,7 @@ impl KinewrightMcp {
             export_queue,
             confirmations,
             publish_to_playback,
+            codex_media: false,
             prepared_plans: Arc::new(Mutex::new(PreparedPlanStore::default())),
             project_path,
             incidents,
@@ -1918,7 +1922,6 @@ impl KinewrightMcp {
         self.call_blocking(request)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn call_blocking(&self, request: CallToolRequestParams) -> Result<CallToolResult, McpError> {
         if let Some(endpoint) = &self.task_endpoint
             && let Err(error) = endpoint.admit_capability(request.name.as_ref())
@@ -1926,7 +1929,32 @@ impl KinewrightMcp {
             return Ok(error_text(error));
         }
         let arguments = request.arguments.unwrap_or_default();
-        match request.name.as_ref() {
+        if let Ok(document) = self.document()
+            && let Some(refusal) =
+                crate::shots::inside_shot(request.name.as_ref(), document.as_ref(), &arguments)
+        {
+            return Ok(error_text(refusal));
+        }
+        let mut result = self.call_capability(request.name.as_ref(), arguments)?;
+        if result.is_error != Some(true)
+            && let Ok(document) = self.document()
+            && let Some(note) = crate::shots::unread_note(request.name.as_ref(), document.as_ref())
+        {
+            if let Some(serde_json::Value::Object(fields)) = &mut result.structured_content {
+                fields.insert("composite_shots".to_owned(), note.clone().into());
+            }
+            result.content.push(ContentBlock::text(note));
+        }
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn call_capability(
+        &self,
+        name: &str,
+        arguments: JsonObject,
+    ) -> Result<CallToolResult, McpError> {
+        match name {
             "cut_dialogue" if self.dialogue_enabled() => {
                 self.cut_dialogue(&decode_args("cut_dialogue", arguments)?)
             }
@@ -2194,6 +2222,10 @@ impl KinewrightMcp {
                     Err(error) => error_text(error),
                 })
             }
+            "get_composite_shot" => {
+                let args: CompositeShotArgs = decode_args("get_composite_shot", arguments)?;
+                self.composite_shot(&args)
+            }
             "plan_source_program_edit" => {
                 let args: SourceProgramEditArgs =
                     decode_args("plan_source_program_edit", arguments)?;
@@ -2202,6 +2234,9 @@ impl KinewrightMcp {
             "get_source_info" => {
                 let args: SourceInfoArgs = decode_args("get_source_info", arguments)?;
                 self.source_info(&args)
+            }
+            "get_review_range" => {
+                self.get_review_range(&decode_args("get_review_range", arguments)?)
             }
             "get_source_storyboard" => {
                 let args: SourceStoryboardArgs = decode_args("get_source_storyboard", arguments)?;
@@ -2462,6 +2497,24 @@ impl KinewrightMcp {
             tool_name => {
                 let revisioned = decode_operation(tool_name, arguments)
                     .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+                // Wrapping an operation in `in_composite` must not get past
+                // the refusals above.
+                match revisioned.operation.edit() {
+                    Operation::OverwriteMove { .. } => {
+                        return Ok(error_text("OverwriteMove requires a timeline drop"));
+                    }
+                    Operation::RelinkAsset { .. } => {
+                        return Ok(error_text(
+                            "relink_asset cannot be applied through in_composite; use relink_media so the replacement is probed and hashed first",
+                        ));
+                    }
+                    Operation::AddLutAsset { .. } => {
+                        return Ok(error_text(
+                            "add_lut_asset cannot be applied through in_composite; use import_lut_asset so the .cube bytes are parsed, hashed, and stored first",
+                        ));
+                    }
+                    _ => {}
+                }
                 let (actual_revision, document) = self.snapshot()?;
                 if revisioned.expected_revision != actual_revision {
                     return Ok(revision_conflict_text(
@@ -2488,6 +2541,32 @@ impl KinewrightMcp {
 
     fn confirmation_description(document: &Document, operation: &Operation) -> Option<String> {
         match operation {
+            // An edit inside a shot is confirmed as the same edit outside one,
+            // and says which shot it reaches into.
+            Operation::InComposite {
+                composite,
+                operation,
+            } => {
+                let shot = document.opened_at(*composite)?;
+                Self::confirmation_description(&shot, operation).map(|sentence| {
+                    format!(
+                        "Inside composite shot {}: {sentence}",
+                        crate::shots::label(document, *composite)
+                    )
+                })
+            }
+            Operation::RemoveComposite { composite } => {
+                let contents = shot_contents(document, *composite)?;
+                let buses = match contents.buses {
+                    0 => String::new(),
+                    buses => format!(" and {buses} audio bus(es)"),
+                };
+                Some(format!(
+                    "The agent wants to remove composite shot {} and its {} clip(s){buses}. This edit can be undone.",
+                    crate::shots::label(document, *composite),
+                    contents.clips
+                ))
+            }
             Operation::DeleteClip { clip } | Operation::RippleDeleteClip { clip } => Some(format!(
                 "The agent wants to delete clip {clip}. This edit can be undone."
             )),
@@ -2507,7 +2586,7 @@ impl KinewrightMcp {
                 }
             }
             // IN2 §6 rule 5: the gate is widened from three variants to all
-            // **seven** `is_destructive_operation` names. Before this, these
+            // the `is_destructive_operation` names. Before this, these
             // four passed ungated and destroyed a bin, a string-out, a sync
             // group or a bus with no confirmation at all.
             Operation::RemoveBin { bin } => Some(format!(
@@ -2524,7 +2603,7 @@ impl KinewrightMcp {
             )),
             // IN2 §6 rule 3's *"cannot drift"* made true by construction: the
             // arms above and `is_destructive_operation` are two spellings of
-            // one list, and an eighth destructive variant added to the
+            // one list, and another destructive variant added to the
             // predicate but not here would otherwise be destroyed with no
             // confirmation while the whole suite stayed green.
             other => {
@@ -2762,9 +2841,9 @@ impl KinewrightMcp {
                 "proposal_destructive",
                 "an investigator session may not propose a destructive operation",
                 "operations",
-                operation_tool_name(destructive),
-                "an operation outside the seven destructive variants",
-                "Undo the destructive branch edit and propose a fix that does not remove a clip, track, bin, string-out, sync group or audio bus.",
+                operation_tool_name(destructive.edit()),
+                "an operation outside the eight destructive variants",
+                "Undo the destructive branch edit and propose a fix that does not remove a clip, track, bin, string-out, sync group, audio bus or composite shot.",
             ));
         }
 
@@ -3002,7 +3081,7 @@ impl KinewrightMcp {
         operation: Operation,
         analyze: bool,
     ) -> CallToolResult {
-        let imported_asset = match &operation {
+        let imported_asset = match operation.edit() {
             Operation::AddAsset { asset } if analyze => Some(asset.clone()),
             _ => None,
         };
@@ -3019,6 +3098,9 @@ impl KinewrightMcp {
         if let Err(error) = self.check_batch_history(std::slice::from_ref(&operation)) {
             return error_text(error);
         }
+        let hint = before.as_ref().and_then(|(_, document)| {
+            crate::runtime::misplaced_operation_hint(document, &operation)
+        });
         match self.core.request(Command::DoIfRevision {
             expected: expected_revision,
             operation,
@@ -3040,7 +3122,10 @@ impl KinewrightMcp {
                     revision,
                 ))
             }
-            Ok(Event::OpRejected { error, .. }) => error_text(error.to_string()),
+            Ok(Event::OpRejected { error, .. }) => error_text(match hint {
+                Some(hint) => format!("{error}. {hint}"),
+                None => error.to_string(),
+            }),
             Ok(Event::BatchRejected { error, .. }) => error_text(error.to_string()),
             Ok(Event::RevisionConflict {
                 expected, actual, ..
@@ -3103,7 +3188,13 @@ impl KinewrightMcp {
         }
         if operations
             .iter()
-            .any(|operation| matches!(operation, Operation::RelinkAsset { .. }))
+            .any(|operation| matches!(operation.edit(), Operation::OverwriteMove { .. }))
+        {
+            return Ok(error_text("OverwriteMove requires a timeline drop"));
+        }
+        if operations
+            .iter()
+            .any(|operation| matches!(operation.edit(), Operation::RelinkAsset { .. }))
         {
             return Ok(error_text(
                 "RelinkAsset cannot be submitted through apply_edit_plan; use relink_media so the replacement is probed and hashed first",
@@ -3111,7 +3202,7 @@ impl KinewrightMcp {
         }
         if operations
             .iter()
-            .any(|operation| matches!(operation, Operation::AddLutAsset { .. }))
+            .any(|operation| matches!(operation.edit(), Operation::AddLutAsset { .. }))
         {
             return Ok(error_text(
                 "AddLutAsset cannot be submitted through apply_edit_plan; use import_lut_asset so the .cube bytes are parsed, hashed, and stored first",
@@ -3136,7 +3227,7 @@ impl KinewrightMcp {
         }
         let added_assets = operations
             .iter()
-            .filter_map(|operation| match operation {
+            .filter_map(|operation| match operation.edit() {
                 Operation::AddAsset { asset } => Some(asset.clone()),
                 _ => None,
             })
@@ -3849,20 +3940,72 @@ impl KinewrightMcp {
         } else {
             format!("\ncuttable silence spans remaining on the timeline: {cuttable}")
         };
+        if crate::shots::shown(document)
+            .iter()
+            .any(|(_, shot)| crate::shots::has_sound(document, *shot))
+        {
+            footer.push_str("; sound inside composite shots was not searched");
+        }
         if pending > 0 {
             let _ = write!(footer, " (silence analysis pending for {pending} asset(s))");
         }
         footer
     }
 
+    /// What is inside one composite shot, and a frame of it on its own: the
+    /// main timeline's report and render, on the project opened at the shot.
+    fn composite_shot(&self, args: &CompositeShotArgs) -> Result<CallToolResult, McpError> {
+        let (revision, document) = self.snapshot()?;
+        let Some(shot) = document
+            .opened_at(args.composite)
+            .filter(|_| args.composite != MAIN_TIMELINE)
+        else {
+            let known = document
+                .composites
+                .iter()
+                .map(|shot| shot.id.to_string())
+                .collect::<Vec<_>>();
+            return Ok(error_text(format!(
+                "composite shot {} does not exist; the project has {}",
+                args.composite,
+                if known.is_empty() {
+                    "none yet, make one with make_composite or add_composite".to_owned()
+                } else {
+                    known.join(", ")
+                }
+            )));
+        };
+        let state = ContentBlock::text(format!(
+            "timeline_revision={revision}\n{}",
+            render_timeline_state(&shot)
+        ));
+        let Some(timecode) = args.timecode else {
+            return Ok(CallToolResult::success(vec![state]));
+        };
+        let mut rendered = self.frame_of(Arc::new(shot), timecode, "composite shot")?;
+        if rendered.is_error != Some(true) {
+            rendered.content.insert(0, state);
+        }
+        Ok(rendered)
+    }
+
     fn frame_at(&self, timecode: TimeCode) -> Result<CallToolResult, McpError> {
-        let document = self.document()?;
+        self.frame_of(self.document()?, timecode, "project")
+    }
+
+    /// One frame of the timeline `document` is at. `of` names it in the reply.
+    fn frame_of(
+        &self,
+        document: Arc<Document>,
+        timecode: TimeCode,
+        of: &str,
+    ) -> Result<CallToolResult, McpError> {
         if let Some(error) = self.document_availability_error(&document, "frame proof") {
             return Ok(error);
         }
         if timecode < TimeCode::ZERO || timecode >= document.duration {
             return Ok(error_text(format!(
-                "frame {} is outside project range 0..{}",
+                "frame {} is outside {of} range 0..{}",
                 timecode.0, document.duration.0
             )));
         }
@@ -3877,7 +4020,7 @@ impl KinewrightMcp {
         let png = encode_png(&image)?;
         Ok(CallToolResult::success(vec![
             ContentBlock::text(format!(
-                "project frame {} ({}x{})",
+                "{of} frame {} ({}x{})",
                 timecode.0, image.width, image.height
             )),
             ContentBlock::image(BASE64.encode(png), "image/png"),
@@ -3919,7 +4062,7 @@ impl KinewrightMcp {
     ) -> Result<(), String> {
         let asset_ids = operations
             .iter()
-            .filter_map(|operation| match operation {
+            .filter_map(|operation| match operation.edit() {
                 Operation::PatchedThreePointEdit { asset, .. } => Some(*asset),
                 _ => None,
             })
@@ -3959,9 +4102,10 @@ impl KinewrightMcp {
         consumer: &str,
     ) -> Option<CallToolResult> {
         let mut inspected = BTreeSet::new();
-        document.tracks.iter().find_map(|track| {
+        // Footage inside a shot is needed only where the shot is shown.
+        document.reachable_tracks().into_iter().find_map(|track| {
             track.clips.iter().find_map(|clip| {
-                if matches!(clip.content, ClipContent::Title(_)) || !inspected.insert(clip.asset) {
+                if !clip.content.references_asset() || !inspected.insert(clip.asset) {
                     return None;
                 }
                 document
@@ -3981,8 +4125,7 @@ impl KinewrightMcp {
         clip_id: ClipId,
     ) -> Option<&Clip> {
         document
-            .tracks
-            .iter()
+            .every_track()
             .find(|track| track.id == track_id)?
             .clips
             .iter()
@@ -4083,7 +4226,7 @@ impl ServerHandler for KinewrightMcp {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("kinewright", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Inspect with get_timeline_state. Open names already in the user request with one batched get_capability call; search only unnamed needs or after a miss. Load only needed schemas. Invoke capabilities through invoke_capability. For source/program patching, use plan_source_program_edit with explicit video_track and audio_track destinations; never reconstruct a dual V/A patch as two three_point_edit operations because that can double-ripple the timeline. When a planner returns prepared_edit_plan, inspect its preview and commit that plan id directly. Use prepare_edit_plan only for model-authored operations. Reinspect after revision conflicts. Frames are exact project integers.",
+                "Inspect with get_timeline_state. Open names already in the user request with one batched get_capability call; search only unnamed needs or after a miss. Load only needed schemas. Invoke capabilities through invoke_capability. For source/program patching, use plan_source_program_edit with explicit video_track and audio_track destinations; never reconstruct a dual V/A patch as two three_point_edit operations because that can double-ripple the timeline. When a planner returns prepared_edit_plan, inspect its preview and commit that plan id directly. Use prepare_edit_plan only for model-authored operations. Reinspect after revision conflicts. Frames are exact project integers. For pacing or sync, use get_review_range on the source, program or prepared plan. Check which media you actually received. Never claim to have watched or heard absent media.",
             )
     }
 
@@ -4131,7 +4274,14 @@ impl ServerHandler for KinewrightMcp {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .begin();
-        let service = self.clone();
+        let mut service = self.clone();
+        // This is a content-negotiation hint only, never an authority check.
+        let codex_media = self.task_control.is_none()
+            && context
+                .peer
+                .peer_info()
+                .is_some_and(|info| info.client_info.name == "codex-mcp-client");
+        service.codex_media = codex_media;
         #[cfg(feature = "eval-harness")]
         let ja_counts = Arc::clone(&self.ja_request_counts);
         #[cfg(feature = "eval-harness")]
@@ -4164,6 +4314,9 @@ impl ServerHandler for KinewrightMcp {
             ja_counts[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let bytes = match &mut reply {
                 Ok(value) => {
+                    if codex_media {
+                        review_range::preserve_codex_media(value);
+                    }
                     // rmcp strips this discriminator after dispatch for legacy peers.
                     let removed = value
                         .result_type
@@ -5468,6 +5621,8 @@ fn committed_scope(
     }
     let names: std::collections::BTreeSet<_> = operations
         .iter()
+        // An edit inside a shot is both that edit and an edit inside a shot.
+        .flat_map(|operation| [operation, operation.edit()])
         .map(crate::orchestration::policy::operation_name)
         .collect();
     serde_json::json!({"operations":names,"paths":changed})
@@ -5480,13 +5635,10 @@ fn state_delta(
     revision: TimelineRevision,
 ) -> String {
     let counts = |document: &Document| {
+        // Shots included, so an edit inside one shows here too.
         (
-            document.tracks.len(),
-            document
-                .tracks
-                .iter()
-                .map(|track| track.clips.len())
-                .sum::<usize>(),
+            document.every_track().count(),
+            document.every_clip().count(),
             document.media_pool.len(),
         )
     };
@@ -5761,7 +5913,7 @@ fn proposal_summary(operations: &[Operation]) -> String {
         .map(|operation| {
             format!(
                 "{} {}",
-                operation_tool_name(operation),
+                operation_label(operation),
                 serde_json::to_string(&operation.incident_subject()).unwrap_or_default()
             )
         })
@@ -5960,8 +6112,30 @@ fn percentage_to_basis_points(value: f64, field: &str) -> Result<u16, String> {
     Ok((value * 100.0).round() as u16)
 }
 
+/// What goes with a shot when it is removed. Tracks count when they hold a
+/// clip, as they do on the main timeline.
+struct ShotContents {
+    clips: usize,
+    tracks: usize,
+    buses: usize,
+}
+/// `None` when there is nothing in the shot to lose.
+fn shot_contents(document: &Document, id: CompositeId) -> Option<ShotContents> {
+    let shot = document.composite_timeline(id)?;
+    let contents = ShotContents {
+        clips: shot.tracks.iter().map(|track| track.clips.len()).sum(),
+        tracks: shot
+            .tracks
+            .iter()
+            .filter(|track| !track.clips.is_empty())
+            .count(),
+        buses: shot.audio_mix.buses.len(),
+    };
+    (contents.clips > 0 || contents.buses > 0).then_some(contents)
+}
+
 /// The plan-level twin of [`KinewrightMcp::confirmation_description`], widened
-/// to all **seven** destructive variants (IN2 §6 rule 5).
+/// to every destructive variant (IN2 §6 rule 5).
 ///
 /// **The clip-and-track clause is always emitted, and that is a decision.** A
 /// plan that removes only a bin therefore reads, verbatim:
@@ -6000,9 +6174,9 @@ fn plan_confirmation_description(document: &Document, operations: &[Operation]) 
     Some(description)
 }
 
-/// One removable kind's count and its singular and plural nouns, for the four
-/// kinds IN2 §6 rule 5 adds beside clips and tracks.
-type PlanRemovalExtras = [(usize, &'static str, &'static str); 4];
+/// One removable kind's count and its singular and plural nouns, for the kinds
+/// removed beside clips and tracks.
+type PlanRemovalExtras = [(usize, &'static str, &'static str); 5];
 
 /// What `operations` would remove from `document`, replayed operation by
 /// operation so each count is taken against the document as it stands at that
@@ -6021,15 +6195,22 @@ fn plan_removal_counts(
     let mut removed_string_outs = 0_usize;
     let mut removed_sync_groups = 0_usize;
     let mut removed_buses = 0_usize;
+    let mut removed_shots = 0_usize;
     for operation in operations {
-        match operation {
+        // An edit inside a shot is counted on that shot's own timeline.
+        let shot = match operation {
+            Operation::InComposite { composite, .. } => Some(candidate.opened_at(*composite)?),
+            _ => None,
+        };
+        let timeline = shot.as_ref().unwrap_or(&candidate);
+        match operation.edit() {
             Operation::DeleteClip { clip } | Operation::RippleDeleteClip { clip }
-                if candidate.clip(*clip).is_some() =>
+                if timeline.clip(*clip).is_some() =>
             {
                 removed_clips = removed_clips.saturating_add(1);
             }
             Operation::RemoveTrack { track } => {
-                let existing = candidate
+                let existing = timeline
                     .tracks
                     .iter()
                     .find(|candidate| candidate.id == *track)?;
@@ -6062,13 +6243,21 @@ fn plan_removal_counts(
                 removed_sync_groups = removed_sync_groups.saturating_add(1);
             }
             Operation::RemoveAudioBus { bus }
-                if candidate
+                if timeline
                     .audio_mix
                     .buses
                     .iter()
                     .any(|entry| entry.id == *bus) =>
             {
                 removed_buses = removed_buses.saturating_add(1);
+            }
+            Operation::RemoveComposite { composite } => {
+                if let Some(contents) = shot_contents(&candidate, *composite) {
+                    removed_shots = removed_shots.saturating_add(1);
+                    removed_clips = removed_clips.saturating_add(contents.clips);
+                    removed_tracks = removed_tracks.saturating_add(contents.tracks);
+                    removed_buses = removed_buses.saturating_add(contents.buses);
+                }
             }
             // The same guard the per-operation gate carries (IN2 §6 rule 3).
             // Every arm above is guarded on the subject still existing, so a
@@ -6102,6 +6291,7 @@ fn plan_removal_counts(
             (removed_string_outs, "string-out", "string-outs"),
             (removed_sync_groups, "sync group", "sync groups"),
             (removed_buses, "audio bus", "audio buses"),
+            (removed_shots, "composite shot", "composite shots"),
         ],
     ))
 }
@@ -6119,9 +6309,7 @@ fn render_plan_outcomes(
     if error.is_none() && operations.len() > 8 {
         let mut counts = BTreeMap::new();
         for operation in operations {
-            *counts
-                .entry(operation_tool_name(operation))
-                .or_insert(0_usize) += 1;
+            *counts.entry(operation_label(operation)).or_insert(0_usize) += 1;
         }
         let breakdown = counts
             .into_iter()
@@ -6151,7 +6339,7 @@ fn render_plan_outcomes(
             let _ = writeln!(
                 output,
                 "op {number} {}: {outcome}",
-                operation_tool_name(operation)
+                operation_label(operation)
             );
         }
     }
@@ -6813,6 +7001,8 @@ mod tests {
         let document = Document {
             investigator: None,
             imported_from: Vec::new(),
+            composites: Vec::new(),
+            opened: None,
             catalog: kinewright_core::MediaCatalog::default(),
             audio_mix: kinewright_core::AudioMix::default(),
             tracks: vec![Track {
@@ -6831,6 +7021,7 @@ mod tests {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -6890,6 +7081,7 @@ mod tests {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -6908,6 +7100,7 @@ mod tests {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -7096,6 +7289,7 @@ mod tests {
                         effects: Vec::new(),
                         transition_in: None,
                         link: None,
+                        picture_only: false,
                         audio_gain_tenth_db: 0,
                         audio_fade_in_frames: TimeCode::ZERO,
                         audio_fade_out_frames: TimeCode::ZERO,
@@ -7157,6 +7351,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -11359,6 +11554,8 @@ mod tests {
         let document = Document {
             investigator: None,
             imported_from: Vec::new(),
+            composites: Vec::new(),
+            opened: None,
             catalog: kinewright_core::MediaCatalog::default(),
             audio_mix: kinewright_core::AudioMix::default(),
             tracks: vec![Track {
@@ -11395,6 +11592,7 @@ mod tests {
                     }],
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -12109,7 +12307,7 @@ mod tests {
         }
         // IN1 §6.6: get_incidents and resolve_incident join the registry;
         // IN2 §4.1 rule 2 adds propose_fix beside them.
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 90);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 92);
 
         for name in [
             "plan_primary_correction",
@@ -12536,6 +12734,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -13000,6 +13199,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -14457,6 +14657,7 @@ mod tests {
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -15914,10 +16115,20 @@ mod tests {
             .into_iter()
             .find(|tool| tool.name == "apply_edit_plan")
             .unwrap();
-        let schema = serde_json::to_string(&tool.input_schema).unwrap();
-        assert!(schema.contains("AddTrack"));
-        assert!(schema.contains("DeleteClip"));
-        assert!(schema.contains("operations"));
+        let schema = &tool.input_schema;
+        assert!(schema["properties"].get("operations").is_some());
+        let variants = schema["$defs"]["Operation"]["oneOf"].as_array().unwrap();
+        let offers = |name: &str| {
+            variants
+                .iter()
+                .any(|variant| variant["properties"].get(name).is_some())
+        };
+        for allowed in ["AddTrack", "DeleteClip", "ConvertLegacyLook"] {
+            assert!(offers(allowed), "{allowed} must be available");
+        }
+        for blocked in ["OverwriteMove", "AddLutAsset", "RelinkAsset"] {
+            assert!(!offers(blocked), "{blocked} cannot be planned");
+        }
     }
 
     /// IN1 §3 rule 5 row 3: `in1_untagged_vp9.webm`'s pinned probed tuple.
@@ -16077,7 +16288,7 @@ mod tests {
             }
         }
 
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 90);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 92);
         // IN1 §6.1 rule 3: nothing the dispatcher accepted before is now
         // refused, and no generated operation tool became invocable.
         let stranded = crate::schema::INSPECTOR_TOOL_NAMES
@@ -17265,15 +17476,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (1_988_527, 5_660),
+            (2_042_150, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 1_832_032,
+            registry_metrics.input_schema_bytes, 1_879_939,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 130_903,
+            registry_metrics.description_bytes, 135_146,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -20018,6 +20229,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn overwrite_drops_are_editor_only_even_inside_a_shot() {
+        let operations = operation_tools().unwrap();
+        assert!(
+            !operations
+                .iter()
+                .any(|tool| tool.tool.name == "overwrite_move")
+        );
+        let shot = operations
+            .iter()
+            .find(|tool| tool.tool.name == "in_composite")
+            .unwrap();
+        assert!(
+            !serde_json::to_string(&shot.tool.input_schema)
+                .unwrap()
+                .contains("OverwriteMove")
+        );
+        let (core, playback, analysis) = fixture();
+        let service = KinewrightMcp::new(core, playback, analysis, ConfirmationBroker::default());
+        let (revision, document) = service.snapshot().unwrap();
+        let drop = Operation::OverwriteMove {
+            moves: vec![kinewright_core::ClipMove {
+                clip: ClipId(1),
+                to_track: TrackId(1),
+                to: TimeCode(1),
+            }],
+        };
+        for operation in [
+            drop.clone(),
+            Operation::InComposite {
+                composite: kinewright_core::CompositeId(1),
+                operation: Box::new(drop),
+            },
+        ] {
+            let operations = vec![operation];
+            let applied = service.apply_edit_plan(revision, &operations).unwrap();
+            assert_eq!(applied.is_error, Some(true));
+            assert!(
+                applied.content[0]
+                    .as_text()
+                    .unwrap()
+                    .text
+                    .contains("timeline drop")
+            );
+            let err = PreparedPlanStore::default()
+                .prepare_operations(revision, revision, &document, operations)
+                .unwrap_err();
+            assert!(err.to_string().contains("timeline drop"));
+        }
+        assert_eq!(service.snapshot().unwrap().0, revision);
+    }
+
     /// CC4 §8: `AddLutAsset` is blocked in all four places, exactly as
     /// `RelinkAsset` is, because only `import_lut_asset` can write the store.
     #[test]
@@ -20326,6 +20589,7 @@ mod tests {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -20857,6 +21121,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -20867,6 +21132,8 @@ mod tests {
         Document {
             investigator: None,
             imported_from: Vec::new(),
+            composites: Vec::new(),
+            opened: None,
             catalog: kinewright_core::MediaCatalog::default(),
             audio_mix: kinewright_core::AudioMix::default(),
             color_context: kinewright_core::ColorContext::default(),
@@ -21666,6 +21933,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ducking_ignores_the_silent_picture_of_a_recording() {
+        let mut document = au4_ducking_document();
+        document.tracks[0].kind = TrackKind::Video;
+        Operation::LinkClips {
+            clips: vec![ClipId(1), ClipId(2)],
+        }
+        .apply(&mut document)
+        .unwrap();
+        let spoken = dialogue_spoken_spans(
+            &document,
+            &BTreeSet::from([TrackId(1), TrackId(2)]),
+            &au4_silence_spans(&[(0, 60), (120, 360)]),
+            &[],
+            &BTreeSet::new(),
+        );
+        assert_eq!(spoken, [TimeCode(60)..TimeCode(120)]);
+    }
+
     /// AU4 §7 B11, rule 126: a video-only clip on a dialogue track is skipped
     /// by name, not read as one long spoken span.
     ///
@@ -21705,6 +21991,7 @@ mod tests {
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -21819,6 +22106,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: -35,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -21983,6 +22271,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -22140,6 +22429,8 @@ mod tests {
         Document {
             investigator: None,
             imported_from: Vec::new(),
+            composites: Vec::new(),
+            opened: None,
             catalog: kinewright_core::MediaCatalog::default(),
             audio_mix: kinewright_core::AudioMix::default(),
             tracks: vec![Track {
@@ -22160,6 +22451,7 @@ mod tests {
                     effects,
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -22879,6 +23171,7 @@ mod tests {
     /// new sentences are pinned verbatim; the three existing ones are
     /// unchanged, including `RemoveTrack`'s empty-track `None`.
     #[test]
+    #[allow(clippy::too_many_lines, reason = "one list of every gated variant")]
     fn in2_the_broker_gate_covers_all_seven_destructive_variants() {
         let (core, _playback, _analysis) = fixture();
         let Event::QueryResult(QueryResult::Document(document)) =
@@ -22980,9 +23273,194 @@ mod tests {
                 sync_group: SyncGroupId(5),
             },
             Operation::RemoveAudioBus { bus: AudioBusId(6) },
+            Operation::RemoveComposite {
+                composite: CompositeId(1),
+            },
         ] {
             assert!(crate::runtime::is_destructive_operation(&operation));
+            assert!(
+                crate::runtime::is_destructive_operation(&operation.inside(CompositeId(1))),
+                "the same edit inside a shot"
+            );
         }
+    }
+
+    /// The fixture's only clip, moved into a shot that is shown in its place.
+    fn shot_document() -> Document {
+        let (core, _playback, _analysis) = fixture();
+        let Event::QueryResult(QueryResult::Document(document)) =
+            core.request(Command::Query(Query::Document)).unwrap()
+        else {
+            panic!("the fixture core answers a document query");
+        };
+        let mut document = (*document).clone();
+        apply_batch(
+            &mut document,
+            &[Operation::MakeComposite {
+                composite: CompositeId(1),
+                name: "sky".to_owned(),
+                clips: vec![ClipId(1)],
+            }],
+        )
+        .unwrap();
+        document
+    }
+
+    #[test]
+    fn mo3_a_removal_inside_a_shot_asks_first_and_is_counted() {
+        let document = shot_document();
+        let inside = |operation: Operation| operation.inside(CompositeId(1));
+        let shot = document.composite_timeline(CompositeId(1)).unwrap();
+        let track = shot.tracks[0].id;
+        let describe =
+            |operation: &Operation| KinewrightMcp::confirmation_description(&document, operation);
+
+        assert_eq!(
+            describe(&inside(Operation::DeleteClip { clip: ClipId(1) })).unwrap(),
+            "Inside composite shot 1 (\"sky\"): The agent wants to delete clip 1. This edit can be undone."
+        );
+        assert!(
+            describe(&inside(Operation::RemoveTrack { track }))
+                .unwrap()
+                .contains("and its 1 clip(s)"),
+            "the shot's track is counted, not the main timeline's"
+        );
+        assert_eq!(
+            describe(&inside(Operation::RemoveMarker {
+                marker: MarkerId(1)
+            })),
+            None
+        );
+        assert!(
+            describe(&Operation::RemoveComposite {
+                composite: CompositeId(1)
+            })
+            .unwrap()
+            .contains("composite shot 1")
+        );
+        // A shot with a mix and no clips takes the mix with it.
+        let remove = Operation::RemoveComposite {
+            composite: CompositeId(2),
+        };
+        let mut mixed = document.clone();
+        let add = Operation::AddComposite {
+            composite: CompositeId(2),
+            name: "mix".to_owned(),
+        };
+        apply_batch(&mut mixed, &[add]).unwrap();
+        let ask = |document: &Document| {
+            (
+                KinewrightMcp::confirmation_description(document, &remove),
+                plan_confirmation_description(document, std::slice::from_ref(&remove)),
+            )
+        };
+        assert_eq!(ask(&mixed), (None, None), "there is nothing in it");
+        let add_track = Operation::AddTrack {
+            track: Track {
+                id: TrackId(50),
+                kind: TrackKind::Audio,
+                name: None,
+                sync_lock: true,
+                clips: vec![],
+            },
+        };
+        let bus = Operation::UpsertAudioBus {
+            bus: AudioBus {
+                id: AudioBusId(1),
+                name: "music".to_owned(),
+                tracks: vec![TrackId(50)],
+                gain_tenth_db: 0,
+                gain_curve: None,
+                effects: vec![],
+                ducking_sidechain_tracks: vec![],
+            },
+        };
+        apply_batch(
+            &mut mixed,
+            &[add_track, bus].map(|edit| edit.inside(CompositeId(2))),
+        )
+        .unwrap();
+        let (one, plan) = ask(&mixed);
+        assert!(one.unwrap().contains("0 clip(s) and 1 audio bus(es)"));
+        assert_eq!(
+            plan.unwrap(),
+            "Plan removes 0 clips and 0 tracks, and 1 audio bus, and 1 composite shot - approve?"
+        );
+        for (operation, sentence) in [
+            (
+                Operation::DeleteClip { clip: ClipId(1) },
+                "Plan removes 1 clip and 0 tracks - approve?",
+            ),
+            (
+                Operation::RemoveTrack { track },
+                "Plan removes 1 clip and 1 track - approve?",
+            ),
+        ] {
+            assert_eq!(
+                plan_confirmation_description(&document, &[inside(operation)]).unwrap(),
+                sentence
+            );
+        }
+    }
+
+    /// A capability that works on main timeline clips says where the clip is
+    /// instead of calling it missing, and a reader of the main timeline says
+    /// what it left out.
+    #[test]
+    fn mo3_main_timeline_tools_say_when_a_shot_is_in_the_way() {
+        let document = shot_document();
+        let arguments = |value: serde_json::Value| value.as_object().unwrap().clone();
+        for value in [
+            json!({"clip_id": 1}),
+            json!({"clip_ids": [1]}),
+            json!({"reference": {"clip_id": 1}}),
+        ] {
+            let refusal =
+                crate::shots::inside_shot("preview_solo", &document, &arguments(value)).unwrap();
+            assert!(
+                refusal.contains("clip 1 is inside composite shot 1 (\"sky\")")
+                    && refusal.contains("get_composite_shot"),
+                "{refusal}"
+            );
+        }
+        let inner = document.composite_timeline(CompositeId(1)).unwrap().tracks[0].id;
+        assert!(
+            crate::shots::inside_shot(
+                "plan_clip_fades",
+                &document,
+                &arguments(json!({"tracks": [inner.0]}))
+            )
+            .unwrap()
+            .contains(&format!("track {inner} is inside composite shot 1"))
+        );
+        let shown = document.tracks[0].clips[0].id;
+        assert_eq!(
+            crate::shots::inside_shot(
+                "preview_solo",
+                &document,
+                &arguments(json!({"clip_id": shown.0}))
+            ),
+            None
+        );
+        assert_eq!(
+            crate::shots::inside_shot(
+                "get_clip_info",
+                &document,
+                &arguments(json!({"clip_id": 1}))
+            ),
+            None,
+            "it finds clips anywhere"
+        );
+        let note = crate::shots::unread_note("get_timeline_transcript", &document).unwrap();
+        assert!(
+            note.contains(&format!("clip {shown} (composite 1)")),
+            "{note}"
+        );
+        assert_eq!(crate::shots::unread_note("get_clip_info", &document), None);
+        assert_eq!(
+            crate::shots::unread_note("get_timeline_transcript", &Document::default()),
+            None
+        );
     }
 
     /// IN2 §9.1 item 29 and §6 rule 6: the pinned plan sentence is unchanged
@@ -23065,6 +23543,11 @@ mod tests {
                 sync_group: SyncGroupId(1),
             },
             Operation::RemoveAudioBus { bus: AudioBusId(1) },
+            Operation::RemoveComposite {
+                composite: CompositeId(1),
+            },
+            // It may hold any of the others.
+            Operation::DeleteClip { clip: ClipId(1) }.inside(CompositeId(1)),
         ] {
             let name = operation_tool_name(&operation);
             let tool = registry
@@ -23085,8 +23568,8 @@ mod tests {
                     .as_ref()
                     .is_some_and(|annotations| annotations.destructive_hint == Some(true)))
                 .count(),
-            16,
-            "M5 cut_dialogue adds one destructiveHint to the 15 existing destructive tools"
+            18,
+            "M5 cut_dialogue added one destructiveHint to the 15 before it, and MO3 two"
         );
     }
 
@@ -23149,12 +23632,14 @@ mod tests {
     /// (`set_clip_blend_mode`, `add_adjustment_clip`, `add_solid_clip`,
     /// `set_solid_color`), registry-only the same way: counts `152 / 64 / 88`.
     /// MO2 Part B added `preview_solo`. IX1 adds two more inspectors for `155 / 64 / 91`.
+    /// MO3 adds the seven composite shot operations and `get_composite_shot`,
+    /// registry-only. Range review brings the inventory to `165 / 71 / 92`.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 156);
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 90);
-        assert_eq!(operation_tools().unwrap().len(), 64);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 165);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 92);
+        assert_eq!(operation_tools().unwrap().len(), 71);
         let generated = operation_tools().unwrap();
         for name in [
             "upsert_effect_keyframe",
@@ -23167,6 +23652,13 @@ mod tests {
             "add_adjustment_clip",
             "add_solid_clip",
             "set_solid_color",
+            "add_composite",
+            "rename_composite",
+            "remove_composite",
+            "add_composite_clip",
+            "make_composite",
+            "break_composite",
+            "in_composite",
         ] {
             assert!(
                 generated.iter().any(|tool| tool.tool.name == name),
@@ -24009,6 +24501,7 @@ fn task_prepare_edit_plan_tool() -> Tool {
         }
         let mut variant = input["allOf"][0].clone();
         variant["properties"]["op"] = serde_json::json!({"const":definition.tool.name});
+        crate::schema::describe_task_shot_operation(&definition.tool.name, &mut variant);
         if let Some(required) = variant["required"].as_array_mut() {
             required.push(serde_json::json!("op"));
         } else {

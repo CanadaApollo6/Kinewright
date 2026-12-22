@@ -160,11 +160,13 @@ fn digest(value: &impl Serialize) -> Result<String, HostError> {
     )?))
 }
 fn class(operation: &Operation) -> Option<&'static str> {
-    class_name(operation_name(operation))
+    class_name(operation_name(operation.edit()))
 }
 fn class_name(name: &str) -> Option<&'static str> {
     match name {
-        "delete_clip" => Some("clip_removal"),
+        // The last two take clips off the project as well: a shot's contents, or
+        // the clip that showed the shot. Its copies come back under new ids.
+        "delete_clip" | "remove_composite" | "break_composite" => Some("clip_removal"),
         "ripple_delete_clip" => Some("ripple_delete"),
         "remove_track" => Some("track_removal"),
         "trim_clip" => Some("trim"),
@@ -212,20 +214,26 @@ fn class_name(name: &str) -> Option<&'static str> {
         | "set_solid_color"
         | "set_track_sync_lock"
         | "set_track_mix"
-        | "set_track_automation" => Some("timeline_edit"),
+        | "set_track_automation"
+        | "add_composite"
+        | "rename_composite"
+        | "add_composite_clip"
+        | "make_composite" => Some("timeline_edit"),
         _ => None,
     }
 }
 fn inverse_class(op: &Operation) -> Option<&'static str> {
     let forward = class(op)?;
-    Some(match operation_name(op) {
+    Some(match operation_name(op.edit()) {
         "add_track" => "track_removal",
         "add_clip"
+        | "add_composite_clip"
         | "add_title"
         | "add_solid_clip"
         | "add_adjustment_clip"
         | "add_freeze_frame" => "clip_removal",
-        "delete_clip" | "ripple_delete_clip" | "remove_track" => "timeline_edit",
+        "delete_clip" | "ripple_delete_clip" | "remove_track" | "remove_composite"
+        | "break_composite" => "timeline_edit",
         _ => forward,
     })
 }
@@ -339,15 +347,45 @@ impl ConsentEdit<'_> {
             Self::History { operations, .. } => operations,
         }
     }
-    fn after(&self, before: &Document) -> Result<Document, HostError> {
-        match self {
-            Self::Batch(ops) => {
-                let mut doc = before.clone();
-                kinewright_core::apply_batch(&mut doc, ops).map_err(|e| policy(e.to_string()))?;
-                Ok(doc)
-            }
-            Self::History { after, .. } => Ok((*after.history().document).clone()),
+    /// The clips and tracks of `before` this edit takes out of the project.
+    ///
+    /// One moved into or out of a composite shot keeps its id and is not
+    /// removed. One whose id is freed and then taken by something new is: the
+    /// two ends of the edit would look alike, so the edit is followed step by
+    /// step, forwards for an undo too.
+    fn removed(&self, before: &Document) -> Result<Vec<RemovedObject>, HostError> {
+        let start = match self {
+            Self::History {
+                after, redo: false, ..
+            } => &after.history().document,
+            _ => before,
+        };
+        let mut clips: BTreeSet<_> = start.every_clip().map(|clip| clip.id).collect();
+        let mut tracks: BTreeSet<_> = start.every_track().map(|track| track.id).collect();
+        let mut document = Document::clone(start);
+        for operation in self.operations() {
+            kinewright_core::apply_batch(&mut document, std::slice::from_ref(operation))
+                .map_err(|e| policy(e.to_string()))?;
+            let still: BTreeSet<_> = document.every_clip().map(|clip| clip.id).collect();
+            clips.retain(|id| still.contains(id));
+            let still: BTreeSet<_> = document.every_track().map(|track| track.id).collect();
+            tracks.retain(|id| still.contains(id));
         }
+        let mut targets = Vec::new();
+        for track in before.every_track() {
+            for clip in &track.clips {
+                if !clips.contains(&clip.id) {
+                    targets.push(RemovedObject::Clip {
+                        clip: clip.id,
+                        track: track.id,
+                    });
+                }
+            }
+            if !tracks.contains(&track.id) {
+                targets.push(RemovedObject::Track { track: track.id });
+            }
+        }
+        Ok(targets)
     }
     fn classes(&self, before: &Document) -> Result<BTreeSet<&'static str>, HostError> {
         let mut classes = BTreeSet::new();
@@ -361,7 +399,7 @@ impl ConsentEdit<'_> {
             };
             classes.insert(c);
         }
-        let (clips, tracks) = removed(before, &self.after(before)?);
+        let (clips, tracks) = removal_counts(&self.removed(before)?);
         if clips > 0 {
             classes.insert("clip_removal");
         }
@@ -467,20 +505,13 @@ impl EditOutcome {
     }
 }
 
-fn removed(before: &Document, after: &Document) -> (usize, usize) {
-    (
-        before
-            .tracks
-            .iter()
-            .flat_map(|t| &t.clips)
-            .filter(|c| after.clip(c.id).is_none())
-            .count(),
-        before
-            .tracks
-            .iter()
-            .filter(|t| !after.tracks.iter().any(|a| a.id == t.id))
-            .count(),
-    )
+/// How many clips and how many tracks are removed.
+fn removal_counts(targets: &[RemovedObject]) -> (usize, usize) {
+    let clips = targets
+        .iter()
+        .filter(|target| matches!(target, RemovedObject::Clip { .. }))
+        .count();
+    (clips, targets.len() - clips)
 }
 
 impl TaskMcp {
@@ -712,9 +743,6 @@ impl TaskMcp {
             .endpoint
             .preview_history_step(core, revision, redo)
             .map_err(policy)?;
-        let (clips, tracks) = removed(&before.history().document, &after.history().document);
-        let description = (clips > 0 || tracks > 0)
-            .then(|| format!("History removes {clips} clips and {tracks} tracks"));
         let document = before.history().document.clone();
         let edit = ConsentEdit::History {
             before: Box::new(before),
@@ -722,6 +750,9 @@ impl TaskMcp {
             operations,
             redo,
         };
+        let (clips, tracks) = removal_counts(&edit.removed(&document)?);
+        let description = (clips > 0 || tracks > 0)
+            .then(|| format!("History removes {clips} clips and {tracks} tracks"));
         let broker = self
             .confirmations
             .as_ref()
@@ -754,7 +785,8 @@ impl TaskMcp {
                 .map_err(policy)?,
             ConsentEdit::History { .. } => {}
         }
-        let counts = removed(before, &edit.after(before)?);
+        let targets = edit.removed(before)?;
+        let counts = removal_counts(&targets);
         let actual_description = (counts.0 > 0 || counts.1 > 0)
             .then(|| format!("Remove {} clips and {} tracks", counts.0, counts.1));
         let description = actual_description.as_deref();
@@ -797,40 +829,7 @@ impl TaskMcp {
                 "The run's edit-approval history is full. Tell the Director; this edit was not applied.",
             ));
         }
-        let after = edit.after(before)?;
-        let kept_clips = after
-            .tracks
-            .iter()
-            .flat_map(|track| &track.clips)
-            .map(|clip| clip.id)
-            .collect::<BTreeSet<_>>();
-        let kept_tracks = after
-            .tracks
-            .iter()
-            .map(|track| track.id)
-            .collect::<BTreeSet<_>>();
-        let mut targets = Vec::new();
-        for track in &before.tracks {
-            for clip in &track.clips {
-                if !kept_clips.contains(&clip.id) {
-                    targets.push(RemovedObject::Clip {
-                        clip: clip.id,
-                        track: track.id,
-                    });
-                }
-            }
-            if !kept_tracks.contains(&track.id) {
-                targets.push(RemovedObject::Track { track: track.id });
-            }
-        }
-        let removed_clips = targets
-            .iter()
-            .filter(|target| matches!(target, RemovedObject::Clip { .. }))
-            .count();
-        let removed_tracks = targets
-            .iter()
-            .filter(|target| matches!(target, RemovedObject::Track { .. }))
-            .count();
+        let (removed_clips, removed_tracks) = counts;
         let record = ApprovalRecord {
             kind: "studio_edit_approval_v1".into(),
             binding: current,
@@ -1207,6 +1206,8 @@ mod tests {
             "convert_legacy_look",
             "add_lut_asset",
             "remove_lut_asset",
+            // Decided by the edit it wraps, never by its own name.
+            "in_composite",
         ];
         for name in crate::orchestration::policy::OPERATION_NAMES {
             assert_ne!(
@@ -1220,6 +1221,141 @@ mod tests {
                 .iter()
                 .all(|name| crate::orchestration::policy::OPERATION_NAMES.contains(name))
         );
+    }
+    #[test]
+    fn mo3_an_edit_inside_a_shot_has_the_class_of_that_edit() {
+        use kinewright_core::{ClipId, CompositeId, TimeCode, TrackId};
+        let shot = CompositeId(1);
+        for (operation, forward, inverse) in [
+            (
+                Operation::DeleteClip { clip: ClipId(1) },
+                Some("clip_removal"),
+                Some("timeline_edit"),
+            ),
+            (
+                Operation::RemoveTrack { track: TrackId(1) },
+                Some("track_removal"),
+                Some("timeline_edit"),
+            ),
+            (
+                Operation::AddCompositeClip {
+                    track: TrackId(1),
+                    composite: CompositeId(2),
+                    at: TimeCode(0),
+                    source: TimeCode(0)..TimeCode(1),
+                },
+                Some("timeline_edit"),
+                Some("clip_removal"),
+            ),
+            (
+                Operation::RemoveLutAsset {
+                    lut_asset: kinewright_core::LutAssetId(1),
+                },
+                None,
+                None,
+            ),
+        ] {
+            for operation in [operation.clone(), operation.inside(shot)] {
+                assert_eq!(class(&operation), forward, "{operation:?}");
+                assert_eq!(inverse_class(&operation), inverse, "{operation:?}");
+            }
+        }
+    }
+    /// Clips moved into a shot are not removed. Clips deleted inside one are.
+    #[test]
+    fn mo3_removed_clips_are_counted_wherever_they_were() {
+        use kinewright_core::{CompositeId, apply_batch};
+        let mut before = Document::default();
+        apply_batch(
+            &mut before,
+            &[
+                Operation::AddTrack {
+                    track: kinewright_core::Track {
+                        id: kinewright_core::TrackId(1),
+                        kind: kinewright_core::TrackKind::Video,
+                        name: None,
+                        sync_lock: true,
+                        clips: vec![],
+                    },
+                },
+                Operation::AddSolidClip {
+                    track: kinewright_core::TrackId(1),
+                    timeline_start: kinewright_core::TimeCode(0),
+                    duration: kinewright_core::TimeCode(10),
+                    color: kinewright_core::SolidColor { r: 1, g: 2, b: 3 },
+                },
+            ],
+        )
+        .unwrap();
+        let clip = before.tracks[0].clips[0].id;
+        let group = Operation::MakeComposite {
+            composite: CompositeId(1),
+            name: "sky".into(),
+            clips: vec![clip],
+        };
+        let gone = |document: &Document, operations: &[Operation]| {
+            ConsentEdit::Batch(operations).removed(document).unwrap()
+        };
+        assert!(gone(&before, std::slice::from_ref(&group)).is_empty());
+        let mut made = before.clone();
+        apply_batch(&mut made, &[group]).unwrap();
+        let delete = Operation::DeleteClip { clip }.inside(CompositeId(1));
+        let track = made.composite(CompositeId(1)).unwrap().tracks[0].id;
+        let targets = gone(&made, std::slice::from_ref(&delete));
+        assert_eq!(removal_counts(&targets), (1, 0));
+        assert!(matches!(
+            targets[..],
+            [RemovedObject::Clip { clip: id, track: on }] if id == clip && on == track
+        ));
+        // A new clip takes the freed id of the newest one, which is gone all
+        // the same.
+        let solid = |shade| {
+            Operation::AddSolidClip {
+                track,
+                timeline_start: kinewright_core::TimeCode(20),
+                duration: kinewright_core::TimeCode(10),
+                color: kinewright_core::SolidColor {
+                    r: shade,
+                    g: shade,
+                    b: shade,
+                },
+            }
+            .inside(CompositeId(1))
+        };
+        let newest = |document: &Document| {
+            let shot = document.composite(CompositeId(1)).unwrap();
+            shot.tracks[0].clips.last().unwrap().id
+        };
+        apply_batch(&mut made, &[solid(1)]).unwrap();
+        let clip = newest(&made);
+        let delete = Operation::DeleteClip { clip }.inside(CompositeId(1));
+        let swap = [delete, solid(9)];
+        let mut swapped = made.clone();
+        apply_batch(&mut swapped, &swap).unwrap();
+        assert_eq!(newest(&swapped), clip, "the id is used again");
+        assert_eq!(removal_counts(&gone(&made, &swap)), (1, 0));
+        // Undoing that removes the new clip, and redoing it the old one.
+        let history = |document: &Document, operations: &[Operation]| {
+            let core = Core::for_test(document.clone()).unwrap();
+            if !operations.is_empty() {
+                core.request(Command::DoBatch(operations.to_vec())).unwrap();
+            }
+            Box::new(core.export_history().unwrap())
+        };
+        for redo in [false, true] {
+            let (older, newer) = (history(&made, &[]), history(&made, &swap));
+            let from = if redo { &made } else { &swapped };
+            let (before, after) = if redo { (older, newer) } else { (newer, older) };
+            let edit = ConsentEdit::History {
+                before,
+                after,
+                operations: swap.to_vec(),
+                redo,
+            };
+            let targets = edit.removed(from).unwrap();
+            assert_eq!(removal_counts(&targets), (1, 0), "redo {redo}");
+            assert!(edit.classes(from).unwrap().contains("clip_removal"));
+        }
     }
     #[test]
     fn te15_b21f_add_clip_inverse_is_removal() {

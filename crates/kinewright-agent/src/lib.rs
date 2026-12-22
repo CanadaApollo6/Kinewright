@@ -96,6 +96,7 @@ mod scripted;
 mod server;
 /// The session pump (IN2 §3.5). Not feature-gated, for the same reason.
 mod session;
+mod shots;
 mod silence;
 mod solo;
 /// Authenticated project writer and UI-free session owner.

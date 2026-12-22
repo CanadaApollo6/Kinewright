@@ -13,7 +13,8 @@
           },
           "timeline_start": 250,
           "effects": [],
-          "transition_in": null
+          "transition_in": null,
+          "picture_only": true
         },
         {
           "id": 6,
@@ -25,6 +26,7 @@
           "timeline_start": 350,
           "effects": [],
           "transition_in": null,
+          "picture_only": true,
           "speed_percent": 200
         }
       ]
@@ -43,7 +45,8 @@
           },
           "timeline_start": 300,
           "effects": [],
-          "transition_in": null
+          "transition_in": null,
+          "picture_only": true
         },
         {
           "id": 8,
@@ -55,6 +58,7 @@
           "timeline_start": 375,
           "effects": [],
           "transition_in": null,
+          "picture_only": true,
           "speed_percent": 200
         }
       ]

@@ -59,8 +59,8 @@ pub(crate) fn probe_path_observed(
     }
     let probe_io = ProbeIo::new(path, observer);
     let input = probe_io.open(path)?;
-    let video = input.streams().best(ffmpeg::media::Type::Video);
-    let audio = input.streams().best(ffmpeg::media::Type::Audio);
+    let video = crate::codec_policy::best_stream(&input, ffmpeg::media::Type::Video);
+    let audio = crate::codec_policy::best_stream(&input, ffmpeg::media::Type::Audio);
 
     if let Some(stream) = &video {
         ensure_decoder(stream, "video", path)?;
@@ -2598,9 +2598,7 @@ impl VideoDecoder {
                 .and_then(|index| input.stream(index))
                 .filter(|stream| stream.parameters().medium() == ffmpeg::media::Type::Video)
                 .ok_or(MediaError::OwnedMediaOperationUnavailable)?,
-            None => input
-                .streams()
-                .best(ffmpeg::media::Type::Video)
+            None => crate::codec_policy::best_stream(&input, ffmpeg::media::Type::Video)
                 .ok_or_else(|| {
                     MediaError::Backend(format!("media {} has no video stream", path.display()))
                 })?,
@@ -2640,7 +2638,8 @@ impl VideoDecoder {
         // closely as the open path can (it never counts packets). Whatever
         // reaches `still_file_orientation` costs at most the 8-byte
         // signature when the container is not a still at all.
-        let no_audio = input.streams().best(ffmpeg::media::Type::Audio).is_none();
+        let no_audio =
+            crate::codec_policy::best_stream(&input, ffmpeg::media::Type::Audio).is_none();
         // PF1 S2c S-2 rules 1 and 4, fixed by the file.
         let s2 = Continuation {
             pair: input.format().name().split(',').any(|name| name == "mov")

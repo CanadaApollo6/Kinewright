@@ -226,6 +226,8 @@ fn fixture_document(asset: MediaAsset, effects: Vec<Effect>) -> Arc<Document> {
     let document = Document {
         investigator: None,
         imported_from: Vec::new(),
+        composites: Vec::new(),
+        opened: None,
         catalog: kinewright_core::MediaCatalog::default(),
         audio_mix: AudioMix {
             tracks: Vec::new(),
@@ -258,6 +260,7 @@ fn fixture_document(asset: MediaAsset, effects: Vec<Effect>) -> Arc<Document> {
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,

@@ -8,7 +8,7 @@ use std::{
 
 use kinewright_core::{
     AssetId, AssetTranscript, AutomationCurve, ClipContent, ClipId, Document, Effect,
-    FrameRounding, LinkId, NOISE_PROFILE_BAND_COUNT, NOISE_PROFILE_PARAMETER_NAMES,
+    FrameRounding, LinkId, MAIN_TIMELINE, NOISE_PROFILE_BAND_COUNT, NOISE_PROFILE_PARAMETER_NAMES,
     PROFILE_BAND_NEUTRAL_TENTH_DB, PanLaw, ParamValue, Rational, SceneStatus, SilenceSpan,
     SilenceStatus, TRACK_AUTOMATION_PARAMETERS, TimeCode, TimelineSceneChange, TimelineSilenceSpan,
     Title, TrackKind, TranscriptStatus, is_noise_profile_parameter, map_frames_with_rounding,
@@ -36,6 +36,9 @@ pub fn render_timeline_state(document: &Document) -> String {
         document.resolution.1,
         frame_and_seconds(document.duration, document.fps),
     );
+    if let Some(open) = &document.opened {
+        let _ = writeln!(output, "inside composite {} {:?}", open.id, open.name);
+    }
     let clip_count = document
         .tracks
         .iter()
@@ -173,6 +176,30 @@ pub fn render_timeline_state(document: &Document) -> String {
                 );
                 continue;
             }
+            if let ClipContent::Composite(shot) = clip.content {
+                let duration = document.clip_duration(clip).unwrap_or(TimeCode::ZERO);
+                let end = clip
+                    .timeline_start
+                    .checked_add(duration)
+                    .unwrap_or(clip.timeline_start);
+                let _ = writeln!(
+                    output,
+                    "  clip {} composite={shot} {:?} timeline={}..{} duration={} source={}..{} effects={} transition_in={}{}{}{}",
+                    clip.id,
+                    document.composite_name(shot).unwrap_or("<missing>"),
+                    frame_and_seconds(clip.timeline_start, document.fps),
+                    frame_and_seconds(end, document.fps),
+                    frame_and_seconds(duration, document.fps),
+                    source_frame_and_seconds(clip.source_range.start, document.composite_fps(shot)),
+                    source_frame_and_seconds(clip.source_range.end, document.composite_fps(shot)),
+                    render_effects(&clip.effects),
+                    render_transition(clip.transition_in.as_ref()),
+                    render_clip_audio(clip),
+                    render_clip_speed(clip),
+                    render_clip_blend(clip),
+                );
+                continue;
+            }
             if let Some(kind) = render_generated_kind(&clip.content) {
                 let duration = document.clip_duration(clip).unwrap_or(TimeCode::ZERO);
                 let end = clip
@@ -226,6 +253,7 @@ pub fn render_timeline_state(document: &Document) -> String {
     }
 
     render_links_and_markers(&mut output, document);
+    render_composite_shots(&mut output, document);
 
     if !document.media_pool.is_empty() {
         output.push_str("assets:\n");
@@ -269,6 +297,54 @@ fn caption_motion_name(effects: &[Effect]) -> &'static str {
     if has_opacity { "fade" } else { "none" }
 }
 
+/// One line per composite shot: what it is, how much is in it, and which clips
+/// show it. Nothing at all in a project without shots.
+fn render_composite_shots(output: &mut String, document: &Document) {
+    let shots: BTreeMap<_, _> = document
+        .timelines()
+        .filter(|timeline| timeline.id != MAIN_TIMELINE)
+        .map(|timeline| (timeline.id, timeline))
+        .collect();
+    if shots.is_empty() {
+        return;
+    }
+    output.push_str("composite shots (open one with get_composite_shot):\n");
+    for (id, shot) in shots {
+        let mut shown_by = Vec::new();
+        for timeline in document.timelines() {
+            for clip in timeline.tracks.iter().flat_map(|track| &track.clips) {
+                if clip.content.composite() == Some(id) {
+                    shown_by.push(if timeline.id == MAIN_TIMELINE {
+                        format!("clip {}", clip.id)
+                    } else {
+                        format!("clip {} in composite {}", clip.id, timeline.id)
+                    });
+                }
+            }
+        }
+        let _ = writeln!(
+            output,
+            "  composite {id} {:?} fps={}/{} size={}x{} duration={} tracks={} clips={} shown_by={}",
+            document.composite_name(id).unwrap_or_default(),
+            shot.fps.numerator(),
+            shot.fps.denominator(),
+            shot.resolution.0,
+            shot.resolution.1,
+            frame_and_seconds(shot.duration, shot.fps),
+            shot.tracks.len(),
+            shot.tracks
+                .iter()
+                .map(|track| track.clips.len())
+                .sum::<usize>(),
+            if shown_by.is_empty() {
+                "none".to_owned()
+            } else {
+                shown_by.join(", ")
+            },
+        );
+    }
+}
+
 fn render_links_and_markers(output: &mut String, document: &Document) {
     let links = link_groups(document);
     if !links.is_empty() {
@@ -306,13 +382,25 @@ fn is_internal_marker_label(label: &str) -> bool {
     label.starts_with("__kinewright_")
 }
 
-/// Render detailed state for one clip.
+/// Render detailed state for one clip, wherever it is: a clip inside a
+/// composite shot is reported on that shot's timeline, which is named first.
 ///
 /// # Errors
 ///
 /// Returns an error string when the clip or its referenced asset is missing.
 #[allow(clippy::too_many_lines)]
 pub fn render_clip_info(document: &Document, clip_id: ClipId) -> Result<String, String> {
+    if let Some(shot) = document
+        .timeline_of_clip(clip_id)
+        .filter(|id| *id != document.timeline_id())
+        && let Some(view) = document.opened_at(shot)
+    {
+        let name = view.composite_name(shot).unwrap_or("main timeline");
+        return Ok(format!(
+            "in composite={shot} {name:?}\n{}",
+            render_clip_info(&view, clip_id)?
+        ));
+    }
     let (track, clip) = document
         .tracks
         .iter()
@@ -345,6 +433,38 @@ pub fn render_clip_info(document: &Document, clip_id: ClipId) -> Result<String, 
             render_title(title),
             render_effects(&clip.effects),
             render_transition(clip.transition_in.as_ref()),
+            render_clip_blend(clip),
+            render_clip_info_track_mix(document, track),
+        ));
+    }
+    if let ClipContent::Composite(shot) = clip.content {
+        let fps = document
+            .composite_fps(shot)
+            .ok_or_else(|| format!("composite shot {shot} does not exist"))?;
+        let duration = document
+            .clip_duration(clip)
+            .map_err(|error| error.to_string())?;
+        let end = clip
+            .timeline_start
+            .checked_add(duration)
+            .ok_or_else(|| "time calculation overflowed".to_owned())?;
+        return Ok(format!(
+            "clip {}\ntrack={} kind={:?}\ncomposite={shot} {:?}\nlink={}\ntimeline={}..{} duration={}\nsource={}..{}\neffects={}\ntransition_in={}{}{}{}{}",
+            clip.id,
+            track.id,
+            track.kind,
+            document.composite_name(shot).unwrap_or("<missing>"),
+            clip.link
+                .map_or_else(|| "none".to_owned(), |link| link.to_string()),
+            frame_and_seconds(clip.timeline_start, document.fps),
+            frame_and_seconds(end, document.fps),
+            frame_and_seconds(duration, document.fps),
+            frame_and_seconds(clip.source_range.start, fps),
+            frame_and_seconds(clip.source_range.end, fps),
+            render_effects(&clip.effects),
+            render_transition(clip.transition_in.as_ref()),
+            render_clip_audio(clip),
+            render_clip_speed(clip),
             render_clip_blend(clip),
             render_clip_info_track_mix(document, track),
         ));
@@ -568,10 +688,15 @@ fn render_clip_info_track_mix(document: &Document, track: &kinewright_core::Trac
 }
 
 fn render_clip_speed(clip: &kinewright_core::Clip) -> String {
-    if clip.speed_percent == 100 {
-        String::new()
+    let own_sound = if clip.picture_only {
+        " picture_only"
     } else {
-        format!(" speed={}% (audio muted)", clip.speed_percent)
+        ""
+    };
+    if clip.speed_percent == 100 {
+        own_sound.to_owned()
+    } else {
+        format!("{own_sound} speed={}% (audio muted)", clip.speed_percent)
     }
 }
 
@@ -593,7 +718,10 @@ fn render_generated_kind(content: &ClipContent) -> Option<String> {
             "solid=#{:02x}{:02x}{:02x}",
             color.r, color.g, color.b
         )),
-        ClipContent::Media | ClipContent::Title(_) | ClipContent::Freeze(_) => None,
+        ClipContent::Media
+        | ClipContent::Title(_)
+        | ClipContent::Freeze(_)
+        | ClipContent::Composite(_) => None,
     }
 }
 
@@ -1446,6 +1574,8 @@ mod tests {
         Document {
             investigator: None,
             imported_from: Vec::new(),
+            composites: Vec::new(),
+            opened: None,
             catalog: kinewright_core::MediaCatalog::default(),
             audio_mix: kinewright_core::AudioMix::default(),
             lut_assets: Vec::new(),
@@ -1479,6 +1609,7 @@ mod tests {
                             duration: TimeCode(15),
                         }),
                         link: Some(LinkId(2)),
+                        picture_only: false,
                         audio_gain_tenth_db: 0,
                         audio_fade_in_frames: TimeCode::ZERO,
                         audio_fade_out_frames: TimeCode::ZERO,
@@ -1497,6 +1628,7 @@ mod tests {
                         effects: Vec::new(),
                         transition_in: None,
                         link: Some(LinkId(2)),
+                        picture_only: false,
                         audio_gain_tenth_db: 0,
                         audio_fade_in_frames: TimeCode::ZERO,
                         audio_fade_out_frames: TimeCode::ZERO,
@@ -2158,6 +2290,7 @@ assets:
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -2184,6 +2317,7 @@ assets:
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -2323,6 +2457,7 @@ assets:
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -2378,6 +2513,7 @@ assets:
                     duration: TimeCode(6),
                 }),
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,

@@ -13,7 +13,8 @@
           },
           "timeline_start": 0,
           "effects": [],
-          "transition_in": null
+          "transition_in": null,
+          "picture_only": true
         }
       ]
     },
@@ -30,7 +31,8 @@
           },
           "timeline_start": 0,
           "effects": [],
-          "transition_in": null
+          "transition_in": null,
+          "picture_only": true
         }
       ]
     },
@@ -47,7 +49,8 @@
           },
           "timeline_start": 0,
           "effects": [],
-          "transition_in": null
+          "transition_in": null,
+          "picture_only": true
         }
       ]
     },
@@ -64,7 +67,8 @@
           },
           "timeline_start": 13,
           "effects": [],
-          "transition_in": null
+          "transition_in": null,
+          "picture_only": true
         }
       ]
     }

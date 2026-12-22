@@ -14,7 +14,8 @@
           "timeline_start": 0,
           "effects": [],
           "transition_in": null,
-          "link": 10
+          "link": 10,
+          "picture_only": true
         },
         {
           "id": 7,
@@ -26,7 +27,8 @@
           "timeline_start": 24,
           "effects": [],
           "transition_in": null,
-          "link": 11
+          "link": 11,
+          "picture_only": true
         }
       ]
     },

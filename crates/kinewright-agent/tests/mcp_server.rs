@@ -2042,6 +2042,8 @@ fn edit_plan_document() -> Document {
     Document {
         investigator: None,
         imported_from: Vec::new(),
+        composites: Vec::new(),
+        opened: None,
         catalog: kinewright_core::MediaCatalog::default(),
         audio_mix: kinewright_core::AudioMix::default(),
         tracks: vec![Track {
@@ -2060,6 +2062,7 @@ fn edit_plan_document() -> Document {
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -2609,12 +2612,12 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
         kinewright_agent::compact_tool_names()
     );
 
-    // The internal registry has 156 tools, including 90 inspector names.
+    // The internal registry has 165 tools, including 92 inspector names.
     let registry = kinewright_agent::capability_tool_names().unwrap();
     let operations = kinewright_agent::operation_tools().unwrap();
     assert_eq!(
         registry.len(),
-        156,
+        165,
         "AU1 adds set_track_mix and get_audio_levels; AU2 Part A adds no tool; \
          AU2 Part B adds set_audio_master, set_pan_law and get_audio_spectrum; \
          AU3 Part A adds get_audio_qc; AU3 Part B adds none; \
@@ -2629,11 +2632,12 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
          MO1 A4c generates copy_clip_attributes; \
          MO1 Part C adds plan_motion; \
          MO2 Part A generates set_clip_blend_mode, add_adjustment_clip, add_solid_clip and set_solid_color; \
-         MO2 Part B adds preview_solo; IX1 adds two inspectors"
+         MO2 Part B adds preview_solo; IX1 adds two inspectors; \
+         MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range"
     );
     assert_eq!(
         operations.len(),
-        64,
+        71,
         "AU2 Part B generates two more mutators; neither part of AU3 generates one; \
          AU4 Part A generates two more; AU4 Part B generates none; \
          AU5 Part A generates none, because it adds no Operation variant; \
@@ -2642,7 +2646,8 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
          MO1 A4a adds UpsertEffectKeyframe and RemoveEffectKeyframe; \
          MO1 A4b adds SetEffectEnabled, SetClipEnabled and SetClipEnabledCurve; \
          MO1 A4c adds CopyClipAttributes; \
-         MO2 Part A adds SetClipBlendMode, AddAdjustmentClip, AddSolidClip and SetSolidColor"
+         MO2 Part A adds SetClipBlendMode, AddAdjustmentClip, AddSolidClip and SetSolidColor; \
+         MO3 adds the seven composite shot operations"
     );
     for name in [
         "set_track_mix",
@@ -2664,7 +2669,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
     }
     assert_eq!(
         registry.len() - operations.len(),
-        92,
+        94,
         "AU1 adds get_audio_levels; AU2 Part B adds get_audio_spectrum; \
          AU3 Part A adds get_audio_qc; AU3 Part B adds no inspector; \
          AU4 Part A adds no inspector; AU4 Part B adds the two planners; \
@@ -2672,7 +2677,8 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
          AU6 §5.4 Part A and Part B add none; \
          IN1 Part A adds get_incidents and resolve_incident; \
          IN2 Part A adds propose_fix; \
-         MO1 Part C adds plan_motion; MO2 Part B adds preview_solo; IX1 adds two inspectors"
+         MO1 Part C adds plan_motion; MO2 Part B adds preview_solo; IX1 adds two inspectors; \
+         MO3 adds get_composite_shot"
     );
     let spectrum = registry
         .iter()
@@ -2757,7 +2763,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (156, 1_988_527, 1_832_032, 130_903),
+        (165, 2_042_150, 1_879_939, 135_146),
         "registry={registry_metrics:?}"
     );
 
@@ -2902,6 +2908,7 @@ async fn au1_get_audio_levels_measures_the_real_mix() {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -7626,6 +7633,7 @@ async fn au4_plan_audio_ducking_converges_through_the_real_engine() {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -7962,6 +7970,7 @@ fn au5_audio_document(asset: MediaAsset) -> Document {
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -8454,6 +8463,7 @@ async fn au5_capture_room_tone_and_fill_a_gap_through_the_real_store() {
         effects: Vec::new(),
         transition_in: None,
         link: None,
+        picture_only: false,
         audio_gain_tenth_db: 0,
         audio_fade_in_frames: TimeCode::ZERO,
         audio_fade_out_frames: TimeCode::ZERO,
@@ -8706,6 +8716,7 @@ async fn au5_plan_room_tone_fill_commits_a_covering_tile_at_25_fps() {
         effects: Vec::new(),
         transition_in: None,
         link: None,
+        picture_only: false,
         audio_gain_tenth_db: 0,
         audio_fade_in_frames: TimeCode::ZERO,
         audio_fade_out_frames: TimeCode::ZERO,
@@ -8858,6 +8869,7 @@ async fn au5_plan_room_tone_fill_commits_a_covering_tile_at_29_97_fps() {
         effects: Vec::new(),
         transition_in: None,
         link: None,
+        picture_only: false,
         audio_gain_tenth_db: 0,
         audio_fade_in_frames: TimeCode::ZERO,
         audio_fade_out_frames: TimeCode::ZERO,
@@ -8948,6 +8960,7 @@ async fn au5_plan_room_tone_fill_commits_a_covering_tile_at_29_97_fps() {
 /// `longest_coverable_project_tile` owns the search now and the constant is
 /// gone; this lane is what proves it, end to end and committed.
 #[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines, reason = "one project written out in full")]
 async fn au5_plan_room_tone_fill_tiles_a_1200_frame_asset_at_29_97_fps() {
     let generated = au5_ntsc_long_room_tone_media();
     let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
@@ -8997,6 +9010,7 @@ async fn au5_plan_room_tone_fill_tiles_a_1200_frame_asset_at_29_97_fps() {
         effects: Vec::new(),
         transition_in: None,
         link: None,
+        picture_only: false,
         audio_gain_tenth_db: 0,
         audio_fade_in_frames: TimeCode::ZERO,
         audio_fade_out_frames: TimeCode::ZERO,
@@ -9121,6 +9135,7 @@ fn au6_agent_scene(
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -10661,6 +10676,9 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
         "add_solid_clip",
         "set_solid_color",
         "preview_solo",
+        "get_composite_shot",
+        "make_composite",
+        "in_composite",
     ] {
         assert!(
             !tools.iter().any(|tool| tool.name == name),
@@ -10672,15 +10690,16 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
     let operations = kinewright_agent::operation_tools().unwrap();
     assert_eq!(
         registry.len(),
-        156,
-        "IN1 adds two capabilities, IN2 Part A adds propose_fix, MO1 A4a/b/c add six mutators, MO1 Part C adds plan_motion, MO2 Part A adds four mutators, MO2 Part B adds preview_solo; IX1 adds two inspectors"
+        165,
+        "IN1 adds two capabilities, IN2 Part A adds propose_fix, MO1 A4a/b/c add six mutators, MO1 Part C adds plan_motion, MO2 Part A adds four mutators, MO2 Part B adds preview_solo; IX1 adds two inspectors; \
+         MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range"
     );
     assert_eq!(
         operations.len(),
-        64,
-        "MO2 Part A adds four Operation variants"
+        71,
+        "MO2 Part A adds four Operation variants and MO3 seven"
     );
-    assert_eq!(registry.len() - operations.len(), 92);
+    assert_eq!(registry.len() - operations.len(), 94);
     // MO2 R25/R30 (review 1 S1): the registry byte trio beside the counts.
     let registry_metrics = kinewright_agent::capability_tool_metrics().unwrap();
     assert_eq!(
@@ -10690,7 +10709,7 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (156, 1_988_527, 1_832_032, 130_903),
+        (165, 2_042_150, 1_879_939, 135_146),
         "registry={registry_metrics:?}"
     );
     let state = registry
@@ -10890,6 +10909,7 @@ fn mo2_solo_clip(id: u64, content: kinewright_core::ClipContent, span: i64) -> C
         effects: Vec::new(),
         transition_in: None,
         link: None,
+        picture_only: false,
         audio_gain_tenth_db: 0,
         audio_fade_in_frames: TimeCode::ZERO,
         audio_fade_out_frames: TimeCode::ZERO,
@@ -12524,3 +12544,223 @@ mod mo2_solo_review {
         );
     }
 }
+
+/// Prepare and commit one plan. `expected` is the revision it is made at.
+async fn mo3_commit(
+    client: &RunningService<RoleClient, ()>,
+    expected: u64,
+    operations: serde_json::Value,
+) -> String {
+    let prepared = prepare_plan(client, expected, operations).await;
+    assert_eq!(prepared.is_error, Some(false), "{prepared:?}");
+    let committed = client
+        .call_tool(commit_request(expected, &prepared))
+        .await
+        .unwrap();
+    assert_eq!(committed.is_error, Some(false), "{committed:?}");
+    committed.content[0].as_text().unwrap().text.clone()
+}
+
+/// What `get_composite_shot` says, and its centre pixel when it drew a frame.
+async fn mo3_open_shot(
+    client: &RunningService<RoleClient, ()>,
+    arguments: serde_json::Value,
+) -> (String, Option<[u8; 4]>) {
+    let result = invoke_capability(client, "get_composite_shot", arguments).await;
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+    let pixel = result
+        .content
+        .iter()
+        .find_map(|block| block.as_image())
+        .map(|png| {
+            let image = image::load_from_memory(&BASE64.decode(&png.data).unwrap())
+                .unwrap()
+                .to_rgba8();
+            image.get_pixel(image.width() / 2, image.height() / 2).0
+        });
+    (result.content[0].as_text().unwrap().text.clone(), pixel)
+}
+
+/// MO3: everything an agent does with a composite shot, over the real server:
+/// make one from clips, look inside it, edit inside it, nest it, render it on
+/// its own, break it apart, and put it all back.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines)]
+async fn mo3_an_agent_makes_edits_nests_renders_and_undoes_composite_shots() {
+    let original = mo2_solo_stack(
+        Document {
+            fps: Rational::new(30, 1).unwrap(),
+            resolution: (160, 90),
+            duration: TimeCode(12),
+            ..Document::default()
+        },
+        vec![
+            mo2_solo_solid(1, [200, 20, 20], 12),
+            mo2_solo_solid(2, [20, 200, 20], 12),
+        ],
+    );
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let core = Core::for_test(original.clone()).unwrap();
+    let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
+    let confirmations = server.confirmations();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+
+    // Make a shot from the green clip on top. The clip keeps its id.
+    mo3_commit(
+        &client,
+        0,
+        json!([{"op": "make_composite", "composite": 1, "name": "card", "clips": [2]}]),
+    )
+    .await;
+    let state = client
+        .call_tool(CallToolRequestParams::new("get_timeline_state"))
+        .await
+        .unwrap();
+    let state = &state.content[0].as_text().unwrap().text;
+    assert!(state.contains("card"), "the shot is listed: {state}");
+    let (inside, green) = mo3_open_shot(&client, json!({"composite": 1, "timecode": 5})).await;
+    assert!(inside.contains("inside composite 1"), "{inside}");
+    let green = green.unwrap();
+    assert!(green[1] > 150 && green[0] < 90, "{green:?}");
+
+    // The clip is not on the main timeline any more, and the refusal says so.
+    let missing = prepare_plan(
+        &client,
+        1,
+        json!([{"op": "set_solid_color", "clip": 2, "color": {"r": 0, "g": 0, "b": 255}}]),
+    )
+    .await;
+    assert_eq!(missing.is_error, Some(true));
+    let text = &missing.content[0].as_text().unwrap().text;
+    assert!(
+        text.contains("composite") && text.contains("in_composite"),
+        "{text}"
+    );
+    let solo = invoke_capability(
+        &client,
+        "preview_solo",
+        json!({"expected_revision": 1, "clip_id": 2}),
+    )
+    .await;
+    assert_eq!(solo.is_error, Some(true));
+    assert!(
+        solo.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("clip 2 is inside composite shot 1")
+    );
+
+    // Edit inside it.
+    let applied = mo3_commit(
+        &client,
+        1,
+        json!([{"op": "in_composite", "composite": 1, "operation":
+            {"op": "set_solid_color", "clip": 2, "color": {"r": 20, "g": 20, "b": 200}}}]),
+    )
+    .await;
+    assert!(
+        applied.contains("set_solid_color in composite 1"),
+        "{applied}"
+    );
+    let (_, blue) = mo3_open_shot(&client, json!({"composite": 1, "timecode": 5})).await;
+    let blue = blue.unwrap();
+    assert!(blue[2] > 150 && blue[1] < 90, "{blue:?}");
+
+    // Nest it in a second shot, built in the same plan.
+    let track = query_document(&core).next_track_id().unwrap().0;
+    mo3_commit(
+        &client,
+        2,
+        json!([
+            {"op": "add_composite", "composite": 2, "name": "outer"},
+            {"op": "in_composite", "composite": 2, "operation":
+                {"op": "add_track", "track": {"id": track, "kind": "Video", "clips": []}}},
+            {"op": "in_composite", "composite": 2, "operation":
+                {"op": "add_composite_clip", "track": track, "composite": 1,
+                 "at": 0, "source": {"start": 0, "end": 12}}},
+        ]),
+    )
+    .await;
+    let (outer, nested) = mo3_open_shot(&client, json!({"composite": 2, "timecode": 5})).await;
+    assert!(outer.contains("inside composite 2"), "{outer}");
+    let nested = nested.unwrap();
+    assert!(nested[2] > 150 && nested[1] < 90, "{nested:?}");
+    let (_, unasked) = mo3_open_shot(&client, json!({"composite": 2})).await;
+    assert_eq!(unasked, None, "no frame unless asked for");
+    let cycle = prepare_plan(
+        &client,
+        3,
+        json!([{"op": "in_composite", "composite": 1, "operation":
+            {"op": "add_composite_clip", "track": 1, "composite": 2,
+             "at": 0, "source": {"start": 0, "end": 12}}}]),
+    )
+    .await;
+    assert_eq!(cycle.is_error, Some(true), "a shot cannot contain itself");
+
+    // Deleting inside a shot asks the person, exactly as outside one.
+    let delete = prepare_plan(
+        &client,
+        3,
+        json!([{"op": "in_composite", "composite": 1, "operation":
+            {"op": "delete_clip", "clip": 2}}]),
+    )
+    .await;
+    assert_eq!(delete.is_error, Some(false), "{delete:?}");
+    let before = query_document(&core);
+    let reject = async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(request) = confirmations.pending_requests().into_iter().next() {
+                assert!(
+                    request.description.starts_with("Plan removes 1 clip"),
+                    "{}",
+                    request.description
+                );
+                assert!(confirmations.reject(request.id, "keep it"));
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no confirmation was asked for"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    let (refused, ()) = tokio::join!(client.call_tool(commit_request(3, &delete)), reject);
+    assert_eq!(refused.unwrap().is_error, Some(true));
+    assert_eq!(query_document(&core), before);
+
+    // Break it apart on the main timeline. The shot stays in the project.
+    let shown = before.tracks[1].clips[0].id.0;
+    mo3_commit(
+        &client,
+        3,
+        json!([{"op": "break_composite", "clips": [shown]}]),
+    )
+    .await;
+    let broken = query_document(&core);
+    assert!(
+        broken
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .all(|clip| clip.content.composite().is_none())
+    );
+    assert!(broken.has_composite(kinewright_core::CompositeId(1)));
+
+    // Four plans, four undos.
+    for _ in 0..4 {
+        let _ = core.request(Command::Undo).unwrap();
+    }
+    assert_eq!(query_document(&core), original);
+
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
+#[path = "mcp_server/review_range.rs"]
+mod review_range;

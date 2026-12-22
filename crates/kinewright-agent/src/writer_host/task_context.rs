@@ -174,36 +174,47 @@ fn clip_rows(
 ) -> Result<Vec<Value>, HostError> {
     check_context_cancel(cancel)?;
     let all = document
-        .tracks
-        .iter()
-        .flat_map(|t| t.clips.iter().map(move |c| (t, c)))
+        .timelines()
+        .flat_map(|timeline| {
+            timeline
+                .tracks
+                .iter()
+                .flat_map(move |t| t.clips.iter().map(move |c| (timeline, t, c)))
+        })
         .collect::<Vec<_>>();
     let mut selected: BTreeSet<_> = seeds.iter().copied().collect();
     if seeds.is_empty() {
-        selected.extend(all.iter().map(|(_, c)| c.id));
+        selected.extend(all.iter().map(|(_, _, c)| c.id));
     }
     loop {
         let before = selected.len();
-        for (track, clip) in &all {
+        for (timeline, track, clip) in &all {
             check_context_cancel(cancel)?;
             if !selected.contains(&clip.id) {
                 continue;
             }
-            for (other_track, other) in &all {
+            for (other_timeline, other_track, other) in &all {
+                let same_timeline = timeline.id == other_timeline.id;
                 let linked = clip.link.is_some() && clip.link == other.link;
                 let same_track = track.id == other_track.id;
                 // Whole selected and sync-locked tracks conservatively cover
                 // neighbours and clips straddling an insert/delete boundary.
-                let ripple = same_track || other_track.sync_lock;
-                let caption = matches!(other.content, kinewright_core::ClipContent::Title(_));
+                let ripple = same_track || (same_timeline && other_track.sync_lock);
+                let caption = same_timeline
+                    && matches!(other.content, kinewright_core::ClipContent::Title(_));
+                // A clip showing a shot depends on what is in the shot, and an
+                // edit inside a shot changes every clip showing it.
+                let nested = clip.content.composite() == Some(other_timeline.id)
+                    || other.content.composite() == Some(timeline.id);
                 let synced = document.catalog.sync_groups.iter().any(|group| {
                     group.members.iter().any(|m| m.asset == clip.asset)
                         && group.members.iter().any(|m| m.asset == other.asset)
                 });
-                let routing = document.audio_mix.buses.iter().any(|bus| {
-                    bus.tracks.contains(&track.id) && bus.tracks.contains(&other_track.id)
-                });
-                if linked || ripple || caption || synced || routing {
+                let routing = same_timeline
+                    && timeline.audio_mix.buses.iter().any(|bus| {
+                        bus.tracks.contains(&track.id) && bus.tracks.contains(&other_track.id)
+                    });
+                if linked || ripple || caption || nested || synced || routing {
                     selected.insert(other.id);
                 }
             }
@@ -215,10 +226,34 @@ fn clip_rows(
     let mut rows = vec![
         json!({"timebase":document.fps,"duration":document.duration,"tracks":document.tracks.iter().map(|t|json!({"id":t.id,"role":t.kind,"sync_lock":t.sync_lock})).collect::<Vec<_>>(),"routing":document.audio_mix,"sync_groups":document.catalog.sync_groups,"markers":document.markers}),
     ];
-    rows.extend(all.into_iter().filter(|(_,c)| selected.contains(&c.id)).map(|(t,c)| json!({
-        "track":t.id,"track_role":t.kind,"sync_lock":t.sync_lock,"clip":c,
-        "read_only_dependency":!seeds.contains(&c.id),"asset": document.asset(c.asset).map(|a| json!({"id":a.id,"duration":a.duration,"fps":a.fps,"kind":a.kind,"fingerprint":a.source_fingerprint}))
-    })));
+    // Every shot, so an unused one is seen and a new one gets a free id.
+    if !document.composites.is_empty() {
+        rows[0]["composites"] = document
+            .composites
+            .iter()
+            .map(|shot| json!({"id":shot.id,"name":shot.name}))
+            .collect();
+    }
+    let mut described = document.timeline_id();
+    for (timeline, t, c) in all {
+        if !selected.contains(&c.id) {
+            continue;
+        }
+        let inside = timeline.id != document.timeline_id();
+        // Tracks, markers and routing inside a shot are its own.
+        if inside && described != timeline.id {
+            described = timeline.id;
+            rows.push(json!({"composite":timeline.id,"name":document.composite_name(timeline.id),"timebase":timeline.fps,"duration":timeline.duration,"tracks":timeline.tracks.iter().map(|t|json!({"id":t.id,"role":t.kind,"sync_lock":t.sync_lock})).collect::<Vec<_>>(),"routing":timeline.audio_mix,"markers":timeline.markers}));
+        }
+        let mut row = json!({
+            "track":t.id,"track_role":t.kind,"sync_lock":t.sync_lock,"clip":c,
+            "read_only_dependency":!seeds.contains(&c.id),"asset": document.asset(c.asset).map(|a| json!({"id":a.id,"duration":a.duration,"fps":a.fps,"kind":a.kind,"fingerprint":a.source_fingerprint}))
+        });
+        if inside {
+            row["composite"] = json!(timeline.id);
+        }
+        rows.push(row);
+    }
     check_context_cancel(cancel)?;
     Ok(rows)
 }
@@ -818,6 +853,8 @@ impl HostCommandOwner {
             .objects
             .iter()
             .filter_map(|s| s.strip_prefix("clip:")?.parse().ok().map(ClipId))
+            // A scope also names ids kept for clips the task may make.
+            .filter(|id| document.every_clip().any(|clip| clip.id == *id))
             .collect::<Vec<_>>();
         let rows = self.timeline_context_rows(task, document, &seeds)?;
         let context = page(&rows,&json!({"run":run,"task":task.id,"source":task.brief.scope.base,"document_sha256":kinewright_media::sha256_bytes(&serde_json::to_vec(document)?),"evidence":{"kind":"timeline","clips":seeds}}),None,OVERVIEW_BYTES/2).ok();
@@ -1016,12 +1053,9 @@ impl HostCommandOwner {
         let rows = match &read.evidence {
             EvidenceKind::Timeline { clips } => {
                 if clips.len() > 256
-                    || clips.iter().any(|id| {
-                        !document
-                            .tracks
-                            .iter()
-                            .any(|t| t.clips.iter().any(|c| c.id == *id))
-                    })
+                    || clips
+                        .iter()
+                        .any(|id| document.timeline_of_clip(*id).is_none())
                 {
                     return Err(refused("unknown timeline clip"));
                 }
@@ -1102,11 +1136,7 @@ impl HostCommandOwner {
                     ];
                     rows.extend(words[first..last].iter().enumerate().map(|(i,w)|json!({"word_index":first+i,"word":w,"neighbour":first+i<*start||first+i>=*end})));
                     if let Some(clip) = clip {
-                        if !document
-                            .tracks
-                            .iter()
-                            .any(|t| t.clips.iter().any(|c| c.id == clip))
-                        {
+                        if document.timeline_of_clip(clip).is_none() {
                             return Err(refused("transcript source clip unavailable"));
                         }
                         rows.extend(clip_rows(&document, &[clip], None)?);
@@ -1152,11 +1182,14 @@ impl HostCommandOwner {
             _ => return Err(refused("media read required")),
         };
         let clip = document
-            .tracks
-            .iter()
-            .flat_map(|t| &t.clips)
+            .every_clip()
             .find(|c| c.id == clip_id)
             .ok_or_else(|| refused("media clip unavailable"))?;
+        if let Some(shot) = clip.content.composite() {
+            return Err(refused(&format!(
+                "clip {clip_id} shows composite shot {shot}; read a clip inside the shot instead"
+            )));
+        }
         let asset = document
             .asset(clip.asset)
             .ok_or_else(|| refused("media asset unavailable"))?;
@@ -1498,6 +1531,62 @@ mod tests {
             super::clip_rows(&kinewright_core::Document::default(), &[], Some(&cancel)).is_err(),
             "TE14_FIX1_CONTEXT_CANCELLED"
         );
+    }
+    /// MO3: a task sees inside the shots its clips show, told apart by shot.
+    #[test]
+    fn mo3_context_rows_follow_a_clip_into_its_shot_and_back() {
+        use kinewright_core::{ClipId, CompositeId, Operation, SolidColor, TimeCode, TrackId};
+        let mut document = kinewright_core::Document::default();
+        let solid = |at| Operation::AddSolidClip {
+            track: TrackId(1),
+            timeline_start: TimeCode(at),
+            duration: TimeCode(10),
+            color: SolidColor { r: 1, g: 2, b: 3 },
+        };
+        kinewright_core::apply_batch(
+            &mut document,
+            &[
+                Operation::AddTrack {
+                    track: kinewright_core::Track {
+                        id: TrackId(1),
+                        kind: kinewright_core::TrackKind::Video,
+                        name: None,
+                        sync_lock: false,
+                        clips: vec![],
+                    },
+                },
+                solid(0),
+            ],
+        )
+        .unwrap();
+        let plain = super::clip_rows(&document, &[], None).unwrap();
+        assert_eq!(plain.len(), 2);
+        assert!(plain.iter().all(|row| row.get("composite").is_none()));
+        assert!(plain[0].get("composites").is_none());
+
+        let inner = document.tracks[0].clips[0].id;
+        kinewright_core::apply_batch(
+            &mut document,
+            &[Operation::MakeComposite {
+                composite: CompositeId(1),
+                name: "sky".into(),
+                clips: vec![inner],
+            }],
+        )
+        .unwrap();
+        let shown = document.tracks[0].clips[0].id;
+        for seed in [inner, shown] {
+            let rows = super::clip_rows(&document, &[seed], None).unwrap();
+            // Main timeline, the clip showing the shot, the shot, its clip.
+            assert_eq!(rows.len(), 4, "{rows:?}");
+            assert_eq!(rows[0]["composites"][0]["name"], "sky");
+            assert_eq!(rows[2]["name"], "sky");
+            assert_eq!(rows[3]["composite"], 1);
+            let ids: Vec<ClipId> = [&rows[1], &rows[3]]
+                .map(|row| serde_json::from_value(row["clip"]["id"].clone()).unwrap())
+                .into();
+            assert_eq!(ids, [shown, inner]);
+        }
     }
     #[test]
     fn te14_visible_frame_sample_skips_padding() {

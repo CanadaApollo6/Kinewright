@@ -37,3 +37,5 @@ mod cc5_core;
 mod contracts;
 #[path = "kernel_contracts/mo2_core.rs"]
 mod mo2_core;
+#[path = "kernel_contracts/mo3_core.rs"]
+mod mo3_core;

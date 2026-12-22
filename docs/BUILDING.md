@@ -1,7 +1,8 @@
 # Building Kinewright
 
-Kinewright is a native desktop app for **64-bit Windows** (MSVC) and **64-bit Linux**
-(glibc). The media crate links FFmpeg at build time and loads its shared
+Kinewright is a native desktop app for **64-bit Linux** (glibc). Windows support was
+dropped on 2026-12-21. The Windows notes below are kept for reference, are no longer
+tested, and can stop working at any time. The media crate links FFmpeg at build time and loads its shared
 libraries at test and run time. The Linux media helper links the same pinned GPL
 FFmpeg 9 libraries. Each platform provisions them into `third_party/ffmpeg`.
 
@@ -20,7 +21,7 @@ FFmpeg 9 libraries. Each platform provisions them into `third_party/ffmpeg`.
 A GPU is optional. Headless tests fall back to Mesa's lavapipe software Vulkan
 implementation. A display (or Xvfb) is required only to *launch* the GUI.
 
-CI qualifies Rust 1.99.1 on both platforms. Use `cargo +1.99.1` to reproduce
+CI qualifies Rust 1.99.1. Use `cargo +1.99.1` to reproduce
 that toolchain. Cargo 1.100 changes intermediate executable locations; the
 existing subprocess fixtures assume the earlier layout. CI pins its qualified
 version independently of the local `stable` default.
@@ -42,6 +43,12 @@ that restricts unprivileged user namespaces, install the AppArmor profile
 with `sudo ./scripts/install-apparmor-profile.sh install "$PWD/target/debug/kinewright-media-helper"`.
 Set `KINEWRIGHT_MS2_USERNS_EXPECT=admitted` when running the fast tests with
 the profile installed.
+
+On distributions that mount `/tmp` as tmpfs (Arch and Fedora do), point
+`TMPDIR` at a folder on a real disk before running the tests, for example
+`mkdir -p target/tmp-disk && export TMPDIR="$PWD/target/tmp-disk"`. Studio's
+durable save refuses tmpfs, so about two dozen tests otherwise fail with
+`DurabilityUnsupported`.
 
 `cargo test --workspace` runs the fast tier. For the slow tier, build the
 helper witness and supervisor with their `slow-tests` features, then run the

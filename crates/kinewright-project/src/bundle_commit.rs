@@ -1766,9 +1766,7 @@ pub(crate) fn retain_document_inputs(
                 && entry.object.byte_length == asset.byte_len
         }) || (entry.entry_id == "font:Inter"
             && document
-                .tracks
-                .iter()
-                .flat_map(|track| &track.clips)
+                .every_clip()
                 .any(|clip| matches!(clip.content, kinewright_core::ClipContent::Title(_))))
     });
     manifest
@@ -1798,9 +1796,7 @@ pub(crate) fn validate_document_inputs(
         }
     }
     if document
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
+        .every_clip()
         .any(|c| matches!(c.content, kinewright_core::ClipContent::Title(_)))
     {
         let digest = kinewright_media::sha256_bytes(kinewright_core::title_font_bytes());

@@ -3,8 +3,8 @@ use std::collections::HashSet;
 
 use eframe::egui;
 use kinewright_core::{
-    FrameRounding, IncidentSubject, LabelIncident, TimeCode, map_frames_with_rounding,
-    map_source_range_to_project,
+    ClipContent, Document, FrameRounding, IncidentSubject, LabelIncident, TimeCode,
+    clip_effective_fps, map_frames_with_rounding,
 };
 
 use crate::app::{KinewrightApp, MaterialTab};
@@ -23,10 +23,15 @@ pub(crate) enum KeyAction {
     PlayForward,
     StepBackward,
     StepForward,
+    PreviousEdit,
+    NextEdit,
     JumpStart,
     JumpEnd,
     SetIn,
     SetOut,
+    SelectAll,
+    MakeCompositeShot,
+    StepOut,
     Save,
     Export,
     /// CC6 §8.1: open the read-only Colour QC window.
@@ -37,7 +42,7 @@ pub(crate) enum KeyAction {
 }
 
 #[cfg(test)]
-const ALL_ACTIONS: [KeyAction; 21] = [
+const ALL_ACTIONS: [KeyAction; 26] = [
     KeyAction::TogglePlayback,
     KeyAction::Split,
     KeyAction::Delete,
@@ -50,10 +55,15 @@ const ALL_ACTIONS: [KeyAction; 21] = [
     KeyAction::PlayForward,
     KeyAction::StepBackward,
     KeyAction::StepForward,
+    KeyAction::PreviousEdit,
+    KeyAction::NextEdit,
     KeyAction::JumpStart,
     KeyAction::JumpEnd,
     KeyAction::SetIn,
     KeyAction::SetOut,
+    KeyAction::SelectAll,
+    KeyAction::MakeCompositeShot,
+    KeyAction::StepOut,
     KeyAction::Save,
     KeyAction::Export,
     KeyAction::ColorQc,
@@ -71,7 +81,7 @@ pub(crate) struct KeyBinding {
     pub(crate) description: &'static str,
 }
 
-pub(crate) const KEYMAP: [KeyBinding; 21] = [
+pub(crate) const KEYMAP: [KeyBinding; 28] = [
     KeyBinding {
         key: egui::Key::Space,
         ctrl: false,
@@ -94,7 +104,15 @@ pub(crate) const KEYMAP: [KeyBinding; 21] = [
         shift: false,
         action: KeyAction::Delete,
         shortcut: "Del",
-        description: "Delete selected clip",
+        description: "Delete selected clips",
+    },
+    KeyBinding {
+        key: egui::Key::Backspace,
+        ctrl: false,
+        shift: false,
+        action: KeyAction::Delete,
+        shortcut: "Backspace",
+        description: "Delete selected clips",
     },
     KeyBinding {
         key: egui::Key::Delete,
@@ -102,7 +120,7 @@ pub(crate) const KEYMAP: [KeyBinding; 21] = [
         shift: true,
         action: KeyAction::RippleDelete,
         shortcut: "Shift+Del",
-        description: "Ripple delete selected linked clip group",
+        description: "Delete selected clips and close the gaps",
     },
     KeyBinding {
         key: egui::Key::M,
@@ -126,6 +144,14 @@ pub(crate) const KEYMAP: [KeyBinding; 21] = [
         shift: false,
         action: KeyAction::Redo,
         shortcut: "Ctrl+Y",
+        description: "Redo",
+    },
+    KeyBinding {
+        key: egui::Key::Z,
+        ctrl: true,
+        shift: true,
+        action: KeyAction::Redo,
+        shortcut: "Ctrl+Shift+Z",
         description: "Redo",
     },
     KeyBinding {
@@ -169,6 +195,22 @@ pub(crate) const KEYMAP: [KeyBinding; 21] = [
         description: "Step one frame forward",
     },
     KeyBinding {
+        key: egui::Key::ArrowUp,
+        ctrl: false,
+        shift: false,
+        action: KeyAction::PreviousEdit,
+        shortcut: "Up",
+        description: "Jump to the previous edit point",
+    },
+    KeyBinding {
+        key: egui::Key::ArrowDown,
+        ctrl: false,
+        shift: false,
+        action: KeyAction::NextEdit,
+        shortcut: "Down",
+        description: "Jump to the next edit point",
+    },
+    KeyBinding {
         key: egui::Key::Home,
         ctrl: false,
         shift: false,
@@ -199,6 +241,30 @@ pub(crate) const KEYMAP: [KeyBinding; 21] = [
         action: KeyAction::SetOut,
         shortcut: "O",
         description: "Trim selected clip out to playhead",
+    },
+    KeyBinding {
+        key: egui::Key::A,
+        ctrl: true,
+        shift: false,
+        action: KeyAction::SelectAll,
+        shortcut: "Ctrl+A",
+        description: "Select every clip on the timeline",
+    },
+    KeyBinding {
+        key: egui::Key::G,
+        ctrl: true,
+        shift: false,
+        action: KeyAction::MakeCompositeShot,
+        shortcut: "Ctrl+G",
+        description: "Make a composite shot from the selected clips",
+    },
+    KeyBinding {
+        key: egui::Key::ArrowUp,
+        ctrl: true,
+        shift: false,
+        action: KeyAction::StepOut,
+        shortcut: "Ctrl+Up",
+        description: "Step out of the open composite shot",
     },
     KeyBinding {
         key: egui::Key::S,
@@ -241,6 +307,53 @@ pub(crate) const KEYMAP: [KeyBinding; 21] = [
         description: "Show keyboard help",
     },
 ];
+
+/// The first shortcut pressed this frame, matched on the modifiers each press
+/// carries. `InputState::modifiers` is what is held when the frame ends, which
+/// would turn a quick Ctrl+S in a slow frame into a bare S.
+fn pressed_action(input: &egui::InputState) -> Option<KeyAction> {
+    input.events.iter().find_map(|event| {
+        let egui::Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        KEYMAP
+            .iter()
+            .find(|binding| {
+                binding.key == *key
+                    && binding.ctrl == modifiers.ctrl
+                    && binding.shift == modifiers.shift
+                    && !modifiers.alt
+            })
+            .map(|binding| binding.action)
+    })
+}
+
+/// The nearest clip boundary on any track after `from`, or before it.
+fn adjacent_edit(document: &Document, from: TimeCode, forward: bool) -> Option<TimeCode> {
+    let edits = document
+        .tracks
+        .iter()
+        .flat_map(|track| &track.clips)
+        .flat_map(|clip| {
+            let end = document
+                .clip_duration(clip)
+                .ok()
+                .and_then(|duration| clip.timeline_start.checked_add(duration));
+            [Some(clip.timeline_start), end]
+        })
+        .flatten();
+    if forward {
+        edits.filter(|edit| *edit > from).min()
+    } else {
+        edits.filter(|edit| *edit < from).max()
+    }
+}
 
 impl KinewrightApp {
     pub(crate) fn keyboard_shortcuts(&mut self, ctx: &egui::Context) {
@@ -287,18 +400,7 @@ impl KinewrightApp {
             self.delete_selected();
             return;
         }
-        let action = ctx.input(|input| {
-            KEYMAP
-                .iter()
-                .find(|binding| {
-                    binding.ctrl == input.modifiers.ctrl
-                        && binding.shift == input.modifiers.shift
-                        && !input.modifiers.alt
-                        && input.key_pressed(binding.key)
-                })
-                .map(|binding| binding.action)
-        });
-        if let Some(action) = action {
+        if let Some(action) = ctx.input(pressed_action) {
             self.perform_key_action(action);
         }
     }
@@ -313,6 +415,8 @@ impl KinewrightApp {
                     | KeyAction::PlayForward
                     | KeyAction::StepBackward
                     | KeyAction::StepForward
+                    | KeyAction::PreviousEdit
+                    | KeyAction::NextEdit
                     | KeyAction::JumpStart
                     | KeyAction::JumpEnd
                     | KeyAction::Help
@@ -334,6 +438,16 @@ impl KinewrightApp {
             KeyAction::Pause => self.pause_playback(),
             KeyAction::PlayForward => self.play_forward(),
             KeyAction::StepForward => self.step_frames(1),
+            KeyAction::PreviousEdit | KeyAction::NextEdit => {
+                let to = adjacent_edit(
+                    self.program_document(),
+                    self.program_position(),
+                    action == KeyAction::NextEdit,
+                );
+                if let Some(to) = to {
+                    self.pause_and_seek(to);
+                }
+            }
             KeyAction::JumpStart => self.pause_and_seek(TimeCode::ZERO),
             KeyAction::JumpEnd => {
                 self.pause_and_seek(TimeCode(
@@ -342,6 +456,12 @@ impl KinewrightApp {
             }
             KeyAction::SetIn => self.trim_selected_at_playhead(true),
             KeyAction::SetOut => self.trim_selected_at_playhead(false),
+            KeyAction::SelectAll => {
+                let selection = self.focused().selection().all(self.focused().view());
+                self.focused_mut().set_selection(selection);
+            }
+            KeyAction::MakeCompositeShot => self.make_composite_shot(),
+            KeyAction::StepOut => self.step_out_of_shot(),
             KeyAction::Save => {
                 self.save_project(false);
             }
@@ -385,7 +505,7 @@ impl KinewrightApp {
             );
             return;
         };
-        let Some(clip) = self.focused().document.clip(clip_id).cloned() else {
+        let Some(clip) = self.focused().view().clip(clip_id).cloned() else {
             self.note_label(
                 LabelIncident::Operations,
                 IncidentSubject::Clip(clip_id),
@@ -393,19 +513,30 @@ impl KinewrightApp {
             );
             return;
         };
-        let Some(asset) = self.focused().document.asset(clip.asset).cloned() else {
-            self.note_label(
-                LabelIncident::Operations,
-                IncidentSubject::Clip(clip_id),
-                format!("Asset {} no longer exists", clip.asset),
-            );
-            return;
+        // The rate the clip plays its source at, speed change included. Titles
+        // and other generated clips count in project frames.
+        let source_fps = match &clip.content {
+            ClipContent::Media => {
+                let Some(asset) = self.focused().view().asset(clip.asset) else {
+                    self.note_label(
+                        LabelIncident::Operations,
+                        IncidentSubject::Clip(clip_id),
+                        format!("Asset {} no longer exists", clip.asset),
+                    );
+                    return;
+                };
+                clip_effective_fps(asset.fps, &clip).ok()
+            }
+            ClipContent::Composite(shot) => self
+                .focused()
+                .view()
+                .composite_fps(*shot)
+                .and_then(|fps| clip_effective_fps(fps, &clip).ok()),
+            _ => Some(self.focused().view().fps),
         };
-        let Ok(project_duration) = map_source_range_to_project(
-            clip.source_range.clone(),
-            asset.fps,
-            self.focused().document.fps,
-        ) else {
+        let (Some(source_fps), Ok(project_duration)) =
+            (source_fps, self.focused().view().clip_duration(&clip))
+        else {
             self.note_label(
                 LabelIncident::Operations,
                 IncidentSubject::Clip(clip_id),
@@ -426,8 +557,8 @@ impl KinewrightApp {
         let project_offset = TimeCode(position.0.saturating_sub(clip.timeline_start.0));
         let Ok(source_offset) = map_frames_with_rounding(
             project_offset,
-            self.focused().document.fps,
-            asset.fps,
+            self.focused().view().fps,
+            source_fps,
             FrameRounding::Nearest,
         ) else {
             self.note_label(
@@ -499,7 +630,7 @@ mod tests {
             .collect::<HashSet<_>>();
         assert_eq!(bindings.len(), KEYMAP.len(), "duplicate key binding");
 
-        assert_eq!(KEYMAP.len(), 21);
+        assert_eq!(KEYMAP.len(), 28);
         let actions = KEYMAP
             .iter()
             .map(|binding| binding.action)
@@ -509,6 +640,41 @@ mod tests {
             actions.contains(&KeyAction::ColorQc),
             "the Colour QC window is reachable from the keyboard"
         );
+    }
+
+    /// A quick tap can start and finish inside one slow frame, so the frame
+    /// ends with no modifier held. The press itself still carries them.
+    #[test]
+    fn a_tap_shorter_than_a_frame_keeps_its_modifiers() {
+        let tapped = |key, modifiers| {
+            let ctx = egui::Context::default();
+            let mut action = None;
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    modifiers: egui::Modifiers::NONE,
+                    events: [true, false]
+                        .map(|pressed| egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers,
+                        })
+                        .to_vec(),
+                    ..Default::default()
+                },
+                |ui| action = ui.ctx().input(pressed_action),
+            );
+            action
+        };
+        let ctrl = egui::Modifiers::CTRL;
+        assert_eq!(tapped(egui::Key::S, ctrl), Some(KeyAction::Save));
+        assert_eq!(tapped(egui::Key::Z, ctrl), Some(KeyAction::Undo));
+        assert_eq!(
+            tapped(egui::Key::S, egui::Modifiers::NONE),
+            Some(KeyAction::Split)
+        );
+        assert_eq!(tapped(egui::Key::S, egui::Modifiers::ALT), None);
     }
 
     /// AU1 §7 item 23: the mixer is reachable, and on the binding the contract

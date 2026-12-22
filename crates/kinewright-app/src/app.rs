@@ -14,13 +14,13 @@ use std::{
 
 use eframe::egui;
 use kinewright_core::{
-    Analysis, AssetId, AudioChain, ClipContent, ClipId, Command, CommandToken, Document, Effect,
-    EffectId, Event, Incident, IncidentCode, IncidentId, IncidentObservation, IncidentOutcome,
-    IncidentSubject, InvestigatorPreferences, JournalCommand, LabelIncident, LiveAudioChange,
-    MediaAsset, MediaError, MediaEvent, MixNoiseProfileRequest, MixSpectrumPoint,
-    NOISE_PROFILE_BAND_COUNT, NOISE_PROFILE_PARAMETER_NAMES, Observed, Operation, ParamValue,
-    Playback, PlaybackState, PolicyClass, PreviewFrame, Rational, RecoveryKind, SilenceStatus,
-    TimeCode, TimelineRevision, Track, TrackId, TrackKind, recovery_description,
+    Analysis, AssetId, AudioChain, ClipContent, ClipId, Command, CommandToken, CompositeId,
+    Document, Effect, EffectId, Event, Incident, IncidentCode, IncidentId, IncidentObservation,
+    IncidentOutcome, IncidentSubject, InvestigatorPreferences, JournalCommand, LabelIncident,
+    LiveAudioChange, MAIN_TIMELINE, MediaAsset, MediaError, MediaEvent, MixNoiseProfileRequest,
+    MixSpectrumPoint, NOISE_PROFILE_BAND_COUNT, NOISE_PROFILE_PARAMETER_NAMES, Observed, Operation,
+    ParamValue, Playback, PlaybackState, PolicyClass, PreviewFrame, Rational, RecoveryKind,
+    SilenceStatus, TimeCode, TimelineRevision, Track, TrackId, TrackKind, recovery_description,
 };
 use kinewright_media::{FfmpegMediaEngine, GpuContext, compositor_required_limits};
 use kinewright_project::{
@@ -218,16 +218,19 @@ fn motion_plan_refresh_cached(
 pub(crate) struct MotionPlanDialog {
     pub(crate) clip: ClipId,
     pub(crate) session: u64,
+    /// The timeline the clip is on.
+    timeline: kinewright_core::CompositeId,
     pub(crate) preset: kinewright_agent::MotionPreset,
     pub(crate) replace: bool,
     cached: Option<CachedMotionPlan>,
 }
 
 impl MotionPlanDialog {
-    pub(crate) fn open(clip: ClipId, session: u64) -> Self {
+    pub(crate) fn open(clip: ClipId, session: u64, timeline: kinewright_core::CompositeId) -> Self {
         Self {
             clip,
             session,
+            timeline,
             preset: kinewright_agent::MotionPreset::PushIn,
             replace: false,
             cached: None,
@@ -477,6 +480,8 @@ pub(crate) struct KinewrightApp {
     /// review; an off-UI reply of an older one is discarded.
     pub(crate) cache_inventory_generation: u64,
     pub(crate) branch_review_generation: u64,
+    pub(crate) comparison: Option<crate::comparison::Review>,
+    pub(crate) comparison_cache: crate::comparison::Cache,
     pub(crate) media_cache_clear_pending: Option<kinewright_core::MediaCacheFamily>,
     pub(crate) media_cache_clear_result: Option<kinewright_core::MediaCacheClearResult>,
     pub(crate) texture: Option<egui::TextureHandle>,
@@ -554,6 +559,9 @@ pub(crate) struct KinewrightApp {
     /// same control opens its own undo entry instead of merging into the
     /// previous gesture's entry.
     edit_gesture: u64,
+    /// The project and timeline the last frame drew, so a half-finished drag
+    /// never carries over to another one.
+    pub(crate) drawn_timeline: (u64, CompositeId),
     /// The live press-and-hold A/B comparison, mirrored out of the look card
     /// so a card that stops rendering mid-hold cannot leave `bypass = 1` in
     /// the document (CC4 §7).
@@ -650,6 +658,12 @@ impl KinewrightApp {
             &data_dir,
         )
         .map_err(std::io::Error::other)?;
+        project.recovery.retire_untouched(|path| match path {
+            Some(path) => inspect_project_document(path)
+                .ok()
+                .map(|(document, ..)| document),
+            None => Some(default_project_document()),
+        });
         project.studio.mode = crate::studio::Mode::Studio;
         if project_path.is_some() {
             project.saved_document = Some(Arc::clone(&project.document));
@@ -747,6 +761,8 @@ impl KinewrightApp {
             media_workers: Vec::new(),
             cache_inventory_generation: 0,
             branch_review_generation: 0,
+            comparison: None,
+            comparison_cache: crate::comparison::Cache::default(),
             media_cache_clear_pending: None,
             media_cache_clear_result: None,
             texture: None,
@@ -820,6 +836,7 @@ impl KinewrightApp {
             recording_imports: BTreeMap::new(),
             record_dialog: crate::recording::RecordDialog::default(),
             edit_gesture: 0,
+            drawn_timeline: (0, MAIN_TIMELINE),
             look_ab_hold: None,
             look_ab_hold_seen: false,
             performance: None,
@@ -1281,7 +1298,7 @@ impl KinewrightApp {
                 self.focused()
                     .media()
                     .playback
-                    .set_document(Arc::clone(&self.focused().document));
+                    .set_document(Arc::clone(self.focused().view()));
                 self.presenter
                     .set_context(self.playback.stamp().epoch, None);
                 self.publish_focused_lut_library();
@@ -1465,6 +1482,7 @@ impl KinewrightApp {
                 .manual_inputs
                 .clone()
                 .filter(|inputs| inputs.document() == &*self.focused().document)
+                .and_then(|inputs| self.focused().certified_view(inputs))
             {
                 let stamp = self.lut_publisher.set_certified_document(inputs);
                 self.presenter.set_context(stamp.epoch, None);
@@ -1475,7 +1493,7 @@ impl KinewrightApp {
                 self.focused()
                     .media()
                     .playback
-                    .set_document(Arc::clone(&self.focused().document));
+                    .set_document(Arc::clone(self.focused().view()));
                 self.status =
                     "Activate Studio to preview and analyse this project's owned media.".into();
             }
@@ -1483,7 +1501,7 @@ impl KinewrightApp {
         }
         self.presenter
             .set_context(self.playback.stamp().epoch, None);
-        let document = Arc::clone(&self.focused().document);
+        let document = Arc::clone(self.focused().view());
         let position = self.focused().position;
         self.publish_focused_lut_library();
         self.focused().media().playback.set_document(document);
@@ -2563,6 +2581,8 @@ impl KinewrightApp {
     }
 
     fn join_native_owners(&mut self) {
+        self.comparison = None;
+        self.comparison_cache.clear();
         // Also covers owner destruction without the GUI's ordinary Quit callback.
         self.finish_recording_on_exit();
         for project in &mut self.projects {
@@ -2816,7 +2836,12 @@ impl KinewrightApp {
             return;
         };
         let revision = self.projects[project].revision;
-        let document = std::sync::Arc::clone(&self.projects[project].document);
+        let document = std::sync::Arc::clone(self.projects[project].view());
+        // The plan is for a clip on one timeline; stepping to another, or the
+        // clip going away, ends it.
+        if document.timeline_id() != dialog.timeline {
+            return;
+        }
         motion_plan_refresh_cached(&mut dialog, &document, revision);
         let mut apply = false;
         let mut cancel = false;
@@ -2892,7 +2917,7 @@ impl KinewrightApp {
         }
     }
 
-    fn refuse_ja1_manual_edit(&mut self) -> bool {
+    pub(crate) fn refuse_ja1_manual_edit(&mut self) -> bool {
         if !self.focused().ja1_read_only() {
             return false;
         }
@@ -3128,7 +3153,7 @@ impl KinewrightApp {
             IncidentSubject::Asset(id) => document.asset(*id).map(|asset| asset.name.clone()),
             IncidentSubject::LutAsset(id) => document.lut_asset(*id).map(|lut| lut.title.clone()),
             IncidentSubject::Clip(id) => {
-                let clip = document.clip(*id)?;
+                let clip = document.every_clip().find(|clip| clip.id == *id)?;
                 match &clip.content {
                     ClipContent::Title(title) => {
                         let prefix: String = title.text.chars().take(32).collect();
@@ -3137,12 +3162,18 @@ impl KinewrightApp {
                     ClipContent::Media | ClipContent::Freeze(_) => {
                         document.asset(clip.asset).map(|asset| asset.name.clone())
                     }
+                    ClipContent::Composite(shot) => {
+                        document.composite_name(*shot).map(str::to_owned)
+                    }
                     ClipContent::Adjustment | ClipContent::Solid(_) => None,
                 }
             }
-            IncidentSubject::Chain(AudioChain::Bus(id)) => {
-                document.audio_mix.bus(*id).map(|bus| bus.name.clone())
-            }
+            // Each timeline numbers its own buses; the one on screen is meant.
+            IncidentSubject::Chain(AudioChain::Bus(id)) => self.projects[project_index]
+                .view()
+                .audio_mix
+                .bus(*id)
+                .map(|bus| bus.name.clone()),
             IncidentSubject::Chain(AudioChain::Master) => Some("Master".to_owned()),
             IncidentSubject::Track(_)
             | IncidentSubject::ExportJob
@@ -3600,7 +3631,7 @@ impl KinewrightApp {
                 "Core actor stopped while applying the edit batch",
             );
         } else {
-            self.status = format!("Applying {count} batched editsâ€¦");
+            self.status = format!("Applying {count} batched edits…");
         }
     }
 
@@ -3623,6 +3654,7 @@ impl KinewrightApp {
     /// Consecutive batches that share `coalesce_key` collapse into a single
     /// undo entry whose undo target is the document from before the gesture,
     /// while every batch still advances the revision so the preview updates.
+    #[cfg(test)]
     pub(crate) fn send_operations_coalesced(
         &mut self,
         operations: Vec<Operation>,
@@ -3709,7 +3741,8 @@ impl KinewrightApp {
         self.poll_agent(ctx);
         self.poll_export(ctx);
         let session = self.focused();
-        let (session_id, revision, position) = (session.id, session.revision.0, session.position);
+        let (session_id, revision, position) =
+            (session.screen_id(), session.revision.0, session.position);
         self.color_qc
             .observe_context(session_id, revision, position);
         self.working_proof_cache
@@ -3846,8 +3879,7 @@ impl KinewrightApp {
                     token: _,
                 } => {
                     let previous_document = Arc::clone(&self.projects[project_index].document);
-                    let live_audio =
-                        live_audio_change(journal_command.as_ref(), &previous_document, &doc);
+                    let previous_view = Arc::clone(self.projects[project_index].view());
                     let media_changed_assets = doc
                         .media_pool
                         .iter()
@@ -3910,22 +3942,26 @@ impl KinewrightApp {
                     self.projects[project_index]
                         .studio
                         .update_manual_document(Arc::clone(&doc));
-                    self.projects[project_index].document = Arc::clone(&doc);
+                    let stepped_out = self.projects[project_index].adopt_document(Arc::clone(&doc));
                     self.projects[project_index].revision = revision;
+                    // From here on, what is on screen: the open shot's timeline
+                    // when there is one, in the project just adopted.
+                    let view = Arc::clone(self.projects[project_index].view());
+                    let live_audio = if stepped_out {
+                        LiveAudioChange::None
+                    } else {
+                        live_audio_change(journal_command.as_ref(), &previous_view, &view)
+                    };
                     if previous_document.lut_assets != doc.lut_assets {
                         let library = self.projects[project_index].rebuild_lut_library();
                         self.lut_publisher.set_lut_library(&library);
                     }
                     self.projects[project_index].transcript_selection = None;
-                    if self.projects[project_index]
-                        .selected_clip
-                        .is_some_and(|clip| doc.clip(clip).is_none())
-                    {
-                        self.projects[project_index].selected_clip = None;
-                    }
+                    let selection = self.projects[project_index].selection().still_in(&view);
+                    self.projects[project_index].set_selection(selection);
                     if self.projects[project_index]
                         .selected_marker
-                        .is_some_and(|marker| doc.marker(marker).is_none_or(is_internal_marker))
+                        .is_some_and(|marker| view.marker(marker).is_none_or(is_internal_marker))
                     {
                         self.projects[project_index].selected_marker = None;
                     }
@@ -3936,15 +3972,17 @@ impl KinewrightApp {
                         self.projects[project_index].selected_asset = None;
                     }
                     self.projects[project_index].reconcile_source_state();
-                    if doc.duration <= TimeCode::ZERO {
-                        self.projects[project_index].position = TimeCode::ZERO;
-                    } else {
-                        self.projects[project_index].position = TimeCode(
-                            self.projects[project_index]
-                                .position
-                                .0
-                                .clamp(0, doc.duration.0.saturating_sub(1)),
-                        );
+                    self.projects[project_index].keep_position_inside();
+                    self.settle_made_shot(project_index);
+                    if stepped_out && project_index == self.focused_project {
+                        "The shot that was open is no longer in the project"
+                            .clone_into(&mut self.status);
+                    }
+                    if stepped_out
+                        && project_index == self.focused_project
+                        && self.projects[project_index].studio.selection.is_none()
+                    {
+                        self.forget_drawn_timeline();
                     }
                     if project_index == self.focused_project
                         && self.projects[project_index].studio.selection.is_none()
@@ -3953,18 +3991,20 @@ impl KinewrightApp {
                             self.clear_preview();
                         }
                         let position = self.projects[project_index].position;
-                        if !self.update_owned_playback(Arc::clone(&doc), live_audio, position)
+                        if !self.update_owned_playback(&doc, live_audio, position)
                             && !apply_live_audio_change(
                                 self.projects[project_index].media().playback.as_ref(),
                                 live_audio,
-                                &doc,
+                                &view,
                                 position,
                             )
                         {
                             self.playing = false;
                         }
                     }
-                    if let Some(Operation::AddAsset { asset }) = &last_op {
+                    if let Some(Operation::AddAsset { asset }) =
+                        last_op.as_ref().map(Operation::edit)
+                    {
                         self.recording_imports.retain(|_, recording| {
                             *recording
                                 != crate::recording::PendingRecordingImport::AwaitingAsset {
@@ -3990,7 +4030,9 @@ impl KinewrightApp {
                     }
                     self.queue_media_status_checks_for_project(project_index);
                     if project_index == self.focused_project {
-                        if let Some(operation) = last_op {
+                        if stepped_out {
+                            // Said above, and it matters more than the edit.
+                        } else if let Some(operation) = last_op {
                             self.status = operation_status(&operation);
                         } else {
                             match journal_command {
@@ -4441,7 +4483,7 @@ impl KinewrightApp {
         let session = self.focused();
         session.selected_clip.filter(|clip| {
             session
-                .document
+                .view()
                 .clip(*clip)
                 .is_some_and(|clip| matches!(clip.content, kinewright_core::ClipContent::Media))
         })
@@ -4508,11 +4550,18 @@ impl eframe::App for KinewrightApp {
         }
         let measured_frame = self.performance.as_ref().map(|_| std::time::Instant::now());
         self.update_window_title(ui.ctx());
+        if ui.input(|input| input.viewport().close_requested()) {
+            self.close_comparison();
+        }
         self.handle_close_request(ui.ctx());
         if self.projects.is_empty() {
             return;
         }
         self.poll_background(ui.ctx());
+        if self.show_comparison(ui) {
+            return;
+        }
+        self.take_timeline_step(ui.ctx());
         if self.interchange_dialog.is_none() && !self.import_report_open {
             self.keyboard_shortcuts(ui.ctx());
             self.import_dropped_files(ui.ctx());
@@ -4535,6 +4584,7 @@ impl eframe::App for KinewrightApp {
             self.app_top_bar(ui);
             self.panel_layout(ui);
         }
+        self.comparison_cache.finish_frame();
         self.show_export_dialog(ui.ctx());
         self.show_record_dialog(ui.ctx());
         self.show_settings_dialog(ui.ctx());
@@ -4560,6 +4610,9 @@ impl eframe::App for KinewrightApp {
             std::process::exit(code);
         }
         self.finish_manual_frame(ui.ctx());
+        if self.step_wanted() {
+            ui.ctx().request_repaint();
+        }
         self.finalize_preview(ui.ctx());
         let picture_present = self.program_picture().is_some();
         if let (Some(probe), Some(began)) = (&mut self.performance, measured_frame)
@@ -4833,15 +4886,23 @@ const fn is_clip_audio_operation(operation: &Operation) -> bool {
 /// limiter, removing one, retuning a compressor's lookahead — cannot be
 /// retargeted into a running processor and takes the stop-and-re-cue path even
 /// though every one of its operations is eligible.
+///
+/// `old` and `new` are the timeline the engine is playing. An edit to another
+/// one, such as a shot inside it, can change more than the mix it names, so it
+/// re-cues.
 pub(crate) fn live_audio_change(
     journal_command: Option<&JournalCommand>,
     old: &Document,
     new: &Document,
 ) -> LiveAudioChange {
-    fn classify(operations: &[Operation]) -> LiveAudioChange {
+    fn classify(operations: &[Operation], playing: CompositeId) -> LiveAudioChange {
         let mut mix = false;
         let mut clip_shaping = false;
         for operation in operations {
+            if operation.timeline(MAIN_TIMELINE) != playing {
+                return LiveAudioChange::None;
+            }
+            let operation = operation.edit();
             if is_audio_mix_operation(operation) {
                 mix = true;
             } else if is_clip_audio_operation(operation) {
@@ -4858,12 +4919,13 @@ pub(crate) fn live_audio_change(
         }
     }
 
+    let playing = new.timeline_id();
     let eligible = match journal_command {
-        Some(JournalCommand::Do(operation)) => classify(std::slice::from_ref(operation)),
+        Some(JournalCommand::Do(operation)) => classify(std::slice::from_ref(operation), playing),
         Some(
             JournalCommand::DoBatch(operations)
             | JournalCommand::DoBatchCoalesced { operations, .. },
-        ) => classify(operations),
+        ) => classify(operations, playing),
         Some(JournalCommand::Undo | JournalCommand::Redo) | None => LiveAudioChange::None,
     };
     if old.audio_mix.lookahead_milliseconds() == new.audio_mix.lookahead_milliseconds() {
@@ -4934,6 +4996,19 @@ pub(crate) fn operation_variant_name(operation: &Operation) -> String {
 #[allow(clippy::too_many_lines)]
 pub(crate) fn operation_status(operation: &Operation) -> String {
     match operation {
+        Operation::AddComposite { name, .. } => format!("Added composite shot {name}"),
+        Operation::RenameComposite { name, .. } => format!("Renamed composite shot to {name}"),
+        Operation::RemoveComposite { composite } => format!("Removed composite shot {composite}"),
+        Operation::AddCompositeClip {
+            track, composite, ..
+        } => format!("Placed composite shot {composite} on track {track}"),
+        Operation::MakeComposite { name, clips, .. } => format!(
+            "Put {} clip{} in composite shot {name}",
+            clips.len(),
+            plural_s(clips.len())
+        ),
+        Operation::BreakComposite { .. } => "Broke a composite shot apart".to_owned(),
+        Operation::InComposite { operation, .. } => operation_status(operation),
         Operation::AddAsset { asset } => format!("Imported {}", asset.name),
         Operation::RelinkAsset {
             asset, candidate, ..
@@ -5020,6 +5095,10 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
         } => format!("Added freeze frame {source_frame} from asset {asset}"),
         Operation::SplitClip { clip, at } => format!("Split clip {clip} at frame {at}"),
         Operation::TrimClip { clip, .. } => format!("Trimmed clip {clip}"),
+        Operation::OverwriteMove { moves } => match moves.as_slice() {
+            [one] => format!("Moved clip {} to frame {}", one.clip, one.to),
+            _ => format!("Moved {} clips", moves.len()),
+        },
         Operation::MoveClip { clip, to, .. } => format!("Moved clip {clip} to frame {to}"),
         Operation::ThreePointEdit { mode, asset, .. } => {
             format!("Applied {mode:?} three-point edit from asset {asset}")
@@ -5372,6 +5451,8 @@ pub(crate) fn tracks_feeding_chain(document: &Document, chain: AudioChain) -> Ve
 struct NoiseProfileResponse {
     generation: u64,
     session: u64,
+    /// The timeline whose chain was measured. Every timeline has a master.
+    timeline: CompositeId,
     chain: AudioChain,
     effect: EffectId,
     result: Result<[i32; NOISE_PROFILE_BAND_COUNT], String>,
@@ -5497,6 +5578,7 @@ impl NoiseLearnState {
         } = job;
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
+        let timeline = document.timeline_id();
         let response_tx = self.response_tx.clone();
         let spawn_result = if self.spawn_is_refused() {
             Err(std::io::Error::other(LEARN_WORKER_UNAVAILABLE))
@@ -5514,6 +5596,7 @@ impl NoiseLearnState {
                     let _ = response_tx.send(NoiseProfileResponse {
                         generation,
                         session,
+                        timeline,
                         chain,
                         effect,
                         result,
@@ -5525,6 +5608,7 @@ impl NoiseLearnState {
             let _ = self.response_tx.send(NoiseProfileResponse {
                 generation,
                 session,
+                timeline,
                 chain,
                 effect,
                 result: Err(LEARN_WORKER_UNAVAILABLE.to_owned()),
@@ -5610,7 +5694,7 @@ impl KinewrightApp {
     /// on the way; the project-frame gate below is the one that decides.
     pub(crate) fn noise_learn_range(&self, chain: AudioChain) -> NoiseLearnRange {
         let session = self.focused();
-        let document = &session.document;
+        let document = session.view();
         let tracks = tracks_feeding_chain(document, chain);
         if tracks.is_empty() {
             return NoiseLearnRange::NoSilence;
@@ -5683,7 +5767,7 @@ impl KinewrightApp {
             chain,
             effect,
             analysis: Arc::clone(&self.focused().analysis()),
-            document: Arc::clone(&session.document),
+            document: Arc::clone(session.view()),
             request: MixNoiseProfileRequest {
                 range: Some(start..end),
                 point: match chain {
@@ -5700,6 +5784,7 @@ impl KinewrightApp {
     fn apply_noise_profile(
         &mut self,
         session: u64,
+        timeline: CompositeId,
         chain: AudioChain,
         effect: EffectId,
         bands: [i32; NOISE_PROFILE_BAND_COUNT],
@@ -5707,8 +5792,10 @@ impl KinewrightApp {
         if self.focused().id != session {
             return;
         }
-        let document = Arc::clone(&self.focused().document);
-        let Some(operation) = noise_profile_operation(&document, chain, effect, &bands) else {
+        let document = self.focused().timeline_view(timeline);
+        let Some(operation) =
+            document.and_then(|document| noise_profile_operation(&document, chain, effect, &bands))
+        else {
             // Appendix B row 30.
             self.note_label(
                 LabelIncident::Mixer,
@@ -5722,7 +5809,8 @@ impl KinewrightApp {
             AudioChain::Bus(id) => crate::mixer_ui::MixerSelection::Bus(id).coalesce_key(),
             AudioChain::Master => crate::mixer_ui::MixerSelection::Master.coalesce_key(),
         };
-        self.send_operations_coalesced(vec![operation], format!("{key}#{gesture}"));
+        // The person may have stepped to another timeline while it measured.
+        self.send_operations_to(timeline, vec![operation], Some(format!("{key}#{gesture}")));
         "Learned the noise floor".clone_into(&mut self.status);
     }
 
@@ -5732,6 +5820,7 @@ impl KinewrightApp {
             match response.result {
                 Ok(bands) => self.apply_noise_profile(
                     response.session,
+                    response.timeline,
                     response.chain,
                     response.effect,
                     bands,
@@ -6581,6 +6670,7 @@ mod tests {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: super::TimeCode::ZERO,
                     audio_fade_out_frames: super::TimeCode::ZERO,
@@ -7263,6 +7353,8 @@ pub(crate) mod in1_tests {
             media_workers: Vec::new(),
             cache_inventory_generation: 0,
             branch_review_generation: 0,
+            comparison: None,
+            comparison_cache: crate::comparison::Cache::default(),
             media_cache_clear_pending: None,
             media_cache_clear_result: None,
             texture: None,
@@ -7324,6 +7416,7 @@ pub(crate) mod in1_tests {
             recording_imports: BTreeMap::new(),
             record_dialog: crate::recording::RecordDialog::default(),
             edit_gesture: 0,
+            drawn_timeline: (0, MAIN_TIMELINE),
             look_ab_hold: None,
             look_ab_hold_seen: false,
             performance: None,
@@ -7706,8 +7799,9 @@ pub(crate) mod in1_tests {
         for event in events {
             app.note_core_event_for_router(project_index, &event);
             if let Event::DocumentChanged { doc, revision, .. } = event {
-                app.projects[project_index].document = doc;
+                app.projects[project_index].adopt_document(doc);
                 app.projects[project_index].revision = revision;
+                app.settle_made_shot(project_index);
             }
         }
     }
@@ -7719,7 +7813,7 @@ pub(crate) mod in1_tests {
     /// arriving mid-test would open an incident the test did not ask for. The
     /// sender is leaked deliberately — dropping it would disconnect the
     /// receiver and `try_recv` would stop being a no-op.
-    fn in1_silence_media_events(app: &mut KinewrightApp) {
+    pub(crate) fn in1_silence_media_events(app: &mut KinewrightApp) {
         let (quiet_tx, quiet_rx) = crossbeam_channel::unbounded::<MediaEvent>();
         std::mem::forget(quiet_tx);
         app.media_events = quiet_rx;
@@ -8043,6 +8137,7 @@ pub(crate) mod in1_tests {
         let (_fixture, mut app) = in1b_app();
         let asset = app.focused().document.media_pool[0].clone();
         app.pending_source_edit = Some(crate::media_workflow::PendingSourceEdit {
+            timeline: MAIN_TIMELINE,
             session_id: app.focused().id,
             request_id: 1,
             asset_id: asset.id,
@@ -12581,6 +12676,8 @@ mod in2b_tests {
             media_workers: Vec::new(),
             cache_inventory_generation: 0,
             branch_review_generation: 0,
+            comparison: None,
+            comparison_cache: crate::comparison::Cache::default(),
             media_cache_clear_pending: None,
             media_cache_clear_result: None,
             texture: None,
@@ -12642,6 +12739,7 @@ mod in2b_tests {
             recording_imports: BTreeMap::new(),
             record_dialog: crate::recording::RecordDialog::default(),
             edit_gesture: 0,
+            drawn_timeline: (0, MAIN_TIMELINE),
             look_ab_hold: None,
             look_ab_hold_seen: false,
             performance: None,
@@ -17070,7 +17168,7 @@ mod in2b_tests {
     #[test]
     fn motion_plan_dialog_drops_with_a_closed_session() {
         let (_fixture, mut app) = crate::app::in1_tests::in1b_app();
-        app.motion_plan_dialog = Some(MotionPlanDialog::open(ClipId(1), u64::MAX));
+        app.motion_plan_dialog = Some(MotionPlanDialog::open(ClipId(1), u64::MAX, MAIN_TIMELINE));
         let ctx = egui::Context::default();
         app.show_motion_plan_dialog(&ctx);
         assert!(app.motion_plan_dialog.is_none());

@@ -12,6 +12,49 @@ use super::{
 };
 use base64::Engine as _;
 
+/// Reuse the admitted media and LUT namespace. Only the temporary timeline
+/// changes, so certified readers never have to open a locator.
+pub(super) fn source_document(
+    document: &Document,
+    asset: &kinewright_core::MediaAsset,
+    source_range: std::ops::Range<TimeCode>,
+    duration: TimeCode,
+) -> Arc<Document> {
+    Arc::new(Document {
+        tracks: vec![Track {
+            id: TrackId(1),
+            kind: TrackKind::Video,
+            name: None,
+            sync_lock: true,
+            clips: vec![Clip {
+                enabled: true,
+                enabled_curve: None,
+                id: ClipId(1),
+                asset: asset.id,
+                source_range,
+                content: ClipContent::Media,
+                timeline_start: TimeCode::ZERO,
+                effects: Vec::new(),
+                transition_in: None,
+                link: None,
+                picture_only: false,
+                audio_gain_tenth_db: 0,
+                audio_fade_in_frames: TimeCode::ZERO,
+                audio_fade_out_frames: TimeCode::ZERO,
+                speed_percent: 100,
+                audio_gain_curve: None,
+                blend_mode: kinewright_core::BlendMode::Normal,
+            }],
+        }],
+        media_pool: document.media_pool.clone(),
+        lut_assets: document.lut_assets.clone(),
+        fps: asset.fps,
+        resolution: asset.resolution.unwrap_or((1_920, 1_080)),
+        duration,
+        ..Document::default()
+    })
+}
+
 impl KinewrightMcp {
     pub(super) fn timeline_storyboard(
         &self,
@@ -297,37 +340,7 @@ impl KinewrightMcp {
             Ok(duration) => duration,
             Err(error) => return Ok(error_text(error.to_string())),
         };
-        let temporary = Arc::new(Document {
-            tracks: vec![Track {
-                id: TrackId(1),
-                kind: TrackKind::Video,
-                name: None,
-                sync_lock: true,
-                clips: vec![Clip {
-                    enabled: true,
-                    enabled_curve: None,
-                    id: ClipId(1),
-                    asset: asset.id,
-                    source_range,
-                    content: ClipContent::Media,
-                    timeline_start: TimeCode::ZERO,
-                    effects: Vec::new(),
-                    transition_in: None,
-                    link: None,
-                    audio_gain_tenth_db: 0,
-                    audio_fade_in_frames: TimeCode::ZERO,
-                    audio_fade_out_frames: TimeCode::ZERO,
-                    speed_percent: 100,
-                    audio_gain_curve: None,
-                    blend_mode: kinewright_core::BlendMode::Normal,
-                }],
-            }],
-            media_pool: vec![asset.clone()],
-            fps: asset.fps,
-            resolution: asset.resolution.unwrap_or((1_920, 1_080)),
-            duration,
-            ..Document::default()
-        });
+        let temporary = source_document(&document, &asset, source_range, duration);
 
         let frames = storyboard_sample_frames(&(TimeCode::ZERO..duration), frame_count);
         let mut images = Vec::with_capacity(frames.len());
@@ -912,6 +925,7 @@ impl KinewrightMcp {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,

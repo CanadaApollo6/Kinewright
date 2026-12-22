@@ -8,6 +8,14 @@ inspiration only is taken from an agent-first motion suite (Tesseract):
 no copied material; every semantic is grounded in Premiere/After Effects
 conventions and our own design.
 
+> **Order and boundary changed 2026-12-21 (Riel).** The
+> [roadmap](ROADMAP-AND-WORKFLOWS.md#near-term-sequence) now decides both. MO3 (compound
+> clips, called "composite shots" there) came first and is built, MO6 is split so behaviors and presets
+> come before templates, and there is no separate After Effects programme: where this
+> document defers something to it, look in the roadmap instead. The designs in §3 to §7
+> still stand, except that compound clips were built without the resolver refactor in §4.
+> [MO3](MO3-COMPOSITE-SHOTS.md) says how.
+
 Conventions: prose cites symbols (`Type`/`fn`/`const`/module names), never
 `file:line`. Exhaustive inventories (descriptor tables, error variants, registry
 counts) belong in compile-forced tests, not here. Numbers below are measured on

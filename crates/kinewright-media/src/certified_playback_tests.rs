@@ -491,3 +491,28 @@ fn s3_public_source_admission_checks_the_complete_digest() {
     );
     assert!(result.is_err(), "C2_PUBLIC_SOURCE_FULL_DIGEST");
 }
+
+#[test]
+fn range_review_requires_the_admitted_namespace_and_never_reopens_the_locator() {
+    use kinewright_core::{AgentCancel, Analysis, MediaError, ReviewFormat};
+
+    let (root, path, certified) = media_fixture("red");
+    let inputs = thumbnail_inputs(&path, &root.path("missing.avi"), certified);
+    let engine = thumbnail_engine(&root);
+    let origin = engine.certified_media(Arc::clone(&inputs));
+    let mut edited = inputs.document.as_ref().clone();
+    edited.tracks[0].clips[0].timeline_start = TimeCode(2);
+    edited.duration.0 += 2;
+    let range = TimeCode(3)..TimeCode(8);
+    let cancel = AgentCancel::default();
+    cancel.cancel();
+    let render = || origin.review_range(Arc::new(edited.clone()), range.clone(), ReviewFormat::Mp4);
+    assert!(matches!(cancel.scope(render), Err(MediaError::Cancelled)));
+    let preview = render().unwrap();
+    assert_eq!(preview.sample_frames, 48_000);
+    assert_eq!(preview.resolution, Some((320, 240)));
+    assert_eq!(&preview.bytes[4..8], b"ftyp");
+    edited.media_pool[0].path = path;
+    let refused = origin.review_range(Arc::new(edited), range, ReviewFormat::FramesAndAudio);
+    assert!(matches!(refused, Err(MediaError::MediaAdmissionRequired)));
+}

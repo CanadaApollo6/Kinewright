@@ -839,11 +839,7 @@ impl OwnerSnapshot {
                     for entry in ledger.for_command_mut(command.id, command.payload_digest) {
                         if entry.key != command.id
                             || entry.payload_digest != command.payload_digest
-                            || !super::ledger::targets_removed(
-                                &entry.approval,
-                                &command.operations,
-                                |id| effects.iter().any(|effect| effect.deleted.contains(&id)),
-                            )
+                            || !super::ledger::targets_removed(&entry.approval, &effects.iter())
                             || (is_redo && entry.fate != Fate::Undone)
                             || (!is_redo && !matches!(entry.fate, Fate::Applied | Fate::Redone))
                         {

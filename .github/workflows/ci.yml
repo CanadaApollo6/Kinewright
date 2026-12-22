@@ -30,7 +30,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  # Builds the project's minimal FFmpeg profiles from verified source once per OS and
+  # Builds the project's minimal FFmpeg profiles from verified source once and
   # publishes their fingerprints; every job that needs FFmpeg restores them by key.
   minimal-ffmpeg:
     uses: ./.github/workflows/ffmpeg.yml
@@ -99,7 +99,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025]
+        os: [ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -110,10 +110,10 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ${{ runner.os == 'Linux' && 'linux' || 'windows' }}
+          shared-key: linux
           # CI-T4: only main saves the large Rust build cache; branches restore it.
           # Two branches saving ~3.4 GB each exceeded the 10 GB repository limit and
-          # evicted the FFmpeg binaries that the Windows test shards restore.
+          # evicted the FFmpeg binaries that the test shards restore.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-python@v5
         with:
@@ -121,7 +121,7 @@ jobs:
       - uses: ./.github/actions/ci-native
         timeout-minutes: 8
         with:
-          ffmpeg-key: ${{ runner.os == 'Linux' && needs.minimal-ffmpeg.outputs.linux-key || needs.minimal-ffmpeg.outputs.windows-key }}
+          ffmpeg-key: ${{ needs.minimal-ffmpeg.outputs.linux-key }}
       - name: Linux shipping builds
         if: runner.os == 'Linux'
         shell: bash
@@ -130,7 +130,7 @@ jobs:
           set -euo pipefail
           cargo build -p kinewright-agent --no-default-features --lib
           cargo build -p kinewright-app --no-default-features --bin kinewright-app
-          cargo build -p kinewright-agent --no-default-features --bin kinewright
+          cargo build -p kinewright-agent --no-default-features --bin kinewright --bin kinewright-job-guardian
           cargo build -p kinewright-media-helper -p kinewright-media-supervisor --bins
       - name: Check Linux bundle executable requirements
         if: runner.os == 'Linux'
@@ -139,7 +139,7 @@ jobs:
           ./scripts/package-linux.sh --check-binaries --target-dir target/debug
           stage="$(mktemp -d "$RUNNER_TEMP/linux-bundle-check.XXXXXX")"
           trap 'rm -rf -- "$stage"' EXIT
-          binaries=(kinewright-app kinewright-media-helper kinewright-media-supervisor)
+          binaries=(kinewright-app kinewright kinewright-job-guardian kinewright-media-helper kinewright-media-supervisor)
           for binary in "${binaries[@]}"; do
             ln -s "$PWD/target/debug/$binary" "$stage/$binary"
           done
@@ -160,24 +160,6 @@ jobs:
           # Check job-sys independently of the supervisor's feature resolution.
           cargo check -p kinewright-job-sys --all-targets || exit 1
           cargo clippy --workspace --all-targets -- -D warnings || exit 1
-      - if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          PYTHONUTF8: '1'
-        run: |
-          $ErrorActionPreference = 'Stop'
-          & .\scripts\setup-ffmpeg.ps1
-          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg setup failed' }
-          python scripts/pf1/test_validate.py
-          if ($LASTEXITCODE -ne 0) { throw 'PF1 pins witnesses failed' }
-          cargo build -p kinewright-agent --no-default-features --lib
-          if ($LASTEXITCODE -ne 0) { throw 'shipping library build failed' }
-          cargo build -p kinewright-app --no-default-features --bin kinewright-app
-          if ($LASTEXITCODE -ne 0) { throw 'shipping app build failed' }
-          cargo build -p kinewright-agent --no-default-features --bin kinewright
-          if ($LASTEXITCODE -ne 0) { throw 'shipping host build failed' }
-          cargo clippy --workspace --all-targets -- -D warnings
-          if ($LASTEXITCODE -ne 0) { throw 'clippy failed' }
 
   linux:
     name: Linux fast
@@ -188,15 +170,6 @@ jobs:
       ffmpeg-key: ${{ needs.minimal-ffmpeg.outputs.linux-key }}
       tier: fast
       shards: '[0,1,2,3,4,5,6,7,8,9,10,11]'
-  windows:
-    name: Windows fast
-    needs: minimal-ffmpeg
-    uses: ./.github/workflows/ci-tests.yml
-    with:
-      os: windows-2025
-      ffmpeg-key: ${{ needs.minimal-ffmpeg.outputs.windows-key }}
-      tier: fast
-      shards: '[0,1,2,3,4,5,6,7]'
   linux-slow:
     name: Linux slow
     if: >-
@@ -211,20 +184,6 @@ jobs:
       ffmpeg-key: ${{ needs.minimal-ffmpeg.outputs.linux-key }}
       tier: slow
       shards: '[0,1,2,3,4,5,6,7]'
-  windows-slow:
-    name: Windows slow
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' &&
-       (github.ref == 'refs/heads/main' ||
-        contains(github.event.head_commit.message, '[slow-tier]')))
-    needs: minimal-ffmpeg
-    uses: ./.github/workflows/ci-tests.yml
-    with:
-      os: windows-2025
-      ffmpeg-key: ${{ needs.minimal-ffmpeg.outputs.windows-key }}
-      tier: slow
-      shards: '[0,1,2,3,4,5,6,7]'
 
   recognition-slow:
     name: ${{ matrix.os }} real EN recognition
@@ -236,7 +195,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025]
+        os: [ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -249,7 +208,7 @@ jobs:
           shared-key: recognition-${{ runner.os }}
           # CI-T4: only main saves the large Rust build cache; branches restore it.
           # Two branches saving ~3.4 GB each exceeded the 10 GB repository limit and
-          # evicted the FFmpeg binaries that the Windows test shards restore.
+          # evicted the FFmpeg binaries that the test shards restore.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-python@v5
         with:
@@ -257,7 +216,7 @@ jobs:
       - uses: ./.github/actions/ci-native
         timeout-minutes: 8
         with:
-          ffmpeg-key: ${{ runner.os == 'Linux' && needs.minimal-ffmpeg.outputs.linux-key || needs.minimal-ffmpeg.outputs.windows-key }}
+          ffmpeg-key: ${{ needs.minimal-ffmpeg.outputs.linux-key }}
       - name: Read EN model pin from the application spec (Linux)
         if: runner.os == 'Linux'
         id: model-linux
@@ -268,25 +227,10 @@ jobs:
           cargo build -p kinewright-media --features test-util --bin nemo-load-probe
           echo "sha=$(target/debug/nemo-load-probe model-key)" >> "$GITHUB_OUTPUT"
           echo "cohere_sha=$(target/debug/nemo-load-probe cohere-nano-model-key)" >> "$GITHUB_OUTPUT"
-      - name: Read EN model pin from the application spec (Windows)
-        if: runner.os == 'Windows'
-        id: model-windows
-        shell: pwsh
-        run: |
-          & .\scripts\setup-ffmpeg.ps1
-          if ($LASTEXITCODE -ne 0) { throw 'Native setup failed' }
-          cargo build -p kinewright-media --features test-util --bin nemo-load-probe
-          if ($LASTEXITCODE -ne 0) { throw 'Model installer build failed' }
-          $sha = & .\target\debug\nemo-load-probe.exe model-key
-          if ($LASTEXITCODE -ne 0) { throw 'Model pin failed' }
-          $cohereSha = & .\target\debug\nemo-load-probe.exe cohere-nano-model-key
-          if ($LASTEXITCODE -ne 0) { throw 'Cohere model pin failed' }
-          "sha=$sha" >> $env:GITHUB_OUTPUT
-          "cohere_sha=$cohereSha" >> $env:GITHUB_OUTPUT
       - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ runner.temp }}/asr-models
-          key: asr-en-${{ runner.os }}-${{ steps.model-linux.outputs.sha || steps.model-windows.outputs.sha }}-${{ steps.model-linux.outputs.cohere_sha || steps.model-windows.outputs.cohere_sha }}
+          key: asr-en-${{ runner.os }}-${{ steps.model-linux.outputs.sha }}-${{ steps.model-linux.outputs.cohere_sha }}
       - uses: ./.github/actions/ci-user-session
         if: runner.os == 'Linux'
       - name: Verify or download EN and recognise the committed AMI clip (Linux)
@@ -305,27 +249,11 @@ jobs:
           nice -n 19 python3 -I -c 'from pathlib import Path; assert "test result: ok. 2 passed; 0 failed; 0 ignored;" in Path("recognition.log").read_text()'
           session cargo test -p kinewright-media --lib recognizer::real::cohere_real_nano_ -- --ignored --nocapture --test-threads=1 | tee cohere-recognition.log
           nice -n 19 python3 -I -c 'from pathlib import Path; assert "test result: ok. 2 passed; 0 failed; 0 ignored;" in Path("cohere-recognition.log").read_text()'
-      - name: Verify or download EN and recognise the committed AMI clip (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          & .\scripts\setup-ffmpeg.ps1
-          if ($LASTEXITCODE -ne 0) { throw 'Native setup failed' }
-          $env:KINEWRIGHT_ASR_MODEL_DIR = & .\target\debug\nemo-load-probe.exe provision (Join-Path $env:RUNNER_TEMP 'asr-models')
-          if ($LASTEXITCODE -ne 0) { throw 'Model installation failed' }
-          $env:KINEWRIGHT_COHERE_NANO_MODEL_DIR = & .\target\debug\nemo-load-probe.exe provision-cohere-nano (Join-Path $env:RUNNER_TEMP 'asr-models')
-          if ($LASTEXITCODE -ne 0) { throw 'Cohere Nano installation failed' }
-          cargo test -p kinewright-media --lib recognizer::real::dq1_real_ami_short_ -- --ignored --nocapture --test-threads=1 | Tee-Object recognition.log
-          if ($LASTEXITCODE -ne 0) { throw 'Real EN recognition failed' }
-          if ((Get-Content recognition.log -Raw) -notmatch 'test result: ok\. 2 passed; 0 failed; 0 ignored;') { throw 'Expected exactly two real recognition tests' }
-          cargo test -p kinewright-media --lib recognizer::real::cohere_real_nano_ -- --ignored --nocapture --test-threads=1 | Tee-Object cohere-recognition.log
-          if ($LASTEXITCODE -ne 0) { throw 'Real Cohere Nano recognition failed' }
-          if ((Get-Content cohere-recognition.log -Raw) -notmatch 'test result: ok\. 2 passed; 0 failed; 0 ignored;') { throw 'Expected exactly two real Cohere Nano tests' }
 
   result:
     name: CI result
     if: always()
-    needs: [minimal-ffmpeg, pf1-wrapper, lint, checks, linux, windows, linux-slow, windows-slow, recognition-slow]
+    needs: [minimal-ffmpeg, pf1-wrapper, lint, checks, linux, linux-slow, recognition-slow]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:

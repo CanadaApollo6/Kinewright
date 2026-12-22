@@ -708,7 +708,8 @@ fn s5_review_uncertain_publication_never_rides_on_a_later_save() {
 /// A sweep never deletes an entry it did not create; it refuses instead.
 #[test]
 fn s5_review_sweep_refuses_an_unexpected_stage_entry() {
-    let temp = kinewright_media::test_support::TempDirectory::new("review-sweep-foreign");
+    use kinewright_media::test_support::{TempDirectory, workspace_target_dir};
+    let temp = TempDirectory::new_in(&workspace_target_dir(), "review-sweep-foreign");
     let (_core, bundle, _) = saved_bundle(&temp);
     let stage = ReviewStage {
         id: SessionId::fresh().unwrap(),

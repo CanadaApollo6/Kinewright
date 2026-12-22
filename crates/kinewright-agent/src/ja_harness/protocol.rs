@@ -443,7 +443,7 @@ pub fn validate_local_control_operations(
 ) -> Result<(), String> {
     if operations.iter().any(|op| {
         matches!(
-            op,
+            op.edit(),
             kinewright_core::Operation::AddAsset { .. }
                 | kinewright_core::Operation::RelinkAsset { .. }
                 | kinewright_core::Operation::AddLutAsset { .. }

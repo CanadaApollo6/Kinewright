@@ -477,8 +477,8 @@ fn lut_preflight(
     lut_project_path: &RwLock<Option<PathBuf>>,
 ) -> Result<ExportLutPreflightReport, ExportQueueError> {
     let needs_store = document
-        .tracks
-        .iter()
+        .reachable_tracks()
+        .into_iter()
         .flat_map(|track| &track.clips)
         .flat_map(|clip| &clip.effects)
         .any(lut_node_may_be_active);
@@ -2399,6 +2399,7 @@ mod tests {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -2440,6 +2441,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,

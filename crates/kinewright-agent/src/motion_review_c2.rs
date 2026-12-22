@@ -12,6 +12,8 @@ fn doc(duration: i64, effects: Vec<Effect>) -> Document {
     Document {
         investigator: None,
         imported_from: Vec::new(),
+        composites: Vec::new(),
+        opened: None,
         catalog: MediaCatalog::default(),
         audio_mix: AudioMix::default(),
         tracks: vec![Track {
@@ -30,6 +32,7 @@ fn doc(duration: i64, effects: Vec<Effect>) -> Document {
                 effects,
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,

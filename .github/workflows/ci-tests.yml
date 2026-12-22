@@ -36,10 +36,10 @@ jobs:
           toolchain: '1.99.1'
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ${{ runner.os == 'Linux' && 'linux' || 'windows' }}${{ inputs.tier == 'slow' && '-slow' || '' }}
+          shared-key: linux${{ inputs.tier == 'slow' && '-slow' || '' }}
           # CI-T4: only main saves the large Rust build cache; branches restore it.
           # Two branches saving ~3.4 GB each exceeded the 10 GB repository limit and
-          # evicted the FFmpeg binaries that the Windows test shards restore.
+          # evicted the FFmpeg binaries that the test shards restore.
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - uses: actions/setup-python@v5
@@ -67,16 +67,6 @@ jobs:
           session() { systemd-run --user --scope --quiet --collect -- "$@"; }
           session cat /proc/self/cgroup | sed 's/^/test cgroup: /'
           session python scripts/ci_archive.py build --tier "$TIER" --count "$SHARD_COUNT"
-      - if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          TIER: ${{ inputs.tier }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          & .\scripts\setup-ffmpeg.ps1 -SkipBuildCachePrune
-          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg setup failed' }
-          python scripts/ci_archive.py build --tier $env:TIER --count $env:SHARD_COUNT
-          if ($LASTEXITCODE -ne 0) { throw 'archive or doctests failed' }
       - name: Describe test matrix and deadlines
         id: matrix
         shell: bash
@@ -271,18 +261,6 @@ jobs:
           sudo aa-status 2>/dev/null | grep -iE 'kinewright|profiles are|processes' || true
           cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns || true
           journalctl --user --no-pager -o short-monotonic -n 60 -u 'kinewright-media-*' 2>/dev/null || true
-      - if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          SHARD: ${{ matrix.shard }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          & .\scripts\setup-ffmpeg.ps1
-          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg setup failed' }
-          python scripts/ci_archive.py extract --index $env:SHARD
-          if ($LASTEXITCODE -ne 0) { throw 'archive extraction failed' }
-          python scripts/ci_shards.py run --plan ci-artifacts/ci-plan.json --index $env:SHARD
-          if ($LASTEXITCODE -ne 0) { throw 'test shard failed' }
       - name: Check that tests left the runner recovery folder empty
         if: ${{ !cancelled() }}
         shell: bash
@@ -312,8 +290,11 @@ jobs:
               raise SystemExit(f"Tests wrote to {directory}: {', '.join(names)}")
           PYTHON
       - name: Save successfully prepared display input
+        # Main only, like the Rust caches above: each ref saved its own ~1 GB copy and
+        # pushed the repository past its 10 GB cache limit.
         if: >-
-          !cancelled() && steps.requirements.outputs.display_workload != '' &&
+          !cancelled() && github.ref == 'refs/heads/main' &&
+          steps.requirements.outputs.display_workload != '' &&
           steps.display-cache.outputs.cache-hit != 'true' && hashFiles('ci-fixtures/**/ci-ready.json') != ''
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:

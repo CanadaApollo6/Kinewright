@@ -1213,7 +1213,7 @@ impl KinewrightApp {
         if !self.color_qc.open {
             return;
         }
-        let session_id = self.focused().id;
+        let session_id = self.focused().screen_id();
         let revision = self.focused().revision.0;
         let frame = self.focused().position;
         let mut open = self.color_qc.open;
@@ -1306,7 +1306,7 @@ impl KinewrightApp {
             per_node: self.color_qc.per_node(),
             depth: self.color_qc.depth(),
         };
-        let document = Arc::clone(&self.focused().document);
+        let document = Arc::clone(self.focused().view());
         let mut checks = vec![ColorQcCheck::Range, ColorQcCheck::Gamut, ColorQcCheck::Tags];
         if roi.is_some() || matte.is_some() {
             checks.push(ColorQcCheck::Skin);

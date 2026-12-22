@@ -36,8 +36,9 @@ not link requirements.
 Core apply remains per-operation and does **not** make `MoveClip`, `TrimClip`,
 or delete operations cascade. Link-follow enforcement belongs to the callers:
 
-- Timeline move, trim, normal delete, and ripple delete expand the selected
-  link group into one atomic `DoBatch`.
+- Timeline drags collect the selected clips and their linked members into
+  one `OverwriteMove`. Trim, normal delete, and ripple delete expand the
+  selected link group into one atomic `DoBatch`.
 - The agent system prompt requires the same expansion in one edit plan.
 - A link id with one remaining member is valid metadata; core does not add
   hidden cascading behavior when another member is edited directly.
@@ -45,7 +46,23 @@ or delete operations cascade. Link-follow enforcement belongs to the callers:
 Adding an `AudioVideo` asset to the timeline now creates matching video and
 audio clips and links them. The first existing video and audio tracks are used.
 If no audio track exists, `AddTrack` creates one in the same batch before both
-clips are placed.
+clips are placed. Linking picture and sound from the same asset marks the
+video clip `picture_only`. Removing or unlinking its partner keeps the picture
+silent. Linking picture to a different recording leaves its own audio intact.
+
+## Overwrite on drop
+
+Preview and release use the same operation. Only the final destinations
+replace material. Kinewright keeps the gaps between selected clips, trims
+partly covered clips, and removes fully covered clips on the destination
+tracks. A surviving head keeps its incoming transition up to its new length.
+Matching picture and sound pieces stay linked on each side of a cut. Cutting
+only the picture leaves the continuous sound alone.
+
+The editor updates the project duration and mix automation once the whole
+selection has landed. An invalid cut leaves the timeline unchanged. A single
+undo restores the entire drop, including everything it replaced. The agent's
+`move_clip` still rejects overlaps.
 
 ## Markers
 
@@ -62,9 +79,9 @@ guidance prefers markers over edits when the user asks for footage review.
 ## Snapping and renderings
 
 Move, trim, marker, and playhead drags snap within an 8-screen-point tolerance.
-Targets are visible ruler ticks, the playhead, markers, and clip edges from all
-tracks. Alt bypasses snapping during a drag. The existing accent guide and
-diamond remain the only snap indicator.
+Targets are the playhead, markers, and clip edges from all tracks. Ruler
+ticks are visual guides only. Alt bypasses snapping during a drag. The accent
+guide and diamond show where the edit will land.
 
 `get_timeline_state` reports marker and link-group counts, compact link member
 lists, and marker position, token index, and label lines.
