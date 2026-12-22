@@ -41,6 +41,43 @@ ability to receive that performance as separate questions. The
 and [mix comparisons](../crates/kinewright-media/src/mo3_sound_fixtures.rs)
 cover the underlying behavior in the workspace suite.
 
+## Trim on the timeline
+
+Pick a tool at the left of the timeline toolbar or press its shortcut.
+Watch the clip edges and frame count while you drag. Release to apply
+the edit in one undo step, or press **Esc** to cancel.
+
+| Tool | Gesture | What changes |
+| --- | --- | --- |
+| **N** Roll | Drag either edge where two clips meet. | The cut moves. One clip gets longer and the other gets shorter. |
+| **Y** Slip | Drag a clip right for earlier source frames or left for later ones. | The source In and Out change. The clip stays in its slot. |
+| **U** Slide | Drag a clip that touches a neighbor on each side. | The clip moves with its source intact. Its neighbors trim to fit. |
+| **V** Select | Drag a clip or one of its edges. | Return to ordinary moves and edge trims. |
+
+For a **J-cut**, press **N**, hold **Shift** and drag the audio cut left
+so the next voice starts before the picture changes. Drag it right for
+an **L-cut** so the outgoing voice carries over the next shot. The clips
+stay linked. Roll either cut again without Shift to move both by the same
+number of frames and keep the offset.
+
+When a picture-only cutaway interrupts an interview, use **U** to slide
+the cutaway without moving the sound. If both interview segments overlap
+their linked, continuous sound, **Y** on either segment slips all three
+clips together. This also works when a J-cut or L-cut shortens the overlap
+at one end. If you cut picture and sound together before adding the
+cutaway, you can slip the dialogue under it independently.
+
+Check the clip count in the Slip readout before releasing. Some transcript
+edits leave several pieces with the same link. To match pieces across
+tracks, Slip and Slide look for an overlap of at least three quarters
+of the shorter piece. For an unmatched piece, they also check whether
+overlapping clips play the same source frames in sync. A single linked
+pair stays together even if offset.
+
+Hold **Alt** to bypass snapping during a roll or slide. If a trim would
+run past the available media or land between source frames at a different
+frame rate, the timeline explains why it cannot apply the edit.
+
 ## Audition a range
 
 Ask the editor to “play the cut into the reaction, try starting the next
@@ -101,6 +138,31 @@ Every picture has an absolute frame label and a `wav_sample` offset from
 the start of its take's WAV. Divide the offset by 48,000 for elapsed seconds.
 At 30000/1001 fps a review starting on frame 1 labels frame 2 with sample
 1,602. The two boundaries fall at samples 1,601 and 3,203.
+
+### Let the next line start under the previous picture
+
+Suppose the picture and sound both cut at frame 24. At 24 fps, a six-frame
+J-cut brings the next voice in a quarter second early. Check that the
+incoming clip has those six frames of source audio before its current In.
+In `get_timeline_state`, find the two adjacent sound clips and their linked
+picture clips. If the sound clips are 3 and 4, send this operation in
+`prepare_edit_plan`.
+
+```json
+{"op": "roll_edit", "left_clip": 3, "right_clip": 4, "to": 18}
+```
+
+Leave the picture clips and links alone. Compare frames 16 through 27 with
+`compare_motion`. Check that the new sound starts at 18 and both pictures
+still cut at 24. Listen for a clipped word on either side. For an L-cut,
+extend the outgoing sound past the picture cut instead. Check that the
+outgoing clip has enough source audio after its Out.
+
+To move the whole edit two frames later, roll the picture to 26 and the
+sound to 20 in the same plan. Each track keeps its own cut and the voice
+still leads by six frames. For a different moment in the same slot, use
+`slip_clip` with `new_source_in` in source frames. To move the slot and
+resize its two neighbors, use `slide_clip` with `to` in timeline frames.
 
 ### Choose the review format
 
@@ -315,8 +377,8 @@ should determine the next development work.
 
 ## What I would prioritize after that
 
-- **Premiere-style cutting.** Fast source selection, separate picture and
-  sound trims, rolling a cut while looping it, and reliable scrubbing on a
+- **Premiere-style cutting.** Fast source selection, rolling a cut while
+  looping it, and reliable scrubbing on a
   long dialogue timeline. Reproduce the [reported talk playback holds](PF1-PLAYBACK-PERFORMANCE.md)
   on the actual machine before trusting a timing comparison.
 - **Resolve-style finishing.** Make matching adjacent shots, isolating a

@@ -572,6 +572,9 @@ fn operation_tool(
         "SetClipGainEnvelope" => ", where the required curve replaces this clip's whole gain envelope in clip-local frames: null is the only clear, and an omitted curve is an error, never a silent clear".to_owned(),
         // MO1 review F6: the copy semantics agents must not guess.
         "CopyClipAttributes" => ", where every copied effect's values, enabled flag, and enable curve are replaced wholesale while its keyframes ride along only when include_keyframes is set; the target clip's own enabled flag and enable curve are never touched".to_owned(),
+        "SlipClip" => ", changing the source In (new_source_in in source frames) without moving the clip on the timeline".to_owned(),
+        "RollEdit" => ", where `to` is the new timeline frame of a shared cut on one track (for a split edit, roll sound before picture for a J-cut or after it for an L-cut)".to_owned(),
+        "SlideClip" => ", where `to` is the new timeline start and both neighbors resize to preserve the outer cuts and the source range of the middle clip".to_owned(),
         // The first sentence is what search shows, so it says what a composite
         // shot is.
         "AddComposite" => ", creating an empty composite shot: a named nested timeline that clips can show, like a compound clip".to_owned(),
@@ -652,7 +655,7 @@ fn operation_tool(
         ),
         "LinkClips" | "UnlinkClips" => {
             description.push_str(
-                " Links are metadata: moving, trimming, or deleting a member requires an atomic plan covering its whole link group.",
+                " Edit linked clips together in one plan unless making a deliberate split edit with roll_edit. Keep the links in either case.",
             );
             if variant == "LinkClips" {
                 description.push_str(
@@ -676,13 +679,13 @@ fn operation_tool(
             " Mark exactly three of source_in, source_out, timeline_in, and timeline_out; the fourth boundary is derived with exact frame-rate mapping. Insert opens time on the target and sync-locked tracks. Overwrite replaces only the selected target-track range.",
         ),
         "SlipClip" => description.push_str(
-            " Preserves the clip's timeline start, duration, speed, effects, and links while changing its source in/out by an equal amount.",
+            " Check the proposed duration before committing, since source boundaries can round differently at mixed frame rates.",
         ),
         "RollEdit" => description.push_str(
-            " The clips must be butt-joined media neighbors. Moving their shared boundary preserves the sequence duration.",
+            " The clips must touch. To roll a linked cut, add the same delta to the cut on each track in one plan.",
         ),
         "SlideClip" => description.push_str(
-            " The clip must have butt-joined media neighbors on both sides. Its source remains fixed while its neighbors absorb the move and the sequence duration stays fixed.",
+            " Both neighbors must touch the clip.",
         ),
         "ReplaceClip" => description.push_str(
             " The replacement source must map to the clip's exact current project duration. Timeline placement, clip id, effects, audio shaping, links, and transition metadata are preserved.",

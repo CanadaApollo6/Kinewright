@@ -8,6 +8,7 @@ use kinewright_core::{
 };
 
 use crate::app::{KinewrightApp, MaterialTab};
+use crate::timeline_ui::TimelineTool;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum KeyAction {
@@ -39,10 +40,11 @@ pub(crate) enum KeyAction {
     /// AU1 §5.1: open the material strip on the Mixer tab.
     Mixer,
     Help,
+    Tool(TimelineTool),
 }
 
 #[cfg(test)]
-const ALL_ACTIONS: [KeyAction; 26] = [
+const ALL_ACTIONS: [KeyAction; 30] = [
     KeyAction::TogglePlayback,
     KeyAction::Split,
     KeyAction::Delete,
@@ -69,6 +71,10 @@ const ALL_ACTIONS: [KeyAction; 26] = [
     KeyAction::ColorQc,
     KeyAction::Mixer,
     KeyAction::Help,
+    KeyAction::Tool(TimelineTool::Select),
+    KeyAction::Tool(TimelineTool::Roll),
+    KeyAction::Tool(TimelineTool::Slip),
+    KeyAction::Tool(TimelineTool::Slide),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -81,7 +87,7 @@ pub(crate) struct KeyBinding {
     pub(crate) description: &'static str,
 }
 
-pub(crate) const KEYMAP: [KeyBinding; 28] = [
+pub(crate) const KEYMAP: [KeyBinding; 32] = [
     KeyBinding {
         key: egui::Key::Space,
         ctrl: false,
@@ -306,6 +312,38 @@ pub(crate) const KEYMAP: [KeyBinding; 28] = [
         shortcut: "?",
         description: "Show keyboard help",
     },
+    KeyBinding {
+        key: egui::Key::V,
+        ctrl: false,
+        shift: false,
+        action: KeyAction::Tool(TimelineTool::Select),
+        shortcut: "V",
+        description: "Select, move or trim a clip",
+    },
+    KeyBinding {
+        key: egui::Key::N,
+        ctrl: false,
+        shift: false,
+        action: KeyAction::Tool(TimelineTool::Roll),
+        shortcut: "N",
+        description: "Roll a cut on linked tracks (Shift for one track)",
+    },
+    KeyBinding {
+        key: egui::Key::Y,
+        ctrl: false,
+        shift: false,
+        action: KeyAction::Tool(TimelineTool::Slip),
+        shortcut: "Y",
+        description: "Slip the source inside a clip",
+    },
+    KeyBinding {
+        key: egui::Key::U,
+        ctrl: false,
+        shift: false,
+        action: KeyAction::Tool(TimelineTool::Slide),
+        shortcut: "U",
+        description: "Slide a clip between its neighbors",
+    },
 ];
 
 /// The first shortcut pressed this frame, matched on the modifiers each press
@@ -472,6 +510,7 @@ impl KinewrightApp {
                 self.material_tab = MaterialTab::Mixer;
             }
             KeyAction::Help => self.help_open = true,
+            KeyAction::Tool(tool) => self.timeline_tool = tool,
         }
     }
 
@@ -630,7 +669,7 @@ mod tests {
             .collect::<HashSet<_>>();
         assert_eq!(bindings.len(), KEYMAP.len(), "duplicate key binding");
 
-        assert_eq!(KEYMAP.len(), 28);
+        assert_eq!(KEYMAP.len(), 32);
         let actions = KEYMAP
             .iter()
             .map(|binding| binding.action)
@@ -675,6 +714,11 @@ mod tests {
             Some(KeyAction::Split)
         );
         assert_eq!(tapped(egui::Key::S, egui::Modifiers::ALT), None);
+        assert_eq!(tapped(egui::Key::Y, ctrl), Some(KeyAction::Redo));
+        assert_eq!(
+            tapped(egui::Key::Y, egui::Modifiers::NONE),
+            Some(KeyAction::Tool(TimelineTool::Slip))
+        );
     }
 
     /// AU1 §7 item 23: the mixer is reachable, and on the binding the contract

@@ -15438,11 +15438,20 @@ mod tests {
 
     #[test]
     fn m32_tools_expose_professional_edits_source_monitor_and_faceted_search() {
-        let names = KinewrightMcp::tools()
-            .unwrap()
-            .into_iter()
-            .map(|tool| tool.name.into_owned())
-            .collect::<Vec<_>>();
+        let tools = KinewrightMcp::tools().unwrap();
+        for (query, operation) in [
+            ("J-cut", "roll_edit"),
+            ("L-cut", "roll_edit"),
+            ("split edit", "roll_edit"),
+            ("source in", "slip_clip"),
+            ("both neighbors", "slide_clip"),
+        ] {
+            let hits = crate::runtime::search_capabilities(&tools, Some(query), &[], 20);
+            assert!(
+                hits.iter().any(|hit| hit.name == operation),
+                "{query} should find {operation}"
+            );
+        }
         for name in [
             "three_point_edit",
             "patched_three_point_edit",
@@ -15455,7 +15464,7 @@ mod tests {
             "plan_source_program_edit",
             "search_media",
         ] {
-            assert!(names.iter().any(|candidate| candidate == name));
+            assert!(tools.iter().any(|tool| tool.name == name));
         }
 
         let (core, playback, _) = fixture();
@@ -17476,7 +17485,7 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (2_042_276, 5_660),
+            (2_042_529, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
@@ -17484,7 +17493,7 @@ mod tests {
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 135_327,
+            registry_metrics.description_bytes, 135_580,
             "registry={registry_metrics:?}"
         );
         assert_eq!(

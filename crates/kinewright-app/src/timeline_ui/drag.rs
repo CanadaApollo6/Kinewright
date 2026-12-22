@@ -8,6 +8,8 @@
 //! While the pointer is down the timeline draws the document the release would
 //! produce, so linked clips, trims and track changes preview exactly.
 
+pub(super) mod trim;
+
 use std::collections::BTreeSet;
 
 use super::{
@@ -17,18 +19,22 @@ use super::{
     nearest_snap, project_delta_to_source, shot_rate, snap_candidates, snap_move,
 };
 use kinewright_core::{BatchError, OpError, TimelineRevision, apply_batch};
+#[cfg(test)]
+use trim::TimelineTool;
 
 const MEMORY_ID: &str = "timeline-drag";
 /// How long a released drag keeps its preview while the core answers. Without
 /// it the clip would flash back to its old place for a frame or two.
 const SETTLE_SECONDS: f64 = 0.5;
+const TIMELINE_CHANGED: &str = "The timeline changed during the trim. Drag again to retry.";
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum DragTarget {
     Clip(ClipId),
     ClipStart(ClipId),
     ClipEnd(ClipId),
     Marker(MarkerId),
+    Trim(trim::Gesture),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -80,6 +86,16 @@ struct Plan {
     operations: Vec<Operation>,
     guide: Option<i64>,
     ghost: Option<Ghost>,
+    refusal: Option<String>,
+    readout: Option<Readout>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) struct Readout {
+    pub(super) text: String,
+    pub(super) refusal: Option<String>,
+    pub(super) frame: i64,
+    pub(super) track: TrackId,
 }
 
 /// One frame of the gesture, for the timeline to draw and send.
@@ -94,15 +110,28 @@ pub(super) struct DragFrame {
     pub(super) commit: Option<Vec<Operation>>,
     /// Told to the person when a released drop could not land.
     pub(super) notice: Option<String>,
+    pub(super) readout: Option<Readout>,
 }
 
 impl DragFrame {
+    fn refuse(&mut self, ghost: Option<Ghost>, reason: String, released: bool) {
+        self.refused = ghost;
+        if let Some(readout) = &mut self.readout {
+            readout.refusal = Some(reason.clone());
+        }
+        if released {
+            self.notice = Some(reason);
+        }
+    }
+
     pub(super) fn holds_clip(&self, id: ClipId) -> bool {
-        matches!(
-            self.held,
-            Some(DragTarget::Clip(held) | DragTarget::ClipStart(held) | DragTarget::ClipEnd(held))
-                if held == id
-        )
+        match &self.held {
+            Some(
+                DragTarget::Clip(held) | DragTarget::ClipStart(held) | DragTarget::ClipEnd(held),
+            ) => *held == id,
+            Some(DragTarget::Trim(gesture)) => gesture.holds_clip(id),
+            Some(DragTarget::Marker(_)) | None => false,
+        }
     }
 }
 
@@ -151,6 +180,7 @@ pub(super) fn frame(
         refused: None,
         commit: None,
         notice: None,
+        readout: None,
     };
     let Some(state) = ui.data(|data| data.get_temp::<State>(id)) else {
         return out;
@@ -171,6 +201,13 @@ pub(super) fn frame(
         }
         State::Dragging(held, cached) => (held, cached),
     };
+    if let DragTarget::Trim(gesture) = &held.target
+        && gesture.is_stale(revision)
+    {
+        forget();
+        out.notice = Some(TIMELINE_CHANGED.to_owned());
+        return out;
+    }
     let cancelled =
         ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     let plan = view
@@ -181,9 +218,17 @@ pub(super) fn frame(
         forget();
         return out;
     };
-    out.held = Some(held.target);
+    out.held = Some(held.target.clone());
     out.guide = plan.guide;
     let released = !ui.input(|input| input.pointer.primary_down());
+    out.readout = plan.readout;
+    if let Some(reason) = plan.refusal {
+        out.refuse(plan.ghost, reason, released);
+        if released {
+            forget();
+        }
+        return out;
+    }
     if plan.operations.is_empty() {
         if released {
             forget();
@@ -194,13 +239,15 @@ pub(super) fn frame(
         .filter(|cached| cached.revision == revision && cached.operations == plan.operations)
         .unwrap_or_else(|| preview(document, revision, plan.operations));
     match &preview.outcome {
-        Ok(shown) => out.shown = Arc::clone(shown),
-        Err(reason) => {
-            out.refused = plan.ghost;
-            if released {
-                out.notice = Some(reason.clone());
+        Ok(shown) => {
+            out.shown = Arc::clone(shown);
+            if let DragTarget::Trim(gesture) = &held.target
+                && let Some(readout) = &mut out.readout
+            {
+                gesture.show_slip_points(shown, readout);
             }
         }
+        Err(reason) => out.refuse(plan.ghost, reason.clone(), released),
     }
     let next = if !released {
         Some(State::Dragging(held, Some(preview)))
@@ -236,6 +283,12 @@ fn preview(document: &Document, revision: TimelineRevision, operations: Vec<Oper
         }) => Err(format!(
             "Clip {clip} has no frame that starts at {at}, so it cannot be cut there. Drop one frame to either side."
         )),
+        Err(BatchError::OperationFailed {
+            error: OpError::UnrepresentableEditBoundary { clip, at },
+            ..
+        }) => Err(format!(
+            "Clip {clip} has no source frame that starts at {at}. Move one frame to either side."
+        )),
         Err(BatchError::OperationFailed { error, .. }) => Err(error.to_string()),
         Err(error) => Err(error.to_string()),
     };
@@ -260,14 +313,15 @@ fn plan(document: &Document, held: &Held, view: &DragView) -> Option<Plan> {
     // Frame distances on screen are far below `f64`'s exact integer range.
     #[allow(clippy::cast_possible_truncation)]
     let delta = (view.pointer_frame - held.grabbed_at).round() as i64;
-    match held.target {
-        DragTarget::Clip(id) if moves_others(document, id, &held.along) => {
-            plan_move_all(document, id, &held.along, delta, view)
+    match &held.target {
+        DragTarget::Clip(id) if moves_others(document, *id, &held.along) => {
+            plan_move_all(document, *id, &held.along, delta, view)
         }
-        DragTarget::Clip(id) => plan_move(document, id, delta, view),
-        DragTarget::ClipStart(id) => plan_trim(document, id, delta, TrimEdge::Left, view),
-        DragTarget::ClipEnd(id) => plan_trim(document, id, delta, TrimEdge::Right, view),
-        DragTarget::Marker(id) => plan_marker(document, id, delta, view),
+        DragTarget::Clip(id) => plan_move(document, *id, delta, view),
+        DragTarget::ClipStart(id) => plan_trim(document, *id, delta, TrimEdge::Left, view),
+        DragTarget::ClipEnd(id) => plan_trim(document, *id, delta, TrimEdge::Right, view),
+        DragTarget::Marker(id) => plan_marker(document, *id, delta, view),
+        DragTarget::Trim(gesture) => Some(trim::plan(document, gesture, delta, view)),
     }
 }
 
@@ -310,6 +364,7 @@ fn plan_move(document: &Document, id: ClipId, delta: i64, view: &DragView) -> Op
             start: to,
             duration,
         }),
+        ..Plan::default()
     })
 }
 
@@ -374,6 +429,7 @@ fn plan_move_all(
             start: to,
             duration,
         }),
+        ..Plan::default()
     })
 }
 
@@ -443,7 +499,7 @@ fn plan_trim(
     Some(Plan {
         operations,
         guide: guide.filter(|guide| *guide == to),
-        ghost: None,
+        ..Plan::default()
     })
 }
 
@@ -506,7 +562,7 @@ fn plan_marker(document: &Document, id: MarkerId, delta: i64, view: &DragView) -
     Some(Plan {
         operations,
         guide,
-        ghost: None,
+        ..Plan::default()
     })
 }
 
@@ -1208,6 +1264,7 @@ mod tests {
             clip(2, 100..120, 60, Some(1)),
             clip(5, 120..160, 80, Some(1)),
         ];
+        document.duration = TimeCode(120);
         let ids = |document: &Document, id| {
             linked_members(document, ClipId(id))
                 .iter()
@@ -1217,6 +1274,25 @@ mod tests {
         assert_eq!(ids(&document, 1), [1, 2]);
         assert_eq!(ids(&document, 4), [4, 5]);
         assert_eq!(ids(&document, 5), [4, 5]);
+        for audio_cut in [80, 85] {
+            Operation::RollEdit {
+                left_clip: ClipId(2),
+                right_clip: ClipId(5),
+                to: TimeCode(audio_cut),
+            }
+            .apply(&mut document)
+            .unwrap();
+            let mut bench = Bench::new(document.clone());
+            bench.tool(egui::Key::Y);
+            bench.drag(
+                bench.clip_rect(1).center(),
+                egui::vec2(bench.frames(5), 0.0),
+            );
+            let mut expected = layout(&document);
+            expected[0] = (1, 1, 60, 95, 115);
+            expected[2] = (2, 2, 60, 95, 115 + (audio_cut - 80));
+            assert_eq!(bench.layout(), expected);
+        }
         // The sound was never cut: it belongs to neither picture piece alone.
         document.tracks[1].clips = vec![clip(2, 100..160, 60, Some(1))];
         assert_eq!(ids(&document, 1), [1]);
@@ -1451,5 +1527,530 @@ mod tests {
             bench.app.focused().open_timeline(),
             kinewright_core::MAIN_TIMELINE
         );
+    }
+
+    struct PaintedReadout {
+        text: String,
+        refusal: String,
+        rect: egui::Rect,
+    }
+
+    fn cuts() -> Document {
+        let mut document = shot();
+        document.tracks[0].clips = vec![
+            clip(1, 100..160, 0, Some(1)),
+            clip(3, 200..260, 60, Some(2)),
+            clip(5, 300..360, 120, Some(3)),
+        ];
+        document.tracks[1].clips = vec![
+            clip(2, 100..160, 0, Some(1)),
+            clip(4, 200..260, 60, Some(2)),
+            clip(6, 300..360, 120, Some(3)),
+        ];
+        document.duration = TimeCode(180);
+        document.validate().expect("the fixture is a legal project");
+        document
+    }
+
+    impl Bench {
+        fn tool(&mut self, key: egui::Key) {
+            self.key(key, egui::Modifiers::NONE);
+        }
+
+        fn left_edge(&self, id: u64) -> egui::Pos2 {
+            self.clip_rect(id).left_center() + egui::vec2(2.0, 0.0)
+        }
+
+        fn right_edge(&self, id: u64) -> egui::Pos2 {
+            self.clip_rect(id).right_center() - egui::vec2(2.0, 0.0)
+        }
+
+        fn readout(&self) -> Option<PaintedReadout> {
+            self.rects.iter().rev().find_map(|(name, rect)| {
+                let shown = name
+                    .strip_prefix("timeline_trim_readout:")?
+                    .strip_suffix(":0")?;
+                let (text, refusal) = shown.split_once('\n')?;
+                Some(PaintedReadout {
+                    text: text.to_owned(),
+                    refusal: refusal.to_owned(),
+                    rect: *rect,
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn the_roll_tool_moves_a_cut_on_every_linked_track_from_either_side() {
+        let mut bench = Bench::new(cuts());
+        bench.tool(egui::Key::N);
+        bench.drag(bench.right_edge(1), egui::vec2(bench.frames(10), 0.0));
+        assert_eq!(
+            bench.layout(),
+            [
+                (1, 1, 0, 100, 170),
+                (1, 3, 70, 210, 260),
+                (1, 5, 120, 300, 360),
+                (2, 2, 0, 100, 170),
+                (2, 4, 70, 210, 260),
+                (2, 6, 120, 300, 360)
+            ],
+            "picture and sound cut later, and the outer ends stay"
+        );
+        assert_eq!(bench.revision(), 1, "as one edit");
+        bench.app.undo();
+        bench.settle();
+        assert_eq!(bench.layout(), layout(&cuts()), "which one undo takes back");
+
+        bench.drag(bench.left_edge(3), egui::vec2(-bench.frames(10), 0.0));
+        assert_eq!(
+            bench.layout(),
+            [
+                (1, 1, 0, 100, 150),
+                (1, 3, 50, 190, 260),
+                (1, 5, 120, 300, 360),
+                (2, 2, 0, 100, 150),
+                (2, 4, 50, 190, 260),
+                (2, 6, 120, 300, 360)
+            ],
+            "the incoming clip's edge rolls the same cut"
+        );
+    }
+
+    #[test]
+    fn shift_rolls_one_track_into_a_split_edit_that_a_linked_roll_keeps() {
+        let mut bench = Bench::new(cuts());
+        bench.tool(egui::Key::N);
+        bench.modifiers = egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+        bench.drag(bench.right_edge(1), egui::vec2(bench.frames(10), 0.0));
+        bench.modifiers = egui::Modifiers::ALT;
+        let layout = bench.layout();
+        assert_eq!(layout[..2], [(1, 1, 0, 100, 170), (1, 3, 70, 210, 260)]);
+        assert_eq!(
+            layout[3..5],
+            [(2, 2, 0, 100, 160), (2, 4, 60, 200, 260)],
+            "the sound cut stays where it was"
+        );
+        let document = Arc::clone(&bench.app.focused().document);
+        assert_eq!(
+            linked_members(&document, ClipId(1)).len(),
+            2,
+            "still linked"
+        );
+
+        bench.drag(bench.right_edge(1), egui::vec2(bench.frames(5), 0.0));
+        let layout = bench.layout();
+        assert_eq!(layout[..2], [(1, 1, 0, 100, 175), (1, 3, 75, 215, 260)]);
+        assert_eq!(
+            layout[3..5],
+            [(2, 2, 0, 100, 165), (2, 4, 65, 205, 260)],
+            "the sound follows ten frames behind, as it did"
+        );
+    }
+
+    #[test]
+    fn the_slip_tool_plays_earlier_source_in_the_same_place_and_says_which() {
+        let mut bench = Bench::new(cuts());
+        bench.tool(egui::Key::Y);
+        let from = bench.clip_rect(3).center();
+        let to = from + egui::vec2(bench.frames(12), 0.0);
+        bench.press(from);
+        bench.glide(from, to);
+        let PaintedReadout {
+            text,
+            refusal,
+            rect: at,
+        } = bench.readout().expect("the slip is described");
+        assert_eq!(
+            text,
+            "Slip −12f · 2 clips · In 00:00:06:08 · Out 00:00:08:08"
+        );
+        assert_eq!(refusal, "");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1_800.0, 420.0));
+        assert!(screen.contains_rect(at), "{at:?} is in view");
+        assert_eq!(bench.revision(), 0);
+        bench.release(to);
+        let mut slipped = layout(&cuts());
+        slipped[1] = (1, 3, 60, 188, 248);
+        slipped[4] = (2, 4, 60, 188, 248);
+        assert_eq!(bench.layout(), slipped, "its sound slips with it");
+        bench.app.undo();
+        bench.settle();
+        assert_eq!(bench.layout(), layout(&cuts()));
+    }
+
+    #[test]
+    fn mixed_rate_slips_show_the_shot_out_that_keeps_duration_and_refuse_media_drift() {
+        let mut document = shot();
+        let composite = kinewright_core::CompositeId(1);
+        Operation::AddComposite {
+            composite,
+            name: "30 fps shot".into(),
+        }
+        .apply(&mut document)
+        .unwrap();
+        document.fps = Rational::new(24, 1).unwrap();
+        document.tracks[0].clips = vec![clip(1, 0..92, 0, None)];
+        document.tracks[1].clips.clear();
+        document.duration = TimeCode(74);
+        Operation::AddCompositeClip {
+            track: V1,
+            composite,
+            at: TimeCode(74),
+            source: TimeCode(0)..TimeCode(92),
+        }
+        .apply(&mut document)
+        .unwrap();
+        let nested = document.tracks[0].clips[1].id;
+        let mut bench = Bench::new(document.clone());
+        bench.tool(egui::Key::Y);
+        let by = egui::vec2(-bench.frames(5), 0.0);
+        bench.drag(bench.clip_rect(1).center(), by);
+        assert_eq!(bench.layout(), layout(&document));
+        assert_eq!(bench.revision(), 0);
+
+        let from = bench.clip_rect(nested.0).center();
+        bench.press(from);
+        bench.glide(from, from + by);
+        assert_eq!(
+            bench.readout().unwrap().text,
+            "Slip +6f · In 00:00:00:06 · Out 00:00:03:09"
+        );
+        bench.release(from + by);
+        let edited = &bench.app.focused().document;
+        assert_eq!(
+            edited.clip(nested).unwrap().source_range,
+            TimeCode(6)..TimeCode(99)
+        );
+        assert_eq!(edited.duration, TimeCode(148));
+    }
+
+    #[test]
+    fn the_slide_tool_moves_a_clip_between_its_neighbours_and_keeps_both_ends() {
+        let mut bench = Bench::new(cuts());
+        bench.tool(egui::Key::U);
+        bench.drag(
+            bench.clip_rect(3).center(),
+            egui::vec2(bench.frames(10), 0.0),
+        );
+        assert_eq!(
+            bench.layout(),
+            [
+                (1, 1, 0, 100, 170),
+                (1, 3, 70, 200, 260),
+                (1, 5, 130, 310, 360),
+                (2, 2, 0, 100, 170),
+                (2, 4, 70, 200, 260),
+                (2, 6, 130, 310, 360)
+            ]
+        );
+        assert_eq!(bench.revision(), 1);
+    }
+
+    fn overwrite_picture(document: &mut Document, at: i64) {
+        Operation::PatchedThreePointEdit {
+            asset: AssetId(1),
+            source_in: Some(TimeCode(300)),
+            source_out: Some(TimeCode(360)),
+            timeline_in: Some(TimeCode(at)),
+            timeline_out: None,
+            mode: kinewright_core::ThreePointMode::Overwrite,
+            video_track: Some(V1),
+            audio_track: None,
+        }
+        .apply(document)
+        .unwrap();
+    }
+
+    #[test]
+    fn a_cutaway_slides_over_continuous_sound_and_the_interview_slips_as_one() {
+        for (at, sound_in, sound_out) in [(60, 0, 180), (100, 0, 180), (60, 20, 180), (60, 0, 160)]
+        {
+            let mut document = cuts();
+            document.tracks[0].clips = vec![clip(1, 100..280, 0, Some(1))];
+            document.tracks[1].clips =
+                vec![clip(2, 100 + sound_in..100 + sound_out, sound_in, Some(1))];
+            overwrite_picture(&mut document, at);
+            let cutaway = document.tracks[0].clips[1].id.0;
+            let returning = document.tracks[0].clips[2].id.0;
+            let mut bench = Bench::new(document.clone());
+            bench.tool(egui::Key::Y);
+            bench.drag(
+                bench.clip_rect(1).center(),
+                egui::vec2(bench.frames(5), 0.0),
+            );
+            assert_eq!(
+                bench.layout(),
+                [
+                    (1, 1, 0, 95, 95 + at),
+                    (1, cutaway, at, 300, 360),
+                    (1, returning, at + 60, 155 + at, 275),
+                    (2, 2, sound_in, 95 + sound_in, 95 + sound_out),
+                ]
+            );
+            bench.key(egui::Key::Z, egui::Modifiers::CTRL);
+            assert_eq!(bench.layout(), layout(&document));
+            bench.tool(egui::Key::U);
+            for id in [1, 2, returning] {
+                bench.drag(
+                    bench.clip_rect(id).center(),
+                    egui::vec2(bench.frames(6), 0.0),
+                );
+                assert!(bench.app.status.contains("shares picture or sound"));
+                assert_eq!(bench.layout(), layout(&document));
+            }
+            bench.drag(
+                bench.clip_rect(cutaway).center(),
+                egui::vec2(bench.frames(6), 0.0),
+            );
+            assert_eq!(
+                bench.layout(),
+                [
+                    (1, 1, 0, 100, 106 + at),
+                    (1, cutaway, at + 6, 300, 360),
+                    (1, returning, at + 66, 166 + at, 280),
+                    (2, 2, sound_in, 100 + sound_in, 100 + sound_out),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn slipping_dialogue_after_a_one_frame_slide_leaves_the_returning_shot_alone() {
+        let mut document = cuts();
+        document.tracks[0].clips = vec![clip(1, 100..280, 0, Some(1))];
+        document.tracks[1].clips = vec![
+            clip(2, 100..160, 0, Some(1)),
+            clip(4, 160..220, 60, Some(1)),
+            clip(6, 220..280, 120, Some(1)),
+        ];
+        overwrite_picture(&mut document, 60);
+        Operation::SlideClip {
+            clip: ClipId(4),
+            to: TimeCode(61),
+        }
+        .apply(&mut document)
+        .unwrap();
+        let mut expected = layout(&document);
+        expected[4] = (2, 4, 61, 155, 215);
+        let mut bench = Bench::new(document);
+        bench.tool(egui::Key::Y);
+        bench.drag(
+            bench.clip_rect(4).center(),
+            egui::vec2(bench.frames(5), 0.0),
+        );
+        assert_eq!(bench.layout(), expected);
+    }
+
+    #[test]
+    fn separately_cut_dialogue_under_a_cutaway_stays_independent() {
+        let mut document = cuts();
+        for clip in document
+            .tracks
+            .iter_mut()
+            .flat_map(|track| &mut track.clips)
+        {
+            clip.link = Some(LinkId(1));
+        }
+        overwrite_picture(&mut document, 60);
+        let mut bench = Bench::new(document.clone());
+        bench.tool(egui::Key::Y);
+        bench.drag(
+            bench.clip_rect(1).center(),
+            egui::vec2(bench.frames(5), 0.0),
+        );
+        let mut expected = layout(&document);
+        expected[0] = (1, 1, 0, 95, 155);
+        expected[3] = (2, 2, 0, 95, 155);
+        assert_eq!(bench.layout(), expected);
+
+        bench.drag(
+            bench.clip_rect(4).center(),
+            egui::vec2(bench.frames(5), 0.0),
+        );
+        expected[4] = (2, 4, 60, 195, 255);
+        assert_eq!(bench.layout(), expected);
+
+        bench.tool(egui::Key::U);
+        bench.drag(
+            bench.clip_rect(4).center(),
+            egui::vec2(bench.frames(6), 0.0),
+        );
+        expected[3] = (2, 2, 0, 95, 161);
+        expected[4] = (2, 4, 66, 195, 255);
+        expected[5] = (2, 6, 126, 306, 360);
+        assert_eq!(bench.layout(), expected);
+
+        bench.tool(egui::Key::Y);
+        bench.drag(
+            bench.clip_rect(4).center(),
+            egui::vec2(bench.frames(5), 0.0),
+        );
+        expected[4] = (2, 4, 66, 190, 250);
+        assert_eq!(bench.layout(), expected);
+    }
+
+    #[test]
+    fn a_trim_tool_never_moves_a_clip_and_escape_or_coming_home_changes_nothing() {
+        let mut bench = Bench::new(cuts());
+        bench.tool(egui::Key::N);
+        let from = bench.clip_rect(3).center();
+        let to = from + egui::vec2(bench.frames(20), 0.0);
+        bench.press(from);
+        bench.glide(from, to);
+        let PaintedReadout { refusal, .. } = bench.readout().expect("the roll says why it cannot");
+        assert!(refusal.contains("Drag the edge"), "{refusal}");
+        bench.release(to);
+        assert_eq!(bench.layout(), layout(&cuts()), "a body is not a cut");
+        assert!(
+            bench.app.status.contains("Drag the edge"),
+            "{}",
+            bench.app.status
+        );
+
+        let edge = bench.right_edge(1);
+        bench.press(edge);
+        bench.glide(edge, edge + egui::vec2(bench.frames(10), 0.0));
+        bench.glide(edge + egui::vec2(bench.frames(10), 0.0), edge);
+        assert!(bench.readout().unwrap().text.starts_with("Roll 0f"));
+        bench.release(edge);
+
+        bench.tool(egui::Key::Y);
+        bench.press(from);
+        bench.glide(from, to);
+        bench.frame(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        bench.release(to);
+        assert_eq!(bench.layout(), layout(&cuts()));
+        assert_eq!(bench.revision(), 0, "nothing was written");
+
+        bench.tool(egui::Key::V);
+        bench.drag(
+            bench.clip_rect(5).center(),
+            egui::vec2(bench.frames(10), 0.0),
+        );
+        assert_eq!(
+            bench.layout()[2].2,
+            130,
+            "the select tool moves clips again"
+        );
+    }
+
+    #[test]
+    fn a_roll_is_refused_across_a_gap_or_where_a_linked_track_has_no_cut() {
+        let mut bench = Bench::new(shot());
+        bench.tool(egui::Key::N);
+        bench.drag(bench.right_edge(1), egui::vec2(bench.frames(10), 0.0));
+        assert_eq!(bench.layout(), layout(&shot()));
+        assert!(
+            bench.app.status.contains("no clip right after it"),
+            "{}",
+            bench.app.status
+        );
+
+        let mut document = cuts();
+        document.tracks[1].clips.remove(1);
+        let mut bench = Bench::new(document.clone());
+        bench.tool(egui::Key::N);
+        bench.drag(bench.right_edge(1), egui::vec2(bench.frames(10), 0.0));
+        assert_eq!(bench.layout(), layout(&document), "no track is left behind");
+        assert_eq!(
+            bench.app.status,
+            "Clip 3 has no linked clip on A2 to meet clip 2. Shift-drag to roll this track alone."
+        );
+        bench.modifiers = egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+        bench.drag(bench.right_edge(1), egui::vec2(bench.frames(10), 0.0));
+        let layout = bench.layout();
+        assert_eq!(
+            [layout[0], layout[1], layout[3]],
+            [
+                (1, 1, 0, 100, 170),
+                (1, 3, 70, 210, 260),
+                (2, 2, 0, 100, 160)
+            ],
+            "Shift rolls the picture alone"
+        );
+    }
+
+    #[test]
+    fn a_trim_past_the_media_of_any_linked_clip_is_refused() {
+        let mut document = cuts();
+        document.tracks.retain(|track| track.id != V2);
+        document.tracks[1].clips[1] = clip(4, 5..65, 60, Some(2));
+        let mut bench = Bench::new(document.clone());
+        bench.tool(egui::Key::N);
+        let from = bench.left_edge(3);
+        let to = from - egui::vec2(bench.frames(10), 0.0);
+        bench.press(from);
+        bench.glide(from, to);
+        let PaintedReadout {
+            text,
+            refusal,
+            rect,
+        } = bench.readout().expect("the roll is described");
+        let ruler_top = bench.rect("timeline_track:1").top() - crate::theme::size::RULER_HEIGHT;
+        assert!(rect.top() >= ruler_top, "The full refusal must be visible");
+        assert_eq!(text, "Roll −10f · cut 00:00:01:20 · 2 tracks");
+        assert_eq!(
+            refusal,
+            "Clip 4 has only 5 frames of media before its in point."
+        );
+        bench.release(to);
+        assert_eq!(bench.layout(), layout(&document));
+
+        bench.tool(egui::Key::Y);
+        bench.drag(
+            bench.clip_rect(3).center(),
+            egui::vec2(bench.frames(10), 0.0),
+        );
+        assert_eq!(bench.layout(), layout(&document));
+        assert_eq!(
+            bench.app.status,
+            "Clip 4 has only 5 frames of source before its in point."
+        );
+        assert_eq!(bench.revision(), 0);
+    }
+
+    #[test]
+    fn an_edit_landing_mid_trim_lets_go_of_it() {
+        let mut bench = Bench::new(cuts());
+        bench.tool(egui::Key::N);
+        let from = bench.right_edge(1);
+        let to = from + egui::vec2(bench.frames(10), 0.0);
+        bench.press(from);
+        bench.glide(from, to);
+        bench.app.add_marker_at_playhead();
+        bench.settle();
+        bench.release(to);
+        assert_eq!(bench.layout(), layout(&cuts()), "the roll did not land");
+        assert_eq!(bench.revision(), 1, "only the marker did");
+        assert!(
+            bench.app.status.contains("changed during the trim"),
+            "{}",
+            bench.app.status
+        );
+    }
+
+    #[test]
+    fn the_toolbar_and_shortcuts_select_the_timeline_tool() {
+        let mut bench = Bench::new(cuts());
+        for (key, tool) in [
+            (egui::Key::N, TimelineTool::Roll),
+            (egui::Key::Y, TimelineTool::Slip),
+            (egui::Key::U, TimelineTool::Slide),
+            (egui::Key::V, TimelineTool::Select),
+        ] {
+            bench.tool(key);
+            assert_eq!(bench.app.timeline_tool, tool);
+        }
+        bench.modifiers = egui::Modifiers::NONE;
+        bench.click(bench.rect("timeline_tool").center());
+        bench.click(bench.rect("timeline_tool:1").center());
+        assert_eq!(bench.app.timeline_tool, TimelineTool::Roll);
     }
 }
