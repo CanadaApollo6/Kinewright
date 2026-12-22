@@ -234,7 +234,8 @@ pub use derived::{
 #[cfg(any(test, feature = "test-util"))]
 pub use engine::{AgentLaneHold, PreviewDecodeHold};
 pub use engine::{
-    ComparisonPlayer, ComparisonSide, FfmpegMediaEngine, PreparedComparison, SessionMedia,
+    ComparisonPlayer, ComparisonSide, ComparisonSource, FfmpegMediaEngine, PreparedComparison,
+    SessionMedia,
 };
 pub use export::{
     NORMALIZATION_MAXIMUM_GAIN_HUNDREDTHS, NORMALIZATION_MINIMUM_GAIN_HUNDREDTHS, OwnedExport,

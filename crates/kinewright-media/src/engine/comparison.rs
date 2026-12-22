@@ -201,8 +201,14 @@ impl Version {
 
 // The command is one atomic publication of a transport generation and a
 // starting sample. Even generations are paused. Choosing a side is independent.
+// The largest loop has at most 4 * 192000 stereo sample frames. Reserve
+// the top bit of the offset for alternating between consecutive windows.
+const WINDOW_BIT: u64 = 1 << 31;
+type Mixes = [Arc<Vec<f32>>; 2];
+
 #[derive(Default)]
 struct Control {
+    loaded_window: AtomicBool,
     command: AtomicU64,
     b: AtomicBool,
     failed: AtomicBool,
@@ -219,7 +225,8 @@ struct Block {
 
 struct Output {
     control: Arc<Control>,
-    samples: [Arc<Vec<f32>>; 2],
+    samples: Mixes,
+    replacements: Consumer<Mixes>,
     grants: [Option<LegacyMediaGrant>; 2],
     blocks: Producer<Block>,
     command: u64,
@@ -235,16 +242,29 @@ impl Output {
     ) {
         let command = self.control.command.load(Ordering::Acquire);
         output.fill(T::EQUILIBRIUM);
+        if self.command != command {
+            if (self.command ^ command) & WINDOW_BIT != 0 {
+                // The command is published only after the pair is enqueued.
+                // The UI retains the old mix until we acknowledge this swap,
+                // so dropping these references cannot free PCM on the callback.
+                let Ok(samples) = self.replacements.pop() else {
+                    self.control.failed.store(true, Ordering::Release);
+                    return;
+                };
+                self.samples = samples;
+                self.control
+                    .loaded_window
+                    .store(command & WINDOW_BIT != 0, Ordering::Release);
+            }
+            self.next = usize::try_from(command & (WINDOW_BIT - 1)).unwrap_or_default();
+            self.command = command;
+        }
         if command >> 32 & 1 == 0 {
             return;
         }
         if self.grants.iter().flatten().any(|g| g.check().is_err()) {
             self.control.failed.store(true, Ordering::Release);
             return;
-        }
-        if self.command != command {
-            self.next = usize::try_from(command & u64::from(u32::MAX)).unwrap_or_default();
-            self.command = command;
         }
         let side = if self.control.b.load(Ordering::Acquire) {
             ComparisonSide::B
@@ -306,6 +326,8 @@ impl Output {
 struct Transport {
     control: Arc<Control>,
     blocks: Consumer<Block>,
+    replacements: Producer<Mixes>,
+    window_bit: u64,
     current: Option<Block>,
     pending: Option<Block>,
     generation: u32,
@@ -316,12 +338,14 @@ struct Transport {
 impl Transport {
     fn pair(versions: &[Version; 2]) -> (Self, Output) {
         let (tx, rx) = RingBuffer::new(256);
+        let (replacements, incoming) = RingBuffer::new(1);
         let control = Arc::new(Control::default());
         let output = Output {
             control: Arc::clone(&control),
             samples: versions.each_ref().map(|v| Arc::clone(&v.samples)),
             grants: versions.each_ref().map(|v| v.grant.clone()),
             blocks: tx,
+            replacements: incoming,
             command: 0,
             next: 0,
         };
@@ -329,6 +353,8 @@ impl Transport {
             Self {
                 control,
                 blocks: rx,
+                replacements,
+                window_bit: 0,
                 current: None,
                 pending: None,
                 generation: 0,
@@ -343,10 +369,24 @@ impl Transport {
     }
     fn toggle(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.publish(self.sample);
+    }
+    fn replace(&mut self, versions: &[Version; 2]) -> Result<(), MediaError> {
+        self.replacements
+            .push(versions.each_ref().map(|v| Arc::clone(&v.samples)))
+            .map_err(|_| MediaError::Backend("A/B audio change still pending".into()))?;
+        self.window_bit ^= WINDOW_BIT;
+        // Preserve play/pause and the selected side. Hold the last picture
+        // until the first block of the new generation reaches the speakers.
+        self.generation = self.generation.wrapping_add(2);
+        self.publish(0);
+        Ok(())
+    }
+    fn publish(&mut self, sample: usize) {
         self.current = None;
         self.pending = None;
         self.control.command.store(
-            u64::from(self.generation) << 32 | self.sample as u64,
+            u64::from(self.generation) << 32 | self.window_bit | sample as u64,
             Ordering::Release,
         );
     }
@@ -433,6 +473,34 @@ impl DeviceOutput {
     }
 }
 
+/// A worker can prepare another section using the exact session bindings
+/// and sample rate of the active monitor, without holding the player.
+pub struct ComparisonSource {
+    media: [Arc<SessionMedia>; 2],
+    rate: u32,
+}
+
+impl ComparisonSource {
+    /// Prepare a reusable section for the running audio device.
+    /// # Errors
+    /// Refuses unverifiable sources, unavailable media or cancellation.
+    pub fn prepare(
+        &self,
+        centre: TimeCode,
+        cancel: &AgentCancel,
+        progress: impl FnMut(),
+    ) -> Result<PreparedComparison, MediaError> {
+        PreparedComparison::render(
+            self.media.clone(),
+            centre,
+            cancel,
+            progress,
+            self.rate,
+            true,
+        )
+    }
+}
+
 /// A rendered pair with no output stream, transport or running decoder.
 /// Keep the exact source bindings so a retained Studio version never falls
 /// back to the manual document's file locators.
@@ -483,7 +551,7 @@ impl PreparedComparison {
         cancel: &AgentCancel,
         progress: impl FnMut(),
     ) -> Result<Self, MediaError> {
-        Self::render(media, centre, cancel, progress, None)
+        Self::render(media, centre, cancel, progress, 48_000, true)
     }
 
     fn render(
@@ -491,7 +559,8 @@ impl PreparedComparison {
         centre: TimeCode,
         cancel: &AgentCancel,
         mut progress: impl FnMut(),
-        output_rate: Option<u32>,
+        output_rate: u32,
+        for_cache: bool,
     ) -> Result<Self, MediaError> {
         if cancel.is_cancelled() {
             return Err(MediaError::Cancelled);
@@ -504,16 +573,12 @@ impl PreparedComparison {
                 .map_err(|_| MediaError::Backend("A/B document unavailable".into()))
         };
         let documents = [document(&media[0])?, document(&media[1])?];
-        let window = Window::new(
-            [&documents[0], &documents[1]],
-            centre,
-            output_rate.unwrap_or(48_000),
-        )?;
+        let window = Window::new([&documents[0], &documents[1]], centre, output_rate)?;
         let stamps = [
             source_stamps(&media[0], &documents[0], cancel)?,
             source_stamps(&media[1], &documents[1], cancel)?,
         ];
-        if output_rate.is_none() && stamps.iter().any(Option::is_none) {
+        if for_cache && stamps.iter().any(Option::is_none) {
             return Err(MediaError::Backend(
                 "Cannot verify all A/B sources for reuse".into(),
             ));
@@ -536,6 +601,13 @@ impl PreparedComparison {
             versions,
             window,
         })
+    }
+
+    /// Whether both cuts have enough source metadata to check again later.
+    /// Call `is_current` before reusing a retained window.
+    #[must_use]
+    pub fn can_cache(&self) -> bool {
+        self.stamps.iter().all(Option::is_some)
     }
 
     /// Recheck unchanged document identities, read permissions and local files
@@ -620,6 +692,8 @@ impl PreparedComparison {
             driver: connect(output)?,
             transport,
             prepared: self,
+            pending: None,
+            previous: None,
         })
     }
 }
@@ -633,6 +707,8 @@ pub struct ComparisonPlayer {
     driver: Driver,
     transport: Transport,
     prepared: PreparedComparison,
+    pending: Option<Box<PreparedComparison>>,
+    previous: Option<Box<PreparedComparison>>,
 }
 
 impl ComparisonPlayer {
@@ -647,7 +723,7 @@ impl ComparisonPlayer {
     ) -> Result<Self, MediaError> {
         let device = DeviceOutput::current()?;
         let rate = device.config.sample_rate;
-        PreparedComparison::render(versions, centre, cancel, progress, Some(rate))?.connect(
+        PreparedComparison::render(versions, centre, cancel, progress, rate, false)?.connect(
             cancel,
             rate,
             |output| device.start(output),
@@ -664,19 +740,78 @@ impl ComparisonPlayer {
         cancel: &AgentCancel,
         progress: impl FnMut(),
     ) -> Result<Self, MediaError> {
-        PreparedComparison::render(versions, centre, cancel, progress, Some(48_000))?
+        PreparedComparison::render(versions, centre, cancel, progress, 48_000, false)?
             .play_stepped(cancel)
+    }
+
+    /// Capture the inputs for preparing the next and previous loops.
+    #[must_use]
+    pub fn source(&self) -> ComparisonSource {
+        ComparisonSource {
+            media: self.prepared.media.clone(),
+            rate: self.prepared.window.rate,
+        }
+    }
+
+    /// Publish both mixes together. Call `is_current` on the worker before
+    /// submitting a window. No file or audio device is opened here.
+    /// # Errors
+    /// Rejects another session, an incompatible rate or an outstanding swap.
+    pub fn queue_window(&mut self, next: PreparedComparison) -> Result<(), MediaError> {
+        if self.pending.is_some()
+            || self.previous.is_some()
+            || !next.can_cache()
+            || next.window.rate != self.prepared.window.rate
+            || !(0..2).all(|i| {
+                Arc::ptr_eq(&next.media[i], &self.prepared.media[i])
+                    && Arc::ptr_eq(&next.documents[i], &self.prepared.documents[i])
+            })
+        {
+            return Err(MediaError::Backend(
+                "Incompatible or pending A/B window".into(),
+            ));
+        }
+        for grant in next.versions.iter().filter_map(|v| v.grant.as_ref()) {
+            grant.check()?;
+        }
+        self.transport.replace(&next.versions)?;
+        self.pending = Some(Box::new(next));
+        Ok(())
+    }
+
+    /// Recover the outgoing window after the audio clock has switched.
+    pub fn take_previous(&mut self) -> Option<PreparedComparison> {
+        self.previous.take().map(|pair| *pair)
+    }
+
+    fn follow(&mut self, now: Instant) {
+        let Some(next) = self.pending.as_ref() else {
+            self.transport.update(&self.prepared.window, now);
+            return;
+        };
+        let clock = &mut self.transport;
+        if clock.playing() {
+            clock.update(&next.window, now);
+            if clock.current.is_none() {
+                return;
+            }
+        } else {
+            if clock.control.loaded_window.load(Ordering::Acquire) != (clock.window_bit != 0) {
+                return;
+            }
+            clock.sample = 0;
+        }
+        if let Some(mut next) = self.pending.take() {
+            std::mem::swap(&mut *next, &mut self.prepared);
+            self.previous = Some(next);
+        }
     }
 
     /// Release the audio stream and playhead. Only keep a decoded window
     /// when every local source can be checked on the next open.
     #[must_use]
     pub fn into_prepared(self) -> Option<PreparedComparison> {
-        self.prepared
-            .stamps
-            .iter()
-            .all(Option::is_some)
-            .then_some(self.prepared)
+        self.prepared.can_cache().then_some(self.prepared)
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -690,7 +825,7 @@ impl ComparisonPlayer {
             let elapsed =
                 Duration::from_secs(1 + frames as u64 / u64::from(self.prepared.window.rate));
             output.fill(&mut samples, 2, now.checked_sub(elapsed).unwrap_or(now));
-            self.transport.update(&self.prepared.window, now);
+            self.follow(now);
         }
         samples
     }
@@ -710,7 +845,7 @@ impl ComparisonPlayer {
         {
             grant.check()?;
         }
-        self.transport.update(&self.prepared.window, Instant::now());
+        self.follow(Instant::now());
         Ok(())
     }
     #[must_use]
@@ -722,6 +857,9 @@ impl ComparisonPlayer {
         self.transport.playing()
     }
     pub fn toggle(&mut self) {
+        if self.pending.is_some() {
+            self.transport.sample = 0;
+        }
         self.transport.toggle();
         if !self.playing() {
             self.set_side(self.transport.shown);
@@ -829,6 +967,47 @@ mod tests {
         assert_eq!(buf, [-0.3, -0.3, -0.4, -0.4, -0.5, -0.5]);
         clock.update(&window, start + at(18));
         assert_eq!(clock.sample, 3);
+    }
+
+    #[test]
+    fn live_window_changes_share_the_output_and_follow_the_audible_block() {
+        let first = [version(vec![0.1; 10]), version(vec![0.2; 10])];
+        let second = [version(vec![0.3; 8]), version(vec![0.4; 8])];
+        let (mut clock, mut output) = Transport::pair(&first);
+        let next = Window {
+            range: TimeCode(2)..TimeCode(4),
+            rate: 1_000,
+            edges: vec![0, 2, 4],
+        };
+        let origin = Instant::now();
+        let at = |ms| origin + Duration::from_millis(ms);
+        let mut pcm = [0.0_f32; 6];
+        clock.control.b.store(true, Ordering::Release);
+        clock.toggle();
+        output.fill(&mut pcm, 2, at(5));
+        assert_eq!(pcm, [0.2; 6]);
+        clock.sample = 4;
+        clock.replace(&second).unwrap();
+        assert!(clock.playing());
+        output.fill(&mut pcm, 2, at(8));
+        assert_eq!(pcm, [0.4; 6]);
+        clock.update(&next, at(7));
+        assert_eq!(clock.sample, 4);
+        assert!(clock.current.is_none());
+        clock.update(&next, at(8));
+        assert_eq!((clock.shown, clock.sample), (ComparisonSide::B, 0));
+        output.fill(&mut pcm, 2, at(11));
+        clock.update(&next, at(12));
+        assert_eq!(clock.sample, 0);
+        clock.toggle();
+        clock.replace(&first).unwrap();
+        assert!(clock.control.loaded_window.load(Ordering::Acquire));
+        output.fill(&mut pcm, 2, at(14));
+        assert!(!clock.control.loaded_window.load(Ordering::Acquire));
+        assert_eq!(pcm, [0.0; 6]);
+        clock.toggle();
+        output.fill(&mut pcm, 2, at(17));
+        assert_eq!(pcm, [0.2; 6]);
     }
 
     #[test]

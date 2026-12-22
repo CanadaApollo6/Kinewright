@@ -1,5 +1,6 @@
 //! A temporary monitor for an isolated branch or two retained Studio versions.
 //! Only the paused programme owns the editor playhead and presenter.
+mod neighbors;
 use crate::{
     app::KinewrightApp,
     icons::{self, Icon},
@@ -16,6 +17,7 @@ use kinewright_media::{
     owned_io::{LifetimeGuard, PlaybackInputs},
 };
 use kinewright_project::studio_store::FrozenContext;
+use neighbors::{Direction, Neighbors};
 use std::{
     sync::{
         Arc, Mutex,
@@ -157,6 +159,7 @@ struct Sources {
 }
 
 struct Monitor {
+    neighbors: Neighbors,
     player: ComparisonPlayer,
     centre: i64,
     texture: Option<(Side, TimeCode, egui::TextureHandle)>,
@@ -177,6 +180,7 @@ pub(crate) struct Review {
     cancel: AgentCancel,
     centre: TimeCode,
     side: Side,
+    autoplay: bool,
 }
 
 impl Drop for Review {
@@ -243,6 +247,7 @@ impl Sources {
         };
         let range = player.range();
         Ok(Monitor {
+            neighbors: Neighbors::new(&range, self.duration),
             centre: range.start.0 + (range.end.0 - range.start.0) / 2,
             player,
             texture: None,
@@ -495,6 +500,7 @@ impl KinewrightApp {
             sources: Arc::new(sources),
             centre,
             side: Side::A,
+            autoplay: true,
             progress,
             cancel,
             state: State::Failed(String::new()),
@@ -509,17 +515,13 @@ impl KinewrightApp {
             && review.origin.current(self)
         {
             let position = review.origin.position;
-            if review.centre == review.origin.key.centre
-                && let State::Ready(monitor) =
-                    std::mem::replace(&mut review.state, State::Failed(String::new()))
-                && let Some(pair) = monitor.player.into_prepared()
+            if let State::Ready(monitor) =
+                std::mem::replace(&mut review.state, State::Failed(String::new()))
+                && let Some(prepared) = monitor.into_cached(review.origin.key.centre)
             {
                 self.comparison_cache.slot = Some(Slot {
                     key: Arc::clone(&review.origin.key),
-                    phase: Phase::Ready(Box::new(Prepared {
-                        pair,
-                        charges: monitor.charges,
-                    })),
+                    phase: Phase::Ready(prepared),
                     cancel: AgentCancel::default(),
                     progress: Arc::default(),
                 });
@@ -590,7 +592,9 @@ impl Review {
             self.state = match rx.try_recv() {
                 Ok(Ok(mut monitor)) if self.origin.matches_branch(app) => {
                     monitor.player.set_side(self.side);
-                    monitor.player.toggle();
+                    if self.autoplay {
+                        monitor.player.toggle();
+                    }
                     State::Ready(Box::new(monitor))
                 }
                 Ok(Ok(_)) => State::Failed(
@@ -603,10 +607,12 @@ impl Review {
                 }
             };
         }
-        if let State::Ready(monitor) = &mut self.state
-            && let Err(e) = monitor.player.update()
-        {
-            self.state = State::Failed(e.to_string());
+        if let State::Ready(monitor) = &mut self.state {
+            if let Err(e) = monitor.player.update() {
+                self.state = State::Failed(e.to_string());
+            } else if let Some(centre) = monitor.finish_switch() {
+                self.centre = centre;
+            }
         }
     }
 
@@ -667,8 +673,18 @@ impl Review {
                         });
                     }
                     State::Ready(monitor) => {
-                        reload = monitor.show(ui, &self.sources);
+                        let request = monitor.show(ui, &self.sources);
                         self.side = monitor.player.side();
+                        self.autoplay = monitor.player.playing();
+                        if !close {
+                            reload = monitor.drive_neighbors(
+                                app,
+                                ui.ctx(),
+                                &self.sources,
+                                &self.origin,
+                                request,
+                            );
+                        }
                     }
                 }
             });
@@ -747,9 +763,13 @@ impl Monitor {
         let compact = ui.available_width() < 560.0;
         cut_buttons(ui, p, sources, compact);
         ui.add_space(space::TWO);
+        let mut controls = 164.0;
+        if range.end.0 - range.start.0 < sources.duration.0 {
+            controls += ui.text_style_height(&egui::TextStyle::Small) + ui.spacing().item_spacing.y;
+        }
         let size = egui::vec2(
             ui.available_width(),
-            (ui.available_height() - 164.0).max(60.0),
+            (ui.available_height() - controls).max(60.0),
         );
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let shown = (p.side(), p.position());
@@ -803,29 +823,17 @@ impl Monitor {
             ui.separator();
             ui.horizontal(|ui| {
                 let compact = ui.available_width() < 540.0;
-                if ui
-                    .add_enabled(
-                        range.start.0 > 0,
-                        egui::Button::new(if compact { "Previous" } else { "Previous loop" }),
-                    )
-                    .clicked()
-                {
-                    reload = Some(TimeCode(range.start.0 - (length + 1) / 2));
-                }
-                if ui
-                    .add_enabled(
-                        range.end < sources.duration,
-                        egui::Button::new(if compact { "Next" } else { "Next loop" }),
-                    )
-                    .clicked()
-                {
-                    reload = Some(TimeCode(range.end.0.saturating_add(length / 2)));
+                for direction in [Direction::Previous, Direction::Next] {
+                    if let Some(at) = self.neighbors.button(ui, direction, compact) {
+                        reload = Some(at);
+                    }
                 }
                 if !compact {
                     ui.label("Centre on");
                 }
                 ui.spacing_mut().slider_width = (ui.available_width() - 100.0).clamp(60.0, 480.0);
-                let response = ui.add(
+                let response = ui.add_enabled(
+                    !self.neighbors.switching(),
                     egui::Slider::new(&mut self.centre, 0..=sources.duration.0 - 1)
                         .show_value(false)
                         .trailing_fill(true),
@@ -835,6 +843,7 @@ impl Monitor {
                 }
                 ui.label(format_timecode(TimeCode(self.centre), sources.fps));
             });
+            self.neighbors.status(ui);
         }
         reload
     }
@@ -1012,6 +1021,14 @@ mod tests {
         ctx: &egui::Context,
         draw: fn(&mut KinewrightApp, &mut egui::Ui),
     ) {
+        click_button(app, ctx, draw, "Play A/B");
+    }
+    fn click_button(
+        app: &mut KinewrightApp,
+        ctx: &egui::Context,
+        draw: fn(&mut KinewrightApp, &mut egui::Ui),
+        label: &str,
+    ) {
         let mut panel = |events| panel_frame(app, ctx, draw, events);
         let output = panel(vec![]);
         let pos = output
@@ -1019,13 +1036,13 @@ mod tests {
             .iter()
             .find_map(|s| {
                 if let egui::Shape::Text(t) = &s.shape
-                    && t.galley.text() == "Play A/B"
+                    && t.galley.text() == label
                 {
                     return Some(s.shape.visual_bounding_rect().center());
                 }
                 None
             })
-            .expect("the review panel offers A/B playback");
+            .unwrap_or_else(|| panic!("missing {label}"));
         for pressed in [true, false] {
             let _ = panel(vec![
                 egui::Event::PointerMoved(pos),
@@ -1193,14 +1210,14 @@ mod tests {
         in1_shutdown(&mut app);
     }
 
-    fn colour_clip(colour: &str) -> kinewright_media::test_support::GeneratedMedia {
+    fn colour_clip(filter: &str) -> kinewright_media::test_support::GeneratedMedia {
         kinewright_media::test_support::GeneratedMedia::ffmpeg(
             "ab-branch",
             &[
                 "-f",
                 "lavfi",
                 "-i",
-                &format!("color={colour}:s=160x90:r=24:d=1"),
+                &format!("color={filter}"),
                 "-vf",
                 "setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
                 "-c:v",
@@ -1220,10 +1237,127 @@ mod tests {
         )
     }
 
+    fn draw_monitor(app: &mut KinewrightApp, ui: &mut egui::Ui) {
+        assert!(app.show_comparison(ui));
+    }
+
+    fn wait_for_window(app: &mut KinewrightApp, ctx: &egui::Context, start: i64) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let p = player(app);
+            p.test_output(128);
+            paint(app, ctx, None);
+            if player(app).range().start == TimeCode(start) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "window {start} never became audible"
+            );
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    #[test]
+    fn adjacent_loops_reuse_both_directions_without_interrupting_the_monitor() {
+        use kinewright_media::test_support::single_clip_document;
+        let file = colour_clip(
+            "red:s=160x90:r=6:d=12,drawbox=color=blue:t=fill:enable='gte(t,4)',drawbox=color=green:t=fill:enable='gte(t,8)'",
+        );
+        let mut retire = crate::studio::tests::Retire::default();
+        let probe = kinewright_media::FfmpegMediaEngine::legacy_fixture().unwrap();
+        let doc = single_clip_document(probe.probe(file.path()).unwrap());
+        drop(probe);
+        let clip = doc.tracks[0].clips[0].id;
+        let (mut app, engine) = in1_harness(doc);
+        retire.arm(&engine);
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        egui_extras::install_image_loaders(&ctx);
+        app.poll_background(&ctx);
+        let branch = app.focused().threads[0].branch.clone();
+        branch
+            .core()
+            .request(Command::Do(Operation::SetClipEnabled {
+                clip,
+                enabled: false,
+            }))
+            .unwrap();
+        app.seek_to(TimeCode(36));
+        app.compare_branch(&ctx, 0, &branch.compare().unwrap());
+        wait(&mut app, &ctx);
+        let initial = player(&mut app).picture().unwrap().rgba.clone();
+        assert!(initial[2] > 150);
+        let grant = app.focused().legacy_media().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            paint(&mut app, &ctx, None);
+            let State::Ready(m) = &app.comparison.as_ref().unwrap().state else {
+                panic!("lost playback")
+            };
+            if m.neighbors.both_ready() {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let opened = grant.locator_opens();
+        // Any decode would now stall. Revalidation still runs on a worker.
+        let gate = Arc::clone(&app.comparison_cache.render);
+        let guard = gate.lock().unwrap();
+        player(&mut app).set_side(Side::B);
+        player(&mut app).test_output(10);
+        click_button(&mut app, &ctx, draw_monitor, "Next loop");
+        wait_for_window(&mut app, &ctx, 48);
+        let p = player(&mut app);
+        assert!(p.playing());
+        assert_eq!(p.side(), Side::B);
+        assert!(p.picture().unwrap().rgba[1] < 10);
+        p.set_side(Side::A);
+        p.test_output(10);
+        assert!(p.picture().unwrap().rgba[1] > 80);
+        p.toggle();
+        click_button(&mut app, &ctx, draw_monitor, "Previous loop");
+        wait_for_window(&mut app, &ctx, 24);
+        let p = player(&mut app);
+        assert!(!p.playing());
+        assert_eq!(p.position(), TimeCode(24));
+        assert!(Arc::ptr_eq(&initial, &p.picture().unwrap().rgba));
+        assert_eq!(grant.locator_opens(), opened);
+        drop(guard);
+        // Hold the next speculative admission. A click must join that job
+        // without stopping the visible loop or starting another decoder.
+        let hold = grant.hold_work();
+        player(&mut app).toggle();
+        paint(&mut app, &ctx, None);
+        hold.wait(1);
+        click_button(&mut app, &ctx, draw_monitor, "Previous loop");
+        let p = player(&mut app);
+        p.test_output(9000);
+        assert!(p.playing() && p.position() > TimeCode(24));
+        drop(hold);
+        wait_for_window(&mut app, &ctx, 0);
+        assert!(player(&mut app).picture().unwrap().rgba[0] > 150);
+        app.close_comparison();
+        assert_eq!(app.program_position(), TimeCode(36));
+        assert!(matches!(
+            app.comparison_cache.slot.as_ref().map(|s| &s.phase),
+            Some(Phase::Ready(_))
+        ));
+        app.compare_branch(&ctx, 0, &branch.compare().unwrap());
+        wait(&mut app, &ctx);
+        assert!(Arc::ptr_eq(
+            &initial,
+            &player(&mut app).picture().unwrap().rgba
+        ));
+        app.close_comparison();
+        in1_shutdown(&mut app);
+    }
+
     #[test]
     fn branch_review_is_read_only_and_an_obsolete_load_cannot_steal_a_seek() {
         use kinewright_media::test_support::single_clip_document;
-        let file = colour_clip("red");
+        let file = colour_clip("red:s=160x90:r=24:d=1");
         let mut retire = crate::studio::tests::Retire::default();
         let probe = kinewright_media::FfmpegMediaEngine::legacy_fixture().unwrap();
         let doc = single_clip_document(probe.probe(file.path()).unwrap());
@@ -1275,7 +1409,7 @@ mod tests {
         assert!(Arc::ptr_eq(&original, &app.focused().document));
         assert_eq!(branch.compare().unwrap(), comparison);
         // Replacing the source changes neither revision nor the playhead.
-        let blue = colour_clip("blue");
+        let blue = colour_clip("blue:s=160x90:r=24:d=1");
         std::fs::rename(blue.path(), file.path()).unwrap();
         click_play(&mut app, &ctx, branch_panel);
         wait(&mut app, &ctx);

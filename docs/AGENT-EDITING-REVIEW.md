@@ -145,11 +145,19 @@ Kinewright is building the loop in memory. You can choose **Play A/B** right
 away to continue that work or wait for **A/B ready**. The audio device opens
 only when you press Play.
 
-Press **Esc** and reopen the same comparison to reuse the loop. Kinewright
-keeps one pair while the panel is open. Moving the branch review playhead,
-editing either cut or replacing a kept version changes the comparison.
-Playback checks local source files and Studio read permissions again before
-using the saved pictures and sound.
+During playback, Kinewright prepares **Next loop** first, then **Previous
+loop**. Each button lights up when its loop is ready. You can choose a loop
+while it is still preparing. The current section keeps playing until the
+new one is ready. Playback stays on the same audio device and starts the
+new section on the selected cut. At either end of the edit, adjacent loops
+can overlap to keep a full loop in view.
+
+The player keeps up to three sections in memory, each with both cuts.
+Press **Esc** to return to the saved playhead. If the original section is
+still cached, the review panel keeps just that pair for reopening. Moving
+the branch review playhead, editing either cut or replacing a kept version
+changes the comparison. Playback checks local source files and Studio read
+permissions again before using saved pictures and sound.
 
 | Control | Result |
 | --- | --- |
@@ -157,7 +165,8 @@ using the saved pictures and sound.
 | **Space** | Pause or resume both cuts together. |
 | **←** or **→** | Pause and step one frame. |
 | Click or drag on either peak row | Pause at that frame. Each row shows the highest audio sample magnitude for each frame. |
-| **Previous loop**, **Next loop** or **Centre on** | Prepare another section of a longer edit. |
+| **Previous loop** or **Next loop** | Start the adjacent section at its first frame. If paused, stay paused. |
+| **Centre on** | Choose a section anywhere in the edit. |
 | **Esc** or **Return** button | Leave review and return to the saved playhead, paused. |
 
 The player prepares up to four seconds or 240 frames per cut, whichever is
