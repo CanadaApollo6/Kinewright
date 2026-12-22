@@ -102,6 +102,31 @@ the start of its take's WAV. Divide the offset by 48,000 for elapsed seconds.
 At 30000/1001 fps a review starting on frame 1 labels frame 2 with sample
 1,602. The two boundaries fall at samples 1,601 and 3,203.
 
+### Let the next line start under the previous picture
+
+Suppose the picture and sound both cut at frame 24. At 24 fps, a six-frame
+J-cut brings the next voice in a quarter second early. Check that the
+incoming clip has those six frames of source audio before its current In.
+In `get_timeline_state`, find the two adjacent sound clips and their linked
+picture clips. If the sound clips are 3 and 4, send this operation in
+`prepare_edit_plan`.
+
+```json
+{"op": "roll_edit", "left_clip": 3, "right_clip": 4, "to": 18}
+```
+
+Leave the picture clips and links alone. Compare frames 16 through 27 with
+`compare_motion`. Check that the new sound starts at 18 and both pictures
+still cut at 24. Listen for a clipped word on either side. For an L-cut,
+extend the outgoing sound past the picture cut instead. Check that the
+outgoing clip has enough source audio after its Out.
+
+To move the whole edit two frames later, roll the picture to 26 and the
+sound to 20 in the same plan. Each track keeps its own cut and the voice
+still leads by six frames. For a different moment in the same slot, use
+`slip_clip` with `new_source_in` in source frames. To move the slot and
+resize its two neighbors, use `slide_clip` with `to` in timeline frames.
+
 ### Choose the review format
 
 Ranges include the start and exclude the end. Handles stop at the document

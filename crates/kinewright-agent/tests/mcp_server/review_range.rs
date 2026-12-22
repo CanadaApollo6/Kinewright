@@ -691,12 +691,7 @@ async fn compare_motion_uses_common_handles_and_delivers_each_cuts_own_picture_a
             .decode(&review.content[base + 49].as_audio().unwrap().data)
             .unwrap();
         assert_eq!(wav.len(), 44 + 4 * 48_000);
-        let tone = wav[44..]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .position(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 980)
-            .unwrap();
+        let tone = tone_start(&wav).unwrap();
         assert!(
             tone.abs_diff((6 - shift) * 2000) < 128,
             "{label} tone at {tone}"
@@ -714,6 +709,112 @@ async fn compare_motion_uses_common_handles_and_delivers_each_cuts_own_picture_a
             .text
             .contains("revision conflict")
     );
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
+fn tone_start(wav: &[u8]) -> Option<usize> {
+    wav[44..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .position(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 980)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_j_cut_brings_in_the_next_line_under_the_old_picture_and_keeps_both_links() {
+    use kinewright_core::{Command, Event, LinkId};
+
+    let input = fixture();
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let mut asset = media.probe(input.path()).unwrap();
+    asset.id = AssetId(42);
+    mark_tone(&media, &asset);
+    let mut doc = single_clip_document(asset);
+    let left = &mut doc.tracks[0].clips[0];
+    left.source_range.end = TimeCode(24);
+    left.link = Some(LinkId(1));
+    let mut right = left.clone();
+    right.id = ClipId(2);
+    right.link = Some(LinkId(2));
+    right.timeline_start = TimeCode(24);
+    right.source_range = TimeCode(36)..TimeCode(60);
+    doc.tracks[0].clips.push(right);
+    let mut audio = doc.tracks[0].clone();
+    audio.id = TrackId(2);
+    audio.kind = TrackKind::Audio;
+    audio.clips[0].id = ClipId(3);
+    audio.clips[1].id = ClipId(4);
+    for picture in &mut doc.tracks[0].clips {
+        picture.picture_only = true;
+    }
+    doc.tracks.push(audio);
+    doc.duration = TimeCode(48);
+
+    let core = Core::for_test(doc.clone()).unwrap();
+    let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+    let plan = prepare_plan(
+        &client,
+        0,
+        json!([{"op":"roll_edit","left_clip":3,"right_clip":4,"to":18}]),
+    )
+    .await;
+    assert_success(&plan);
+    let id = &plan.structured_content.as_ref().unwrap()["plan_id"];
+    let review = invoke_capability(
+        &client,
+        "get_review_range",
+        json!({
+            "expected_revision": 0, "plan_id": id,
+            "range": {"start": 16, "end": 28}, "format": "compare_motion"
+        }),
+    )
+    .await;
+    assert_success(&review);
+    let pictures = review
+        .content
+        .iter()
+        .filter(|c| c.as_image().is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(pictures.len(), 24);
+    for (n, (a, b)) in pictures[..12].iter().zip(&pictures[12..]).enumerate() {
+        assert_eq!(frame_is_white(a, "image/jpeg"), 16 + n >= 24);
+        assert!(
+            a.as_image() == b.as_image(),
+            "picture changed at frame {}",
+            16 + n
+        );
+    }
+    let starts = review
+        .content
+        .iter()
+        .filter_map(|c| c.as_audio())
+        .map(|audio| tone_start(&BASE64.decode(&audio.data).unwrap()))
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(starts.as_slice(), [None, Some(at)] if at.abs_diff(4_000) < 128),
+        "tone onsets {starts:?}"
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_str(&review.content.last().unwrap().as_text().unwrap().text).unwrap();
+    let takes = &manifest["takes"];
+    assert_eq!(takes["A"]["cached_words"]["words"], json!([]));
+    assert_eq!(takes["B"]["cached_words"]["words"][0]["start"], 18);
+    assert_eq!(query_document(&core), doc);
+    assert_success(&client.call_tool(commit_request(0, &plan)).await.unwrap());
+    let mut expected = doc.clone();
+    expected.tracks[1].clips[0].source_range.end = TimeCode(18);
+    expected.tracks[1].clips[1].source_range.start = TimeCode(30);
+    expected.tracks[1].clips[1].timeline_start = TimeCode(18);
+    assert_eq!(query_document(&core), expected);
+    let Event::DocumentChanged { doc: restored, .. } = core.request(Command::Undo).unwrap() else {
+        panic!("a single undo should restore both cuts");
+    };
+    assert_eq!(*restored, doc);
     client.cancel().await.unwrap();
     server.shutdown();
 }
