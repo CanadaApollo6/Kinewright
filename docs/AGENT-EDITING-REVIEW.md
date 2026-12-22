@@ -145,6 +145,14 @@ Kinewright is preparing the first section. You can choose **Play A/B** right
 away to continue that work or wait for **A/B ready**. The audio device opens
 only when you press Play.
 
+![A/B review paused at frame 162. The loudest peak on B is nine frames earlier than on A.](assets/ab-review.png)
+
+In this test clip, the loudest cue lands at frame 162 in A and frame 153
+in B. Click the peak on the lower row to pause at frame 153. Press **A**
+and **B** to compare the pictures there, then press **Space** to hear how
+the cue lines up with the action. The white line marks the same frame on
+both rows.
+
 **Continuous** starts at the beginning of the section around your playhead
 and plays through to the end of the longer cut. Kinewright prepares the next
 section first, then the previous one. Each navigation button lights up when

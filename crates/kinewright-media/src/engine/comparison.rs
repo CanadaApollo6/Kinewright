@@ -109,18 +109,81 @@ struct Version {
     grant: Option<LegacyMediaGrant>,
 }
 
+fn review_permit(media: &SessionMedia) -> Result<std::sync::MutexGuard<'_, ()>, MediaError> {
+    media
+        .review_render
+        .try_lock()
+        .map_err(|_| MediaError::Backend("Another review is rendering. Try again shortly.".into()))
+}
+
 impl Version {
+    fn pair(
+        media: &[Arc<SessionMedia>; 2],
+        documents: &[Arc<Document>; 2],
+        window: &Window,
+        cancel: &AgentCancel,
+        progress: &mut impl FnMut(),
+    ) -> Result<[Self; 2], MediaError> {
+        // The pair is a single review. Exclude other reviews for the whole
+        // render, taking the shared engine's permit only once.
+        let _a = review_permit(&media[0])?;
+        let _b = (!Arc::ptr_eq(&media[0].engine, &media[1].engine))
+            .then(|| review_permit(&media[1]))
+            .transpose()?;
+        // Stop the sibling on failure without cancelling the caller's token.
+        let failed = AtomicBool::new(false);
+        let stopped = || cancel.is_cancelled() || failed.load(Ordering::Relaxed);
+        let render = |i: usize, tick: &mut dyn FnMut()| {
+            Self::render(&media[i], &documents[i], window, stopped, tick, None)
+                .inspect_err(|_| failed.store(true, Ordering::Relaxed))
+        };
+        std::thread::scope(|scope| {
+            // Keep progress callbacks on the caller, including callbacks
+            // that borrow local state. Each cut emits at most 240 ticks.
+            let (tx, rx) = crossbeam_channel::bounded(window.edges.len() - 1);
+            let deny_locators = crate::locator::opens_denied();
+            let worker = std::thread::Builder::new()
+                .name("kinewright-ab-b".into())
+                .spawn_scoped(scope, move || {
+                    let _deny = deny_locators.then(crate::locator::DenyLocatorOpens::enter);
+                    cancel.scope(|| {
+                        render(1, &mut || {
+                            let _ = tx.send(());
+                        })
+                    })
+                });
+            let Ok(worker) = worker else {
+                return Ok([render(0, progress)?, render(1, progress)?]);
+            };
+            let a = render(0, &mut || {
+                progress();
+                for () in rx.try_iter() {
+                    progress();
+                }
+            });
+            for () in rx {
+                progress();
+            }
+            let b = worker
+                .join()
+                .map_err(|_| MediaError::Backend("A/B renderer stopped".into()))?;
+            match (a, b) {
+                // Report the original error when B stopped A.
+                (Err(MediaError::Cancelled), Err(error)) => Err(error),
+                (Ok(_), Ok(_)) if cancel.is_cancelled() => Err(MediaError::Cancelled),
+                (a, b) => Ok([a?, b?]),
+            }
+        })
+    }
+
     fn render(
         media: &SessionMedia,
         doc: &Arc<Document>,
         window: &Window,
-        cancel: &AgentCancel,
-        progress: &mut impl FnMut(),
+        stopped: impl Fn() -> bool,
+        progress: &mut dyn FnMut(),
         cached_pictures: Option<Vec<FrameTexture>>,
     ) -> Result<Self, MediaError> {
-        let _render = media.review_render.try_lock().map_err(|_| {
-            MediaError::Backend("Another review is rendering. Try again shortly.".into())
-        })?;
         let inputs = media.inputs_for(Arc::clone(doc))?;
         let legacy = if inputs.is_none() {
             Some(media.legacy_grant()?)
@@ -136,7 +199,7 @@ impl Version {
                 .map(crate::owned_io::ReadAuthority::local_grant)
         });
         let check = || {
-            if cancel.is_cancelled() {
+            if stopped() {
                 return Err(MediaError::Cancelled);
             }
             grant.as_ref().map_or(Ok(()), LegacyMediaGrant::check)
@@ -723,17 +786,7 @@ impl PreparedComparison {
                 "Cannot verify all A/B sources for reuse".into(),
             ));
         }
-        let mut render = |i: usize| {
-            Version::render(
-                &media[i],
-                &documents[i],
-                &window,
-                cancel,
-                &mut progress,
-                None,
-            )
-        };
-        let versions = [render(0)?, render(1)?];
+        let versions = Version::pair(&media, &documents, &window, cancel, &mut progress)?;
         Ok(Self {
             media,
             documents,
@@ -813,12 +866,13 @@ impl PreparedComparison {
                 rate,
             )?;
             for (i, version) in self.versions.iter_mut().enumerate() {
+                let _permit = review_permit(&self.media[i])?;
                 let pictures = std::mem::take(&mut version.pictures);
                 *version = Version::render(
                     &self.media[i],
                     &self.documents[i],
                     &self.window,
-                    cancel,
+                    || cancel.is_cancelled(),
                     &mut || {},
                     Some(pictures),
                 )?;
@@ -1352,9 +1406,71 @@ mod tests {
     }
 
     #[test]
-    fn preloaded_picture_and_sound_follow_each_cut_and_pad_only_the_shorter_tail() {
-        use crate::test_support::{GeneratedMedia, single_clip_document};
-        let file = GeneratedMedia::ffmpeg(
+    fn two_cuts_share_one_review_until_both_workers_stop() {
+        let fixture = super::super::FfmpegMediaEngine::legacy_fixture().unwrap();
+        let origin = MediaSourceOrigin::new_project();
+        let grant = origin.legacy_media().unwrap();
+        let clip = comparison_clip();
+        let doc = Arc::new(crate::test_support::single_clip_document(
+            fixture.probe(clip.path()).unwrap(),
+        ));
+        let docs = [Arc::clone(&doc), Arc::clone(&doc)];
+        let media = docs
+            .clone()
+            .map(|d| fixture.engine().legacy_media(grant.clone(), d));
+        let window = Window::new([&doc, &doc], TimeCode::ZERO, 48_000).unwrap();
+        let cancel = AgentCancel::default();
+        std::thread::scope(|scope| {
+            let hold = grant.hold_work();
+            let pair = scope.spawn(|| Version::pair(&media, &docs, &window, &cancel, &mut || {}));
+            hold.wait(2);
+            assert!(review_permit(&media[0]).is_err());
+            cancel.cancel();
+            drop(hold);
+            assert!(matches!(pair.join().unwrap(), Err(MediaError::Cancelled)));
+        });
+        assert!(grant.is_quiescent());
+        let caller = std::thread::current().id();
+        let mut count = 0;
+        PreparedComparison::prepare(media, TimeCode::ZERO, &AgentCancel::default(), || {
+            assert_eq!(std::thread::current().id(), caller);
+            count += 1;
+        })
+        .unwrap();
+        assert_eq!(count, 48);
+    }
+
+    #[test]
+    fn worker_respects_locator_restrictions_even_when_only_b_has_media() {
+        let fixture = super::super::FfmpegMediaEngine::legacy_fixture().unwrap();
+        let clip = comparison_clip();
+        let b = Arc::new(crate::test_support::single_clip_document(
+            fixture.probe(clip.path()).unwrap(),
+        ));
+        let a = Arc::new(Document {
+            fps: b.fps,
+            ..Document::default()
+        });
+        let window = Window::new([&a, &b], TimeCode::ZERO, 48_000).unwrap();
+        let docs = [a, b];
+        let origin = MediaSourceOrigin::new_project();
+        let grant = origin.legacy_media().unwrap();
+        let media = docs
+            .clone()
+            .map(|d| fixture.engine().legacy_media(grant.clone(), d));
+        let cancel = AgentCancel::default();
+        let deny = crate::locator::DenyLocatorOpens::enter();
+        assert!(Version::pair(&media, &docs, &window, &cancel, &mut || {}).is_err());
+        assert_eq!(grant.locator_opens(), 0);
+        drop(deny);
+        let mut count = 0;
+        Version::pair(&media, &docs, &window, &cancel, &mut || count += 1).unwrap();
+        assert_eq!(count, 24);
+        assert!(grant.locator_opens() > 0);
+    }
+
+    fn comparison_clip() -> crate::test_support::GeneratedMedia {
+        crate::test_support::GeneratedMedia::ffmpeg(
             "ab-playback",
             &[
                 "-f",
@@ -1385,7 +1501,13 @@ mod tests {
                 "1",
             ],
             "mp4",
-        );
+        )
+    }
+
+    #[test]
+    fn preloaded_picture_and_sound_follow_each_cut_and_pad_only_the_shorter_tail() {
+        use crate::test_support::single_clip_document;
+        let file = comparison_clip();
         let media = super::super::FfmpegMediaEngine::legacy_fixture().unwrap();
         let a = Arc::new(single_clip_document(media.probe(file.path()).unwrap()));
         let mut b = (*a).clone();

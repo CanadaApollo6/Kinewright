@@ -1427,12 +1427,18 @@ mod tests {
         assert_eq!(p.position(), TimeCode(24));
         assert!(Arc::ptr_eq(&initial, &p.picture().unwrap().rgba));
         assert_eq!(grant.locator_opens(), opened);
-        drop(guard);
+        // Resume the middle loop while the previous section is blocked on
+        // the decode gate. Continuous must still arm the cached next cut.
+        player(&mut app).toggle();
+        paint(&mut app, &ctx, None);
+        click_button(&mut app, &ctx, draw_monitor, "Continuous");
+        wait_for_continuation(&mut app, &ctx);
+        assert_eq!(grant.locator_opens(), opened);
+        click_button(&mut app, &ctx, draw_monitor, "Loop");
         // Hold the next speculative admission. A click must join that job
         // without stopping the visible loop or starting another decoder.
         let hold = grant.hold_work();
-        player(&mut app).toggle();
-        paint(&mut app, &ctx, None);
+        drop(guard);
         hold.wait(1);
         click_button(&mut app, &ctx, draw_monitor, "Previous loop");
         let p = player(&mut app);

@@ -341,6 +341,12 @@ impl Monitor {
                 neighbors.start(app, ctx, sources, self.player.source(), index, true);
             }
         }
+        // Resuming or leaving Loop can restore a ready next section while
+        // the previous one is still decoding. Revalidate ahead of that
+        // speculative work, but always honour an explicit jump.
+        if continuous && matches!(neighbors.entries[0], Entry::Ready(_)) {
+            neighbors.job.take_if(|j| j.index == 1 && !j.requested);
+        }
         if let Some(job) = &neighbors.job {
             if !job.requested {
                 return None;
