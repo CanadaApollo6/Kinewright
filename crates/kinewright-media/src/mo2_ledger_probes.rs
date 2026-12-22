@@ -137,7 +137,7 @@ fn failed_frame(c: &Compositor, good: &WorkingFrame) -> FrameResources {
     let layers = [layer(good), layer(&bad)];
     let (w, h) = (good.width, good.height);
     assert!(
-        c.stage_layers(w, h, &layers, None, None, &mut staged)
+        c.stage_frame(w, h, &layers, None, None, &mut staged)
             .is_err()
     );
     staged

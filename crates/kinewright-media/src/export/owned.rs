@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, Seek, SeekFrom, Write},
@@ -12,8 +12,8 @@ use std::{
 
 use ffmpeg_next as ffmpeg;
 use kinewright_core::{
-    ClipContent, Document, ExportReport, ExportSettings, FrameRounding, MediaError, ProgressSink,
-    TimeCode, TrackKind, map_frames_with_rounding, value_at_keys,
+    ClipContent, CompositeId, Document, ExportReport, ExportSettings, FrameRounding, MediaError,
+    ProgressSink, Rational, TimeCode, Timeline, TrackKind, map_frames_with_rounding, value_at_keys,
 };
 
 use crate::{
@@ -22,6 +22,7 @@ use crate::{
     compositor::GpuContext,
     decode::backend,
     owned_io::{CertifiedSource, CursorReservation, LifetimeGuard, PlaybackInputs},
+    render::shot_raster,
 };
 
 use super::{
@@ -172,11 +173,13 @@ fn export_with_cleanup(
     refuse_path_effects(document)?;
     let _no_locators = crate::locator::DenyLocatorOpens::enter();
     let staging = (target.reserve_staging)(target.staging_bytes).map_err(MediaError::Backend)?;
-    let generated_layers = peak_generated_layers(document, &checks)?;
-    let pixels = u64::from(settings.resolution.0) * u64::from(settings.resolution.1);
-    let generated_bytes = pixels
-        .saturating_mul(8)
-        .saturating_mul(generated_layers as u64);
+    let (generated_layers, generated_bytes) = peak_generated_layers(
+        document.timeline(),
+        settings.resolution,
+        settings.fps,
+        &checks,
+        &mut HashMap::new(),
+    )?;
     let bytes =
         working_bytes(document, settings, target.staging_bytes).saturating_add(generated_bytes);
     let _working =
@@ -257,7 +260,8 @@ fn export_with_cleanup(
 }
 
 fn refuse_path_effects(document: &Document) -> Result<(), MediaError> {
-    for clip in document.tracks.iter().flat_map(|track| &track.clips) {
+    let tracks = document.reachable_tracks();
+    for clip in tracks.into_iter().flat_map(|track| &track.clips) {
         if let Some(effect) = clip.effects.iter().find(|effect| effect.name == "cube_lut") {
             return Err(MediaError::OwnedExportInputUnavailable {
                 input: format!("clip {} effect {} (cube_lut)", clip.id, effect.id),
@@ -267,25 +271,52 @@ fn refuse_path_effects(document: &Document) -> Result<(), MediaError> {
     Ok(())
 }
 
+/// The most layers, and bytes of them, each composite shot needs at each size it
+/// is drawn at.
+type ShotPeaks = HashMap<(CompositeId, (u32, u32)), (usize, u64)>;
+
 /// Count active generated layers on the actual output-frame grid. A validated
 /// track has no overlaps, and a Boolean enable curve changes at most once
 /// between adjacent keys under the renderer's monotone easing functions.
+///
+/// Returns the most layers and the most bytes of them at once, for a timeline
+/// drawn at `drawn` on the frames of `grid`. A clip showing a composite shot
+/// counts the most its shot ever needs; `shots` remembers those answers.
 fn peak_generated_layers(
-    document: &Document,
+    timeline: Timeline<'_>,
+    drawn: (u32, u32),
+    grid: Rational,
     checks: &ExportChecks<'_>,
-) -> Result<usize, MediaError> {
-    let mut events = BTreeMap::<TimeCode, i64>::new();
-    for track in document
+    shots: &mut ShotPeaks,
+) -> Result<(usize, u64), MediaError> {
+    let mut events = BTreeMap::<TimeCode, (i64, i64)>::new();
+    let one_layer = u64::from(drawn.0) * u64::from(drawn.1) * 8;
+    for track in timeline
         .tracks
         .iter()
         .filter(|track| track.kind == TrackKind::Video)
     {
-        for clip in track
-            .clips
-            .iter()
-            .filter(|clip| matches!(clip.content, ClipContent::Title(_) | ClipContent::Solid(_)))
-        {
-            let frames = document.clip_duration(clip).map_err(backend)?.0;
+        for clip in &track.clips {
+            let (layers, bytes) = match clip.content {
+                ClipContent::Title(_) | ClipContent::Solid(_) => (1, one_layer),
+                ClipContent::Composite(id) => {
+                    let shot = timeline.project.composite_timeline(id).ok_or_else(|| {
+                        MediaError::Backend(format!("composite shot {id} is missing"))
+                    })?;
+                    let raster = shot_raster(shot.resolution, timeline.resolution, drawn);
+                    if let Some(known) = shots.get(&(id, raster)) {
+                        *known
+                    } else {
+                        let peak = peak_generated_layers(shot, raster, shot.fps, checks, shots)?;
+                        shots.insert((id, raster), peak);
+                        peak
+                    }
+                }
+                _ => continue,
+            };
+            let layers = i64::try_from(layers).map_err(backend)?;
+            let bytes = i64::try_from(bytes).map_err(backend)?;
+            let frames = timeline.clip_duration(clip).map_err(backend)?.0;
             let keys = clip
                 .enabled_curve
                 .as_ref()
@@ -327,28 +358,26 @@ fn peak_generated_layers(
                         .timeline_start
                         .checked_add(TimeCode(local))
                         .ok_or_else(|| MediaError::Backend("export layer time overflow".into()))?;
-                    map_frames_with_rounding(
-                        project,
-                        document.fps,
-                        checks.settings.fps,
-                        FrameRounding::Ceil,
-                    )
-                    .map_err(backend)
+                    map_frames_with_rounding(project, timeline.fps, grid, FrameRounding::Ceil)
+                        .map_err(backend)
                 };
-                *events.entry(output_at(from)?).or_default() += 1;
-                *events.entry(output_at(to)?).or_default() -= 1;
+                let from = events.entry(output_at(from)?).or_default();
+                *from = (from.0 + layers, from.1.saturating_add(bytes));
+                let to = events.entry(output_at(to)?).or_default();
+                *to = (to.0 - layers, to.1.saturating_sub(bytes));
             }
         }
     }
-    let peak = events
-        .into_values()
-        .scan(0_i64, |live, delta| {
-            *live += delta;
-            Some(*live)
-        })
-        .max()
-        .unwrap_or(0);
-    usize::try_from(peak).map_err(backend)
+    let mut live = (0_i64, 0_i64);
+    let mut peak = (0_i64, 0_i64);
+    for (layers, bytes) in events.into_values() {
+        live = (live.0 + layers, live.1.saturating_add(bytes));
+        peak = (peak.0.max(live.0), peak.1.max(live.1));
+    }
+    Ok((
+        usize::try_from(peak.0).map_err(backend)?,
+        u64::try_from(peak.1).map_err(backend)?,
+    ))
 }
 
 fn working_bytes(document: &Document, settings: &ExportSettings, staging: u64) -> u64 {

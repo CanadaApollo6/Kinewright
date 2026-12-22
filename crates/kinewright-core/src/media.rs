@@ -309,9 +309,10 @@ pub fn export_lut_preflight_with(
 /// Every node that references one asset and could evaluate on some frame.
 fn possibly_active_lut_references(document: &Document, id: LutAssetId) -> Vec<(ClipId, EffectId)> {
     let referencing = document.lut_asset_references(id);
+    // Shots included: a look inside one is drawn wherever the shot is shown.
     document
-        .tracks
-        .iter()
+        .reachable_tracks()
+        .into_iter()
         .flat_map(|track| &track.clips)
         .flat_map(|clip| clip.effects.iter().map(move |effect| (clip.id, effect)))
         .filter(|(clip, effect)| {

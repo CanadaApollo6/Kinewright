@@ -90,7 +90,7 @@ pub(super) fn operation_cases() -> std::collections::BTreeMap<String, OperationC
         .iter()
         .flat_map(|variant| variant["properties"].as_object().unwrap().keys().cloned())
         .collect();
-    assert_eq!(expected.len(), 67, "OPERATION_KIND_COUNT");
+    assert_eq!(expected.len(), 74, "OPERATION_KIND_COUNT");
     assert_eq!(
         cases
             .keys()

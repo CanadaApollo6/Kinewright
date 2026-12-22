@@ -1181,8 +1181,9 @@ impl KinewrightApp {
                     cue,
                 });
             if project_index == self.focused_project {
-                self.projects[project_index].position =
-                    TimeCode(cue.0.min(after.duration.0.saturating_sub(1).max(0)));
+                self.projects[project_index].set_main_position(TimeCode(
+                    cue.0.min(after.duration.0.saturating_sub(1).max(0)),
+                ));
             }
         } else {
             self.projects[project_index].threads[thread_index]
@@ -1423,7 +1424,7 @@ impl KinewrightApp {
         }
         let at = TimeCode(
             self.projects[project_index]
-                .position
+                .main_position()
                 .0
                 .clamp(0, document.duration.0.saturating_sub(1)),
         );
@@ -2416,6 +2417,8 @@ impl KinewrightApp {
             });
         match card_action {
             Some(EditCardAction::Review(cue)) => {
+                // The edit is on the main timeline.
+                self.leave_shots();
                 self.seek_to(cue);
                 self.play_program_from(self.projects[project_index].position);
             }

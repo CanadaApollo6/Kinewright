@@ -1027,7 +1027,9 @@ impl KinewrightApp {
         // to this session (N5 K3).
         if let Some(clip) = edits.motion_plan_request {
             let session = self.focused().id;
-            self.motion_plan_dialog = Some(crate::app::MotionPlanDialog::open(clip, session));
+            let timeline = self.focused().open_timeline();
+            self.motion_plan_dialog =
+                Some(crate::app::MotionPlanDialog::open(clip, session, timeline));
         }
         if let Some((clip, full_res)) = edits.solo_request {
             self.open_solo_dialog(clip, full_res);
@@ -1080,9 +1082,15 @@ impl KinewrightApp {
         let Some(index) = crate::project::session_index_by_id(held.session, &self.projects) else {
             return;
         };
-        if !self.projects[index]
+        // The clip's own timeline: the person may have stepped out of it.
+        let project = &self.projects[index];
+        let Some(timeline) = project.timeline_with_clip(record.clip) else {
+            return;
+        };
+        if !project
             .document
-            .clip(record.clip)
+            .every_clip()
+            .find(|clip| clip.id == record.clip)
             .is_some_and(|clip| clip.effects.iter().any(|node| node.id == record.effect))
         {
             return;
@@ -1092,12 +1100,14 @@ impl KinewrightApp {
             "{}#{gesture}",
             look_ab_coalesce_key(record.clip, record.effect)
         );
-        if let Err(error) =
-            self.projects[index].send_manual_command(kinewright_core::Command::DoBatchCoalesced {
+        if let Err(error) = self.projects[index].send_manual_to(
+            timeline,
+            kinewright_core::Command::DoBatchCoalesced {
                 operations: vec![ab_hold_restore_operation(record)],
                 coalesce_key,
-            })
-        {
+            },
+            None,
+        ) {
             // Appendix B row 63.
             self.note_manual_send_error(
                 error,
@@ -1135,7 +1145,7 @@ impl KinewrightApp {
         let id = ui.make_persistent_id("inspector-panel");
         let mut state =
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
-        if self.focused().title_text_focus.is_some() {
+        if self.focused().title_text_focus.is_some() || self.naming_in_inspector() {
             state.set_open(true);
         }
         state
@@ -1155,7 +1165,7 @@ impl KinewrightApp {
         if let Some(clip) = self
             .focused()
             .selected_clip
-            .and_then(|id| self.focused().document.clip(id))
+            .and_then(|id| self.focused().view().clip(id))
             .cloned()
         {
             match &clip.content {
@@ -1165,11 +1175,12 @@ impl KinewrightApp {
                 ClipContent::Adjustment | ClipContent::Solid(_) => {
                     self.generated_clip_inspector(ui, &clip);
                 }
+                ClipContent::Composite(shot) => self.shot_clip_inspector(ui, &clip, *shot),
             }
         } else if let Some(marker) = self
             .focused()
             .selected_marker
-            .and_then(|id| self.focused().document.marker(id))
+            .and_then(|id| self.focused().view().marker(id))
             .filter(|marker| !is_internal_marker(marker))
             .cloned()
         {
@@ -1183,7 +1194,7 @@ impl KinewrightApp {
 
     #[allow(clippy::too_many_lines)]
     fn media_clip_inspector(&mut self, ui: &mut egui::Ui, clip: &Clip) {
-        let Some(asset) = self.focused().document.asset(clip.asset).cloned() else {
+        let Some(asset) = self.focused().view().asset(clip.asset).cloned() else {
             ui.colored_label(color::STATUS_DANGER, "Media asset is missing");
             return;
         };
@@ -1225,7 +1236,7 @@ impl KinewrightApp {
         data_row(ui, "Source", &range_readout(&clip.source_range, asset.fps));
         let timeline_end = self
             .focused()
-            .document
+            .view()
             .clip_duration(clip)
             .map_or(clip.timeline_start, |duration| {
                 TimeCode(clip.timeline_start.0.saturating_add(duration.0))
@@ -1235,7 +1246,7 @@ impl KinewrightApp {
             "Timeline",
             &range_readout(
                 &(clip.timeline_start..timeline_end),
-                self.focused().document.fps,
+                self.focused().view().fps,
             ),
         );
         if let Some((width, height)) = asset.resolution {
@@ -1243,9 +1254,48 @@ impl KinewrightApp {
         }
 
         let mut pending = InspectorEdits::default();
-        let header_document = Arc::clone(&self.focused().document);
+        let header_document = Arc::clone(self.focused().view());
         let playhead_local = clip_playhead_local(clip, self.focused().position);
         clip_enable_header(ui, &header_document, clip, playhead_local, &mut pending);
+        self.speed_section(ui, clip, &mut pending);
+        if let Some(audio_clip) = audio_target_clip(self.focused().view(), clip.id) {
+            clip_audio_controls(
+                ui,
+                self.focused().view(),
+                &audio_clip,
+                clip_playhead_local(&audio_clip, self.focused().position),
+                &mut pending,
+            );
+        }
+
+        let document = Arc::clone(self.focused().view());
+        let availability = &self.focused().lut_availability;
+        let qc_clipping = self.color_qc.node_clipping();
+        let looks = LookInspectorContext {
+            document: &document,
+            availability,
+            qc_clipping: &qc_clipping,
+            store_unavailable: self.focused().lut_store_unavailable_reason(),
+        };
+        let clip_duration = document.clip_duration(clip).unwrap_or(TimeCode::ZERO);
+        // N5 K5: audio-only clips show no MOTION section at all.
+        if clip_shows_motion(&document, clip) {
+            motion_section(
+                ui,
+                clip,
+                playhead_local,
+                document.duration,
+                clip_duration,
+                clip_keeps_still_fit(&document, clip),
+                &mut pending,
+            );
+        }
+        effects_section(ui, clip, &looks, &mut pending);
+        transition_section(ui, &document, clip, &mut pending);
+        self.submit_inspector_edits(pending);
+    }
+
+    fn speed_section(&mut self, ui: &mut egui::Ui, clip: &Clip, pending: &mut InspectorEdits) {
         ui.add_space(space::TWO);
         ui.strong("Speed");
         let mut speed_percent = clip.speed_percent;
@@ -1276,12 +1326,12 @@ impl KinewrightApp {
         }
         if speed.changed() {
             match crate::timeline_ui::clip_speed_operations(
-                &self.focused().document,
+                self.focused().view(),
                 clip.id,
                 speed_percent,
             ) {
                 Ok(operations) if is_live_drag(&speed) => {
-                    let unchanged = operations.iter().all(|operation| matches!(operation, Operation::SetClipSpeed { clip, speed_percent } if self.focused().document.clip(*clip).is_some_and(|c| c.speed_percent == *speed_percent)));
+                    let unchanged = operations.iter().all(|operation| matches!(operation, Operation::SetClipSpeed { clip, speed_percent } if self.focused().view().clip(*clip).is_some_and(|c| c.speed_percent == *speed_percent)));
                     pending.extend_live_value(operations, speed_coalesce_key(clip.id), unchanged);
                 }
                 Ok(operations) => pending.extend(operations),
@@ -1295,39 +1345,79 @@ impl KinewrightApp {
                 }
             }
         }
-        if let Some(audio_clip) = audio_target_clip(&self.focused().document, clip.id) {
+    }
+
+    /// A composite shot on the timeline: the shot's name, then what this one
+    /// clip does with it.
+    fn shot_clip_inspector(
+        &mut self,
+        ui: &mut egui::Ui,
+        clip: &Clip,
+        shot: kinewright_core::CompositeId,
+    ) {
+        let document = Arc::clone(self.focused().view());
+        ui.colored_label(color::TEXT_MUTED, "Composite shot");
+        let width = ui.available_width();
+        self.shot_name_field(ui, crate::shots::NameField::Inspector, shot, width);
+        ui.horizontal(|ui| {
+            if ui
+                .button("Open shot")
+                .on_hover_text("Edit what is inside (double-click the clip)")
+                .clicked()
+            {
+                self.open_shot_in_clip(clip.id);
+            }
+            if ui
+                .button("Break apart")
+                .on_hover_text("Put the shot's own clips here in its place")
+                .clicked()
+            {
+                self.break_shot_apart(clip.id);
+            }
+        });
+        let duration = document.clip_duration(clip).unwrap_or(TimeCode::ZERO);
+        let end = TimeCode(clip.timeline_start.0.saturating_add(duration.0));
+        let rate = document.composite_fps(shot).unwrap_or(document.fps);
+        data_row(ui, "Shows", &range_readout(&clip.source_range, rate));
+        data_row(
+            ui,
+            "Timeline",
+            &range_readout(&(clip.timeline_start..end), document.fps),
+        );
+        let mut pending = InspectorEdits::default();
+        let playhead_local = clip_playhead_local(clip, self.focused().position);
+        clip_enable_header(ui, &document, clip, playhead_local, &mut pending);
+        self.speed_section(ui, clip, &mut pending);
+        if let Some(audio_clip) = audio_target_clip(&document, clip.id) {
             clip_audio_controls(
                 ui,
-                &self.focused().document,
+                &document,
                 &audio_clip,
                 clip_playhead_local(&audio_clip, self.focused().position),
                 &mut pending,
             );
         }
-
-        let document = Arc::clone(&self.focused().document);
-        let availability = &self.focused().lut_availability;
-        let qc_clipping = self.color_qc.node_clipping();
-        let looks = LookInspectorContext {
-            document: &document,
-            availability,
-            qc_clipping: &qc_clipping,
-            store_unavailable: self.focused().lut_store_unavailable_reason(),
-        };
-        let clip_duration = document.clip_duration(clip).unwrap_or(TimeCode::ZERO);
-        // N5 K5: audio-only clips show no MOTION section at all.
+        // A shot's sound on an audio track has no picture to work on.
         if clip_shows_motion(&document, clip) {
             motion_section(
                 ui,
                 clip,
                 playhead_local,
                 document.duration,
-                clip_duration,
-                clip_keeps_still_fit(&document, clip),
+                duration,
+                false,
                 &mut pending,
             );
+            let availability = &self.focused().lut_availability;
+            let qc_clipping = self.color_qc.node_clipping();
+            let looks = LookInspectorContext {
+                document: &document,
+                availability,
+                qc_clipping: &qc_clipping,
+                store_unavailable: self.focused().lut_store_unavailable_reason(),
+            };
+            effects_section(ui, clip, &looks, &mut pending);
         }
-        effects_section(ui, clip, &looks, &mut pending);
         transition_section(ui, &document, clip, &mut pending);
         self.submit_inspector_edits(pending);
     }
@@ -1338,7 +1428,7 @@ impl KinewrightApp {
         clip: &Clip,
         freeze: &kinewright_core::FreezeFrame,
     ) {
-        let Some(asset) = self.focused().document.asset(clip.asset).cloned() else {
+        let Some(asset) = self.focused().view().asset(clip.asset).cloned() else {
             ui.colored_label(color::STATUS_DANGER, "Freeze source asset is missing");
             return;
         };
@@ -1352,16 +1442,16 @@ impl KinewrightApp {
         );
         let duration = self
             .focused()
-            .document
+            .view()
             .clip_duration(clip)
             .unwrap_or(TimeCode::ZERO);
         data_row(
             ui,
             "Duration",
-            &frame_readout(duration, self.focused().document.fps),
+            &frame_readout(duration, self.focused().view().fps),
         );
         let mut pending = InspectorEdits::default();
-        let document = Arc::clone(&self.focused().document);
+        let document = Arc::clone(self.focused().view());
         let playhead_local = clip_playhead_local(clip, self.focused().position);
         clip_enable_header(ui, &document, clip, playhead_local, &mut pending);
         let availability = &self.focused().lut_availability;
@@ -1393,7 +1483,7 @@ impl KinewrightApp {
     /// MO2 R26: the adjustment / solid inspector — the freeze card's shape
     /// plus the solid colour editor.
     fn generated_clip_inspector(&mut self, ui: &mut egui::Ui, clip: &Clip) {
-        let document = Arc::clone(&self.focused().document);
+        let document = Arc::clone(self.focused().view());
         let solid = match clip.content {
             ClipContent::Solid(color) => Some(color),
             _ => None,
@@ -1444,7 +1534,7 @@ impl KinewrightApp {
         ui.strong("Title");
         let timeline_end = self
             .focused()
-            .document
+            .view()
             .clip_duration(clip)
             .map_or(clip.timeline_start, |duration| {
                 TimeCode(clip.timeline_start.0.saturating_add(duration.0))
@@ -1454,7 +1544,7 @@ impl KinewrightApp {
             "Timeline",
             &range_readout(
                 &(clip.timeline_start..timeline_end),
-                self.focused().document.fps,
+                self.focused().view().fps,
             ),
         );
         let focus_title = self.focused().title_text_focus == Some(clip.id);
@@ -1493,7 +1583,7 @@ impl KinewrightApp {
                 ParamValue::Text(draft.1.clone()),
             ));
         }
-        let title_document = Arc::clone(&self.focused().document);
+        let title_document = Arc::clone(self.focused().view());
         let playhead_local = clip_playhead_local(clip, self.focused().position);
         clip_enable_header(ui, &title_document, clip, playhead_local, &mut pending);
 
@@ -1565,7 +1655,7 @@ impl KinewrightApp {
         }
         let maximum = self
             .focused()
-            .document
+            .view()
             .clip_duration(clip)
             .map_or(0, |value| value.0.max(0));
         for (name, label, current) in [
@@ -1615,7 +1705,7 @@ impl KinewrightApp {
         data_row(
             ui,
             "Position",
-            &frame_readout(marker.position, self.focused().document.fps),
+            &frame_readout(marker.position, self.focused().view().fps),
         );
         let draft = self
             .focused_mut()
@@ -5801,11 +5891,19 @@ fn audio_target_clip(document: &kinewright_core::Document, selected: ClipId) -> 
         })
 }
 
-/// Whether this clip's media carries audio.
+/// Whether this clip's media, or the shot it shows, carries audio.
 ///
 /// `pub(crate)` for the AU1 mixer, which asks the same question per track:
 /// the two surfaces must agree on what "no audio" means (AU1 §5.1).
 pub(crate) fn clip_carries_audio(document: &kinewright_core::Document, clip: &Clip) -> bool {
+    if let Some(shot) = clip.content.composite() {
+        // Which of the shot's tracks it plays depends on the track it is on.
+        return document
+            .tracks
+            .iter()
+            .find(|track| track.clips.iter().any(|held| held.id == clip.id))
+            .is_some_and(|track| crate::shots::has_sound(document, shot, track.kind));
+    }
     clip.content.is_media()
         && document
             .asset(clip.asset)

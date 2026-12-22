@@ -408,7 +408,14 @@ impl History {
         policy: RetentionPolicy,
         bounds: RoleBounds,
     ) -> Result<Self, Error> {
-        let document = document.into();
+        let mut document = document.into();
+        // Every operation in a history is relative to the main timeline, and
+        // which shot was open is not stored with it.
+        if document.timeline_id() != crate::MAIN_TIMELINE
+            && let Some(main) = document.opened_at(crate::MAIN_TIMELINE)
+        {
+            document = Arc::new(main);
+        }
         document.validate().map_err(|error| {
             Error::Batch(BatchError::OperationFailed {
                 op_number: 1,

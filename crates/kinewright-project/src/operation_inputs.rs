@@ -182,7 +182,7 @@ impl ManualInputs {
     pub(crate) fn imports(operations: &[Operation]) -> bool {
         // As before this split: a hashed source names stored bytes.
         let owned = |fingerprint: &MediaSourceFingerprint| fingerprint.content_sha256.is_some();
-        operations.iter().any(|operation| match operation {
+        operations.iter().any(|operation| match operation.edit() {
             Operation::AddAsset { asset } => owned(&asset.source_fingerprint),
             Operation::RelinkAsset { candidate, .. } => owned(&candidate.fingerprint),
             Operation::AddLutAsset { .. } | Operation::AddTitle { .. } => true,
@@ -194,7 +194,7 @@ impl ManualInputs {
     }
     pub(crate) fn check(&self, operations: &[Operation]) -> Result<(), Error> {
         for operation in operations {
-            let admitted = match operation {
+            let admitted = match operation.edit() {
                 Operation::AddAsset { asset } => match (
                     &asset.source_fingerprint.content_sha256,
                     asset.source_fingerprint.byte_len,

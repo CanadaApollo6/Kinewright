@@ -207,6 +207,8 @@ pub enum Refusal {
     NotMeasured,
     #[error("clip {clip} is retimed; only unit-speed dialogue is checked")]
     Retimed { clip: u64 },
+    #[error("clip {clip} plays composite shot {composite}; dialogue inside a shot is not checked")]
+    CompositeShot { clip: u64, composite: u64 },
     #[error("clip {clip} is unavailable or not audible dialogue")]
     Clip { clip: u64 },
     #[error("clip {clip} has an unproven enabled-run origin; renderer conformance is required")]

@@ -45,9 +45,7 @@ impl Lineage {
     pub fn seed(document: &Document, origin: &CreationOrigin) -> Self {
         Self {
             occurrences: document
-                .tracks
-                .iter()
-                .flat_map(|t| &t.clips)
+                .every_clip()
                 .enumerate()
                 .map(|(ordinal, clip)| (clip.id, occurrence(origin, ordinal as u64)))
                 .collect(),
@@ -125,11 +123,7 @@ impl Lineage {
     }
     pub(super) fn verify(&self, document: &Document) -> Result<(), Error> {
         super::owner::seed_verify_scans(1);
-        let expected: BTreeSet<_> = document
-            .tracks
-            .iter()
-            .flat_map(|t| t.clips.iter().map(|c| c.id))
-            .collect();
+        let expected: BTreeSet<_> = document.every_clip().map(|clip| clip.id).collect();
         if !self.occurrences.keys().copied().eq(expected) {
             return Err(Error::InvalidSeeds);
         }

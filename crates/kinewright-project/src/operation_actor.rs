@@ -1535,9 +1535,7 @@ impl State {
             Query::Clip(id) => QueryResult::Clip(
                 history
                     .document()
-                    .tracks
-                    .iter()
-                    .flat_map(|track| &track.clips)
+                    .every_clip()
                     .find(|clip| clip.id == *id)
                     .cloned(),
             ),

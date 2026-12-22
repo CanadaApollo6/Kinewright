@@ -41,16 +41,13 @@ fn operations(command: &Command) -> Option<&[Operation]> {
 }
 fn removed(before: &Document, after: &Document) -> Vec<RemovedTarget> {
     before
-        .tracks
-        .iter()
-        .flat_map(|track| track.clips.iter())
-        .filter(|clip| after.clip(clip.id).is_none())
+        .every_clip()
+        .filter(|clip| !after.every_clip().any(|other| other.id == clip.id))
         .map(|clip| RemovedTarget::Clip(clip.id))
         .chain(
             before
-                .tracks
-                .iter()
-                .filter(|track| !after.tracks.iter().any(|other| other.id == track.id))
+                .every_track()
+                .filter(|track| !after.every_track().any(|other| other.id == track.id))
                 .map(|track| RemovedTarget::Track(track.id)),
         )
         .collect()
@@ -812,9 +809,7 @@ struct OracleLineage {
 fn seed(document: &Document) -> OracleLineage {
     let origin = origin(1);
     let current = document
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
+        .every_clip()
         .enumerate()
         .map(|(ordinal, clip)| {
             (
@@ -848,23 +843,18 @@ fn reference(
             let origin = &facts[&key(command.id)].creation;
             let mut ordinal = 0;
             for operation in &command.operations {
-                let before = document
-                    .tracks
-                    .iter()
-                    .flat_map(|t| &t.clips)
-                    .map(|c| c.id)
-                    .collect::<BTreeSet<_>>();
-                let parent = if let Operation::SplitClip { clip, .. } = operation {
+                let before = document.every_clip().map(|c| c.id).collect::<BTreeSet<_>>();
+                let parent = if let Operation::SplitClip { clip, .. } = operation.edit() {
                     Some((*clip, lineage.current[clip].clone()))
                 } else {
                     None
                 };
                 operation.apply(&mut document).unwrap();
-                lineage.current.retain(|id, _| document.clip(*id).is_some());
+                lineage
+                    .current
+                    .retain(|id, _| document.every_clip().any(|clip| clip.id == *id));
                 let children = document
-                    .tracks
-                    .iter()
-                    .flat_map(|t| &t.clips)
+                    .every_clip()
                     .filter(|c| {
                         parent.as_ref().is_some_and(|(id, _)| c.id == *id)
                             || !before.contains(&c.id)
@@ -1017,9 +1007,7 @@ fn reached(
             );
         }
         if document
-            .tracks
-            .iter()
-            .flat_map(|t| &t.clips)
+            .every_clip()
             .any(|c| matches!(c.content, kinewright_core::ClipContent::Title(_)))
         {
             assert!(

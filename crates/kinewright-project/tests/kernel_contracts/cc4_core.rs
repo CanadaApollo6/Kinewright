@@ -39,7 +39,7 @@ fn digest(seed: u64) -> String {
 }
 
 /// The §2.1 record for one imported look, valid in every field.
-fn imported_asset(id: u64) -> LutAsset {
+pub(super) fn imported_asset(id: u64) -> LutAsset {
     LutAsset {
         id: LutAssetId(id),
         sha256: digest(id),
@@ -1616,6 +1616,26 @@ fn export_lut_preflight_blocks_on_an_unverified_referenced_asset() {
     );
     assert_eq!(issue.referenced_by, vec![(ClipId(1), EffectId(1))]);
     assert!(blocked.summary().contains("Export blocked"));
+
+    // MO3: the same look on the same clip inside a composite shot is still
+    // drawn, until nothing shows the shot.
+    Operation::MakeComposite {
+        composite: kinewright_core::CompositeId(1),
+        name: "Shot".to_owned(),
+        clips: vec![ClipId(1)],
+    }
+    .apply(&mut document)
+    .expect("the clip makes a shot");
+    assert_eq!(export_lut_preflight_with(&document, &missing), blocked);
+    let shown = document
+        .every_clip()
+        .find(|clip| clip.content.composite().is_some())
+        .expect("the shot is shown")
+        .id;
+    Operation::DeleteClip { clip: shown }
+        .apply(&mut document)
+        .expect("the shot's clip deletes");
+    assert!(export_lut_preflight_with(&document, &missing).export_ready());
 }
 
 /// CC4 §2.3 and §3.6: a look that can never evaluate cannot block a delivery.

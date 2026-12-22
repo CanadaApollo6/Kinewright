@@ -47,7 +47,7 @@ impl KinewrightApp {
     /// (Re)run `preview_solo` with the dialog's arguments on a worker.
     fn render_solo(&mut self) {
         let analysis = Arc::clone(&self.focused().analysis());
-        let document = Arc::clone(&self.focused().document);
+        let document = Arc::clone(self.focused().view());
         let revision = self.focused().revision;
         let Some(dialog) = self.solo_dialog.as_mut() else {
             return;

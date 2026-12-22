@@ -125,7 +125,7 @@ pub(crate) struct ProjectSession {
     pub(crate) revision: TimelineRevision,
     pub(crate) project_path: Option<PathBuf>,
     pub(crate) source_admission: kinewright_project::bundle::BundleWriteAdmission,
-    media_backend: crate::media_access::MediaBackend,
+    pub(crate) media_backend: crate::media_access::MediaBackend,
     media_retirement: Option<kinewright_core::LegacyMediaGrant>,
     pub(crate) studio: crate::studio::Studio,
     pub(crate) ja1: Option<crate::ja1_attachment::Ja1Attachment>,
@@ -184,6 +184,9 @@ pub(crate) struct ProjectSession {
     /// The most recently published library, kept so a card can report how many
     /// looks actually resolved without rebuilding.
     pub(crate) lut_library: Arc<LutLibrary>,
+    /// Which composite shot is open. `document` above stays at the main
+    /// timeline whatever this says; [`Self::view`] is what is on screen.
+    pub(crate) shots: crate::shots::OpenShots,
     pub(crate) saved_document: Option<Arc<Document>>,
     /// Memoized [`ProjectSession::is_dirty`] verdict for the last compared
     /// `(current, saved)` pair. `is_dirty` takes `&self` and runs on hot UI
@@ -200,7 +203,10 @@ pub(crate) struct ProjectSession {
     pub(crate) next_thread_number: usize,
     pub(crate) pending_timeline_adds: Vec<AssetId>,
     pub(crate) position: TimeCode,
+    /// The main selected clip: the one the inspector shows.
     pub(crate) selected_clip: Option<ClipId>,
+    /// The clips selected along with it. Read through `selected_clips`.
+    pub(crate) also_selected: crate::selection::AlsoSelected,
     pub(crate) selected_marker: Option<MarkerId>,
     pub(crate) selected_asset: Option<AssetId>,
     /// Ephemeral source-monitor cursor in the selected asset's frame domain.
@@ -326,8 +332,10 @@ fn subject_resolves(document: &Document, subject: &IncidentSubject) -> bool {
     match subject {
         IncidentSubject::Asset(id) => document.asset(*id).is_some(),
         IncidentSubject::LutAsset(id) => document.lut_asset(*id).is_some(),
-        IncidentSubject::Clip(id) => document.clip(*id).is_some(),
-        IncidentSubject::Chain(AudioChain::Bus(id)) => document.audio_mix.bus(*id).is_some(),
+        IncidentSubject::Clip(id) => document.timeline_of_clip(*id).is_some(),
+        IncidentSubject::Chain(AudioChain::Bus(id)) => document
+            .timelines()
+            .any(|timeline| timeline.audio_mix.bus(*id).is_some()),
         IncidentSubject::Chain(AudioChain::Master)
         | IncidentSubject::Track(_)
         | IncidentSubject::ExportJob
@@ -491,6 +499,7 @@ impl ProjectSession {
             recovery_suspended: !writable,
             lut_availability: statuses.into_iter().collect(),
             lut_library: Arc::new(library),
+            shots: crate::shots::OpenShots::default(),
             saved_document: None,
             dirty_cache: RefCell::new(None),
             recovery,
@@ -501,6 +510,7 @@ impl ProjectSession {
             pending_timeline_adds: Vec::new(),
             position: TimeCode::ZERO,
             selected_clip: None,
+            also_selected: crate::selection::AlsoSelected::default(),
             selected_marker: None,
             selected_asset: None,
             source_position: TimeCode::ZERO,
@@ -784,18 +794,14 @@ impl ProjectSession {
     /// playhead. New source selections start with the complete source range
     /// and deterministic first-compatible patch destinations.
     pub(crate) fn cue_source_asset(&mut self, asset_id: AssetId) {
-        self.apply_source_state(cue_source_state(
-            &self.document,
-            self.source_state(),
-            asset_id,
-        ));
+        self.apply_source_state(cue_source_state(self.view(), self.source_state(), asset_id));
     }
 
     /// Reconcile ephemeral Source state after a document revision. A route
     /// that disappeared or changed kind is cleared rather than silently
     /// retargeted; a later asset cue gets a visible deterministic default.
     pub(crate) fn reconcile_source_state(&mut self) {
-        self.apply_source_state(reconcile_source_state(&self.document, self.source_state()));
+        self.apply_source_state(reconcile_source_state(self.view(), self.source_state()));
     }
 
     fn source_state(&self) -> SourceMonitorState {
@@ -844,6 +850,7 @@ impl ProjectSession {
         }
     }
 
+    /// Send an edit planned from what is on screen, to the open timeline.
     pub(crate) fn send_manual_command(
         &mut self,
         command: kinewright_core::Command,
@@ -856,6 +863,21 @@ impl ProjectSession {
         command: kinewright_core::Command,
         unchanged_at: Option<kinewright_core::TimelineRevision>,
     ) -> Result<(), crate::manual_edits::ManualSendError> {
+        self.send_manual_to(self.open_timeline(), command, unchanged_at)
+    }
+
+    /// Send an edit to the timeline it was planned for, open or not.
+    ///
+    /// Every edit the person makes goes through here, and this is the only
+    /// place one is addressed to a shot. Work that finishes later must name
+    /// its own timeline, because the person may have stepped elsewhere.
+    pub(crate) fn send_manual_to(
+        &mut self,
+        timeline: kinewright_core::CompositeId,
+        command: kinewright_core::Command,
+        unchanged_at: Option<kinewright_core::TimelineRevision>,
+    ) -> Result<(), crate::manual_edits::ManualSendError> {
+        let command = crate::shots::addressed(command, timeline);
         if self.checkpoint_recovery.is_some()
             || self.ja1_activation.is_some()
             || self.studio.selection.is_some()
@@ -918,16 +940,21 @@ impl ProjectSession {
             return;
         };
         self.source_admission.revoke_legacy_media();
-        if let Some(view) = ja1.view.take() {
+        let view = ja1.view.take();
+        if let Some(view) = view {
             if self.core.actor_identity() != view.core.actor_identity() {
                 self.retired_agent_threads
                     .extend(self.threads.iter().map(|t| t.id));
             }
             self.core = view.core;
             self.core_events = view.events;
-            self.document = view.document;
+            // The preview follows when the owner installs the new inputs.
+            self.adopt_document(view.document);
             self.revision = view.revision;
         }
+        let Some(ja1) = &self.ja1 else {
+            return;
+        };
         self.project_path = ja1.project_path();
         if !ja1.is_dirty() {
             self.saved_document = Some(Arc::clone(&self.document));

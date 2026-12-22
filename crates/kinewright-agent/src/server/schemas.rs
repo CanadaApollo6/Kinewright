@@ -5,8 +5,8 @@ use super::{
     AudioBusId, AudioQcArgs, AudioRepairArgs, BTreeMap, BTreeSet, BeatMontageCadenceContract,
     COLOR_QC_DESCRIPTION, CallToolResult, CapabilityDescriptor, CapabilityKind, CaptionMotion,
     CaptionPreset, ClipId, ColorContextArgs, ColorCurvesPlanArgs, ColorNodeKind, ColorQcArgs,
-    ColorWheelsPlanArgs, DeliveryAspect, DeliveryEncodeDepth, DeliveryProfile, Deserialize,
-    EffectId, ExportJobId, IncidentOutcome, JsonSchema, LutNodePlanArgs,
+    ColorWheelsPlanArgs, CompositeId, DeliveryAspect, DeliveryEncodeDepth, DeliveryProfile,
+    Deserialize, EffectId, ExportJobId, IncidentOutcome, JsonSchema, LutNodePlanArgs,
     MATTE_TRACK_DEAD_ZONE_BASIS_POINTS, MATTE_TRACK_MAX_STEP_BASIS_POINTS, MATTE_TRACKING_BOUNDARY,
     MediaCacheFamily, MediaKind, MotionPlanArgs, Operation, PathBuf, PlanShotMatchArgs,
     PreparedPlanId, PrimaryCorrectionPlanArgs, RenderColorProofArgs, SecondaryCorrectionPlanArgs,
@@ -263,6 +263,17 @@ pub(super) fn open_capabilities(tools: &[Tool], args: CapabilityArgs) -> CallToo
 pub(super) struct ClipInfoArgs {
     /// Stable clip id shown by `get_timeline_state`.
     pub(super) clip_id: ClipId,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CompositeShotArgs {
+    /// Composite shot id, as listed by `get_timeline_state`.
+    pub(super) composite: CompositeId,
+    /// Also render this frame of the shot on its own, counted in the shot's
+    /// own frames from 0.
+    #[serde(default)]
+    pub(super) timecode: Option<TimeCode>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1338,6 +1349,7 @@ impl<'de> Deserialize<'de> for PlanOperation {
 }
 
 pub(super) fn decode_plan_operation_value(value: serde_json::Value) -> Result<Operation, String> {
+    let value = crate::runtime::normalize_shot_edit(value)?;
     if let Ok(operation) = serde_json::from_value::<Operation>(value.clone()) {
         return Ok(operation);
     }
@@ -2001,6 +2013,12 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
             "get_clip_info",
             "Return detailed live information for one clip id.",
             schema_object::<ClipInfoArgs>(),
+        )
+        .with_annotations(read_only()),
+        Tool::new(
+            "get_composite_shot",
+            "Open one composite shot (a nested timeline that clips can show) and return what is inside it, exactly as get_timeline_state reports the main timeline, with its timeline_revision, plus a PNG of the shot on its own when timecode is given. Every frame, track id and clip id is the shot's own. get_timeline_state lists the shots. Edit inside one with an in_composite operation in prepare_edit_plan; create, place and unpack shots with make_composite, add_composite, add_composite_clip and break_composite. Read-only.",
+            schema_object::<CompositeShotArgs>(),
         )
         .with_annotations(read_only()),
         Tool::new(

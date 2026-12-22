@@ -222,7 +222,7 @@ impl KinewrightApp {
             self.look_browser.close();
             return;
         };
-        let document = std::sync::Arc::clone(&self.focused().document);
+        let document = std::sync::Arc::clone(self.focused().view());
         let Some(clip) = document.clip(clip_id).cloned() else {
             self.look_browser.close();
             return;

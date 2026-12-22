@@ -275,7 +275,7 @@ blocks with C and E, and lands with them.
 
 ### Programme mapping
 
-**First: composite shots (MO3).** The steps after it, and how they fit with the jobs,
+**First: composite shots (MO3), built 2026-12-21.** The steps after it, and how they fit with the jobs,
 are in the [roadmap](ROADMAP-AND-WORKFLOWS.md#near-term-sequence).
 
 | Job | Work |

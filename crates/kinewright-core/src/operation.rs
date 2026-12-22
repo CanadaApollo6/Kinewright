@@ -1,21 +1,26 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::composite::{
+    Timeline, add_composite, add_composite_clip, break_composite, make_composite, remove_composite,
+    rename_composite, validate_composites,
+};
 use crate::{
     AUDIO_BUS_GAIN_MAX, AUDIO_BUS_GAIN_MIN, AUDIO_MASTER_GAIN_MAX, AUDIO_MASTER_GAIN_MIN, AssetId,
     AudioBus, AudioBusId, AudioChain, AudioMaster, AutomationCurve, BinId, BlendMode,
     COLOR_CONFIDENCE_MAX_BASIS_POINTS, CaptionPreset, Clip, ClipContent, ClipId, ColorContext,
-    ColorDescription, ColorProvenance, Document, Effect, EffectId, FreezeFrame, IncidentCode,
-    IncidentSubject, Keyframe, KeyframeInterpolation, LinkId, LutAsset, LutAssetId,
-    MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId, MediaAsset, MediaBin, MediaSourceFingerprint,
-    PanLaw, ParamValue, RelinkCandidate, SolidColor, StringOut, StringOutId, SyncGroup,
-    SyncGroupId, TRACK_AUTOMATION_PARAMETERS, TRACK_MIX_GAIN_MAX, TRACK_MIX_GAIN_MIN,
-    TRACK_MIX_PAN_MAX, TRACK_MIX_PAN_MIN, ThreePointMode, TimeCode, TimeMappingError, Title,
-    TitleParameterKind, TitlePosition, Track, TrackId, TrackKind, TrackMix, Transition,
-    is_audio_effect, map_source_range_to_project, title_parameter_descriptor,
+    ColorDescription, ColorProvenance, CompositeId, Document, Effect, EffectId, FrameRounding,
+    FreezeFrame, IncidentCode, IncidentSubject, Keyframe, KeyframeInterpolation, LinkId, LutAsset,
+    LutAssetId, MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId, MediaAsset, MediaBin,
+    MediaSourceFingerprint, PanLaw, ParamValue, RelinkCandidate, SolidColor, StringOut,
+    StringOutId, SyncGroup, SyncGroupId, TRACK_AUTOMATION_PARAMETERS, TRACK_MIX_GAIN_MAX,
+    TRACK_MIX_GAIN_MIN, TRACK_MIX_PAN_MAX, TRACK_MIX_PAN_MIN, ThreePointMode, TimeCode,
+    TimeMappingError, Title, TitleParameterKind, TitlePosition, Track, TrackId, TrackKind,
+    TrackMix, Transition, is_audio_effect, map_frames_with_rounding, map_source_range_to_project,
+    title_parameter_descriptor,
 };
 
 #[allow(clippy::large_enum_variant)]
@@ -475,6 +480,55 @@ pub enum Operation {
         clip: ClipId,
         color: SolidColor,
     },
+    /// Add an empty composite shot with this timeline's frame rate and size.
+    /// Add tracks and clips to it through `InComposite`, and show it with
+    /// `AddCompositeClip`.
+    AddComposite {
+        /// An unused id, 1 or higher.
+        composite: CompositeId,
+        name: String,
+    },
+    RenameComposite {
+        composite: CompositeId,
+        name: String,
+    },
+    /// Remove a composite shot. Refused while any clip shows it.
+    RemoveComposite {
+        composite: CompositeId,
+    },
+    /// Show a composite shot on a video track, or play its sound on an audio
+    /// track. The same shot can be placed any number of times; an edit inside
+    /// it shows everywhere it is used.
+    AddCompositeClip {
+        track: TrackId,
+        composite: CompositeId,
+        at: TimeCode,
+        /// The part of the shot to show, in the shot's own frames. It may run
+        /// past the shot's contents, where nothing is shown.
+        source: std::ops::Range<TimeCode>,
+    },
+    /// Move clips into a new composite shot and show the shot in their place.
+    /// The clips keep their ids, timing, effects and order. Linked picture and
+    /// sound move together only when both are listed.
+    MakeComposite {
+        /// An unused id, 1 or higher.
+        composite: CompositeId,
+        name: String,
+        clips: Vec<ClipId>,
+    },
+    /// Replace a clip showing a composite shot with copies of its contents.
+    /// List its picture and sound clips together. The shot itself stays in the
+    /// project. Refused while the clip has effects, fades or speed changes.
+    BreakComposite {
+        clips: Vec<ClipId>,
+    },
+    /// Apply one operation inside a composite shot. Positions are in the
+    /// shot's own frames, and clip and track ids are the shot's.
+    InComposite {
+        composite: CompositeId,
+        /// Any operation except another `InComposite`.
+        operation: Box<Operation>,
+    },
 }
 
 /// AU4 §2.5 rule 28: `curve` is required on the wire *and* nullable.
@@ -525,6 +579,39 @@ pub trait ApplyOp {
 }
 
 impl Operation {
+    /// The edit itself: what an `InComposite` applies inside its shot, or this
+    /// operation when it is not one.
+    #[must_use]
+    pub fn edit(&self) -> &Self {
+        match self {
+            Self::InComposite { operation, .. } => operation,
+            _ => self,
+        }
+    }
+
+    /// The timeline this operation addresses when applied to a document at
+    /// `current`.
+    #[must_use]
+    pub const fn timeline(&self, current: CompositeId) -> CompositeId {
+        match self {
+            Self::InComposite { composite, .. } => *composite,
+            _ => current,
+        }
+    }
+
+    /// This operation, addressed to `timeline` from the main timeline.
+    #[must_use]
+    pub fn inside(self, timeline: CompositeId) -> Self {
+        if timeline == crate::MAIN_TIMELINE || matches!(self, Self::InComposite { .. }) {
+            self
+        } else {
+            Self::InComposite {
+                composite: timeline,
+                operation: Box::new(self),
+            }
+        }
+    }
+
     /// Validate and atomically apply this operation to a document.
     ///
     /// # Errors
@@ -645,17 +732,33 @@ pub(crate) fn apply_validated_step(
         apply_unchecked(operation, candidate)?;
         return Ok(capture_identities.then(crate::OperationIdentityEffect::default));
     }
-    let before = capture_identities.then(|| clip_identities(candidate, None).0);
+    let before = capture_identities.then(|| {
+        (
+            clip_identities(candidate, None).0,
+            candidate
+                .every_track()
+                .map(|track| track.id)
+                .collect::<Vec<_>>(),
+        )
+    });
     let split_parent =
-        if let (true, Operation::SplitClip { clip, .. }) = (capture_identities, operation) {
-            candidate.clip(*clip).cloned()
+        if let (true, Operation::SplitClip { clip, .. }) = (capture_identities, operation.edit()) {
+            candidate
+                .every_clip()
+                .find(|each| each.id == *clip)
+                .cloned()
         } else {
             None
         };
     apply_unchecked(operation, candidate)?;
     candidate.recompute_duration()?;
     validate_document(candidate)?;
-    Ok(before.map(|before| identity_effect(&before, candidate, split_parent)))
+    Ok(before.map(|(clips, mut tracks)| {
+        let kept: std::collections::BTreeSet<_> =
+            candidate.every_track().map(|track| track.id).collect();
+        tracks.retain(|track| !kept.contains(track));
+        identity_effect(&clips, tracks, candidate, split_parent)
+    }))
 }
 
 type ClipIdentities = std::collections::BTreeMap<ClipId, std::mem::Discriminant<ClipContent>>;
@@ -667,9 +770,7 @@ fn clip_identities(
     crate::undo::metrics::identity();
     let mut contents = Vec::new();
     let identities = doc
-        .tracks
-        .iter()
-        .flat_map(|track| &track.clips)
+        .every_clip()
         .map(|clip| {
             let kind = std::mem::discriminant(&clip.content);
             if before.is_some_and(|old| old.get(&clip.id) != Some(&kind)) {
@@ -683,14 +784,13 @@ fn clip_identities(
 
 fn identity_effect(
     before: &ClipIdentities,
+    deleted_tracks: Vec<TrackId>,
     after: &Document,
     split_parent: Option<Clip>,
 ) -> crate::OperationIdentityEffect {
     let split_results = split_parent.as_ref().map_or_else(Vec::new, |parent| {
         after
-            .tracks
-            .iter()
-            .flat_map(|track| &track.clips)
+            .every_clip()
             .filter(|clip| clip.id == parent.id || !before.contains_key(&clip.id))
             .cloned()
             .collect()
@@ -707,6 +807,7 @@ fn identity_effect(
             .filter(|id| !after.contains_key(*id))
             .copied()
             .collect(),
+        deleted_tracks,
         clip_contents,
         split_parent,
         split_results,
@@ -1008,6 +1109,39 @@ pub enum OpError {
     },
     #[error("clip id space is exhausted")]
     ClipIdExhausted,
+    #[error("track id space is exhausted")]
+    TrackIdExhausted,
+    #[error("composite shot id space is exhausted")]
+    CompositeIdExhausted,
+    #[error("composite shot {0} does not exist")]
+    MissingComposite(CompositeId),
+    #[error("composite shot id {0} is already used or reserved")]
+    DuplicateComposite(CompositeId),
+    #[error(
+        "composite shot {0} needs a name of 1 to {max} bytes",
+        max = crate::COMPOSITE_NAME_MAX_BYTES
+    )]
+    InvalidCompositeName(CompositeId),
+    #[error("composite shot {0} cannot contain itself")]
+    CompositeContainsItself(CompositeId),
+    #[error("composite shots can be nested at most {limit} deep")]
+    CompositeTooDeep { limit: usize },
+    #[error("composite shot {0} is still used; delete the clips that show it first")]
+    CompositeInUse(CompositeId),
+    #[error("clip {0} does not show a composite shot")]
+    NotACompositeClip(ClipId),
+    #[error("composite shots can come to at most {limit} layers in one frame")]
+    CompositeTooManyLayers { limit: usize },
+    #[error("composite shots can come to at most {limit} clips on one timeline")]
+    CompositeTooManyClips { limit: usize },
+    #[error("these clips cannot become one composite shot: {reason}")]
+    CompositeNotMakeable { reason: &'static str },
+    #[error("link {0} joins clips on different timelines")]
+    LinkAcrossTimelines(LinkId),
+    #[error("the composite shot in clip {clip} cannot be broken apart: {reason}")]
+    CompositeNotBreakable { clip: ClipId, reason: &'static str },
+    #[error("InComposite cannot contain another InComposite; name the inner shot directly")]
+    NestedInComposite,
     #[error("link id space is exhausted")]
     LinkIdExhausted,
     #[error("link operation requires at least {minimum} clip(s)")]
@@ -1320,7 +1454,7 @@ pub enum OpError {
     TrackMixUnsorted,
     #[error("clip speed must be an integer percentage in 10..=1000, got {0}")]
     ClipSpeedOutOfRange(u32),
-    #[error("clip {0} is not a media clip; only media clips have playback speed")]
+    #[error("clip {0} has no playback speed; only media and composite shot clips do")]
     SpeedOnNonMediaClip(ClipId),
     #[error("time calculation overflowed")]
     TimeOverflow,
@@ -1622,6 +1756,37 @@ fn apply_unchecked(operation: &Operation, doc: &mut Document) -> Result<(), OpEr
                 _ => Err(OpError::SolidColorOnNonSolidClip(*clip)),
             }
         }
+        Operation::AddComposite { composite, name } => add_composite(doc, *composite, name),
+        Operation::RenameComposite { composite, name } => rename_composite(doc, *composite, name),
+        Operation::RemoveComposite { composite } => remove_composite(doc, *composite),
+        Operation::AddCompositeClip {
+            track,
+            composite,
+            at,
+            source,
+        } => add_composite_clip(doc, *track, *composite, *at, source.clone()),
+        Operation::MakeComposite {
+            composite,
+            name,
+            clips,
+        } => make_composite(doc, *composite, name, clips),
+        Operation::BreakComposite { clips } => break_composite(doc, clips),
+        Operation::InComposite {
+            composite,
+            operation,
+        } => {
+            if matches!(**operation, Operation::InComposite { .. }) {
+                return Err(OpError::NestedInComposite);
+            }
+            if !doc.has_composite(*composite) {
+                return Err(OpError::MissingComposite(*composite));
+            }
+            let previous = doc.enter(*composite)?;
+            apply_unchecked(operation, doc)?;
+            doc.recompute_duration()?;
+            doc.enter(previous)?;
+            Ok(())
+        }
     }
 }
 
@@ -1660,7 +1825,7 @@ fn add_generated_clip(
             OpError::SolidOnAudioTrack(track_id)
         });
     }
-    let clip_id = next_clip_id(doc)?;
+    let clip_id = doc.next_clip_id()?;
     doc.tracks[track_index].clips.push(Clip {
         enabled: true,
         enabled_curve: None,
@@ -1686,7 +1851,7 @@ fn add_generated_clip(
 }
 
 fn add_track(doc: &mut Document, track: Track) -> Result<(), OpError> {
-    if doc.tracks.iter().any(|existing| existing.id == track.id) {
+    if doc.every_track().any(|existing| existing.id == track.id) {
         return Err(OpError::DuplicateTrack(track.id));
     }
     if !track.clips.is_empty() {
@@ -1911,7 +2076,7 @@ fn set_clip_gain_envelope(
         ClipContent::Freeze(_) => return Err(OpError::FreezeClipHasNoAudio(clip_id)),
         ClipContent::Adjustment => return Err(OpError::AdjustmentClipHasNoAudio(clip_id)),
         ClipContent::Solid(_) => return Err(OpError::SolidClipHasNoAudio(clip_id)),
-        ClipContent::Media => {}
+        ClipContent::Media | ClipContent::Composite(_) => {}
     }
     let clip_duration = doc.clip_duration(clip)?;
     if let Some(curve) = curve {
@@ -2073,7 +2238,7 @@ fn validate_estimated_relink(
     asset: AssetId,
     candidate: &RelinkCandidate,
 ) -> Result<(), OpError> {
-    for track in &doc.tracks {
+    for track in doc.every_track() {
         for clip in track
             .clips
             .iter()
@@ -2292,7 +2457,7 @@ fn remove_sync_group(doc: &mut Document, id: SyncGroupId) -> Result<(), OpError>
 }
 
 fn upsert_audio_bus(doc: &mut Document, bus: AudioBus) -> Result<(), OpError> {
-    validate_audio_bus(doc, &bus)?;
+    validate_audio_bus(doc.timeline(), &bus)?;
     if let Some(index) = doc
         .audio_mix
         .buses
@@ -2312,7 +2477,7 @@ fn upsert_audio_bus(doc: &mut Document, bus: AudioBus) -> Result<(), OpError> {
 /// A neutral master is stored as the default, so a document that only ever set
 /// neutral serializes byte-identically to one that never touched the master.
 fn set_audio_master(doc: &mut Document, master: AudioMaster) -> Result<(), OpError> {
-    validate_audio_master(doc, &master)?;
+    validate_audio_master(doc.timeline(), &master)?;
     doc.audio_mix.master = master;
     Ok(())
 }
@@ -2358,7 +2523,7 @@ fn add_clip(
     let clip = Clip {
         enabled: true,
         enabled_curve: None,
-        id: next_clip_id(doc)?,
+        id: doc.next_clip_id()?,
         asset: asset_id,
         source_range: source,
         content: ClipContent::Media,
@@ -2401,7 +2566,7 @@ fn add_title(
     if doc.tracks[track_index].kind != TrackKind::Video {
         return Err(OpError::TitleOnAudioTrack(track_id));
     }
-    let clip_id = next_clip_id(doc)?;
+    let clip_id = doc.next_clip_id()?;
     validate_title(clip_id, &title, duration)?;
     doc.tracks[track_index].clips.push(Clip {
         enabled: true,
@@ -2452,7 +2617,7 @@ fn add_freeze_frame(
     let asset = doc.asset(asset_id).ok_or(OpError::MissingAsset(asset_id))?;
     validate_track_compatibility(asset, &doc.tracks[track_index])?;
     validate_freeze_source_frame(asset, source_frame)?;
-    let clip_id = next_clip_id(doc)?;
+    let clip_id = doc.next_clip_id()?;
     doc.tracks[track_index].clips.push(Clip {
         enabled: true,
         enabled_curve: None,
@@ -2488,26 +2653,26 @@ fn split_clip(doc: &mut Document, clip_id: ClipId, at: TimeCode) -> Result<(), O
     let offset = at
         .checked_sub(original.timeline_start)
         .ok_or(OpError::TimeOverflow)?;
-    let source_split = match &original.content {
-        ClipContent::Media => {
-            let asset = doc
-                .asset(original.asset)
-                .ok_or(OpError::MissingAsset(original.asset))?;
-            let effective =
-                crate::clip_effective_fps(asset.fps, &original).map_err(OpError::TimeMapping)?;
-            find_source_boundary(original.source_range.clone(), offset, effective, doc.fps)
-                .ok_or(OpError::UnrepresentableSplit { clip: clip_id, at })?
-        }
-        ClipContent::Title(_)
-        | ClipContent::Freeze(_)
-        | ClipContent::Adjustment
-        | ClipContent::Solid(_) => original
+    let source_split = if let Some(source) = doc.clip_source(&original)? {
+        let effective =
+            crate::clip_effective_fps(source.fps, &original).map_err(OpError::TimeMapping)?;
+        let playing = original
+            .content
+            .composite()
+            .and_then(|_| playing_boundary(&original.source_range, offset, effective, doc.fps));
+        playing
+            .or_else(|| {
+                find_source_boundary(original.source_range.clone(), offset, effective, doc.fps)
+            })
+            .ok_or(OpError::UnrepresentableSplit { clip: clip_id, at })?
+    } else {
+        original
             .source_range
             .start
             .checked_add(offset)
-            .ok_or(OpError::TimeOverflow)?,
+            .ok_or(OpError::TimeOverflow)?
     };
-    let new_id = next_clip_id(doc)?;
+    let new_id = doc.next_clip_id()?;
 
     doc.tracks[track_index].clips[clip_index].source_range.end = source_split;
     let mut right = original;
@@ -2549,21 +2714,12 @@ fn trim_clip(
 ) -> Result<(), OpError> {
     let (track_index, clip_index) = find_clip(doc, clip_id)?;
     let original = doc.tracks[track_index].clips[clip_index].clone();
-    let source_fps = match &original.content {
-        ClipContent::Media => {
-            let asset = doc
-                .asset(original.asset)
-                .ok_or(OpError::MissingAsset(original.asset))?;
-            validate_source_range(asset, &new_source)?;
-            crate::clip_effective_fps(asset.fps, &original).map_err(OpError::TimeMapping)?
+    validate_clip_range(doc, &original, &new_source)?;
+    let source_fps = match doc.clip_source(&original)? {
+        Some(source) => {
+            crate::clip_effective_fps(source.fps, &original).map_err(OpError::TimeMapping)?
         }
-        ClipContent::Title(_)
-        | ClipContent::Freeze(_)
-        | ClipContent::Adjustment
-        | ClipContent::Solid(_) => {
-            validate_title_range(&new_source)?;
-            doc.fps
-        }
+        None => doc.fps,
     };
     let shifted_start = match new_source.start.cmp(&original.source_range.start) {
         std::cmp::Ordering::Greater => {
@@ -2649,6 +2805,8 @@ fn move_clip(
                 return Err(OpError::SolidOnAudioTrack(target_track_id));
             }
         }
+        // A shot has both a picture and sound, so either kind of track fits.
+        ClipContent::Composite(_) => {}
     }
 
     let mut clip = doc.tracks[source_track_index].clips.remove(clip_index);
@@ -2879,7 +3037,7 @@ fn patched_three_point_edit(
 
     let mut clip_ids = Vec::with_capacity(target_tracks.len());
     for track_id in target_tracks {
-        let clip_id = next_clip_id(doc)?;
+        let clip_id = doc.next_clip_id()?;
         add_clip(doc, track_id, asset_id, timeline.start, source.clone())?;
         clip_ids.push(clip_id);
     }
@@ -2937,7 +3095,7 @@ fn validate_timeline_range(start: TimeCode, end: TimeCode) -> Result<(), OpError
     Ok(())
 }
 
-fn clear_track_range(
+pub(crate) fn clear_track_range(
     doc: &mut Document,
     track_id: TrackId,
     range: std::ops::Range<TimeCode>,
@@ -2980,7 +3138,7 @@ fn clear_track_range(
 fn slip_clip(doc: &mut Document, clip_id: ClipId, new_source_in: TimeCode) -> Result<(), OpError> {
     let (track_index, clip_index) = find_clip(doc, clip_id)?;
     let clip = &doc.tracks[track_index].clips[clip_index];
-    if !clip.content.is_media() {
+    if clip.content.is_span() {
         return Err(OpError::EditorialRequiresMedia(clip_id));
     }
     let span = clip
@@ -2988,13 +3146,25 @@ fn slip_clip(doc: &mut Document, clip_id: ClipId, new_source_in: TimeCode) -> Re
         .end
         .checked_sub(clip.source_range.start)
         .ok_or(OpError::TimeOverflow)?;
-    let new_source_out = new_source_in
+    let mut new_source_out = new_source_in
         .checked_add(span)
         .ok_or(OpError::TimeOverflow)?;
-    let asset = doc
-        .asset(clip.asset)
-        .ok_or(OpError::MissingAsset(clip.asset))?;
-    validate_source_range(asset, &(new_source_in..new_source_out))?;
+    validate_clip_range(doc, clip, &(new_source_in..new_source_out))?;
+    // The same number of source frames can round to another length from another
+    // start. Slipping a shot never changes how long it is on the timeline; a
+    // recording's result stays as it was, for the histories already saved.
+    let duration = doc.clip_duration(clip)?;
+    let mut slipped = clip.clone();
+    slipped.source_range = new_source_in..new_source_out;
+    if clip.content.composite().is_some() && doc.clip_duration(&slipped)? != duration {
+        new_source_out = resized_source_end(doc, &slipped, duration)?.ok_or(
+            OpError::UnrepresentableEditBoundary {
+                clip: clip_id,
+                at: clip.timeline_start,
+            },
+        )?;
+        validate_clip_range(doc, clip, &(new_source_in..new_source_out))?;
+    }
     doc.tracks[track_index].clips[clip_index].source_range = new_source_in..new_source_out;
     Ok(())
 }
@@ -3029,39 +3199,17 @@ fn roll_edit(
     let left_duration = to
         .checked_sub(left.timeline_start)
         .ok_or(OpError::TimeOverflow)?;
-    let left_source_out = match left.content {
-        ClipContent::Media => {
-            let left_asset = doc
-                .asset(left.asset)
-                .ok_or(OpError::MissingAsset(left.asset))?;
-            let left_fps = crate::clip_effective_fps(left_asset.fps, &left)?;
-            source_end_for_project_duration(
-                left.source_range.start,
-                left_asset.duration,
-                left_fps,
-                doc.fps,
-                left_duration,
-            )
-        }
-        // MO1 R9: spans carry project frames, so the shared point moves the
-        // span edge with no fps mapping; the held frame is untouched.
-        ClipContent::Title(_)
-        | ClipContent::Freeze(_)
-        | ClipContent::Adjustment
-        | ClipContent::Solid(_) => left.source_range.start.checked_add(left_duration),
-    }
-    .ok_or(OpError::UnrepresentableEditBoundary {
-        clip: left_id,
-        at: to,
-    })?;
+    let left_source_out = resized_source_end(doc, &left, left_duration)?.ok_or(
+        OpError::UnrepresentableEditBoundary {
+            clip: left_id,
+            at: to,
+        },
+    )?;
 
     let right_duration = right_end.checked_sub(to).ok_or(OpError::TimeOverflow)?;
-    let right_source_in = match right.content {
-        ClipContent::Media => {
-            let right_asset = doc
-                .asset(right.asset)
-                .ok_or(OpError::MissingAsset(right.asset))?;
-            let right_fps = crate::clip_effective_fps(right_asset.fps, &right)?;
+    let right_source_in = match doc.clip_source(&right)? {
+        Some(source) => {
+            let right_fps = crate::clip_effective_fps(source.fps, &right)?;
             source_start_for_project_duration(
                 TimeCode::ZERO,
                 right.source_range.end,
@@ -3072,16 +3220,13 @@ fn roll_edit(
         }
         // MO1 R9: spans have no earlier source and must stay non-negative,
         // so the origin never moves — the window resizes around it below.
-        ClipContent::Title(_)
-        | ClipContent::Freeze(_)
-        | ClipContent::Adjustment
-        | ClipContent::Solid(_) => Some(right.source_range.start),
+        None => Some(right.source_range.start),
     }
     .ok_or(OpError::UnrepresentableEditBoundary {
         clip: right_id,
         at: to,
     })?;
-    if !right.content.is_media() {
+    if right.content.is_span() {
         let span_end = right
             .source_range
             .start
@@ -3135,39 +3280,19 @@ fn slide_clip(doc: &mut Document, clip_id: ClipId, to: TimeCode) -> Result<(), O
     let left_duration = to
         .checked_sub(left.timeline_start)
         .ok_or(OpError::TimeOverflow)?;
-    let left_source_out = match left.content {
-        ClipContent::Media => {
-            let left_asset = doc
-                .asset(left.asset)
-                .ok_or(OpError::MissingAsset(left.asset))?;
-            let left_fps = crate::clip_effective_fps(left_asset.fps, &left)?;
-            source_end_for_project_duration(
-                left.source_range.start,
-                left_asset.duration,
-                left_fps,
-                doc.fps,
-                left_duration,
-            )
-        }
-        ClipContent::Title(_)
-        | ClipContent::Freeze(_)
-        | ClipContent::Adjustment
-        | ClipContent::Solid(_) => left.source_range.start.checked_add(left_duration),
-    }
-    .ok_or(OpError::UnrepresentableEditBoundary {
-        clip: left.id,
-        at: to,
-    })?;
+    let left_source_out = resized_source_end(doc, &left, left_duration)?.ok_or(
+        OpError::UnrepresentableEditBoundary {
+            clip: left.id,
+            at: to,
+        },
+    )?;
 
     let right_duration = right_end
         .checked_sub(new_end)
         .ok_or(OpError::TimeOverflow)?;
-    let right_source_in = match right.content {
-        ClipContent::Media => {
-            let right_asset = doc
-                .asset(right.asset)
-                .ok_or(OpError::MissingAsset(right.asset))?;
-            let right_fps = crate::clip_effective_fps(right_asset.fps, &right)?;
+    let right_source_in = match doc.clip_source(&right)? {
+        Some(source) => {
+            let right_fps = crate::clip_effective_fps(source.fps, &right)?;
             source_start_for_project_duration(
                 TimeCode::ZERO,
                 right.source_range.end,
@@ -3176,10 +3301,7 @@ fn slide_clip(doc: &mut Document, clip_id: ClipId, to: TimeCode) -> Result<(), O
                 right_duration,
             )
         }
-        ClipContent::Title(_)
-        | ClipContent::Freeze(_)
-        | ClipContent::Adjustment
-        | ClipContent::Solid(_) => right.source_range.end.checked_sub(right_duration),
+        None => right.source_range.end.checked_sub(right_duration),
     }
     .ok_or(OpError::UnrepresentableEditBoundary {
         clip: right.id,
@@ -3441,6 +3563,29 @@ fn require_media(clip: &Clip) -> Result<(), OpError> {
     }
 }
 
+/// Where a clip's source range must end for it to last `duration`, or `None`
+/// when no source frame lands there exactly.
+///
+/// MO1 R9: a span carries project frames, so its edge moves with no fps
+/// mapping and a held frame is untouched.
+fn resized_source_end(
+    doc: &Document,
+    clip: &Clip,
+    duration: TimeCode,
+) -> Result<Option<TimeCode>, OpError> {
+    let start = clip.source_range.start;
+    let Some(source) = doc.clip_source(clip)? else {
+        return Ok(start.checked_add(duration));
+    };
+    Ok(source_end_for_project_duration(
+        start,
+        source.search_end(start, duration, doc.fps, clip.speed_percent),
+        crate::clip_effective_fps(source.fps, clip)?,
+        doc.fps,
+        duration,
+    ))
+}
+
 fn source_end_for_project_duration(
     source_start: TimeCode,
     maximum_end: TimeCode,
@@ -3618,7 +3763,7 @@ fn shift_markers_right(
     Ok(())
 }
 
-fn validate_clip_selection(
+pub(crate) fn validate_clip_selection(
     doc: &Document,
     clips: &[ClipId],
     minimum: usize,
@@ -3638,7 +3783,7 @@ fn validate_clip_selection(
 
 fn link_clips(doc: &mut Document, clips: &[ClipId]) -> Result<(), OpError> {
     validate_clip_selection(doc, clips, 2)?;
-    let link = next_link_id(doc)?;
+    let link = doc.next_link_id()?;
     let selected = clips.iter().copied().collect::<HashSet<_>>();
     for clip in doc.tracks.iter_mut().flat_map(|track| &mut track.clips) {
         if selected.contains(&clip.id) {
@@ -4523,7 +4668,7 @@ fn add_transition(
     if clip.transition_in.is_some() {
         return Err(OpError::DuplicateTransition(clip_id));
     }
-    validate_transition(doc, clip, &transition)?;
+    validate_transition(clip, doc.clip_duration(clip)?, &transition)?;
     doc.tracks[track_index].clips[clip_index].transition_in = Some(transition);
     Ok(())
 }
@@ -4546,7 +4691,7 @@ pub const CLIP_SPEED_MAX_PERCENT: u32 = 1000;
 fn set_clip_speed(doc: &mut Document, clip_id: ClipId, speed_percent: u32) -> Result<(), OpError> {
     validate_clip_speed(speed_percent)?;
     let (track_index, clip_index) = find_clip(doc, clip_id)?;
-    if !doc.tracks[track_index].clips[clip_index].content.is_media() {
+    if doc.tracks[track_index].clips[clip_index].content.is_span() {
         return Err(OpError::SpeedOnNonMediaClip(clip_id));
     }
     doc.tracks[track_index].clips[clip_index].speed_percent = speed_percent;
@@ -4575,7 +4720,7 @@ fn set_clip_audio(
         ClipContent::Freeze(_) => return Err(OpError::FreezeClipHasNoAudio(clip_id)),
         ClipContent::Adjustment => return Err(OpError::AdjustmentClipHasNoAudio(clip_id)),
         ClipContent::Solid(_) => return Err(OpError::SolidClipHasNoAudio(clip_id)),
-        ClipContent::Media => {}
+        ClipContent::Media | ClipContent::Composite(_) => {}
     }
     let clip_duration = doc.clip_duration(clip)?;
     validate_clip_audio_values(
@@ -4606,29 +4751,29 @@ fn find_clip(doc: &Document, id: ClipId) -> Result<(usize, usize), OpError> {
         .ok_or(OpError::MissingClip(id))
 }
 
-fn next_clip_id(doc: &Document) -> Result<ClipId, OpError> {
-    doc.tracks
-        .iter()
-        .flat_map(|track| &track.clips)
-        .map(|clip| clip.id.0)
-        .max()
-        .unwrap_or(0)
-        .checked_add(1)
-        .map(ClipId)
-        .ok_or(OpError::ClipIdExhausted)
-}
-
-fn next_link_id(doc: &Document) -> Result<LinkId, OpError> {
-    doc.tracks
-        .iter()
-        .flat_map(|track| &track.clips)
-        .filter_map(|clip| clip.link)
-        .map(|link| link.0)
-        .max()
-        .unwrap_or(0)
-        .checked_add(1)
-        .map(LinkId)
-        .ok_or(OpError::LinkIdExhausted)
+/// The source frame that plays at `project_offset`, when a split can fall there,
+/// so that the two halves go on showing exactly what the whole did.
+///
+/// Several frames map to the same offset when the source runs faster than the
+/// timeline, and [`find_source_boundary`] may choose a neighbour. It must keep
+/// doing so for recordings: saved histories are checked by applying their edits
+/// again, so an edit's result cannot change.
+fn playing_boundary(
+    source: &std::ops::Range<TimeCode>,
+    project_offset: TimeCode,
+    source_fps: crate::Rational,
+    project_fps: crate::Rational,
+) -> Option<TimeCode> {
+    let offset = map_frames_with_rounding(
+        project_offset,
+        project_fps,
+        source_fps,
+        FrameRounding::Floor,
+    )
+    .ok()?;
+    let at = source.start.checked_add(offset)?;
+    let left = map_source_range_to_project(source.start..at, source_fps, project_fps).ok()?;
+    (source.start < at && at < source.end && left == project_offset).then_some(at)
 }
 
 fn find_source_boundary(
@@ -5030,8 +5175,8 @@ fn validate_described_effect_parameter(
 }
 
 fn validate_transition(
-    doc: &Document,
     clip: &Clip,
+    clip_duration: TimeCode,
     transition: &Transition,
 ) -> Result<(), OpError> {
     let Some(descriptor) = crate::transition_descriptor(&transition.name) else {
@@ -5056,7 +5201,6 @@ fn validate_transition(
             duration: transition.duration,
         });
     }
-    let clip_duration = doc.clip_duration(clip)?;
     if transition.duration > clip_duration {
         return Err(OpError::TransitionTooLong {
             clip: clip.id,
@@ -5067,8 +5211,8 @@ fn validate_transition(
     Ok(())
 }
 
-fn validate_clip_audio(doc: &Document, clip: &Clip) -> Result<(), OpError> {
-    if !clip.content.is_media()
+fn validate_clip_audio(clip: &Clip, clip_duration: TimeCode) -> Result<(), OpError> {
+    if !clip.content.can_carry_audio()
         && (clip.audio_gain_tenth_db != 0
             || clip.audio_fade_in_frames != TimeCode::ZERO
             || clip.audio_fade_out_frames != TimeCode::ZERO
@@ -5079,10 +5223,9 @@ fn validate_clip_audio(doc: &Document, clip: &Clip) -> Result<(), OpError> {
             ClipContent::Freeze(_) => Err(OpError::FreezeClipHasNoAudio(clip.id)),
             ClipContent::Adjustment => Err(OpError::AdjustmentClipHasNoAudio(clip.id)),
             ClipContent::Solid(_) => Err(OpError::SolidClipHasNoAudio(clip.id)),
-            ClipContent::Media => Ok(()),
+            ClipContent::Media | ClipContent::Composite(_) => Ok(()),
         };
     }
-    let clip_duration = doc.clip_duration(clip)?;
     if let Some(curve) = &clip.audio_gain_curve {
         validate_clip_gain_curve(clip.id, curve, clip_duration)?;
     }
@@ -5248,6 +5391,23 @@ fn validate_source_range(
     Ok(())
 }
 
+/// Whether a clip may use this source range: inside its asset for media, and
+/// merely non-empty and non-negative for everything else.
+fn validate_clip_range(
+    doc: &Document,
+    clip: &Clip,
+    source: &std::ops::Range<TimeCode>,
+) -> Result<(), OpError> {
+    if clip.content.is_media() {
+        let asset = doc
+            .asset(clip.asset)
+            .ok_or(OpError::MissingAsset(clip.asset))?;
+        validate_source_range(asset, source)
+    } else {
+        validate_title_range(source)
+    }
+}
+
 fn validate_track_compatibility(asset: &MediaAsset, track: &crate::Track) -> Result<(), OpError> {
     if asset.kind.supports(track.kind) {
         Ok(())
@@ -5316,11 +5476,39 @@ pub(crate) fn validate_document(doc: &Document) -> Result<(), OpError> {
     }
 
     validate_catalog(doc)?;
+    validate_composites(doc)?;
 
     let mut track_ids = HashSet::new();
     let mut clip_ids = HashSet::new();
+    let mut link_ids = HashMap::new();
+    for timeline in doc.timelines() {
+        validate_timeline(timeline, &mut track_ids, &mut clip_ids)?;
+        for link in (timeline.tracks.iter().flat_map(|track| &track.clips)).filter_map(|c| c.link) {
+            if *link_ids.entry(link).or_insert(timeline.id) != timeline.id {
+                return Err(OpError::LinkAcrossTimelines(link));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One timeline's tracks, clips, markers, duration and mix. Track and clip ids
+/// are collected across calls because they are unique across the project.
+#[allow(clippy::too_many_lines)]
+fn validate_timeline(
+    timeline: Timeline<'_>,
+    track_ids: &mut HashSet<TrackId>,
+    clip_ids: &mut HashSet<ClipId>,
+) -> Result<(), OpError> {
+    let doc = timeline.project;
+    if !timeline.fps.is_valid() {
+        return Err(OpError::InvalidProjectRate);
+    }
+    if timeline.resolution.0 == 0 || timeline.resolution.1 == 0 {
+        return Err(OpError::InvalidResolution);
+    }
     let mut expected_duration = TimeCode::ZERO;
-    for track in &doc.tracks {
+    for track in timeline.tracks {
         if !track_ids.insert(track.id) {
             return Err(OpError::DuplicateTrack(track.id));
         }
@@ -5353,7 +5541,7 @@ pub(crate) fn validate_document(doc: &Document) -> Result<(), OpError> {
                         return Err(OpError::TitleOnAudioTrack(track.id));
                     }
                     validate_title_range(&clip.source_range)?;
-                    let duration = doc.clip_duration(clip)?;
+                    let duration = timeline.clip_duration(clip)?;
                     validate_title(clip.id, title, duration)?;
                 }
                 ClipContent::Freeze(freeze) => {
@@ -5379,11 +5567,15 @@ pub(crate) fn validate_document(doc: &Document) -> Result<(), OpError> {
                     }
                     validate_title_range(&clip.source_range)?;
                 }
+                ClipContent::Composite(_) => {
+                    validate_title_range(&clip.source_range)?;
+                    validate_clip_speed(clip.speed_percent)?;
+                }
             }
-            if !clip.content.is_media() && clip.speed_percent != 100 {
+            if clip.content.is_span() && clip.speed_percent != 100 {
                 return Err(OpError::SpeedOnNonMediaClip(clip.id));
             }
-            let clip_duration = doc.clip_duration(clip)?;
+            let clip_duration = timeline.clip_duration(clip)?;
             if clip_duration <= TimeCode::ZERO {
                 return Err(OpError::ZeroProjectDuration(clip.id));
             }
@@ -5439,9 +5631,9 @@ pub(crate) fn validate_document(doc: &Document) -> Result<(), OpError> {
                 return Err(stage_order_error(clip.id, &violation));
             }
             if let Some(transition) = &clip.transition_in {
-                validate_transition(doc, clip, transition)?;
+                validate_transition(clip, clip_duration, transition)?;
             }
-            validate_clip_audio(doc, clip)?;
+            validate_clip_audio(clip, clip_duration)?;
             if let Some(curve) = &clip.enabled_curve {
                 validate_clip_enabled_curve(clip.id, curve)?;
             }
@@ -5468,7 +5660,7 @@ pub(crate) fn validate_document(doc: &Document) -> Result<(), OpError> {
 
     let mut marker_ids = HashSet::new();
     let mut previous_marker: Option<&Marker> = None;
-    for marker in &doc.markers {
+    for marker in timeline.markers {
         if !marker_ids.insert(marker.id) {
             return Err(OpError::DuplicateMarker(marker.id));
         }
@@ -5484,23 +5676,23 @@ pub(crate) fn validate_document(doc: &Document) -> Result<(), OpError> {
         previous_marker = Some(marker);
     }
 
-    if doc.duration != expected_duration {
+    if timeline.duration != expected_duration {
         return Err(OpError::IncorrectDocumentDuration {
             expected: expected_duration,
-            actual: doc.duration,
+            actual: timeline.duration,
         });
     }
-    validate_track_mix(doc)?;
-    validate_audio_mix(doc)?;
+    validate_track_mix(timeline)?;
+    validate_audio_mix(timeline)?;
     Ok(())
 }
 
 /// Reject hand-edited track mix tables (AU1 §2.3). Entries must be strictly
 /// ascending by track id, reference existing tracks, and stay in range. A
 /// stored neutral entry is accepted: Core never writes one and it is harmless.
-fn validate_track_mix(doc: &Document) -> Result<(), OpError> {
+fn validate_track_mix(timeline: Timeline<'_>) -> Result<(), OpError> {
     let mut previous: Option<TrackId> = None;
-    for entry in &doc.audio_mix.tracks {
+    for entry in &timeline.audio_mix.tracks {
         if let Some(previous) = previous {
             if entry.track == previous {
                 return Err(OpError::DuplicateTrackMix(entry.track));
@@ -5510,23 +5702,23 @@ fn validate_track_mix(doc: &Document) -> Result<(), OpError> {
             }
         }
         previous = Some(entry.track);
-        if !doc.tracks.iter().any(|track| track.id == entry.track) {
+        if !timeline.tracks.iter().any(|track| track.id == entry.track) {
             return Err(OpError::MissingTrack(entry.track));
         }
         validate_track_mix_values(entry)?;
-        validate_track_mix_automation(entry, doc.duration)?;
+        validate_track_mix_automation(entry, timeline.duration)?;
     }
     Ok(())
 }
 
-fn validate_audio_mix(doc: &Document) -> Result<(), OpError> {
+fn validate_audio_mix(timeline: Timeline<'_>) -> Result<(), OpError> {
     let mut bus_ids = HashSet::new();
     let mut routed_tracks = std::collections::HashMap::new();
-    for bus in &doc.audio_mix.buses {
+    for bus in &timeline.audio_mix.buses {
         if !bus_ids.insert(bus.id) {
             return Err(OpError::DuplicateAudioBus(bus.id));
         }
-        validate_audio_bus(doc, bus)?;
+        validate_audio_bus(timeline, bus)?;
         for track in &bus.tracks {
             if let Some(first) = routed_tracks.insert(*track, bus.id) {
                 return Err(OpError::TrackInMultipleAudioBuses {
@@ -5537,7 +5729,7 @@ fn validate_audio_mix(doc: &Document) -> Result<(), OpError> {
             }
         }
     }
-    validate_audio_master(doc, &doc.audio_mix.master)?;
+    validate_audio_master(timeline, &timeline.audio_mix.master)?;
     Ok(())
 }
 
@@ -5546,7 +5738,7 @@ fn validate_audio_mix(doc: &Document) -> Result<(), OpError> {
 /// Mirrors [`validate_audio_bus`] with master-flavoured errors: the master has
 /// no routed tracks and no sidechain, so `audio_ducking` is rejected outright
 /// rather than conditioned on a sidechain list.
-fn validate_audio_master(doc: &Document, master: &AudioMaster) -> Result<(), OpError> {
+fn validate_audio_master(timeline: Timeline<'_>, master: &AudioMaster) -> Result<(), OpError> {
     if !(AUDIO_MASTER_GAIN_MIN..=AUDIO_MASTER_GAIN_MAX).contains(&master.gain_tenth_db) {
         return Err(OpError::AudioMasterGainOutOfRange {
             gain_tenth_db: master.gain_tenth_db,
@@ -5555,7 +5747,7 @@ fn validate_audio_master(doc: &Document, master: &AudioMaster) -> Result<(), OpE
     if let Some(curve) = &master.gain_curve {
         validate_audio_fader_curve(
             curve,
-            doc.duration,
+            timeline.duration,
             AUDIO_MASTER_GAIN_MIN..=AUDIO_MASTER_GAIN_MAX,
             &mut |at, duration| OpError::AudioMasterGainKeyframeOutsideProject { at, duration },
         )
@@ -5591,7 +5783,7 @@ fn validate_audio_master(doc: &Document, master: &AudioMaster) -> Result<(), OpE
         if effect.name == "audio_ducking" {
             return Err(OpError::AudioMasterDuckingUnsupported);
         }
-        validate_audio_chain_automation(doc.duration, AudioChain::Master, effect)?;
+        validate_audio_chain_automation(timeline.duration, AudioChain::Master, effect)?;
     }
     let lookahead = crate::chain_lookahead_milliseconds(&master.effects);
     if lookahead > crate::CHAIN_LOOKAHEAD_MILLISECONDS {
@@ -5602,7 +5794,7 @@ fn validate_audio_master(doc: &Document, master: &AudioMaster) -> Result<(), OpE
     Ok(())
 }
 
-fn validate_audio_bus(doc: &Document, bus: &AudioBus) -> Result<(), OpError> {
+fn validate_audio_bus(timeline: Timeline<'_>, bus: &AudioBus) -> Result<(), OpError> {
     if bus.name.trim().is_empty() || bus.tracks.is_empty() {
         return Err(OpError::InvalidAudioBus(bus.id));
     }
@@ -5616,7 +5808,7 @@ fn validate_audio_bus(doc: &Document, bus: &AudioBus) -> Result<(), OpError> {
     if let Some(curve) = &bus.gain_curve {
         validate_audio_fader_curve(
             curve,
-            doc.duration,
+            timeline.duration,
             AUDIO_BUS_GAIN_MIN..=AUDIO_BUS_GAIN_MAX,
             &mut |at, duration| OpError::AudioBusGainKeyframeOutsideProject {
                 bus: bus.id,
@@ -5637,6 +5829,7 @@ fn validate_audio_bus(doc: &Document, bus: &AudioBus) -> Result<(), OpError> {
             FaderCurveError::Outside(error) => error,
         })?;
     }
+    let on_timeline = |track: TrackId| timeline.tracks.iter().any(|on| on.id == track);
     let mut tracks = HashSet::new();
     for track in &bus.tracks {
         if !tracks.insert(*track) {
@@ -5646,7 +5839,7 @@ fn validate_audio_bus(doc: &Document, bus: &AudioBus) -> Result<(), OpError> {
                 second: bus.id,
             });
         }
-        if !doc.tracks.iter().any(|candidate| candidate.id == *track) {
+        if !on_timeline(*track) {
             return Err(OpError::AudioBusMissingTrack {
                 bus: bus.id,
                 track: *track,
@@ -5655,8 +5848,7 @@ fn validate_audio_bus(doc: &Document, bus: &AudioBus) -> Result<(), OpError> {
     }
     let mut sidechains = HashSet::new();
     for track in &bus.ducking_sidechain_tracks {
-        if !sidechains.insert(*track) || !doc.tracks.iter().any(|candidate| candidate.id == *track)
-        {
+        if !sidechains.insert(*track) || !on_timeline(*track) {
             return Err(OpError::AudioBusMissingTrack {
                 bus: bus.id,
                 track: *track,
@@ -5687,7 +5879,7 @@ fn validate_audio_bus(doc: &Document, bus: &AudioBus) -> Result<(), OpError> {
         if effect.name == "audio_ducking" && bus.ducking_sidechain_tracks.is_empty() {
             return Err(OpError::AudioBusDuckingWithoutSidechain(bus.id));
         }
-        validate_audio_chain_automation(doc.duration, AudioChain::Bus(bus.id), effect)?;
+        validate_audio_chain_automation(timeline.duration, AudioChain::Bus(bus.id), effect)?;
     }
     let lookahead = crate::chain_lookahead_milliseconds(&bus.effects);
     if lookahead > crate::CHAIN_LOOKAHEAD_MILLISECONDS {
@@ -6012,7 +6204,10 @@ impl OpError {
             | Self::TrackMixGainOutOfRange { .. }
             | Self::TrackMixPanOutOfRange { .. }
             | Self::ClipSpeedOutOfRange { .. }
-            | Self::ColorConfidenceOutOfRange { .. } => IncidentFamily::Bounds,
+            | Self::ColorConfidenceOutOfRange { .. }
+            | Self::CompositeTooManyLayers { .. }
+            | Self::CompositeTooManyClips { .. }
+            | Self::CompositeTooDeep { .. } => IncidentFamily::Bounds,
             Self::EmptyBinName { .. }
             | Self::InvalidStringOut { .. }
             | Self::InvalidSyncGroup { .. }
@@ -6045,7 +6240,9 @@ impl OpError {
             | Self::SolidClipHasNoAudio { .. }
             | Self::SolidColorOnNonSolidClip { .. }
             | Self::EffectUnsupportedOnAdjustment { .. }
-            | Self::TransitionUnsupportedOnAdjustment { .. } => IncidentFamily::Malformed,
+            | Self::TransitionUnsupportedOnAdjustment { .. }
+            | Self::InvalidCompositeName { .. }
+            | Self::NestedInComposite { .. } => IncidentFamily::Malformed,
             Self::DuplicateAsset { .. }
             | Self::DuplicateBin { .. }
             | Self::DuplicateBinAsset { .. }
@@ -6065,7 +6262,8 @@ impl OpError {
             | Self::DuplicateEffect { .. }
             | Self::DuplicateLutAsset { .. }
             | Self::DuplicateTransition { .. }
-            | Self::DuplicateTrackMix { .. } => IncidentFamily::Duplicate,
+            | Self::DuplicateTrackMix { .. }
+            | Self::DuplicateComposite { .. } => IncidentFamily::Duplicate,
             Self::VisualEffectOnAudioBus { .. }
             | Self::AudioEffectOnClip { .. }
             | Self::VisualEffectOnAudioMaster { .. }
@@ -6080,7 +6278,8 @@ impl OpError {
             | Self::NotALegacyLook { .. }
             | Self::TitleClipHasNoAudio { .. }
             | Self::FreezeClipHasNoAudio { .. }
-            | Self::SpeedOnNonMediaClip { .. } => IncidentFamily::Placement,
+            | Self::SpeedOnNonMediaClip { .. }
+            | Self::NotACompositeClip { .. } => IncidentFamily::Placement,
             Self::MissingBin { .. }
             | Self::MissingStringOut { .. }
             | Self::MissingSyncGroup { .. }
@@ -6093,7 +6292,8 @@ impl OpError {
             | Self::MissingEffect { .. }
             | Self::MissingLutAsset { .. }
             | Self::UnknownLutAsset { .. }
-            | Self::MissingTransition { .. } => IncidentFamily::Missing,
+            | Self::MissingTransition { .. }
+            | Self::MissingComposite { .. } => IncidentFamily::Missing,
             Self::BinSelfParent { .. }
             | Self::BinCycle { .. }
             | Self::BinHasChildren { .. }
@@ -6110,7 +6310,12 @@ impl OpError {
             | Self::InvalidCurvePoints { .. }
             | Self::NewTrackNotEmpty { .. }
             | Self::AudioBusDuckingWithoutSidechain { .. }
-            | Self::AudioMasterDuckingUnsupported { .. } => IncidentFamily::Structure,
+            | Self::AudioMasterDuckingUnsupported { .. }
+            | Self::CompositeContainsItself { .. }
+            | Self::CompositeInUse { .. }
+            | Self::CompositeNotMakeable { .. }
+            | Self::LinkAcrossTimelines { .. }
+            | Self::CompositeNotBreakable { .. } => IncidentFamily::Structure,
             Self::SourceFingerprintIncomplete { .. }
             | Self::InvalidSourceFingerprintHash { .. }
             | Self::InvalidSourceFingerprintByteLength { .. }
@@ -6132,6 +6337,8 @@ impl OpError {
             | Self::UnknownTransition { .. }
             | Self::UnknownTrackAutomationParameter { .. } => IncidentFamily::UnknownName,
             Self::ClipIdExhausted { .. }
+            | Self::TrackIdExhausted { .. }
+            | Self::CompositeIdExhausted { .. }
             | Self::LinkIdExhausted { .. }
             | Self::LutAssetIdExhausted { .. }
             | Self::TimeOverflow { .. } => IncidentFamily::Internal,
@@ -6199,7 +6406,7 @@ impl Operation {
     // is the deliverable and splitting it would hide the precedence it exists
     // to show.
     #[allow(clippy::too_many_lines)]
-    pub const fn incident_subject(&self) -> IncidentSubject {
+    pub fn incident_subject(&self) -> IncidentSubject {
         match self {
             // Clip: the narrowest id in the precedence.
             Self::SplitClip { clip, .. }
@@ -6258,6 +6465,7 @@ impl Operation {
             | Self::AddTitle { track, .. }
             | Self::AddAdjustmentClip { track, .. }
             | Self::AddSolidClip { track, .. }
+            | Self::AddCompositeClip { track, .. }
             | Self::RippleInsertGap { track, .. } => IncidentSubject::Track(*track),
             // Chain: one bus, or the master.
             Self::UpsertAudioBus { bus } => IncidentSubject::Chain(AudioChain::Bus(bus.id)),
@@ -6277,7 +6485,14 @@ impl Operation {
             | Self::AddMarker { .. }
             | Self::RemoveMarker { .. }
             | Self::MoveMarker { .. }
-            | Self::SetMarkerParam { .. } => IncidentSubject::Project,
+            | Self::SetMarkerParam { .. }
+            | Self::AddComposite { .. }
+            | Self::RenameComposite { .. }
+            | Self::RemoveComposite { .. }
+            | Self::MakeComposite { .. }
+            | Self::BreakComposite { .. } => IncidentSubject::Project,
+            // Whatever the edit inside the shot is about.
+            Self::InComposite { operation, .. } => operation.incident_subject(),
         }
     }
 }
@@ -6375,6 +6590,12 @@ mod tests {
                     .entry("Internal".to_owned())
                     .or_default()
                     .append(&mut std::mem::take(&mut pending));
+            } else if line.contains("=> operation.incident_subject()") {
+                // `InComposite` answers with the subject of the edit it holds.
+                grouped
+                    .entry("Inner".to_owned())
+                    .or_default()
+                    .append(&mut std::mem::take(&mut pending));
             } else if let Some(at) = line.rfind(&needle) {
                 let result: String = line[at + needle.len()..]
                     .chars()
@@ -6400,7 +6621,7 @@ mod tests {
     /// another fails here instead of cancelling out against another move
     /// (review-2 S4, review-1 N2). It is transcribed from
     /// `docs/IN1B-ERROR-MIGRATION.md`'s Appendix A, not from the accessor.
-    const APPENDIX_A: [(&str, &str); 164] = [
+    const APPENDIX_A: [(&str, &str); 179] = [
         ("AudioBusLookaheadExceeded", "Bounds"),
         ("AudioBusKeyframeOutsideProject", "Bounds"),
         ("AudioBusGainOutOfRange", "Bounds"),
@@ -6566,15 +6787,30 @@ mod tests {
         ("SolidColorOnNonSolidClip", "Malformed"),
         ("EffectUnsupportedOnAdjustment", "Malformed"),
         ("TransitionUnsupportedOnAdjustment", "Malformed"),
+        ("CompositeTooDeep", "Bounds"),
+        ("CompositeTooManyLayers", "Bounds"),
+        ("CompositeTooManyClips", "Bounds"),
+        ("InvalidCompositeName", "Malformed"),
+        ("NestedInComposite", "Malformed"),
+        ("DuplicateComposite", "Duplicate"),
+        ("NotACompositeClip", "Placement"),
+        ("MissingComposite", "Missing"),
+        ("CompositeContainsItself", "Structure"),
+        ("CompositeInUse", "Structure"),
+        ("CompositeNotBreakable", "Structure"),
+        ("CompositeNotMakeable", "Structure"),
+        ("LinkAcrossTimelines", "Structure"),
+        ("TrackIdExhausted", "Internal"),
+        ("CompositeIdExhausted", "Internal"),
     ];
 
-    /// §3.3 rule 20's precedence applied **per variant**: all 67 `Operation`
+    /// §3.3 rule 20's precedence applied **per variant**: all 74 `Operation`
     /// variant names with the subject kind the rule assigns each one.
     ///
     /// Read off `Operation`'s own declaration — which id fields the variant
     /// carries — rather than off the accessor, so a variant that answers with
     /// the wrong kind fails here (review-2 S4).
-    const OPERATION_SUBJECTS: [(&str, &str); 67] = [
+    const OPERATION_SUBJECTS: [(&str, &str); 74] = [
         ("AddAsset", "Asset"),
         ("RelinkAsset", "Asset"),
         ("SetAssetColorDescription", "Asset"),
@@ -6642,9 +6878,16 @@ mod tests {
         ("AddAdjustmentClip", "Track"),
         ("AddSolidClip", "Track"),
         ("SetSolidColor", "Clip"),
+        ("AddComposite", "Project"),
+        ("RenameComposite", "Project"),
+        ("RemoveComposite", "Project"),
+        ("AddCompositeClip", "Track"),
+        ("MakeComposite", "Project"),
+        ("BreakComposite", "Project"),
+        ("InComposite", "Inner"),
     ];
 
-    /// `IN1b` §9 clause 1: the match is exhaustive over all **164** `OpError`
+    /// `IN1b` §9 clause 1: the match is exhaustive over all **179** `OpError`
     /// variants with no wildcard, every family is non-empty, and **every
     /// variant** is in the family Appendix A gives it.
     #[test]
@@ -6670,10 +6913,10 @@ mod tests {
             .collect();
         assert_eq!(
             declared.len(),
-            164,
-            "Appendix A names 164 distinct variants"
+            179,
+            "Appendix A names 179 distinct variants"
         );
-        assert_eq!(implemented.len(), 164, "the accessor names 164 variants");
+        assert_eq!(implemented.len(), 179, "the accessor names 179 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),
@@ -6874,7 +7117,7 @@ mod tests {
         }
     }
 
-    /// `IN1b` §9 clause 8 through §3.3 rule 20: the accessor covers all **67**
+    /// `IN1b` §9 clause 8 through §3.3 rule 20: the accessor covers all **74**
     /// `Operation` variants with no wildcard and answers by the declared
     /// precedence `Clip` -> `Asset` -> `Track` -> `Chain` -> `Project`.
     #[test]
@@ -6882,7 +7125,7 @@ mod tests {
     // precedence rung, written out so a reader can see which id each one names.
     #[allow(clippy::too_many_lines)]
     fn in1b_every_operation_names_its_incident_subject() {
-        let body = single_fn_impl_body("pub const fn incident_subject(&self) -> IncidentSubject {");
+        let body = single_fn_impl_body("pub fn incident_subject(&self) -> IncidentSubject {");
         let grouped = arms_by_result(&body, "IncidentSubject");
 
         // Per variant, both ways, for the same reason the family test is
@@ -6901,8 +7144,8 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 67, "`Operation` has 67 distinct variants");
-        assert_eq!(implemented.len(), 67, "the accessor covers every variant");
+        assert_eq!(declared.len(), 74, "`Operation` has 74 distinct variants");
+        assert_eq!(implemented.len(), 74, "the accessor covers every variant");
         for (variant, kind) in &declared {
             assert_eq!(
                 implemented.get(variant),
@@ -6918,8 +7161,8 @@ mod tests {
         }
         assert_eq!(
             grouped.len(),
-            6,
-            "all six operation-reachable subject kinds are reachable"
+            7,
+            "all six operation-reachable subject kinds are reachable, and the held edit's own"
         );
 
         // The precedence itself, on values (`IN1b` §7 item 4).

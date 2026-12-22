@@ -62,6 +62,35 @@ impl OwnerRead {
                 })
             })
     }
+    /// Whether each command still in the undo window broke a composite shot
+    /// apart, by the branch and batch its new clips are known by.
+    #[must_use]
+    pub fn broke_shots(
+        &self,
+    ) -> std::collections::BTreeMap<
+        (
+            crate::bundle_records::BranchId,
+            crate::bundle_records::BatchId,
+        ),
+        bool,
+    > {
+        self.0
+            .core
+            .undo()
+            .iter()
+            .flat_map(kinewright_core::undo::Step::commands)
+            .filter_map(|command| {
+                let creation = &self.0.origins.get(&command.id)?.origin.creation;
+                let broke = command.operations.iter().any(|operation| {
+                    matches!(
+                        operation.edit(),
+                        kinewright_core::Operation::BreakComposite { .. }
+                    )
+                });
+                Some(((creation.branch.clone(), creation.batch.clone()), broke))
+            })
+            .collect()
+    }
     pub fn into_boundary(self, depth: usize) -> Result<OwnerBoundary, Error> {
         self.0.into_boundary(depth)
     }

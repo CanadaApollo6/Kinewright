@@ -711,6 +711,41 @@ mod dialogue_tool_tests {
         assert_eq!(content(&cut(&s, cut_args, true))["reason"]["code"], "word");
     }
 
+    /// MO3: a cut takes an id no clip in any shot has, and a shot playing on
+    /// the dialogue track is reported as not checked.
+    #[test]
+    fn mo3_dialogue_tools_know_about_composite_shots() {
+        use kinewright_core::{CompositeId, apply_batch};
+        let v = ordinary();
+        let fps = Rational::new(100, 1).unwrap();
+        let mut doc = document(fps, fps, 0, 400);
+        let mut other = doc.tracks[0].clips[0].clone();
+        other.id = ClipId(9);
+        other.timeline_start = TimeCode(400);
+        doc.tracks[0].clips.push(other);
+        doc.duration = TimeCode(800);
+        apply_batch(
+            &mut doc,
+            &[Operation::MakeComposite {
+                composite: CompositeId(1),
+                name: "aside".into(),
+                clips: vec![ClipId(9)],
+            }],
+        )
+        .unwrap();
+        let used: BTreeSet<_> = doc.every_clip().map(|clip| clip.id).collect();
+        let shown = crate::shots::shown(&doc)[0].0;
+        let s = service(doc, Arc::clone(&v));
+        ok(&cut(&s, args(vec![words(&v, 1)]), true));
+        let after = s.snapshot().unwrap().1;
+        assert_eq!(after.every_clip().count(), used.len() + 1);
+        let checked = invoke(&s, "check_dialogue_cut", json!({"track_id":1}));
+        ok(&checked);
+        let skipped = &content(&checked)["check"]["not_checked"][0];
+        assert_eq!(skipped["code"], "composite_shot");
+        assert_eq!(skipped["clip"], shown.0);
+        assert_eq!(skipped["composite"], 1);
+    }
     #[test]
     #[allow(
         clippy::too_many_lines,

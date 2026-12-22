@@ -909,14 +909,12 @@ fn prepare(
     }
     if let Some(approval) = &approval {
         ledger.admit(approval, key)?;
-        if !super::ledger::targets_removed(approval, event.operations, |id| {
-            event
-                .effects
-                .applied
-                .iter()
-                .flat_map(|command| &command.identities)
-                .any(|effect| effect.deleted.contains(&id))
-        }) {
+        let removed = event
+            .effects
+            .applied
+            .iter()
+            .flat_map(|command| &command.identities);
+        if !super::ledger::targets_removed(approval, &removed) {
             return Err(Error::InvalidLedger);
         }
         decode_bound = decode_bound

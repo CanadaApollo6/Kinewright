@@ -76,6 +76,34 @@ fn array_growth<T>(values: &Vec<T>) -> u64 {
     actual.max(replay).saturating_mul(std::mem::size_of::<T>()) as u64
 }
 
+/// Breaking a shot apart gives every track it lands on the mix of the track
+/// that played it, automation and all.
+fn break_fan_out(
+    document: &Document,
+    tracks: &[crate::Track],
+    mix: &crate::AudioMix,
+    clips: &[crate::ClipId],
+) -> Result<(u64, u64), Error> {
+    let (mut live, mut encoded) = (0_u64, 0_u64);
+    for track in tracks {
+        for clip in track.clips.iter().filter(|clip| clips.contains(&clip.id)) {
+            let crate::ClipContent::Composite(id) = clip.content else {
+                continue;
+            };
+            let Some(shot) = document.composite(id) else {
+                continue;
+            };
+            let landing = shot.tracks.len() as u64;
+            for entry in mix.tracks.iter().filter(|entry| entry.track == track.id) {
+                let owned = entry.heap()?.saturating_mul(2);
+                live = live.saturating_add(owned.saturating_mul(landing));
+                encoded = encoded.saturating_add(encoded_bytes(entry)?.saturating_mul(landing));
+            }
+        }
+    }
+    Ok((live, encoded))
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "exhaustive growth classification for all operation kinds"
@@ -93,6 +121,21 @@ pub(super) fn reservation(
         .map_err(|_| Error::Capacity)?;
     let payload = operation.heap()?;
     let encoded = encoded_bytes(operation)?;
+    // An edit inside a shot grows that shot's lists instead of the document's.
+    let shot = match operation {
+        O::InComposite { composite, .. } => document.composite(*composite),
+        _ => None,
+    };
+    let tracks = shot.map_or(&document.tracks, |shot| &shot.tracks);
+    let markers = shot.map_or(&document.markers, |shot| &shot.markers);
+    let mix = shot.map_or(&document.audio_mix, |shot| &shot.audio_mix);
+    let operation = operation.edit();
+    let (fan_live, fan_encoded) = match operation {
+        O::BreakComposite { clips } => break_fan_out(document, tracks, mix, clips)?,
+        _ => (0, 0),
+    };
+    let copied = copied.saturating_add(fan_live);
+    let copied_encoded = copied_encoded.saturating_add(fan_encoded);
     let growth = match operation {
         O::SetEffectParam { .. }
         | O::SetEffectKeyframes { .. }
@@ -119,15 +162,13 @@ pub(super) fn reservation(
             let arrays = match operation {
                 O::AddAsset { .. } => array_growth(&document.media_pool),
                 O::AddLutAsset { .. } => array_growth(&document.lut_assets),
-                O::AddMarker { .. } => array_growth(&document.markers),
-                O::AddTrack { .. } => array_growth(&document.tracks),
+                O::AddMarker { .. } => array_growth(markers),
+                O::AddTrack { .. } => array_growth(tracks),
                 O::UpsertBin { .. } => array_growth(&document.catalog.bins),
                 O::UpsertStringOut { .. } => array_growth(&document.catalog.string_outs),
                 O::UpsertSyncGroup { .. } => array_growth(&document.catalog.sync_groups),
-                O::UpsertAudioBus { .. } => array_growth(&document.audio_mix.buses),
-                O::SetTrackMix { .. } | O::SetTrackAutomation { .. } => {
-                    array_growth(&document.audio_mix.tracks)
-                }
+                O::UpsertAudioBus { .. } => array_growth(&mix.buses),
+                O::SetTrackMix { .. } | O::SetTrackAutomation { .. } => array_growth(&mix.tracks),
                 _ => unreachable!(),
             };
             DocumentBound {
@@ -153,6 +194,7 @@ pub(super) fn reservation(
         | O::RemoveSyncGroup { .. }
         | O::RemoveAudioBus { .. }
         | O::RemoveLutAsset { .. }
+        | O::RemoveComposite { .. }
         | O::ClearEffectKeyframes { .. }
         | O::RemoveTransition { .. }
         | O::UnlinkClips { .. }
@@ -202,7 +244,13 @@ pub(super) fn reservation(
         | O::AddTransition { .. }
         | O::AddFreezeFrame { .. }
         | O::AddAdjustmentClip { .. }
-        | O::AddSolidClip { .. } => DocumentBound {
+        | O::AddSolidClip { .. }
+        | O::AddComposite { .. }
+        | O::RenameComposite { .. }
+        | O::AddCompositeClip { .. }
+        | O::MakeComposite { .. }
+        | O::BreakComposite { .. }
+        | O::InComposite { .. } => DocumentBound {
             encoded: encoded
                 .saturating_mul(4)
                 .saturating_add(copied_encoded)

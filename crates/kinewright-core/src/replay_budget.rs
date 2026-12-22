@@ -103,7 +103,8 @@ fn content_payload(content: &ClipContent) -> u64 {
         ClipContent::Media
         | ClipContent::Freeze(_)
         | ClipContent::Adjustment
-        | ClipContent::Solid(_) => 0,
+        | ClipContent::Solid(_)
+        | ClipContent::Composite(_) => 0,
     }
 }
 fn clip_payload(clip: &Clip) -> Result<u64, BudgetError> {
@@ -178,6 +179,7 @@ fn transport_clip_payload(clip: &Clip) -> Result<u64, BudgetError> {
 fn identity_owned_bytes(
     created: &Vec<crate::ClipId>,
     deleted: &Vec<crate::ClipId>,
+    deleted_tracks: &Vec<crate::TrackId>,
     contents: &Vec<(crate::ClipId, ClipContent)>,
     parent: Option<&Clip>,
     results: &Vec<Clip>,
@@ -185,6 +187,7 @@ fn identity_owned_bytes(
     let mut bytes = sum([
         transport_vector_bytes(created)?,
         transport_vector_bytes(deleted)?,
+        transport_vector_bytes(deleted_tracks)?,
         transport_vector_bytes(contents)?,
         transport_vector_bytes(results)?,
         parent.map_or(Ok(0), transport_clip_payload)?,
@@ -286,6 +289,7 @@ impl ReplayBudget {
             identity_owned_bytes(
                 &identity.created,
                 &identity.deleted,
+                &identity.deleted_tracks,
                 &identity.clip_contents,
                 identity.split_parent.as_ref(),
                 &identity.split_results,
@@ -317,7 +321,14 @@ pub(crate) fn operation_workspace_bytes(
         Operation::CopyClipAttributes { .. } => {
             document_bound.checked_mul(5).ok_or(BudgetError::Capacity)
         }
-        Operation::SplitClip { .. }
+        Operation::InComposite { operation, .. } => {
+            operation_workspace_bytes(operation, document_bound)
+        }
+        // Making a shot moves clips between lists; breaking one works on a copy
+        // of the project.
+        Operation::MakeComposite { .. }
+        | Operation::BreakComposite { .. }
+        | Operation::SplitClip { .. }
         | Operation::TrimClip { .. }
         | Operation::SlipClip { .. }
         | Operation::ReplaceClip { .. }
@@ -381,7 +392,11 @@ pub(crate) fn operation_workspace_bytes(
         | Operation::SetClipBlendMode { .. }
         | Operation::AddAdjustmentClip { .. }
         | Operation::AddSolidClip { .. }
-        | Operation::SetSolidColor { .. } => Ok(0),
+        | Operation::SetSolidColor { .. }
+        | Operation::AddComposite { .. }
+        | Operation::RenameComposite { .. }
+        | Operation::RemoveComposite { .. }
+        | Operation::AddCompositeClip { .. } => Ok(0),
     }
 }
 

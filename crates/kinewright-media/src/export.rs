@@ -19,15 +19,16 @@ use kinewright_core::{
     MixLevelRequest, MixNoiseProfileRequest, MixSpectrumPoint, MixSpectrumReport,
     MixSpectrumRequest, MixWindowLevelReport, MixWindowRequest, NOISE_PROFILE_BAND_COUNT,
     NoiseProfileReport, PROFILE_BAND_NEUTRAL_TENTH_DB, ParamValue, ProgressSink,
-    REPAIR_MINIMUM_WINDOWS, REPAIR_WINDOW_MILLISECONDS, TimeCode, TrackId, TrackLevels,
+    REPAIR_MINIMUM_WINDOWS, REPAIR_WINDOW_MILLISECONDS, TimeCode, Timeline, TrackId, TrackLevels,
     audio_qc_exceptions, audio_qc_technical_pass, audio_repair_exceptions,
     delivery_color_mismatches, hum_excess_hundredths, map_frames_with_rounding,
 };
 
 use crate::{
     audio::{
-        AudioMixProcessor, ClipAudioShaping, decode_audio_range_with_source, detect_clicks,
-        graph_latency_frames, limit_audio_mix, process_buffer_static, stage_latency_frames,
+        AudioMixProcessor, AudioMixer, ClipAudioShaping, MIX_CHUNK_SAMPLE_FRAMES, MixerSetup,
+        decode_audio_range_with_source, detect_clicks, graph_latency_frames, limit_audio_mix,
+        process_buffer_static, stage_latency_frames,
     },
     clock::{frame_to_samples, samples_to_frame},
     compositor::GpuContext,
@@ -41,7 +42,7 @@ use crate::{
         NOISE_PROFILE_SEGMENT_FRAMES, SILENCE_POWER, SPECTRUM_HOP_FRAMES, SPECTRUM_MINIMUM_FRAMES,
         SPECTRUM_SEGMENT_FRAMES, third_octave_band_percentile, third_octave_spectrum,
     },
-    timeline::timeline_audio_segments,
+    timeline::{SoundSegment, SoundSource, sound_segments},
 };
 
 mod owned;
@@ -1381,6 +1382,115 @@ pub(crate) fn mix_audio_stems(
     )
 }
 
+/// What one clip plays, before its own gain and fades.
+enum ClipSound {
+    Decoded(Vec<f32>),
+    /// MO3: the live mixer's own code, so a shot sounds the same exported.
+    Shot(Box<AudioMixer>),
+}
+
+/// Open what a clip plays, which is where an unreadable file shows up.
+fn open_segment(
+    timeline: Timeline<'_>,
+    segment: &SoundSegment<'_>,
+    checks: &ExportChecks<'_>,
+) -> Result<ClipSound, MediaError> {
+    match segment.source {
+        SoundSource::Media(id) => {
+            let asset = timeline
+                .project
+                .asset(id)
+                .ok_or_else(|| MediaError::Backend(format!("timeline asset {id} disappeared")))?;
+            let source = checks.inputs.map(|inputs| inputs.source(id)).transpose()?;
+            decode_audio_range_with_source(
+                &asset.path,
+                asset.fps,
+                segment.source_range.clone(),
+                AUDIO_RATE,
+                AUDIO_CHANNELS,
+                &checks.settings.cancellation,
+                source.as_ref(),
+            )
+            .map(ClipSound::Decoded)
+            .map_err(|error| {
+                if source.is_some() {
+                    name_owned_refusal(error, id)
+                } else {
+                    error
+                }
+            })
+        }
+        SoundSource::Shot(composite) => {
+            let sample = |at| frame_to_samples(at, AUDIO_RATE, segment.source_fps);
+            let cancel = checks.settings.cancellation.shared_signal();
+            let audio_mix = timeline.audio_mix;
+            let mut shot = AudioMixer::for_shot(
+                timeline,
+                segment,
+                composite,
+                sample(segment.source_range.start)..sample(segment.source_range.end),
+                MixerSetup {
+                    output_rate: AUDIO_RATE,
+                    output_channels: AUDIO_CHANNELS,
+                    inputs: checks.inputs,
+                    cancel: Some(&cancel),
+                    has_effects: !audio_mix.buses.is_empty()
+                        || !audio_mix.master.effects.is_empty(),
+                    depth: 0,
+                },
+            )?;
+            shot.preroll()?;
+            Ok(ClipSound::Shot(Box::new(shot)))
+        }
+    }
+}
+
+/// Add what one clip plays to its track, with the clip's own gain and fades.
+fn add_segment(
+    timeline: Timeline<'_>,
+    segment: &SoundSegment<'_>,
+    sound: ClipSound,
+    checks: &ExportChecks<'_>,
+    track_mix: &mut [f32],
+) -> Result<(), MediaError> {
+    let channels = usize::from(AUDIO_CHANNELS);
+    let start_frame = frame_to_samples(segment.project.start, AUDIO_RATE, timeline.fps);
+    let end_frame = frame_to_samples(segment.project.end, AUDIO_RATE, timeline.fps);
+    let interleaved = |frames: u64| {
+        usize::try_from(frames)
+            .ok()
+            .and_then(|frames| frames.checked_mul(channels))
+            .ok_or_else(|| MediaError::Backend("audio clip is too large".to_owned()))
+    };
+    let start = interleaved(start_frame)?.min(track_mix.len());
+    let end = interleaved(end_frame)?.min(track_mix.len());
+    let mut wanted = track_mix[start..end.max(start)].iter_mut().enumerate();
+    let clip_duration = timeline
+        .clip_duration(segment.clip)
+        .map_err(|error| MediaError::Backend(error.to_string()))?;
+    let shaping = ClipAudioShaping::new(segment.clip, clip_duration, AUDIO_RATE, timeline.fps);
+    let mut add = |samples: &[f32]| {
+        for (sample, (index, destination)) in samples.iter().zip(wanted.by_ref()) {
+            if checks.inputs.is_some() && index % 2_048 == 0 {
+                checks.check()?;
+            }
+            let frame_offset = u64::try_from(index / channels).unwrap_or(u64::MAX);
+            *destination += sample * shaping.gain_at(start_frame.saturating_add(frame_offset));
+        }
+        Ok::<_, MediaError>(())
+    };
+    match sound {
+        ClipSound::Decoded(samples) => add(&samples),
+        ClipSound::Shot(mut shot) => {
+            while let Some(chunk) = shot.mix_next(MIX_CHUNK_SAMPLE_FRAMES)? {
+                checks.check()?;
+                add(&chunk)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(crate) fn mix_pass(
     document: &Document,
     range: std::ops::Range<TimeCode>,
@@ -1423,67 +1533,14 @@ fn mix_pass_with_checks(
                 .clamp(range.end.0, document.duration.0.max(range.end.0)),
         )
     };
-    let segments = timeline_audio_segments(document, TimeCode::ZERO..segment_end)?;
-    for segment in segments {
+    let timeline = document.timeline();
+    for segment in sound_segments(timeline, TimeCode::ZERO..segment_end)? {
         checks.check()?;
-        let clip = document.clip(segment.clip).ok_or_else(|| {
-            MediaError::Backend(format!("timeline clip {} disappeared", segment.clip))
-        })?;
-        let asset = document.asset(segment.asset).ok_or_else(|| {
-            MediaError::Backend(format!("timeline asset {} disappeared", segment.asset))
-        })?;
-        let start_frame = frame_to_samples(segment.project.start, AUDIO_RATE, document.fps);
-        let end_frame = frame_to_samples(segment.project.end, AUDIO_RATE, document.fps);
-        let wanted_frames = usize::try_from(end_frame.saturating_sub(start_frame))
-            .map_err(|_| MediaError::Backend("audio clip is too large".to_owned()))?;
-        let wanted_samples = wanted_frames
-            .checked_mul(usize::from(AUDIO_CHANNELS))
-            .ok_or_else(|| MediaError::Backend("audio clip is too large".to_owned()))?;
-        let source = checks
-            .inputs
-            .map(|inputs| inputs.source(asset.id))
-            .transpose()?;
-        let mut decoded = decode_audio_range_with_source(
-            &asset.path,
-            asset.fps,
-            segment.source,
-            AUDIO_RATE,
-            AUDIO_CHANNELS,
-            &checks.settings.cancellation,
-            source.as_ref(),
-        )
-        .map_err(|error| {
-            if source.is_some() {
-                name_owned_refusal(error, asset.id)
-            } else {
-                error
-            }
-        })?;
-        decoded.resize(wanted_samples, 0.0);
-        decoded.truncate(wanted_samples);
-        let start = usize::try_from(start_frame)
-            .map_err(|_| MediaError::Backend("audio clip start is too large".to_owned()))?
-            .checked_mul(usize::from(AUDIO_CHANNELS))
-            .ok_or_else(|| MediaError::Backend("audio clip start is too large".to_owned()))?;
-        let clip_duration = document
-            .clip_duration(clip)
-            .map_err(|error| MediaError::Backend(error.to_string()))?;
-        let shaping = ClipAudioShaping::new(clip, clip_duration, AUDIO_RATE, document.fps);
-        let channel_count = usize::from(AUDIO_CHANNELS);
+        let sound = open_segment(timeline, &segment, checks)?;
         let track_mix = track_mixes
-            .entry(segment.track)
+            .entry(segment.track.id)
             .or_insert_with(|| vec![0.0; total_samples]);
-        for (sample_index, (destination, sample)) in
-            track_mix.iter_mut().skip(start).zip(decoded).enumerate()
-        {
-            if checks.inputs.is_some() && sample_index % 2_048 == 0 {
-                checks.check()?;
-            }
-            let frame_offset = u64::try_from(sample_index / channel_count).unwrap_or(u64::MAX);
-            let project_sample = start_frame.saturating_add(frame_offset);
-            let gain = shaping.gain_at(project_sample);
-            *destination += sample * gain;
-        }
+        add_segment(timeline, &segment, sound, checks, track_mix)?;
     }
     let channel_count = usize::from(AUDIO_CHANNELS);
     let mut processor = AudioMixProcessor::new(document, AUDIO_RATE, channel_count, None);
@@ -1539,7 +1596,7 @@ fn mix_pass_with_checks(
         checks.check()?;
         let frame_count = usize::try_from(total_sample_frames - start_frame)
             .unwrap_or(usize::MAX)
-            .min(1_024);
+            .min(MIX_CHUNK_SAMPLE_FRAMES);
         let start = usize::try_from(start_frame)
             .unwrap_or(usize::MAX)
             .saturating_mul(channel_count);

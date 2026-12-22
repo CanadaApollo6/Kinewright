@@ -595,7 +595,7 @@ pub(crate) struct MixerFrame {
 impl KinewrightApp {
     /// The Mixer tab of the material strip (AU1 §5.1, AU2 §6.6, AU3 §4.4).
     pub(crate) fn mixer_panel(&mut self, ui: &mut egui::Ui) {
-        let document = Arc::clone(&self.focused().document);
+        let document = Arc::clone(self.focused().view());
         let mut telemetry = mixer_telemetry(self.playback.as_ref(), self.playing);
         if let Some(selection) = self.mixer_selection
             && chain_carries_denoise(&document, selection)

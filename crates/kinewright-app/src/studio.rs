@@ -596,7 +596,7 @@ impl KinewrightApp {
     }
     pub(crate) fn update_owned_playback(
         &mut self,
-        doc: Arc<Document>,
+        doc: &Arc<Document>,
         change: kinewright_core::LiveAudioChange,
         position: TimeCode,
     ) -> bool {
@@ -608,10 +608,16 @@ impl KinewrightApp {
             .studio
             .manual_inputs
             .as_ref()
-            .and_then(|inputs| inputs.with_document(Arc::clone(&doc)).ok())
+            .and_then(|inputs| inputs.with_document(Arc::clone(doc)).ok())
             .map(Arc::new);
-        if let Some(inputs) = retarget {
+        // The bound inputs hold the whole project; the engine gets the timeline
+        // on screen.
+        let shown = retarget.and_then(|inputs| {
             self.focused_mut().studio.manual_inputs = Some(Arc::clone(&inputs));
+            self.focused().certified_view(inputs)
+        });
+        if let Some(inputs) = shown {
+            let doc = Arc::clone(self.focused().view());
             if change == kinewright_core::LiveAudioChange::None {
                 let stamp = self.lut_publisher.set_certified_document(inputs);
                 self.presenter.set_context(stamp.epoch, None);
@@ -635,7 +641,7 @@ impl KinewrightApp {
             .studio
             .selection
             .as_ref()
-            .map_or(&self.focused().document, |context| &context.document)
+            .map_or_else(|| &**self.focused().view(), |context| &context.document)
     }
     pub(crate) fn program_position(&self) -> TimeCode {
         if self.focused().studio.selection.is_some() {
@@ -667,6 +673,8 @@ impl KinewrightApp {
         &mut self,
         context: Arc<FrozenContext>,
     ) -> Result<(), String> {
+        // A version is a whole programme.
+        self.leave_shots();
         let same_version = self
             .focused()
             .studio
@@ -899,7 +907,9 @@ impl KinewrightApp {
         {
             self.focused_mut().studio.manual_failure = None;
             self.focused_mut().studio.manual_inputs = Some(Arc::clone(&inputs));
-            if self.focused().studio.selection.is_none() {
+            if self.focused().studio.selection.is_none()
+                && let Some(inputs) = self.focused().certified_view(inputs)
+            {
                 let stamp = self.lut_publisher.set_certified_document(inputs);
                 self.presenter.set_context(stamp.epoch, None);
                 self.playback.seek(self.focused().position);
@@ -1260,6 +1270,7 @@ impl KinewrightApp {
             .manual_inputs
             .clone()
             .filter(|inputs| inputs.document() == &*self.focused().document)
+            .and_then(|inputs| self.focused().certified_view(inputs))
         {
             let stamp = self.lut_publisher.set_certified_document(inputs);
             self.presenter.set_context(stamp.epoch, None);
@@ -1271,7 +1282,7 @@ impl KinewrightApp {
             )));
         } else {
             self.playback
-                .set_document(Arc::clone(&self.focused().document));
+                .set_document(Arc::clone(self.focused().view()));
             self.presenter
                 .set_context(self.playback.stamp().epoch, None);
             self.playback.request_frame(self.focused().position);
@@ -2409,6 +2420,10 @@ fn clip_label(document: &Document, clip: &kinewright_core::Clip) -> String {
         kinewright_core::ClipContent::Freeze(_) => "Freeze frame".to_owned(),
         kinewright_core::ClipContent::Solid(_) => "Colour".to_owned(),
         kinewright_core::ClipContent::Adjustment => "Adjustment".to_owned(),
+        kinewright_core::ClipContent::Composite(shot) => document
+            .composite_name(*shot)
+            .unwrap_or("Composite shot")
+            .to_owned(),
         #[allow(unreachable_patterns, reason = "future clip kinds read as plain clips")]
         _ => "Clip".to_owned(),
     }

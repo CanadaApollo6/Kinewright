@@ -4491,7 +4491,7 @@ pub(crate) mod tests {
     /// managed `creative_look` and a legacy `cube_lut`, a solid, a title
     /// and an adjustment.
     #[allow(clippy::too_many_lines)]
-    fn c5_document(
+    pub(crate) fn c5_document(
         directory: &TempDirectory,
     ) -> (
         Arc<Document>,

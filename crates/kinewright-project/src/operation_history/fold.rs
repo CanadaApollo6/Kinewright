@@ -274,7 +274,7 @@ impl ResourceIndex {
             out.luts.insert(asset.id.0, r.clone());
             out.contribute(r);
         }
-        for clip in doc.tracks.iter().flat_map(|t| &t.clips) {
+        for clip in doc.every_clip() {
             if let Some(resource) = Resources::clip_content(&clip.content) {
                 out.titles.insert(clip.id);
                 out.contribute(resource);
@@ -833,7 +833,7 @@ impl ResourcePatch {
             for id in &effect.deleted {
                 self.title(state, *id, false);
             }
-            match operation {
+            match operation.edit() {
                 Operation::AddAsset { asset } => {
                     self.asset(
                         state,
@@ -997,7 +997,7 @@ impl FoldPatch {
         // also covering the new origin and fixed approval-update vectors.
         for operation in operations {
             if matches!(
-                operation,
+                operation.edit(),
                 Operation::AddAsset { .. }
                     | Operation::RelinkAsset { .. }
                     | Operation::AddLutAsset { .. }

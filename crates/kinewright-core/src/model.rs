@@ -50,6 +50,7 @@ id_type!(StringOutId);
 id_type!(SyncGroupId);
 id_type!(AudioBusId);
 id_type!(LutAssetId);
+id_type!(CompositeId);
 
 /// Number of presentation-token choices available to project markers.
 ///
@@ -344,6 +345,10 @@ pub enum ClipContent {
     Adjustment,
     /// MO2 R3: an opaque solid-colour fill over a project-frame span.
     Solid(SolidColor),
+    /// MO3: a composite shot, by id. No asset; `source_range` is in the shot's
+    /// own frames and may run past its contents. On an audio track it plays
+    /// the shot's sound.
+    Composite(CompositeId),
 }
 
 /// MO2 R3: a solid clip's display-coded sRGB colour.
@@ -408,16 +413,36 @@ impl ClipContent {
     #[must_use]
     pub const fn title(&self) -> Option<&Title> {
         match self {
-            Self::Media | Self::Freeze(_) | Self::Adjustment | Self::Solid(_) => None,
+            Self::Media
+            | Self::Freeze(_)
+            | Self::Adjustment
+            | Self::Solid(_)
+            | Self::Composite(_) => None,
             Self::Title(title) => Some(title),
         }
     }
 
-    /// Whether `source_range` is a project-frame span rather than a source
-    /// range (every kind but `Media`, MO1 R9 / MO2 R5).
+    /// Whether `source_range` is a project-frame span rather than a range of
+    /// frames with a rate of their own (every kind but `Media` and
+    /// `Composite`, MO1 R9 / MO2 R5).
     #[must_use]
     pub const fn is_span(&self) -> bool {
-        !self.is_media()
+        !matches!(self, Self::Media | Self::Composite(_))
+    }
+
+    /// Whether the clip can carry sound (`Media` and `Composite`).
+    #[must_use]
+    pub const fn can_carry_audio(&self) -> bool {
+        matches!(self, Self::Media | Self::Composite(_))
+    }
+
+    /// The composite shot the clip shows, if it shows one.
+    #[must_use]
+    pub const fn composite(&self) -> Option<CompositeId> {
+        match self {
+            Self::Composite(id) => Some(*id),
+            _ => None,
+        }
     }
 
     /// Whether the clip references a real asset (`Media` and `Freeze`).
@@ -508,6 +533,34 @@ const fn default_clip_speed() -> u32 {
 }
 
 impl Clip {
+    /// A clip with no effects, fades, links or speed change of its own.
+    #[must_use]
+    pub const fn showing(
+        id: ClipId,
+        content: ClipContent,
+        source_range: std::ops::Range<TimeCode>,
+        timeline_start: TimeCode,
+    ) -> Self {
+        Self {
+            id,
+            asset: AssetId(0),
+            source_range,
+            content,
+            timeline_start,
+            effects: Vec::new(),
+            transition_in: None,
+            link: None,
+            audio_gain_tenth_db: 0,
+            audio_fade_in_frames: TimeCode::ZERO,
+            audio_fade_out_frames: TimeCode::ZERO,
+            audio_gain_curve: None,
+            speed_percent: 100,
+            enabled: true,
+            enabled_curve: None,
+            blend_mode: BlendMode::Normal,
+        }
+    }
+
     /// MO1 R5: whether this clip contributes at one clip-local frame.
     ///
     /// Curve `value_at` ≥ 1 enables, else the static flag rules — non-`Hold`
@@ -1020,6 +1073,13 @@ impl AudioMix {
         }
     }
 
+    /// Whether a track is heard: not muted, and soloed when any track is.
+    #[must_use]
+    pub fn audible(&self, track: TrackId) -> bool {
+        let mix = self.tracks.iter().find(|entry| entry.track == track);
+        !mix.is_some_and(|mix| mix.mute) && (!self.any_solo() || mix.is_some_and(|mix| mix.solo))
+    }
+
     /// The stored mix state for a track, or the neutral state when absent (AU1 §2.2).
     #[must_use]
     pub fn track(&self, track: TrackId) -> TrackMix {
@@ -1499,6 +1559,15 @@ pub struct Document {
     pub investigator: Option<InvestigatorPreferences>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub imported_from: Vec<ImportRecord>,
+    /// Composite shots: timelines that clips can show (MO3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(default)]
+    pub composites: Vec<crate::CompositeShot>,
+    /// The shot this document is open at, whose timeline is then `tracks` and
+    /// the fields beside it. Never stored.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub opened: Option<crate::OpenComposite>,
     pub fps: Rational,
     pub resolution: (u32, u32),
     pub duration: TimeCode,
@@ -1516,6 +1585,8 @@ impl Default for Document {
             lut_assets: Vec::new(),
             investigator: None,
             imported_from: Vec::new(),
+            composites: Vec::new(),
+            opened: None,
             fps: Rational::default(),
             resolution: (1_920, 1_080),
             duration: TimeCode::ZERO,
@@ -1530,7 +1601,7 @@ impl Document {
     }
 
     /// Return the unique source assets that are actually referenced by clips
-    /// on the timeline, in media-pool order.
+    /// on the timeline or in composite shots it shows, in media-pool order.
     ///
     /// Title clips intentionally do not refer to a source asset. Both normal
     /// media clips and freeze clips do: a freeze is still decoded from its
@@ -1540,8 +1611,8 @@ impl Document {
     #[must_use]
     pub fn timeline_referenced_media_assets(&self) -> Vec<&MediaAsset> {
         let referenced_ids: BTreeSet<_> = self
-            .tracks
-            .iter()
+            .reachable_tracks()
+            .into_iter()
             .flat_map(|track| &track.clips)
             .filter(|clip| clip.content.references_asset())
             .map(|clip| clip.asset)
@@ -1587,7 +1658,7 @@ impl Document {
     }
 
     /// Every `(clip, effect)` pair whose LUT node references one asset, in
-    /// document order (CC4 §2.7, §6).
+    /// document order, composite shots included (CC4 §2.7, §6).
     ///
     /// A reference counts whether the node is active, bypassed, or neutral,
     /// and whether the id is the node's stored static value or any value
@@ -1596,9 +1667,7 @@ impl Document {
     /// out from under a frame that still resolves to it.
     #[must_use]
     pub fn lut_asset_references(&self, id: LutAssetId) -> Vec<(ClipId, EffectId)> {
-        self.tracks
-            .iter()
-            .flat_map(|track| &track.clips)
+        self.every_clip()
             .flat_map(|clip| {
                 clip.effects
                     .iter()
@@ -1622,13 +1691,7 @@ impl Document {
     /// AU1 §3.1 gate: whether the track's post-stage signal reaches buses/master.
     #[must_use]
     pub fn track_audible(&self, track: TrackId) -> bool {
-        let mix = self
-            .audio_mix
-            .tracks
-            .iter()
-            .find(|entry| entry.track == track);
-        !mix.is_some_and(|mix| mix.mute)
-            && (!self.audio_mix.any_solo() || mix.is_some_and(|mix| mix.solo))
+        self.audio_mix.audible(track)
     }
 
     /// AU5 §5.2: the leading and interior gaps of one track, in project frames.
@@ -1696,19 +1759,26 @@ impl Document {
         clip: &Clip,
         speed_percent: u32,
     ) -> Result<TimeCode, OpError> {
-        if clip.content.is_span() {
+        self.clip_duration_at(clip, speed_percent, self.fps)
+    }
+
+    /// A clip's duration on a timeline running at `timeline_fps`.
+    pub(crate) fn clip_duration_at(
+        &self,
+        clip: &Clip,
+        speed_percent: u32,
+        timeline_fps: Rational,
+    ) -> Result<TimeCode, OpError> {
+        let Some(source) = self.clip_source(clip)? else {
             return clip
                 .source_range
                 .end
                 .checked_sub(clip.source_range.start)
                 .ok_or(OpError::TimeOverflow);
-        }
-        let asset = self
-            .asset(clip.asset)
-            .ok_or(OpError::MissingAsset(clip.asset))?;
+        };
         let effective =
-            crate::speed_scaled_fps(asset.fps, speed_percent).map_err(OpError::TimeMapping)?;
-        map_source_range_to_project(clip.source_range.clone(), effective, self.fps)
+            crate::speed_scaled_fps(source.fps, speed_percent).map_err(OpError::TimeMapping)?;
+        map_source_range_to_project(clip.source_range.clone(), effective, timeline_fps)
             .map_err(OpError::TimeMapping)
     }
 

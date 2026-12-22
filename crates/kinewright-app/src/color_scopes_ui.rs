@@ -799,7 +799,7 @@ impl KinewrightApp {
     /// the Primary correction inspector.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn color_scopes_panel(&mut self, ui: &mut egui::Ui) {
-        let session_id = self.focused().id;
+        let session_id = self.focused().screen_id();
         let revision = self.focused().revision.0;
         let frame = self.focused().position;
         self.color_scopes
@@ -851,7 +851,7 @@ impl KinewrightApp {
         });
         if sample {
             let analysis = Arc::clone(&self.focused().analysis());
-            let document = Arc::clone(&self.focused().document);
+            let document = Arc::clone(self.focused().view());
             self.color_scopes
                 .request_sample(analysis, document, session_id, revision, frame);
         }

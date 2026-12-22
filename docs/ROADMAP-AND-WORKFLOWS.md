@@ -7,7 +7,8 @@ forward-looking companion to the numbered milestone documents. Those documents p
 what was attempted and verified; this document defines what Kinewright works on next
 and how a capability becomes part of the editor.
 
-**Next up: [composite shots](#1-composite-shots-mo3).**
+**Now: [composite shots](#1-composite-shots-mo3) are built and waiting for Riel to use
+them on a real edit. Next in the compositing line: behaviors and presets.**
 
 ## The outcome
 
@@ -157,8 +158,8 @@ This table says what exists and what each track could do next. The
 
 | Track | Working today | Next, when it is needed |
 | --- | --- | --- |
-| Editorial and long-form | Three-point edits, slip/roll/slide, replace, fit-to-fill, bins, string-outs, sync groups, transcript editing, independent Source and Program viewers with track patching | Multi-select, copy and paste of clips, project resolution and frame-rate settings |
-| Motion, compositing, and retiming | GPU compositor, keyframe editing, full transform, blend modes, adjustment and solid clips, stills, transitions, masks, chroma key, a tracker, constant-speed controls | **Composite shots (first)**, behaviors and presets, attaching to a track, 3D, particles, speed ramps, track mattes |
+| Editorial and long-form | Three-point edits, slip/roll/slide, replace, fit-to-fill, bins, string-outs, sync groups, transcript editing, independent Source and Program viewers with track patching, selecting several clips at once | Copy and paste of clips, project resolution and frame-rate settings |
+| Motion, compositing, and retiming | GPU compositor, keyframe editing, full transform, blend modes, adjustment and solid clips, composite shots, stills, transitions, masks, chroma key, a tracker, constant-speed controls | Behaviors and presets, attaching to a track, 3D, particles, speed ramps, track mattes |
 | Colour | Managed SDR Rec.709 from import to delivery, primaries, wheels, curves, project-owned LUTs, windows and qualifiers, scopes, shot matching, QC, 8- and 10-bit H.264 | HDR (CC8, CC9) in the background lane |
 | Audio | Track, bus and master mixing, parametric EQ, dynamics, loudness metering and delivery, clip envelopes and automation, noise, hum and click repair, room tone | Riel's listening sessions, outdoor audio repair for job A |
 | Media and interchange | Verified source identity, relink, scoped cache clearing, hostile-media policy, sandboxed decoding, OTIO and FCPXML import | Proxies and hardware decoding. More formats are parked |
@@ -175,11 +176,10 @@ the main work.
 ### 1. Composite shots (MO3)
 
 *Decided by Riel, 2026-12-21.* Several layers become one clip on the timeline, and that
-clip can be opened, changed and closed again. The design is in
-[MO0 §4 and §8](MO0-MOTION-PROGRAMME.md#4-the-compositing-model), where it is called
-"compound clips". Nothing is built yet.
+clip can be opened, changed and closed again. **Built 2026-12-21.** The design, as built,
+is in [MO3](MO3-COMPOSITE-SHOTS.md).
 
-When it is done, Riel can:
+Riel can now:
 
 - select clips and turn them into a composite shot, or start an empty one;
 - open it, work on its layers on their own timeline, and step back out;
@@ -188,22 +188,20 @@ When it is done, Riel can:
 - put one inside another, and break one apart again;
 - ask an agent to build one, then open it and change any layer by hand.
 
-The work, in order:
+The parts:
 
-1. **Count what has to change.** Kinewright assumes one flat list of tracks. On
-   2026-12-21 that touched about 1,250 lines in 108 files, tests included. MO0 guessed
-   about 1,000. The slice brief sorts these before any code changes.
-2. **One way to find a clip or track.** Route those places through a single resolver,
-   with no change in behaviour and no change to a rendered byte.
-3. **The model, picture and sound.** Nested sequences in the project file, IDs unique
-   across all of them, refusal of a shot that contains itself, a depth limit, frame-rate
-   mapping, and a mixdown of the sound inside.
-4. **The editor.** Selecting several clips comes first, because the timeline can only
-   select one today. Then make, open, step out and break apart.
-5. **The agent.** The same operations through the existing runtime, plus a solo preview
-   of a composite shot.
+1. **The model.** Nested timelines in the project file, IDs unique across all of them,
+   refusal of a shot that contains itself, and a depth limit. The plan was to send about
+   1,250 lines in 108 files through one resolver first. Opening a shot swaps its timeline
+   into the document instead, so most of that code did not have to change.
+2. **Picture and sound.** A shot renders to a transparent layer, and its sound is mixed
+   the way the main timeline's is.
+3. **The editor.** Selecting several clips comes first, because the timeline could only
+   select one. Then make, open, step out and break apart.
+4. **The agent.** The same operations through the existing runtime.
 
-It is finished when MO3's exit gate passes and both of these hold on Riel's desktop:
+Every automated check in MO3's exit gate passes. It is finished once both of these also
+hold on Riel's desktop, in a real edit:
 
 - a composite shot plays on the main timeline as smoothly as the same layers laid out
   flat, with no proxy or render step;
@@ -693,8 +691,10 @@ scale, rotation and anchor; seven blend modes, adjustment and solid clips, still
 push, slide and wipe transitions; a GPU compositor on one shared preview/export path with
 CPU-reference twins; and an agent tracker that prepares keyframe operations.
 
-The limits: a project is one flat list of tracks, so layers cannot be grouped, reused or
-opened on their own. Only masks, colour windows and reframing can follow a track. Speed is
+MO3 added composite shots: layers can be grouped into one clip, reused, nested and opened
+on their own.
+
+The limits: only masks, colour windows and reframing can follow a track. Speed is
 constant per clip, and sound is muted under it. Titles animate as a whole, with no
 presets or templates. Everything is flat, with no depth or camera.
 
@@ -734,7 +734,7 @@ presets or templates. Everything is flat, with no depth or camera.
 | --- | --- | --- |
 | MO1 — Keyframes, transform, stills, enable | Single-key upsert/remove; full `transform`; keep-outside video survival; per-effect `enabled` + clip enable; copy/paste attributes; keyframe editor with lanes and opacity rubber band; scale-to-frame; stills; motion planner; pure kernels with a stage-0 Kani probe | A push-in survives trim-in-then-out; split copies keys; Ken Burns renders (lavapipe); probe verdict recorded; served quad unchanged |
 | MO2 — Blend, adjustment, transitions, solids, solo | Per-clip blend modes through the sub-composite pass; adjustment clips; push/slide/wipe transitions; solids; `preview_solo` as an image-returning registry capability; CPU-reference twins; fps/VRAM budget | Normal bit-identical on both lanes; other modes match CPU twins; adjustment equals the hand-computed stack; transitions resolve midpoints; adjustment solo is a before/after pair; served quad unchanged |
-| **MO3 — Composite shots (next)**, designed as “compound clips” | Call-site probe, then the resolver refactor; `Sequence` table with unique IDs and cycle validation; nested `map_frames`; audio mixdown; nest/unnest with step in/out; multi-select on the timeline | Probe sizes the brief; refactor changes no golden byte; a nest renders as its flat equivalent (both lanes); mixdown nulls; plays on the main timeline as smoothly as the flat equivalent, without a proxy; served quad unchanged |
+| **MO3 — Composite shots (built)**, designed as “compound clips” | `CompositeShot` table with unique IDs and cycle validation; opening a shot swaps its timeline into the document; nested frame mapping; audio mixdown; make/break with step in/out; multi-select on the timeline | No golden byte changes; a nest renders as its flat equivalent (both lanes); mixdown nulls; plays on the main timeline as smoothly as the flat equivalent, without a proxy; served quad unchanged |
 | MO4 — Speed ramps and time remap | `ClipTimeMap`; `Clip.time_remap` with keep-outside survival; Nearest/Blend sampling; rubber-band retime editor; budgeted `plan_speed_ramp` | Ramps hold endpoints across trims; reverse mirrors the source walk; Hold-vs-Hide differ at the boundary; pinned blend-vs-nearest diff; served quad unchanged |
 | MO5 — Mattes and keys | Multi-window `mask`, track-nominated mattes, `chroma_key` polish, tracker-driven mask planner with decimation and refusal | Matte containment on both lanes; track mattes match references; tracked mask holds with pinned occlusion behaviour; served quad unchanged |
 | MO6 — Behaviors, titles and templates | Part 1: behaviors, entrance/exit presets, effect/motion presets. Part 2: Bezier keyframe handles, typewriter field, templates-as-sequences with field bindings, built-in set, specified transparent-export shape | Animated lower third on both lanes; template round-trips bound; presets apply keys verbatim; a behavior renders the same every time and matches its keyframed version; built-ins match pinned renders; served quad unchanged |
@@ -743,7 +743,7 @@ presets or templates. Everything is flat, with no depth or camera.
 | MO9 — Particles | Emitters placed in the scene, with a few presets | Set by its design |
 
 **Current status (2026-12-21): MO1 (2026-09-24), MO2 (2026-09-26) and PF1 (2026-10-17)
-are merged. MO3 is next and has no slice brief yet.** Decisions that carry forward: keys
+are merged. MO3 is built (`MO3-COMPOSITE-SHOTS.md`).** Decisions that carry forward: keys
 are kept outside in/out; a composite shot is a full editable sequence with its sound mixed
 down; blending is scene-linear. MO2 found preview limited by decoding at about 2 fps,
 which PF1 fixed (`PF1-PLAYBACK-PERFORMANCE.md`, evidence in `PF1-EVIDENCE.md`). PF1 left

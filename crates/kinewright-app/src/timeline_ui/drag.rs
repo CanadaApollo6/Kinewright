@@ -8,11 +8,14 @@
 //! While the pointer is down the timeline draws the document the release would
 //! produce, so linked clips, trims and track changes preview exactly.
 
+use std::collections::BTreeSet;
+
 use super::{
     Arc, Clip, ClipBounds, ClipContent, ClipId, Document, KinewrightApp, MarkerId, Operation,
     TimeCode, TrackId, TrackKind, TrimEdge, collect_clip_bounds, egui, linked_members,
     linked_minimum_primary_start, linked_move_operations, linked_trim_operations,
-    marker_snap_candidates, nearest_snap, project_delta_to_source, snap_candidates, snap_move,
+    marker_snap_candidates, nearest_snap, project_delta_to_source, shot_rate, snap_candidates,
+    snap_move,
 };
 use kinewright_core::{BatchError, OpError, TimelineRevision, apply_batch};
 
@@ -29,9 +32,12 @@ pub(super) enum DragTarget {
     Marker(MarkerId),
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 struct Held {
     target: DragTarget,
+    /// The selected clips that move along with a held one, itself included.
+    /// Empty when only the held clip was selected.
+    along: BTreeSet<ClipId>,
     /// The timeline frame that was under the pointer when it pressed.
     grabbed_at: f64,
 }
@@ -102,8 +108,18 @@ impl DragFrame {
     }
 }
 
+/// Let go without editing anything.
+pub(super) fn forget(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<State>(egui::Id::new(MEMORY_ID)));
+}
+
 /// Take hold of `target`. Call on the frame its `Response` starts a drag.
-pub(super) fn start(ui: &egui::Ui, target: DragTarget, frame_at: impl Fn(f32) -> f64) {
+pub(super) fn start(
+    ui: &egui::Ui,
+    target: DragTarget,
+    along: BTreeSet<ClipId>,
+    frame_at: impl Fn(f32) -> f64,
+) {
     // The press, not the current position: egui reports a drag only once the
     // pointer has moved, and those first points belong to the edit.
     let Some(origin) = ui.input(|input| {
@@ -116,6 +132,7 @@ pub(super) fn start(ui: &egui::Ui, target: DragTarget, frame_at: impl Fn(f32) ->
     };
     let held = Held {
         target,
+        along,
         grabbed_at: frame_at(origin.x),
     };
     ui.data_mut(|data| data.insert_temp(egui::Id::new(MEMORY_ID), State::Dragging(held, None)));
@@ -160,7 +177,7 @@ pub(super) fn frame(
         ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     let plan = view
         .filter(|_| !cancelled)
-        .and_then(|view| plan(document, held, &view));
+        .and_then(|view| plan(document, &held, &view));
     let Some(plan) = plan else {
         // Escape, or an agent removed the clip from under the pointer.
         forget();
@@ -225,11 +242,14 @@ fn preview(document: &Document, revision: TimelineRevision, operations: Vec<Oper
     }
 }
 
-fn plan(document: &Document, held: Held, view: &DragView) -> Option<Plan> {
+fn plan(document: &Document, held: &Held, view: &DragView) -> Option<Plan> {
     // Frame distances on screen are far below `f64`'s exact integer range.
     #[allow(clippy::cast_possible_truncation)]
     let delta = (view.pointer_frame - held.grabbed_at).round() as i64;
     match held.target {
+        DragTarget::Clip(id) if moves_others(document, id, &held.along) => {
+            plan_move_all(document, id, &held.along, delta, view)
+        }
         DragTarget::Clip(id) => plan_move(document, id, delta, view),
         DragTarget::ClipStart(id) => plan_trim(document, id, delta, TrimEdge::Left, view),
         DragTarget::ClipEnd(id) => plan_trim(document, id, delta, TrimEdge::Right, view),
@@ -285,6 +305,81 @@ fn plan_move(document: &Document, id: ClipId, delta: i64, view: &DragView) -> Op
     })
 }
 
+/// Whether more is selected than the held clip and what is linked to it.
+fn moves_others(document: &Document, id: ClipId, along: &BTreeSet<ClipId>) -> bool {
+    let own = linked_members(document, id);
+    along
+        .iter()
+        .any(|clip| !own.iter().any(|(_, member)| member.id == *clip))
+}
+
+/// Move every selected clip by the same time, each on its own track.
+fn plan_move_all(
+    document: &Document,
+    id: ClipId,
+    along: &BTreeSet<ClipId>,
+    delta: i64,
+    view: &DragView,
+) -> Option<Plan> {
+    let (track, clip) = find(document, id)?;
+    let duration = document.clip_duration(clip).ok()?.0;
+    let start = clip.timeline_start.0;
+    let mut moving: Vec<(TrackId, &Clip)> = document
+        .tracks
+        .iter()
+        .flat_map(|track| track.clips.iter().map(move |clip| (track.id, clip)))
+        .filter(|(_, clip)| along.contains(&clip.id))
+        .collect();
+    let earliest = moving.iter().map(|(_, clip)| clip.timeline_start.0).min()?;
+    // The earliest clip stops at the start of the timeline, and the rest keep
+    // their distance from it.
+    let minimum = start.saturating_sub(earliest);
+    let raw = start.saturating_add(delta).max(minimum);
+    let (to, guide) = if view.snapping_disabled {
+        (raw, None)
+    } else {
+        let mut bounds = collect_clip_bounds(document);
+        bounds.retain(|bounds| !along.contains(&bounds.id));
+        let mut candidates = snap_candidates(&bounds, &document.markers, id, view.playhead);
+        candidates.extend([start, start.saturating_add(duration)]);
+        snap_move(
+            raw,
+            duration,
+            &candidates,
+            view.ruler_interval,
+            view.pixels_per_frame,
+        )
+    };
+    let to = to.max(minimum);
+    let delta = to.saturating_sub(start);
+    // The clip in front goes first, so none lands on one still to move.
+    moving.sort_by_key(|(_, clip)| clip.timeline_start);
+    if delta > 0 {
+        moving.reverse();
+    }
+    let operations = if delta == 0 {
+        Vec::new()
+    } else {
+        moving
+            .into_iter()
+            .map(|(track, clip)| Operation::MoveClip {
+                clip: clip.id,
+                to_track: track,
+                to: TimeCode(clip.timeline_start.0.saturating_add(delta)),
+            })
+            .collect()
+    };
+    Some(Plan {
+        operations,
+        guide,
+        ghost: Some(Ghost {
+            track: track.0,
+            start: to,
+            duration,
+        }),
+    })
+}
+
 fn plan_trim(
     document: &Document,
     id: ClipId,
@@ -303,6 +398,8 @@ fn plan_trim(
                 asset.duration.0,
             )
         }
+        // A shot can be shown past its end, where it is empty.
+        ClipContent::Composite(shot) => (shot_rate(document, clip, *shot).ok()?, i64::MAX),
         _ => (document.fps, i64::MAX),
     };
     let home = match edge {
@@ -1033,5 +1130,158 @@ mod tests {
         );
         assert_eq!(tracks[3].kind, TrackKind::Video);
         assert!(bench.rect("timeline_track:4").top() < bench.rect("timeline_track:3").top());
+    }
+
+    /// Three separate clips on one track, and an empty track above.
+    fn three_clips() -> Document {
+        let mut document = shot();
+        document.tracks[0].clips = vec![
+            clip(1, 100..160, 60, Some(1)),
+            clip(3, 0..60, 180, None),
+            clip(4, 0..15, 260, None),
+        ];
+        document.duration = TimeCode(275);
+        document.validate().expect("the fixture is a legal project");
+        document
+    }
+
+    impl Bench {
+        fn selected(&self) -> Vec<u64> {
+            let clips = self.app.focused().selected_clips();
+            clips.iter().map(|clip| clip.0).collect()
+        }
+
+        fn click_with(&mut self, at: egui::Pos2, modifiers: egui::Modifiers) {
+            self.modifiers = modifiers;
+            self.click(at);
+            // Long enough that the next click is not a double click.
+            self.time += 1.0;
+            self.modifiers = egui::Modifiers::ALT;
+        }
+    }
+
+    #[test]
+    fn clicks_with_ctrl_and_shift_build_a_selection_and_delete_takes_all_of_it() {
+        let mut bench = Bench::new(three_clips());
+        let before = bench.layout();
+        let at = |bench: &Bench, id| bench.clip_rect(id).center();
+        bench.click_with(at(&bench, 1), egui::Modifiers::NONE);
+        assert_eq!(bench.selected(), [1, 2], "picture and sound together");
+        bench.click_with(at(&bench, 4), egui::Modifiers::COMMAND);
+        assert_eq!(bench.selected(), [1, 2, 4]);
+        assert_eq!(bench.app.focused().selected_clip, Some(ClipId(4)));
+        bench.click_with(at(&bench, 4), egui::Modifiers::COMMAND);
+        assert_eq!(bench.selected(), [1, 2]);
+        bench.click_with(at(&bench, 4), egui::Modifiers::SHIFT);
+        assert_eq!(bench.selected(), [1, 2, 3, 4]);
+        bench.click_with(at(&bench, 3), egui::Modifiers::NONE);
+        assert_eq!(bench.selected(), [3]);
+        bench.key(egui::Key::A, egui::Modifiers::CTRL);
+        assert_eq!(bench.selected(), [1, 2, 3, 4]);
+
+        bench.key(egui::Key::Delete, egui::Modifiers::NONE);
+        assert!(bench.layout().is_empty());
+        assert!(bench.selected().is_empty());
+        bench.app.undo();
+        bench.settle();
+        assert_eq!(bench.layout(), before, "one undo brings all of them back");
+    }
+
+    #[test]
+    fn a_box_drawn_over_empty_lanes_selects_what_it_touches() {
+        let mut bench = Bench::new(three_clips());
+        // From the empty track above, between clips 1 and 3, to past clip 4.
+        let from = egui::pos2(
+            bench.clip_rect(3).left() - bench.frames(20),
+            bench.clip_rect(3).top() - 20.0,
+        );
+        let to = egui::pos2(
+            bench.clip_rect(4).left() + bench.frames(5),
+            bench.clip_rect(4).center().y,
+        );
+        bench.modifiers = egui::Modifiers::NONE;
+        bench.drag(from, to - from);
+        assert_eq!(bench.selected(), [3, 4]);
+        // Escape while drawing keeps the selection as it was.
+        bench.press(from);
+        bench.glide(from, bench.clip_rect(1).center());
+        bench.frame(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        bench.release(bench.clip_rect(1).center());
+        assert_eq!(bench.selected(), [3, 4]);
+        assert_eq!(bench.revision(), 0, "drawing a box edits nothing");
+    }
+
+    #[test]
+    fn dragging_one_selected_clip_moves_them_all_as_one_undo_step() {
+        let mut bench = Bench::new(three_clips());
+        let before = bench.layout();
+        bench.click_with(bench.clip_rect(1).center(), egui::Modifiers::NONE);
+        bench.key(egui::Key::A, egui::Modifiers::CTRL);
+        // Clip 1 lands on what clip 3 covered. They move together, so it is free.
+        let by = egui::vec2(bench.frames(80), 0.0);
+        bench.drag(bench.clip_rect(1).center(), by);
+        assert_eq!(
+            bench.layout(),
+            [
+                (1, 1, 140, 100, 160),
+                (1, 3, 260, 0, 60),
+                (1, 4, 340, 0, 15),
+                (2, 2, 140, 100, 160)
+            ]
+        );
+        assert_eq!(bench.selected(), [1, 2, 3, 4], "still selected");
+        bench.app.undo();
+        bench.settle();
+        assert_eq!(bench.layout(), before);
+        // The earliest one stops at the start and the others keep their distance.
+        let by = egui::vec2(-bench.frames(100), 0.0);
+        bench.drag(bench.clip_rect(3).center(), by);
+        assert_eq!(bench.layout()[0].2, 0);
+        assert_eq!(bench.layout()[1].2, 120);
+    }
+
+    #[test]
+    fn a_shot_clip_opens_with_a_double_click_and_trims_like_any_other() {
+        let mut bench = Bench::new(shot());
+        bench.click_with(bench.clip_rect(1).center(), egui::Modifiers::NONE);
+        bench.key(egui::Key::G, egui::Modifiers::CTRL);
+        let shown = bench.app.focused().selected_clip.unwrap();
+        let shot = bench
+            .app
+            .focused()
+            .document
+            .clip(shown)
+            .unwrap()
+            .content
+            .composite()
+            .expect("the shot is selected");
+        let right = bench.clip_rect(shown.0).right_center() - egui::vec2(2.0, 0.0);
+        bench.drag(right, egui::vec2(-bench.frames(20), 0.0));
+        let trimmed = bench.app.focused().document.clip(shown).unwrap();
+        assert_eq!(trimmed.source_range, TimeCode(0)..TimeCode(40));
+
+        bench.modifiers = egui::Modifiers::NONE;
+        let at = bench.clip_rect(shown.0).center();
+        for _ in 0..2 {
+            bench.frame(vec![egui::Event::PointerMoved(at), bench.button(at, true)]);
+            bench.frame(vec![bench.button(at, false)]);
+        }
+        bench.app.take_timeline_step(&bench.ctx);
+        assert_eq!(bench.app.focused().open_timeline(), shot);
+        bench.settle();
+        // The picture clip kept its id and is drawn on the shot's timeline.
+        bench.clip_rect(1);
+        bench.key(egui::Key::ArrowUp, egui::Modifiers::CTRL);
+        bench.app.take_timeline_step(&bench.ctx);
+        assert_eq!(
+            bench.app.focused().open_timeline(),
+            kinewright_core::MAIN_TIMELINE
+        );
     }
 }

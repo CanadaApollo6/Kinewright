@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use kinewright_core::{
     BlendMode, ClipContent, Document, IncidentCode, IncidentEvidence, IncidentObservation,
-    IncidentSubject, LutAssetId, PROJECT_FORMAT_VERSION, RejectionIncident, TimelineRevision,
+    IncidentSubject, LutAssetId, MAIN_TIMELINE, PROJECT_FORMAT_VERSION, RejectionIncident,
+    TimelineRevision,
 };
 use kinewright_media::LutStore;
 
@@ -325,11 +326,8 @@ pub fn required_format_version(
     if studio.is_some() {
         return 3;
     }
-    let uses_v2 = document
-        .tracks
-        .iter()
-        .flat_map(|track| &track.clips)
-        .any(|clip| {
+    let uses_v2 = !document.composites.is_empty()
+        || document.every_clip().any(|clip| {
             matches!(
                 clip.content,
                 ClipContent::Adjustment | ClipContent::Solid(_)
@@ -346,14 +344,18 @@ pub fn required_format_version(
 
 /// Serialise a document inside the file envelope (`IN2B` §4 rules 1–2).
 ///
-/// The writer stamps the current core format version.
+/// The writer stamps the current core format version. A project handed over
+/// with a composite shot open is written from its main timeline: a file cannot
+/// record which timeline was open.
 /// # Errors
 /// Returns `ProjectSaveError::Serialize` when the document does not serialise.
 pub fn serialize_project_document(document: &Document) -> Result<String, ProjectSaveError> {
     let file = ProjectFile {
         studio: None,
         format_version: PROJECT_FORMAT_VERSION,
-        document: document.clone(),
+        document: document
+            .opened_at(MAIN_TIMELINE)
+            .unwrap_or_else(|| document.clone()),
     };
     serde_json::to_string_pretty(&file)
         .map_err(|error| ProjectSaveError::Serialize(error.to_string()))
@@ -1051,6 +1053,53 @@ mod current_format_tests {
                 .to_string()
                 .contains("unknown field `unexpected_root`")
         );
+    }
+
+    #[test]
+    fn a_project_with_a_shot_open_is_written_from_its_main_timeline() {
+        use kinewright_core::{
+            CompositeId, Operation, SolidColor, TimeCode, Track, TrackId, TrackKind, apply_batch,
+        };
+        let track = TrackId(1);
+        let mut project = Document::default();
+        apply_batch(
+            &mut project,
+            &[
+                Operation::AddTrack {
+                    track: Track {
+                        id: track,
+                        kind: TrackKind::Video,
+                        name: None,
+                        sync_lock: true,
+                        clips: Vec::new(),
+                    },
+                },
+                Operation::AddSolidClip {
+                    track,
+                    timeline_start: TimeCode(30),
+                    duration: TimeCode(60),
+                    color: SolidColor { r: 9, g: 9, b: 9 },
+                },
+            ],
+        )
+        .unwrap();
+        let clips = vec![project.tracks[0].clips[0].id];
+        apply_batch(
+            &mut project,
+            &[Operation::MakeComposite {
+                composite: CompositeId(1),
+                name: "Shot".into(),
+                clips,
+            }],
+        )
+        .unwrap();
+        let open = project.opened_at(CompositeId(1)).unwrap();
+        assert_ne!(open.tracks, project.tracks);
+        let written = serialize_project_document(&open).unwrap();
+        assert_eq!(written, serialize_project_document(&project).unwrap());
+        let read: ProjectFile = serde_json::from_str(&written).unwrap();
+        assert_eq!(read.document, project);
+        read.document.validate().unwrap();
     }
 
     #[test]

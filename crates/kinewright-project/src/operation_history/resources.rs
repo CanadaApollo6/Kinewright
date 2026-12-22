@@ -36,7 +36,8 @@ impl Resources {
             ClipContent::Media
             | ClipContent::Freeze(_)
             | ClipContent::Adjustment
-            | ClipContent::Solid(_) => None,
+            | ClipContent::Solid(_)
+            | ClipContent::Composite(_) => None,
         }
     }
     #[must_use]
@@ -53,9 +54,7 @@ impl Resources {
         }));
         result.extend(
             document
-                .tracks
-                .iter()
-                .flat_map(|track| &track.clips)
+                .every_clip()
                 .filter_map(|clip| Self::clip_content(&clip.content)),
         );
         result
@@ -67,7 +66,7 @@ impl Resources {
     ) -> BTreeSet<Resource> {
         let mut result = BTreeSet::new();
         for operation in operations {
-            match operation {
+            match operation.edit() {
                 Operation::AddAsset { asset } => {
                     result.insert(media(asset.id.0, &asset.source_fingerprint));
                 }

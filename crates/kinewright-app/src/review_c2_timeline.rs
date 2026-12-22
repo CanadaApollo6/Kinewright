@@ -105,6 +105,8 @@ fn linked_fixture_like(clip: Clip) -> kinewright_core::Document {
     let mut document = kinewright_core::Document {
         investigator: None,
         imported_from: Vec::new(),
+        composites: Vec::new(),
+        opened: None,
         catalog: kinewright_core::MediaCatalog::default(),
         audio_mix: kinewright_core::AudioMix::default(),
         tracks: vec![kinewright_core::Track {

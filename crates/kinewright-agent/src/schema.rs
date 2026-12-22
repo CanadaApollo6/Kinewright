@@ -13,7 +13,7 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-pub const INSPECTOR_TOOL_NAMES: [&str; 90] = [
+pub const INSPECTOR_TOOL_NAMES: [&str; 91] = [
     "get_timeline_state",
     // IN1 §6.1 rule 1: two internal capabilities, reached only through
     // `invoke_capability` and never added to `COMPACT_TOOL_NAMES`.
@@ -50,6 +50,8 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 90] = [
     "clear_media_cache",
     "relink_media",
     "get_clip_info",
+    // MO3: registry-only, directly after `get_clip_info`.
+    "get_composite_shot",
     "get_source_info",
     "plan_source_program_edit",
     "get_source_storyboard",
@@ -224,6 +226,12 @@ pub fn decode_operation(
         definition.variant,
         Value::Object(arguments),
     )]));
+    let tagged = crate::runtime::normalize_shot_edit(tagged).map_err(|error| {
+        SchemaError::InvalidArguments {
+            tool: tool_name.to_owned(),
+            error,
+        }
+    })?;
     serde_json::from_value(tagged)
         .map(|operation| RevisionedOperation {
             expected_revision,
@@ -326,6 +334,13 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::AddAdjustmentClip { .. } => "add_adjustment_clip",
         Operation::AddSolidClip { .. } => "add_solid_clip",
         Operation::SetSolidColor { .. } => "set_solid_color",
+        Operation::AddComposite { .. } => "add_composite",
+        Operation::RenameComposite { .. } => "rename_composite",
+        Operation::RemoveComposite { .. } => "remove_composite",
+        Operation::AddCompositeClip { .. } => "add_composite_clip",
+        Operation::MakeComposite { .. } => "make_composite",
+        Operation::BreakComposite { .. } => "break_composite",
+        Operation::InComposite { .. } => "in_composite",
     }
 }
 
@@ -338,6 +353,71 @@ pub fn schema_object<T: schemars::JsonSchema>() -> Arc<JsonObject> {
             .expect("root JSON schema must be an object")
             .clone(),
     )
+}
+
+/// Say what `InComposite` holds.
+///
+/// `Operation` refers to itself there, and that reference means nothing once
+/// this one variant is lifted out into a tool of its own. Repeating the whole
+/// vocabulary would make this the largest schema in the registry, so it names
+/// the operations and says where to read each one's fields.
+fn describe_shot_edit(input: &mut Value) {
+    let names = variant_names()
+        .into_iter()
+        .filter(|name| !matches!(name.as_str(), "InComposite" | "RelinkAsset" | "AddLutAsset"))
+        .collect::<Vec<_>>();
+    input["properties"]["operation"] = serde_json::json!({
+        "type": "object",
+        "description": "One operation as {\"Name\": {its fields}}, the same as an entry in prepare_edit_plan, for example {\"SplitClip\": {\"clip\": 4, \"at\": 30}}. get_capability on the snake_case name (split_clip) shows the fields; leave out expected_revision.",
+        "minProperties": 1,
+        "maxProperties": 1,
+        "propertyNames": {"enum": names},
+    });
+}
+
+/// The definitions a schema refers to, directly or through one another. The
+/// whole set is some 25 KB, most of it for other operations.
+fn used_definitions(schema: &Value, definitions: &Value) -> Value {
+    fn names<'a>(value: &'a Value, found: &mut Vec<&'a str>) {
+        match value {
+            Value::Object(fields) => {
+                found.extend(
+                    fields
+                        .get("$ref")
+                        .and_then(Value::as_str)
+                        .and_then(|reference| reference.strip_prefix("#/$defs/")),
+                );
+                fields.values().for_each(|value| names(value, found));
+            }
+            Value::Array(values) => values.iter().for_each(|value| names(value, found)),
+            _ => {}
+        }
+    }
+    let mut next = Vec::new();
+    names(schema, &mut next);
+    let mut used = serde_json::Map::new();
+    while let Some(name) = next.pop() {
+        if used.contains_key(name) {
+            continue;
+        }
+        if let Some(definition) = definitions.get(name) {
+            used.insert(name.to_owned(), definition.clone());
+            names(definition, &mut next);
+        }
+    }
+    Value::Object(used)
+}
+
+/// Every `Operation` variant, as spelled on the wire.
+fn variant_names() -> Vec<String> {
+    let root = serde_json::to_value(schemars::schema_for!(Operation))
+        .expect("schemars Operation output must serialize");
+    root["oneOf"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|variant| variant["properties"].as_object()?.keys().next().cloned())
+        .collect()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -360,7 +440,10 @@ fn operation_tool(
         .as_object()
         .cloned()
         .ok_or_else(|| SchemaError::InvalidInput(variant.clone()))?;
-    let operation_schema = Value::Object(input);
+    let mut operation_schema = Value::Object(input);
+    if variant == "InComposite" {
+        describe_shot_edit(&mut operation_schema);
+    }
     let mut revisioned_input = serde_json::Map::from_iter([
         ("type".to_owned(), Value::String("object".to_owned())),
         ("allOf".to_owned(), Value::Array(vec![operation_schema])),
@@ -381,19 +464,25 @@ fn operation_tool(
         ),
     ]);
     if let Some(definitions) = definitions {
-        revisioned_input.insert("$defs".to_owned(), definitions.clone());
+        let definitions = if variant.contains("Composite") {
+            used_definitions(&revisioned_input["allOf"], definitions)
+        } else {
+            definitions.clone()
+        };
+        revisioned_input.insert("$defs".to_owned(), definitions);
     }
     let input = revisioned_input;
     let name = camel_to_snake(variant);
     let annotations = ToolAnnotations::new()
         .read_only(false)
-        // IN2 §6 rule 5: the broker gate covers all seven destructive
+        // IN2 §6 rule 5: the broker gate covers every destructive
         // `Operation` variants, so every generated tool that raises a
         // confirmation must advertise the hint. Without the three names added
         // here, `remove_bin`, `remove_string_out` and `remove_sync_group`
         // would raise a confirmation while advertising `destructiveHint:
         // false` — a fourth disagreeing population. `destructiveHint` goes
-        // 12 -> 15 across the registry.
+        // 12 -> 15 across the registry. `remove_composite` is destructive in the
+        // same way, and `in_composite` is whenever the edit it holds is.
         .destructive(matches!(
             name.as_str(),
             "delete_clip"
@@ -403,6 +492,8 @@ fn operation_tool(
                 | "remove_string_out"
                 | "remove_sync_group"
                 | "remove_audio_bus"
+                | "remove_composite"
+                | "in_composite"
         ))
         .idempotent(matches!(
             name.as_str(),
@@ -424,6 +515,14 @@ fn operation_tool(
         "SetClipGainEnvelope" => ", where the required curve replaces this clip's whole gain envelope in clip-local frames: null is the only clear, and an omitted curve is an error, never a silent clear".to_owned(),
         // MO1 review F6: the copy semantics agents must not guess.
         "CopyClipAttributes" => ", where every copied effect's values, enabled flag, and enable curve are replaced wholesale while its keyframes ride along only when include_keyframes is set; the target clip's own enabled flag and enable curve are never touched".to_owned(),
+        // The first sentence is what search shows, so it says what a composite
+        // shot is.
+        "AddComposite" => ", creating an empty composite shot: a named nested timeline that clips can show, like a compound clip".to_owned(),
+        "RemoveComposite" => ", deleting a composite shot and everything inside it".to_owned(),
+        "AddCompositeClip" => ", placing a composite shot on a track as one clip".to_owned(),
+        "MakeComposite" => ", grouping clips into a new composite shot and showing the shot in their place".to_owned(),
+        "BreakComposite" => ", replacing a composite shot's clip with copies of its contents".to_owned(),
+        "InComposite" => ", editing inside a composite shot with one ordinary operation".to_owned(),
         _ => String::new(),
     };
     let mut description = format!(
@@ -563,6 +662,25 @@ fn operation_tool(
             " A solid is an opaque fill of display sRGB bytes with no asset and no audio over a positive project-frame duration on a video track; effects, transitions, blend and enable apply as on any clip.",
         ),
         "SetSolidColor" => description.push_str(" Only solid clips accept it."),
+        "AddComposite" => description.push_str(
+            " composite is an unused id, 1 or higher; get_timeline_state lists the ones in use. The shot takes this timeline's frame rate and size. Fill it with in_composite and show it with add_composite_clip, all in one plan if you like.",
+        ),
+        "RenameComposite" => description.push_str(" Names are shown to the person; give the shot one they would recognise."),
+        "RemoveComposite" => description.push_str(
+            " Refused while any clip shows the shot, on the main timeline or in another shot; delete those clips first.",
+        ),
+        "AddCompositeClip" => description.push_str(
+            " source is counted in the shot's own frames and may run past its contents, where nothing is shown. On a video track the clip shows the picture; on an audio track it plays the sound, so a shot with both needs a clip on each, joined with link_clips. The clip takes effects, transitions, speed, enable, blend and audio shaping like footage. To nest a shot in another, wrap this operation in in_composite. A shot cannot contain itself, and nesting stops at 8 deep.",
+        ),
+        "MakeComposite" => description.push_str(
+            " composite is an unused id, 1 or higher. The clips must be on the timeline the operation is applied to; list a linked picture and sound together. They keep their ids, order, effects and timing relative to each other, and the picture and mix do not change. Inside the shot, frames count from its first clip.",
+        ),
+        "BreakComposite" => description.push_str(
+            " List the shot's picture and sound clips together. The copies get new clip ids and the shot itself stays in the project. Refused, with the reason, when the clip has effects, fades, speed or other changes the copies could not reproduce.",
+        ),
+        "InComposite" => description.push_str(
+            " operation is written exactly as it would be on its own, and is held to the same rules. Frames are the shot's own, and track and clip ids are those get_composite_shot reports. The change shows everywhere the shot is used. For several edits, prepare one plan with one in_composite per edit.",
+        ),
         _ => {}
     }
     let tool =
@@ -979,6 +1097,14 @@ mod tests {
                 "add_adjustment_clip",
                 "add_solid_clip",
                 "set_solid_color",
+                // MO3, composite shots.
+                "add_composite",
+                "rename_composite",
+                "remove_composite",
+                "add_composite_clip",
+                "make_composite",
+                "break_composite",
+                "in_composite",
             ]
         );
         for definition in tools {
@@ -991,6 +1117,70 @@ mod tests {
             );
             serde_json::to_string(&definition.tool.input_schema).unwrap();
         }
+    }
+
+    /// The edit a shot holds is itself an operation, so the plain schema would
+    /// refer back to a root that is not there once this tool stands alone.
+    #[test]
+    fn in_composite_schema_stands_alone_and_names_what_it_takes() {
+        fn references<'a>(value: &'a serde_json::Value, found: &mut Vec<&'a str>) {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    found.extend(fields.get("$ref").and_then(serde_json::Value::as_str));
+                    for value in fields.values() {
+                        references(value, found);
+                    }
+                }
+                serde_json::Value::Array(values) => {
+                    for value in values {
+                        references(value, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let tools = operation_tools().unwrap();
+        for name in [
+            "add_composite",
+            "rename_composite",
+            "remove_composite",
+            "add_composite_clip",
+            "make_composite",
+            "break_composite",
+            "in_composite",
+        ] {
+            let tool = &tools
+                .iter()
+                .find(|definition| definition.tool.name == name)
+                .unwrap()
+                .tool;
+            let schema = serde_json::to_value(&*tool.input_schema).unwrap();
+            let mut found = Vec::new();
+            references(&schema, &mut found);
+            for reference in found {
+                let pointer = reference.strip_prefix('#').unwrap();
+                assert!(!pointer.is_empty(), "{name} refers to a missing root");
+                assert!(schema.pointer(pointer).is_some(), "{name}: {reference}");
+            }
+            assert!(
+                schema.to_string().len() < 6 * 1024,
+                "{name} is {} B",
+                schema.to_string().len()
+            );
+        }
+        let tool = &tools
+            .iter()
+            .find(|definition| definition.tool.name == "in_composite")
+            .unwrap()
+            .tool;
+        let schema = serde_json::to_value(&*tool.input_schema)
+            .unwrap()
+            .to_string();
+        assert!(schema.contains("TrimClip") && schema.contains("AddCompositeClip"));
+        assert!(
+            !schema.contains("\"InComposite\"") && !schema.contains("RelinkAsset"),
+            "what the operation refuses is not offered"
+        );
     }
 
     #[test]
@@ -1404,6 +1594,9 @@ mod tests {
         let tools = operation_tools().unwrap();
         for (name, destructive) in [
             ("ripple_delete_clip", true),
+            ("remove_composite", true),
+            ("in_composite", true),
+            ("make_composite", false),
             ("set_track_sync_lock", false),
             ("set_track_mix", false),
             ("add_marker", false),

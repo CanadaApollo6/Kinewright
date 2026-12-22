@@ -8,8 +8,17 @@ use crate::{
         CommentResolution, FeedbackRevision, ResolveFeedback, SpatialStatus, TemporalStatus,
     },
 };
-use kinewright_core::{ClipId, Document, FrameRounding, TimeCode, map_frames_with_rounding};
-use kinewright_media::{video_layers_at, visual_layers_at};
+use kinewright_core::{
+    Clip, ClipContent, ClipId, CompositeId, Document, FrameRounding, MAIN_TIMELINE, Rational,
+    TimeCode, Timeline, TrackKind, map_frames_with_rounding,
+};
+use kinewright_media::{
+    TimelineVideoLayer, TimelineVisualLayer, video_layers_at, visual_layers_at,
+};
+use std::{collections::BTreeSet, ops::Range};
+
+/// The most places one comment may map to before the answer is refused.
+const MAX_CANDIDATES: usize = 512;
 
 /// A script owner supplies mappings for one exact request, after validating its beat map.
 /// A replacement take can map meaning while leaving spatial resolution unresolved.
@@ -80,11 +89,12 @@ impl ProjectBundle {
                 && target.occurrence_id.is_some()
         });
         // Mapping needs only the target's ancestor identities from the old
-        // checkpoint, not its whole document/history while the new one opens.
+        // checkpoint, and which clips stood beside it, not its whole
+        // document/history while the new one opens.
         // Each copied identity has two validated 32-byte IDs. 512 bytes per
         // slot covers its typed value, owned strings and allocation slack.
         let slots = old_lineage.split_ancestry.len() + 1;
-        let bytes = u64::try_from(slots)
+        let bytes = u64::try_from(slots + old_lineage.occurrences.len())
             .ok()
             .and_then(|n| n.checked_mul(512))
             .ok_or(BundleError::Capacity("feedback ancestor proof"))?;
@@ -108,7 +118,9 @@ impl ProjectBundle {
                 next = parent;
             }
         }
-        let old_ancestors = charge.hold(ancestors);
+        let beside: BTreeSet<_> = old_lineage.occurrences.values().cloned().collect();
+        let old = charge.hold((ancestors, beside));
+        let (old_ancestors, beside) = &*old;
         drop(old_boundary);
         let new_reader = checkpoint
             .open(self.store(), self.history_pool())?
@@ -119,6 +131,7 @@ impl ProjectBundle {
             .as_ref()
             .and_then(|target| target.occurrence_id.as_ref())
             .is_some_and(|occurrence| new_reader.occurrence_in_redo(occurrence));
+        let broke_shots = new_reader.broke_shots();
         let depth = new_reader.history().undo().len();
         let new_boundary = new_reader.into_boundary(depth)?;
         let new_lineage = new_boundary.lineage();
@@ -153,8 +166,7 @@ impl ProjectBundle {
         {
             return Ok(result);
         }
-        let old_layers = video_layers_at(&origin, TimeCode(revision.anchor.frame))
-            .map_err(|e| BundleError::Corrupt(e.to_string()))?;
+        let old_layers = shown_footage(&origin, TimeCode(revision.anchor.frame))?;
         let Some(old_layer) = old_layers
             .iter()
             .find(|l| l.source.clip == target.local_clip_id)
@@ -195,20 +207,44 @@ impl ProjectBundle {
         }
         // Undo can leave the occurrence only in redo; absent ancestry cannot prove removal.
         let mut removal_proven = !future;
-        for track in &candidate.tracks {
-            for clip in &track.clips {
+        let any_shot = !(origin.composites.is_empty() && candidate.composites.is_empty());
+        // A clip moved into a composite shot is still in the film wherever that
+        // shot is shown, so every timeline is searched and mapped back.
+        for timeline in candidate.timelines() {
+            let clips = timeline
+                .tracks
+                .iter()
+                .flat_map(|track| track.clips.iter().map(move |clip| (track.kind, clip)));
+            for (kind, clip) in clips {
                 let Some(current) = new_lineage.occurrences.get(&clip.id) else {
                     removal_proven = false;
+                    continue;
+                };
+                let Some(asset) = candidate.asset(clip.asset) else {
                     continue;
                 };
                 if !descends_from(current, occurrence, new_lineage)
                     && !old_ancestors.iter().any(|ancestor| ancestor == current)
                 {
+                    // Breaking a shot apart leaves copies with no recorded
+                    // parent. A clip that came later and shows the same frame
+                    // is one if the command that made it did that. When that
+                    // command is out of the undo window, it may be one.
+                    let made = (
+                        current.branch_origin.clone(),
+                        current.creation_batch_id.clone(),
+                    );
+                    if removal_proven
+                        && kind == TrackKind::Video
+                        && !beside.contains(current)
+                        && asset.source_fingerprint == old_asset.source_fingerprint
+                        && clip.source_range.contains(&old_layer.source.source_at)
+                        && broke_shots.get(&made).copied().unwrap_or(any_shot)
+                    {
+                        removal_proven = false;
+                    }
                     continue;
                 }
-                let Some(asset) = candidate.asset(clip.asset) else {
-                    continue;
-                };
                 if asset.source_fingerprint != old_asset.source_fingerprint
                     || !new_inputs
                         .entries
@@ -225,24 +261,34 @@ impl ProjectBundle {
                     .source_at
                     .checked_sub(clip.source_range.start)
                     .ok_or(BundleError::Capacity("feedback source offset"))?;
-                let at =
-                    map_frames_with_rounding(offset, effective, candidate.fps, FrameRounding::Ceil)
-                        .map_err(|e| BundleError::Corrupt(e.to_string()))?;
-                let Some(frame) = clip.timeline_start.checked_add(at) else {
+                let Some(shown) = shown_frames(
+                    clip,
+                    offset..TimeCode(offset.0.saturating_add(1)),
+                    effective,
+                    timeline.fps,
+                )?
+                else {
                     continue;
                 };
-                let layers = video_layers_at(&candidate, frame)
-                    .map_err(|e| BundleError::Corrupt(e.to_string()))?;
-                if layers.iter().any(|l| {
-                    l.source.clip == clip.id && l.source.source_at == old_layer.source.source_at
-                }) {
-                    if result.candidates.len() >= 512 {
-                        return Err(BundleError::Capacity("feedback mapping candidates"));
+                let frames = main_frames(&candidate, timeline, shown)?;
+                if frames.is_empty() {
+                    // The shot holding the clip is not in the film, or skips
+                    // this frame. The clip is still there, so nothing is gone.
+                    removal_proven = false;
+                }
+                for frame in frames {
+                    let layers = shown_footage(&candidate, frame)?;
+                    if layers.iter().any(|l| {
+                        l.source.clip == clip.id && l.source.source_at == old_layer.source.source_at
+                    }) {
+                        if result.candidates.len() >= MAX_CANDIDATES {
+                            return Err(BundleError::Capacity("feedback mapping candidates"));
+                        }
+                        result.candidates.push(MappedFrame {
+                            clip: clip.id,
+                            frame: frame.0,
+                        });
                     }
-                    result.candidates.push(MappedFrame {
-                        clip: clip.id,
-                        frame: frame.0,
-                    });
                 }
             }
         }
@@ -253,13 +299,13 @@ impl ProjectBundle {
             && let Some(beats) = beats
         {
             result.candidates = beats.candidates(request, revision, &checkpoint)?;
-            if result.candidates.len() > 512 {
+            if result.candidates.len() > MAX_CANDIDATES {
                 return Err(BundleError::Capacity("feedback beat candidates"));
             }
             result.candidates.retain(|c| {
                 c.frame >= 0
                     && c.frame < candidate.duration.0
-                    && video_layers_at(&candidate, TimeCode(c.frame))
+                    && shown_footage(&candidate, TimeCode(c.frame))
                         .is_ok_and(|layers| layers.iter().any(|l| l.source.clip == c.clip))
             });
         }
@@ -279,9 +325,10 @@ impl ProjectBundle {
             let new_layers = video_layers_at(&candidate, TimeCode(one.frame))
                 .map_err(|e| BundleError::Corrupt(e.to_string()))?;
             if let [new_layer] = new_layers.as_slice()
-                && old_layers.len() == 1
+                // The clip itself must be the whole picture: a shot around it
+                // adds a transform these points are not mapped through.
                 && visual_layers_at(&origin, TimeCode(revision.anchor.frame))
-                    .is_ok_and(|layers| layers.len() == 1)
+                    .is_ok_and(|layers| matches!(layers.as_slice(), [TimelineVisualLayer::Video(_)]))
                 && visual_layers_at(&candidate, TimeCode(one.frame))
                     .is_ok_and(|layers| layers.len() == 1)
                 && origin.resolution == candidate.resolution
@@ -312,6 +359,102 @@ impl ProjectBundle {
         }
         Ok(result)
     }
+}
+
+/// The footage in the picture at a main-timeline frame, bottom to top, with
+/// what composite shots show there after it.
+fn shown_footage(
+    document: &Document,
+    at: TimeCode,
+) -> Result<Vec<TimelineVideoLayer>, BundleError> {
+    let corrupt = |error: kinewright_core::MediaError| BundleError::Corrupt(error.to_string());
+    let mut footage = video_layers_at(document, at).map_err(corrupt)?;
+    if document.composites.is_empty() {
+        return Ok(footage);
+    }
+    // Held frames are left out, as `video_layers_at` leaves them out.
+    let held: BTreeSet<_> = document
+        .every_clip()
+        .filter(|clip| matches!(clip.content, ClipContent::Freeze(_)))
+        .map(|clip| clip.id)
+        .collect();
+    let mut shots: Vec<_> = visual_layers_at(document, at)
+        .map_err(corrupt)?
+        .into_iter()
+        .filter(|layer| matches!(layer, TimelineVisualLayer::Composite(_)))
+        .collect();
+    while let Some(layer) = shots.pop() {
+        match layer {
+            TimelineVisualLayer::Composite(shot) => shots.extend(shot.layers),
+            TimelineVisualLayer::Video(layer) if !held.contains(&layer.source.clip) => {
+                footage.push(layer);
+            }
+            _ => {}
+        }
+    }
+    Ok(footage)
+}
+
+/// The frames of its own timeline on which a clip shows `source` frames, counted
+/// from its first. A slowed clip holds each of them for several, and a faster
+/// one skips some, which leaves the range empty.
+fn shown_frames(
+    clip: &Clip,
+    source: Range<TimeCode>,
+    from: Rational,
+    to: Rational,
+) -> Result<Option<Range<TimeCode>>, BundleError> {
+    let at = |source| {
+        map_frames_with_rounding(source, from, to, FrameRounding::Ceil)
+            .map(|offset| clip.timeline_start.checked_add(offset))
+            .map_err(|error| BundleError::Corrupt(error.to_string()))
+    };
+    Ok(at(source.start)?
+        .zip(at(source.end)?)
+        .map(|(start, end)| start..end))
+}
+
+/// The first main timeline frame of every place some frames of a timeline are
+/// shown: themselves there, or wherever the shot is, through any in between.
+fn main_frames(
+    document: &Document,
+    timeline: Timeline<'_>,
+    shown: Range<TimeCode>,
+) -> Result<Vec<TimeCode>, BundleError> {
+    let mut seen: BTreeSet<(CompositeId, TimeCode, TimeCode)> =
+        BTreeSet::from([(timeline.id, shown.start, shown.end)]);
+    let mut next = vec![(timeline.id, timeline.fps, shown)];
+    let mut frames = Vec::new();
+    while let Some((id, fps, shown)) = next.pop() {
+        if id == MAIN_TIMELINE {
+            frames.push(shown.start);
+            continue;
+        }
+        for outer in document.timelines() {
+            for clip in outer.tracks.iter().flat_map(|track| &track.clips) {
+                // A shot can be trimmed to begin part-way through the frames.
+                let start = shown.start.max(clip.source_range.start);
+                let end = shown.end.min(clip.source_range.end);
+                if clip.content != ClipContent::Composite(id) || start >= end {
+                    continue;
+                }
+                let first = clip.source_range.start;
+                let fps = kinewright_core::clip_effective_fps(fps, clip)
+                    .map_err(|error| BundleError::Corrupt(error.to_string()))?;
+                let local = TimeCode(start.0 - first.0)..TimeCode(end.0 - first.0);
+                let Some(shown) = shown_frames(clip, local, fps, outer.fps)? else {
+                    continue;
+                };
+                if !shown.is_empty() && seen.insert((outer.id, shown.start, shown.end)) {
+                    if seen.len() > MAX_CANDIDATES {
+                        return Err(BundleError::Capacity("feedback mapping candidates"));
+                    }
+                    next.push((outer.id, outer.fps, shown));
+                }
+            }
+        }
+    }
+    Ok(frames)
 }
 
 /// Every point of a strokes evidence, in order. Admission accepts flat point

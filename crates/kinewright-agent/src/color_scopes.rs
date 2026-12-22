@@ -1918,6 +1918,11 @@ fn assumptions(document: &Document, asset: AssetId, request: &ScopeRequest) -> V
 pub(crate) fn visual_clip(document: &Document, clip_id: ClipId) -> Result<&Clip, ScopeError> {
     for track in &document.tracks {
         if let Some(clip) = track.clips.iter().find(|clip| clip.id == clip_id) {
+            if let Some(shot) = clip.content.composite() {
+                return Err(ScopeError::invalid_request(format!(
+                    "clip {clip_id} shows composite shot {shot}, not one recording; measure the picture with get_video_scopes_v2, or grade the footage inside the shot"
+                )));
+            }
             if track.kind != TrackKind::Video
                 || !matches!(clip.content, ClipContent::Media | ClipContent::Freeze(_))
             {
@@ -1998,10 +2003,12 @@ fn ensure_document_media_available(
     analysis: &dyn Analysis,
 ) -> Result<(), ScopeError> {
     let mut seen = BTreeSet::new();
-    for track in &document.tracks {
+    // Footage inside a shot is measured wherever the shot is shown. Generated
+    // clips and shots have no source of their own to check.
+    for track in document.reachable_tracks() {
         for clip in &track.clips {
             if track.kind != TrackKind::Video
-                || matches!(clip.content, ClipContent::Title(_))
+                || !clip.content.references_asset()
                 || !seen.insert(clip.asset)
             {
                 continue;
@@ -2213,6 +2220,8 @@ mod tests {
         Document {
             investigator: None,
             imported_from: Vec::new(),
+            composites: Vec::new(),
+            opened: None,
             catalog: kinewright_core::MediaCatalog::default(),
             audio_mix: kinewright_core::AudioMix::default(),
             tracks: vec![kinewright_core::Track {

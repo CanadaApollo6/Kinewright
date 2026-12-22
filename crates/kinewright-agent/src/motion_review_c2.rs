@@ -12,6 +12,8 @@ fn doc(duration: i64, effects: Vec<Effect>) -> Document {
     Document {
         investigator: None,
         imported_from: Vec::new(),
+        composites: Vec::new(),
+        opened: None,
         catalog: MediaCatalog::default(),
         audio_mix: AudioMix::default(),
         tracks: vec![Track {

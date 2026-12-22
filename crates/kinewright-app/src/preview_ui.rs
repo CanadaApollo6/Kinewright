@@ -862,7 +862,7 @@ impl KinewrightApp {
     #[allow(clippy::cast_precision_loss)]
     pub(crate) fn preview(&mut self, ui: &mut egui::Ui) {
         let available = ui.available_size();
-        let (width_px, height_px) = self.focused().document.resolution;
+        let (width_px, height_px) = self.focused().view().resolution;
         let aspect = height_px.max(1) as f32 / width_px.max(1) as f32;
         let panel_width = ((available.x - space::TWO) / 2.0).max(120.0);
         let frame_height = (panel_width * aspect).clamp(112.0, (available.y * 0.46).max(112.0));
@@ -1041,7 +1041,7 @@ impl KinewrightApp {
     /// clip is active at the playhead.
     fn transform_drag_target(&self) -> Option<(Clip, EffectId, TimeCode)> {
         let session = self.focused();
-        let document = &session.document;
+        let document = session.view();
         let clip = session.selected_clip.and_then(|id| document.clip(id))?;
         let local = TimeCode(session.position.0 - clip.timeline_start.0);
         let duration = document.clip_duration(clip).ok()?;
@@ -1188,7 +1188,7 @@ impl KinewrightApp {
     fn qc_mask_key(&self) -> QcMaskKey {
         let session = self.focused();
         QcMaskKey {
-            session_id: session.id,
+            session_id: session.screen_id(),
             revision: session.revision.0,
             frame: session.position,
         }
@@ -1211,7 +1211,7 @@ impl KinewrightApp {
             Arc::clone(&self.focused().analysis()),
             Arc::clone(&cache),
         ));
-        let document = Arc::clone(&self.focused().document);
+        let document = Arc::clone(self.focused().view());
         self.qc_mask
             .request_view_if_needed(conditions, source, cache, document, key);
         if self.qc_mask.is_pending() {
@@ -1253,7 +1253,7 @@ impl KinewrightApp {
         let target = self.matte_overlay.expanded()?;
         let session = self.focused();
         matte_overlay_context_for(
-            &session.document,
+            session.view(),
             session.selected_clip,
             session.position,
             target,
@@ -1425,7 +1425,7 @@ impl KinewrightApp {
         let source = Arc::new(AnalysisMatteProofSource(Arc::clone(
             &self.focused().analysis(),
         )));
-        let document = Arc::clone(&self.focused().document);
+        let document = Arc::clone(self.focused().view());
         self.matte_overlay
             .request_view_if_needed(blocked, source, document, key);
         if let Some(texture) = self.matte_overlay.texture_for(key) {
@@ -1667,7 +1667,7 @@ impl KinewrightApp {
     ) {
         let tracks = self
             .focused()
-            .document
+            .view()
             .tracks
             .iter()
             .filter(|track| track.kind == kind)
@@ -1711,7 +1711,7 @@ impl KinewrightApp {
         video_target: Option<TrackId>,
         audio_target: Option<TrackId>,
     ) -> bool {
-        patch_routes_valid(&self.focused().document, kind, video_target, audio_target)
+        patch_routes_valid(self.focused().view(), kind, video_target, audio_target)
     }
 }
 
@@ -1800,6 +1800,7 @@ impl KinewrightApp {
         let session = self.focused();
         let pending = crate::media_workflow::PendingSourceEdit {
             session_id: session.id,
+            timeline: session.open_timeline(),
             request_id: 0,
             asset_id: asset,
             path: current_asset.path.clone(),

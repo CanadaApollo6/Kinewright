@@ -357,16 +357,17 @@ pub(super) mod folded_wire {
     }
 }
 
-pub(super) fn targets_removed(
+/// Every target went with the command, by what Core removed and not by what
+/// the command says: a removed composite shot takes tracks it does not name.
+pub(super) fn targets_removed<'a>(
     approval: &Approval,
-    operations: &[kinewright_core::Operation],
-    deleted: impl Fn(ClipId) -> bool,
+    effects: &(impl Iterator<Item = &'a kinewright_core::OperationIdentityEffect> + Clone),
 ) -> bool {
     !approval.targets.is_empty()
-        && approval.targets.iter().all(|target| match target {
-            RemovedTarget::Clip(id) => deleted(*id),
-            RemovedTarget::Track(id) => operations.iter().any(
-                |op| matches!(op,kinewright_core::Operation::RemoveTrack {track} if track==id),
-            ),
+        && approval.targets.iter().all(|target| {
+            effects.clone().any(|effect| match target {
+                RemovedTarget::Clip(id) => effect.deleted.contains(id),
+                RemovedTarget::Track(id) => effect.deleted_tracks.contains(id),
+            })
         })
 }

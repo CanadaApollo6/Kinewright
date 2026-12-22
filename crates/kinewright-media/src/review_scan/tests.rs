@@ -675,6 +675,8 @@ fn frozen(sources: &Sources, cut: &Cut) -> (Document, ReviewExpectations) {
     let document = Document {
         investigator: None,
         imported_from: Vec::new(),
+        composites: Vec::new(),
+        opened: None,
         catalog: kinewright_core::MediaCatalog::default(),
         audio_mix: AudioMix {
             tracks: mixes,

@@ -27,6 +27,7 @@ pub mod cc7_scenarios;
 mod cc8_kernel;
 mod color;
 mod color_qc;
+mod composite;
 mod creator;
 mod delivery;
 pub mod dialogue;
@@ -227,6 +228,10 @@ pub use media_access::{LegacyMediaGrant, LegacyMediaIdentity, LegacyMediaWork, M
 mod refused_media;
 pub use refused_media::RefusedMedia;
 
+pub use composite::{
+    COMPOSITE_CLIPS_MAX, COMPOSITE_DEPTH_MAX, COMPOSITE_LAYERS_MAX, COMPOSITE_NAME_MAX_BYTES,
+    ClipSource, CompositeShot, MAIN_TIMELINE, OpenComposite, Timeline,
+};
 pub use media::{
     AgentCancel, Analysis, AnalysisJobStatus, AnalysisKind, AnalysisPhase, AssetBeats,
     AssetSceneChanges, AssetSilences, AssetTranscript, AudioChain, AudioLoudness, BeatMarker,
@@ -252,7 +257,7 @@ pub use media::{
 pub use model::{
     AUDIO_BUS_GAIN_MAX, AUDIO_BUS_GAIN_MIN, AUDIO_MASTER_GAIN_MAX, AUDIO_MASTER_GAIN_MIN, AssetId,
     AudioBus, AudioBusId, AudioMaster, AudioMix, BinId, BlendMode, CHAIN_LOOKAHEAD_MILLISECONDS,
-    CLIP_GAIN_MAX, CLIP_GAIN_MIN, ChainLookahead, Clip, ClipContent, ClipId, Document,
+    CLIP_GAIN_MAX, CLIP_GAIN_MIN, ChainLookahead, Clip, ClipContent, ClipId, CompositeId, Document,
     ENVELOPE_DISPLAY_MIN_TENTH_DB, Effect, EffectId, FreezeFrame, InvestigatorPreferences,
     LUT_ASSET_ID_MAX, LUT_SIZE_MAX, LUT_SIZE_MIN, LinkId, LutAsset, LutAssetId, LutAssetKind,
     LutAssetSource, MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId, MediaAsset, MediaBin, MediaCatalog,

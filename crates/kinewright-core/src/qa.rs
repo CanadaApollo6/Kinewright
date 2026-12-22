@@ -217,13 +217,8 @@ pub fn qa_document(document: &Document) -> QaReport {
                     ));
                 }
             }
-            let audio_bearing = matches!(clip.content, ClipContent::Media)
-                && clip.speed_percent == 100
-                && document.asset(clip.asset).is_some_and(|asset| {
-                    matches!(asset.kind, MediaKind::Audio | MediaKind::AudioVideo)
-                });
-            has_audio_bearing_clip |= audio_bearing;
-            has_audible_media |= audio_bearing && track_audible;
+            has_audio_bearing_clip |= document.clip_has_sound(clip, track.kind, false);
+            has_audible_media |= track_audible && document.clip_has_sound(clip, track.kind, true);
             let duration = document.clip_duration(clip).unwrap_or(TimeCode::ZERO);
             let end = TimeCode(clip.timeline_start.0.saturating_add(duration.0));
             if let Some(gap) = gaps.next_if(|gap| gap.end == clip.timeline_start) {

@@ -1441,3 +1441,29 @@ fn output_review_stored_transcripts_absent_audio_proves_no_speech() {
     );
     assert_eq!(expectations.kept_words.known().count(), 0);
 }
+
+/// Leaving the shot out would call everything in it unexpected.
+#[test]
+fn mo3_a_shown_composite_shot_is_refused_by_name() {
+    let mut document = doc(
+        vec![asset(1, MediaKind::AudioVideo)],
+        vec![track(1, vec![clip(1, 1, 0, 0, 60)])],
+    );
+    kinewright_core::apply_batch(
+        &mut document,
+        &[kinewright_core::Operation::MakeComposite {
+            composite: kinewright_core::CompositeId(1),
+            name: "sky".into(),
+            clips: vec![ClipId(1)],
+        }],
+    )
+    .unwrap();
+    let shown = document.tracks[0].clips[0].id;
+    let manifest = manifest(&document);
+    assert!(matches!(
+        derive(&document, &manifest, &[], &annotations()),
+        Err(ReviewExpectationError::CompositeShot(id)) if id == shown
+    ));
+    document.tracks[0].clips[0].enabled = false;
+    assert!(derive(&document, &manifest, &[], &annotations()).is_ok());
+}

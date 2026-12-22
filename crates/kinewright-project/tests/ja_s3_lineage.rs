@@ -523,6 +523,254 @@ fn s3_old_feedback_mapping() {
     );
 }
 
+/// A comment on a clip follows it into composite shots, to wherever the film
+/// shows it, and is never called removed while the clip may still be there.
+#[test]
+fn feedback_follows_a_clip_into_composite_shots() {
+    use kinewright_core::CompositeId;
+    let temp = TempDirectory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")), "s3-shot-mapping");
+    let [fixture, _other] = build_c0_fixture_pair(temp.root()).unwrap();
+    let mut b = LoadedBundle::read(
+        &fixture.path,
+        &kinewright_project::operation_history::HistoryPool::new(
+            kinewright_project::operation_history::PoolLimits::default(),
+        ),
+    )
+    .unwrap()
+    .into_writer()
+    .unwrap();
+    let manual = b.manual_branch_id().clone();
+    let core = open_branch(&b, &manual);
+    let clip = core.export_history().unwrap().history().document.tracks[0].clips[0].id;
+    let key = publish(&mut b, &manual);
+    let original = feedback(&mut b, key, clip);
+    let shown = |core: &Core, id: u64| {
+        core.export_history()
+            .unwrap()
+            .history()
+            .document
+            .every_clip()
+            .find(|clip| clip.content.composite() == Some(CompositeId(id)))
+            .unwrap()
+            .id
+    };
+    let resolve = |b: &mut ProjectBundle, core: &Core| {
+        b.save_branch(&manual, core).unwrap();
+        let mapped = b
+            .resolve_feedback(&request(b, &original, &manual), None)
+            .unwrap();
+        (
+            mapped.resolution.temporal,
+            mapped.resolution.spatial,
+            mapped
+                .candidates
+                .iter()
+                .map(|candidate| (candidate.clip, candidate.frame))
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    apply(
+        &core,
+        Operation::MakeComposite {
+            composite: CompositeId(1),
+            name: "Shot".into(),
+            clips: vec![clip],
+        },
+    );
+    // The frame is known; how the shot around it is framed is not.
+    assert_eq!(
+        resolve(&mut b, &core),
+        (
+            TemporalStatus::Exact,
+            SpatialStatus::Unresolved,
+            vec![(clip, 8)]
+        )
+    );
+    let outer = shown(&core, 1);
+    apply(
+        &core,
+        Operation::MakeComposite {
+            composite: CompositeId(2),
+            name: "Outer".into(),
+            clips: vec![outer],
+        },
+    );
+    let outer = shown(&core, 2);
+    apply(
+        &core,
+        Operation::MoveClip {
+            clip: outer,
+            to_track: TrackId(1),
+            to: TimeCode(300),
+        },
+    );
+    assert_eq!(
+        resolve(&mut b, &core),
+        (
+            TemporalStatus::Mapped,
+            SpatialStatus::Unresolved,
+            vec![(clip, 308)]
+        )
+    );
+    apply(&core, Operation::DeleteClip { clip: outer });
+    assert_eq!(
+        resolve(&mut b, &core).0,
+        TemporalStatus::Unresolved,
+        "the clip is still in the project, in a shot nothing shows"
+    );
+}
+
+/// The project fixture with one comment, on its first clip at frame 8.
+struct Commented {
+    _temp: TempDirectory,
+    bundle: ProjectBundle,
+    branch: BranchId,
+    core: Core,
+    clip: kinewright_core::ClipId,
+    comment: ObjectRef,
+}
+impl Commented {
+    fn new(name: &str) -> Self {
+        let temp = TempDirectory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")), name);
+        let [fixture, _other] = build_c0_fixture_pair(temp.root()).unwrap();
+        let mut bundle = LoadedBundle::read(
+            &fixture.path,
+            &kinewright_project::operation_history::HistoryPool::new(
+                kinewright_project::operation_history::PoolLimits::default(),
+            ),
+        )
+        .unwrap()
+        .into_writer()
+        .unwrap();
+        let branch = bundle.manual_branch_id().clone();
+        let core = open_branch(&bundle, &branch);
+        let clip = core.export_history().unwrap().history().document.tracks[0].clips[0].id;
+        let key = publish(&mut bundle, &branch);
+        let comment = feedback(&mut bundle, key, clip);
+        Self {
+            _temp: temp,
+            bundle,
+            branch,
+            core,
+            clip,
+            comment,
+        }
+    }
+    fn main_clip(&self) -> kinewright_core::Clip {
+        let history = self.core.export_history().unwrap();
+        history.history().document.tracks[0].clips[0].clone()
+    }
+    fn resolve(&mut self) -> (TemporalStatus, Vec<i64>) {
+        self.bundle.save_branch(&self.branch, &self.core).unwrap();
+        let request = request(&self.bundle, &self.comment, &self.branch);
+        let mapped = self.bundle.resolve_feedback(&request, None).unwrap();
+        let frames = mapped.candidates.iter().map(|place| place.frame).collect();
+        (mapped.resolution.temporal, frames)
+    }
+    fn make_shot(&self, clip: kinewright_core::ClipId) {
+        apply(
+            &self.core,
+            Operation::MakeComposite {
+                composite: kinewright_core::CompositeId(1),
+                name: "Shot".into(),
+                clips: vec![clip],
+            },
+        );
+    }
+}
+
+/// Breaking a shot apart leaves copies of its clips in the film, so a comment
+/// on one is not on something removed when the shot goes afterwards.
+#[test]
+fn feedback_is_not_called_removed_after_its_shot_is_broken_apart() {
+    let mut story = Commented::new("s3-shot-broken");
+    let clip = story.clip;
+    story.make_shot(clip);
+    let shown = story.main_clip().id;
+    apply(
+        &story.core,
+        Operation::BreakComposite { clips: vec![shown] },
+    );
+    let remove = Operation::RemoveComposite {
+        composite: kinewright_core::CompositeId(1),
+    };
+    apply(&story.core, remove);
+    assert_ne!(story.main_clip().id, clip, "a copy with its own id");
+    assert_eq!(story.resolve(), (TemporalStatus::Unresolved, vec![]));
+    // Once the copy is gone too, nothing shows the footage.
+    let copy = story.main_clip().id;
+    apply(&story.core, Operation::DeleteClip { clip: copy });
+    assert_eq!(story.resolve(), (TemporalStatus::Removed, vec![]));
+}
+
+/// Another use of the same footage, added by hand, is not where the comment was.
+#[test]
+fn feedback_on_a_deleted_clip_is_removed_beside_another_use_of_its_footage() {
+    let mut story = Commented::new("s3-same-footage");
+    let old = story.main_clip();
+    apply(
+        &story.core,
+        Operation::AddClip {
+            track: TrackId(1),
+            asset: old.asset,
+            at: TimeCode(300),
+            source: old.source_range.clone(),
+        },
+    );
+    apply(&story.core, Operation::DeleteClip { clip: old.id });
+    assert_eq!(story.resolve(), (TemporalStatus::Removed, vec![]));
+}
+
+/// A slowed clip holds each source frame for several of the shot's. A shot
+/// trimmed to begin on the second of them still shows it.
+#[test]
+fn feedback_finds_a_held_frame_a_trimmed_shot_begins_with() {
+    let mut story = Commented::new("s3-shot-held-frame");
+    let clip = story.clip;
+    apply(
+        &story.core,
+        Operation::SetClipSpeed {
+            clip,
+            speed_percent: 50,
+        },
+    );
+    let (_, slowed) = story.resolve();
+    let [first] = slowed[..] else {
+        panic!("one place: {slowed:?}")
+    };
+    story.make_shot(clip);
+    assert_eq!(story.resolve().1, [first]);
+    let shown = story.main_clip();
+    // The shot begins where the clip did, so its frames count from there.
+    let local = first - shown.timeline_start.0;
+    let trim = |new_source| Operation::TrimClip {
+        clip: shown.id,
+        new_source,
+    };
+    apply(
+        &story.core,
+        trim(TimeCode(local + 1)..shown.source_range.end),
+    );
+    let (status, frames) = story.resolve();
+    assert!(
+        !frames.is_empty(),
+        "{status:?}: the held frame is still shown"
+    );
+    let begins = story.main_clip().timeline_start.0;
+    assert_eq!(frames, [begins]);
+    // Past the last frame that holds it, the film no longer shows it.
+    core_undo(&story.core);
+    apply(
+        &story.core,
+        trim(TimeCode(local + 4)..shown.source_range.end),
+    );
+    assert_eq!(story.resolve(), (TemporalStatus::Unresolved, vec![]));
+}
+fn core_undo(core: &Core) {
+    core.request(Command::Undo).unwrap();
+}
+
 #[test]
 #[allow(
     clippy::too_many_lines,

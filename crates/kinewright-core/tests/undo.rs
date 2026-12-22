@@ -110,34 +110,24 @@ fn identities(document: &mut Document, operations: &[Operation]) -> Vec<Operatio
     let mut result = vec![];
     for operation in operations {
         let old_contents: std::collections::BTreeMap<_, _> = document
-            .tracks
-            .iter()
-            .flat_map(|track| &track.clips)
+            .every_clip()
             .map(|clip| (clip.id, std::mem::discriminant(&clip.content)))
             .collect();
-        let old: BTreeSet<_> = document
-            .tracks
-            .iter()
-            .flat_map(|t| t.clips.iter().map(|c| c.id))
-            .collect();
-        let parent = if let Operation::SplitClip { clip, .. } = operation {
-            document.clip(*clip).cloned()
+        let old: BTreeSet<_> = document.every_clip().map(|clip| clip.id).collect();
+        let parent = if let Operation::SplitClip { clip, .. } = operation.edit() {
+            document.every_clip().find(|c| c.id == *clip).cloned()
         } else {
             None
         };
+        let mut tracks: Vec<_> = document.every_track().map(|track| track.id).collect();
         operation.apply(document).unwrap();
-        let new: BTreeSet<_> = document
-            .tracks
-            .iter()
-            .flat_map(|t| t.clips.iter().map(|c| c.id))
-            .collect();
+        tracks.retain(|id| document.every_track().all(|track| track.id != *id));
+        let new: BTreeSet<_> = document.every_clip().map(|clip| clip.id).collect();
         let children = parent
             .iter()
             .flat_map(|parent| {
                 document
-                    .tracks
-                    .iter()
-                    .flat_map(|t| &t.clips)
+                    .every_clip()
                     .filter(|c| c.id == parent.id || !old.contains(&c.id))
                     .cloned()
             })
@@ -145,10 +135,9 @@ fn identities(document: &mut Document, operations: &[Operation]) -> Vec<Operatio
         result.push(OperationIdentityEffect {
             created: new.difference(&old).copied().collect(),
             deleted: old.difference(&new).copied().collect(),
+            deleted_tracks: tracks,
             clip_contents: document
-                .tracks
-                .iter()
-                .flat_map(|track| &track.clips)
+                .every_clip()
                 .filter(|clip| {
                     old_contents.get(&clip.id) != Some(&std::mem::discriminant(&clip.content))
                 })
@@ -1410,6 +1399,7 @@ fn every_growing_kind_reaches_the_document_limit() {
         "DeleteClip",
         "RemoveAudioBus",
         "RemoveBin",
+        "RemoveComposite",
         "RemoveEffect",
         "RemoveEffectKeyframe",
         "RemoveLutAsset",

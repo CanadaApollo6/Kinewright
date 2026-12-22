@@ -29,6 +29,9 @@ pub(crate) enum KeyAction {
     JumpEnd,
     SetIn,
     SetOut,
+    SelectAll,
+    MakeCompositeShot,
+    StepOut,
     Save,
     Export,
     /// CC6 §8.1: open the read-only Colour QC window.
@@ -39,7 +42,7 @@ pub(crate) enum KeyAction {
 }
 
 #[cfg(test)]
-const ALL_ACTIONS: [KeyAction; 23] = [
+const ALL_ACTIONS: [KeyAction; 26] = [
     KeyAction::TogglePlayback,
     KeyAction::Split,
     KeyAction::Delete,
@@ -58,6 +61,9 @@ const ALL_ACTIONS: [KeyAction; 23] = [
     KeyAction::JumpEnd,
     KeyAction::SetIn,
     KeyAction::SetOut,
+    KeyAction::SelectAll,
+    KeyAction::MakeCompositeShot,
+    KeyAction::StepOut,
     KeyAction::Save,
     KeyAction::Export,
     KeyAction::ColorQc,
@@ -75,7 +81,7 @@ pub(crate) struct KeyBinding {
     pub(crate) description: &'static str,
 }
 
-pub(crate) const KEYMAP: [KeyBinding; 25] = [
+pub(crate) const KEYMAP: [KeyBinding; 28] = [
     KeyBinding {
         key: egui::Key::Space,
         ctrl: false,
@@ -98,7 +104,7 @@ pub(crate) const KEYMAP: [KeyBinding; 25] = [
         shift: false,
         action: KeyAction::Delete,
         shortcut: "Del",
-        description: "Delete selected clip",
+        description: "Delete selected clips",
     },
     KeyBinding {
         key: egui::Key::Backspace,
@@ -106,7 +112,7 @@ pub(crate) const KEYMAP: [KeyBinding; 25] = [
         shift: false,
         action: KeyAction::Delete,
         shortcut: "Backspace",
-        description: "Delete selected clip",
+        description: "Delete selected clips",
     },
     KeyBinding {
         key: egui::Key::Delete,
@@ -114,7 +120,7 @@ pub(crate) const KEYMAP: [KeyBinding; 25] = [
         shift: true,
         action: KeyAction::RippleDelete,
         shortcut: "Shift+Del",
-        description: "Ripple delete selected linked clip group",
+        description: "Delete selected clips and close the gaps",
     },
     KeyBinding {
         key: egui::Key::M,
@@ -235,6 +241,30 @@ pub(crate) const KEYMAP: [KeyBinding; 25] = [
         action: KeyAction::SetOut,
         shortcut: "O",
         description: "Trim selected clip out to playhead",
+    },
+    KeyBinding {
+        key: egui::Key::A,
+        ctrl: true,
+        shift: false,
+        action: KeyAction::SelectAll,
+        shortcut: "Ctrl+A",
+        description: "Select every clip on the timeline",
+    },
+    KeyBinding {
+        key: egui::Key::G,
+        ctrl: true,
+        shift: false,
+        action: KeyAction::MakeCompositeShot,
+        shortcut: "Ctrl+G",
+        description: "Make a composite shot from the selected clips",
+    },
+    KeyBinding {
+        key: egui::Key::ArrowUp,
+        ctrl: true,
+        shift: false,
+        action: KeyAction::StepOut,
+        shortcut: "Ctrl+Up",
+        description: "Step out of the open composite shot",
     },
     KeyBinding {
         key: egui::Key::S,
@@ -426,6 +456,12 @@ impl KinewrightApp {
             }
             KeyAction::SetIn => self.trim_selected_at_playhead(true),
             KeyAction::SetOut => self.trim_selected_at_playhead(false),
+            KeyAction::SelectAll => {
+                let selection = self.focused().selection().all(self.focused().view());
+                self.focused_mut().set_selection(selection);
+            }
+            KeyAction::MakeCompositeShot => self.make_composite_shot(),
+            KeyAction::StepOut => self.step_out_of_shot(),
             KeyAction::Save => {
                 self.save_project(false);
             }
@@ -469,7 +505,7 @@ impl KinewrightApp {
             );
             return;
         };
-        let Some(clip) = self.focused().document.clip(clip_id).cloned() else {
+        let Some(clip) = self.focused().view().clip(clip_id).cloned() else {
             self.note_label(
                 LabelIncident::Operations,
                 IncidentSubject::Clip(clip_id),
@@ -481,7 +517,7 @@ impl KinewrightApp {
         // and other generated clips count in project frames.
         let source_fps = match &clip.content {
             ClipContent::Media => {
-                let Some(asset) = self.focused().document.asset(clip.asset) else {
+                let Some(asset) = self.focused().view().asset(clip.asset) else {
                     self.note_label(
                         LabelIncident::Operations,
                         IncidentSubject::Clip(clip_id),
@@ -491,10 +527,15 @@ impl KinewrightApp {
                 };
                 clip_effective_fps(asset.fps, &clip).ok()
             }
-            _ => Some(self.focused().document.fps),
+            ClipContent::Composite(shot) => self
+                .focused()
+                .view()
+                .composite_fps(*shot)
+                .and_then(|fps| clip_effective_fps(fps, &clip).ok()),
+            _ => Some(self.focused().view().fps),
         };
         let (Some(source_fps), Ok(project_duration)) =
-            (source_fps, self.focused().document.clip_duration(&clip))
+            (source_fps, self.focused().view().clip_duration(&clip))
         else {
             self.note_label(
                 LabelIncident::Operations,
@@ -516,7 +557,7 @@ impl KinewrightApp {
         let project_offset = TimeCode(position.0.saturating_sub(clip.timeline_start.0));
         let Ok(source_offset) = map_frames_with_rounding(
             project_offset,
-            self.focused().document.fps,
+            self.focused().view().fps,
             source_fps,
             FrameRounding::Nearest,
         ) else {
@@ -589,7 +630,7 @@ mod tests {
             .collect::<HashSet<_>>();
         assert_eq!(bindings.len(), KEYMAP.len(), "duplicate key binding");
 
-        assert_eq!(KEYMAP.len(), 25);
+        assert_eq!(KEYMAP.len(), 28);
         let actions = KEYMAP
             .iter()
             .map(|binding| binding.action)

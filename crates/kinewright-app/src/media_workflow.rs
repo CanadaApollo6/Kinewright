@@ -14,9 +14,9 @@ use std::{
 
 use eframe::egui;
 use kinewright_core::{
-    Analysis, AssetId, ClipContent, ClipId, ColorStage, Command, Document, EffectId, IncidentCode,
-    IncidentEvidence, IncidentObservation, IncidentSubject, LabelIncident, LutAsset, LutAssetId,
-    MediaAsset, MediaAvailabilityKind, MediaAvailabilityStatus, MediaCacheClearResult,
+    Analysis, AssetId, ClipContent, ClipId, ColorStage, Command, CompositeId, Document, EffectId,
+    IncidentCode, IncidentEvidence, IncidentObservation, IncidentSubject, LabelIncident, LutAsset,
+    LutAssetId, MediaAsset, MediaAvailabilityKind, MediaAvailabilityStatus, MediaCacheClearResult,
     MediaCacheFamily, MediaCacheFamilyStatus, MediaError, MediaKind, MediaSourceFingerprint,
     Operation, RejectionIncident, RelinkCandidate, ThreePointMode, TimeCode, TimelineRevision,
     TrackId,
@@ -81,6 +81,8 @@ pub(crate) type CacheClearResponse = (MediaCacheFamily, Result<MediaCacheClearRe
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingSourceEdit {
     pub(crate) session_id: u64,
+    /// The timeline that was open when the person asked.
+    pub(crate) timeline: CompositeId,
     pub(crate) request_id: u64,
     pub(crate) asset_id: AssetId,
     pub(crate) path: PathBuf,
@@ -114,6 +116,7 @@ impl PendingSourceEdit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SourceEditContext {
     pub(crate) session_id: u64,
+    pub(crate) timeline: CompositeId,
     pub(crate) asset_id: AssetId,
     pub(crate) path: PathBuf,
     pub(crate) fingerprint: MediaSourceFingerprint,
@@ -263,7 +266,7 @@ pub(crate) fn source_edit_dispatch_intent(
     if current.revision != pending.expected_revision {
         return Err(SourceEditRejection::RevisionChanged);
     }
-    if current.timeline_in != pending.timeline_in {
+    if current.timeline != pending.timeline || current.timeline_in != pending.timeline_in {
         return Err(SourceEditRejection::TimelinePositionChanged);
     }
     if current.source_position != pending.source_position {
@@ -948,7 +951,7 @@ pub(crate) fn media_asset_requires_refresh(
     previous.is_none_or(|previous| {
         previous.path != current.path || previous.source_fingerprint != current.source_fingerprint
     }) || matches!(
-        last_operation,
+        last_operation.map(Operation::edit),
         Some(Operation::RelinkAsset { asset, .. }) if *asset == current.id
     )
 }
@@ -1178,6 +1181,7 @@ impl KinewrightApp {
         let asset = session.document.asset(pending.asset_id)?;
         Some(SourceEditContext {
             session_id: session.id,
+            timeline: session.open_timeline(),
             asset_id: asset.id,
             path: asset.path.clone(),
             fingerprint: asset.source_fingerprint.clone(),
@@ -1745,7 +1749,7 @@ impl KinewrightApp {
 
     pub(crate) fn playhead_media_state(&mut self) -> Option<(SourceDisplayState, String)> {
         let position = self.focused().position;
-        let document = Arc::clone(&self.focused().document);
+        let document = Arc::clone(self.focused().view());
         for track in &document.tracks {
             for clip in &track.clips {
                 if !matches!(&clip.content, ClipContent::Media) {
@@ -1771,7 +1775,7 @@ impl KinewrightApp {
 
     pub(crate) fn playhead_media_asset_id(&self) -> Option<AssetId> {
         let position = self.focused().position;
-        let document = &self.focused().document;
+        let document = self.focused().view();
         for track in &document.tracks {
             for clip in &track.clips {
                 if !matches!(&clip.content, ClipContent::Media) {
@@ -1836,6 +1840,15 @@ pub(crate) enum LutImportIntent {
     /// Import the external `.cube` a legacy `cube_lut` names, then convert
     /// that node in the same undoable batch (CC4 §9).
     ConvertLegacy { clip: ClipId, effect: EffectId },
+}
+
+impl LutImportIntent {
+    const fn clip(&self) -> Option<ClipId> {
+        match self {
+            Self::Apply { clip, .. } => *clip,
+            Self::Retarget { clip, .. } | Self::ConvertLegacy { clip, .. } => Some(*clip),
+        }
+    }
 }
 
 /// The `rfd` picker every look import goes through, matching `choose_media`
@@ -2240,11 +2253,17 @@ impl KinewrightApp {
             }
         };
         let title = import.title.clone();
-        let batch = match lut_import_operations(
-            &self.projects[project_index].document,
-            import,
-            &response.intent,
-        ) {
+        // The clip's own timeline: the person may have stepped out of it.
+        let project = &self.projects[project_index];
+        let timeline = response
+            .intent
+            .clip()
+            .and_then(|clip| project.timeline_with_clip(clip))
+            .unwrap_or(kinewright_core::MAIN_TIMELINE);
+        let document = project
+            .timeline_view(timeline)
+            .unwrap_or_else(|| Arc::clone(&project.document));
+        let batch = match lut_import_operations(&document, import, &response.intent) {
             Ok(batch) => batch,
             // Appendix B row 100, amended by erratum `IN1b`-C-R52: the plan
             // that mints the id is the thing that was refused.
@@ -2273,9 +2292,11 @@ impl KinewrightApp {
             );
             return;
         }
-        if let Err(error) =
-            self.projects[project_index].send_manual_command(Command::DoBatch(batch.operations))
-        {
+        if let Err(error) = self.projects[project_index].send_manual_to(
+            timeline,
+            Command::DoBatch(batch.operations),
+            None,
+        ) {
             // Appendix B row 102.
             self.note_manual_send_error(
                 error,
@@ -2420,6 +2441,7 @@ mod tests {
             4,
         ));
         PendingSourceEdit {
+            timeline: kinewright_core::MAIN_TIMELINE,
             session_id: 3,
             request_id,
             asset_id: source.id,
@@ -2453,6 +2475,7 @@ mod tests {
 
     fn edit_context(pending: &PendingSourceEdit) -> SourceEditContext {
         SourceEditContext {
+            timeline: pending.timeline,
             session_id: pending.session_id,
             asset_id: pending.asset_id,
             path: pending.path.clone(),
@@ -3157,6 +3180,7 @@ mod tests {
         app.projects[0].source_out = TimeCode(12);
         let project = &app.projects[0];
         let pending = PendingSourceEdit {
+            timeline: kinewright_core::MAIN_TIMELINE,
             session_id: project.id,
             request_id: 41,
             asset_id: media.id,

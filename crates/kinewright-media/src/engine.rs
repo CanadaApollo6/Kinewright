@@ -14,7 +14,7 @@ use std::{
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use kinewright_core::{
     Analysis, AnalysisKind, AssetId, AssetTranscript, AudioLoudness, AudioQcReport, AudioQcRequest,
-    AudioRepairReport, AudioRepairRequest, BeatStatus, ClipContent, ClipId,
+    AudioRepairReport, AudioRepairRequest, BeatStatus, ClipContent, ClipId, CompositeShot,
     DeliveryAudioVerification, DeliveryVerification, DeliveryVerificationRequest, Document,
     EffectId, Export, ExportCancellation, ExportReport, ExportSettings, FrameStamp,
     LiveAudioChange, LoudnessSnapshot, LoudnessTarget, LutAvailabilityKind, LutAvailabilityStatus,
@@ -4038,8 +4038,22 @@ pub(crate) fn send_latest<T: Send>(sender: &Sender<T>, drop_receiver: &Receiver<
 /// document whose declared lookahead differs cannot be retargeted onto a
 /// running one — the worker pauses and re-cues instead. Defensive: the app
 /// predicate already refuses the live path in that case (OPEN-3).
+///
+/// MO3: a composite shot that is playing keeps its lookahead too, and its bus
+/// wiring, which decides which of its tracks are decoded at all.
 fn can_retarget_audio_mix(current: &Document, incoming: &Document) -> bool {
+    fn wiring(shot: &CompositeShot) -> impl PartialEq + '_ {
+        let buses = &shot.audio_mix.buses;
+        let routes: Vec<_> = (buses.iter())
+            .map(|bus| {
+                let keys = crate::audio::ducks(bus).then_some(&bus.ducking_sidechain_tracks);
+                (bus.id, &bus.tracks, keys)
+            })
+            .collect();
+        (shot.id, shot.audio_mix.lookahead_milliseconds(), routes)
+    }
     current.audio_mix.lookahead_milliseconds() == incoming.audio_mix.lookahead_milliseconds()
+        && (current.composites.iter().map(wiring)).eq(incoming.composites.iter().map(wiring))
 }
 
 /// AU2 §5.8/R8: the peak table a live update needs, or `None` to keep the one

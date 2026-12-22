@@ -149,6 +149,8 @@ served by the runtime. The M36 regression test records:
 | Served MCP runtime (2026-11-17, IX1 stage 2a) | 7 | 5,660 B | 3,510 B | 998 B |
 | Internal capability registry (2026-11-17, IX1 paged import report) | 155 | 2,007,094 B | 1,851,709 B | 129,930 B |
 | Served MCP runtime (2026-11-17, IX1 paged import report) | 7 | 5,660 B | 3,510 B | 998 B |
+| Internal capability registry (2026-12-21, after MO3 composite shots) | 164 | 2,024,054 B | 1,862,662 B | 134,490 B |
+| Served MCP runtime (2026-12-21, after MO3 composite shots) | 7 | 5,660 B | 3,510 B | 998 B |
 
 Paging `get_import_report` adds 111 B to its input schema and removes 13 B from its description.
 The registry's serialized size rises by 98 B, and the served tool list is unchanged.
@@ -246,6 +248,15 @@ samples, two-way context enum, full_res), +703 B of description, and
 153 / 64 / 89 — Part B's `(1,0,1)`. The served quad is byte-identical for
 the twenty-third consecutive measurement at 7 / 5,660 B / 3,510 B / 998 B
 (MO2 R25), asserted in three value sites.
+
+MO3 adds the seven composite shot operations and one inspector,
+`get_composite_shot`, all registry-only. Before it the registry was
+1,988,527 B with 156 tools; it is now 2,024,054 B with 164, at counts
+164 / 71 / 91. `in_composite` holds another operation, so its schema names the
+operations it takes and points to `get_capability` for their fields. The new
+tools carry only the definitions they use. The served quad does not move, and
+neither do the pinned task role tool lists: task agents are not offered the
+seven operations.
 
 AU6 Part A adds no capability and no operation; the registry is
 unchanged and the served quad is byte-identical at 7 / 5,660 B /

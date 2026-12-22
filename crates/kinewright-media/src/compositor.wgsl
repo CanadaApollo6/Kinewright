@@ -804,8 +804,9 @@ fn f16_rte(value: vec3<f32>) -> vec3<f32> {
 }
 
 // MO2 R13: the opaque Push backdrop samples `D0(x - q)` where that lands in
-// the raster and unshifted `D0(x)` elsewhere.
-fn push_backdrop(position: vec2<f32>) -> vec4<f32> {
+// the raster and unshifted `D0(x)` elsewhere. MO3: inside a composite shot it
+// keeps the transparency of what it moves.
+fn push_backdrop(position: vec2<f32>, transparent: bool) -> vec4<f32> {
     let dimensions = vec2<f32>(textureDimensions(accumulator));
     let screen = position / dimensions;
     var shift = vec2<f32>(params.coverage_edge, 0.0);
@@ -816,14 +817,60 @@ fn push_backdrop(position: vec2<f32>) -> vec4<f32> {
     let unshifted = textureLoad(accumulator, vec2<i32>(position), 0);
     let shifted = textureSampleLevel(accumulator, accumulator_sampler, source, 0.0);
     let inside = all(source >= vec2<f32>(0.0)) && all(source < vec2<f32>(1.0));
-    return vec4<f32>(select(unshifted.rgb, shifted.rgb, inside), 1.0);
+    let moved = select(unshifted, shifted, inside);
+    return vec4<f32>(moved.rgb, select(1.0, moved.a, transparent));
+}
+
+// MO3: a layer that reads what lies below it, inside a composite shot. A
+// layer with a picture of its own blends only as far as the backdrop is there;
+// an adjustment's picture is the backdrop, so it blends whole. The result is
+// premultiplied and stored as it is. Over an opaque backdrop this is the
+// ordinary composite below, to the bit.
+fn blend_transparent(
+    mode: u32,
+    source: vec3<f32>,
+    alpha: f32,
+    copy_alpha: f32,
+    replaces: bool,
+    backdrop: vec4<f32>,
+) -> vec4<f32> {
+    var below = vec3<f32>(0.0);
+    if backdrop.a > 0.0 {
+        below = backdrop.rgb / backdrop.a;
+    }
+    var blended = vec3<f32>(
+        blend_channel(mode, source.r, below.r),
+        blend_channel(mode, source.g, below.g),
+        blend_channel(mode, source.b, below.b),
+    );
+    if backdrop.a < 1.0 && !replaces {
+        blended = mix(source, blended, backdrop.a);
+    }
+    var composite = alpha * blended + (1.0 - alpha) * backdrop.rgb;
+    var coverage = alpha + (1.0 - alpha) * backdrop.a;
+    if replaces {
+        composite = alpha * (blended * copy_alpha) + (1.0 - alpha) * backdrop.rgb;
+        coverage = alpha * copy_alpha + (1.0 - alpha) * backdrop.a;
+    }
+    let stored = f16_rte(composite);
+    if non_finite(source) || non_finite(backdrop.rgb) || non_finite(blended)
+        || non_finite(vec3<f32>(alpha, coverage, backdrop.a)) || non_finite(composite)
+        || any(abs(stored) > vec3<f32>(65504.0)) {
+        atomicStore(&validity, 1u);
+    }
+    return vec4<f32>(stored, f16_rte(vec3<f32>(coverage)).x);
 }
 
 @fragment
 fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let mode = u32(round(params.blend_mode));
+    let word = u32(round(params.blend_mode));
+    let mode = word & 15u;
+    // MO3: inside a composite shot what lies below may be transparent, and an
+    // adjustment replaces it instead of covering it.
+    let transparent_below = (word & 16u) != 0u;
+    let replaces_below = (word & 32u) != 0u;
     if mode == 7u {
-        return push_backdrop(input.position.xy);
+        return push_backdrop(input.position.xy, transparent_below);
     }
     var sample_uv = input.uv;
     if params.reframe_aspect > 0.0 {
@@ -858,7 +905,21 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         decode_bt709(sampled.g),
         decode_bt709(sampled.b),
     );
-    if params.input_linear > 0.5 {
+    if params.input_linear > 1.5 {
+        // MO3: a composite shot's picture is premultiplied; grade its colour.
+        // Dividing by a stored alpha can step past what a frame can hold even
+        // though both numbers were fine, so the colour is held in range.
+        linear_rgb = vec3<f32>(0.0);
+        if sampled.a > 0.0 && !non_finite(sampled.rgb) {
+            linear_rgb = clamp(
+                sampled.rgb / sampled.a,
+                vec3<f32>(-65504.0),
+                vec3<f32>(65504.0),
+            );
+        } else if non_finite(sampled.rgb) {
+            linear_rgb = sampled.rgb;
+        }
+    } else if params.input_linear > 0.5 {
         linear_rgb = sampled.rgb;
     }
     matte_debug_coverage = 0.0;
@@ -875,6 +936,13 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
     var output_linear = linear_rgb;
     var alpha = clamp(sampled.a * params.opacity, 0.0, 1.0);
+    // MO3: how much of the graded copy is there at all, apart from how
+    // strongly it replaces what lies below.
+    var copy_alpha = 1.0;
+    if replaces_below {
+        copy_alpha = clamp(sampled.a, 0.0, 1.0);
+        alpha = clamp(params.opacity, 0.0, 1.0);
+    }
     if params.legacy_stage_active > 0.5 {
         var rgb = vec3<f32>(
             encode_bt709(linear_rgb.r),
@@ -1023,7 +1091,11 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
     // MO2 R9/R9b (ME10): composite the over here and emit it opaque, so the
     // fixed-function blend stores `stored` unchanged (8 blends `Normal`).
-    let below = textureLoad(accumulator, vec2<i32>(input.position.xy), 0).rgb;
+    let backdrop = textureLoad(accumulator, vec2<i32>(input.position.xy), 0);
+    if transparent_below {
+        return blend_transparent(mode, output_linear, alpha, copy_alpha, replaces_below, backdrop);
+    }
+    let below = backdrop.rgb;
     let blended = vec3<f32>(
         blend_channel(mode, output_linear.r, below.r),
         blend_channel(mode, output_linear.g, below.g),
