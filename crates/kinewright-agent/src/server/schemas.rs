@@ -2071,7 +2071,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "get_review_range",
-            "Watch and listen to synchronized video and audio from a source asset, the current program or a prepared edit. Request at most 6 seconds and 360 frames including handles. mp4 embeds a video resource. If unavailable use frames_and_audio for sampled pictures and a stereo mix. Only claim review of media you receive. No timeline or playback changes.",
+            "Watch and listen to synchronized video and audio from a source asset, the current program or a prepared edit. Trace cached words through nested shots with audio.inputs and clip_path. Inputs precede gain and effects. Request at most 6 seconds and 360 frames including handles. mp4 embeds a video resource. If unavailable use frames_and_audio for sampled pictures and a stereo mix. Only claim review of media you receive. No timeline or playback changes.",
             schema_object::<ReviewRangeArgs>(),
         )
         .with_annotations(read_only()),

@@ -6,17 +6,23 @@ use super::{
     invoke_capability, json, prepare_plan, query_document, single_clip_document,
 };
 use base64::Engine as _;
-use kinewright_core::{CompositeId, Operation};
+use kinewright_core::{AssetTranscript, CompositeId, MediaAsset, Operation, TranscriptWord};
 use kinewright_media::test_support::ffmpeg_executable;
 use rmcp::ServiceExt as _;
 use rmcp::model::ResourceContents;
 
 fn fixture() -> GeneratedMedia {
+    fixture_at("24")
+}
+
+fn fixture_at(rate: &str) -> GeneratedMedia {
+    let video =
+        format!("color=black:s=160x90:r={rate}:d=3,drawbox=color=white:t=fill:enable='gte(t,1.5)'");
     let mut args = vec![
         "-f",
         "lavfi",
         "-i",
-        "color=black:s=160x90:r=24:d=3,drawbox=color=white:t=fill:enable='gte(t,1.5)'",
+        &video,
         "-f",
         "lavfi",
         "-i",
@@ -96,12 +102,101 @@ fn request() -> serde_json::Value {
     json!({"expected_revision":0,"range":{"start":15,"end":57},"handle_frames":3,"format":"mp4"})
 }
 
+fn register_words(
+    media: &kinewright_media::SessionMedia,
+    asset: &MediaAsset,
+    words: Vec<TranscriptWord>,
+) {
+    media
+        .register_transcript(
+            asset,
+            AssetTranscript {
+                asset: asset.id,
+                content_sha256: kinewright_media::sha256_file(&asset.path).unwrap(),
+                source_fps: asset.fps,
+                words,
+            },
+        )
+        .unwrap();
+}
+
+fn mark_tone(media: &kinewright_media::SessionMedia, asset: &MediaAsset) {
+    register_words(
+        media,
+        asset,
+        vec![TranscriptWord {
+            text: "cue".into(),
+            source_start: TimeCode(30),
+            source_end: TimeCode(35),
+            speaker: None,
+        }],
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fractional_review_keeps_the_earliest_words_across_tracks() {
+    let input = fixture_at("30000/1001");
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let mut asset = media.probe(input.path()).unwrap();
+    asset.id = AssetId(42);
+    register_words(
+        &media,
+        &asset,
+        (0..82)
+            .map(|frame| TranscriptWord {
+                text: frame.to_string(),
+                source_start: TimeCode(frame),
+                source_end: TimeCode(frame + 1),
+                speaker: None,
+            })
+            .collect(),
+    );
+    let mut doc = single_clip_document(asset);
+    let mut lead = doc.tracks[0].clone();
+    lead.kind = TrackKind::Audio;
+    lead.id = TrackId(2);
+    lead.clips[0].id = ClipId(2);
+    lead.clips[0].source_range = TimeCode(80)..TimeCode(82);
+    doc.tracks.push(lead);
+    doc.tracks[0].clips[0].timeline_start = TimeCode(2);
+    doc.tracks[0].clips[0].source_range.end = TimeCode(70);
+    doc.duration = TimeCode(72);
+    let core = Core::for_test(doc).unwrap();
+    let server = McpServer::start(core, media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+    let args =
+        json!({"expected_revision":0,"range":{"start":1,"end":69},"format":"frames_and_audio"});
+    let reply = invoke_capability(&client, "get_review_range", args).await;
+    assert_success(&reply);
+    let manifest = reply.structured_content.unwrap();
+    let cached = &manifest["cached_words"];
+    assert_eq!(cached["truncated"], true);
+    let words = cached["words"].as_array().unwrap();
+    assert_eq!(words.len(), 64);
+    assert_eq!(words[0]["text"], "81");
+    assert_eq!(words[0]["start"], 1);
+    assert_eq!(words[0]["end"], 2);
+    assert_eq!(
+        words[0]["project_samples"],
+        json!({"start":1601,"end":3203})
+    );
+    assert_eq!(words[1]["text"], "0");
+    assert_eq!(words[1]["start"], 2);
+    assert_eq!(words[63]["text"], "62");
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn audition_moves_sound_across_a_picture_cue_without_touching_the_cut() {
     let input = fixture();
     let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
     let mut asset = media.probe(input.path()).unwrap();
     asset.id = AssetId(42);
+    mark_tone(&media, &asset);
     let mut doc = single_clip_document(asset);
     let mut sound = doc.tracks[0].clone();
     sound.kind = TrackKind::Audio;
@@ -118,6 +213,9 @@ async fn audition_moves_sound_across_a_picture_cue_without_touching_the_cut() {
             .unwrap();
     let before = invoke_capability(&client, "get_review_range", request()).await;
     let (flash, tone) = cues(&before);
+    let initial = before.structured_content.as_ref().unwrap();
+    assert_eq!(initial["cached_words"]["words"][0]["start"], 30);
+    assert_eq!(initial["audio"]["inputs"][0]["clip_path"], json!([2]));
     // The picture changes one second into the interval. Sound leads by 250 ms.
     assert_eq!(flash, 24);
     assert!(tone.abs_diff(36_000) < 128, "tone at {tone}");
@@ -141,7 +239,20 @@ async fn audition_moves_sound_across_a_picture_cue_without_touching_the_cut() {
     let manifest = &after.structured_content.as_ref().unwrap();
     assert_eq!(manifest["target"], "prepared_plan");
     assert_eq!(manifest["covered"], json!({"start":12,"end":60}));
-    assert_eq!(manifest["audio"]["sample_frames"], 96000);
+    assert_eq!(manifest["audio"]["sample_frames"], 96_000);
+    let inputs = manifest["audio"]["inputs"].as_array().unwrap();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0]["clip_path"], json!([2]));
+    assert_eq!(inputs[0]["source_samples"], json!({"start":0,"end":96_000}));
+    assert_eq!(
+        inputs[0]["project_samples"],
+        json!({"start":24_000,"end":120_000})
+    );
+    let words = &manifest["cached_words"]["words"];
+    assert_eq!(words.as_array().unwrap().len(), 1);
+    assert_eq!(words[0]["clip_id"], 2);
+    assert_eq!(words[0]["start"], 42);
+    assert_eq!(words[0]["end"], 47);
     assert_eq!(manifest["model_receipt"], "unconfirmed");
     assert_eq!(manifest["landmarks"][0]["layers"][0]["source_frame"], 12);
     assert_eq!(query_document(&core), doc);
@@ -159,6 +270,10 @@ async fn audition_moves_sound_across_a_picture_cue_without_touching_the_cut() {
     committed["expected_revision"] = json!(1);
     let replay = invoke_capability(&client, "get_review_range", committed).await;
     assert_eq!(cues(&replay), (same_flash, later));
+    assert_eq!(
+        replay.structured_content.unwrap()["cached_words"]["words"],
+        *words
+    );
     let stale = invoke_capability(&client, "get_review_range", args).await;
     assert_eq!(stale.is_error, Some(true));
     assert!(
@@ -178,6 +293,7 @@ async fn nested_picture_and_source_review_keep_their_own_clocks() {
     let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
     let mut asset = media.probe(input.path()).unwrap();
     asset.id = AssetId(42);
+    mark_tone(&media, &asset);
     let mut doc = single_clip_document(asset);
     Operation::MakeComposite {
         composite: CompositeId(1),
@@ -196,10 +312,17 @@ async fn nested_picture_and_source_review_keep_their_own_clocks() {
     let (flash, sound) = cues(&shot);
     assert_eq!(flash, 24);
     assert!(sound.abs_diff(36_000) < 128);
-    let layer = &shot.structured_content.unwrap()["landmarks"][0]["layers"][0];
+    let program = shot.structured_content.unwrap();
+    let layer = &program["landmarks"][0]["layers"][0];
     assert_eq!(layer["shot_id"], 1);
     assert_eq!(layer["layers"][0]["asset_id"], 42);
     assert_eq!(layer["layers"][0]["source_frame"], 12);
+    let words = &program["cached_words"]["words"];
+    assert_eq!(words.as_array().unwrap().len(), 1);
+    assert_eq!(words[0]["text"], "cue");
+    assert_eq!(words[0]["start"], 30);
+    assert_eq!(words[0]["end"], 35);
+    assert_eq!(words[0]["clip_path"], json!([layer["clip_id"], 1]));
     let mut args = request();
     args["format"] = json!("frames_and_audio");
     args["range"]["start"] = json!(1);
@@ -208,6 +331,10 @@ async fn nested_picture_and_source_review_keep_their_own_clocks() {
     assert_success(&source);
     let manifest = source.structured_content.unwrap();
     assert_eq!(manifest["covered"], json!({"start":0,"end":60}));
+    assert_eq!(manifest["cached_words"]["scope"], "asset");
+    assert_eq!(manifest["audio"]["inputs"][0]["clip_path"], json!(null));
+    assert_eq!(manifest["cached_words"]["words"][0]["start"], 30);
+    assert_eq!(manifest["cached_words"]["words"][0]["clip_id"], json!(null));
     assert_eq!(manifest["landmarks"][0]["source_frame"], 0);
     assert_eq!(manifest["landmarks"][11]["source_frame"], 59);
     let levels = manifest["audio"]["frame_peak_dbfs"].as_array().unwrap();
@@ -250,6 +377,92 @@ async fn nested_picture_and_source_review_keep_their_own_clocks() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn repeated_trimmed_shots_follow_the_mix_through_a_proposed_mute() {
+    let input = fixture();
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let mut asset = media.probe(input.path()).unwrap();
+    asset.id = AssetId(42);
+    mark_tone(&media, &asset);
+    let mut doc = single_clip_document(asset);
+    for id in [1, 2] {
+        Operation::MakeComposite {
+            composite: CompositeId(id),
+            name: format!("shot {id}"),
+            clips: vec![doc.tracks[0].clips[0].id],
+        }
+        .apply(&mut doc)
+        .unwrap();
+        doc.tracks[0].clips[0].source_range = TimeCode(12)..doc.duration;
+        doc.duration.0 -= 12;
+    }
+    let first = &mut doc.tracks[0].clips[0];
+    first.source_range.end = TimeCode(48);
+    let mut second = first.clone();
+    second.id = ClipId(99);
+    second.timeline_start = TimeCode(36);
+    second.source_range = TimeCode(20)..TimeCode(56);
+    doc.tracks[0].clips.push(second);
+    doc.duration = TimeCode(72);
+    let core = Core::for_test(doc.clone()).unwrap();
+    let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+    let mut args =
+        json!({"expected_revision":0,"range":{"start":0,"end":72},"format":"frames_and_audio"});
+    let reply = invoke_capability(&client, "get_review_range", args.clone()).await;
+    assert_success(&reply);
+    let manifest = reply.structured_content.unwrap();
+    let words = manifest["cached_words"]["words"].as_array().unwrap();
+    assert_eq!(words.len(), 2);
+    let peaks = manifest["audio"]["frame_peak_dbfs"].as_array().unwrap();
+    for (i, start, end, source) in [(0, 6, 11, 60_000), (1, 36, 39, 64_000)] {
+        let word = &words[i];
+        assert_eq!(word["start"], start);
+        assert_eq!(word["end"], end);
+        assert_eq!(word["partial"], i == 1);
+        assert_eq!(word["clip_id"], 1);
+        assert_eq!(word["source_word_frames"], json!({"start":30,"end":35}));
+        assert_eq!(word["source_samples"], json!({"start":source,"end":70_000}));
+        assert_eq!(word["clip_path"][0], json!(doc.tracks[0].clips[i].id));
+        assert_eq!(word["clip_path"].as_array().unwrap().len(), 3);
+        let routed =
+            &manifest["audio"]["inputs"][usize::try_from(word["input"].as_u64().unwrap()).unwrap()];
+        assert_eq!(routed["clip_path"], word["clip_path"]);
+        assert_eq!(routed["transcript"], "ready");
+        assert_eq!(
+            routed["source_fps"],
+            json!({"numerator":24,"denominator":1})
+        );
+        assert!(peaks[start].as_i64().unwrap() > -30);
+        assert!(peaks[start - 1].as_i64().unwrap() < -30);
+    }
+    let plan = prepare_plan(
+        &client,
+        0,
+        json!([{"op":"set_track_mix","track":1,"gain_tenth_db":0,"pan_percent":0,"mute":true,"solo":false}]),
+    ).await;
+    assert_success(&plan);
+    args["plan_id"] = plan.structured_content.unwrap()["plan_id"].clone();
+    let muted = invoke_capability(&client, "get_review_range", args).await;
+    assert_success(&muted);
+    let manifest = muted.structured_content.unwrap();
+    assert_eq!(manifest["audio"]["inputs"], json!([]));
+    assert_eq!(manifest["cached_words"]["words"], json!([]));
+    assert!(
+        manifest["audio"]["frame_peak_dbfs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|peak| peak == -120)
+    );
+    assert_eq!(query_document(&core), doc);
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn codex_gets_one_inline_manifest_and_actual_picture_and_sound() {
     let input = fixture();
     let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
@@ -283,6 +496,11 @@ async fn codex_gets_one_inline_manifest_and_actual_picture_and_sound() {
     assert_eq!(manifest["requested_format"], "mp4");
     assert_eq!(manifest["format"], "frames_and_audio");
     assert_eq!(manifest["landmarks"][1]["program_frame"], 15);
+    assert_eq!(
+        manifest["audio"]["inputs"][0]["transcript"],
+        "not_requested"
+    );
+    assert_eq!(manifest["cached_words"]["words"], json!([]));
     let peaks = manifest["audio"]["frame_peak_dbfs"].as_array().unwrap();
     assert_eq!(peaks.len(), 48);
     assert_eq!(
