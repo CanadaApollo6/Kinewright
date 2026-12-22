@@ -105,7 +105,9 @@ a stereo mix. Review depends on the selected model’s media support.
 To hear the change yourself before merging an agent branch, choose
 [**Play A/B**](docs/AGENT-EDITING-REVIEW.md#compare-two-cuts-in-the-desktop-editor).
 Press **A** or **B** to switch picture and sound at the same timeline position.
-Studio offers the same player for two retained versions.
+Studio offers the same player for two retained versions. Both panels prepare
+the loop in the background while paused. You can press Play during preparation
+or wait for **A/B ready**.
 
 Details: [roadmap and development workflows](docs/ROADMAP-AND-WORKFLOWS.md) · [agent harnesses](docs/agent-harnesses.md) · [M36 agent runtime efficiency](docs/M36-AGENT-RUNTIME-EFFICIENCY.md) · [M37 human-acceptable first cut](docs/M37-HUMAN-ACCEPTABLE-FIRST-CUT.md) · [model-first editor](docs/MODEL-FIRST-EDITOR.md) · [M35 product-position snapshot](docs/PRODUCT-POSITION-M35-2026-08.md) · [transcription](docs/TRANSCRIPTION.md)
 

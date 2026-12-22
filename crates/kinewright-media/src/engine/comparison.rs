@@ -2,7 +2,7 @@
 //! callback reads both mixes, so a cut between them never reopens a decoder,
 //! resets the sample cursor or depends on a UI repaint.
 use super::{DecodeStrategy, RenderScale, SessionMedia};
-use crate::{audio::AudioMixer, clock::frame_to_samples, decode::backend};
+use crate::{audio::AudioMixer, clock::frame_to_samples, decode::backend, sha256::FileStamp};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use kinewright_core::{
     AgentCancel, Document, FrameTexture, LegacyMediaGrant, MediaError, TimeCode,
@@ -116,6 +116,7 @@ impl Version {
         window: &Window,
         cancel: &AgentCancel,
         progress: &mut impl FnMut(),
+        cached_pictures: Option<Vec<FrameTexture>>,
     ) -> Result<Self, MediaError> {
         let _render = media.review_render.try_lock().map_err(|_| {
             MediaError::Backend("Another review is rendering. Try again shortly.".into())
@@ -141,7 +142,7 @@ impl Version {
             grant.as_ref().map_or(Ok(()), LegacyMediaGrant::check)
         };
         check()?;
-        let mut pictures = Vec::new();
+        let mut pictures = cached_pictures.unwrap_or_default();
         let mut samples = Vec::new();
         let range = window.range.start..window.range.end.min(doc.duration);
         if !range.is_empty() {
@@ -156,19 +157,21 @@ impl Version {
             if samples.len() != 2 * window.edges[count] {
                 return Err(MediaError::Backend("Incomplete A/B audio mix".into()));
             }
-            let mut renderer = media.renderer_for(doc)?;
-            let size = window.resolution(doc.resolution)?;
-            let scale = RenderScale::Proxy { max_width: size.0 };
-            for at in range.start.0..range.end.0 {
-                check()?;
-                pictures.push(renderer.render_live(
-                    doc,
-                    TimeCode(at),
-                    size,
-                    scale,
-                    DecodeStrategy::Sequential,
-                )?);
-                progress();
+            if pictures.is_empty() {
+                let mut renderer = media.renderer_for(doc)?;
+                let size = window.resolution(doc.resolution)?;
+                let scale = RenderScale::Proxy { max_width: size.0 };
+                for at in range.start.0..range.end.0 {
+                    check()?;
+                    pictures.push(renderer.render_live(
+                        doc,
+                        TimeCode(at),
+                        size,
+                        scale,
+                        DecodeStrategy::Sequential,
+                    )?);
+                    progress();
+                }
             }
         }
         // Beyond a shorter edit, show an explicitly empty monitor and mute.
@@ -383,28 +386,14 @@ enum Driver {
     Stepped(Box<Output>),
 }
 
-/// A temporary A/B monitor. Its callback owns no document, decoder or UI lock.
-pub struct ComparisonPlayer {
-    #[cfg_attr(
-        not(any(test, feature = "test-util")),
-        allow(dead_code, reason = "retains the output stream until review closes")
-    )]
-    driver: Driver,
-    transport: Transport,
-    versions: [Version; 2],
-    window: Window,
+struct DeviceOutput {
+    device: cpal::Device,
+    format: cpal::SampleFormat,
+    config: cpal::StreamConfig,
 }
 
-impl ComparisonPlayer {
-    /// Prepare a four-second loop around a programme position, off the UI thread.
-    /// # Errors
-    /// Refuses incompatible clocks, unavailable media, cancellation or device failure.
-    pub fn open(
-        versions: [Arc<SessionMedia>; 2],
-        centre: TimeCode,
-        cancel: &AgentCancel,
-        progress: impl FnMut(),
-    ) -> Result<Self, MediaError> {
+impl DeviceOutput {
+    fn current() -> Result<Self, MediaError> {
         let device = cpal::default_host()
             .default_output_device()
             .ok_or_else(|| MediaError::Backend("No audio output device for A/B playback".into()))?;
@@ -419,24 +408,249 @@ impl ComparisonPlayer {
         if config.channels == 0 {
             return Err(MediaError::Backend("A/B output has no channels".into()));
         }
-        Self::build(
-            versions,
+        Ok(Self {
+            device,
+            format: supported.sample_format(),
+            config,
+        })
+    }
+    fn start(self, output: Output) -> Result<Driver, MediaError> {
+        let Self {
+            device,
+            format,
+            config,
+        } = self;
+        let stream = match format {
+            cpal::SampleFormat::F32 => output.stream::<f32>(&device, config),
+            cpal::SampleFormat::I16 => output.stream::<i16>(&device, config),
+            cpal::SampleFormat::U16 => output.stream::<u16>(&device, config),
+            other => Err(MediaError::Backend(format!(
+                "Unsupported A/B audio format {other:?}"
+            ))),
+        }?;
+        stream.play().map_err(backend)?;
+        Ok(Driver::Device { _stream: stream })
+    }
+}
+
+/// A rendered pair with no output stream, transport or running decoder.
+/// Keep the exact source bindings so a retained Studio version never falls
+/// back to the manual document's file locators.
+pub struct PreparedComparison {
+    media: [Arc<SessionMedia>; 2],
+    documents: [Arc<Document>; 2],
+    stamps: [Option<Vec<FileStamp>>; 2],
+    versions: [Version; 2],
+    window: Window,
+}
+
+fn source_stamps(
+    media: &SessionMedia,
+    doc: &Arc<Document>,
+    cancel: &AgentCancel,
+) -> Result<Option<Vec<FileStamp>>, MediaError> {
+    if media.inputs_for(Arc::clone(doc))?.is_some() {
+        // inputs_for checks the retained read authority, including its owner.
+        return Ok(Some(Vec::new()));
+    }
+    let _access = media.locator_access()?;
+    // A missing file on another part of the timeline must not prevent
+    // immediate playback. Only retain loops whose sources we can verify.
+    let mut stamps = Vec::new();
+    for asset in doc.timeline_referenced_media_assets() {
+        if cancel.is_cancelled() {
+            return Err(MediaError::Cancelled);
+        }
+        let Some(stamp) = crate::sha256::open_regular_file(&asset.path)
+            .ok()
+            .and_then(|(file, _)| FileStamp::read(&file).ok())
+            .filter(FileStamp::supports_digest_reuse)
+        else {
+            return Ok(None);
+        };
+        stamps.push(stamp);
+    }
+    Ok(Some(stamps))
+}
+
+impl PreparedComparison {
+    /// Decode both cuts at 48 kHz without querying or opening an output device.
+    /// # Errors
+    /// Refuses incompatible clocks, unavailable media or cancellation.
+    pub fn prepare(
+        media: [Arc<SessionMedia>; 2],
+        centre: TimeCode,
+        cancel: &AgentCancel,
+        progress: impl FnMut(),
+    ) -> Result<Self, MediaError> {
+        Self::render(media, centre, cancel, progress, None)
+    }
+
+    fn render(
+        media: [Arc<SessionMedia>; 2],
+        centre: TimeCode,
+        cancel: &AgentCancel,
+        mut progress: impl FnMut(),
+        output_rate: Option<u32>,
+    ) -> Result<Self, MediaError> {
+        if cancel.is_cancelled() {
+            return Err(MediaError::Cancelled);
+        }
+        let document = |media: &SessionMedia| {
+            media
+                .document
+                .read()
+                .map(|doc| Arc::clone(&doc))
+                .map_err(|_| MediaError::Backend("A/B document unavailable".into()))
+        };
+        let documents = [document(&media[0])?, document(&media[1])?];
+        let window = Window::new(
+            [&documents[0], &documents[1]],
             centre,
+            output_rate.unwrap_or(48_000),
+        )?;
+        let stamps = [
+            source_stamps(&media[0], &documents[0], cancel)?,
+            source_stamps(&media[1], &documents[1], cancel)?,
+        ];
+        if output_rate.is_none() && stamps.iter().any(Option::is_none) {
+            return Err(MediaError::Backend(
+                "Cannot verify all A/B sources for reuse".into(),
+            ));
+        }
+        let mut render = |i: usize| {
+            Version::render(
+                &media[i],
+                &documents[i],
+                &window,
+                cancel,
+                &mut progress,
+                None,
+            )
+        };
+        let versions = [render(0)?, render(1)?];
+        Ok(Self {
+            media,
+            documents,
+            stamps,
+            versions,
+            window,
+        })
+    }
+
+    /// Recheck unchanged document identities, read permissions and local files
+    /// on a worker before handing a cached loop to a new transport.
+    /// # Errors
+    /// Returns an error if a source is inaccessible or its grant has expired.
+    pub fn is_current(&self, cancel: &AgentCancel) -> Result<bool, MediaError> {
+        if cancel.is_cancelled() {
+            return Err(MediaError::Cancelled);
+        }
+        for i in 0..2 {
+            let doc = &self.documents[i];
+            if !self.media[i]
+                .document
+                .read()
+                .is_ok_and(|d| Arc::ptr_eq(&d, doc))
+                || source_stamps(&self.media[i], doc, cancel)? != self.stamps[i]
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Attach a new audio output on a worker thread.
+    /// # Errors
+    /// Refuses stale sources, cancellation or device failure.
+    pub fn play(self, cancel: &AgentCancel) -> Result<ComparisonPlayer, MediaError> {
+        let device = DeviceOutput::current()?;
+        self.connect(cancel, device.config.sample_rate, |output| {
+            device.start(output)
+        })
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    /// Attach the deterministic callback driver.
+    /// # Errors
+    /// Refuses the same stale or cancelled inputs as device playback.
+    pub fn play_stepped(self, cancel: &AgentCancel) -> Result<ComparisonPlayer, MediaError> {
+        self.connect(cancel, 48_000, |output| {
+            Ok(Driver::Stepped(Box::new(output)))
+        })
+    }
+
+    fn connect(
+        mut self,
+        cancel: &AgentCancel,
+        rate: u32,
+        connect: impl FnOnce(Output) -> Result<Driver, MediaError>,
+    ) -> Result<ComparisonPlayer, MediaError> {
+        if !self.is_current(cancel)? {
+            return Err(MediaError::Backend(
+                "A/B sources changed. Retry to refresh both cuts.".into(),
+            ));
+        }
+        if rate != self.window.rate {
+            // Re-mix at the device rate without decoding the pictures again.
+            let centre = self.window.range.start.0
+                + (self.window.range.end.0 - self.window.range.start.0) / 2;
+            self.window = Window::new(
+                [&self.documents[0], &self.documents[1]],
+                TimeCode(centre),
+                rate,
+            )?;
+            for (i, version) in self.versions.iter_mut().enumerate() {
+                let pictures = std::mem::take(&mut version.pictures);
+                *version = Version::render(
+                    &self.media[i],
+                    &self.documents[i],
+                    &self.window,
+                    cancel,
+                    &mut || {},
+                    Some(pictures),
+                )?;
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(MediaError::Cancelled);
+        }
+        let (transport, output) = Transport::pair(&self.versions);
+        Ok(ComparisonPlayer {
+            driver: connect(output)?,
+            transport,
+            prepared: self,
+        })
+    }
+}
+
+/// A temporary A/B monitor. Its callback owns no document, decoder or UI lock.
+pub struct ComparisonPlayer {
+    #[cfg_attr(
+        not(any(test, feature = "test-util")),
+        allow(dead_code, reason = "retains the output stream until review closes")
+    )]
+    driver: Driver,
+    transport: Transport,
+    prepared: PreparedComparison,
+}
+
+impl ComparisonPlayer {
+    /// Prepare a four-second loop around a programme position, off the UI thread.
+    /// # Errors
+    /// Refuses incompatible clocks, unavailable media, cancellation or device failure.
+    pub fn open(
+        versions: [Arc<SessionMedia>; 2],
+        centre: TimeCode,
+        cancel: &AgentCancel,
+        progress: impl FnMut(),
+    ) -> Result<Self, MediaError> {
+        let device = DeviceOutput::current()?;
+        let rate = device.config.sample_rate;
+        PreparedComparison::render(versions, centre, cancel, progress, Some(rate))?.connect(
             cancel,
-            progress,
-            config.sample_rate,
-            |output| {
-                let stream = match supported.sample_format() {
-                    cpal::SampleFormat::F32 => output.stream::<f32>(&device, config),
-                    cpal::SampleFormat::I16 => output.stream::<i16>(&device, config),
-                    cpal::SampleFormat::U16 => output.stream::<u16>(&device, config),
-                    other => Err(MediaError::Backend(format!(
-                        "Unsupported A/B audio format {other:?}"
-                    ))),
-                }?;
-                stream.play().map_err(backend)?;
-                Ok(Driver::Device { _stream: stream })
-            },
+            rate,
+            |output| device.start(output),
         )
     }
 
@@ -450,9 +664,19 @@ impl ComparisonPlayer {
         cancel: &AgentCancel,
         progress: impl FnMut(),
     ) -> Result<Self, MediaError> {
-        Self::build(versions, centre, cancel, progress, 48_000, |output| {
-            Ok(Driver::Stepped(Box::new(output)))
-        })
+        PreparedComparison::render(versions, centre, cancel, progress, Some(48_000))?
+            .play_stepped(cancel)
+    }
+
+    /// Release the audio stream and playhead. Only keep a decoded window
+    /// when every local source can be checked on the next open.
+    #[must_use]
+    pub fn into_prepared(self) -> Option<PreparedComparison> {
+        self.prepared
+            .stamps
+            .iter()
+            .all(Option::is_some)
+            .then_some(self.prepared)
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -463,42 +687,12 @@ impl ComparisonPlayer {
             let now = Instant::now();
             // The stepped device has already played the entire block.
             // A later UI poll must not rewind to its first sample.
-            let elapsed = Duration::from_secs(1 + frames as u64 / u64::from(self.window.rate));
+            let elapsed =
+                Duration::from_secs(1 + frames as u64 / u64::from(self.prepared.window.rate));
             output.fill(&mut samples, 2, now.checked_sub(elapsed).unwrap_or(now));
-            self.transport.update(&self.window, now);
+            self.transport.update(&self.prepared.window, now);
         }
         samples
-    }
-
-    fn build(
-        versions: [Arc<SessionMedia>; 2],
-        centre: TimeCode,
-        cancel: &AgentCancel,
-        mut progress: impl FnMut(),
-        rate: u32,
-        connect: impl FnOnce(Output) -> Result<Driver, MediaError>,
-    ) -> Result<Self, MediaError> {
-        let [ma, mb] = versions;
-        let document = |media: &SessionMedia| {
-            media
-                .document
-                .read()
-                .map(|doc| Arc::clone(&doc))
-                .map_err(|_| MediaError::Backend("A/B document unavailable".into()))
-        };
-        let (a, b) = (document(&ma)?, document(&mb)?);
-        let window = Window::new([&a, &b], centre, rate)?;
-        let versions = [
-            Version::render(&ma, &a, &window, cancel, &mut progress)?,
-            Version::render(&mb, &b, &window, cancel, &mut progress)?,
-        ];
-        let (transport, output) = Transport::pair(&versions);
-        Ok(Self {
-            driver: connect(output)?,
-            transport,
-            versions,
-            window,
-        })
     }
 
     /// Follow the block scheduled at the speakers, including output latency.
@@ -508,15 +702,20 @@ impl ComparisonPlayer {
         if self.transport.control.failed.load(Ordering::Acquire) {
             return Err(MediaError::Backend("A/B output stopped".into()));
         }
-        for grant in self.versions.iter().filter_map(|v| v.grant.as_ref()) {
+        for grant in self
+            .prepared
+            .versions
+            .iter()
+            .filter_map(|v| v.grant.as_ref())
+        {
             grant.check()?;
         }
-        self.transport.update(&self.window, Instant::now());
+        self.transport.update(&self.prepared.window, Instant::now());
         Ok(())
     }
     #[must_use]
     pub fn range(&self) -> Range<TimeCode> {
-        self.window.range.clone()
+        self.prepared.window.range.clone()
     }
     #[must_use]
     pub fn playing(&self) -> bool {
@@ -544,8 +743,9 @@ impl ComparisonPlayer {
     #[must_use]
     pub fn position(&self) -> TimeCode {
         TimeCode(
-            self.window.range.start.0
-                + i64::try_from(self.window.frame(self.transport.sample)).unwrap_or_default(),
+            self.prepared.window.range.start.0
+                + i64::try_from(self.prepared.window.frame(self.transport.sample))
+                    .unwrap_or_default(),
         )
     }
     /// Scrubbing pauses on the exact first sample of the selected frame.
@@ -553,20 +753,22 @@ impl ComparisonPlayer {
         if self.playing() {
             self.toggle();
         }
-        let frame =
-            at.0.clamp(self.window.range.start.0, self.window.range.end.0 - 1);
-        let index = usize::try_from(frame - self.window.range.start.0).unwrap_or_default();
-        self.transport.sample = self.window.edges[index];
+        let frame = at.0.clamp(
+            self.prepared.window.range.start.0,
+            self.prepared.window.range.end.0 - 1,
+        );
+        let index = usize::try_from(frame - self.prepared.window.range.start.0).unwrap_or_default();
+        self.transport.sample = self.prepared.window.edges[index];
     }
     #[must_use]
     pub fn picture(&self) -> Option<&FrameTexture> {
-        self.versions[self.side().index()]
+        self.prepared.versions[self.side().index()]
             .pictures
-            .get(self.window.frame(self.transport.sample))
+            .get(self.prepared.window.frame(self.transport.sample))
     }
     #[must_use]
     pub fn peaks(&self, side: ComparisonSide) -> &[f32] {
-        &self.versions[side.index()].peaks
+        &self.prepared.versions[side.index()].peaks
     }
 }
 
@@ -708,15 +910,20 @@ mod tests {
         b.tracks[0].clips[0].source_range.start = TimeCode(6);
         b.duration = TimeCode(18);
         let b = Arc::new(b);
-        let window = Window::new([&a, &b], TimeCode(12), 48_000).unwrap();
+        let origin = MediaSourceOrigin::new_project();
+        let sessions = [a, b].map(|doc| {
+            media
+                .engine()
+                .legacy_media(origin.legacy_media().unwrap(), doc)
+        });
         let cancel = AgentCancel::default();
         let mut count = 0;
-        let mut render = |doc| Version::render(&media, doc, &window, &cancel, &mut || count += 1);
-        let first = render(&a).unwrap();
-        let second = render(&b).unwrap();
+        let pair =
+            PreparedComparison::prepare(sessions, TimeCode(12), &cancel, || count += 1).unwrap();
+        let [first, second] = &pair.versions;
         assert_eq!(first.pictures.len(), 24);
         assert_eq!(second.pictures.len(), 18);
-        for (v, expected) in [(&first, 12), (&second, 6)] {
+        for (v, expected) in [(first, 12), (second, 6)] {
             assert_eq!(
                 v.pictures.iter().position(|p| p.rgba[0] > 200),
                 Some(expected)
@@ -725,8 +932,39 @@ mod tests {
             assert_eq!(v.samples.len(), 96_000);
         }
         assert!(second.samples[72_000..].iter().all(|&s| s == 0.0));
-        cancel.cancel();
-        assert!(matches!(render(&a), Err(MediaError::Cancelled)));
         assert_eq!(count, 42);
+        let pixels = Arc::clone(&first.pictures[0].rgba);
+        let mut player = pair
+            .connect(&cancel, 44_100, |out| Ok(Driver::Stepped(Box::new(out))))
+            .unwrap();
+        assert!(Arc::ptr_eq(&pixels, &player.picture().unwrap().rgba));
+        assert_eq!(player.prepared.versions[0].samples.len(), 88_200);
+        assert_eq!(
+            player
+                .peaks(ComparisonSide::B)
+                .iter()
+                .position(|&v| v > 0.03),
+            Some(6)
+        );
+        player.set_side(ComparisonSide::B);
+        player.seek(TimeCode(15));
+        let pair = player.into_prepared().unwrap();
+        let player = pair.play_stepped(&cancel).unwrap();
+        assert_eq!(player.position(), TimeCode::ZERO);
+        assert_eq!(player.side(), ComparisonSide::A);
+        assert!(!player.playing());
+        assert!(Arc::ptr_eq(&pixels, &player.picture().unwrap().rgba));
+        let pair = player.into_prepared().unwrap();
+        let stop = AgentCancel::default();
+        stop.cancel();
+        assert!(matches!(pair.is_current(&stop), Err(MediaError::Cancelled)));
+        // Atomic replacement preserves the path, contents and size.
+        let replacement = file.path().with_extension("new");
+        std::fs::copy(file.path(), &replacement).unwrap();
+        std::fs::rename(replacement, file.path()).unwrap();
+        assert!(!pair.is_current(&cancel).unwrap());
+        origin.revoke_legacy_media();
+        assert!(pair.is_current(&cancel).is_err());
+        assert!(pair.play_stepped(&cancel).is_err());
     }
 }

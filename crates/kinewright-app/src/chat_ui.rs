@@ -2114,10 +2114,7 @@ impl KinewrightApp {
                         });
                 }
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(
-                        !running && !comparison.operations.is_empty(),
-                        egui::Button::new("Play A/B"),
-                    ).on_hover_text("Loop the live edit and this branch around the main playhead before merging").clicked() {
+                    if self.branch_play_button(ui, thread_index, &comparison, !running && !comparison.operations.is_empty()) {
                         action = Some(BranchReviewAction::Compare);
                     }
                     if ui

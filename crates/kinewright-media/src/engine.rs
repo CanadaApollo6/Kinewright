@@ -438,7 +438,7 @@ impl Control {
 }
 
 mod comparison;
-pub use comparison::{ComparisonPlayer, ComparisonSide};
+pub use comparison::{ComparisonPlayer, ComparisonSide, PreparedComparison};
 
 /// Media ports bound to one originating session's authority.
 ///

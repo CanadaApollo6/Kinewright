@@ -658,7 +658,7 @@ impl KinewrightApp {
             self.focused_mut().position = position;
         }
     }
-    fn studio_version_label(selection: Option<&Arc<FrozenContext>>) -> String {
+    pub(crate) fn studio_version_label(selection: Option<&Arc<FrozenContext>>) -> String {
         match selection {
             Some(context) if context.snapshot.descriptor.number > 0 => {
                 kinewright_project::studio_records::version_label(
@@ -2091,18 +2091,10 @@ impl KinewrightApp {
             None
         };
         if let Some((a_ctx, b_ctx)) = pair {
-            if ui
-                .button("Play A/B")
-                .on_hover_text("Loop both versions around the frame kept for B")
-                .clicked()
-                && let [Some(a), Some(b)] = &self.focused().studio.stills
-            {
+            if let [Some(a), Some(b)] = &self.focused().studio.stills {
                 let at = b.cell.at;
                 let owners = [Arc::clone(&a.owner), Arc::clone(&b.owner)];
-                let labels = owners
-                    .each_ref()
-                    .map(|owner| Self::studio_version_label(Some(owner)));
-                self.compare_versions(ui.ctx(), [&a_ctx, &b_ctx], owners, labels, at);
+                self.compare_versions(ui, [Arc::clone(&a_ctx), Arc::clone(&b_ctx)], owners, at);
             }
             self.studio_compare_diff(ui, &a_ctx, &b_ctx);
         }

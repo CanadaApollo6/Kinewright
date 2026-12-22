@@ -140,6 +140,17 @@ the second version, pause near the change and choose **Keep B still**. Open
 **Compare A/B → Play A/B**. The stills keep their individual capture times.
 Playback uses the frame kept for B as the centre for both cuts.
 
+With the review panel open, pause for a moment. **Preparing A/B…** means
+Kinewright is building the loop in memory. You can choose **Play A/B** right
+away to continue that work or wait for **A/B ready**. The audio device opens
+only when you press Play.
+
+Press **Esc** and reopen the same comparison to reuse the loop. Kinewright
+keeps one pair while the panel is open. Moving the branch review playhead,
+editing either cut or replacing a kept version changes the comparison.
+Playback checks local source files and Studio read permissions again before
+using the saved pictures and sound.
+
 | Control | Result |
 | --- | --- |
 | **A** or **B** | Switch picture and sound without restarting the loop. When paused, compare the exact same frame. |

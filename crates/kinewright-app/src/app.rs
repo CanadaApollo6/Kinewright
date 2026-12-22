@@ -481,6 +481,7 @@ pub(crate) struct KinewrightApp {
     pub(crate) cache_inventory_generation: u64,
     pub(crate) branch_review_generation: u64,
     pub(crate) comparison: Option<crate::comparison::Review>,
+    pub(crate) comparison_cache: crate::comparison::Cache,
     pub(crate) media_cache_clear_pending: Option<kinewright_core::MediaCacheFamily>,
     pub(crate) media_cache_clear_result: Option<kinewright_core::MediaCacheClearResult>,
     pub(crate) texture: Option<egui::TextureHandle>,
@@ -761,6 +762,7 @@ impl KinewrightApp {
             cache_inventory_generation: 0,
             branch_review_generation: 0,
             comparison: None,
+            comparison_cache: crate::comparison::Cache::default(),
             media_cache_clear_pending: None,
             media_cache_clear_result: None,
             texture: None,
@@ -2580,6 +2582,7 @@ impl KinewrightApp {
 
     fn join_native_owners(&mut self) {
         self.comparison = None;
+        self.comparison_cache.clear();
         // Also covers owner destruction without the GUI's ordinary Quit callback.
         self.finish_recording_on_exit();
         for project in &mut self.projects {
@@ -4581,6 +4584,7 @@ impl eframe::App for KinewrightApp {
             self.app_top_bar(ui);
             self.panel_layout(ui);
         }
+        self.comparison_cache.finish_frame();
         self.show_export_dialog(ui.ctx());
         self.show_record_dialog(ui.ctx());
         self.show_settings_dialog(ui.ctx());
@@ -7350,6 +7354,7 @@ pub(crate) mod in1_tests {
             cache_inventory_generation: 0,
             branch_review_generation: 0,
             comparison: None,
+            comparison_cache: crate::comparison::Cache::default(),
             media_cache_clear_pending: None,
             media_cache_clear_result: None,
             texture: None,
@@ -12672,6 +12677,7 @@ mod in2b_tests {
             cache_inventory_generation: 0,
             branch_review_generation: 0,
             comparison: None,
+            comparison_cache: crate::comparison::Cache::default(),
             media_cache_clear_pending: None,
             media_cache_clear_result: None,
             texture: None,

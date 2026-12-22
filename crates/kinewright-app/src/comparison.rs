@@ -12,24 +12,56 @@ use eframe::egui::{self, Key, RichText};
 use kinewright_agent::BranchComparison;
 use kinewright_core::{AgentCancel, CompositeId, Document, Rational, TimeCode, TimelineRevision};
 use kinewright_media::{
-    ComparisonPlayer, ComparisonSide as Side, SessionMedia, owned_io::LifetimeGuard,
+    ComparisonPlayer, ComparisonSide as Side, PreparedComparison, SessionMedia,
+    owned_io::{LifetimeGuard, PlaybackInputs},
 };
 use kinewright_project::studio_store::FrozenContext;
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-struct Origin {
+// Equality here is the retained allocation, even for two documents with
+// identical revisions or two presentations of the same snapshot key.
+struct Identity<T>(Arc<T>);
+impl<T> PartialEq for Identity<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[derive(PartialEq)]
+enum Cuts {
+    Branch {
+        thread: u64,
+        revision: TimelineRevision,
+        live: Identity<Document>,
+        candidate: Identity<Document>,
+        grant: Option<kinewright_core::LegacyMediaGrant>,
+        manual: Option<Identity<PlaybackInputs>>,
+    },
+    Studio {
+        contexts: [Identity<PresentationContext>; 2],
+        owners: [Identity<FrozenContext>; 2],
+    },
+}
+
+#[derive(PartialEq)]
+struct LoopKey {
     project: u64,
     revision: TimelineRevision,
     timeline: CompositeId,
+    centre: TimeCode,
+    cuts: Cuts,
+}
+
+struct Origin {
+    key: Arc<LoopKey>,
     epoch: u64,
     position: TimeCode,
-    branch: Option<(u64, Arc<Document>)>,
 }
 
 impl Origin {
@@ -37,23 +69,82 @@ impl Origin {
         app.projects
             .get(app.focused_project)
             .is_some_and(|project| {
-                self.project == project.id
-                    && project.revision == self.revision
-                    && project.open_timeline() == self.timeline
+                self.key.project == project.id
+                    && project.revision == self.key.revision
+                    && project.open_timeline() == self.key.timeline
                     && app.playback.stamp().epoch == self.epoch
             })
     }
-    // Check once when accepting a render. A branch query can copy the
-    // operation list and must not sit in the video repaint loop.
+    // Query the branch once when accepting a render, outside the repaint loop.
     fn matches_branch(&self, app: &KinewrightApp) -> bool {
-        self.branch.as_ref().is_none_or(|(id, doc)| {
-            app.focused()
-                .threads
-                .iter()
-                .find(|t| t.id == *id && !t.running)
-                .and_then(|t| t.branch.compare().ok())
-                .is_some_and(|c| Arc::ptr_eq(&c.document, doc))
-        })
+        let Cuts::Branch {
+            thread,
+            candidate,
+            revision,
+            ..
+        } = &self.key.cuts
+        else {
+            return true;
+        };
+        app.focused()
+            .threads
+            .iter()
+            .find(|t| t.id == *thread && !t.running)
+            .and_then(|t| t.branch.compare().ok())
+            .is_some_and(|c| {
+                c.branch_revision == *revision && Arc::ptr_eq(&c.document, &candidate.0)
+            })
+    }
+}
+
+struct Prepared {
+    pair: PreparedComparison,
+    charges: Vec<LifetimeGuard>,
+}
+
+enum Phase {
+    Waiting(Instant),
+    Rendering(Receiver<Prepared>),
+    Ready(Box<Prepared>),
+    Miss,
+}
+
+struct Slot {
+    key: Arc<LoopKey>,
+    phase: Phase,
+    cancel: AgentCancel,
+    progress: Arc<AtomicUsize>,
+}
+
+#[derive(Default)]
+pub(crate) struct Cache {
+    slot: Option<Slot>,
+    offered: bool,
+    // A cancelled worker may still be finishing its current frame. Only
+    // workers wait here, so replacement never competes for the same decoder
+    // budget or reports its predecessor as a busy review.
+    render: Arc<Mutex<()>>,
+}
+
+impl Cache {
+    pub(crate) fn clear(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            slot.cancel.cancel();
+        }
+    }
+
+    pub(crate) fn finish_frame(&mut self) {
+        if !std::mem::take(&mut self.offered) {
+            self.clear();
+        }
+    }
+
+    fn take(&mut self, key: &LoopKey) -> Option<Slot> {
+        if self.slot.as_ref().is_some_and(|s| *s.key != *key) {
+            self.clear();
+        }
+        self.offered = false;
+        self.slot.take()
     }
 }
 
@@ -69,7 +160,7 @@ struct Monitor {
     player: ComparisonPlayer,
     centre: i64,
     texture: Option<(Side, TimeCode, egui::TextureHandle)>,
-    _charges: Vec<LifetimeGuard>,
+    charges: Vec<LifetimeGuard>,
 }
 
 enum State {
@@ -80,7 +171,7 @@ enum State {
 
 pub(crate) struct Review {
     origin: Origin,
-    sources: Sources,
+    sources: Arc<Sources>,
     state: State,
     progress: Arc<AtomicUsize>,
     cancel: AgentCancel,
@@ -94,75 +185,278 @@ impl Drop for Review {
     }
 }
 
+impl Sources {
+    fn reserve(&self) -> Result<Vec<LifetimeGuard>, String> {
+        // Account for 48 MiB of pictures plus PCM and display textures.
+        self.owners
+            .iter()
+            .flatten()
+            .map(|owner| owner.reserve_frame(64 << 20).map_err(|e| e.to_string()))
+            .collect()
+    }
+
+    fn prepare(
+        &self,
+        centre: TimeCode,
+        cancel: &AgentCancel,
+        progress: &AtomicUsize,
+    ) -> Result<Prepared, String> {
+        let charges = self.reserve()?;
+        let pair = PreparedComparison::prepare(self.media.clone(), centre, cancel, || {
+            progress.fetch_add(1, Ordering::Relaxed);
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(Prepared { pair, charges })
+    }
+
+    fn play(
+        &self,
+        centre: TimeCode,
+        cancel: &AgentCancel,
+        progress: &AtomicUsize,
+        cached: Option<Prepared>,
+    ) -> Result<Monitor, String> {
+        #[cfg(not(test))]
+        let (play, open) = (PreparedComparison::play, ComparisonPlayer::open);
+        #[cfg(test)]
+        let (play, open) = (
+            PreparedComparison::play_stepped,
+            ComparisonPlayer::open_stepped,
+        );
+
+        let (player, charges) = match cached {
+            Some(Prepared { pair, charges })
+                if pair.is_current(cancel).map_err(|e| e.to_string())? =>
+            {
+                (play(pair, cancel).map_err(|e| e.to_string())?, charges)
+            }
+            stale => {
+                drop(stale);
+                let charges = self.reserve()?;
+                progress.store(0, Ordering::Relaxed);
+                let player = open(self.media.clone(), centre, cancel, || {
+                    progress.fetch_add(1, Ordering::Relaxed);
+                })
+                .map_err(|e| e.to_string())?;
+                (player, charges)
+            }
+        };
+        let range = player.range();
+        Ok(Monitor {
+            centre: range.start.0 + (range.end.0 - range.start.0) / 2,
+            player,
+            texture: None,
+            charges,
+        })
+    }
+}
+
 impl KinewrightApp {
+    fn loop_key(&self, centre: TimeCode, cuts: Cuts) -> LoopKey {
+        LoopKey {
+            project: self.focused().id,
+            revision: self.focused().revision,
+            timeline: self.focused().open_timeline(),
+            centre,
+            cuts,
+        }
+    }
+
+    fn branch_key(&self, thread: usize, branch: &BranchComparison) -> LoopKey {
+        let p = self.focused();
+        self.loop_key(
+            p.main_position(),
+            Cuts::Branch {
+                thread: p.threads[thread].id,
+                revision: branch.branch_revision,
+                live: Identity(Arc::clone(&p.document)),
+                candidate: Identity(Arc::clone(&branch.document)),
+                grant: p.legacy_media(),
+                manual: p.studio.manual_inputs.clone().map(Identity),
+            },
+        )
+    }
+
+    fn loop_sources(&self, key: &LoopKey) -> Option<Sources> {
+        match &key.cuts {
+            Cuts::Branch {
+                revision,
+                live,
+                candidate,
+                grant,
+                manual,
+                ..
+            } => {
+                let media = |doc: &Identity<Document>| {
+                    self.focused()
+                        .media_backend
+                        .scoped(
+                            Arc::clone(&doc.0),
+                            grant.clone(),
+                            manual.as_ref().map(|inputs| Arc::clone(&inputs.0)),
+                        )
+                        .dialogue
+                };
+                Some(Sources {
+                    media: [media(live)?, media(candidate)?],
+                    labels: [
+                        format!("Live edit · r{}", key.revision),
+                        format!("Agent branch · r{revision}"),
+                    ],
+                    owners: None,
+                    fps: live.0.fps,
+                    duration: live.0.duration.max(candidate.0.duration),
+                })
+            }
+            Cuts::Studio { contexts, owners } => {
+                let [a, b] = contexts.each_ref().map(|c| c.0.inputs.document());
+                Some(Sources {
+                    media: contexts
+                        .each_ref()
+                        .map(|c| self.lut_publisher.certified_media(Arc::clone(&c.0.inputs))),
+                    labels: owners
+                        .each_ref()
+                        .map(|o| Self::studio_version_label(Some(&o.0))),
+                    owners: Some(owners.each_ref().map(|o| Arc::clone(&o.0))),
+                    fps: a.fps,
+                    duration: a.duration.max(b.duration),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn branch_play_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        thread: usize,
+        branch: &BranchComparison,
+        enabled: bool,
+    ) -> bool {
+        let response = ui
+            .add_enabled(enabled, egui::Button::new("Play A/B"))
+            .on_hover_text(
+                "Loop the live edit and this branch around the main playhead before merging",
+            );
+        if enabled && !response.clicked() {
+            self.offer_loop(ui, self.branch_key(thread, branch));
+        }
+        response.clicked()
+    }
+
     pub(crate) fn compare_branch(
         &mut self,
         ctx: &egui::Context,
         thread: usize,
         branch: &BranchComparison,
     ) {
-        let p = self.focused();
-        let Some(media) = p.media().dialogue else {
-            return;
-        };
-        let Some(candidate) = p
-            .media_backend
-            .scoped(
-                Arc::clone(&branch.document),
-                p.legacy_media(),
-                p.studio.manual_inputs.clone(),
-            )
-            .dialogue
-        else {
-            return;
-        };
-        self.start_comparison(
-            ctx,
-            Sources {
-                media: [media, candidate],
-                labels: [
-                    format!("Live edit · r{}", p.revision),
-                    format!("Agent branch · r{}", branch.branch_revision),
-                ],
-                owners: None,
-                fps: p.document.fps,
-                duration: p.document.duration.max(branch.document.duration),
-            },
-            p.main_position(),
-            Some((p.threads[thread].id, Arc::clone(&branch.document))),
-        );
+        self.start_comparison(ctx, self.branch_key(thread, branch));
     }
 
     pub(crate) fn compare_versions(
         &mut self,
-        ctx: &egui::Context,
-        contexts: [&PresentationContext; 2],
+        ui: &mut egui::Ui,
+        contexts: [Arc<PresentationContext>; 2],
         owners: [Arc<FrozenContext>; 2],
-        labels: [String; 2],
         at: TimeCode,
     ) {
-        let [a, b] = contexts.map(|c| c.inputs.document());
-        self.start_comparison(
-            ctx,
-            Sources {
-                media: contexts.map(|c| self.lut_publisher.certified_media(Arc::clone(&c.inputs))),
-                labels,
-                owners: Some(owners),
-                fps: a.fps,
-                duration: a.duration.max(b.duration),
-            },
+        let key = self.loop_key(
             at,
-            None,
+            Cuts::Studio {
+                contexts: contexts.map(Identity),
+                owners: owners.map(Identity),
+            },
         );
+        if ui
+            .button("Play A/B")
+            .on_hover_text("Loop both versions around the frame kept for B")
+            .clicked()
+        {
+            self.start_comparison(ui.ctx(), key);
+        } else {
+            self.offer_loop(ui, key);
+        }
     }
 
-    fn start_comparison(
-        &mut self,
-        ctx: &egui::Context,
-        sources: Sources,
-        centre: TimeCode,
-        branch: Option<(u64, Arc<Document>)>,
-    ) {
+    fn offer_loop(&mut self, ui: &mut egui::Ui, key: LoopKey) {
+        if self.comparison.is_some()
+            || self.playing
+            || self.resume_after_scrub
+            || self.pending_resume.is_some()
+            || self.export_job.is_some()
+            || self.focused().threads.iter().any(|thread| thread.running)
+            || !matches!(self.recording, crate::recording::Recorder::Idle)
+        {
+            self.comparison_cache.clear();
+            return;
+        }
+        let mut slot = self.comparison_cache.take(&key).unwrap_or_else(|| Slot {
+            key: Arc::new(key),
+            // Wait for the playhead to settle before starting expensive work.
+            phase: Phase::Waiting(Instant::now() + Duration::from_millis(300)),
+            cancel: AgentCancel::default(),
+            progress: Arc::default(),
+        });
+        if let Phase::Waiting(until) = slot.phase {
+            let delay = until.saturating_duration_since(Instant::now());
+            if delay.is_zero() {
+                // A cancelled render can take another frame to yield. Avoid
+                // queueing a worker for every stop during repeated scrubbing.
+                if self.comparison_cache.render.try_lock().is_ok() {
+                    slot.phase = self.preload_loop(ui.ctx(), &slot);
+                } else {
+                    ui.ctx().request_repaint_after(Duration::from_millis(50));
+                }
+            } else {
+                ui.ctx().request_repaint_after(delay);
+            }
+        }
+        if let Phase::Rendering(rx) = &slot.phase {
+            match rx.try_recv() {
+                Ok(ready) => slot.phase = Phase::Ready(Box::new(ready)),
+                Err(TryRecvError::Disconnected) => slot.phase = Phase::Miss,
+                Err(TryRecvError::Empty) => {
+                    ui.small("Preparing A/B…");
+                }
+            }
+        }
+        if matches!(slot.phase, Phase::Ready(_)) {
+            ui.colored_label(color::ACCENT, "A/B ready");
+        }
+        self.comparison_cache.offered = true;
+        self.comparison_cache.slot = Some(slot);
+    }
+
+    fn preload_loop(&mut self, ctx: &egui::Context, slot: &Slot) -> Phase {
+        let Some(sources) = self.loop_sources(&slot.key) else {
+            return Phase::Miss;
+        };
+        let centre = slot.key.centre;
+        let progress = Arc::clone(&slot.progress);
+        let cancel = slot.cancel.clone();
+        let render = Arc::clone(&self.comparison_cache.render);
+        let ctx = ctx.clone();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if self
+            .spawn_media_worker("kinewright-ab-preload", move || {
+                let _guard = render
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !cancel.is_cancelled()
+                    && let Ok(pair) = cancel.scope(|| sources.prepare(centre, &cancel, &progress))
+                {
+                    let _ = tx.send(pair);
+                }
+                drop(tx);
+                ctx.request_repaint();
+            })
+            .is_err()
+        {
+            return Phase::Miss;
+        }
+        Phase::Rendering(rx)
+    }
+
+    fn start_comparison(&mut self, ctx: &egui::Context, key: LoopKey) {
         if self.comparison.is_some() {
             return;
         }
@@ -170,6 +464,21 @@ impl KinewrightApp {
             self.status = "Finish recording before starting A/B playback.".into();
             return;
         }
+        let Some(sources) = self.loop_sources(&key) else {
+            return;
+        };
+        let centre = key.centre;
+        let Slot {
+            key,
+            phase,
+            cancel,
+            progress,
+        } = self.comparison_cache.take(&key).unwrap_or_else(|| Slot {
+            key: Arc::new(key),
+            phase: Phase::Miss,
+            cancel: AgentCancel::default(),
+            progress: Arc::default(),
+        });
         let position = self.program_position();
         self.pending_resume = None;
         self.resume_after_scrub = false;
@@ -177,32 +486,44 @@ impl KinewrightApp {
         self.playing = false;
         self.branch_review_generation += 1;
         let origin = Origin {
-            project: self.focused().id,
+            key,
             position,
-            revision: self.focused().revision,
-            timeline: self.focused().open_timeline(),
             epoch: self.playback.stamp().epoch,
-            branch,
         };
         let mut review = Review {
             origin,
-            sources,
+            sources: Arc::new(sources),
             centre,
             side: Side::A,
-            progress: Arc::default(),
-            cancel: AgentCancel::default(),
+            progress,
+            cancel,
             state: State::Failed(String::new()),
         };
-        review.load(self, ctx, centre);
+        review.load(self, ctx, centre, phase);
         self.comparison = Some(review);
         ctx.request_repaint();
     }
 
     pub(crate) fn close_comparison(&mut self) {
-        if let Some(review) = self.comparison.take()
+        if let Some(mut review) = self.comparison.take()
             && review.origin.current(self)
         {
             let position = review.origin.position;
+            if review.centre == review.origin.key.centre
+                && let State::Ready(monitor) =
+                    std::mem::replace(&mut review.state, State::Failed(String::new()))
+                && let Some(pair) = monitor.player.into_prepared()
+            {
+                self.comparison_cache.slot = Some(Slot {
+                    key: Arc::clone(&review.origin.key),
+                    phase: Phase::Ready(Box::new(Prepared {
+                        pair,
+                        charges: monitor.charges,
+                    })),
+                    cancel: AgentCancel::default(),
+                    progress: Arc::default(),
+                });
+            }
             drop(review);
             self.seek_to(position);
         }
@@ -228,39 +549,34 @@ impl KinewrightApp {
 }
 
 impl Review {
-    fn load(&mut self, app: &mut KinewrightApp, ctx: &egui::Context, centre: TimeCode) {
+    fn load(
+        &mut self,
+        app: &mut KinewrightApp,
+        ctx: &egui::Context,
+        centre: TimeCode,
+        phase: Phase,
+    ) {
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.state = State::Loading(rx);
         self.centre = centre;
-        self.progress.store(0, Ordering::Relaxed);
         let progress = Arc::clone(&self.progress);
-        let media = self.sources.media.clone();
-        let owners = self.sources.owners.clone();
+        let sources = Arc::clone(&self.sources);
+        let gate = Arc::clone(&app.comparison_cache.render);
         let cancel = self.cancel.clone();
         let ctx = ctx.clone();
         if let Err(e) = app.spawn_media_worker("kinewright-ab-review", move || {
             let render = || {
-                let mut charges = Vec::new();
-                // Reserve both decoded windows before playback. Each side has
-                // 48 MiB of pictures plus stereo PCM and monitor textures.
-                for owner in owners.iter().flatten() {
-                    charges.push(owner.reserve_frame(64 << 20).map_err(|e| e.to_string())?);
-                }
-                #[cfg(not(test))]
-                let open = ComparisonPlayer::open;
-                #[cfg(test)]
-                let open = ComparisonPlayer::open_stepped;
-                let player = open(media, centre, &cancel, || {
-                    progress.fetch_add(1, Ordering::Relaxed);
-                })
-                .map_err(|e| e.to_string())?;
-                let range = player.range();
-                Ok(Monitor {
-                    centre: range.start.0 + (range.end.0 - range.start.0) / 2,
-                    player,
-                    texture: None,
-                    _charges: charges,
-                })
+                // Promote the existing job. Never wait on the UI thread or
+                // hold the render lock while waiting for its producer.
+                let cached = match phase {
+                    Phase::Ready(pair) => Some(*pair),
+                    Phase::Rendering(rx) => rx.recv().ok(),
+                    _ => None,
+                };
+                let _guard = gate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                sources.play(centre, &cancel, &progress, cached)
             };
             let _ = tx.send(cancel.scope(render));
             ctx.request_repaint();
@@ -357,7 +673,7 @@ impl Review {
                 }
             });
         if !close && let Some(at) = reload {
-            self.load(app, ui.ctx(), at);
+            self.load(app, ui.ctx(), at, Phase::Miss);
         }
         close
     }
@@ -628,26 +944,75 @@ mod tests {
     use super::*;
     use crate::app::in1_tests::{in1_harness, in1_shutdown};
     use kinewright_core::{Analysis, Command, Operation, Playback};
-    use std::time::Instant;
+
+    fn panel_frame(
+        app: &mut KinewrightApp,
+        ctx: &egui::Context,
+        draw: fn(&mut KinewrightApp, &mut egui::Ui),
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(820.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| draw(app, ui),
+        );
+        app.comparison_cache.finish_frame();
+        output
+    }
+
+    fn branch_panel(app: &mut KinewrightApp, ui: &mut egui::Ui) {
+        app.branch_review_panel(ui, 0, 0);
+    }
+
+    fn start_preload(
+        app: &mut KinewrightApp,
+        ctx: &egui::Context,
+        draw: fn(&mut KinewrightApp, &mut egui::Ui),
+    ) {
+        panel_frame(app, ctx, draw, vec![]);
+        let slot = app.comparison_cache.slot.as_mut().unwrap();
+        assert!(matches!(slot.phase, Phase::Waiting(_)));
+        slot.phase = Phase::Waiting(Instant::now());
+        panel_frame(app, ctx, draw, vec![]);
+        assert!(app.comparison.is_none());
+    }
+
+    fn wait_preload(
+        app: &mut KinewrightApp,
+        ctx: &egui::Context,
+        draw: fn(&mut KinewrightApp, &mut egui::Ui),
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let output = panel_frame(app, ctx, draw, vec![]);
+            let slot = app.comparison_cache.slot.as_ref().unwrap();
+            match &slot.phase {
+                Phase::Ready(_) => {
+                    assert!(output.shapes.iter().any(
+                        |s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="A/B ready")
+                    ));
+                    assert!(slot.progress.swap(0, Ordering::Relaxed) > 0);
+                    return;
+                }
+                Phase::Rendering(_) => assert!(Instant::now() < deadline),
+                _ => panic!("background loop was discarded"),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     fn click_play(
         app: &mut KinewrightApp,
         ctx: &egui::Context,
-        draw: impl Fn(&mut KinewrightApp, &mut egui::Ui),
+        draw: fn(&mut KinewrightApp, &mut egui::Ui),
     ) {
-        let mut panel = |events| {
-            ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(820.0, 900.0),
-                    )),
-                    events,
-                    ..Default::default()
-                },
-                |ui| draw(app, ui),
-            )
-        };
+        let mut panel = |events| panel_frame(app, ctx, draw, events);
         let output = panel(vec![]);
         let pos = output
             .shapes
@@ -761,9 +1126,21 @@ mod tests {
             app.capture_studio_still(slot, &ctx);
         }
         let snapshot = app.studio_selected_key();
+        start_preload(&mut app, &ctx, KinewrightApp::studio_compare);
+        wait_preload(&mut app, &ctx, KinewrightApp::studio_compare);
+        assert_eq!(app.program_position(), TimeCode(4));
+        assert_eq!(app.studio_selected_key(), snapshot);
         click_play(&mut app, &ctx, KinewrightApp::studio_compare);
         assert_eq!(app.comparison.as_ref().unwrap().centre, TimeCode(4));
         wait(&mut app, &ctx);
+        assert_eq!(
+            app.comparison
+                .as_ref()
+                .unwrap()
+                .progress
+                .load(Ordering::Relaxed),
+            0
+        );
         let a = player(&mut app).test_output(4800);
         assert!((frequency(&a) - 440.0).abs() < 30.0);
         let red = player(&mut app).picture().unwrap().rgba.clone();
@@ -785,19 +1162,45 @@ mod tests {
         assert_eq!(app.studio_selected_key(), snapshot);
         assert_eq!(app.program_position(), TimeCode(4));
         assert!(!app.playing);
+        click_play(&mut app, &ctx, KinewrightApp::studio_compare);
+        wait(&mut app, &ctx);
+        assert_eq!(
+            app.comparison
+                .as_ref()
+                .unwrap()
+                .progress
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(player(&mut app).side(), Side::A);
+        app.close_comparison();
+        let old = app.comparison_cache.slot.as_ref().unwrap().cancel.clone();
+        crate::studio::tests::wait_frame(
+            &mut app,
+            &ctx,
+            &owners[1].snapshot.descriptor.key,
+            TimeCode(4),
+        );
+        app.capture_studio_still(0, &ctx);
+        panel_frame(&mut app, &ctx, KinewrightApp::studio_compare, vec![]);
+        assert!(old.is_cancelled());
+        assert_eq!(
+            app.comparison_cache.slot.as_ref().unwrap().key.centre,
+            TimeCode(4)
+        );
+        app.comparison_cache.finish_frame();
+        assert!(app.comparison_cache.slot.is_none());
         in1_shutdown(&mut app);
     }
 
-    #[test]
-    fn branch_review_is_read_only_and_an_obsolete_load_cannot_steal_a_seek() {
-        use kinewright_media::test_support::{GeneratedMedia, single_clip_document};
-        let file = GeneratedMedia::ffmpeg(
+    fn colour_clip(colour: &str) -> kinewright_media::test_support::GeneratedMedia {
+        kinewright_media::test_support::GeneratedMedia::ffmpeg(
             "ab-branch",
             &[
                 "-f",
                 "lavfi",
                 "-i",
-                "color=red:s=160x90:r=24:d=1",
+                &format!("color={colour}:s=160x90:r=24:d=1"),
                 "-vf",
                 "setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
                 "-c:v",
@@ -814,7 +1217,13 @@ mod tests {
                 "tv",
             ],
             "mp4",
-        );
+        )
+    }
+
+    #[test]
+    fn branch_review_is_read_only_and_an_obsolete_load_cannot_steal_a_seek() {
+        use kinewright_media::test_support::single_clip_document;
+        let file = colour_clip("red");
         let mut retire = crate::studio::tests::Retire::default();
         let probe = kinewright_media::FfmpegMediaEngine::legacy_fixture().unwrap();
         let doc = single_clip_document(probe.probe(file.path()).unwrap());
@@ -839,7 +1248,21 @@ mod tests {
         let comparison = branch.compare().unwrap();
         assert_eq!(comparison.operations.len(), 1);
         app.seek_to(TimeCode(9));
-        click_play(&mut app, &ctx, |app, ui| app.branch_review_panel(ui, 0, 0));
+        // Hold the worker while clicking Play to force the in-flight handoff.
+        let grant = app.focused().legacy_media().unwrap();
+        let hold = grant.hold_work();
+        start_preload(&mut app, &ctx, branch_panel);
+        hold.wait(1);
+        let slot = app.comparison_cache.slot.as_ref().unwrap();
+        assert!(matches!(slot.phase, Phase::Rendering(_)));
+        let progress = Arc::clone(&slot.progress);
+        click_play(&mut app, &ctx, branch_panel);
+        assert!(app.comparison_cache.slot.is_none());
+        assert!(Arc::ptr_eq(
+            &app.comparison.as_ref().unwrap().progress,
+            &progress
+        ));
+        drop(hold);
         wait(&mut app, &ctx);
         player(&mut app).seek(TimeCode(11));
         assert!(player(&mut app).picture().unwrap().rgba[0] > 150);
@@ -851,7 +1274,29 @@ mod tests {
         assert_eq!(app.focused().revision, revision);
         assert!(Arc::ptr_eq(&original, &app.focused().document));
         assert_eq!(branch.compare().unwrap(), comparison);
-        app.compare_branch(&ctx, 0, &comparison);
+        // Replacing the source changes neither revision nor the playhead.
+        let blue = colour_clip("blue");
+        std::fs::rename(blue.path(), file.path()).unwrap();
+        click_play(&mut app, &ctx, branch_panel);
+        wait(&mut app, &ctx);
+        assert!(player(&mut app).picture().unwrap().rgba[2] > 150);
+        app.close_comparison();
+        let old = app.comparison_cache.slot.as_ref().unwrap().cancel.clone();
+        app.seek_to(TimeCode(10));
+        start_preload(&mut app, &ctx, branch_panel);
+        assert!(old.is_cancelled());
+        wait_preload(&mut app, &ctx, branch_panel);
+        let old = app.comparison_cache.slot.as_ref().unwrap().cancel.clone();
+        branch
+            .core()
+            .request(Command::Do(Operation::SetClipEnabled {
+                clip,
+                enabled: true,
+            }))
+            .unwrap();
+        panel_frame(&mut app, &ctx, branch_panel, vec![]);
+        assert!(old.is_cancelled());
+        app.compare_branch(&ctx, 0, &branch.compare().unwrap());
         let cancel = app.comparison.as_ref().unwrap().cancel.clone();
         app.seek_to(TimeCode(17));
         paint(&mut app, &ctx, None);
