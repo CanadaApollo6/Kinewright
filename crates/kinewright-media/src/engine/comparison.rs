@@ -46,20 +46,28 @@ impl Window {
             ));
         }
         let duration = a.duration.max(b.duration).0;
-        let fps = a.fps;
-        let length = (4 * i64::from(fps.numerator()) / i64::from(fps.denominator()))
-            .min(240)
-            .min(duration);
-        if length < 1 || !(8_000..=192_000).contains(&rate) {
-            return Err(MediaError::Backend(
-                "Unsupported A/B duration or output rate".into(),
-            ));
+        let length = Self::max_frames(a).min(duration);
+        if length < 1 {
+            return Err(MediaError::Backend("Unsupported A/B duration".into()));
         }
         let start = centre
             .0
             .saturating_sub(length / 2)
             .clamp(0, duration - length);
-        let range = TimeCode(start)..TimeCode(start + length);
+        Self::for_range(a, TimeCode(start)..TimeCode(start + length), rate)
+    }
+
+    fn max_frames(doc: &Document) -> i64 {
+        let fps = doc.fps;
+        (4 * i64::from(fps.numerator()) / i64::from(fps.denominator())).min(240)
+    }
+
+    fn for_range(doc: &Document, range: Range<TimeCode>, rate: u32) -> Result<Self, MediaError> {
+        if !(8_000..=192_000).contains(&rate) {
+            return Err(MediaError::Backend("Unsupported review output rate".into()));
+        }
+        let fps = doc.fps;
+        let start = range.start.0;
         let base = frame_to_samples(range.start, rate, fps);
         let edges = (start..=range.end.0)
             .map(|at| {
@@ -102,6 +110,7 @@ impl Window {
     }
 }
 
+#[derive(Clone)]
 struct Version {
     pictures: Vec<FrameTexture>,
     peaks: Vec<f32>,
@@ -757,6 +766,58 @@ impl PreparedComparison {
         Self::render(media, centre, cancel, progress, 48_000, true)
     }
 
+    /// Prepare one exact half-open timeline range, sharing its picture and mix
+    /// across both sides. The range must fit four seconds and 240 frames.
+    /// # Errors
+    /// Refuses invalid ranges, unavailable media or cancellation.
+    pub fn prepare_loop(
+        media: Arc<SessionMedia>,
+        range: Range<TimeCode>,
+        cancel: &AgentCancel,
+        mut progress: impl FnMut(),
+    ) -> Result<Self, MediaError> {
+        let doc = Self::snapshot(&media)?;
+        if !doc.fps.is_valid()
+            || range.start.0 < 0
+            || range.end > doc.duration
+            || range.is_empty()
+            || range.end.0 - range.start.0 > Window::max_frames(&doc)
+        {
+            return Err(MediaError::Backend("Invalid edit loop range".into()));
+        }
+        if cancel.is_cancelled() {
+            return Err(MediaError::Cancelled);
+        }
+        let window = Window::for_range(&doc, range, 48_000)?;
+        let stamps = source_stamps(&media, &doc, cancel)?;
+        let version = {
+            let _permit = review_permit(&media)?;
+            Version::render(
+                &media,
+                &doc,
+                &window,
+                || cancel.is_cancelled(),
+                &mut progress,
+                None,
+            )?
+        };
+        Ok(Self {
+            media: [Arc::clone(&media), media],
+            documents: [Arc::clone(&doc), doc],
+            stamps: [stamps.clone(), stamps],
+            versions: [version.clone(), version],
+            window,
+        })
+    }
+
+    fn snapshot(media: &SessionMedia) -> Result<Arc<Document>, MediaError> {
+        media
+            .document
+            .read()
+            .map(|doc| Arc::clone(&doc))
+            .map_err(|_| MediaError::Backend("Review document unavailable".into()))
+    }
+
     fn render(
         media: [Arc<SessionMedia>; 2],
         centre: TimeCode,
@@ -768,14 +829,7 @@ impl PreparedComparison {
         if cancel.is_cancelled() {
             return Err(MediaError::Cancelled);
         }
-        let document = |media: &SessionMedia| {
-            media
-                .document
-                .read()
-                .map(|doc| Arc::clone(&doc))
-                .map_err(|_| MediaError::Backend("A/B document unavailable".into()))
-        };
-        let documents = [document(&media[0])?, document(&media[1])?];
+        let documents = [Self::snapshot(&media[0])?, Self::snapshot(&media[1])?];
         let window = Window::new([&documents[0], &documents[1]], centre, output_rate)?;
         let stamps = [
             source_stamps(&media[0], &documents[0], cancel)?,
@@ -858,14 +912,8 @@ impl PreparedComparison {
         }
         if rate != self.window.rate {
             // Re-mix at the device rate without decoding the pictures again.
-            let centre = self.window.range.start.0
-                + (self.window.range.end.0 - self.window.range.start.0) / 2;
-            self.window = Window::new(
-                [&self.documents[0], &self.documents[1]],
-                TimeCode(centre),
-                rate,
-            )?;
-            for (i, version) in self.versions.iter_mut().enumerate() {
+            self.window = Window::for_range(&self.documents[0], self.window.range.clone(), rate)?;
+            let remix = |i: usize, version: &mut Version| -> Result<(), MediaError> {
                 let _permit = review_permit(&self.media[i])?;
                 let pictures = std::mem::take(&mut version.pictures);
                 *version = Version::render(
@@ -876,6 +924,16 @@ impl PreparedComparison {
                     &mut || {},
                     Some(pictures),
                 )?;
+                Ok(())
+            };
+            let [a, b] = &mut self.versions;
+            remix(0, a)?;
+            if Arc::ptr_eq(&self.media[0], &self.media[1])
+                && Arc::ptr_eq(&self.documents[0], &self.documents[1])
+            {
+                *b = a.clone();
+            } else {
+                remix(1, b)?;
             }
         }
         if cancel.is_cancelled() {
@@ -1502,6 +1560,39 @@ mod tests {
             ],
             "mp4",
         )
+    }
+
+    #[test]
+    fn edit_loop_repeats_the_exact_mix_and_picture_range_at_device_rate() {
+        let file = comparison_clip();
+        let engine = super::super::FfmpegMediaEngine::legacy_fixture().unwrap();
+        let doc = crate::test_support::single_clip_document(engine.probe(file.path()).unwrap());
+        let origin = MediaSourceOrigin::new_project();
+        let media = engine
+            .engine()
+            .legacy_media(origin.legacy_media().unwrap(), Arc::new(doc));
+        let cancel = AgentCancel::default();
+        let mut count = 0;
+        let range = TimeCode(9)..TimeCode(16);
+        let prepared =
+            PreparedComparison::prepare_loop(media, range.clone(), &cancel, || count += 1).unwrap();
+        let mut player = prepared
+            .connect(&cancel, 44_100, |out| Ok(Driver::Stepped(Box::new(out))))
+            .unwrap();
+        assert_eq!(player.range(), range);
+        assert_eq!(count, 7);
+        let length = 16 * 44100 / 24 - 9 * 44100 / 24;
+        player.toggle();
+        let first = player.test_output(length);
+        assert!(first.iter().any(|v| v.abs() > 0.03));
+        assert_eq!(player.position(), TimeCode(15));
+        assert!(player.picture().unwrap().rgba[0] > 200);
+        let repeated = player.test_output(2 * length + 1);
+        assert_eq!(&repeated[..2 * length], &first);
+        assert_eq!(&repeated[2 * length..4 * length], &first);
+        assert_eq!(&repeated[4 * length..], &first[..2]);
+        assert_eq!(player.position(), TimeCode(9));
+        assert!(player.picture().unwrap().rgba[0] < 50);
     }
 
     #[test]
