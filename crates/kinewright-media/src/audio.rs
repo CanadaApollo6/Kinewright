@@ -3720,7 +3720,7 @@ fn db_gain(tenth_db: i64) -> f32 {
     10.0_f32.powf(tenth_db as f32 / 200.0)
 }
 
-fn amplitude_db(amplitude: f32) -> f32 {
+pub(crate) fn amplitude_db(amplitude: f32) -> f32 {
     20.0 * amplitude.max(0.000_001).log10()
 }
 
@@ -4192,6 +4192,33 @@ fn mixer_segments(
     Ok(segments)
 }
 
+/// Serialize a bounded, interleaved voice excerpt or short program review.
+pub(crate) fn pcm16_wav(selected: &[f32], rate: u32, channels: u16) -> Result<Vec<u8>, MediaError> {
+    let length =
+        u32::try_from(selected.len() * 2).map_err(|e| MediaError::Backend(e.to_string()))?;
+    let alignment = channels * 2;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + length).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16_u32.to_le_bytes());
+    wav.extend(1_u16.to_le_bytes());
+    wav.extend(channels.to_le_bytes());
+    wav.extend(rate.to_le_bytes());
+    wav.extend((rate * u32::from(alignment)).to_le_bytes());
+    wav.extend(alignment.to_le_bytes());
+    wav.extend(16_u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend(length.to_le_bytes());
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "float to signed PCM saturates at the 16-bit endpoints"
+    )]
+    for sample in selected {
+        wav.extend(((*sample * 32768.0) as i16).to_le_bytes());
+    }
+    Ok(wav)
+}
+
 impl AudioMixer {
     #[cfg(test)]
     pub(crate) fn open(
@@ -4225,11 +4252,31 @@ impl AudioMixer {
                 project_from.0, project_end.0
             )));
         }
+        let mut mixer = Self::for_range(
+            document,
+            project_from..project_end,
+            output_rate,
+            output_channels,
+            inputs,
+        )?;
+        mixer.meter = meter;
+        Ok(mixer)
+    }
+
+    /// The live seek path with a finite output window. Preserve preroll,
+    /// clip shaping and lookahead in the original timeline coordinates.
+    pub(crate) fn for_range(
+        document: &Document,
+        range: std::ops::Range<TimeCode>,
+        output_rate: u32,
+        output_channels: u16,
+        inputs: Option<&crate::owned_io::PlaybackInputs>,
+    ) -> Result<Self, MediaError> {
         let sample = |at| frame_to_samples(at, output_rate, document.fps);
         let mut mixer = Self::on_timeline(
             document.timeline(),
             None,
-            sample(project_from)..sample(project_end),
+            sample(range.start)..sample(range.end),
             MixerSetup {
                 output_rate,
                 output_channels,
@@ -4240,7 +4287,6 @@ impl AudioMixer {
             },
         )?;
         mixer.preroll()?;
-        mixer.meter = meter;
         Ok(mixer)
     }
 

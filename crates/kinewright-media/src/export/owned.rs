@@ -504,10 +504,10 @@ fn remove_stage_file(path: &Path) -> io::Result<()> {
     }
 }
 
-struct BoundedStage {
-    file: File,
-    limit: u64,
-    exceeded_limit: Arc<AtomicBool>,
+pub(super) struct BoundedStage {
+    pub(super) file: File,
+    pub(super) limit: u64,
+    pub(super) exceeded_limit: Arc<AtomicBool>,
 }
 
 impl Write for BoundedStage {

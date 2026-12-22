@@ -153,6 +153,8 @@ served by the runtime. The M36 regression test records:
 | Served MCP runtime (2026-12-21, after MO3 composite shots) | 7 | 5,660 B | 3,510 B | 998 B |
 | Internal capability registry (linked sound and Studio shots) | 164 | 2,039,610 B | 1,877,908 B | 134,800 B |
 | Served MCP runtime (linked sound and Studio shots) | 7 | 5,660 B | 3,510 B | 998 B |
+| Internal capability registry (range review) | 165 | 2,042,150 B | 1,879,939 B | 135,146 B |
+| Served MCP runtime (range review) | 7 | 5,660 B | 3,510 B | 998 B |
 
 Paging `get_import_report` adds 111 B to its input schema and removes 13 B from its description.
 The registry's serialized size rises by 98 B, and the served tool list is unchanged.

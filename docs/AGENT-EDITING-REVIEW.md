@@ -1,8 +1,8 @@
 # Editing with Kinewright as the primary agent
 
-Engineering assessment, December 2026. This is a proposed next step for the
-[product brief](PRODUCT-BRIEF-2026-10.md). The first test is a talking-head edit
-with a graphic, a sound edit and a revision from Riel.
+Engineering assessment, December 2026. The first part of the
+[product brief](PRODUCT-BRIEF-2026-10.md) workflow is ready to try. The
+acceptance edit is a dialogue scene with a graphic, a sound edit and a revision.
 
 ## Where the editor stands
 
@@ -19,10 +19,10 @@ the surrounding silence and the picture together.
 
 | What I can use today | Where I lose information |
 | --- | --- |
-| The ordinary agent can inspect source and timeline boards, frames, cut neighborhoods, transcripts, scopes and audio measurements. | The [cut inspector](../crates/kinewright-agent/src/server/storyboards.rs) delivers sampled pictures. It cannot play me the cut with its actual mix. |
+| The ordinary agent can [audition a range](#audition-a-range) of source, program or proposed edit with sound. | The installed Codex CLI carries sampled images and audio. It can miss a flash or a gesture between samples. |
 | Studio keeps evidence tied to a revision, and its reviewer can request decoded stills from an output. | The Studio [source evidence reader](../crates/kinewright-agent/src/writer_host/task_context.rs) returns at most 2,048 bytes per frame or audio sample. For common YUV footage this is a prefix of the first plane. At 48 kHz stereo float it is about 5 ms of audio. These are useful decode checks. They cannot convey a performance. |
 | Studio editors can build a shot, carry a grade into it and edit inside it. | [Version review](../crates/kinewright-agent/src/writer_host/review_expectations.rs) refuses a visible composite. [Timeline analysis](MO3-COMPOSITE-SHOTS.md) covers the open timeline. Grouping a sequence can therefore hide the words and beats I was using to edit it. |
-| A prepared plan can be checked against a project revision and applied as one undo step. | I need to audition two timings against the same starting cut, then keep only the preferred version. A successful command alone says little about pacing. |
+| A prepared plan can be checked against a project revision and applied as one undo step. | The agent can compare two plans at the same revision. A synchronized A/B loop for the human editor is still missing. |
 
 ### What I verified locally
 
@@ -41,41 +41,102 @@ ability to receive that performance as separate questions. The
 and [mix comparisons](../crates/kinewright-media/src/mo3_sound_fixtures.rs)
 cover the underlying behavior in the workspace suite.
 
-## The first workflow I would build
+## Audition a range
 
-**Let me watch and hear a short range, try an edit, and watch it again.**
-Use the same player, renderer and mixer that make the actual program.
-Start with one primary editor and a real piece of footage.
+Ask the editor to “play the cut into the reaction, try starting the next
+line six frames earlier, and compare both timings before committing.”
+The ordinary agent uses `get_review_range` through `invoke_capability`.
+For example, at 24 fps this request covers frames 228 through 299, with
+half a second of context on each side of the two-second selection.
 
-1. **Inspect.** Request a source range or a program range with handles on
-   both sides. Return synchronized picture and sound, the exact covered
-   frame interval, rate, revision, contributing clip IDs and transcript
-   words. Let me resolve an exact frame back to its source, including the
-   path through any nested shot. Preserve the distinction between source
-   sound, isolated dialogue and the final mix.
-2. **Audition.** Render that same interval from a prepared edit without
-   moving the live playhead or changing history. Give Riel a loop and an A/B
-   switch in the native player. Let me compare the current cut and the
-   proposed cut at the same point in the line. Keep exact frames available
-   for checking flashes, masks and titles.
-3. **Decide and revise.** Commit the chosen operations once. If a human edit
-   changed the underlying revision, show what changed before asking for a
-   fresh decision. A note on a frame should reopen that moment with context.
-4. **Verify.** Trace picture and audible ranges through composite instances
-   into the exported program. Respect trims, offsets, muted tracks, speed,
-   repeated uses and the separate picture and sound routes. Reuse the
-   renderer's timing rules. If coverage is incomplete, identify the
-   unchecked interval. Keep the current refusal until review can account
-   for what played.
+```json
+{
+  "name": "get_review_range",
+  "arguments": {
+    "expected_revision": 7,
+    "range": {"start": 240, "end": 288},
+    "handle_frames": 12,
+    "format": "frames_and_audio"
+  }
+}
+```
 
-The first integration test should establish what the selected agent
-connection actually delivers. Send a short controlled sequence with a
-visible change and a separate sound cue. Ask for their order and location
-without supplying those answers in metadata. Repeat with the sound shifted
-and the picture unchanged. A model might support video while its CLI or
-tool transport strips the media. Report the capabilities observed for that
-connection. When only stills and measurements reach me, label that limited
-review explicitly. Never mark the whole performance as watched.
+1. Read the revision from `get_timeline_state`. Use program frames for the
+   open timeline. To inspect a video source instead, pass `asset_id` and
+   use that asset’s own frame rate and frame numbers.
+2. Prepare the edit. Repeat the program request with its `plan_id` and the
+   same revision. Each review uses a temporary document and leaves playback,
+   undo history and the stored plan alone. The plan must preserve the project's
+   media and LUT assets. A conflicting revision requires a fresh inspection.
+3. Compare perceived picture and sound. Commit only the chosen plan. For
+   fine timing, narrow the window to at most 12 frames to see every frame.
+
+Ranges include the start and exclude the end. Handles stop at the document
+boundaries. The covered interval can span at most six seconds and 360 frames.
+The manifest includes the rational frame rate, actual bounds, audio sample
+count and picture landmarks. Program landmarks identify contributing layers
+through nested shots at those instants. Cached words cover the open timeline
+or requested source only. A missing word list cannot establish silence.
+
+The selected agent receives the requested media through MCP. Review creates
+no named export. The normal rules for sharing footage with that provider apply.
+
+- `frames_and_audio` returns up to 12 stills in row order and the continuous
+  stereo mix as 48 kHz PCM16 WAV. Sound starts at the first covered frame.
+  Locate a still in that sound by subtracting the covered start from its
+  landmark and dividing by the frame rate. For an impact or plosive, use
+  `audio.frame_peak_dbfs` to narrow the search. Entry zero corresponds to
+  `covered.start`. There is one peak per covered frame, even between stills.
+  It measures the hotter channel before PCM conversion, rounded to whole
+  dBFS with a floor of −120. A peak can locate a sound without identifying it.
+- `mp4` returns an embedded video resource up to 640 pixels on the long
+  edge and 2 MiB. This is a timing preview. Check finishing decisions with
+  full-resolution proofs and inspect the encoded delivery separately.
+- Codex MCP clients receive `frames_and_audio` for either request. See
+  `format` for the delivered representation and `requested_format` for the
+  original choice. The server leaves `model_receipt` unconfirmed. A client
+  or model may omit sound or images. State what was actually available.
+
+### What reached the agent
+
+The [MCP tests](../crates/kinewright-agent/tests/mcp_server/review_range.rs)
+decode the returned media. Moving only the sound changes a tone from 250 ms
+before the picture change to 250 ms after. A nested shot preserves both cues.
+The proposed edit can still be committed after review.
+
+A local test with Codex CLI 0.179.0 and a recording endpoint found that the
+CLI prioritized structured JSON over media blocks, and converted an MP4
+resource to text. Kinewright now includes the manifest in text alongside
+images and audio for this client. The endpoint received both `input_image`
+and `input_audio`. The ordinary Codex progress reader discards the large
+duplicate media payload echoed on stdout. This test exercised transport
+without running a hosted model.
+
+In a separate test, the Video Understanding tool opened two generated
+MP4s returned by Kinewright. The reviewer correctly identified a red-to-green
+change at 2.5 seconds and the two tones at 3.0 and 0.5 seconds before
+checking the generator.
+
+A second exercise used the actual image and audio sent by the CLI. In a
+four-second synthetic animation, the overview showed the direction of a
+bounce but missed contact. A 12-frame inspection showed contact on frame 47.
+The beep started on frame 18. Moving the audio forward 29 frames aligned it
+but extended the cut. Trimming 29 frames of trailing silence in the same plan
+kept the duration at 96 frames. After commit, independent decoding found
+identical picture frames and a 58,000-sample shift at 48 kHz. This exercise
+used a separate audio measurement and motivated the per-frame peak readout.
+A live editing session still needs a performance test with representative
+footage.
+
+## Next steps for the same cut
+
+- Loop the original and proposed cuts in the native player with a shared
+  time reference. Preserve the playhead when leaving review.
+- Trace audible ranges and words through nested shots, including trims,
+  repeated uses, muted tracks, retiming and independent sound edits.
+- Check the exported file against those ranges and identify any unchecked
+  intervals. Keep Studio's existing composite review refusal until the
+  evidence accounts for what played.
 
 ## A practical acceptance edit
 

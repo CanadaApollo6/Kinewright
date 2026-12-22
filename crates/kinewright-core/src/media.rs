@@ -1585,6 +1585,12 @@ pub struct MixWindowLevelReport {
 pub struct ExportCancellation(Arc<AtomicBool>);
 
 impl ExportCancellation {
+    /// Propagate an abandoned inspection into the render thread and I/O.
+    #[must_use]
+    pub fn for_agent_request() -> Self {
+        AgentCancel::current().map_or_else(Self::default, |token| Self(token.0))
+    }
+
     /// Share the cancellation signal with a native I/O adapter.
     #[must_use]
     pub fn shared_signal(&self) -> Arc<AtomicBool> {
@@ -2322,7 +2328,72 @@ impl ProbeObserver for () {
     }
 }
 
+/// Bounded review media on the immutable document clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewFormat {
+    /// Continuous picture and sound in one embedded resource.
+    Mp4,
+    /// The server pairs the mixer output with a timed contact sheet.
+    FramesAndAudio,
+}
+
+#[derive(Debug)]
+pub struct ReviewMedia {
+    pub bytes: Vec<u8>,
+    pub resolution: Option<(u32, u32)>,
+    /// Count before AAC padding, on the 48 kHz stereo program clock.
+    pub sample_frames: u64,
+    /// For stills and audio, the pre-quantization stereo sample peak per
+    /// covered picture frame, in whole dBFS with a -120 dBFS floor.
+    pub frame_peak_dbfs: Option<Vec<i16>>,
+}
+
+impl ReviewMedia {
+    /// Keep both the rendered duration and the number of compositor passes bounded.
+    ///
+    /// # Errors
+    /// Refuses an empty, out-of-bounds or oversized interval including handles.
+    pub fn validate_range(
+        document: &Document,
+        range: &std::ops::Range<TimeCode>,
+    ) -> Result<(), MediaError> {
+        if !document.fps.is_valid()
+            || range.start < TimeCode::ZERO
+            || range.is_empty()
+            || range.end > document.duration
+        {
+            return Err(MediaError::Backend(
+                "review must cover a nonempty range within the source or program".into(),
+            ));
+        }
+        let frames = range.end.0 - range.start.0;
+        if frames > 360
+            || frames * i64::from(document.fps.denominator())
+                > 6 * i64::from(document.fps.numerator())
+        {
+            return Err(MediaError::Backend(
+                "review including handles exceeds 6 seconds or 360 frames".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub trait Analysis: Send + Sync {
+    /// Render a short interval without touching playback or publishing an export.
+    ///
+    /// # Errors
+    /// Refuses unsupported backends, unadmitted media and invalid ranges.
+    fn review_range(
+        &self,
+        _document: Arc<Document>,
+        _range: std::ops::Range<TimeCode>,
+        _format: ReviewFormat,
+    ) -> Result<ReviewMedia, MediaError> {
+        Err(MediaError::NotImplemented)
+    }
+
     /// Inspect a media file and return its project metadata.
     ///
     /// # Errors
@@ -3010,6 +3081,39 @@ mod tests {
         Clip, ClipContent, ColorSourceError, IncidentCode, IncidentObservation, IncidentSubject,
         MediaIncident, MediaKind, Rational, ScopeError, TimelineRevision, Track, TrackKind,
     };
+
+    #[test]
+    fn review_bounds_use_exact_time_and_include_a_frame_limit() {
+        let mut doc = Document {
+            fps: Rational::new(30_000, 1_001).unwrap(),
+            duration: TimeCode(1_000),
+            ..Document::default()
+        };
+        let range = |start, end| TimeCode(start)..TimeCode(end);
+        assert!(ReviewMedia::validate_range(&doc, &range(821, 1_000)).is_ok());
+        for bounds in [
+            range(820, 1_000),
+            range(999, 1_001),
+            range(1, 0),
+            range(-1, 0),
+            range(1, 1),
+        ] {
+            assert!(ReviewMedia::validate_range(&doc, &bounds).is_err());
+        }
+        doc.fps = Rational::new(120, 1).unwrap();
+        assert!(ReviewMedia::validate_range(&doc, &range(60, 420)).is_ok());
+        assert!(ReviewMedia::validate_range(&doc, &range(60, 421)).is_err());
+    }
+
+    #[test]
+    fn only_the_active_review_inherits_request_cancellation() {
+        let token = AgentCancel::default();
+        let review = token.scope(ExportCancellation::for_agent_request);
+        let other = ExportCancellation::for_agent_request();
+        token.cancel();
+        assert!(review.is_cancelled());
+        assert!(!other.is_cancelled());
+    }
 
     /// Re-review B nit: `AgentCancel::scope` nests, and restores the
     /// enclosing token when its body unwinds, so a panicking handler never

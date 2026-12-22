@@ -13,7 +13,7 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-pub const INSPECTOR_TOOL_NAMES: [&str; 91] = [
+pub const INSPECTOR_TOOL_NAMES: [&str; 92] = [
     "get_timeline_state",
     // IN1 §6.1 rule 1: two internal capabilities, reached only through
     // `invoke_capability` and never added to `COMPACT_TOOL_NAMES`.
@@ -54,6 +54,7 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 91] = [
     "get_composite_shot",
     "get_source_info",
     "plan_source_program_edit",
+    "get_review_range",
     "get_source_storyboard",
     "get_source_shot_board",
     "get_cut_neighborhoods",

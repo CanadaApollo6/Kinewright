@@ -753,6 +753,7 @@ pub struct FfmpegMediaEngine {
     lane: Arc<Lane>,
     /// PF1 R-5 `sync_decoders`: decoders open in this engine's renderers.
     decoders: crate::render::DecoderGauge,
+    review_render: Mutex<()>,
     /// PF1 R-5: this engine's output-callback underrun counters.
     diagnostics: Arc<AudioDiagnostics>,
     clock: Arc<SharedClock>,
@@ -1197,6 +1198,7 @@ impl FfmpegMediaEngine {
             coalesced,
             lane,
             decoders,
+            review_render: Mutex::new(()),
             diagnostics,
             clock,
             meter,
@@ -2279,6 +2281,44 @@ impl Analysis for SessionMedia {
             .map_err(|_| MediaError::Backend("session document lock was poisoned".into()))?
             .clone();
         self.thumbnail_for_document(document, at, max_width)
+    }
+
+    fn review_range(
+        &self,
+        document: Arc<Document>,
+        range: std::ops::Range<TimeCode>,
+        format: kinewright_core::ReviewFormat,
+    ) -> Result<kinewright_core::ReviewMedia, MediaError> {
+        kinewright_core::ReviewMedia::validate_range(&document, &range)?;
+        let _review = self.review_render.try_lock().map_err(|_| {
+            MediaError::Backend(
+                "a range review is already rendering, retry after it finishes".into(),
+            )
+        })?;
+        let inputs = self.inputs_for(Arc::clone(&document))?;
+        let grant = if inputs.is_none() {
+            Some(self.legacy_grant()?)
+        } else {
+            None
+        };
+        let _access = crate::locator::enter_retained(grant.as_ref())?;
+        let source = if let Some(inputs) = &inputs {
+            crate::export::ExportSource::Owned(inputs)
+        } else {
+            crate::export::ExportSource::Legacy(crate::export::LegacyRenderContext {
+                library: self.document_lut_library(&document)?,
+                grant: self.legacy_grant()?,
+            })
+        };
+        let result = self.decoders.scope(|| {
+            crate::export::review_range(&document, range, format, self.gpu.clone(), source)
+        })?;
+        if let Some(inputs) = inputs {
+            inputs.check_read_authority()?;
+        } else {
+            self.legacy_grant()?;
+        }
+        Ok(result)
     }
 
     /// In a certified scene, editorial changes reuse the admitted namespace.

@@ -46,13 +46,15 @@ use crate::{
 };
 
 mod owned;
+mod review;
 pub(crate) use owned::export_owned_document;
 pub use owned::{
     OwnedExport, OwnedExportCleanup, OwnedExportCommitGate, OwnedExportError, OwnedExportReceipt,
     OwnedExportTarget,
 };
+pub(crate) use review::review_range;
 
-enum ExportSource<'a> {
+pub(crate) enum ExportSource<'a> {
     Legacy(LegacyRenderContext),
     Owned(&'a Arc<PlaybackInputs>),
 }
@@ -62,6 +64,7 @@ struct ExportChecks<'a> {
     inputs: Option<&'a PlaybackInputs>,
     // Limit packets before the muxer can buffer them for interleaving.
     packet_bytes_left: Cell<Option<u64>>,
+    review: Option<std::ops::Range<TimeCode>>,
 }
 
 impl<'a> ExportChecks<'a> {
@@ -70,6 +73,7 @@ impl<'a> ExportChecks<'a> {
             settings,
             inputs: None,
             packet_bytes_left: Cell::new(None),
+            review: None,
         }
     }
 
@@ -78,6 +82,7 @@ impl<'a> ExportChecks<'a> {
             settings,
             inputs: Some(inputs),
             packet_bytes_left: Cell::new(Some(bytes)),
+            review: None,
         }
     }
 
@@ -92,7 +97,13 @@ impl<'a> ExportChecks<'a> {
         if let Some(left) = self.packet_bytes_left.get() {
             self.check()?;
             let remaining = left.checked_sub(packet.size() as u64).ok_or_else(|| {
-                MediaError::Backend("owned export coded payload exceeds staging limit".to_owned())
+                if self.review.is_some() {
+                    review::oversize()
+                } else {
+                    MediaError::Backend(
+                        "owned export coded payload exceeds staging limit".to_owned(),
+                    )
+                }
             })?;
             self.packet_bytes_left.set(Some(remaining));
         }
@@ -499,18 +510,25 @@ fn encode_document(
 ) -> Result<ExportReport, MediaError> {
     let settings = checks.settings;
     checks.check()?;
-    let total_frames = map_frames_with_rounding(
-        document.duration,
-        document.fps,
-        settings.fps,
-        FrameRounding::Ceil,
-    )
-    .map_err(|error| MediaError::Backend(error.to_string()))?;
+    // Review encodes at the document rate. Only the muxer's timestamps
+    // start at zero. Effects and source mapping stay on the original clock.
+    let (first_frame, duration) = checks
+        .review
+        .as_ref()
+        .map_or((0, document.duration), |range| {
+            (range.start.0, TimeCode(range.end.0 - range.start.0))
+        });
+    let total_frames =
+        map_frames_with_rounding(duration, document.fps, settings.fps, FrameRounding::Ceil)
+            .map_err(|error| MediaError::Backend(error.to_string()))?;
     let total_frames = u64::try_from(total_frames.0)
         .map_err(|_| MediaError::Backend("export frame count is invalid".to_owned()))?;
     send_progress(progress, 0, total_frames);
 
-    let mut audio_mix = mix_audio_with_checks(document, checks)?;
+    let mut audio_mix = match &checks.review {
+        Some(range) => review::mix(document, range.clone(), checks)?,
+        None => mix_audio_with_checks(document, checks)?,
+    };
     checks.check()?;
     let audio = settings
         .loudness_normalization
@@ -690,7 +708,11 @@ fn encode_document(
                         document.fps,
                         FrameRounding::Floor,
                     ) {
-                        Ok(frame) => TimeCode(frame.0.min(document.duration.0.saturating_sub(1))),
+                        Ok(frame) => TimeCode(
+                            first_frame
+                                .saturating_add(frame.0)
+                                .min(document.duration.0.saturating_sub(1)),
+                        ),
                         Err(error) => {
                             let _ = rendered_tx.send(Err(MediaError::Backend(error.to_string())));
                             return;

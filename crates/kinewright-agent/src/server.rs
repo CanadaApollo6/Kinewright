@@ -5,6 +5,7 @@ mod dialogue_dispatch;
 #[path = "interchange.rs"]
 mod interchange;
 mod media_analysis;
+mod review_range;
 mod schemas;
 mod storyboards;
 mod tracking;
@@ -1517,6 +1518,8 @@ struct KinewrightMcp {
     export_queue: Option<ExportQueue>,
     confirmations: ConfirmationBroker,
     publish_to_playback: bool,
+    // Set on a request-local clone after MCP initialization.
+    codex_media: bool,
     prepared_plans: Arc<Mutex<PreparedPlanStore>>,
     /// See [`McpServer::project_path_handle`].
     project_path: Arc<RwLock<Option<PathBuf>>>,
@@ -1597,6 +1600,7 @@ impl KinewrightMcp {
             export_queue,
             confirmations,
             publish_to_playback,
+            codex_media: false,
             prepared_plans: Arc::new(Mutex::new(PreparedPlanStore::default())),
             project_path,
             incidents,
@@ -2230,6 +2234,9 @@ impl KinewrightMcp {
             "get_source_info" => {
                 let args: SourceInfoArgs = decode_args("get_source_info", arguments)?;
                 self.source_info(&args)
+            }
+            "get_review_range" => {
+                self.get_review_range(&decode_args("get_review_range", arguments)?)
             }
             "get_source_storyboard" => {
                 let args: SourceStoryboardArgs = decode_args("get_source_storyboard", arguments)?;
@@ -4219,7 +4226,7 @@ impl ServerHandler for KinewrightMcp {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("kinewright", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Inspect with get_timeline_state. Open names already in the user request with one batched get_capability call; search only unnamed needs or after a miss. Load only needed schemas. Invoke capabilities through invoke_capability. For source/program patching, use plan_source_program_edit with explicit video_track and audio_track destinations; never reconstruct a dual V/A patch as two three_point_edit operations because that can double-ripple the timeline. When a planner returns prepared_edit_plan, inspect its preview and commit that plan id directly. Use prepare_edit_plan only for model-authored operations. Reinspect after revision conflicts. Frames are exact project integers.",
+                "Inspect with get_timeline_state. Open names already in the user request with one batched get_capability call; search only unnamed needs or after a miss. Load only needed schemas. Invoke capabilities through invoke_capability. For source/program patching, use plan_source_program_edit with explicit video_track and audio_track destinations; never reconstruct a dual V/A patch as two three_point_edit operations because that can double-ripple the timeline. When a planner returns prepared_edit_plan, inspect its preview and commit that plan id directly. Use prepare_edit_plan only for model-authored operations. Reinspect after revision conflicts. Frames are exact project integers. For pacing or sync, use get_review_range on the source, program or prepared plan. Check which media you actually received. Never claim to have watched or heard absent media.",
             )
     }
 
@@ -4267,7 +4274,14 @@ impl ServerHandler for KinewrightMcp {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .begin();
-        let service = self.clone();
+        let mut service = self.clone();
+        // This is a content-negotiation hint only, never an authority check.
+        let codex_media = self.task_control.is_none()
+            && context
+                .peer
+                .peer_info()
+                .is_some_and(|info| info.client_info.name == "codex-mcp-client");
+        service.codex_media = codex_media;
         #[cfg(feature = "eval-harness")]
         let ja_counts = Arc::clone(&self.ja_request_counts);
         #[cfg(feature = "eval-harness")]
@@ -4300,6 +4314,9 @@ impl ServerHandler for KinewrightMcp {
             ja_counts[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let bytes = match &mut reply {
                 Ok(value) => {
+                    if codex_media {
+                        review_range::preserve_codex_media(value);
+                    }
                     // rmcp strips this discriminator after dispatch for legacy peers.
                     let removed = value
                         .result_type
@@ -12290,7 +12307,7 @@ mod tests {
         }
         // IN1 §6.6: get_incidents and resolve_incident join the registry;
         // IN2 §4.1 rule 2 adds propose_fix beside them.
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 91);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 92);
 
         for name in [
             "plan_primary_correction",
@@ -16271,7 +16288,7 @@ mod tests {
             }
         }
 
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 91);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 92);
         // IN1 §6.1 rule 3: nothing the dispatcher accepted before is now
         // refused, and no generated operation tool became invocable.
         let stranded = crate::schema::INSPECTOR_TOOL_NAMES
@@ -17459,15 +17476,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (2_039_610, 5_660),
+            (2_042_150, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 1_877_908,
+            registry_metrics.input_schema_bytes, 1_879_939,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 134_800,
+            registry_metrics.description_bytes, 135_146,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -23616,12 +23633,12 @@ mod tests {
     /// `set_solid_color`), registry-only the same way: counts `152 / 64 / 88`.
     /// MO2 Part B added `preview_solo`. IX1 adds two more inspectors for `155 / 64 / 91`.
     /// MO3 adds the seven composite shot operations and `get_composite_shot`,
-    /// registry-only: `164 / 71 / 91`.
+    /// registry-only. Range review brings the inventory to `165 / 71 / 92`.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 164);
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 91);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 165);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 92);
         assert_eq!(operation_tools().unwrap().len(), 71);
         let generated = operation_tools().unwrap();
         for name in [

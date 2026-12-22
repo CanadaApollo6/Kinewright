@@ -22,17 +22,54 @@ pub const COMMANDS: usize = 64;
 pub const COMMAND_BYTES: usize = 256 * 1024;
 pub const CONTROL_BYTES: u64 = 64 * 1024 * 1024;
 
+/// An adapter may discard a bounded, redundant copy of a tool result
+/// before the normal event budget is applied.
+pub(super) struct EchoAdapter {
+    pub prefix: &'static [u8],
+    pub limit: usize,
+    pub compact: fn(&[u8]) -> io::Result<String>,
+}
+
 /// Never calls `read_line` or `read_until`. a missing delimiter cannot grow a buffer.
 pub struct Frames<R> {
     reader: BufReader<R>,
     stopped: bool,
+    echo: Option<EchoAdapter>,
 }
 impl<R: Read> Frames<R> {
     pub fn new(reader: R) -> Self {
         Self {
             reader: BufReader::with_capacity(PIPE_BYTES, reader),
             stopped: false,
+            echo: None,
         }
+    }
+
+    pub(super) fn with_echo(reader: R, adapter: EchoAdapter) -> Self {
+        Self {
+            echo: Some(adapter),
+            ..Self::new(reader)
+        }
+    }
+
+    fn finish(&mut self, frame: Vec<u8>) -> io::Result<String> {
+        if let Some(adapter) = &self.echo
+            && frame.len() > FRAME_BYTES
+        {
+            let result = (adapter.compact)(&frame).and_then(|line| {
+                if line.len() > FRAME_BYTES {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ingress: frame_capacity",
+                    ))
+                } else {
+                    Ok(line)
+                }
+            });
+            self.stopped |= result.is_err();
+            return result;
+        }
+        String::from_utf8(frame).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 }
 impl<R: Read> Iterator for Frames<R> {
@@ -55,15 +92,19 @@ impl<R: Read> Iterator for Frames<R> {
                 return if frame.is_empty() {
                     None
                 } else {
-                    Some(
-                        String::from_utf8(frame)
-                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
-                    )
+                    Some(self.finish(frame))
                 };
             }
             let end = available.iter().position(|b| *b == b'\n');
             let take = end.unwrap_or(available.len());
-            if take > FRAME_BYTES.saturating_sub(frame.len()) {
+            if take > FRAME_BYTES.saturating_sub(frame.len())
+                && !self.echo.as_ref().is_some_and(|adapter| {
+                    let split = frame.len().min(adapter.prefix.len());
+                    frame.starts_with(&adapter.prefix[..split])
+                        && available[..take].starts_with(&adapter.prefix[split..])
+                        && take <= adapter.limit.saturating_sub(frame.len())
+                })
+            {
                 self.stopped = true;
                 return Some(Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -77,10 +118,7 @@ impl<R: Read> Iterator for Frames<R> {
                 if frame.last() == Some(&b'\r') {
                     frame.pop();
                 }
-                return Some(
-                    String::from_utf8(frame)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
-                );
+                return Some(self.finish(frame));
             }
         }
     }

@@ -1,4 +1,5 @@
 // S4 C5. Reader adapters compile these B-owned ports until A registers them.
+mod codex_media;
 #[path = "orchestration/limits.rs"]
 pub mod limits;
 

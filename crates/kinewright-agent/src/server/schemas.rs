@@ -804,6 +804,22 @@ pub(super) struct SourceProgramEditArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReviewRangeArgs {
+    pub(super) expected_revision: TimelineRevision,
+    /// Half-open frame interval on the source or program clock.
+    pub(super) range: TranscriptRangeArgs,
+    /// Omit for the current timeline. Cannot be combined with `plan_id`.
+    pub(super) asset_id: Option<AssetId>,
+    /// Audition an existing prepared edit without committing or discarding it.
+    pub(super) plan_id: Option<PreparedPlanId>,
+    /// Frames of context on each side, clipped at the media boundaries.
+    pub(super) handle_frames: Option<u32>,
+    /// Choose `mp4` for motion or `frames_and_audio` for timed stills plus stereo WAV.
+    pub(super) format: kinewright_core::ReviewFormat,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct SourceStoryboardArgs {
     /// Stable video asset id shown by `get_timeline_state`, `get_source_info`, or `search_media`.
     pub(super) asset_id: AssetId,
@@ -2051,6 +2067,12 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
             "plan_source_program_edit",
             "Prepare one revision-safe compound source/program edit from exactly three of source_in, source_out, timeline_in, and timeline_out. Destinations are explicit optional video_track and audio_track ids; Core derives the missing boundary once, inserts or overwrites atomically, and links a dual-route A/V pair. Returns resolved ranges, destinations, and an opaque prepared_edit_plan without changing the live timeline.",
             schema_object::<SourceProgramEditArgs>(),
+        )
+        .with_annotations(read_only()),
+        Tool::new(
+            "get_review_range",
+            "Watch and listen to synchronized video and audio from a source asset, the current program or a prepared edit. Request at most 6 seconds and 360 frames including handles. mp4 embeds a video resource. If unavailable use frames_and_audio for sampled pictures and a stereo mix. Only claim review of media you receive. No timeline or playback changes.",
+            schema_object::<ReviewRangeArgs>(),
         )
         .with_annotations(read_only()),
         Tool::new(

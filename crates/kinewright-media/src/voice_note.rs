@@ -491,28 +491,7 @@ pub fn voice_range_wav(
     let selected = samples
         .get(start..end)
         .ok_or_else(|| MediaError::Backend("voice sample range".into()))?;
-    let length =
-        u32::try_from(selected.len() * 2).map_err(|e| MediaError::Backend(e.to_string()))?;
-    let mut wav = b"RIFF".to_vec();
-    wav.extend((36 + length).to_le_bytes());
-    wav.extend(b"WAVEfmt ");
-    wav.extend(16_u32.to_le_bytes());
-    wav.extend(1_u16.to_le_bytes());
-    wav.extend(1_u16.to_le_bytes());
-    wav.extend(16_000_u32.to_le_bytes());
-    wav.extend(32_000_u32.to_le_bytes());
-    wav.extend(2_u16.to_le_bytes());
-    wav.extend(16_u16.to_le_bytes());
-    wav.extend(b"data");
-    wav.extend(length.to_le_bytes());
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "voice_pcm is normalized signed 16 bit PCM"
-    )]
-    for sample in selected {
-        wav.extend(((*sample * 32768.0) as i16).to_le_bytes());
-    }
-    Ok(wav)
+    crate::audio::pcm16_wav(selected, 16_000, 1)
 }
 
 struct InferenceSlots {
