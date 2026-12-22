@@ -201,13 +201,20 @@ impl Version {
 
 // The command is one atomic publication of a transport generation and a
 // starting sample. Even generations are paused. Choosing a side is independent.
-// The largest loop has at most 4 * 192000 stereo sample frames. Reserve
-// the top bit of the offset for alternating between consecutive windows.
+// The largest loop has at most 4 * 192000 stereo sample frames. The upper
+// bits of the offset are free for explicit jumps, slot and cursor selection.
 const WINDOW_BIT: u64 = 1 << 31;
+// An explicit jump replaces both slots. An automatic advance alternates
+// between them, so a pause before the boundary is heard can still select
+// the outgoing audio even after the device has requested the next block.
+const SLOT_BIT: u64 = 1 << 30;
+const KEEP_CURSOR_BIT: u64 = 1 << 29;
 type Mixes = [Arc<Vec<f32>>; 2];
 
 #[derive(Default)]
 struct Control {
+    continuous: AtomicBool,
+    stage_epoch: AtomicU64,
     loaded_window: AtomicBool,
     command: AtomicU64,
     b: AtomicBool,
@@ -216,6 +223,9 @@ struct Control {
 
 #[derive(Clone, Copy)]
 struct Block {
+    slot: usize,
+    samples: usize,
+    waiting: bool,
     command: u64,
     at: Instant,
     first: usize,
@@ -223,9 +233,21 @@ struct Block {
     side: ComparisonSide,
 }
 
+struct Continuation {
+    epoch: u64,
+    slot: usize,
+    skip: usize,
+    mixes: Mixes,
+}
+
 struct Output {
     control: Arc<Control>,
-    samples: Mixes,
+    rate: u32,
+    slots: [Option<Mixes>; 2],
+    active: usize,
+    successor: Option<(usize, usize, u64)>,
+    incoming: Consumer<Continuation>,
+    retired: Producer<Mixes>,
     replacements: Consumer<Mixes>,
     grants: [Option<LegacyMediaGrant>; 2],
     blocks: Producer<Block>,
@@ -234,32 +256,71 @@ struct Output {
 }
 
 impl Output {
+    fn install(&mut self, slot: usize, mixes: Option<Mixes>) {
+        if let Some(old) = std::mem::replace(&mut self.slots[slot], mixes) {
+            self.retire(old);
+        }
+    }
+
+    fn retire(&mut self, mixes: Mixes) {
+        // Return references to the UI so evicting a cache entry cannot
+        // make the callback responsible for freeing a PCM buffer.
+        if self.retired.push(mixes).is_err() {
+            self.control.failed.store(true, Ordering::Release);
+        }
+    }
+
+    fn apply_changes(&mut self) {
+        if let Ok(next) = self.incoming.pop() {
+            if next.epoch == self.control.stage_epoch.load(Ordering::Acquire) {
+                self.install(next.slot, Some(next.mixes));
+                self.successor = Some((next.slot, next.skip, next.epoch));
+            } else {
+                self.retire(next.mixes);
+            }
+        }
+        // A pause or jump preceding the staged pair must be visible before
+        // interpreting its slot, even when both arrived during one callback.
+        let command = self.control.command.load(Ordering::Acquire);
+        if self.command == command {
+            return;
+        }
+        if (self.command ^ command) & WINDOW_BIT != 0 {
+            let Ok(samples) = self.replacements.pop() else {
+                self.control.failed.store(true, Ordering::Release);
+                return;
+            };
+            self.install(0, Some(samples));
+            self.install(1, None);
+            self.successor = None;
+            self.control
+                .loaded_window
+                .store(command & WINDOW_BIT != 0, Ordering::Release);
+        }
+        let slot = usize::from(command & SLOT_BIT != 0);
+        // Cancelling a future transition normally leaves the running audio
+        // untouched. Reposition only if the device already crossed the seam
+        // or skipped an intervening user command.
+        let same_run = slot == self.active
+            && (self.command ^ command) & WINDOW_BIT == 0
+            && (self.command >> 32).wrapping_add(2) == command >> 32;
+        if !same_run || command & KEEP_CURSOR_BIT == 0 {
+            self.next = usize::try_from(command & (KEEP_CURSOR_BIT - 1)).unwrap_or_default();
+        }
+        self.active = slot;
+        self.command = command;
+    }
+
     fn fill<T: cpal::Sample + cpal::FromSample<f32>>(
         &mut self,
         output: &mut [T],
         channels: usize,
         at: Instant,
     ) {
-        let command = self.control.command.load(Ordering::Acquire);
         output.fill(T::EQUILIBRIUM);
-        if self.command != command {
-            if (self.command ^ command) & WINDOW_BIT != 0 {
-                // The command is published only after the pair is enqueued.
-                // The UI retains the old mix until we acknowledge this swap,
-                // so dropping these references cannot free PCM on the callback.
-                let Ok(samples) = self.replacements.pop() else {
-                    self.control.failed.store(true, Ordering::Release);
-                    return;
-                };
-                self.samples = samples;
-                self.control
-                    .loaded_window
-                    .store(command & WINDOW_BIT != 0, Ordering::Release);
-            }
-            self.next = usize::try_from(command & (WINDOW_BIT - 1)).unwrap_or_default();
-            self.command = command;
-        }
-        if command >> 32 & 1 == 0 {
+        self.apply_changes();
+        let command = self.command;
+        if command >> 32 & 1 == 0 || self.control.failed.load(Ordering::Acquire) {
             return;
         }
         if self.grants.iter().flatten().any(|g| g.check().is_err()) {
@@ -271,30 +332,66 @@ impl Output {
         } else {
             ComparisonSide::A
         };
-        let samples = &self.samples[side.index()];
-        let block = Block {
-            command,
-            at,
-            first: self.next,
-            frames: output.len() / channels,
-            side,
-        };
-        for frame in output.chunks_exact_mut(channels) {
-            let [l, r] = [samples[2 * self.next], samples[2 * self.next + 1]];
-            if channels == 1 {
-                frame[0] = T::from_sample(l.midpoint(r));
+        let continuous = self.control.continuous.load(Ordering::Acquire);
+        let mut written = 0;
+        let frames = output.len() / channels;
+        while written < frames {
+            let Some(mixes) = self.slots[self.active].as_ref() else {
+                self.control.failed.store(true, Ordering::Release);
+                return;
+            };
+            let samples = &mixes[side.index()];
+            let length = samples.len() / 2;
+            if self.next == length {
+                if !continuous {
+                    self.next = 0;
+                } else if let Some((slot, skip, epoch)) = self.successor
+                    && slot != self.active
+                    && epoch == self.control.stage_epoch.load(Ordering::Acquire)
+                {
+                    self.active = slot;
+                    self.next = skip;
+                    continue;
+                }
+            }
+            // Split a callback at the exact sample boundary. Report an
+            // unsupplied tail separately so silence cannot advance the clock.
+            let waiting = self.next == length;
+            let count = if continuous && !waiting {
+                (frames - written).min(length - self.next)
             } else {
-                frame[0] = T::from_sample(l);
-                frame[1] = T::from_sample(r);
+                frames - written
+            };
+            let nanos = (written as u64 * 1_000_000_000).div_ceil(u64::from(self.rate));
+            let block = Block {
+                command,
+                slot: self.active,
+                samples: length,
+                waiting,
+                at: at + Duration::from_nanos(nanos),
+                first: self.next.min(length - 1),
+                frames: count,
+                side,
+            };
+            if !waiting {
+                let dst = &mut output[written * channels..(written + count) * channels];
+                for frame in dst.chunks_exact_mut(channels) {
+                    let [l, r] = [samples[2 * self.next], samples[2 * self.next + 1]];
+                    if channels == 1 {
+                        frame[0] = T::from_sample(l.midpoint(r));
+                    } else {
+                        frame[0] = T::from_sample(l);
+                        frame[1] = T::from_sample(r);
+                    }
+                    self.next += 1;
+                    if !continuous && self.next == length {
+                        self.next = 0;
+                    }
+                }
             }
-            self.next += 1;
-            if self.next == samples.len() / 2 {
-                self.next = 0;
-            }
+            let _ = self.blocks.push(block);
+            written += count;
         }
-        // A stalled viewer must never block audio. The next block carries
-        // its own absolute offset, even after many missed UI updates.
-        let _ = self.blocks.push(block);
     }
 
     fn stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
@@ -327,6 +424,9 @@ struct Transport {
     control: Arc<Control>,
     blocks: Consumer<Block>,
     replacements: Producer<Mixes>,
+    stages: Producer<Continuation>,
+    retired: Consumer<Mixes>,
+    slot: usize,
     window_bit: u64,
     current: Option<Block>,
     pending: Option<Block>,
@@ -336,16 +436,28 @@ struct Transport {
 }
 
 impl Transport {
-    fn pair(versions: &[Version; 2]) -> (Self, Output) {
+    fn pair(versions: &[Version; 2], rate: u32) -> (Self, Output) {
         let (tx, rx) = RingBuffer::new(256);
-        let (replacements, incoming) = RingBuffer::new(1);
+        let (replacements, jumps) = RingBuffer::new(1);
+        let (stages, incoming) = RingBuffer::new(1);
+        // Two slots, one advance being installed and one in the mailbox
+        // can be displaced before the UI drains the ring at submission.
+        let (retire, retired) = RingBuffer::new(4);
         let control = Arc::new(Control::default());
         let output = Output {
             control: Arc::clone(&control),
-            samples: versions.each_ref().map(|v| Arc::clone(&v.samples)),
+            rate,
+            slots: [
+                Some(versions.each_ref().map(|v| Arc::clone(&v.samples))),
+                None,
+            ],
+            active: 0,
+            successor: None,
+            incoming,
+            retired: retire,
             grants: versions.each_ref().map(|v| v.grant.clone()),
             blocks: tx,
-            replacements: incoming,
+            replacements: jumps,
             command: 0,
             next: 0,
         };
@@ -354,6 +466,9 @@ impl Transport {
                 control,
                 blocks: rx,
                 replacements,
+                stages,
+                retired,
+                slot: 0,
                 window_bit: 0,
                 current: None,
                 pending: None,
@@ -369,28 +484,48 @@ impl Transport {
     }
     fn toggle(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.publish(self.sample);
+        self.publish(self.sample, false);
     }
+    fn stage(&mut self, versions: &[Version; 2], skip: usize) -> Result<(), MediaError> {
+        while self.retired.pop().is_ok() {}
+        self.stages
+            .push(Continuation {
+                epoch: self.control.stage_epoch.load(Ordering::Relaxed),
+                slot: 1 - self.slot,
+                skip,
+                mixes: versions.each_ref().map(|v| Arc::clone(&v.samples)),
+            })
+            .map_err(|_| MediaError::Backend("A/B continuation still pending".into()))
+    }
+
     fn replace(&mut self, versions: &[Version; 2]) -> Result<(), MediaError> {
+        while self.retired.pop().is_ok() {}
         self.replacements
             .push(versions.each_ref().map(|v| Arc::clone(&v.samples)))
             .map_err(|_| MediaError::Backend("A/B audio change still pending".into()))?;
+        self.control.stage_epoch.fetch_add(1, Ordering::Release);
         self.window_bit ^= WINDOW_BIT;
+        self.slot = 0;
         // Preserve play/pause and the selected side. Hold the last picture
         // until the first block of the new generation reaches the speakers.
         self.generation = self.generation.wrapping_add(2);
-        self.publish(0);
+        self.publish(0, false);
         Ok(())
     }
-    fn publish(&mut self, sample: usize) {
+    fn publish(&mut self, sample: usize, keep_cursor: bool) {
         self.current = None;
         self.pending = None;
         self.control.command.store(
-            u64::from(self.generation) << 32 | self.window_bit | sample as u64,
+            u64::from(self.generation) << 32
+                | self.window_bit
+                | (self.slot as u64 * SLOT_BIT)
+                | (u64::from(keep_cursor) * KEEP_CURSOR_BIT)
+                | sample as u64,
             Ordering::Release,
         );
     }
     fn update(&mut self, window: &Window, now: Instant) {
+        while self.retired.pop().is_ok() {}
         if !self.playing() {
             return;
         }
@@ -408,7 +543,12 @@ impl Transport {
         if let Some(block) = self.current {
             let elapsed = now.saturating_duration_since(block.at);
             let offset = elapsed_samples(elapsed, window.rate).min(block.frames.saturating_sub(1));
-            self.sample = (block.first + offset) % window.samples();
+            self.slot = block.slot;
+            self.sample = if block.waiting {
+                block.first
+            } else {
+                (block.first + offset) % block.samples
+            };
             self.shown = block.side;
         }
     }
@@ -687,11 +827,13 @@ impl PreparedComparison {
         if cancel.is_cancelled() {
             return Err(MediaError::Cancelled);
         }
-        let (transport, output) = Transport::pair(&self.versions);
+        let (transport, output) = Transport::pair(&self.versions, self.window.rate);
         Ok(ComparisonPlayer {
             driver: connect(output)?,
             transport,
             prepared: self,
+            staged: None,
+            finished: false,
             pending: None,
             previous: None,
         })
@@ -707,6 +849,8 @@ pub struct ComparisonPlayer {
     driver: Driver,
     transport: Transport,
     prepared: PreparedComparison,
+    staged: Option<Box<PreparedComparison>>,
+    finished: bool,
     pending: Option<Box<PreparedComparison>>,
     previous: Option<Box<PreparedComparison>>,
 }
@@ -753,11 +897,7 @@ impl ComparisonPlayer {
         }
     }
 
-    /// Publish both mixes together. Call `is_current` on the worker before
-    /// submitting a window. No file or audio device is opened here.
-    /// # Errors
-    /// Rejects another session, an incompatible rate or an outstanding swap.
-    pub fn queue_window(&mut self, next: PreparedComparison) -> Result<(), MediaError> {
+    fn compatible(&self, next: &PreparedComparison) -> Result<(), MediaError> {
         if self.pending.is_some()
             || self.previous.is_some()
             || !next.can_cache()
@@ -774,9 +914,83 @@ impl ComparisonPlayer {
         for grant in next.versions.iter().filter_map(|v| v.grant.as_ref()) {
             grant.check()?;
         }
+        Ok(())
+    }
+
+    /// Switch immediately on the next callback. Recheck sources on a worker first.
+    /// # Errors
+    /// Rejects another session, an incompatible rate or an outstanding swap.
+    pub fn queue_window(&mut self, next: PreparedComparison) -> Result<(), MediaError> {
+        self.compatible(&next)?;
         self.transport.replace(&next.versions)?;
+        self.staged = None;
+        self.finished = false;
         self.pending = Some(Box::new(next));
         Ok(())
+    }
+
+    /// Play to the end of the longer cut, or repeat the visible section.
+    pub fn set_continuous(&mut self, enabled: bool) {
+        self.transport
+            .control
+            .continuous
+            .store(enabled, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn continuous(&self) -> bool {
+        self.transport.control.continuous.load(Ordering::Acquire)
+    }
+
+    /// Audio has reached an unprepared boundary. Hold the last picture.
+    #[must_use]
+    pub fn buffering(&self) -> bool {
+        self.playing() && self.continuous() && self.transport.current.is_some_and(|b| b.waiting)
+    }
+
+    /// A cancelled submission must first leave the one-slot audio mailbox.
+    #[must_use]
+    pub fn can_stage(&self) -> bool {
+        self.pending.is_none()
+            && self.previous.is_none()
+            && self.staged.is_none()
+            && self.transport.stages.slots() > 0
+    }
+
+    /// Schedule the next pair without restarting the device or sample clock.
+    /// Recheck sources on a worker before submission. A clamped final window
+    /// can overlap this one, so enter it at the first unheard sample.
+    /// # Errors
+    /// Refuses unrelated, non-contiguous or already scheduled windows.
+    pub fn stage_next(&mut self, next: PreparedComparison) -> Result<(), MediaError> {
+        self.compatible(&next)?;
+        let edge = self.prepared.window.range.end;
+        let range = &next.window.range;
+        if !self.can_stage()
+            || range.start <= self.prepared.window.range.start
+            || range.start > edge
+            || range.end <= edge
+        {
+            return Err(MediaError::Backend("Invalid A/B continuation".into()));
+        }
+        let overlap = usize::try_from(edge.0 - range.start.0).unwrap_or_default();
+        self.transport
+            .stage(&next.versions, next.window.edges[overlap])?;
+        self.staged = Some(Box::new(next));
+        Ok(())
+    }
+
+    /// Recover the next section for revalidation after pausing or redirecting.
+    pub fn unstage(&mut self) -> Option<PreparedComparison> {
+        let next = self.staged.take()?;
+        let clock = &mut self.transport;
+        clock.control.stage_epoch.fetch_add(1, Ordering::Release);
+        // Discard any already rendered but as yet inaudible continuation.
+        if clock.playing() {
+            clock.generation = clock.generation.wrapping_add(2);
+            clock.publish(clock.sample, true);
+        }
+        Some(*next)
     }
 
     /// Recover the outgoing window after the audio clock has switched.
@@ -785,25 +999,38 @@ impl ComparisonPlayer {
     }
 
     fn follow(&mut self, now: Instant) {
-        let Some(next) = self.pending.as_ref() else {
-            self.transport.update(&self.prepared.window, now);
-            return;
-        };
         let clock = &mut self.transport;
-        if clock.playing() {
-            clock.update(&next.window, now);
-            if clock.current.is_none() {
-                return;
+        let old_slot = clock.slot;
+        clock.update(&self.prepared.window, now);
+        let next = if self.pending.is_some() {
+            if clock.playing() {
+                if clock.current.is_none() {
+                    return;
+                }
+            } else {
+                if clock.control.loaded_window.load(Ordering::Acquire) != (clock.window_bit != 0) {
+                    return;
+                }
+                clock.sample = 0;
             }
+            self.pending.take()
+        } else if clock.slot != old_slot {
+            self.staged.take()
         } else {
-            if clock.control.loaded_window.load(Ordering::Acquire) != (clock.window_bit != 0) {
-                return;
-            }
-            clock.sample = 0;
-        }
-        if let Some(mut next) = self.pending.take() {
+            None
+        };
+        if let Some(mut next) = next {
             std::mem::swap(&mut *next, &mut self.prepared);
             self.previous = Some(next);
+        }
+        if self.buffering()
+            && self.prepared.window.range.end
+                == self.prepared.documents[0]
+                    .duration
+                    .max(self.prepared.documents[1].duration)
+        {
+            self.toggle();
+            self.finished = true;
         }
     }
 
@@ -857,7 +1084,8 @@ impl ComparisonPlayer {
         self.transport.playing()
     }
     pub fn toggle(&mut self) {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.finished {
+            self.finished = false;
             self.transport.sample = 0;
         }
         self.transport.toggle();
@@ -888,6 +1116,7 @@ impl ComparisonPlayer {
     }
     /// Scrubbing pauses on the exact first sample of the selected frame.
     pub fn seek(&mut self, at: TimeCode) {
+        self.finished = false;
         if self.playing() {
             self.toggle();
         }
@@ -937,7 +1166,7 @@ mod tests {
                 -0.1, -0.1, -0.2, -0.2, -0.3, -0.3, -0.4, -0.4, -0.5, -0.5,
             ]),
         ];
-        let (mut clock, mut output) = Transport::pair(&versions);
+        let (mut clock, mut output) = Transport::pair(&versions, 1_000);
         let at = |ms| Duration::from_millis(ms);
         let start = Instant::now();
         let mut buf = [0_f32; 6];
@@ -973,7 +1202,7 @@ mod tests {
     fn live_window_changes_share_the_output_and_follow_the_audible_block() {
         let first = [version(vec![0.1; 10]), version(vec![0.2; 10])];
         let second = [version(vec![0.3; 8]), version(vec![0.4; 8])];
-        let (mut clock, mut output) = Transport::pair(&first);
+        let (mut clock, mut output) = Transport::pair(&first, 1_000);
         let next = Window {
             range: TimeCode(2)..TimeCode(4),
             rate: 1_000,
@@ -1011,11 +1240,85 @@ mod tests {
     }
 
     #[test]
+    fn continuous_audio_splits_a_device_block_and_times_the_picture_at_the_seam() {
+        let first = [
+            version(vec![0.0; 6]),
+            version(vec![0.1, 0.1, 0.2, 0.2, 0.3, 0.3]),
+        ];
+        let second = [
+            version(vec![0.0; 8]),
+            version(vec![0.3, 0.3, 0.4, 0.4, 0.5, 0.5, 0.6, 0.6]),
+        ];
+        let (mut clock, mut output) = Transport::pair(&first, 1_000);
+        let window = Window {
+            range: TimeCode(0)..TimeCode(2),
+            rate: 1_000,
+            edges: vec![0, 2, 3],
+        };
+        let origin = Instant::now();
+        let at = |ms| origin + Duration::from_millis(ms);
+        clock.control.continuous.store(true, Ordering::Release);
+        clock.control.b.store(true, Ordering::Release);
+        clock.toggle();
+        clock.stage(&second, 1).unwrap();
+        let mut pcm = [0.0_f32; 10];
+        output.fill(&mut pcm, 2, at(10));
+        assert_eq!(pcm, [0.1, 0.1, 0.2, 0.2, 0.3, 0.3, 0.4, 0.4, 0.5, 0.5]);
+        clock.update(&window, at(12));
+        assert_eq!((clock.slot, clock.sample), (0, 2));
+        clock.update(&window, at(13));
+        assert_eq!(
+            (clock.slot, clock.sample, clock.shown),
+            (1, 1, ComparisonSide::B)
+        );
+        output.fill(&mut pcm, 2, at(15));
+        assert_eq!(pcm, [0.6, 0.6, 0., 0., 0., 0., 0., 0., 0., 0.]);
+        clock.update(&window, at(18));
+        assert!(clock.current.unwrap().waiting);
+        assert_eq!((clock.slot, clock.sample), (1, 3));
+        clock.stage(&first, 0).unwrap();
+        output.fill(&mut pcm, 2, at(20));
+        assert_eq!(pcm, [0.1, 0.1, 0.2, 0.2, 0.3, 0.3, 0., 0., 0., 0.]);
+        clock.update(&window, at(20));
+        assert_eq!((clock.slot, clock.sample), (0, 0));
+    }
+
+    #[test]
+    fn pause_while_a_boundary_is_in_flight_returns_to_the_audible_slot() {
+        let first = [version(vec![0.1; 6]), version(vec![0.2; 6])];
+        let second = [version(vec![0.3; 10]), version(vec![0.4; 10])];
+        let (mut clock, mut output) = Transport::pair(&first, 1_000);
+        let window = Window {
+            range: TimeCode(0)..TimeCode(1),
+            rate: 1_000,
+            edges: vec![0, 3],
+        };
+        let now = Instant::now();
+        clock.control.continuous.store(true, Ordering::Release);
+        clock.toggle();
+        clock.stage(&second, 0).unwrap();
+        let mut pcm = [0.0_f32; 8];
+        output.fill(&mut pcm, 2, now);
+        clock.update(&window, now + Duration::from_millis(1));
+        assert_eq!(clock.sample, 1);
+        clock.toggle();
+        output.fill(&mut pcm, 2, now + Duration::from_millis(4));
+        assert_eq!(pcm, [0.; 8]);
+        clock.toggle();
+        output.fill(&mut pcm, 2, now + Duration::from_millis(8));
+        assert_eq!(pcm, [0.1, 0.1, 0.1, 0.1, 0.3, 0.3, 0.3, 0.3]);
+        clock.update(&window, now + Duration::from_millis(9));
+        assert_eq!((clock.slot, clock.sample), (0, 2));
+        clock.update(&window, now + Duration::from_millis(10));
+        assert_eq!((clock.slot, clock.sample), (1, 0));
+    }
+
+    #[test]
     fn either_revoked_input_silences_the_entire_comparison() {
         let origin = MediaSourceOrigin::new_project();
         let mut versions = [version(vec![0.5; 2]), version(vec![0.5; 2])];
         versions[1].grant = origin.legacy_media();
-        let (mut clock, mut output) = Transport::pair(&versions);
+        let (mut clock, mut output) = Transport::pair(&versions, 1_000);
         clock.toggle();
         origin.revoke_legacy_media();
         let mut buf = [1_f32; 8];

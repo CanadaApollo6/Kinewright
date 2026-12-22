@@ -181,6 +181,7 @@ pub(crate) struct Review {
     centre: TimeCode,
     side: Side,
     autoplay: bool,
+    continuous: bool,
 }
 
 impl Drop for Review {
@@ -339,9 +340,7 @@ impl KinewrightApp {
     ) -> bool {
         let response = ui
             .add_enabled(enabled, egui::Button::new("Play A/B"))
-            .on_hover_text(
-                "Loop the live edit and this branch around the main playhead before merging",
-            );
+            .on_hover_text("Compare the live edit and this branch from near the main playhead");
         if enabled && !response.clicked() {
             self.offer_loop(ui, self.branch_key(thread, branch));
         }
@@ -373,7 +372,7 @@ impl KinewrightApp {
         );
         if ui
             .button("Play A/B")
-            .on_hover_text("Loop both versions around the frame kept for B")
+            .on_hover_text("Compare both versions from near the frame kept for B")
             .clicked()
         {
             self.start_comparison(ui.ctx(), key);
@@ -501,6 +500,7 @@ impl KinewrightApp {
             centre,
             side: Side::A,
             autoplay: true,
+            continuous: true,
             progress,
             cancel,
             state: State::Failed(String::new()),
@@ -592,6 +592,7 @@ impl Review {
             self.state = match rx.try_recv() {
                 Ok(Ok(mut monitor)) if self.origin.matches_branch(app) => {
                     monitor.player.set_side(self.side);
+                    monitor.player.set_continuous(self.continuous);
                     if self.autoplay {
                         monitor.player.toggle();
                     }
@@ -676,6 +677,7 @@ impl Review {
                         let request = monitor.show(ui, &self.sources);
                         self.side = monitor.player.side();
                         self.autoplay = monitor.player.playing();
+                        self.continuous = monitor.player.continuous();
                         if !close {
                             reload = monitor.drive_neighbors(
                                 app,
@@ -791,12 +793,27 @@ impl Monitor {
                 p.seek(TimeCode(p.position().0 + 1));
             }
             ui.separator();
+            if !compact
+                && ui
+                    .selectable_label(p.continuous(), "Continuous")
+                    .on_hover_text("Play through to the end of the longer cut")
+                    .clicked()
+            {
+                p.set_continuous(true);
+            }
+            if ui
+                .selectable_label(!p.continuous(), "Loop")
+                .on_hover_text("Repeat the visible section")
+                .clicked()
+            {
+                p.set_continuous(compact && !p.continuous());
+            }
             if compact {
                 time_display(ui, p.position(), fps);
                 return;
             }
             ui.label(format!(
-                "Loop   {}  –  {}",
+                "{}  –  {}",
                 format_timecode(range.start, fps),
                 format_timecode(range.end, fps)
             ));
@@ -824,7 +841,10 @@ impl Monitor {
             ui.horizontal(|ui| {
                 let compact = ui.available_width() < 540.0;
                 for direction in [Direction::Previous, Direction::Next] {
-                    if let Some(at) = self.neighbors.button(ui, direction, compact) {
+                    if let Some(at) =
+                        self.neighbors
+                            .button(ui, direction, compact, self.player.continuous())
+                    {
                         reload = Some(at);
                     }
                 }
@@ -843,7 +863,7 @@ impl Monitor {
                 }
                 ui.label(format_timecode(TimeCode(self.centre), sources.fps));
             });
-            self.neighbors.status(ui);
+            self.neighbors.status(ui, self.player.buffering());
         }
         reload
     }
@@ -1258,6 +1278,86 @@ mod tests {
         }
     }
 
+    fn wait_for_continuation(app: &mut KinewrightApp, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            paint(app, ctx, None);
+            let State::Ready(m) = &app.comparison.as_ref().unwrap().state else {
+                panic!("lost playback")
+            };
+            if m.neighbors.armed() {
+                return;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn continuous_review_buffers_advances_and_skips_overlap_at_the_end() {
+        use kinewright_media::test_support::single_clip_document;
+        let file = colour_clip(
+            "red:s=160x90:r=6:d=10,drawbox=color=blue:t=fill:enable='gte(t,4)',drawbox=color=green:t=fill:enable='gte(t,8)'",
+        );
+        let mut retire = crate::studio::tests::Retire::default();
+        let probe = kinewright_media::FfmpegMediaEngine::legacy_fixture().unwrap();
+        let doc = single_clip_document(probe.probe(file.path()).unwrap());
+        drop(probe);
+        let clip = doc.tracks[0].clips[0].id;
+        let (mut app, engine) = in1_harness(doc);
+        retire.arm(&engine);
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        egui_extras::install_image_loaders(&ctx);
+        app.poll_background(&ctx);
+        let branch = app.focused().threads[0].branch.clone();
+        branch
+            .core()
+            .request(Command::Do(Operation::SetClipEnabled {
+                clip,
+                enabled: false,
+            }))
+            .unwrap();
+        app.seek_to(TimeCode(0));
+        app.compare_branch(&ctx, 0, &branch.compare().unwrap());
+        wait(&mut app, &ctx);
+
+        // Consume all four seconds before the UI can accept a worker result.
+        let p = player(&mut app);
+        p.set_side(Side::B);
+        p.test_output(192_020);
+        assert!(p.buffering());
+        assert_eq!(p.position(), TimeCode(23));
+        wait_for_continuation(&mut app, &ctx);
+        let p = player(&mut app);
+        p.test_output(1);
+        assert!(!p.buffering());
+        assert_eq!((p.side(), p.position()), (Side::B, TimeCode(24)));
+        p.set_side(Side::A);
+        wait_for_continuation(&mut app, &ctx);
+        click_button(&mut app, &ctx, draw_monitor, "Loop");
+        let p = player(&mut app);
+        p.test_output(192_000);
+        assert_eq!(p.position(), TimeCode(24));
+        assert!(p.picture().unwrap().rgba[2] > 150);
+        click_button(&mut app, &ctx, draw_monitor, "Continuous");
+        wait_for_continuation(&mut app, &ctx);
+        let p = player(&mut app);
+        p.test_output(192_000);
+        assert_eq!(p.range(), TimeCode(36)..TimeCode(60));
+        assert_eq!(p.position(), TimeCode(48));
+        assert!(p.picture().unwrap().rgba[1] > 80);
+        p.test_output(96_000);
+        assert_eq!(p.position(), TimeCode(59));
+        assert!(!p.playing() && !p.buffering());
+        p.toggle();
+        p.test_output(1);
+        assert_eq!(p.position(), TimeCode(36));
+        paint(&mut app, &ctx, Some(Key::Escape));
+        assert_eq!(app.program_position(), TimeCode(0));
+        in1_shutdown(&mut app);
+    }
+
     #[test]
     fn adjacent_loops_reuse_both_directions_without_interrupting_the_monitor() {
         use kinewright_media::test_support::single_clip_document;
@@ -1286,6 +1386,9 @@ mod tests {
         app.seek_to(TimeCode(36));
         app.compare_branch(&ctx, 0, &branch.compare().unwrap());
         wait(&mut app, &ctx);
+        assert!(player(&mut app).continuous());
+        click_button(&mut app, &ctx, draw_monitor, "Loop");
+        assert!(!player(&mut app).continuous());
         let initial = player(&mut app).picture().unwrap().rgba.clone();
         assert!(initial[2] > 150);
         let grant = app.focused().legacy_media().unwrap();

@@ -141,16 +141,21 @@ the second version, pause near the change and choose **Keep B still**. Open
 Playback uses the frame kept for B as the centre for both cuts.
 
 With the review panel open, pause for a moment. **Preparing A/B…** means
-Kinewright is building the loop in memory. You can choose **Play A/B** right
+Kinewright is preparing the first section. You can choose **Play A/B** right
 away to continue that work or wait for **A/B ready**. The audio device opens
 only when you press Play.
 
-During playback, Kinewright prepares **Next loop** first, then **Previous
-loop**. Each button lights up when its loop is ready. You can choose a loop
-while it is still preparing. The current section keeps playing until the
-new one is ready. Playback stays on the same audio device and starts the
-new section on the selected cut. At either end of the edit, adjacent loops
-can overlap to keep a full loop in view.
+**Continuous** starts at the beginning of the section around your playhead
+and plays through to the end of the longer cut. Kinewright prepares the next
+section first, then the previous one. Each navigation button lights up when
+its section is ready. Playback stays on the same audio device and keeps your
+choice of A or B. If two sections overlap near the end, continuous playback
+skips the part you already heard.
+
+If you see **Buffering**, the last picture holds and audio goes quiet until
+the next section is ready. Playback resumes where it left off. If preparation
+fails, choose **Next** to retry. At the end, playback pauses on the last
+frame. Press **Space** to replay the final section.
 
 The player keeps up to three sections in memory, each with both cuts.
 Press **Esc** to return to the saved playhead. If the original section is
@@ -161,16 +166,17 @@ permissions again before using saved pictures and sound.
 
 | Control | Result |
 | --- | --- |
-| **A** or **B** | Switch picture and sound without restarting the loop. When paused, compare the exact same frame. |
+| **A** or **B** | Switch picture and sound at the current timeline position. When paused, compare the exact same frame. |
 | **Space** | Pause or resume both cuts together. |
 | **←** or **→** | Pause and step one frame. |
 | Click or drag on either peak row | Pause at that frame. Each row shows the highest audio sample magnitude for each frame. |
-| **Previous loop** or **Next loop** | Start the adjacent section at its first frame. If paused, stay paused. |
+| **Loop** | Repeat the visible section. Choose **Continuous** to play through again. On a narrow monitor, toggle **Loop** off. |
+| **Previous** or **Next** | Start the adjacent section at its first frame. If paused, stay paused. |
 | **Centre on** | Choose a section anywhere in the edit. |
 | **Esc** or **Return** button | Leave review and return to the saved playhead, paused. |
 
-The player prepares up to four seconds or 240 frames per cut, whichever is
-shorter. It uses proxy pictures and the timeline mix on one audio device
+Each section lasts up to four seconds or 240 frames, whichever is shorter.
+The player uses proxy pictures and the timeline mix on one audio device
 clock. Both cuts need the same frame rate. Matching uses timeline positions,
 so moving a shot or trimming a pause changes what you see and hear at the
 same timecode. Past the shorter cut’s end, its monitor goes blank and its
