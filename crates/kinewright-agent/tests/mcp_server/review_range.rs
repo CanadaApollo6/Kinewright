@@ -185,7 +185,34 @@ async fn fractional_review_keeps_the_earliest_words_across_tracks() {
     );
     assert_eq!(words[1]["text"], "0");
     assert_eq!(words[1]["start"], 2);
+    assert_eq!(words[1]["project_samples"]["start"], 3_203);
     assert_eq!(words[63]["text"], "62");
+
+    let source = invoke_capability(
+        &client,
+        "get_review_range",
+        json!({"expected_revision":0,"asset_id":42,"range":{"start":0,"end":67},"format":"frames_and_audio"}),
+    )
+    .await;
+    assert_success(&source);
+    let program_wav = BASE64
+        .decode(&reply.content[2].as_audio().unwrap().data)
+        .unwrap();
+    let source_wav = BASE64
+        .decode(&source.content[2].as_audio().unwrap().data)
+        .unwrap();
+    let lead_samples = 3_203 - 1_601;
+    let program_pcm = &program_wav[44 + lead_samples * 4..];
+    let source_pcm = &source_wav[44..];
+    assert!(source_pcm.iter().any(|&byte| byte != 0));
+    assert_eq!(program_pcm.len(), source_pcm.len());
+    let first_mismatch = program_pcm
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(source_pcm.as_chunks::<4>().0)
+        .position(|(actual, expected)| actual != expected);
+    assert_eq!(first_mismatch, None, "first differing stereo sample");
     client.cancel().await.unwrap();
     server.shutdown();
 }

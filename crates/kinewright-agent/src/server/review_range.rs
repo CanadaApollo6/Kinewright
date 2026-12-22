@@ -139,6 +139,8 @@ impl KinewrightMcp {
         } else {
             args.format
         };
+        let source = args.asset_id.is_some();
+        let sound = sound::review_sound(self.analysis.as_ref(), document, range.clone(), source)?;
         let media = self
             .analysis
             .review_range(Arc::clone(document), range.clone(), format)
@@ -150,7 +152,6 @@ impl KinewrightMcp {
             let slot = next.min(frames.len() - 2);
             frames[slot] = args.range.start;
         }
-        let source = args.asset_id.is_some();
         let target = if source {
             "source"
         } else if args.plan_id.is_some() {
@@ -158,7 +159,6 @@ impl KinewrightMcp {
         } else {
             "program"
         };
-        let sound = sound::review_sound(self.analysis.as_ref(), document, range.clone(), source)?;
         let manifest = json!({
             "timeline_revision": args.expected_revision,
             "target": target,

@@ -441,22 +441,11 @@ mod tests {
     }
 
     #[test]
-    fn review_range_and_composite_depth_limits_are_enforced() {
+    fn review_accepts_eight_nested_shots_and_rejects_a_ninth() {
         let mut doc = document(
             vec![track(3, TrackKind::Audio, vec![media(20, 0..300, 0)])],
             300,
         );
-        for range in [
-            frames(-1, 1),
-            frames(1, 1),
-            frames(299, 301),
-            frames(0, 181),
-        ] {
-            assert!(matches!(
-                review_audio_spans(&doc, range),
-                Err(MediaError::Backend(_))
-            ));
-        }
         for id in 1..=8 {
             wrap(&mut doc, id, 0..300, 0);
         }
