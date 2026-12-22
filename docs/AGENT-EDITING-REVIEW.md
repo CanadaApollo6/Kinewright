@@ -41,6 +41,43 @@ ability to receive that performance as separate questions. The
 and [mix comparisons](../crates/kinewright-media/src/mo3_sound_fixtures.rs)
 cover the underlying behavior in the workspace suite.
 
+## Trim on the timeline
+
+Pick a tool at the left of the timeline toolbar or press its shortcut.
+Watch the clip edges and frame count while you drag. Release to apply
+the edit in one undo step, or press **Esc** to cancel.
+
+| Tool | Gesture | What changes |
+| --- | --- | --- |
+| **N** Roll | Drag either edge where two clips meet. | The cut moves. One clip gets longer and the other gets shorter. |
+| **Y** Slip | Drag a clip right for earlier source frames or left for later ones. | The source In and Out change. The clip stays in its slot. |
+| **U** Slide | Drag a clip that touches a neighbor on each side. | The clip moves with its source intact. Its neighbors trim to fit. |
+| **V** Select | Drag a clip or one of its edges. | Return to ordinary moves and edge trims. |
+
+For a **J-cut**, press **N**, hold **Shift** and drag the audio cut left
+so the next voice starts before the picture changes. Drag it right for
+an **L-cut** so the outgoing voice carries over the next shot. The clips
+stay linked. Roll either cut again without Shift to move both by the same
+number of frames and keep the offset.
+
+When a picture-only cutaway interrupts an interview, use **U** to slide
+the cutaway without moving the sound. If both interview segments overlap
+their linked, continuous sound, **Y** on either segment slips all three
+clips together. This also works when a J-cut or L-cut shortens the overlap
+at one end. If you cut picture and sound together before adding the
+cutaway, you can slip the dialogue under it independently.
+
+Check the clip count in the Slip readout before releasing. Some transcript
+edits leave several pieces with the same link. To match pieces across
+tracks, Slip and Slide look for an overlap of at least three quarters
+of the shorter piece. For an unmatched piece, they also check whether
+overlapping clips play the same source frames in sync. A single linked
+pair stays together even if offset.
+
+Hold **Alt** to bypass snapping during a roll or slide. If a trim would
+run past the available media or land between source frames at a different
+frame rate, the timeline explains why it cannot apply the edit.
+
 ## Audition a range
 
 Ask the editor to “play the cut into the reaction, try starting the next
@@ -340,8 +377,8 @@ should determine the next development work.
 
 ## What I would prioritize after that
 
-- **Premiere-style cutting.** Fast source selection, separate picture and
-  sound trims, rolling a cut while looping it, and reliable scrubbing on a
+- **Premiere-style cutting.** Fast source selection, rolling a cut while
+  looping it, and reliable scrubbing on a
   long dialogue timeline. Reproduce the [reported talk playback holds](PF1-PLAYBACK-PERFORMANCE.md)
   on the actual machine before trusting a timing comparison.
 - **Resolve-style finishing.** Make matching adjacent shots, isolating a

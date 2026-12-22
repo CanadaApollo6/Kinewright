@@ -14,6 +14,7 @@ use kinewright_core::{
 use kinewright_media::{RoomToneStore, timeline_source_at};
 
 use drag::DragTarget;
+pub(crate) use drag::trim::TimelineTool;
 
 use crate::{
     app::KinewrightApp,
@@ -70,7 +71,7 @@ pub(crate) fn is_internal_marker(marker: &Marker) -> bool {
     marker.label.starts_with(INTERNAL_MARKER_LABEL_PREFIX)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ClipBounds {
     id: ClipId,
     start: i64,
@@ -1338,6 +1339,46 @@ impl KinewrightApp {
         }
     }
 
+    fn timeline_tool_picker(&mut self, ui: &mut egui::Ui) {
+        let binding = |tool| {
+            crate::keys::KEYMAP
+                .iter()
+                .find(|binding| binding.action == crate::keys::KeyAction::Tool(tool))
+        };
+        let key = |tool| binding(tool).map_or("", |binding| binding.shortcut);
+        let active = self.timeline_tool;
+        let picker = egui::ComboBox::from_id_salt("timeline-tool")
+            .selected_text(format!("{}  {}", active.name(), key(active)))
+            .show_ui(ui, |ui| {
+                egui::Grid::new("timeline-tool-list")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        for tool in TimelineTool::ALL {
+                            let label =
+                                binding(tool).map_or(tool.name(), |binding| binding.description);
+                            let item = ui
+                                .selectable_value(&mut self.timeline_tool, tool, label)
+                                .on_hover_text(tool.hint());
+                            crate::mixer_ui::record_keyed_rect(
+                                "timeline_tool",
+                                tool as u64,
+                                item.rect,
+                            );
+                            ui.label(
+                                egui::RichText::new(key(tool))
+                                    .monospace()
+                                    .color(color::TEXT_SECONDARY),
+                            );
+                            ui.end_row();
+                        }
+                    });
+            });
+        crate::mixer_ui::record_strip_rect("timeline_tool", picker.response.rect);
+        picker
+            .response
+            .on_hover_text(format!("{} tool. {}", active.name(), active.hint()));
+    }
+
     // Timeline interaction intentionally maps exact frames to egui's f32 pixel coordinate space.
     #[allow(
         clippy::too_many_lines,
@@ -1358,6 +1399,8 @@ impl KinewrightApp {
             egui::vec2(ui.available_width(), size::TIMELINE_TOOLBAR_HEIGHT),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
+                self.timeline_tool_picker(ui);
+                ui.separator();
                 if icons::button(ui, Icon::Split, "Split at playhead (S)").clicked() {
                     self.split_at_playhead();
                 }
@@ -1631,6 +1674,13 @@ impl KinewrightApp {
                         .as_ref()
                         .map(|boxing| selection.boxed(&boxing.clips, adding));
                     let lit = boxed.as_ref().unwrap_or(&selection).with_links(&document);
+                    let committed = Arc::clone(&document);
+                    let tool = self.timeline_tool;
+                    let edge_cursor = if tool == TimelineTool::Roll {
+                        egui::CursorIcon::ResizeColumn
+                    } else {
+                        egui::CursorIcon::ResizeHorizontal
+                    };
                     // While a drag is held, every lane shows what releasing it
                     // would produce.
                     let document = Arc::clone(&drag.shown);
@@ -1686,6 +1736,11 @@ impl KinewrightApp {
                                 ui.make_persistent_id(("clip-body", clip.id.0)),
                                 egui::Sense::click_and_drag(),
                             );
+                            let body = if matches!(tool, TimelineTool::Slip | TimelineTool::Slide) {
+                                body.on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                            } else {
+                                body
+                            };
                             let left = ui
                                 .interact(
                                     egui::Rect::from_min_max(
@@ -1698,7 +1753,7 @@ impl KinewrightApp {
                                     ui.make_persistent_id(("clip-left", clip.id.0)),
                                     egui::Sense::drag(),
                                 )
-                                .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                                .on_hover_cursor(edge_cursor);
                             let right = ui
                                 .interact(
                                     egui::Rect::from_min_max(
@@ -1711,7 +1766,7 @@ impl KinewrightApp {
                                     ui.make_persistent_id(("clip-right", clip.id.0)),
                                     egui::Sense::drag(),
                                 )
-                                .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                                .on_hover_cursor(edge_cursor);
 
                             let envelope_kind = match &clip.content {
                                 ClipContent::Media => asset.map(|asset| band_kind(clip, asset)),
@@ -2110,7 +2165,17 @@ impl KinewrightApp {
                                         selected_asset = asset.map(|asset| asset.id);
                                     }
                                     let along = held.contains(&clip.id).then_some(held);
-                                    drag::start(ui, target, along.unwrap_or_default(), frame_at);
+                                    let modifiers = ui.input(|input| input.modifiers);
+                                    if let Some(target) = drag::trim::grip(
+                                        &committed, revision, tool, target, modifiers,
+                                    ) {
+                                        drag::start(
+                                            ui,
+                                            target,
+                                            along.unwrap_or_default(),
+                                            frame_at,
+                                        );
+                                    }
                                     selected_marker = None;
                                 }
                             }
@@ -2528,6 +2593,7 @@ impl KinewrightApp {
                             ),
                         );
                     }
+                    let readout = drag.readout.clone();
                     if drag.commit.is_some() || drag.notice.is_some() {
                         finished_drag = Some(drag);
                     }
@@ -2548,6 +2614,21 @@ impl KinewrightApp {
                             color::ACCENT,
                             egui::Stroke::NONE,
                         ));
+                    }
+                    if let Some(readout) = &readout
+                        && let Some(lane) = lanes.iter().position(|track| {
+                            document.tracks.get(*track).map(|track| track.id) == Some(readout.track)
+                        })
+                    {
+                        paint_trim_readout(
+                            &painter,
+                            egui::Rect::from_min_size(
+                                egui::pos2(rect.left(), lane_top(lane)),
+                                egui::vec2(rect.width(), track_height),
+                            ),
+                            rect.left() + readout.frame as f32 * pixels_per_frame,
+                            readout,
+                        );
                     }
                 });
             if (output.state.offset.x - animated_scroll).abs() > 0.5 {
@@ -2698,6 +2779,11 @@ fn edge_handle_width(clip_width: f32) -> f32 {
     EDGE_HANDLE_WIDTH.min(clip_width / 4.0)
 }
 
+fn lane_caption(track: &kinewright_core::Track, index: usize) -> (String, Icon) {
+    let (label, icon) = track_caption_and_icon(track.kind, index);
+    (track.name.clone().unwrap_or(label), icon)
+}
+
 /// Track indices from the top lane down: video with the topmost layer first,
 /// then audio in document order.
 ///
@@ -2716,6 +2802,85 @@ fn lane_order(document: &Document) -> Vec<usize> {
     lanes.reverse();
     lanes.extend(of(TrackKind::Audio));
     lanes
+}
+
+fn trim_readout_rect(inside: egui::Rect, lane: egui::Rect, x: f32, size: egui::Vec2) -> egui::Rect {
+    let y = [
+        lane.top() - space::HALF - size.y,
+        lane.bottom() + space::HALF,
+    ]
+    .into_iter()
+    .find(|y| *y >= inside.top() && *y + size.y <= inside.bottom())
+    .unwrap_or(lane.top() + space::HALF);
+    let min = egui::pos2(
+        (x + space::ONE)
+            .min(inside.right() - size.x)
+            .max(inside.left()),
+        y.min(inside.bottom() - size.y).max(inside.top()),
+    );
+    egui::Rect::from_min_size(min, size)
+}
+
+fn paint_trim_readout(painter: &egui::Painter, lane: egui::Rect, x: f32, readout: &drag::Readout) {
+    let inside = painter.clip_rect().shrink(space::ONE);
+    let pad = egui::vec2(space::TWO, space::ONE);
+    let wrap = (inside.width() - pad.x * 2.0).max(space::EIGHT);
+    let caption = |text: &str, font, color| painter.layout(text.to_owned(), font, color, wrap);
+    let text = caption(
+        &readout.text,
+        egui::FontId::monospace(type_size::CAPTION),
+        color::TEXT_PRIMARY,
+    );
+    let reason = readout.refusal.as_deref().map(|reason| {
+        caption(
+            reason,
+            egui::FontId::proportional(type_size::CAPTION),
+            color::STATUS_DANGER,
+        )
+    });
+    let text_height = text.size().y;
+    let inner = egui::vec2(
+        text.size()
+            .x
+            .max(reason.as_ref().map_or(0.0, |reason| reason.size().x)),
+        text_height
+            + reason
+                .as_ref()
+                .map_or(0.0, |reason| space::HALF + reason.size().y),
+    );
+    let size = inner + pad * 2.0;
+    let frame = trim_readout_rect(inside, lane, x, size);
+    let min = frame.min;
+    let edge = if reason.is_some() {
+        color::STATUS_DANGER
+    } else {
+        color::BORDER_STRONG
+    };
+    painter.rect(
+        frame,
+        radius::SM,
+        color::SURFACE_RAISED,
+        egui::Stroke::new(1.0, edge),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(min + pad, text, color::TEXT_PRIMARY);
+    if let Some(reason) = reason {
+        painter.galley(
+            min + pad + egui::vec2(0.0, text_height + space::HALF),
+            reason,
+            color::STATUS_DANGER,
+        );
+    }
+    #[cfg(test)]
+    crate::mixer_ui::record_keyed_rect(
+        &format!(
+            "timeline_trim_readout:{}\n{}",
+            readout.text,
+            readout.refusal.as_deref().unwrap_or_default()
+        ),
+        0,
+        frame,
+    );
 }
 
 /// Where a clip would land if the drop were allowed.
@@ -2777,12 +2942,11 @@ fn paint_track_labels(
             [lane.left_bottom(), lane.right_bottom()],
             egui::Stroke::new(1.0, color::BORDER_SUBTLE),
         );
-        let (label, icon) = track_caption_and_icon(track.kind, index);
-        let label = track.name.as_deref().unwrap_or(&label);
+        let (label, icon) = lane_caption(track, index);
         let left = lane.left() + space::TWO;
         let width = mix_toggle_column_x(lane) - left - space::ONE;
         let mut job = egui::text::LayoutJob::simple(
-            label.to_owned(),
+            label.clone(),
             egui::FontId::new(type_size::CAPTION, egui::FontFamily::Proportional),
             color::TEXT_PRIMARY,
             width,
@@ -4343,19 +4507,22 @@ fn next_marker_id(document: &Document) -> Option<MarkerId> {
         .map(MarkerId)
 }
 
+impl ClipBounds {
+    fn of(document: &Document, clip: &Clip) -> Option<Self> {
+        Some(Self {
+            id: clip.id,
+            start: clip.timeline_start.0,
+            end: clip_end(document, clip)?.0,
+        })
+    }
+}
+
 fn collect_clip_bounds(document: &kinewright_core::Document) -> Vec<ClipBounds> {
     document
         .tracks
         .iter()
         .flat_map(|track| &track.clips)
-        .filter_map(|clip| {
-            let duration = document.clip_duration(clip).ok()?;
-            Some(ClipBounds {
-                id: clip.id,
-                start: clip.timeline_start.0,
-                end: clip.timeline_start.0.saturating_add(duration.0),
-            })
-        })
+        .filter_map(|clip| ClipBounds::of(document, clip))
         .collect()
 }
 
