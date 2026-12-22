@@ -18,11 +18,15 @@ fn fixture() -> GeneratedMedia {
 fn fixture_at(rate: &str) -> GeneratedMedia {
     let video =
         format!("color=black:s=160x90:r={rate}:d=3,drawbox=color=white:t=fill:enable='gte(t,1.5)'");
+    cue_fixture(&video)
+}
+
+fn cue_fixture(video: &str) -> GeneratedMedia {
     let mut args = vec![
         "-f",
         "lavfi",
         "-i",
-        &video,
+        video,
         "-f",
         "lavfi",
         "-i",
@@ -503,17 +507,7 @@ async fn codex_gets_one_inline_manifest_and_actual_picture_and_sound() {
         .serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
         .await
         .unwrap();
-    let result = client
-        .call_tool(
-            rmcp::model::CallToolRequestParams::new("invoke_capability").with_arguments(
-                json!({"name":"get_review_range","arguments": request()})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            ),
-        )
-        .await
-        .unwrap();
+    let result = invoke_capability(&client, "get_review_range", request()).await;
     assert_success(&result);
     assert!(result.structured_content.is_none());
     assert_eq!(result.content.len(), 3);
@@ -536,6 +530,190 @@ async fn codex_gets_one_inline_manifest_and_actual_picture_and_sound() {
     );
     assert_eq!(result.content[1].as_image().unwrap().mime_type, "image/png");
     assert_eq!(result.content[2].as_audio().unwrap().mime_type, "audio/wav");
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
+fn frame_is_white(image: &rmcp::model::ContentBlock, mime: &str) -> bool {
+    let block = image.as_image().unwrap();
+    assert_eq!(block.mime_type, mime);
+    let decoded = image::load_from_memory(&BASE64.decode(&block.data).unwrap())
+        .unwrap()
+        .into_luma8();
+    assert_eq!(decoded.dimensions(), (160, 90));
+    decoded.get_pixel(80, 45).0[0] > 160
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn motion_keeps_a_one_frame_flash_and_labels_fractional_wav_boundaries_on_codex() {
+    let input = cue_fixture(
+        "color=black:s=160x90:r=30000/1001:d=3,drawbox=color=white:t=fill:enable='eq(n,17)'",
+    );
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let mut asset = media.probe(input.path()).unwrap();
+    asset.id = AssetId(42);
+    let core = Core::for_test(single_clip_document(asset)).unwrap();
+    let server = McpServer::start(core, media.clone(), media).unwrap();
+    let mut info = rmcp::model::ClientInfo::default();
+    info.client_info.name = "codex-mcp-client".into();
+    let client = info
+        .serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+        .await
+        .unwrap();
+    let args = json!({"expected_revision":0,"range":{"start":1,"end":49},"format":"motion"});
+    let result = invoke_capability(&client, "get_review_range", args).await;
+    assert_success(&result);
+    assert!(result.structured_content.is_none());
+    assert_eq!(result.content.len(), 100);
+    let text = &result.content.last().unwrap().as_text().unwrap().text;
+    let manifest: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(manifest["format"], "motion");
+    assert_eq!(manifest["resolution"], json!([160, 90]));
+    let at = |n: usize| n * 8_008 / 5;
+    for frame in 1..49 {
+        let offset = at(frame) - at(1);
+        assert_eq!(manifest["landmarks"][frame - 1]["wav_sample"], offset);
+        assert_eq!(
+            result.content[2 * frame - 1].as_text().unwrap().text,
+            format!("frame {frame} at WAV sample {offset}")
+        );
+        assert_eq!(
+            frame_is_white(&result.content[2 * frame], "image/jpeg"),
+            frame == 17,
+            "frame {frame}"
+        );
+    }
+    let wav = BASE64
+        .decode(&result.content[98].as_audio().unwrap().data)
+        .unwrap();
+    assert_eq!(wav.len(), 44 + 4 * (at(49) - at(1)));
+    let inspect = json!({"expected_revision":0,"asset_id":42,"range":{"start":17,"end":18},"format":"motion"});
+    let detail = invoke_capability(&client, "get_review_range", inspect).await;
+    assert_success(&detail);
+    assert_eq!(detail.content.len(), 6);
+    assert!(frame_is_white(&detail.content[2], "image/png"));
+    client.cancel().await.unwrap();
+    let mut claude = rmcp::model::ClientInfo::default();
+    claude.client_info.name = "claude-code".into();
+    let client = claude
+        .serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+        .await
+        .unwrap();
+    let review = invoke_capability(
+        &client,
+        "get_review_range",
+        json!({"expected_revision":0,"range":{"start":16,"end":18},"format":"motion"}),
+    )
+    .await;
+    assert_success(&review);
+    assert!(review.structured_content.is_none());
+    assert_eq!(
+        review.content[3].as_text().unwrap().text,
+        "frame 17 at WAV sample 1602"
+    );
+    assert!(frame_is_white(&review.content[4], "image/jpeg"));
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compare_motion_uses_common_handles_and_delivers_each_cuts_own_picture_and_sound() {
+    let input = fixture();
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let mut asset = media.probe(input.path()).unwrap();
+    asset.id = AssetId(42);
+    mark_tone(&media, &asset);
+    let doc = single_clip_document(asset);
+    let core = Core::for_test(doc.clone()).unwrap();
+    let server = McpServer::start(core.clone(), media.clone(), media.clone()).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+    let position = media.position();
+    let plan = prepare_plan(
+        &client,
+        0,
+        json!([
+            {"op":"trim_clip","clip":1,"new_source":{"start":4,"end":52}},
+            {"op":"move_clip","clip":1,"to_track":1,"to":0}
+        ]),
+    )
+    .await;
+    assert_success(&plan);
+    let id = &plan.structured_content.as_ref().unwrap()["plan_id"];
+    let args = json!({"expected_revision":0,"plan_id":id,"range":{"start":28,"end":46},"handle_frames":4,"format":"compare_motion"});
+    for change in [
+        json!({"plan_id":null}),
+        json!({"asset_id":42}),
+        json!({"handle_frames":5}),
+        json!({"range":{"start":44,"end":49}}),
+        json!({"plan_id":null,"format":"motion","range":{"start":0,"end":45}}),
+    ] {
+        let mut invalid = args.clone();
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        let error = invoke_capability(&client, "get_review_range", invalid).await;
+        assert_eq!(error.is_error, Some(true));
+        assert_eq!(error.content.len(), 1);
+    }
+    let review = invoke_capability(&client, "get_review_range", args.clone()).await;
+    assert_success(&review);
+    assert!(review.structured_content.is_none());
+    let text = &review.content.last().unwrap().as_text().unwrap().text;
+    let manifest: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(manifest["covered"], json!({"start":24,"end":48}));
+    assert_eq!(manifest["plan_id"], *id);
+    assert_eq!(review.content.len(), 102);
+    for (label, target, shift, base) in [("A", "program", 0, 1), ("B", "prepared_plan", 4, 51)] {
+        let take = &manifest["takes"][label];
+        assert_eq!(take["target"], target);
+        assert_eq!(take["cached_words"]["words"][0]["start"], 30 - shift);
+        for n in 0..24 {
+            let frame = 24 + n;
+            let index = base + 2 * n;
+            assert_eq!(
+                review.content[index].as_text().unwrap().text,
+                format!("{label} frame {frame} at WAV sample {}", n * 2000)
+            );
+            assert_eq!(
+                frame_is_white(&review.content[index + 1], "image/jpeg"),
+                frame + shift >= 36
+            );
+            assert_eq!(
+                take["landmarks"][n]["layers"][0]["source_frame"],
+                frame + shift
+            );
+        }
+        let wav = BASE64
+            .decode(&review.content[base + 49].as_audio().unwrap().data)
+            .unwrap();
+        assert_eq!(wav.len(), 44 + 4 * 48_000);
+        let tone = wav[44..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .position(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 980)
+            .unwrap();
+        assert!(
+            tone.abs_diff((6 - shift) * 2000) < 128,
+            "{label} tone at {tone}"
+        );
+    }
+    assert_eq!(query_document(&core), doc);
+    assert_eq!(media.position(), position);
+    assert_success(&client.call_tool(commit_request(0, &plan)).await.unwrap());
+    let stale = invoke_capability(&client, "get_review_range", args).await;
+    assert_eq!(stale.is_error, Some(true));
+    assert!(
+        stale.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("revision conflict")
+    );
     client.cancel().await.unwrap();
     server.shutdown();
 }

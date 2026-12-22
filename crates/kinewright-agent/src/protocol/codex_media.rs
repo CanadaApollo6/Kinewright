@@ -76,7 +76,9 @@ fn compact(frame: &[u8]) -> io::Result<String> {
                 | "render_color_proof"
                 | "inspect_grade_matte"
         )
-        || !(result.contains("image/png") || result.contains("audio/wav"))
+        || !(result.contains("image/png")
+            || result.contains("image/jpeg")
+            || result.contains("audio/wav"))
         || raw.len() - result.len() + SUMMARY.len() > FRAME_BYTES
     {
         return Err(refused());

@@ -157,8 +157,13 @@ served by the runtime. The M36 regression test records:
 | Served MCP runtime (range review) | 7 | 5,660 B | 3,510 B | 998 B |
 | Internal capability registry (nested audio review) | 165 | 2,042,256 B | 1,879,939 B | 135,252 B |
 | Served MCP runtime (nested audio review) | 7 | 5,660 B | 3,510 B | 998 B |
+| Internal capability registry (motion review) | 165 | 2,042,276 B | 1,879,884 B | 135,327 B |
+| Served MCP runtime (motion review) | 7 | 5,660 B | 3,510 B | 998 B |
 
-The `get_review_range` description adds 106 bytes to explain how to trace words through nested shots. The served tools and input schemas stay the same.
+`get_review_range` adds `motion` and `compare_motion`. The format field now
+describes all four choices together. This trims 55 bytes from the input
+schema. The capability description adds 75 bytes. The seven served tools
+stay the same.
 
 Paging `get_import_report` adds 111 B to its input schema and removes 13 B from its description.
 The registry's serialized size rises by 98 B, and the served tool list is unchanged.

@@ -19,7 +19,7 @@ the surrounding silence and the picture together.
 
 | What I can use today | Where I lose information |
 | --- | --- |
-| The ordinary agent can [audition a range](#audition-a-range) of source, program or proposed edit with sound. | The installed Codex CLI carries sampled images and audio. It can miss a flash or a gesture between samples. |
+| The ordinary agent can [audition a range](#audition-a-range) of source, program or proposed edit with sound. | The installed Codex CLI carries ordered pictures and a separate WAV. For every frame, request up to 48 frames or 24 per cut in a comparison. |
 | Studio keeps evidence tied to a revision, and its reviewer can request decoded stills from an output. | The Studio [source evidence reader](../crates/kinewright-agent/src/writer_host/task_context.rs) returns at most 2,048 bytes per frame or audio sample. For common YUV footage this is a prefix of the first plane. At 48 kHz stereo float it is about 5 ms of audio. These are useful decode checks. They cannot convey a performance. |
 | Range review follows picture, sound and cached words through nested shots. | [Studio version review](../crates/kinewright-agent/src/writer_host/review_expectations.rs) still refuses a visible composite. Open the shot to [edit its transcript or inspect its beats](MO3-COMPOSITE-SHOTS.md). |
 | A prepared plan can be checked against a project revision and applied as one undo step. The editor can [loop a branch against the live edit](#compare-two-cuts-in-the-desktop-editor) before merging. | The desktop player needs a branch or two retained Studio versions. A plan that exists only as a preview is available through the agent’s range review. |
@@ -64,12 +64,45 @@ half a second of context on each side of the two-second selection.
 1. Read the revision from `get_timeline_state`. Use program frames for the
    open timeline. To inspect a video source instead, pass `asset_id` and
    use that asset’s own frame rate and frame numbers.
-2. Prepare the edit. Repeat the program request with its `plan_id` and the
-   same revision. Each review uses a temporary document and leaves playback,
-   undo history and the stored plan alone. The plan must preserve the project's
-   media and LUT assets. A conflicting revision requires a fresh inspection.
-3. Compare perceived picture and sound. Commit only the chosen plan. For
-   fine timing, narrow the window to at most 12 frames to see every frame.
+2. Find the moment in the overview. Request `motion` to see every frame
+   around it. For more detail, request one frame with no handles.
+3. Prepare the edit. Use `compare_motion` with its `plan_id` and the same
+   revision. Judge the timing of each take, then commit only the chosen plan.
+   Each review leaves playback, undo history and the stored plan alone. The
+   plan must preserve the project's media and LUT assets. A conflicting
+   revision requires a fresh inspection.
+
+### Compare motion and sound before committing
+
+At 24 fps the following request returns a second of each cut. It includes
+four extra frames on either side of the selection. Replace the revision and
+plan ID with the ones from the current session.
+
+```json
+{
+  "name": "get_review_range",
+  "arguments": {
+    "expected_revision": 12,
+    "plan_id": 3,
+    "range": { "start": 260, "end": 276 },
+    "handle_frames": 4,
+    "format": "compare_motion"
+  }
+}
+```
+
+The reply gives the current program (A) first, then the prepared edit (B).
+Each take has its own ordered frames, stereo WAV, layer map, audio inputs,
+peaks and cached words. Read `takes.A` and `takes.B` in the manifest.
+Both takes must cover the selection at the same frame rate. The shorter cut
+limits the handles for both.
+
+Every picture has an absolute frame label and a `wav_sample` offset from
+the start of its take's WAV. Divide the offset by 48,000 for elapsed seconds.
+At 30000/1001 fps a review starting on frame 1 labels frame 2 with sample
+1,602. The two boundaries fall at samples 1,601 and 3,203.
+
+### Choose the review format
 
 Ranges include the start and exclude the end. Handles stop at the document
 boundaries. The covered interval can span at most six seconds and 360 frames.
@@ -77,9 +110,17 @@ The manifest includes the rational frame rate, actual bounds, audio sample
 count and picture landmarks. Program landmarks identify contributing layers
 through nested shots at those instants. The audio map covers the whole interval.
 
-The selected agent receives the requested media through MCP. Review creates
-no named export. The normal rules for sharing footage with that provider apply.
+Kinewright sends review media to the selected client over MCP. The normal
+rules for sharing footage with that provider apply.
 
+- `motion` returns every frame of a source, program or prepared edit, then
+  the 48 kHz stereo PCM16 WAV. Request up to 48 frames including handles.
+  A one-frame review uses PNG up to 640 pixels on the long edge. Sequences
+  use JPEG up to 384 pixels on the long edge. Check fine detail and color
+  with a full-resolution proof.
+- `compare_motion` uses the same pictures and audio format for up to 24
+  frames per cut including handles. Both motion formats refuse a reply above
+  3.5 MiB. Shorten the range if that happens.
 - `frames_and_audio` returns up to 12 stills in row order and the continuous
   stereo mix as 48 kHz PCM16 WAV. Sound starts at the first covered frame.
   Locate a still in that sound by subtracting the covered start from its
@@ -91,10 +132,24 @@ no named export. The normal rules for sharing footage with that provider apply.
 - `mp4` returns an embedded video resource up to 640 pixels on the long
   edge and 2 MiB. This is a timing preview. Check finishing decisions with
   full-resolution proofs and inspect the encoded delivery separately.
-- Codex MCP clients receive `frames_and_audio` for either request. See
-  `format` for the delivered representation and `requested_format` for the
-  original choice. The server leaves `model_receipt` unconfirmed. A client
-  or model may omit sound or images. State what was actually available.
+
+### Check what reached the agent
+
+Both motion formats put the JSON manifest in the last text block, after
+the labeled pictures and sound. On a timeline with many layers, Codex can
+shorten that text and Claude Code can also omit pictures. Check the frame
+labels for each take. If the client reports truncation or skips a frame,
+request a shorter range around the missing detail. Try eight frames at a time.
+
+Codex MCP clients receive `frames_and_audio` when they request `mp4`.
+Check `format` for the delivered representation and `requested_format` for
+the original choice. Sound requires a model that accepts audio input.
+Claude Code 2.1.355 forwards the pictures and labels but saves the WAV to
+a local file. Kinewright's Claude session cannot play that file. Use the
+per-frame peaks for timing and leave listening judgments to the editor.
+
+The server leaves `model_receipt` unconfirmed. State which pictures and
+sounds you could actually inspect.
 
 ### Trace a word to its source
 
@@ -159,8 +214,18 @@ but extended the cut. Trimming 29 frames of trailing silence in the same plan
 kept the duration at 96 frames. After commit, independent decoding found
 identical picture frames and a 58,000-sample shift at 48 kHz. This exercise
 used a separate audio measurement and motivated the per-frame peak readout.
-A live editing session still needs a performance test with representative
-footage.
+
+I repeated the bounce test through Codex CLI 0.179.0 with a local recording
+endpoint. The 48-frame sequence caught contact on frame 47. A one-frame
+source request confirmed the contact. Comparing frames 36 through 59 gave
+24 images and a WAV for each cut. The proposed ping began four samples into
+frame 47. Its pictures and PCM matched a separate review of the prepared edit.
+
+On a local 720p clip from *Tears of Steel*, I moved the picture six frames
+later and left the sound in place. The overlapping JPEGs matched at that
+offset and the two WAVs matched byte for byte. These checks verify what the
+client sent to the recording endpoint. A hosted model's ability to judge
+an actor's performance still needs a live editing test.
 
 ## Compare two cuts in the desktop editor
 
