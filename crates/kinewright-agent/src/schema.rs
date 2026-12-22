@@ -132,8 +132,13 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 91] = [
 ///   the conversion that happens to already be submittable. The raw
 ///   `ConvertLegacyLook` operation stays legal in `prepare_edit_plan` for a
 ///   node whose asset is already registered; nothing new is blocked.
-pub const UNGENERATED_OPERATION_VARIANTS: [&str; 3] =
-    ["RelinkAsset", "AddLutAsset", "ConvertLegacyLook"];
+/// - `OverwriteMove` is the timeline drag gesture. Agents use explicit edits.
+pub const UNGENERATED_OPERATION_VARIANTS: [&str; 4] = [
+    "RelinkAsset",
+    "AddLutAsset",
+    "ConvertLegacyLook",
+    "OverwriteMove",
+];
 
 /// The shared serde default for a flag whose absence means `true`.
 ///
@@ -292,6 +297,7 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::SplitClip { .. } => "split_clip",
         Operation::TrimClip { .. } => "trim_clip",
         Operation::MoveClip { .. } => "move_clip",
+        Operation::OverwriteMove { .. } => "overwrite_move",
         Operation::ThreePointEdit { .. } => "three_point_edit",
         Operation::PatchedThreePointEdit { .. } => "patched_three_point_edit",
         Operation::SlipClip { .. } => "slip_clip",
@@ -362,10 +368,7 @@ pub fn schema_object<T: schemars::JsonSchema>() -> Arc<JsonObject> {
 /// vocabulary would make this the largest schema in the registry, so it names
 /// the operations and says where to read each one's fields.
 fn describe_shot_edit(input: &mut Value) {
-    let names = variant_names()
-        .into_iter()
-        .filter(|name| !matches!(name.as_str(), "InComposite" | "RelinkAsset" | "AddLutAsset"))
-        .collect::<Vec<_>>();
+    let names = shot_edit_names().collect::<Vec<_>>();
     input["properties"]["operation"] = serde_json::json!({
         "type": "object",
         "description": "One operation as {\"Name\": {its fields}}, the same as an entry in prepare_edit_plan, for example {\"SplitClip\": {\"clip\": 4, \"at\": 30}}. get_capability on the snake_case name (split_clip) shows the fields; leave out expected_revision.",
@@ -373,6 +376,59 @@ fn describe_shot_edit(input: &mut Value) {
         "maxProperties": 1,
         "propertyNames": {"enum": names},
     });
+}
+
+/// Raw plans cannot establish media or LUT provenance, or trigger an
+/// interactive timeline drop. The checked import tools handle provenance.
+pub(crate) fn allowed_in_plan(name: &str) -> bool {
+    !matches!(name, "RelinkAsset" | "AddLutAsset" | "OverwriteMove")
+}
+
+/// The operations that can be applied inside a shot, as spelled on the wire.
+fn shot_edit_names() -> impl Iterator<Item = String> {
+    variant_names()
+        .into_iter()
+        .filter(|name| name != "InComposite" && allowed_in_plan(name))
+}
+
+/// Say what a shot operation does, in the one list a Studio task agent gets.
+///
+/// That agent cannot open a capability to read about it, so an edit inside a
+/// shot is written like any other entry of the same list.
+#[cfg(any(target_os = "linux", test, feature = "te1-eval"))]
+pub(crate) fn describe_task_shot_operation(name: &str, variant: &mut Value) {
+    let text = match name {
+        "add_composite" => {
+            "Add an empty composite shot, a timeline that can be used as a clip. Fill it with in_composite and show it with add_composite_clip."
+        }
+        "rename_composite" => "Rename a composite shot.",
+        "remove_composite" => "Remove a composite shot that no clip shows.",
+        "add_composite_clip" => {
+            "Show a composite shot on a video track, or play its sound on an audio track. It can be placed any number of times; an edit inside it shows everywhere."
+        }
+        "make_composite" => {
+            "Move clips into a new composite shot and show the shot in their place. They keep their ids, order, effects and timing. List a linked picture and sound together."
+        }
+        "break_composite" => {
+            "Replace a composite shot's clips with copies of its contents. List its picture and sound clips together. The shot stays in the project."
+        }
+        "in_composite" => {
+            "Edit inside a composite shot. Frames are the shot's own, and track and clip ids are those listed for that shot in the timeline evidence. Use one in_composite per edit."
+        }
+        _ => return,
+    };
+    variant["description"] = text.into();
+    if name == "in_composite" {
+        let names = shot_edit_names()
+            .map(|name| camel_to_snake(&name))
+            .collect::<Vec<_>>();
+        variant["properties"]["operation"] = serde_json::json!({
+            "type": "object",
+            "description": "One other entry of this list, written the same way, for example {\"op\":\"split_clip\",\"clip\":4,\"at\":30}.",
+            "properties": {"op": {"enum": names}},
+            "required": ["op"],
+        });
+    }
 }
 
 /// The definitions a schema refers to, directly or through one another. The
@@ -593,8 +649,18 @@ fn operation_tool(
         "SetClipGainEnvelope" => description.push_str(
             " Clip-local frames are counted from the clip's own start. Values are integer tenths of a decibel in -600..=120; keyframes must be non-negative, strictly ordered, and inside the clip's project duration. Interpolation is hold, linear, ease_in, ease_out, or ease_in_out and applies from each keyframe to the next. While an envelope exists it replaces set_clip_audio's gain_tenth_db, which becomes the parked value, so the two never multiply; the clip's fades and any transition audio ramp still compose on top. Title and freeze clips carry no audio and are rejected. Read the current envelope from get_timeline_state, which spells it envelope:[at:value:Interp,...] in the clip's audio= suffix.",
         ),
-        "LinkClips" | "UnlinkClips" => description.push_str(
-            " Links are metadata: moving, trimming, or deleting a member requires an atomic plan covering its whole link group.",
+        "LinkClips" | "UnlinkClips" => {
+            description.push_str(
+                " Links are metadata: moving, trimming, or deleting a member requires an atomic plan covering its whole link group.",
+            );
+            if variant == "LinkClips" {
+                description.push_str(
+                    " A video-track clip linked to an audio-track clip of the same asset becomes picture_only: the sound is heard once, from the audio track, and stays there after unlinking or deleting the audio clip.",
+                );
+            }
+        }
+        "PatchedThreePointEdit" => description.push_str(
+            " With both routes the sound plays from the audio track. With no audio route the picture arrives without its sound.",
         ),
         "UpsertBin" | "RemoveBin" | "SetAssetBin" => description.push_str(
             " Bins are hierarchical project metadata. An asset can belong to at most one bin; removing a bin moves its assets back to the unfiled root and rejects bins that still have children.",

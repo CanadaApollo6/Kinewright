@@ -539,7 +539,7 @@ impl KinewrightMcp {
             .iter()
             .filter(|track| dialogue.contains(&track.id))
             .flat_map(|track| &track.clips)
-            .filter(|clip| clip.content.is_media())
+            .filter(|clip| document.clip_plays_media(clip))
             .map(|clip| clip.asset)
             .collect::<BTreeSet<_>>();
         if referenced.is_empty() {
@@ -603,7 +603,11 @@ impl KinewrightMcp {
                     format!(
                         "the clip plays composite shot {shot}; speech inside a shot is not read"
                     )
-                } else if clip.content.is_media() && no_audio.contains(&clip.asset) {
+                } else if clip.picture_only {
+                    "this clip carries picture only".to_owned()
+                } else if clip.content.is_media()
+                    && (!document.clip_plays_media(clip) || no_audio.contains(&clip.asset))
+                {
                     format!(
                         "asset {} carries no audio stream, so this clip cannot contain dialogue",
                         clip.asset
@@ -733,7 +737,10 @@ impl KinewrightMcp {
             .iter()
             .filter(|track| tracks.contains(&track.id))
         {
-            let has_candidate = track.clips.iter().any(|clip| clip.content.is_media());
+            let has_candidate = track
+                .clips
+                .iter()
+                .any(|clip| document.clip_plays_media(clip));
             let levels = if fade_frames == 0 || !has_candidate {
                 None
             } else {
@@ -748,7 +755,11 @@ impl KinewrightMcp {
                 ) {
                     Ok(report) => Some(report),
                     Err(error) => {
-                        for clip in track.clips.iter().filter(|clip| clip.content.is_media()) {
+                        for clip in track
+                            .clips
+                            .iter()
+                            .filter(|clip| document.clip_plays_media(clip))
+                        {
                             skipped.push((
                                 clip.id,
                                 track.id,
@@ -768,7 +779,7 @@ impl KinewrightMcp {
                     ));
                     continue;
                 }
-                if !clip.content.is_media() {
+                if !document.clip_plays_media(clip) {
                     continue;
                 }
                 if fade_frames == 0 {
@@ -1379,7 +1390,7 @@ impl KinewrightMcp {
             .iter()
             .filter(|track| settings.tracks.contains(&track.id))
             .flat_map(|track| &track.clips)
-            .filter(|clip| clip.content.is_media())
+            .filter(|clip| document.clip_plays_media(clip))
             .map(|clip| clip.asset)
             .collect::<BTreeSet<_>>();
         if referenced.is_empty() {
@@ -1811,6 +1822,7 @@ pub(super) fn room_tone_fill_clip(
         effects: Vec::new(),
         transition_in: None,
         link: None,
+        picture_only: false,
         audio_gain_tenth_db: 0,
         audio_fade_in_frames: TimeCode::ZERO,
         audio_fade_out_frames: TimeCode::ZERO,
@@ -2261,7 +2273,7 @@ pub(super) fn dialogue_spoken_spans(
         .filter(|track| dialogue.contains(&track.id))
     {
         for clip in &track.clips {
-            if !clip.content.is_media()
+            if !document.clip_plays_media(clip)
                 || clip.speed_percent != 100
                 || no_audio.contains(&clip.asset)
             {

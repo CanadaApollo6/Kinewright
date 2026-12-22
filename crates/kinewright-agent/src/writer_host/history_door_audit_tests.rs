@@ -1266,6 +1266,7 @@ fn snapshot_door_caps_against_a_large_realistic_session() {
                         effects: Vec::new(),
                         transition_in: None,
                         link: None,
+                        picture_only: false,
                         audio_gain_tenth_db: 0,
                         audio_fade_in_frames: TimeCode::ZERO,
                         audio_fade_out_frames: TimeCode::ZERO,

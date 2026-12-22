@@ -44,6 +44,7 @@ pub(super) fn blank(id: ClipId, content: ClipContent, start: i64, span: Range<Ti
         effects: Vec::new(),
         transition_in: None,
         link: None,
+        picture_only: false,
         audio_gain_tenth_db: 0,
         audio_fade_in_frames: TimeCode::ZERO,
         audio_fade_out_frames: TimeCode::ZERO,
@@ -148,6 +149,10 @@ pub(super) fn decide(
     clip.enabled = raw.enabled;
     if input.kind == TrackKind::Audio {
         audio(input, length, &mut clip, losses)?;
+    } else {
+        // Both formats place the sound of a recording apart from its picture.
+        // An offline file may turn out to have audio when it is relinked.
+        clip.picture_only = true;
     }
     Ok(Some(Candidate {
         clip,

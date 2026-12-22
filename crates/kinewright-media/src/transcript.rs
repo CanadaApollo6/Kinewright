@@ -826,7 +826,7 @@ where
             if !clip.content.is_media() {
                 continue;
             }
-            if clip.speed_percent != 100 {
+            if clip.speed_percent != 100 || clip.picture_only {
                 continue;
             }
             let Some(asset) = document.asset(clip.asset) else {
@@ -1127,6 +1127,7 @@ pub fn test_store_source_transcript(
 /// Explicit preparation uses the same pinned weights and installer as asset recognition.
 /// # Errors
 /// Returns typed provisioning, verification or cancellation errors as media errors.
+#[cfg(any(test, feature = "test-util"))]
 pub fn provision_voice_model(
     data_dir: &Path,
     cancellation: &ExportCancellation,
@@ -1918,6 +1919,7 @@ mod tests {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,

@@ -688,10 +688,15 @@ fn render_clip_info_track_mix(document: &Document, track: &kinewright_core::Trac
 }
 
 fn render_clip_speed(clip: &kinewright_core::Clip) -> String {
-    if clip.speed_percent == 100 {
-        String::new()
+    let own_sound = if clip.picture_only {
+        " picture_only"
     } else {
-        format!(" speed={}% (audio muted)", clip.speed_percent)
+        ""
+    };
+    if clip.speed_percent == 100 {
+        own_sound.to_owned()
+    } else {
+        format!("{own_sound} speed={}% (audio muted)", clip.speed_percent)
     }
 }
 
@@ -1604,6 +1609,7 @@ mod tests {
                             duration: TimeCode(15),
                         }),
                         link: Some(LinkId(2)),
+                        picture_only: false,
                         audio_gain_tenth_db: 0,
                         audio_fade_in_frames: TimeCode::ZERO,
                         audio_fade_out_frames: TimeCode::ZERO,
@@ -1622,6 +1628,7 @@ mod tests {
                         effects: Vec::new(),
                         transition_in: None,
                         link: Some(LinkId(2)),
+                        picture_only: false,
                         audio_gain_tenth_db: 0,
                         audio_fade_in_frames: TimeCode::ZERO,
                         audio_fade_out_frames: TimeCode::ZERO,
@@ -2283,6 +2290,7 @@ assets:
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -2309,6 +2317,7 @@ assets:
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -2448,6 +2457,7 @@ assets:
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -2503,6 +2513,7 @@ assets:
                     duration: TimeCode(6),
                 }),
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,

@@ -2,8 +2,8 @@ use std::ops::Range;
 
 use kinewright_core::{
     AssetId, BlendMode, COMPOSITE_DEPTH_MAX, Clip, ClipContent, ClipId, CompositeId, Document,
-    Effect, FrameRounding, MediaError, MediaKind, Rational, SolidColor, TimeCode, Timeline, Title,
-    Track, TrackId, TrackKind, TransitionAxis, TransitionShading, map_frames_with_rounding,
+    Effect, FrameRounding, MediaError, Rational, SolidColor, TimeCode, Timeline, Title, Track,
+    TrackId, TrackKind, TransitionAxis, TransitionShading, map_frames_with_rounding,
     map_source_range_to_project, transition_descriptor,
 };
 
@@ -438,7 +438,7 @@ fn clip_sound(
                 .project
                 .asset(clip.asset)
                 .ok_or_else(|| missing(format!("references missing asset {}", clip.asset)))?;
-            matches!(asset.kind, MediaKind::Audio | MediaKind::AudioVideo)
+            (timeline.project.clip_plays_media(clip))
                 .then_some((SoundSource::Media(asset.id), asset.fps))
         }
         ClipContent::Composite(composite) => {
@@ -815,6 +815,7 @@ mod tests {
                         effects: Vec::new(),
                         transition_in: None,
                         link: None,
+                        picture_only: false,
                         audio_gain_tenth_db: 0,
                         audio_fade_in_frames: TimeCode::ZERO,
                         audio_fade_out_frames: TimeCode::ZERO,
@@ -833,6 +834,7 @@ mod tests {
                         effects: Vec::new(),
                         transition_in: None,
                         link: None,
+                        picture_only: false,
                         audio_gain_tenth_db: 0,
                         audio_fade_in_frames: TimeCode::ZERO,
                         audio_fade_out_frames: TimeCode::ZERO,
@@ -984,6 +986,7 @@ mod tests {
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -1080,6 +1083,7 @@ mod tests {
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -1145,6 +1149,7 @@ mod tests {
                     duration: TimeCode(3),
                 }),
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -1196,6 +1201,7 @@ mod tests {
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -1262,6 +1268,7 @@ mod tests {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -1286,6 +1293,7 @@ mod tests {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,

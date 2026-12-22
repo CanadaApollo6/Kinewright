@@ -112,8 +112,14 @@ first, as it does outside.
 An agent held to some clips and tracks needs every clip that shows a shot, and its track,
 to edit inside it: the edit shows in all of those places.
 
-Studio's task agents are not offered these operations yet. Their tool lists are fixed per
-role.
+Studio's editing agents have these operations too, and read a shot's contents in their
+timeline evidence. The default Studio scope reserves IDs for up to 8 new shots, 16 tracks
+and 64 clips. Projects close to the scope limit may have fewer available IDs.
+
+An editor can move a graded clip into a shot with its effects intact. The default scope
+does not grant permission to tune those effects or create new ones, including copies
+produced by splitting a graded clip. Version review still refuses a version that shows
+a shot because it cannot check the contents yet.
 
 ## Picture
 
@@ -135,10 +141,11 @@ goes through the clip's effects, transition and blend mode like a decoded frame.
 
 ## Sound
 
-The mixer already plays the sound of media on video tracks as well as audio tracks. So a
-shot's clip on a video track plays what the shot's video tracks would, and its clip on an
-audio track plays what the shot's audio tracks would. Together they play exactly what the
-flat timeline did, and nothing twice.
+The mixer plays the sound of media on video tracks as well as audio tracks, except where a
+clip is there for its picture only because its sound is on a clip of its own. So a shot's
+clip on a video track plays what the shot's video tracks would, and its clip on an audio
+track plays what the shot's audio tracks would. Together they play exactly what the flat
+timeline did, and nothing twice.
 
 The shot's own levels, pans, buses and master apply inside it, before the clip's gain and
 fades. A clip whose speed is changed is silent, as any clip is.

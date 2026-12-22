@@ -11,7 +11,8 @@
 //! `effect.parameters.percent`, and `effect.keyframes.percent`. Collection
 //! membership is a field too, for example `document.tracks` or `document.buses`.
 //! Creation/deletion requires the object's persisted fields and its membership
-//! field. Generated clip/effect identities must be explicitly admitted.
+//! field. Generated clip/effect identities must be explicitly admitted; a run's
+//! top scope admits a few new clips, tracks and shots (`director_scope`).
 
 use std::{
     borrow::Cow,
@@ -41,7 +42,10 @@ macro_rules! operation_names {
         /// Return the compact schema name, exhaustively covering Core operations.
         #[must_use]
         pub fn operation_name(operation: &Operation) -> &'static str {
-            match operation { $(Operation::$variant { .. } => $name),+ }
+            match operation {
+                Operation::OverwriteMove { .. } => "overwrite_move",
+                $(Operation::$variant { .. } => $name),+
+            }
         }
     };
 }
@@ -613,6 +617,9 @@ impl TaskPolicy {
                     self.effect_value(effect)?;
                 }
             }
+            Operation::OverwriteMove { .. } => {
+                return Err("overwrite drops require the timeline editor".into());
+            }
             Operation::MoveClip { clip, to_track, .. } => {
                 self.allow(Domain::Editorial)?;
                 self.clip(document, *clip, tracks)?;
@@ -939,11 +946,17 @@ impl TaskPolicy {
         after: &Document,
         tracks: &mut BTreeSet<TrackId>,
     ) -> Result<(), String> {
-        self.validate_timeline_changes(before, after, tracks)?;
-        for id in changed_shots(before, after) {
+        let shots = changed_shots(before, after);
+        let carried = if shots.is_empty() {
+            BTreeSet::new()
+        } else {
+            carried_effects(before, after)
+        };
+        self.validate_timeline_changes(before, after, tracks, &carried)?;
+        for id in shots {
             self.shot(id)?;
             let (before, after) = shot_pair(before, after, id)?;
-            self.validate_timeline_changes(&before, &after, tracks)?;
+            self.validate_timeline_changes(&before, &after, tracks, &carried)?;
         }
         self.validate_showing(before, after)
     }
@@ -1082,6 +1095,7 @@ impl TaskPolicy {
         before: &Document,
         after: &Document,
         tracks: &mut BTreeSet<TrackId>,
+        carried: &BTreeSet<String>,
     ) -> Result<(), String> {
         let old = timeline_objects(before)?;
         let new = timeline_objects(after)?;
@@ -1098,6 +1112,11 @@ impl TaskPolicy {
                 if left.and_then(|value| value.get(field))
                     != right.and_then(|value| value.get(field))
                 {
+                    if carried.contains(key)
+                        && (field.starts_with("parameters.") || field.starts_with("keyframes."))
+                    {
+                        continue;
+                    }
                     let field = format!("{kind}.{field}");
                     if self.role == Role::Audio && !audio_field(&field) {
                         return Err(format!("non-audio collateral: {field}"));
@@ -1284,6 +1303,34 @@ fn opened(document: &Document, id: CompositeId) -> Result<Cow<'_, Document>, Str
         .ok_or_else(|| format!("missing composite shot: {id}"))
 }
 
+/// A clip moving between timelines appears as a deletion and an addition in
+/// two local comparisons. It needs permission for both locations and for the
+/// effect itself. Unchanged parameters need no separate tuning permission.
+fn carried_effects(before: &Document, after: &Document) -> BTreeSet<String> {
+    let mut old = BTreeMap::new();
+    for timeline in before.timelines() {
+        for clip in timeline.tracks.iter().flat_map(|track| &track.clips) {
+            for effect in &clip.effects {
+                old.insert((clip.id, effect.id), (timeline.id, effect));
+            }
+        }
+    }
+    let mut carried = BTreeSet::new();
+    for timeline in after.timelines() {
+        for clip in timeline.tracks.iter().flat_map(|track| &track.clips) {
+            for effect in &clip.effects {
+                if let Some(&(from, original)) = old.get(&(clip.id, effect.id))
+                    && from != timeline.id
+                    && original == effect
+                {
+                    carried.insert(format!("effect:{}:{}", clip.id, effect.id));
+                }
+            }
+        }
+    }
+    carried
+}
+
 /// The shots an edit made, removed, renamed or changed inside.
 fn changed_shots(before: &Document, after: &Document) -> BTreeSet<CompositeId> {
     before
@@ -1349,11 +1396,7 @@ pub(crate) fn shot_has_sound(document: &Document, id: CompositeId) -> bool {
                 if seen.insert(inner) {
                     next.push(inner);
                 }
-            } else if clip.content.is_media()
-                && document
-                    .asset(clip.asset)
-                    .is_some_and(|asset| asset.kind.supports(TrackKind::Audio))
-            {
+            } else if document.clip_plays_media(clip) {
                 return true;
             }
         }
@@ -1368,12 +1411,7 @@ fn audio_clips(document: &Document) -> BTreeMap<ClipId, (TrackId, &Clip)> {
         .flat_map(|track| track.clips.iter().map(move |clip| (track.id, clip)))
         .filter(|(_, clip)| match clip.content.composite() {
             Some(shot) => shot_has_sound(document, shot),
-            None => {
-                clip.content.is_media()
-                    && document
-                        .asset(clip.asset)
-                        .is_some_and(|asset| asset.kind.supports(TrackKind::Audio))
-            }
+            None => document.clip_plays_media(clip),
         })
         .map(|(track, clip)| (clip.id, (track, clip)))
         .collect()
@@ -1498,6 +1536,7 @@ const FIELDS: &[(&str, &[&str])] = &[
             "enabled",
             "enabled_curve",
             "blend_mode",
+            "picture_only",
         ],
     ),
     ("effect", &["id", "name", "enabled", "enabled_curve"]),
@@ -1613,7 +1652,12 @@ fn record(value: &impl Serialize) -> Result<Map<String, Value>, String> {
 fn put(objects: &mut Objects, key: String, value: Map<String, Value>) -> Result<(), String> {
     let kind = key.split(':').next().ok_or("missing model kind")?;
     for field in value.keys() {
-        if !known_field(&format!("{kind}.{field}")) {
+        // Compare import provenance, but never offer it as a writable field.
+        let read_only = matches!(
+            (kind, field.as_str()),
+            ("document", "imported_from") | ("asset", "remote_locator")
+        );
+        if !read_only && !known_field(&format!("{kind}.{field}")) {
             return Err(format!("unclassified model field: {kind}.{field}"));
         }
     }
@@ -1791,8 +1835,11 @@ fn timeline_objects(document: &Document) -> Result<Objects, String> {
 /// model field, and every object, track and routing member of the document at
 /// `base`. Exact names only. Per-effect parameter fields are not included: the
 /// whole vocabulary is larger than one scope list may name, so effect tuning needs
-/// its own narrower task scope. Clip and effect identities created later are not
-/// pre-admitted either.
+/// its own narrower task scope.
+///
+/// It also names a few identities the document does not have yet, so a run can
+/// make composite shots, split clips and add tracks. See [`reserve_new_ids`].
+/// Effects made later are not included.
 ///
 /// # Errors
 /// The document has a field outside the closed vocabulary, or more objects,
@@ -1820,10 +1867,11 @@ pub fn director_scope(document: &Document, base: BranchBinding) -> Result<TaskSc
             return Err(too_many());
         }
     }
-    let tracks: BTreeSet<String> = document
+    let mut tracks: BTreeSet<String> = document
         .every_track()
         .map(|track| format!("track:{}", track.id))
         .collect();
+    reserve_new_ids(document, &mut objects, &mut tracks, limit);
     let mut closure = tracks.clone();
     closure.extend(document.timelines().flat_map(|timeline| {
         timeline
@@ -1845,6 +1893,39 @@ pub fn director_scope(document: &Document, base: BranchBinding) -> Result<TaskSc
         base,
         consent_refs: vec![],
     })
+}
+
+/// What one run may create: enough for a round of notes, and few enough that a
+/// Director can still write the scope out for its Editor.
+const NEW_SHOTS: usize = 8;
+const NEW_TRACKS: usize = 16;
+const NEW_CLIPS: usize = 64;
+
+/// Name the ids Core will give to what a run makes: those right after the
+/// highest in use. A document close to the scope limit gets as many as fit.
+fn reserve_new_ids(
+    document: &Document,
+    objects: &mut BTreeSet<String>,
+    tracks: &mut BTreeSet<String>,
+    limit: usize,
+) {
+    let after = |first: Option<u64>, count| {
+        std::iter::successors(first, |id| id.checked_add(1)).take(count)
+    };
+    let shots = after(document.next_composite_id().ok().map(|id| id.0), NEW_SHOTS);
+    let new_tracks = after(document.next_track_id().ok().map(|id| id.0), NEW_TRACKS);
+    let clips = after(document.next_clip_id().ok().map(|id| id.0), NEW_CLIPS);
+    let groups = shots
+        .map(|id| vec![format!("composite:{id}")])
+        .chain(new_tracks.map(|id| vec![format!("track:{id}"), format!("mix:{id}")]))
+        .chain(clips.map(|id| vec![format!("clip:{id}")]));
+    for group in groups {
+        if objects.len() + group.len() > limit {
+            break;
+        }
+        tracks.extend(group.iter().filter(|id| id.starts_with("track:")).cloned());
+        objects.extend(group);
+    }
 }
 
 #[cfg(test)]
@@ -2221,6 +2302,187 @@ mod tests {
                 "{operation:?}"
             );
         }
+    }
+
+    #[test]
+    fn revise_cut_accepts_import_metadata_and_named_tracks() {
+        let mut document = fixture();
+        document.tracks[0].name = Some("Interview".into());
+        document.media_pool[0].path.clear();
+        document.media_pool[0].remote_locator = Some(kinewright_core::RemoteLocator::new(
+            "file://host/interview.mov".into(),
+        ));
+        document.imported_from.push(kinewright_core::ImportRecord {
+            format: kinewright_core::InterchangeFormat::Otio,
+            format_version: "Timeline.1".into(),
+            source_name: "Interview.otio".into(),
+            source_sha256: "a".repeat(64),
+            start_offset_frames: 0,
+            items: 3,
+            exact: 3,
+            approximated: 0,
+            dropped: 0,
+            media: kinewright_core::MediaCounts {
+                assets: 1,
+                offline: 1,
+                remote: 1,
+                ..Default::default()
+            },
+            estimated_assets: vec![AssetId(1)..AssetId(2)],
+            retimed_source_end_drift_frames: None,
+            rows: vec![],
+            omitted_codes: vec![],
+        });
+        let editor = TaskPolicy {
+            role: Role::Editor,
+            scope: director_scope(&document, base()).unwrap(),
+        };
+        editor
+            .validate_batch(
+                &document,
+                &[Operation::MakeComposite {
+                    composite: SHOT,
+                    name: "interview".into(),
+                    clips: vec![ClipId(1)],
+                }],
+            )
+            .unwrap();
+        let mut changed = document.clone();
+        changed.imported_from[0].source_name = "other.otio".into();
+        assert!(editor.validate_history_change(&document, &changed).is_err());
+    }
+
+    #[test]
+    fn a_shot_can_carry_a_graded_clip_without_granting_effect_tuning() {
+        let mut document = fixture();
+        let mut opacity = effect("opacity", 1);
+        opacity
+            .parameters
+            .insert("percent".into(), ParamValue::Integer(50));
+        apply_batch(
+            &mut document,
+            &[Operation::AddEffect {
+                clip: ClipId(1),
+                effect: opacity,
+            }],
+        )
+        .unwrap();
+        let editor = TaskPolicy {
+            role: Role::Editor,
+            scope: director_scope(&document, base()).unwrap(),
+        };
+        let make = Operation::MakeComposite {
+            composite: SHOT,
+            name: "half".into(),
+            clips: vec![ClipId(1)],
+        };
+        editor
+            .validate_batch(&document, std::slice::from_ref(&make))
+            .unwrap();
+        let mut after = document.clone();
+        make.apply(&mut after).unwrap();
+        editor.validate_history_change(&after, &document).unwrap();
+        let tune = Operation::SetEffectParam {
+            clip: ClipId(1),
+            effect: EffectId(1),
+            name: "percent".into(),
+            value: ParamValue::Integer(90),
+        }
+        .inside(SHOT);
+        assert!(
+            editor
+                .validate_batch(&after, std::slice::from_ref(&tune))
+                .is_err()
+        );
+        tune.apply(&mut after).unwrap();
+        assert!(editor.validate_history_change(&document, &after).is_err());
+    }
+
+    /// A run starts with ids for what it will make, so its agents can build a
+    /// shot, cut inside it and show it again, and nothing past those ids.
+    #[test]
+    fn a_run_may_create_a_few_shots_tracks_and_clips() {
+        let document = fixture();
+        let scope = director_scope(&document, base()).unwrap();
+        let next = document.next_clip_id().unwrap().0;
+        let named = |kind: &str, first: u64, count: usize| {
+            let listed = |id: u64| scope.objects.contains(&format!("{kind}:{id}"));
+            (first..).take(count).all(listed) && !listed(first + count as u64)
+        };
+        assert!(named("clip", next, NEW_CLIPS));
+        assert!(named("composite", 1, NEW_SHOTS));
+        let track = document.next_track_id().unwrap().0;
+        assert!(named("track", track, NEW_TRACKS) && named("mix", track, NEW_TRACKS));
+        assert!(scope.tracks.contains(&format!("track:{track}")));
+        assert!(
+            scope
+                .bus_sidechain_closure
+                .contains(&format!("track:{track}"))
+        );
+        let editor = TaskPolicy {
+            role: Role::Editor,
+            scope,
+        };
+        let shown = ClipId(next);
+        let start = document.tracks[0].clips[0].timeline_start;
+        let length = &document.tracks[0].clips[0].source_range;
+        let make = Operation::MakeComposite {
+            composite: SHOT,
+            name: "sky".into(),
+            clips: vec![ClipId(1)],
+        };
+        let split = Operation::SplitClip {
+            clip: ClipId(1),
+            at: TimeCode((length.end.0 - length.start.0) / 2),
+        };
+        let again = Operation::AddCompositeClip {
+            track: document.tracks[0].id,
+            composite: SHOT,
+            at: TimeCode(start.0 + 10_000),
+            source: TimeCode::ZERO..TimeCode(5),
+        };
+        let edits = [make, split.inside(SHOT), again];
+        editor.validate_batch(&document, &edits).unwrap();
+        let mut after = document.clone();
+        apply_batch(&mut after, &edits).unwrap();
+        assert!(after.every_clip().any(|clip| clip.id == shown));
+
+        // Effects made later are not named, so a clip that has one goes into a
+        // shot whole and cannot be cut.
+        let add = Operation::AddEffect {
+            clip: ClipId(1),
+            effect: effect("opacity", 1),
+        };
+        let refused = |policy: &TaskPolicy, document: &Document, edit: &Operation| {
+            let result = policy.validate_batch(document, std::slice::from_ref(edit));
+            assert!(
+                result
+                    .unwrap_err()
+                    .contains("object outside scope: effect:")
+            );
+        };
+        refused(&editor, &document, &add);
+        let mut graded = document.clone();
+        apply_batch(&mut graded, &[add]).unwrap();
+        let editor = TaskPolicy {
+            role: Role::Editor,
+            scope: director_scope(&graded, base()).unwrap(),
+        };
+        editor.validate_batch(&graded, &edits[..1]).unwrap();
+        refused(
+            &editor,
+            &graded,
+            &Operation::SplitClip {
+                clip: ClipId(1),
+                at: TimeCode(start.0 + 1),
+            },
+        );
+
+        // A scope that is nearly full gets what fits, whole tracks at a time.
+        let (mut objects, mut tracks) = (BTreeSet::new(), BTreeSet::new());
+        reserve_new_ids(&document, &mut objects, &mut tracks, NEW_SHOTS + 3);
+        assert_eq!(objects.len(), NEW_SHOTS + 2);
+        assert_eq!(tracks.len(), 1);
     }
 
     #[test]

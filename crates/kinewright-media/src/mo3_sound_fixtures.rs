@@ -264,6 +264,40 @@ fn mo3_a_shot_sounds_as_its_tracks_did_flat() {
     }
 }
 
+/// A recording placed as a linked picture and sound is heard once: as loud as
+/// its sound alone, before and after the two are unlinked and in a shot.
+#[test]
+fn a_linked_picture_and_sound_play_as_loud_as_the_sound_alone() {
+    let mut fixture = fixture();
+    let alone = &mut fixture.document;
+    let recording = sound(1, 1, 3..63, 10);
+    alone.tracks[0].clips.clear();
+    alone.tracks[1].clips = vec![recording.clone()];
+    alone.tracks[2].clips.clear();
+    on_clips(alone, &[], |_| {});
+
+    let mut pair = alone.clone();
+    let picture = Clip {
+        id: ClipId(2),
+        ..recording
+    };
+    pair.tracks[0].clips = vec![picture];
+    let doubled = worst(&exported(&pair), &exported(alone));
+    assert!(doubled > 0.05, "unlinked by hand, both play: {doubled}");
+
+    let ids = vec![ClipId(1), ClipId(2)];
+    let linked = applied(&pair, &[Operation::LinkClips { clips: ids.clone() }]);
+    let unlinked = applied(&linked, &[Operation::UnlinkClips { clips: ids }]);
+    let shot = grouped(&linked, 1, &[1, 2]);
+    for (label, document) in [
+        ("linked", &linked),
+        ("unlinked", &unlinked),
+        ("in a shot", &shot),
+    ] {
+        assert_null(label, document, alone, &[0, 33], NULL);
+    }
+}
+
 fn bus(id: u64, tracks: &[u64], keys: &[u64], effects: Vec<kinewright_core::Effect>) -> AudioBus {
     AudioBus {
         id: AudioBusId(id),

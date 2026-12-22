@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::operation::{clear_track_range, validate_clip_selection};
 use crate::{
-    AudioMix, Clip, ClipContent, ClipId, Document, LinkId, Marker, MediaKind, OpError, PanLaw,
-    Rational, TimeCode, Track, TrackId, TrackKind, TrackMix, model::CompositeId, rebase_clip_curve,
+    AudioMix, Clip, ClipContent, ClipId, Document, LinkId, Marker, OpError, PanLaw, Rational,
+    TimeCode, Track, TrackId, TrackKind, TrackMix, model::CompositeId, rebase_clip_curve,
 };
 
 /// The id the main timeline is parked under while a shot is open. No shot may
@@ -235,6 +235,17 @@ impl Document {
         self.every_track().flat_map(|track| &track.clips)
     }
 
+    /// Whether a clip plays the sound of its media: it has some, and the clip is
+    /// not there for the picture alone. A speed change still mutes it.
+    #[must_use]
+    pub fn clip_plays_media(&self, clip: &Clip) -> bool {
+        clip.content.is_media()
+            && !clip.picture_only
+            && self
+                .asset(clip.asset)
+                .is_some_and(|asset| asset.kind.supports(TrackKind::Audio))
+    }
+
     /// Whether a clip on a track of `kind` has sound to play. One showing a shot
     /// plays the shot's tracks of its own kind. `heard` leaves out sound that a
     /// track inside the shot mutes.
@@ -252,10 +263,7 @@ impl Document {
                 }
                 return false;
             }
-            clip.content.is_media()
-                && self
-                    .asset(clip.asset)
-                    .is_some_and(|asset| asset.kind.supports(TrackKind::Audio))
+            self.clip_plays_media(clip)
         };
         if plays(clip, &mut waiting) {
             return true;
@@ -901,9 +909,7 @@ pub(crate) fn make_composite(
 /// Whether a clip can be heard at all.
 fn has_sound(doc: &Document, clip: &Clip) -> bool {
     match clip.content {
-        ClipContent::Media => doc
-            .asset(clip.asset)
-            .is_some_and(|asset| matches!(asset.kind, MediaKind::Audio | MediaKind::AudioVideo)),
+        ClipContent::Media => doc.clip_plays_media(clip),
         ClipContent::Composite(_) => true,
         _ => false,
     }

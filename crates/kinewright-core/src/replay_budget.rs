@@ -328,6 +328,7 @@ pub(crate) fn operation_workspace_bytes(
         // of the project.
         Operation::MakeComposite { .. }
         | Operation::BreakComposite { .. }
+        | Operation::OverwriteMove { .. }
         | Operation::SplitClip { .. }
         | Operation::TrimClip { .. }
         | Operation::SlipClip { .. }

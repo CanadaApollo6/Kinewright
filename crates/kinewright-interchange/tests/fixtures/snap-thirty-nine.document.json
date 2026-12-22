@@ -15,6 +15,7 @@
           "timeline_start": 0,
           "effects": [],
           "transition_in": null,
+          "picture_only": true,
           "speed_percent": 10
         }
       ]

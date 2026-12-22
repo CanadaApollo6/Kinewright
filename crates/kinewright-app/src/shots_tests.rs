@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use kinewright_core::{
-    AssetId, Clip, LinkId, Marker, MarkerId, MediaAsset, Rational, TimelineRevision,
+    AssetId, Clip, LinkId, Marker, MarkerId, MediaAsset, MediaKind, Rational, TimelineRevision,
 };
 
 use super::*;

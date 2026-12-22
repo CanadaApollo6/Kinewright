@@ -13,7 +13,8 @@
           },
           "timeline_start": 788,
           "effects": [],
-          "transition_in": null
+          "transition_in": null,
+          "picture_only": true
         }
       ]
     }

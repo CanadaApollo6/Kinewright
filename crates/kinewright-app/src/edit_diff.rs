@@ -230,7 +230,8 @@ fn classify_clip_delta(
     {
         kinds = kinds.union(ChangeKinds::EFFECTS);
     }
-    if old.audio_gain_tenth_db != new.audio_gain_tenth_db
+    if old.picture_only != new.picture_only
+        || old.audio_gain_tenth_db != new.audio_gain_tenth_db
         || old.audio_fade_in_frames != new.audio_fade_in_frames
         || old.audio_fade_out_frames != new.audio_fade_out_frames
         || old.audio_gain_curve != new.audio_gain_curve
@@ -654,6 +655,7 @@ fn clip_content_equal(left: &Clip, right: &Clip) -> bool {
         && left.effects == right.effects
         && left.transition_in == right.transition_in
         && left.speed_percent == right.speed_percent
+        && left.picture_only == right.picture_only
         && left.audio_gain_tenth_db == right.audio_gain_tenth_db
         && left.audio_fade_in_frames == right.audio_fade_in_frames
         && left.audio_fade_out_frames == right.audio_fade_out_frames
@@ -827,6 +829,7 @@ mod tests {
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -1077,6 +1080,20 @@ mod tests {
             Some(spans[0])
         );
         assert_eq!(prev_changed_span(&spans, TimeCode(0), new.duration), None);
+    }
+
+    #[test]
+    fn a_picture_only_change_is_an_audio_edit() {
+        let old = fixture();
+        let mut new = old.clone();
+        new.tracks[0].clips[1].picture_only = true;
+        let spans = changed_project_spans(&old, &new);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].kinds, ChangeKinds::AUDIO);
+        assert!(!clip_content_equal(
+            &old.tracks[0].clips[1],
+            &new.tracks[0].clips[1]
+        ));
     }
 
     #[test]

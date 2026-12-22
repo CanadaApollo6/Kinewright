@@ -106,8 +106,14 @@ and channel-owned frame.
 ## Playback audio mixdown
 
 Playback enumerates audio-bearing clips on every audio and video track for the
-remaining project range. The media worker runs one stage order in playback and in
-export: clip shaping (gain, fades, transition ramps), then the per-track stage
+remaining project range. A clip on a video track plays its media's sound unless
+it is marked `picture_only`. This flag keeps audio separate when a recording is
+placed as a linked pair, imported as separate components, or patched as video
+alone. The flag persists across unlinking, deletion of the audio partner, and
+relinking offline media. Older projects default to `false`.
+
+Playback and export apply the same stages, starting with clip shaping (gain,
+fades, transition ramps), then the per-track stage
 (mute/solo gate, gain, balance pan), then routing — unrouted tracks to master,
 bus tracks to their bus, ducking sidechains tapping the post-track-stage signal —
 then bus effects in order (a bypassed node still applies its delay), each bus's

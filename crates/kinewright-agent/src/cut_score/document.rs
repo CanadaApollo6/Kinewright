@@ -79,6 +79,7 @@ pub fn candidate_from_document(
             ));
         }
         if !clip.enabled
+            || clip.picture_only
             || clip.enabled_curve.is_some()
             || clip.transition_in.is_some()
             || clip.audio_gain_curve.is_some()
@@ -90,7 +91,7 @@ pub fn candidate_from_document(
                 .iter()
                 .any(|e| e.enabled && e.name.starts_with("audio_"))
         {
-            return Err(shape("disabled, automated, faded or audio-processed clip"));
+            return Err(shape("silent, automated, faded or audio-processed clip"));
         }
         if clip.timeline_start != at {
             return Err(shape(

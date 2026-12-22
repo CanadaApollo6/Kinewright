@@ -17,7 +17,8 @@
           "transition_in": {
             "name": "crossfade",
             "duration": 5
-          }
+          },
+          "picture_only": true
         }
       ]
     }

@@ -11,11 +11,10 @@
 use std::collections::BTreeSet;
 
 use super::{
-    Arc, Clip, ClipBounds, ClipContent, ClipId, Document, KinewrightApp, MarkerId, Operation,
-    TimeCode, TrackId, TrackKind, TrimEdge, collect_clip_bounds, egui, linked_members,
-    linked_minimum_primary_start, linked_move_operations, linked_trim_operations,
-    marker_snap_candidates, nearest_snap, project_delta_to_source, shot_rate, snap_candidates,
-    snap_move,
+    Arc, Clip, ClipBounds, ClipContent, ClipId, ClipMove, Document, KinewrightApp, MarkerId,
+    Operation, TimeCode, TrackId, TrackKind, TrimEdge, collect_clip_bounds, egui, linked_members,
+    linked_minimum_primary_start, linked_moves, linked_trim_operations, marker_snap_candidates,
+    nearest_snap, project_delta_to_source, shot_rate, snap_candidates, snap_move,
 };
 use kinewright_core::{BatchError, OpError, TimelineRevision, apply_batch};
 
@@ -64,7 +63,6 @@ pub(super) struct DragView {
     /// Track lane under the pointer.
     pub(super) track: Option<TrackId>,
     pub(super) playhead: i64,
-    pub(super) ruler_interval: i64,
     pub(super) pixels_per_frame: f32,
     pub(super) snapping_disabled: bool,
 }
@@ -231,7 +229,13 @@ fn preview(document: &Document, revision: TimelineRevision, operations: Vec<Oper
         Err(BatchError::OperationFailed {
             error: OpError::ClipOverlap { .. },
             ..
-        }) => Err("That would overlap another clip. Drop it on a free part of a track.".to_owned()),
+        }) => Err("That would overlap another clip that is moving with it.".to_owned()),
+        Err(BatchError::OperationFailed {
+            error: OpError::UnrepresentableSplit { clip, at },
+            ..
+        }) => Err(format!(
+            "Clip {clip} has no frame that starts at {at}, so it cannot be cut there. Drop one frame to either side."
+        )),
         Err(BatchError::OperationFailed { error, .. }) => Err(error.to_string()),
         Err(error) => Err(error.to_string()),
     };
@@ -239,6 +243,16 @@ fn preview(document: &Document, revision: TimelineRevision, operations: Vec<Oper
         revision,
         operations,
         outcome,
+    }
+}
+
+/// A selection lands as a single Core operation. Single-clip moves elsewhere
+/// in the editor still refuse overlaps.
+fn drop_operations(moves: Vec<ClipMove>) -> Vec<Operation> {
+    if moves.is_empty() {
+        Vec::new()
+    } else {
+        vec![Operation::OverwriteMove { moves }]
     }
 }
 
@@ -267,17 +281,11 @@ fn plan_move(document: &Document, id: ClipId, delta: i64, view: &DragView) -> Op
     let (to, guide) = if view.snapping_disabled {
         (raw, None)
     } else {
-        // The clip's own edges join in, so a nudge that is let go near home
-        // settles home instead of on the nearest ruler tick.
+        // The clip's own edges join in, so a clip let go near home settles
+        // there. The ruler's ticks do not: every frame has to be reachable.
         let mut candidates = snap_candidates(&bounds, &document.markers, id, view.playhead);
         candidates.extend([start, start.saturating_add(duration)]);
-        snap_move(
-            raw,
-            duration,
-            &candidates,
-            view.ruler_interval,
-            view.pixels_per_frame,
-        )
+        snap_move(raw, duration, &candidates, view.pixels_per_frame)
     };
     let to = to.max(minimum);
     let to_track = view
@@ -289,13 +297,13 @@ fn plan_move(document: &Document, id: ClipId, delta: i64, view: &DragView) -> Op
                 .any(|candidate| candidate.id == *target && candidate.kind == track.1)
         })
         .unwrap_or(track.0);
-    let operations = if to == start && to_track == track.0 {
+    let moves = if to == start && to_track == track.0 {
         Vec::new()
     } else {
-        linked_move_operations(document, id, to_track, TimeCode(to))
+        linked_moves(document, id, to_track, TimeCode(to))
     };
     Some(Plan {
-        operations,
+        operations: drop_operations(moves),
         guide,
         ghost: Some(Ghost {
             track: to_track,
@@ -324,7 +332,7 @@ fn plan_move_all(
     let (track, clip) = find(document, id)?;
     let duration = document.clip_duration(clip).ok()?.0;
     let start = clip.timeline_start.0;
-    let mut moving: Vec<(TrackId, &Clip)> = document
+    let moving: Vec<(TrackId, &Clip)> = document
         .tracks
         .iter()
         .flat_map(|track| track.clips.iter().map(move |clip| (track.id, clip)))
@@ -342,27 +350,16 @@ fn plan_move_all(
         bounds.retain(|bounds| !along.contains(&bounds.id));
         let mut candidates = snap_candidates(&bounds, &document.markers, id, view.playhead);
         candidates.extend([start, start.saturating_add(duration)]);
-        snap_move(
-            raw,
-            duration,
-            &candidates,
-            view.ruler_interval,
-            view.pixels_per_frame,
-        )
+        snap_move(raw, duration, &candidates, view.pixels_per_frame)
     };
     let to = to.max(minimum);
     let delta = to.saturating_sub(start);
-    // The clip in front goes first, so none lands on one still to move.
-    moving.sort_by_key(|(_, clip)| clip.timeline_start);
-    if delta > 0 {
-        moving.reverse();
-    }
-    let operations = if delta == 0 {
+    let moves = if delta == 0 {
         Vec::new()
     } else {
         moving
             .into_iter()
-            .map(|(track, clip)| Operation::MoveClip {
+            .map(|(track, clip)| ClipMove {
                 clip: clip.id,
                 to_track: track,
                 to: TimeCode(clip.timeline_start.0.saturating_add(delta)),
@@ -370,7 +367,7 @@ fn plan_move_all(
             .collect()
     };
     Some(Plan {
-        operations,
+        operations: drop_operations(moves),
         guide,
         ghost: Some(Ghost {
             track: track.0,
@@ -420,7 +417,7 @@ fn plan_trim(
     } else {
         let mut candidates = snap_candidates(&bounds, &document.markers, id, view.playhead);
         candidates.push(home);
-        nearest_snap(raw, &candidates, view.ruler_interval, view.pixels_per_frame)
+        nearest_snap(raw, &candidates, view.pixels_per_frame)
     };
     let to = clamp(snapped);
     let source_delta = project_delta_to_source(to.saturating_sub(home), document.fps, source_fps);
@@ -495,7 +492,7 @@ fn plan_marker(document: &Document, id: MarkerId, delta: i64, view: &DragView) -
         let bounds = collect_clip_bounds(document);
         let mut candidates = marker_snap_candidates(&bounds, &document.markers, id, view.playhead);
         candidates.push(home);
-        nearest_snap(raw, &candidates, view.ruler_interval, view.pixels_per_frame)
+        nearest_snap(raw, &candidates, view.pixels_per_frame)
     };
     let to = to.max(0);
     let operations = if to == home {
@@ -558,6 +555,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: link.map(LinkId),
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -914,15 +912,174 @@ mod tests {
     }
 
     #[test]
-    fn a_drop_on_another_clip_is_refused_and_says_so() {
+    fn overwriting_the_tail_preserves_track_bus_and_master_keys() {
+        use kinewright_core::{
+            AudioBus, AudioBusId, AutomationCurve, Keyframe, KeyframeInterpolation, TrackMix,
+        };
+        let mut document = shot();
+        let curve = Some(AutomationCurve {
+            keyframes: vec![Keyframe {
+                at: TimeCode(238),
+                value: -42,
+                tangent_in: 0,
+                tangent_out: 0,
+                interpolation: KeyframeInterpolation::Linear,
+            }],
+        });
+        let mut mix = TrackMix::neutral(A1);
+        mix.gain_curve.clone_from(&curve);
+        document.audio_mix.tracks.push(mix);
+        document.audio_mix.buses.push(AudioBus {
+            id: AudioBusId(1),
+            name: "Music".into(),
+            tracks: vec![A1],
+            gain_curve: curve.clone(),
+            gain_tenth_db: 0,
+            effects: vec![],
+            ducking_sidechain_tracks: vec![],
+        });
+        document.audio_mix.master.gain_curve = curve;
+        let mut bench = Bench::new(document.clone());
+        let from = bench.clip_rect(1).center();
+        bench.drag(from, egui::vec2(bench.frames(120), 0.0));
+        assert_eq!(bench.layout()[0].2, 180);
+        assert_eq!(bench.app.focused().document.audio_mix, document.audio_mix);
+        bench.app.undo();
+        bench.settle();
+        assert_eq!(bench.app.focused().document.as_ref(), &document);
+    }
+
+    #[test]
+    fn overwriting_the_picture_alone_does_not_link_both_ends_to_whole_audio() {
+        let mut document = shot();
+        document.tracks[0].clips[0].link = None;
+        document.tracks[0].clips[1] = clip(3, 0..200, 180, Some(2));
+        document.tracks[1].clips.push(clip(4, 0..200, 180, Some(2)));
+        document.duration = TimeCode(380);
+        let mut bench = Bench::new(document);
+        let from = bench.clip_rect(1).center();
+        bench.drag(from, egui::vec2(bench.frames(190), 0.0));
+        let after = &bench.app.focused().document;
+        assert_eq!(after.tracks[0].clips.len(), 3);
+        assert_eq!(
+            after.clip(ClipId(4)).unwrap().source_range,
+            TimeCode(0)..TimeCode(200)
+        );
+        for id in [3, 4, 5] {
+            assert_eq!(linked_members(after, ClipId(id)).len(), 1);
+        }
+    }
+
+    #[test]
+    fn overwriting_a_transition_removes_only_the_covered_head() {
+        let mut document = shot();
+        document.tracks[0].clips[1].transition_in = Some(kinewright_core::Transition {
+            name: "crossfade".into(),
+            duration: TimeCode(30),
+        });
+        let mut bench = Bench::new(document);
+        let from = bench.clip_rect(1).center();
+        bench.drag(from, egui::vec2(bench.frames(80), 0.0));
+        assert_eq!(bench.layout()[1], (1, 4, 200, 20, 60));
+        assert!(
+            bench.app.focused().document.tracks[0].clips[1]
+                .transition_in
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_drop_on_part_of_another_clip_overwrites_that_part() {
         let mut bench = Bench::new(shot());
         let from = bench.clip_rect(1).center();
         bench.drag(from, egui::vec2(bench.frames(100), 0.0));
-        assert_eq!(bench.layout(), layout(&shot()));
-        assert!(
-            bench.app.status.contains("overlap another clip"),
-            "{:?}",
-            bench.app.status
+        assert_eq!(
+            bench.layout(),
+            [
+                (1, 1, 160, 100, 160),
+                (1, 4, 220, 40, 60),
+                (2, 2, 160, 100, 160)
+            ],
+            "clip 3 keeps the third that is not covered"
+        );
+        bench.app.undo();
+        bench.settle();
+        assert_eq!(bench.layout(), layout(&shot()), "one undo brings it back");
+    }
+
+    #[test]
+    fn a_drop_inside_another_clip_leaves_both_ends_of_it() {
+        let mut document = shot();
+        document.tracks[0].clips[1] = clip(3, 0..200, 180, None);
+        document.duration = TimeCode(380);
+        document.validate().unwrap();
+        let mut bench = Bench::new(document);
+        let from = bench.clip_rect(1).center();
+        bench.drag(from, egui::vec2(bench.frames(190), 0.0));
+        assert_eq!(
+            bench.layout()[..3],
+            [
+                (1, 3, 180, 0, 70),
+                (1, 1, 250, 100, 160),
+                (1, 4, 310, 130, 200)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_drop_that_covers_a_clip_removes_it_on_both_of_its_tracks() {
+        let mut document = shot();
+        document.tracks[0].clips[1] = clip(3, 0..40, 180, Some(2));
+        document.tracks[1].clips.push(clip(4, 0..40, 180, Some(2)));
+        document.duration = TimeCode(220);
+        document.validate().unwrap();
+        let mut bench = Bench::new(document);
+        let from = bench.clip_rect(1).center();
+        bench.drag(from, egui::vec2(bench.frames(110), 0.0));
+        assert_eq!(
+            bench.layout(),
+            [(1, 1, 170, 100, 160), (2, 2, 170, 100, 160)]
+        );
+    }
+
+    /// The clip passes over its neighbour on the way. Only where it is let go
+    /// is overwritten.
+    #[test]
+    fn a_clip_dragged_across_another_leaves_it_whole() {
+        let mut bench = Bench::new(shot());
+        let from = bench.clip_rect(1).center();
+        bench.drag(from, egui::vec2(bench.frames(200), 0.0));
+        assert_eq!(
+            bench.layout()[..2],
+            [(1, 3, 180, 0, 60), (1, 1, 260, 100, 160)]
+        );
+    }
+
+    #[test]
+    fn a_selection_overwrites_what_every_clip_in_it_lands_on() {
+        let mut document = shot();
+        document.tracks[0].clips = vec![
+            clip(1, 100..160, 60, Some(1)),
+            clip(5, 0..30, 120, None),
+            clip(3, 0..60, 180, None),
+        ];
+        document.validate().unwrap();
+        let mut bench = Bench::new(document);
+        let selection = crate::selection::Selection {
+            main: Some(ClipId(1)),
+            others: BTreeSet::from([ClipId(5)]),
+        };
+        bench.app.focused_mut().set_selection(selection);
+        let from = bench.clip_rect(1).center();
+        bench.drag(from, egui::vec2(bench.frames(40), 0.0));
+        assert_eq!(
+            bench.layout()[..3],
+            [
+                (1, 1, 100, 100, 160),
+                (1, 5, 160, 0, 30),
+                (1, 6, 190, 10, 60)
+            ],
+            "the selected neighbours keep out of each other's way"
         );
     }
 
@@ -962,6 +1119,17 @@ mod tests {
         let from = bench.clip_rect(1).center();
         bench.drag(from, egui::vec2(bench.frames(59), 0.0));
         assert_eq!(bench.layout()[0].2, 120, "its end meets clip 3 at 180");
+    }
+
+    #[test]
+    fn a_clip_can_be_let_go_on_any_frame_with_snapping_on() {
+        for frames in [31, 32, 33, 34, 35] {
+            let mut bench = Bench::new(shot());
+            bench.modifiers = egui::Modifiers::NONE;
+            let from = bench.clip_rect(1).center();
+            bench.drag(from, egui::vec2(bench.frames(frames), 0.0));
+            assert_eq!(bench.layout()[0].2, 60 + frames);
+        }
     }
 
     #[test]

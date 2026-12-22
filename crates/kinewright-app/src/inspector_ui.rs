@@ -5904,10 +5904,7 @@ pub(crate) fn clip_carries_audio(document: &kinewright_core::Document, clip: &Cl
             .find(|track| track.clips.iter().any(|held| held.id == clip.id))
             .is_some_and(|track| crate::shots::has_sound(document, shot, track.kind));
     }
-    clip.content.is_media()
-        && document
-            .asset(clip.asset)
-            .is_some_and(|asset| matches!(asset.kind, MediaKind::Audio | MediaKind::AudioVideo))
+    document.clip_plays_media(clip)
 }
 
 #[allow(
@@ -6341,6 +6338,7 @@ mod tests {
                     duration: TimeCode(6),
                 }),
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -6395,6 +6393,7 @@ mod tests {
             }],
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -6435,6 +6434,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -6753,6 +6753,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -6784,6 +6785,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -8279,6 +8281,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -10390,6 +10393,7 @@ mod tests {
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -12973,6 +12977,7 @@ mod tests {
                     effects,
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,

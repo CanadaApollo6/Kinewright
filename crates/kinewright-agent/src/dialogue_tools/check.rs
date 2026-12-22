@@ -141,7 +141,7 @@ pub(crate) fn check(
                 composite: shot.0,
             })
         } else {
-            (c.content.is_media() && c.speed_percent != 100)
+            (doc.clip_plays_media(c) && c.speed_percent != 100)
                 .then_some(Refusal::Retimed { clip: c.id.0 })
         };
         if let Some(reason) = reason {
@@ -313,20 +313,12 @@ fn other_audible(
             continue;
         }
         for c in track.clips.iter().filter(|c| {
-            c.speed_percent != 100 && c.content.is_media()
+            c.speed_percent != 100 && doc.clip_plays_media(c)
                 || c.content.composite().is_some() && doc.clip_has_sound(c, track.kind, true)
         }) {
             if c.timeline_start <= at
                 && at < clip_end(doc, c)?
                 && c.is_enabled_at(TimeCode(at.0 - c.timeline_start.0))
-                && (c.content.composite().is_some()
-                    || doc.asset(c.asset).is_some_and(|a| {
-                        matches!(
-                            a.kind,
-                            kinewright_core::MediaKind::Audio
-                                | kinewright_core::MediaKind::AudioVideo
-                        )
-                    }))
             {
                 count += 1;
             }

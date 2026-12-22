@@ -2490,9 +2490,12 @@ impl KinewrightMcp {
             tool_name => {
                 let revisioned = decode_operation(tool_name, arguments)
                     .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
-                // Wrapping one of these two in `in_composite` must not get past
+                // Wrapping an operation in `in_composite` must not get past
                 // the refusals above.
                 match revisioned.operation.edit() {
+                    Operation::OverwriteMove { .. } => {
+                        return Ok(error_text("OverwriteMove requires a timeline drop"));
+                    }
                     Operation::RelinkAsset { .. } => {
                         return Ok(error_text(
                             "relink_asset cannot be applied through in_composite; use relink_media so the replacement is probed and hashed first",
@@ -3175,6 +3178,12 @@ impl KinewrightMcp {
         }
         if let Err(error) = self.ensure_verified_patched_sources(&before, operations) {
             return Ok(error_text(error));
+        }
+        if operations
+            .iter()
+            .any(|operation| matches!(operation.edit(), Operation::OverwriteMove { .. }))
+        {
+            return Ok(error_text("OverwriteMove requires a timeline drop"));
         }
         if operations
             .iter()
@@ -6995,6 +7004,7 @@ mod tests {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -7054,6 +7064,7 @@ mod tests {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -7072,6 +7083,7 @@ mod tests {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -7260,6 +7272,7 @@ mod tests {
                         effects: Vec::new(),
                         transition_in: None,
                         link: None,
+                        picture_only: false,
                         audio_gain_tenth_db: 0,
                         audio_fade_in_frames: TimeCode::ZERO,
                         audio_fade_out_frames: TimeCode::ZERO,
@@ -7321,6 +7334,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -11561,6 +11575,7 @@ mod tests {
                     }],
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -12702,6 +12717,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -13166,6 +13182,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -14623,6 +14640,7 @@ mod tests {
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -16080,10 +16098,20 @@ mod tests {
             .into_iter()
             .find(|tool| tool.name == "apply_edit_plan")
             .unwrap();
-        let schema = serde_json::to_string(&tool.input_schema).unwrap();
-        assert!(schema.contains("AddTrack"));
-        assert!(schema.contains("DeleteClip"));
-        assert!(schema.contains("operations"));
+        let schema = &tool.input_schema;
+        assert!(schema["properties"].get("operations").is_some());
+        let variants = schema["$defs"]["Operation"]["oneOf"].as_array().unwrap();
+        let offers = |name: &str| {
+            variants
+                .iter()
+                .any(|variant| variant["properties"].get(name).is_some())
+        };
+        for allowed in ["AddTrack", "DeleteClip", "ConvertLegacyLook"] {
+            assert!(offers(allowed), "{allowed} must be available");
+        }
+        for blocked in ["OverwriteMove", "AddLutAsset", "RelinkAsset"] {
+            assert!(!offers(blocked), "{blocked} cannot be planned");
+        }
     }
 
     /// IN1 §3 rule 5 row 3: `in1_untagged_vp9.webm`'s pinned probed tuple.
@@ -17431,15 +17459,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (2_024_054, 5_660),
+            (2_039_610, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 1_862_662,
+            registry_metrics.input_schema_bytes, 1_877_908,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 134_490,
+            registry_metrics.description_bytes, 134_800,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -20184,6 +20212,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn overwrite_drops_are_editor_only_even_inside_a_shot() {
+        let operations = operation_tools().unwrap();
+        assert!(
+            !operations
+                .iter()
+                .any(|tool| tool.tool.name == "overwrite_move")
+        );
+        let shot = operations
+            .iter()
+            .find(|tool| tool.tool.name == "in_composite")
+            .unwrap();
+        assert!(
+            !serde_json::to_string(&shot.tool.input_schema)
+                .unwrap()
+                .contains("OverwriteMove")
+        );
+        let (core, playback, analysis) = fixture();
+        let service = KinewrightMcp::new(core, playback, analysis, ConfirmationBroker::default());
+        let (revision, document) = service.snapshot().unwrap();
+        let drop = Operation::OverwriteMove {
+            moves: vec![kinewright_core::ClipMove {
+                clip: ClipId(1),
+                to_track: TrackId(1),
+                to: TimeCode(1),
+            }],
+        };
+        for operation in [
+            drop.clone(),
+            Operation::InComposite {
+                composite: kinewright_core::CompositeId(1),
+                operation: Box::new(drop),
+            },
+        ] {
+            let operations = vec![operation];
+            let applied = service.apply_edit_plan(revision, &operations).unwrap();
+            assert_eq!(applied.is_error, Some(true));
+            assert!(
+                applied.content[0]
+                    .as_text()
+                    .unwrap()
+                    .text
+                    .contains("timeline drop")
+            );
+            let err = PreparedPlanStore::default()
+                .prepare_operations(revision, revision, &document, operations)
+                .unwrap_err();
+            assert!(err.to_string().contains("timeline drop"));
+        }
+        assert_eq!(service.snapshot().unwrap().0, revision);
+    }
+
     /// CC4 §8: `AddLutAsset` is blocked in all four places, exactly as
     /// `RelinkAsset` is, because only `import_lut_asset` can write the store.
     #[test]
@@ -20492,6 +20572,7 @@ mod tests {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -21023,6 +21104,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -21834,6 +21916,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ducking_ignores_the_silent_picture_of_a_recording() {
+        let mut document = au4_ducking_document();
+        document.tracks[0].kind = TrackKind::Video;
+        Operation::LinkClips {
+            clips: vec![ClipId(1), ClipId(2)],
+        }
+        .apply(&mut document)
+        .unwrap();
+        let spoken = dialogue_spoken_spans(
+            &document,
+            &BTreeSet::from([TrackId(1), TrackId(2)]),
+            &au4_silence_spans(&[(0, 60), (120, 360)]),
+            &[],
+            &BTreeSet::new(),
+        );
+        assert_eq!(spoken, [TimeCode(60)..TimeCode(120)]);
+    }
+
     /// AU4 §7 B11, rule 126: a video-only clip on a dialogue track is skipped
     /// by name, not read as one long spoken span.
     ///
@@ -21873,6 +21974,7 @@ mod tests {
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -21987,6 +22089,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: -35,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -22151,6 +22254,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -22330,6 +22434,7 @@ mod tests {
                     effects,
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -24373,18 +24478,13 @@ fn task_prepare_edit_plan_tool() -> Tool {
     let operations = operation_tools().expect("compiled operation schemas");
     let mut variants = Vec::new();
     for definition in operations {
-        // The task tool lists are pinned byte for byte, so composite shots are
-        // not advertised to task agents. The host still understands the
-        // operations and judges them by the task's scope.
-        if definition.tool.name.contains("composite") {
-            continue;
-        }
         let input = serde_json::to_value(&definition.tool.input_schema).unwrap();
         if schema.get("$defs").is_none() {
             schema["$defs"] = input["$defs"].clone();
         }
         let mut variant = input["allOf"][0].clone();
         variant["properties"]["op"] = serde_json::json!({"const":definition.tool.name});
+        crate::schema::describe_task_shot_operation(&definition.tool.name, &mut variant);
         if let Some(required) = variant["required"].as_array_mut() {
             required.push(serde_json::json!("op"));
         } else {

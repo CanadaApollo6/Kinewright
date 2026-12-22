@@ -1775,6 +1775,7 @@ fn cc6_per_node_contribution_order_matches_production_z_order() {
                 },
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,

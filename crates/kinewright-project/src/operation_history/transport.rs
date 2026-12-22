@@ -376,7 +376,7 @@ mod operation_cases {
             "../../../kinewright-core/tests/support/history_operation_cases.json"
         ))
         .unwrap();
-        assert_eq!(cases.len(), 74);
+        assert_eq!(cases.len(), 75);
         for (name, mut case) in cases {
             let source_pool = HistoryPool::new(PoolLimits::default());
             let target_pool = HistoryPool::new(PoolLimits::default());

@@ -63,6 +63,7 @@ impl Heap for $t {fn measured(&self, _layout: Allocation) ->Result<u64,Error>{co
 impl Preserve for $t {fn copied(&self, _layout: Allocation)->Self{inline_copy(self)}}
 )*};}
 inline!(
+    crate::ClipMove,
     bool,
     u8,
     u32,
@@ -302,6 +303,7 @@ fields!(Clip {
     effects,
     transition_in,
     link,
+    picture_only,
     audio_gain_tenth_db,
     audio_fade_in_frames,
     audio_fade_out_frames,
@@ -615,6 +617,7 @@ impl Heap for Operation {
             Self::TrimClip { clip, new_source } => {
                 sum([clip.measured(layout), new_source.measured(layout)])
             }
+            Self::OverwriteMove { moves } => moves.measured(layout),
             Self::MoveClip { clip, to_track, to } => sum([
                 clip.measured(layout),
                 to_track.measured(layout),

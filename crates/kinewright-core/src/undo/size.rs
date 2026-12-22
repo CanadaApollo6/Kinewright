@@ -76,6 +76,35 @@ fn array_growth<T>(values: &Vec<T>) -> u64 {
     actual.max(replay).saturating_mul(std::mem::size_of::<T>()) as u64
 }
 
+/// Separated destinations can cut one heavily automated clip many times.
+/// Reserve for both split boundaries, including pieces discarded at the end.
+fn overwrite_fan_out(
+    timeline: crate::Timeline<'_>,
+    moves: &[crate::ClipMove],
+) -> Result<(u64, u64), Error> {
+    let Ok(covered) = crate::operation::overwrite::coverage(timeline, moves) else {
+        // Core will reject the drop before making any copies.
+        return Ok((0, 0));
+    };
+    let (mut live, mut encoded) = (0_u64, 0_u64);
+    for clip in timeline.tracks.iter().flat_map(|track| &track.clips) {
+        let Some(ranges) = covered.get(&clip.id) else {
+            continue;
+        };
+        let copies = (ranges.len() as u64).saturating_mul(2);
+        let bytes = clip
+            .heap()?
+            .saturating_add(std::mem::size_of::<crate::Clip>() as u64);
+        live = live.saturating_add(bytes.saturating_mul(2).saturating_mul(copies));
+        encoded = encoded.saturating_add(
+            encoded_bytes(clip)?
+                .saturating_add(256)
+                .saturating_mul(copies),
+        );
+    }
+    Ok((live, encoded))
+}
+
 /// Breaking a shot apart gives every track it lands on the mix of the track
 /// that played it, automation and all.
 fn break_fan_out(
@@ -132,6 +161,12 @@ pub(super) fn reservation(
     let operation = operation.edit();
     let (fan_live, fan_encoded) = match operation {
         O::BreakComposite { clips } => break_fan_out(document, tracks, mix, clips)?,
+        O::OverwriteMove { moves } => {
+            let timeline = shot
+                .and_then(|shot| document.composite_timeline(shot.id))
+                .unwrap_or_else(|| document.timeline());
+            overwrite_fan_out(timeline, moves)?
+        }
         _ => (0, 0),
     };
     let copied = copied.saturating_add(fan_live);
@@ -225,6 +260,7 @@ pub(super) fn reservation(
         | O::SplitClip { .. }
         | O::TrimClip { .. }
         | O::MoveClip { .. }
+        | O::OverwriteMove { .. }
         | O::ThreePointEdit { .. }
         | O::PatchedThreePointEdit { .. }
         | O::SlipClip { .. }

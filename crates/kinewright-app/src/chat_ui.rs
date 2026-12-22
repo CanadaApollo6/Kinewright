@@ -3550,6 +3550,7 @@ mod tests {
             effects: vec![],
             transition_in: None,
             link: None,
+            picture_only: false,
             enabled: true,
             enabled_curve: None,
             audio_gain_tenth_db: 0,

@@ -1330,6 +1330,26 @@ pub(super) struct EditPlanArgs {
     pub(super) operations: Vec<PlanOperation>,
 }
 
+/// Keep the complete Operation schema for persisted history. Only advertise
+/// operations the raw plan path can accept, including inside a shot.
+fn edit_plan_schema() -> std::sync::Arc<rmcp::model::JsonObject> {
+    let mut schema = schema_object::<EditPlanArgs>();
+    let definitions = std::sync::Arc::make_mut(&mut schema)
+        .get_mut("$defs")
+        .expect("edit plan schema definitions");
+    let variants = definitions["Operation"]["oneOf"]
+        .as_array_mut()
+        .expect("Operation variants");
+    variants.retain(|variant| {
+        variant["properties"]
+            .as_object()
+            .expect("tagged Operation")
+            .keys()
+            .all(|name| crate::schema::allowed_in_plan(name))
+    });
+    schema
+}
+
 /// The generated schema remains the authoritative `Operation` schema, while
 /// decoding also accepts the compact `{"op":"split_clip", ...}` shape that
 /// coding agents naturally emit.
@@ -2000,7 +2020,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         Tool::new(
             "apply_edit_plan",
             "Atomically validate and apply ordered Kinewright Operations as one undo entry, only when expected_revision matches. Accepts the generated enum envelope and compact objects such as {\"op\":\"split_clip\",\"clip\":1,\"at\":30}.",
-            schema_object::<EditPlanArgs>(),
+            edit_plan_schema(),
         )
         .with_annotations(
             ToolAnnotations::new()

@@ -1,3 +1,5 @@
+pub(crate) mod overwrite;
+pub use overwrite::ClipMove;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use schemars::JsonSchema;
@@ -156,6 +158,10 @@ pub enum Operation {
         clip: ClipId,
         to_track: TrackId,
         to: TimeCode,
+    },
+    /// Drop a selection onto the timeline, replacing only the covered ranges.
+    OverwriteMove {
+        moves: Vec<ClipMove>,
     },
     /// Perform a source-monitor edit from exactly three marked boundaries.
     /// The missing fourth boundary is derived using exact frame-rate mapping.
@@ -1366,6 +1372,13 @@ pub enum OpError {
     /// MO2 R8: the audio setters refuse solid clips.
     #[error("solid clip {0} has no audio contribution; SetClipAudio accepts media clips only")]
     SolidClipHasNoAudio(ClipId),
+    /// The sound of the clip's media is on another clip.
+    #[error(
+        "clip {0} shows the picture only; its sound is on a clip of its own on an audio track, so shape it there"
+    )]
+    PictureOnlyClipHasNoAudio(ClipId),
+    #[error("clip {0} has the picture-only flag but is not a media clip on a video track")]
+    InvalidPictureOnlyClip(ClipId),
     /// MO2 R8: `SetSolidColor` addresses solid clips only.
     #[error("clip {0} is not a solid clip; SetSolidColor accepts solid clips only")]
     SolidColorOnNonSolidClip(ClipId),
@@ -1550,6 +1563,7 @@ fn apply_unchecked(operation: &Operation, doc: &mut Document) -> Result<(), OpEr
         } => add_freeze_frame(doc, *track, *at, *duration, *asset, *source_frame),
         Operation::SplitClip { clip, at } => split_clip(doc, *clip, *at),
         Operation::TrimClip { clip, new_source } => trim_clip(doc, *clip, new_source.clone()),
+        Operation::OverwriteMove { moves } => overwrite::apply(doc, moves),
         Operation::MoveClip { clip, to_track, to } => move_clip(doc, *clip, *to_track, *to),
         Operation::ThreePointEdit {
             track,
@@ -1837,6 +1851,7 @@ fn add_generated_clip(
         effects,
         transition_in: None,
         link: None,
+        picture_only: false,
         audio_gain_tenth_db: 0,
         audio_fade_in_frames: TimeCode::ZERO,
         audio_fade_out_frames: TimeCode::ZERO,
@@ -2076,6 +2091,9 @@ fn set_clip_gain_envelope(
         ClipContent::Freeze(_) => return Err(OpError::FreezeClipHasNoAudio(clip_id)),
         ClipContent::Adjustment => return Err(OpError::AdjustmentClipHasNoAudio(clip_id)),
         ClipContent::Solid(_) => return Err(OpError::SolidClipHasNoAudio(clip_id)),
+        ClipContent::Media if clip.picture_only => {
+            return Err(OpError::PictureOnlyClipHasNoAudio(clip_id));
+        }
         ClipContent::Media | ClipContent::Composite(_) => {}
     }
     let clip_duration = doc.clip_duration(clip)?;
@@ -2136,6 +2154,14 @@ fn add_asset(doc: &mut Document, asset: MediaAsset) -> Result<(), OpError> {
     Ok(())
 }
 
+fn has_estimated_metadata(doc: &Document, asset: &MediaAsset) -> bool {
+    !asset.source_fingerprint.is_verified()
+        && doc
+            .imported_from
+            .iter()
+            .any(|record| record.estimated_asset(asset.id))
+}
+
 fn relink_asset(
     doc: &mut Document,
     asset_id: AssetId,
@@ -2156,11 +2182,7 @@ fn relink_asset(
     }
 
     let current = &doc.media_pool[index];
-    let estimated = !current.source_fingerprint.is_verified()
-        && doc
-            .imported_from
-            .iter()
-            .any(|record| record.estimated_asset(asset_id));
+    let estimated = has_estimated_metadata(doc, current);
     if !estimated && current.kind != candidate.kind {
         return Err(OpError::RelinkMetadataMismatch {
             asset: asset_id,
@@ -2531,6 +2553,7 @@ fn add_clip(
         effects: Vec::new(),
         transition_in: None,
         link: None,
+        picture_only: false,
         audio_gain_tenth_db: 0,
         audio_fade_in_frames: TimeCode::ZERO,
         audio_fade_out_frames: TimeCode::ZERO,
@@ -2579,6 +2602,7 @@ fn add_title(
         effects: Vec::new(),
         transition_in: None,
         link: None,
+        picture_only: false,
         audio_gain_tenth_db: 0,
         audio_fade_in_frames: TimeCode::ZERO,
         audio_fade_out_frames: TimeCode::ZERO,
@@ -2629,6 +2653,7 @@ fn add_freeze_frame(
         effects: Vec::new(),
         transition_in: None,
         link: None,
+        picture_only: false,
         audio_gain_tenth_db: 0,
         audio_fade_in_frames: TimeCode::ZERO,
         audio_fade_out_frames: TimeCode::ZERO,
@@ -2811,7 +2836,14 @@ fn move_clip(
 
     let mut clip = doc.tracks[source_track_index].clips.remove(clip_index);
     clip.timeline_start = to;
+    // On an audio track the sound is all there is of it.
+    clip.picture_only &= doc.tracks[target_track_index].kind == TrackKind::Video;
+    let changed_kind = doc.tracks[source_track_index].kind != doc.tracks[target_track_index].kind;
+    let link = clip.link;
     doc.tracks[target_track_index].clips.push(clip);
+    if changed_kind && let Some(link) = link {
+        separate_linked_sound(doc, link);
+    }
     doc.tracks[target_track_index]
         .clips
         .sort_by_key(|clip| (clip.timeline_start, clip.id));
@@ -3043,6 +3075,15 @@ fn patched_three_point_edit(
     }
     if clip_ids.len() == 2 {
         link_clips(doc, &clip_ids)?;
+    } else if audio_track.is_none()
+        && (asset.kind.supports(TrackKind::Audio) || has_estimated_metadata(doc, &asset))
+    {
+        // A video-only patch leaves out any audio, even if an offline source
+        // first reveals that audio on relink. A known silent source needs no flag.
+        for id in clip_ids {
+            let (track, clip) = find_clip(doc, id)?;
+            doc.tracks[track].clips[clip].picture_only = true;
+        }
     }
     Ok(())
 }
@@ -3371,6 +3412,9 @@ fn replace_clip(
     clip.source_range = source;
     clip.content = ClipContent::Media;
     clip.speed_percent = speed_percent;
+    if let Some(link) = clip.link {
+        separate_linked_sound(doc, link);
+    }
     Ok(())
 }
 
@@ -3790,7 +3834,32 @@ fn link_clips(doc: &mut Document, clips: &[ClipId]) -> Result<(), OpError> {
             clip.link = Some(link);
         }
     }
+    separate_linked_sound(doc, link);
     Ok(())
+}
+
+// A replacement can bring two previously unrelated recordings into agreement.
+// Preserve the routing decision even if the audio is later unlinked or removed.
+fn separate_linked_sound(doc: &mut Document, link: LinkId) {
+    let heard = doc
+        .tracks
+        .iter()
+        .filter(|track| track.kind == TrackKind::Audio)
+        .flat_map(|track| &track.clips)
+        .filter(|clip| clip.link == Some(link) && clip.content.is_media())
+        .map(|clip| clip.asset)
+        .collect::<HashSet<_>>();
+    for track in doc
+        .tracks
+        .iter_mut()
+        .filter(|track| track.kind == TrackKind::Video)
+    {
+        for clip in &mut track.clips {
+            if clip.link == Some(link) && clip.content.is_media() && heard.contains(&clip.asset) {
+                clip.picture_only = true;
+            }
+        }
+    }
 }
 
 fn unlink_clips(doc: &mut Document, clips: &[ClipId]) -> Result<(), OpError> {
@@ -4720,6 +4789,9 @@ fn set_clip_audio(
         ClipContent::Freeze(_) => return Err(OpError::FreezeClipHasNoAudio(clip_id)),
         ClipContent::Adjustment => return Err(OpError::AdjustmentClipHasNoAudio(clip_id)),
         ClipContent::Solid(_) => return Err(OpError::SolidClipHasNoAudio(clip_id)),
+        ClipContent::Media if clip.picture_only => {
+            return Err(OpError::PictureOnlyClipHasNoAudio(clip_id));
+        }
         ClipContent::Media | ClipContent::Composite(_) => {}
     }
     let clip_duration = doc.clip_duration(clip)?;
@@ -5524,6 +5596,9 @@ fn validate_timeline(
             if !clip_ids.insert(clip.id) {
                 return Err(OpError::DuplicateClip(clip.id));
             }
+            if clip.picture_only && (track.kind != TrackKind::Video || !clip.content.is_media()) {
+                return Err(OpError::InvalidPictureOnlyClip(clip.id));
+            }
             if clip.timeline_start < TimeCode::ZERO {
                 return Err(OpError::NegativeTimelinePosition(clip.timeline_start));
             }
@@ -6238,6 +6313,8 @@ impl OpError {
             | Self::DisabledEffectOnAudioChain { .. }
             | Self::AdjustmentClipHasNoAudio { .. }
             | Self::SolidClipHasNoAudio { .. }
+            | Self::PictureOnlyClipHasNoAudio { .. }
+            | Self::InvalidPictureOnlyClip { .. }
             | Self::SolidColorOnNonSolidClip { .. }
             | Self::EffectUnsupportedOnAdjustment { .. }
             | Self::TransitionUnsupportedOnAdjustment { .. }
@@ -6480,6 +6557,7 @@ impl Operation {
             | Self::UpsertSyncGroup { .. }
             | Self::RemoveSyncGroup { .. }
             | Self::SetPanLaw { .. }
+            | Self::OverwriteMove { .. }
             | Self::LinkClips { .. }
             | Self::UnlinkClips { .. }
             | Self::AddMarker { .. }
@@ -6614,14 +6692,14 @@ mod tests {
         grouped
     }
 
-    /// Appendix A, normative, **per variant**: all 164 `OpError` variant names
+    /// Appendix A, normative, **per variant**: all 181 `OpError` variant names
     /// with the family the contract assigns each one.
     ///
     /// Written out rather than counted, so a variant moved from one family to
     /// another fails here instead of cancelling out against another move
     /// (review-2 S4, review-1 N2). It is transcribed from
     /// `docs/IN1B-ERROR-MIGRATION.md`'s Appendix A, not from the accessor.
-    const APPENDIX_A: [(&str, &str); 179] = [
+    const APPENDIX_A: [(&str, &str); 181] = [
         ("AudioBusLookaheadExceeded", "Bounds"),
         ("AudioBusKeyframeOutsideProject", "Bounds"),
         ("AudioBusGainOutOfRange", "Bounds"),
@@ -6784,6 +6862,8 @@ mod tests {
         ("SolidOnAudioTrack", "Placement"),
         ("AdjustmentClipHasNoAudio", "Malformed"),
         ("SolidClipHasNoAudio", "Malformed"),
+        ("PictureOnlyClipHasNoAudio", "Malformed"),
+        ("InvalidPictureOnlyClip", "Malformed"),
         ("SolidColorOnNonSolidClip", "Malformed"),
         ("EffectUnsupportedOnAdjustment", "Malformed"),
         ("TransitionUnsupportedOnAdjustment", "Malformed"),
@@ -6804,13 +6884,13 @@ mod tests {
         ("CompositeIdExhausted", "Internal"),
     ];
 
-    /// §3.3 rule 20's precedence applied **per variant**: all 74 `Operation`
+    /// §3.3 rule 20's precedence applied **per variant**: all 75 `Operation`
     /// variant names with the subject kind the rule assigns each one.
     ///
     /// Read off `Operation`'s own declaration — which id fields the variant
     /// carries — rather than off the accessor, so a variant that answers with
     /// the wrong kind fails here (review-2 S4).
-    const OPERATION_SUBJECTS: [(&str, &str); 74] = [
+    const OPERATION_SUBJECTS: [(&str, &str); 75] = [
         ("AddAsset", "Asset"),
         ("RelinkAsset", "Asset"),
         ("SetAssetColorDescription", "Asset"),
@@ -6836,6 +6916,7 @@ mod tests {
         ("SplitClip", "Clip"),
         ("TrimClip", "Clip"),
         ("MoveClip", "Clip"),
+        ("OverwriteMove", "Project"),
         ("ThreePointEdit", "Asset"),
         ("PatchedThreePointEdit", "Asset"),
         ("SlipClip", "Clip"),
@@ -6887,7 +6968,7 @@ mod tests {
         ("InComposite", "Inner"),
     ];
 
-    /// `IN1b` §9 clause 1: the match is exhaustive over all **179** `OpError`
+    /// `IN1b` §9 clause 1: the match is exhaustive over all **181** `OpError`
     /// variants with no wildcard, every family is non-empty, and **every
     /// variant** is in the family Appendix A gives it.
     #[test]
@@ -6913,10 +6994,10 @@ mod tests {
             .collect();
         assert_eq!(
             declared.len(),
-            179,
-            "Appendix A names 179 distinct variants"
+            181,
+            "Appendix A names 181 distinct variants"
         );
-        assert_eq!(implemented.len(), 179, "the accessor names 179 variants");
+        assert_eq!(implemented.len(), 181, "the accessor names 181 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),
@@ -7117,7 +7198,7 @@ mod tests {
         }
     }
 
-    /// `IN1b` §9 clause 8 through §3.3 rule 20: the accessor covers all **74**
+    /// `IN1b` §9 clause 8 through §3.3 rule 20: the accessor covers all **75**
     /// `Operation` variants with no wildcard and answers by the declared
     /// precedence `Clip` -> `Asset` -> `Track` -> `Chain` -> `Project`.
     #[test]
@@ -7144,8 +7225,8 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 74, "`Operation` has 74 distinct variants");
-        assert_eq!(implemented.len(), 74, "the accessor covers every variant");
+        assert_eq!(declared.len(), 75, "`Operation` has 75 distinct variants");
+        assert_eq!(implemented.len(), 75, "the accessor covers every variant");
         for (variant, kind) in &declared {
             assert_eq!(
                 implemented.get(variant),

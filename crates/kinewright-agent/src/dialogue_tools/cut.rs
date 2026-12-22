@@ -297,7 +297,7 @@ fn resolve(
         .find(|t| t.clips.iter().any(|c| c.id == clip.id))
         .ok_or(Refusal::Clip { clip: first.clip })?;
     if !doc.track_audible(track.id)
-        || !clip.content.is_media()
+        || !doc.clip_plays_media(clip)
         || !clip.enabled
         || clip.enabled_curve.is_some()
     {

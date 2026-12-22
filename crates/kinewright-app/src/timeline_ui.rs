@@ -4,12 +4,12 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use eframe::egui;
 use kinewright_core::{
-    Analysis, AutomationCurve, Clip, ClipContent, ClipId, Document, ENVELOPE_DISPLAY_MIN_TENTH_DB,
-    EffectId, FrameRounding, IncidentCode, IncidentSubject, Keyframe, KeyframeInterpolation,
-    LabelIncident, MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId, MediaAsset, MediaKind, Operation,
-    ParamValue, Rational, SceneStatus, SilenceStatus, TRACK_MIX_GAIN_MAX, TRACK_MIX_GAIN_MIN,
-    TimeCode, Title, TrackId, TrackKind, Transition, WaveformData, envelope_coalesce_key,
-    map_frames_with_rounding, map_source_range_to_project,
+    Analysis, AutomationCurve, Clip, ClipContent, ClipId, ClipMove, Document,
+    ENVELOPE_DISPLAY_MIN_TENTH_DB, EffectId, FrameRounding, IncidentCode, IncidentSubject,
+    Keyframe, KeyframeInterpolation, LabelIncident, MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId,
+    MediaAsset, MediaKind, Operation, ParamValue, Rational, SceneStatus, SilenceStatus,
+    TRACK_MIX_GAIN_MAX, TRACK_MIX_GAIN_MIN, TimeCode, Title, TrackId, TrackKind, Transition,
+    WaveformData, envelope_coalesce_key, map_frames_with_rounding, map_source_range_to_project,
 };
 use kinewright_media::{RoomToneStore, timeline_source_at};
 
@@ -127,6 +127,16 @@ pub(crate) const KEYFRAME_FOCUS_MEMORY_ID: &str = "timeline-keyframe-focus";
 fn envelope_band_rect(clip_rect: egui::Rect, kind: MediaKind) -> Option<egui::Rect> {
     envelope_band_unshrunk(clip_rect, kind)
         .map(|band| band.shrink2(egui::vec2(space::HALF, space::ONE)))
+}
+
+/// What a media clip has a sound band for: nothing when it is there for the
+/// picture alone.
+fn band_kind(clip: &Clip, asset: &MediaAsset) -> MediaKind {
+    if clip.picture_only {
+        MediaKind::Video
+    } else {
+        asset.kind
+    }
 }
 
 /// The same band before the shrink — what `paint_clip`'s waveform scrim fills.
@@ -679,7 +689,6 @@ fn envelope_snapped_local_frame(
     duration: TimeCode,
     pointer_x: f32,
     candidates: &[i64],
-    ruler_interval: i64,
     pixels_per_frame: f32,
     snapping_disabled: bool,
 ) -> (TimeCode, Option<i64>) {
@@ -688,7 +697,7 @@ fn envelope_snapped_local_frame(
     let (snapped, guide) = if snapping_disabled {
         (raw, None)
     } else {
-        nearest_snap(raw, candidates, ruler_interval, pixels_per_frame)
+        nearest_snap(raw, candidates, pixels_per_frame)
     };
     let at = snapped
         .saturating_sub(clip_start.0)
@@ -1592,7 +1601,6 @@ impl KinewrightApp {
                                     })
                                     .map(|(_, track)| document.tracks[*track].id),
                                 playhead: playhead_position.0,
-                                ruler_interval: minor_tick,
                                 pixels_per_frame,
                                 snapping_disabled,
                             }),
@@ -1706,7 +1714,7 @@ impl KinewrightApp {
                                 .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
 
                             let envelope_kind = match &clip.content {
-                                ClipContent::Media => asset.map(|asset| asset.kind),
+                                ClipContent::Media => asset.map(|asset| band_kind(clip, asset)),
                                 ClipContent::Composite(shot)
                                     if crate::shots::has_sound(&document, *shot, track.kind) =>
                                 {
@@ -1801,7 +1809,6 @@ impl KinewrightApp {
                                             duration,
                                             pointer.x,
                                             &candidates,
-                                            minor_tick,
                                             pixels_per_frame,
                                             snapping_disabled,
                                         );
@@ -1835,7 +1842,6 @@ impl KinewrightApp {
                                             duration,
                                             pointer.x,
                                             &candidates,
-                                            minor_tick,
                                             pixels_per_frame,
                                             snapping_disabled,
                                         );
@@ -2018,7 +2024,6 @@ impl KinewrightApp {
                                             duration,
                                             pointer.x,
                                             &candidates,
-                                            minor_tick,
                                             pixels_per_frame,
                                             snapping_disabled,
                                         );
@@ -2056,7 +2061,6 @@ impl KinewrightApp {
                                             duration,
                                             pointer.x,
                                             &candidates,
-                                            minor_tick,
                                             pixels_per_frame,
                                             snapping_disabled,
                                         );
@@ -2200,6 +2204,7 @@ impl KinewrightApp {
                                     &mut self.visual_cache,
                                     analysis.as_ref(),
                                     asset,
+                                    band_kind(clip, asset),
                                     clip.source_range.clone(),
                                     draw_rect,
                                     body.hovered() || left.hovered() || right.hovered(),
@@ -2459,7 +2464,7 @@ impl KinewrightApp {
                         let (snapped, guide) = if snapping_disabled {
                             (raw.max(0), None)
                         } else {
-                            nearest_snap(raw.max(0), &candidates, minor_tick, pixels_per_frame)
+                            nearest_snap(raw.max(0), &candidates, pixels_per_frame)
                         };
                         seek = Some(TimeCode(snapped));
                         snap_guide = guide.or(snap_guide);
@@ -3130,6 +3135,7 @@ fn paint_clip(
     visual_cache: &mut VisualCache,
     media: &dyn Analysis,
     asset: &MediaAsset,
+    band_kind: MediaKind,
     source_range: std::ops::Range<TimeCode>,
     rect: egui::Rect,
     hovered: bool,
@@ -3155,8 +3161,8 @@ fn paint_clip(
         );
     }
     if rect.intersects(clip_bounds)
-        && let Some(band) = envelope_band_unshrunk(rect, asset.kind)
-        && let Some(waveform_rect) = envelope_band_rect(rect, asset.kind)
+        && let Some(band) = envelope_band_unshrunk(rect, band_kind)
+        && let Some(waveform_rect) = envelope_band_rect(rect, band_kind)
     {
         // A strong scrim keeps waveforms legible over saturated footage.
         painter.rect_filled(band, radius::XS, color::MEDIA_SCRIM_78);
@@ -4020,34 +4026,22 @@ pub(crate) fn clip_attributes_paste_operations(
         .collect()
 }
 
-fn linked_move_operations(
+fn linked_moves(
     document: &Document,
     primary: ClipId,
     primary_track: TrackId,
     to: TimeCode,
-) -> Vec<Operation> {
+) -> Vec<ClipMove> {
     let Some(primary_start) = document.clip(primary).map(|clip| clip.timeline_start.0) else {
         return Vec::new();
     };
     let delta = to.0.saturating_sub(primary_start);
-    let mut members = linked_members(document, primary);
-    members.sort_by(|(left_track, left), (right_track, right)| {
-        let track_order = left_track.cmp(right_track);
-        if track_order != std::cmp::Ordering::Equal {
-            return track_order;
-        }
-        if delta > 0 {
-            right.timeline_start.cmp(&left.timeline_start)
-        } else {
-            left.timeline_start.cmp(&right.timeline_start)
-        }
-    });
-    members
+    linked_members(document, primary)
         .into_iter()
         .filter_map(|(track, clip)| {
             let target = TimeCode(clip.timeline_start.0.saturating_add(delta));
             (target != clip.timeline_start || (clip.id == primary && track != primary_track))
-                .then_some(Operation::MoveClip {
+                .then_some(ClipMove {
                     clip: clip.id,
                     to_track: if clip.id == primary {
                         primary_track
@@ -4408,13 +4402,11 @@ fn snap_move(
     raw_start: i64,
     duration: i64,
     candidates: &[i64],
-    ruler_interval: i64,
     pixels_per_frame: f32,
 ) -> (i64, Option<i64>) {
-    let (start_snap, start_guide) =
-        nearest_snap(raw_start, candidates, ruler_interval, pixels_per_frame);
+    let (start_snap, start_guide) = nearest_snap(raw_start, candidates, pixels_per_frame);
     let raw_end = raw_start.saturating_add(duration);
-    let (end_snap, end_guide) = nearest_snap(raw_end, candidates, ruler_interval, pixels_per_frame);
+    let (end_snap, end_guide) = nearest_snap(raw_end, candidates, pixels_per_frame);
     let start_distance = start_snap.saturating_sub(raw_start).saturating_abs();
     let end_distance = end_snap.saturating_sub(raw_end).saturating_abs();
     if end_guide.is_some() && (start_guide.is_none() || end_distance < start_distance) {
@@ -4424,29 +4416,18 @@ fn snap_move(
     }
 }
 
-// Snapping rounds between f32 pixel tolerance, f64 ratios, and exact integer frames.
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-fn nearest_snap(
-    raw: i64,
-    candidates: &[i64],
-    ruler_interval: i64,
-    pixels_per_frame: f32,
-) -> (i64, Option<i64>) {
-    let tolerance = (SNAP_TOLERANCE / pixels_per_frame.max(0.01)).ceil() as i64;
-    let ruler = ((raw as f64 / ruler_interval.max(1) as f64).round() as i64)
-        .saturating_mul(ruler_interval.max(1));
-    let mut best = (ruler, ruler.saturating_sub(raw).saturating_abs());
-    for candidate in candidates {
-        let distance = candidate.saturating_sub(raw).saturating_abs();
-        if distance < best.1 {
-            best = (*candidate, distance);
-        }
-    }
-    if best.1 <= tolerance {
-        (best.0, Some(best.0))
-    } else {
-        (raw, None)
-    }
+/// The nearest edit point, marker or playhead within reach of `raw`, and the
+/// guide to draw there. Any other frame stays as it is.
+// The tolerance is a small positive number of pixels.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn nearest_snap(raw: i64, candidates: &[i64], pixels_per_frame: f32) -> (i64, Option<i64>) {
+    let tolerance = (SNAP_TOLERANCE / pixels_per_frame.max(0.01)).ceil() as u64;
+    candidates
+        .iter()
+        .copied()
+        .min_by_key(|candidate| candidate.abs_diff(raw))
+        .filter(|candidate| candidate.abs_diff(raw) <= tolerance)
+        .map_or((raw, None), |candidate| (candidate, Some(candidate)))
 }
 
 // Tick selection compares exact frame intervals in egui's f32 pixel coordinate space.
@@ -5097,9 +5078,11 @@ mod tests {
         assert_eq!(clip(&document, audio_head), audio_head_before);
         document.validate().unwrap();
 
-        let moves = linked_move_operations(&document, video_body, video_track, TimeCode(84));
+        let moves = linked_moves(&document, video_body, video_track, TimeCode(84));
         assert_eq!(moves.len(), 2);
-        apply_batch(&mut document, &moves).unwrap();
+        Operation::OverwriteMove { moves }
+            .apply(&mut document)
+            .unwrap();
         assert_eq!(clip(&document, video_body).timeline_start, TimeCode(84));
         assert_eq!(clip(&document, audio_body).timeline_start, TimeCode(84));
         assert_eq!(clip(&document, video_head), video_head_before);
@@ -5201,6 +5184,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: Some(LinkId(7)),
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -5326,12 +5310,30 @@ mod tests {
         );
     }
 
+    /// A linked recording draws its waveform and level line on the clip that
+    /// plays its sound, and nowhere else.
+    #[test]
+    fn a_picture_only_clip_has_no_sound_band() {
+        let mut document = linked_fixture();
+        let operation = Operation::LinkClips {
+            clips: vec![ClipId(1), ClipId(2)],
+        };
+        operation.apply(&mut document).unwrap();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 60.0));
+        let has_band = |track: usize| {
+            let clip = &document.tracks[track].clips[0];
+            envelope_band_rect(rect, band_kind(clip, &document.media_pool[0])).is_some()
+        };
+        assert!(!has_band(0), "the picture");
+        assert!(has_band(1), "the sound");
+    }
+
     #[test]
     fn snapping_prefers_closest_clip_edge_and_respects_screen_tolerance() {
         let candidates = [100, 240];
-        assert_eq!(nearest_snap(97, &candidates, 30, 2.0), (100, Some(100)));
-        assert_eq!(nearest_snap(80, &candidates, 30, 2.0), (80, None));
-        assert_eq!(snap_move(191, 50, &candidates, 30, 2.0), (190, Some(240)));
+        assert_eq!(nearest_snap(97, &candidates, 2.0), (100, Some(100)));
+        assert_eq!(nearest_snap(80, &candidates, 2.0), (80, None));
+        assert_eq!(snap_move(191, 50, &candidates, 2.0), (190, Some(240)));
     }
 
     #[test]
@@ -5401,14 +5403,14 @@ mod tests {
     fn linked_move_trim_and_delete_expand_to_atomic_batch_members() {
         let document = linked_fixture();
         assert_eq!(
-            linked_move_operations(&document, ClipId(1), TrackId(1), TimeCode(10)),
+            linked_moves(&document, ClipId(1), TrackId(1), TimeCode(10)),
             vec![
-                Operation::MoveClip {
+                ClipMove {
                     clip: ClipId(1),
                     to_track: TrackId(1),
                     to: TimeCode(10),
                 },
-                Operation::MoveClip {
+                ClipMove {
                     clip: ClipId(2),
                     to_track: TrackId(2),
                     to: TimeCode(10),
@@ -5513,6 +5515,7 @@ mod tests {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -5531,6 +5534,7 @@ mod tests {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -5841,16 +5845,8 @@ mod tests {
         // A guide at project frame 100 is clip-local frame 60.
         let candidates = [100_i64];
         let x = envelope_local_frame_to_x(band, duration, TimeCode(58));
-        let (snapped, guide) = envelope_snapped_local_frame(
-            band,
-            clip_start,
-            duration,
-            x,
-            &candidates,
-            30,
-            1.0,
-            false,
-        );
+        let (snapped, guide) =
+            envelope_snapped_local_frame(band, clip_start, duration, x, &candidates, 1.0, false);
         assert_eq!(snapped, TimeCode(60), "the guide at project frame 100 wins");
         assert_eq!(
             guide,
@@ -5858,7 +5854,7 @@ mod tests {
             "and paints through the existing snap path"
         );
         let (raw, guide) =
-            envelope_snapped_local_frame(band, clip_start, duration, x, &candidates, 30, 1.0, true);
+            envelope_snapped_local_frame(band, clip_start, duration, x, &candidates, 1.0, true);
         assert_eq!(raw, TimeCode(58), "Alt bypasses snapping on envelope keys");
         assert_eq!(guide, None, "and paints no guide");
     }
@@ -7274,6 +7270,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -7602,6 +7599,7 @@ mod tests {
                         effects: Vec::new(),
                         transition_in: None,
                         link: None,
+                        picture_only: false,
                         audio_gain_tenth_db: 0,
                         audio_fade_in_frames: TimeCode::ZERO,
                         audio_fade_out_frames: TimeCode::ZERO,
@@ -8144,6 +8142,7 @@ pub(crate) mod mo2_tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,

@@ -35,7 +35,7 @@ The non-primary pieces are deleted before the ripple operation. Because every st
 
 The UI stores an anchor and head as `(ClipId, source_start)` identities instead of transient list indices. Each frame resolves those identities against the current ordered timeline transcript and derives the inclusive contiguous index range.
 
-Linked A/V clips of the same asset each contribute a copy of every word to the timeline transcript. The panel and the cut planner both collapse those copies first, keeping the first track's word (`dedup_linked_timeline_words`): the transcript reads as one sentence, each word is selectable exactly once, and a selection can never straddle two near-identical copies whose overlapping cut ranges would fail to plan. The cross-track split-and-delete in the planner removes the linked copy's media anyway. The Analysis facet itself is unchanged, so agent-facing transcript renderings are unaffected.
+A linked recording contributes its words once, from its audio clip; until 2026-12-21 the video clip contributed a second copy. Two clips that both play the same words, such as an unlinked copy, still each contribute one. The panel and the cut planner both collapse those copies first, keeping the first track's word (`dedup_linked_timeline_words`): the transcript reads as one sentence, each word is selectable exactly once, and a selection can never straddle two near-identical copies whose overlapping cut ranges would fail to plan. The cross-track split-and-delete in the planner removes the linked copy's media anyway. The Analysis facet itself is unchanged, so agent-facing transcript renderings are unaffected.
 
 - Click seeks and sets both anchor and head.
 - Shift-click preserves the anchor and moves the head.

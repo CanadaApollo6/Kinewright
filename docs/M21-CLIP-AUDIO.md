@@ -39,7 +39,7 @@ The transport maps amplitude to a -60 dBFS floor and renders two thin horizontal
 
 ## Inspector and agent surface
 
-The media inspector shows Audio controls when the selected clip's asset carries audio or a linked member carries it. If the selected clip carries audio, edits target it. Otherwise the linked audio-carrying member is the target. Gain is edited in 0.1 dB integer steps; fade lengths are integer frames and are mutually bounded to the target clip duration. Each edit emits one full `SetClipAudio` operation. Reset sets gain and both fades to zero.
+The media inspector shows Audio controls when the selected clip's asset carries audio or a linked member carries it. If the selected clip carries audio, edits target it. Otherwise the linked audio-carrying member is the target. The picture of a linked recording carries none (`Clip.picture_only`, since 2026-12-21), so its audio clip is the target from either side; `SetClipAudio` and `SetClipGainEnvelope` refuse the picture clip and say so. Gain is edited in 0.1 dB integer steps; fade lengths are integer frames and are mutually bounded to the target clip duration. Each edit emits one full `SetClipAudio` operation. Reset sets gain and both fades to zero.
 
 Agent operation schema describes the fixed-point gain unit, bounds, clip-end fade-out anchoring, and transition composition. Timeline rendering appends an `audio=gain:...,fade_in:...f,fade_out:...f` suffix only when at least one value is non-default.
 

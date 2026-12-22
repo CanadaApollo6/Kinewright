@@ -246,7 +246,10 @@ pub fn qa_document(document: &Document) -> QaReport {
                     Some(clip.timeline_start..TimeCode(clip.timeline_start.0.saturating_add(1))),
                 ));
             }
-            if matches!(clip.content, ClipContent::Media) && clip.speed_percent != 100 {
+            if matches!(clip.content, ClipContent::Media)
+                && clip.speed_percent != 100
+                && !clip.picture_only
+            {
                 issues.push(issue(
                     QaSeverity::Warning,
                     "retimed_audio_muted",
@@ -1009,6 +1012,7 @@ mod tests {
                         effects: Vec::new(),
                         transition_in: None,
                         link: None,
+                        picture_only: false,
                         audio_gain_tenth_db: 0,
                         audio_fade_in_frames: TimeCode::ZERO,
                         audio_fade_out_frames: TimeCode::ZERO,
@@ -1031,6 +1035,7 @@ mod tests {
                         effects: Vec::new(),
                         transition_in: None,
                         link: None,
+                        picture_only: false,
                         audio_gain_tenth_db: 0,
                         audio_fade_in_frames: TimeCode::ZERO,
                         audio_fade_out_frames: TimeCode::ZERO,
@@ -1083,6 +1088,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -1272,6 +1278,7 @@ mod tests {
                     ],
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -1670,6 +1677,7 @@ mod tests {
                     effects,
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,

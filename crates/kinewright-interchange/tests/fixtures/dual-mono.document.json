@@ -15,7 +15,8 @@
           "timeline_start": 0,
           "effects": [],
           "transition_in": null,
-          "link": 7
+          "link": 7,
+          "picture_only": true
         }
       ]
     },

@@ -531,6 +531,7 @@ fn export_fixture(engine: &dyn Analysis) -> Document {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -568,6 +569,7 @@ fn export_fixture(engine: &dyn Analysis) -> Document {
                         duration: TimeCode(5),
                     }),
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -757,6 +759,7 @@ fn title_export_pixels_match_preview_after_h264_redecode() {
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -859,6 +862,7 @@ fn freeze_export_pixels_match_preview_after_h264_redecode() {
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -1180,6 +1184,7 @@ fn relinked_moved_source_round_trip_renders_identical_frame() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "two clips written out in full")]
 fn timeline_decode_selects_two_clips_and_renders_the_gap_black() {
     let clip = TestClip::generate();
     let engine = FfmpegMediaEngine::legacy_fixture().unwrap();
@@ -1210,6 +1215,7 @@ fn timeline_decode_selects_two_clips_and_renders_the_gap_black() {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -1228,6 +1234,7 @@ fn timeline_decode_selects_two_clips_and_renders_the_gap_black() {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -1356,6 +1363,7 @@ fn multi_track_audio_device_play_pause_and_seek_smoke_test() {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -1380,6 +1388,7 @@ fn multi_track_audio_device_play_pause_and_seek_smoke_test() {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -1451,6 +1460,7 @@ fn timeline_audio_crosses_a_clip_boundary_and_gap_smoke_test() {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -1469,6 +1479,7 @@ fn timeline_audio_crosses_a_clip_boundary_and_gap_smoke_test() {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -1530,6 +1541,7 @@ fn full_timeline(asset: MediaAsset) -> Document {
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,

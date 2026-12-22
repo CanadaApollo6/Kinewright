@@ -2062,6 +2062,7 @@ fn edit_plan_document() -> Document {
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -2762,7 +2763,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (164, 2_024_054, 1_862_662, 134_490),
+        (164, 2_039_610, 1_877_908, 134_800),
         "registry={registry_metrics:?}"
     );
 
@@ -2907,6 +2908,7 @@ async fn au1_get_audio_levels_measures_the_real_mix() {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -7631,6 +7633,7 @@ async fn au4_plan_audio_ducking_converges_through_the_real_engine() {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -7967,6 +7970,7 @@ fn au5_audio_document(asset: MediaAsset) -> Document {
                 effects: Vec::new(),
                 transition_in: None,
                 link: None,
+                picture_only: false,
                 audio_gain_tenth_db: 0,
                 audio_fade_in_frames: TimeCode::ZERO,
                 audio_fade_out_frames: TimeCode::ZERO,
@@ -8459,6 +8463,7 @@ async fn au5_capture_room_tone_and_fill_a_gap_through_the_real_store() {
         effects: Vec::new(),
         transition_in: None,
         link: None,
+        picture_only: false,
         audio_gain_tenth_db: 0,
         audio_fade_in_frames: TimeCode::ZERO,
         audio_fade_out_frames: TimeCode::ZERO,
@@ -8711,6 +8716,7 @@ async fn au5_plan_room_tone_fill_commits_a_covering_tile_at_25_fps() {
         effects: Vec::new(),
         transition_in: None,
         link: None,
+        picture_only: false,
         audio_gain_tenth_db: 0,
         audio_fade_in_frames: TimeCode::ZERO,
         audio_fade_out_frames: TimeCode::ZERO,
@@ -8863,6 +8869,7 @@ async fn au5_plan_room_tone_fill_commits_a_covering_tile_at_29_97_fps() {
         effects: Vec::new(),
         transition_in: None,
         link: None,
+        picture_only: false,
         audio_gain_tenth_db: 0,
         audio_fade_in_frames: TimeCode::ZERO,
         audio_fade_out_frames: TimeCode::ZERO,
@@ -8953,6 +8960,7 @@ async fn au5_plan_room_tone_fill_commits_a_covering_tile_at_29_97_fps() {
 /// `longest_coverable_project_tile` owns the search now and the constant is
 /// gone; this lane is what proves it, end to end and committed.
 #[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines, reason = "one project written out in full")]
 async fn au5_plan_room_tone_fill_tiles_a_1200_frame_asset_at_29_97_fps() {
     let generated = au5_ntsc_long_room_tone_media();
     let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
@@ -9002,6 +9010,7 @@ async fn au5_plan_room_tone_fill_tiles_a_1200_frame_asset_at_29_97_fps() {
         effects: Vec::new(),
         transition_in: None,
         link: None,
+        picture_only: false,
         audio_gain_tenth_db: 0,
         audio_fade_in_frames: TimeCode::ZERO,
         audio_fade_out_frames: TimeCode::ZERO,
@@ -9126,6 +9135,7 @@ fn au6_agent_scene(
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: TimeCode::ZERO,
                     audio_fade_out_frames: TimeCode::ZERO,
@@ -10699,7 +10709,7 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (164, 2_024_054, 1_862_662, 134_490),
+        (164, 2_039_610, 1_877_908, 134_800),
         "registry={registry_metrics:?}"
     );
     let state = registry
@@ -10899,6 +10909,7 @@ fn mo2_solo_clip(id: u64, content: kinewright_core::ClipContent, span: i64) -> C
         effects: Vec::new(),
         transition_in: None,
         link: None,
+        picture_only: false,
         audio_gain_tenth_db: 0,
         audio_fade_in_frames: TimeCode::ZERO,
         audio_fade_out_frames: TimeCode::ZERO,

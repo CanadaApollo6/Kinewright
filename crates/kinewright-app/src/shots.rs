@@ -15,8 +15,8 @@ use std::sync::Arc;
 use eframe::egui;
 use kinewright_core::{
     ClipContent, ClipId, Command, CompositeId, Document, FrameRounding, IncidentSubject,
-    MAIN_TIMELINE, MediaKind, OpError, Operation, TimeCode, Track, TrackId, TrackKind,
-    clip_effective_fps, map_frames_with_rounding,
+    MAIN_TIMELINE, OpError, Operation, TimeCode, Track, TrackId, TrackKind, clip_effective_fps,
+    map_frames_with_rounding,
 };
 
 use crate::{
@@ -396,13 +396,7 @@ pub(crate) fn has_sound(document: &Document, shot: CompositeId, kind: TrackKind)
             .flat_map(|track| &track.clips)
         {
             match &clip.content {
-                ClipContent::Media
-                    if document.asset(clip.asset).is_some_and(|asset| {
-                        matches!(asset.kind, MediaKind::Audio | MediaKind::AudioVideo)
-                    }) =>
-                {
-                    return true;
-                }
+                ClipContent::Media if document.clip_plays_media(clip) => return true,
                 ClipContent::Composite(inner) => waiting.push(*inner),
                 _ => {}
             }

@@ -259,6 +259,39 @@ mod tests {
         reply
     }
 
+    /// MO3: a Studio agent makes a shot and edits inside it, with the ids the
+    /// run was given and nothing added to its scope by hand.
+    #[test]
+    fn mo3_a_task_agent_makes_a_shot_and_edits_inside_it() {
+        if !te15_fix_counting_child("tests::mo3_a_task_agent_makes_a_shot_and_edits_inside_it") {
+            return;
+        }
+        let b = b21_start();
+        let edit = |operations: serde_json::Value| {
+            let prepared = b.mcp.raw(
+                "prepare_edit_plan",
+                serde_json::json!({"expected_revision":grant_test_revision(&b.core),"operations":operations}),
+            );
+            assert_eq!(prepared.is_error, Some(false), "MO3_PREPARE {prepared:?}");
+            let committed = b21_commit(&b, &prepared);
+            assert_eq!(committed.is_error, Some(false), "MO3_COMMIT {committed:?}");
+            b.core.export_history().unwrap().history().document.clone()
+        };
+        let shot = kinewright_core::CompositeId(1);
+        let made = edit(serde_json::json!([
+            {"op":"make_composite","composite":1,"name":"sky","clips":[2,3]}
+        ]));
+        assert_eq!(made.tracks[0].clips.len(), 2);
+        assert_eq!(made.tracks[0].clips[1].content.composite(), Some(shot));
+        let edited = edit(serde_json::json!([
+            {"op":"in_composite","composite":1,"operation":{"op":"split_clip","clip":2,"at":4}},
+            {"op":"in_composite","composite":1,"operation":{"op":"add_track","track":{"id":90,"kind":"Video","clips":[]}}},
+        ]));
+        let inside = &edited.composite(shot).unwrap().tracks;
+        assert_eq!(inside.iter().map(|track| track.clips.len()).sum::<usize>(), 3);
+        assert_eq!(edited.tracks[0].clips.len(), 2);
+    }
+
     #[test]
     fn te15_b21_pause_cut_is_approved_by_recorded_consent() {
         if !te15_fix_counting_child("tests::te15_b21_pause_cut_is_approved_by_recorded_consent") {

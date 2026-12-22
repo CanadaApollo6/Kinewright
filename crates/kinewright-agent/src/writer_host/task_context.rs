@@ -226,6 +226,14 @@ fn clip_rows(
     let mut rows = vec![
         json!({"timebase":document.fps,"duration":document.duration,"tracks":document.tracks.iter().map(|t|json!({"id":t.id,"role":t.kind,"sync_lock":t.sync_lock})).collect::<Vec<_>>(),"routing":document.audio_mix,"sync_groups":document.catalog.sync_groups,"markers":document.markers}),
     ];
+    // Every shot, so an unused one is seen and a new one gets a free id.
+    if !document.composites.is_empty() {
+        rows[0]["composites"] = document
+            .composites
+            .iter()
+            .map(|shot| json!({"id":shot.id,"name":shot.name}))
+            .collect();
+    }
     let mut described = document.timeline_id();
     for (timeline, t, c) in all {
         if !selected.contains(&c.id) {
@@ -845,6 +853,8 @@ impl HostCommandOwner {
             .objects
             .iter()
             .filter_map(|s| s.strip_prefix("clip:")?.parse().ok().map(ClipId))
+            // A scope also names ids kept for clips the task may make.
+            .filter(|id| document.every_clip().any(|clip| clip.id == *id))
             .collect::<Vec<_>>();
         let rows = self.timeline_context_rows(task, document, &seeds)?;
         let context = page(&rows,&json!({"run":run,"task":task.id,"source":task.brief.scope.base,"document_sha256":kinewright_media::sha256_bytes(&serde_json::to_vec(document)?),"evidence":{"kind":"timeline","clips":seeds}}),None,OVERVIEW_BYTES/2).ok();
@@ -1552,6 +1562,7 @@ mod tests {
         let plain = super::clip_rows(&document, &[], None).unwrap();
         assert_eq!(plain.len(), 2);
         assert!(plain.iter().all(|row| row.get("composite").is_none()));
+        assert!(plain[0].get("composites").is_none());
 
         let inner = document.tracks[0].clips[0].id;
         kinewright_core::apply_batch(
@@ -1568,6 +1579,7 @@ mod tests {
             let rows = super::clip_rows(&document, &[seed], None).unwrap();
             // Main timeline, the clip showing the shot, the shot, its clip.
             assert_eq!(rows.len(), 4, "{rows:?}");
+            assert_eq!(rows[0]["composites"][0]["name"], "sky");
             assert_eq!(rows[2]["name"], "sky");
             assert_eq!(rows[3]["composite"], 1);
             let ids: Vec<ClipId> = [&rows[1], &rows[3]]

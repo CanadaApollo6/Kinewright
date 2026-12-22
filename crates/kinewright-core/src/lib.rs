@@ -279,7 +279,8 @@ pub use multicam::{
     plan_subject_reframe_basis_points_with_containment, stabilize_tracked_centres_basis_points,
 };
 pub use operation::{
-    ApplyOp, BatchError, IncidentFamily, OpError, Operation, apply_batch, is_hold_only_parameter,
+    ApplyOp, BatchError, ClipMove, IncidentFamily, OpError, Operation, apply_batch,
+    is_hold_only_parameter,
 };
 pub use qa::{QaIssue, QaReport, QaSeverity, qa_document};
 pub use scopes::{

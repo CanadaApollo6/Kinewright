@@ -5082,6 +5082,10 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
         } => format!("Added freeze frame {source_frame} from asset {asset}"),
         Operation::SplitClip { clip, at } => format!("Split clip {clip} at frame {at}"),
         Operation::TrimClip { clip, .. } => format!("Trimmed clip {clip}"),
+        Operation::OverwriteMove { moves } => match moves.as_slice() {
+            [one] => format!("Moved clip {} to frame {}", one.clip, one.to),
+            _ => format!("Moved {} clips", moves.len()),
+        },
         Operation::MoveClip { clip, to, .. } => format!("Moved clip {clip} to frame {to}"),
         Operation::ThreePointEdit { mode, asset, .. } => {
             format!("Applied {mode:?} three-point edit from asset {asset}")
@@ -6653,6 +6657,7 @@ mod tests {
                     effects: Vec::new(),
                     transition_in: None,
                     link: None,
+                    picture_only: false,
                     audio_gain_tenth_db: 0,
                     audio_fade_in_frames: super::TimeCode::ZERO,
                     audio_fade_out_frames: super::TimeCode::ZERO,

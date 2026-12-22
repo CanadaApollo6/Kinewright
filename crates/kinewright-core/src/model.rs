@@ -476,6 +476,12 @@ pub struct Clip {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(default)]
     pub link: Option<LinkId>,
+    /// The clip shows its media and plays none of its sound, because that is on
+    /// a clip of its own on an audio track. Linking the two sets it. Unlinking
+    /// them, or removing the sound, does not bring it back here.
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    #[schemars(default)]
+    pub picture_only: bool,
     /// Constant gain for this clip's audio contribution, in integer tenths of
     /// a decibel. The validated range is -600..=120 (-60.0 dB..=+12.0 dB).
     #[serde(default, skip_serializing_if = "i32_is_zero")]
@@ -550,6 +556,7 @@ impl Clip {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,
@@ -2193,6 +2200,7 @@ mod tests {
             effects: Vec::new(),
             transition_in: None,
             link: None,
+            picture_only: false,
             audio_gain_tenth_db: 0,
             audio_fade_in_frames: TimeCode::ZERO,
             audio_fade_out_frames: TimeCode::ZERO,

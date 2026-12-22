@@ -344,6 +344,14 @@ impl PreparedPlanStore {
         }
         if operations
             .iter()
+            .any(|operation| matches!(operation.edit(), Operation::OverwriteMove { .. }))
+        {
+            return Err(PreparePlanError::UnsupportedOperation(
+                "OverwriteMove requires a timeline drop".into(),
+            ));
+        }
+        if operations
+            .iter()
             .any(|operation| matches!(operation.edit(), Operation::RelinkAsset { .. }))
         {
             return Err(PreparePlanError::UnsupportedOperation(
