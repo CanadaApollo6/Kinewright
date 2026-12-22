@@ -57,6 +57,9 @@ use crate::{
     timeline::{SoundSegment, SoundSource, sound_segments},
 };
 
+mod review;
+pub use review::{REVIEW_AUDIO_RATE, ReviewAudioSpan, review_audio_spans};
+
 const AV_TIME_BASE: i64 = 1_000_000;
 const BUFFER_SECONDS: usize = 2;
 pub(crate) const MIX_CHUNK_SAMPLE_FRAMES: usize = 1_024;

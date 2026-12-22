@@ -210,13 +210,16 @@ use ffmpeg_next as ffmpeg;
 use kinewright_core::MediaError;
 
 pub use analysis::{MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_FILES, MAX_WAVEFORM_PEAKS};
-pub use audio::{decode_audio_range, hum_removal_magnitude_db, parametric_eq_magnitude_db};
+pub use audio::{
+    REVIEW_AUDIO_RATE, ReviewAudioSpan, decode_audio_range, hum_removal_magnitude_db,
+    parametric_eq_magnitude_db, review_audio_spans,
+};
 pub use builtin_looks::{
     BUILTIN_IDENTITY_SIZE, BUILTIN_LOOK_DOMAIN_MAX, BUILTIN_LOOK_DOMAIN_MIN, BUILTIN_LOOK_SHA256,
     BUILTIN_LOOK_SIZE, BuiltinLook,
 };
 pub use cache::select_frame_for_position;
-pub use clock::{frame_to_samples, samples_to_frame};
+pub use clock::{frame_to_samples, frames_covering_samples, samples_to_frame};
 pub use compositor::{
     COMPOSITOR_LEGACY_LUT_SLOT, COMPOSITOR_LUT_ATLAS_SLOTS, COMPOSITOR_LUT_SLOTS_PER_LAYER,
     COMPOSITOR_REQUIRED_STORAGE_BUFFER_BINDING_SIZE,
