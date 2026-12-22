@@ -1,10 +1,11 @@
 //! A short source, program or prepared-plan audition on one immutable snapshot.
+mod motion;
 mod sound;
 
 use super::{
     Arc, BASE64, CallToolResult, ContentBlock, Document, KinewrightMcp, McpError, TimeCode,
     encode_png, error_text, revision_conflict_text,
-    schemas::ReviewRangeArgs,
+    schemas::{ReviewOutput, ReviewRangeArgs},
     storyboards::{
         STORYBOARD_COLUMNS, compose_contact_sheet, source_document, storyboard_sample_frames,
     },
@@ -94,32 +95,25 @@ impl KinewrightMcp {
         if revision != args.expected_revision {
             return Ok(revision_conflict_text(args.expected_revision, revision));
         }
-        let document = match self.review_document(current, args) {
+        let program = (args.format == ReviewOutput::CompareMotion).then_some(&current);
+        if program.is_some() && args.plan_id.is_none() {
+            return Ok(error_text("compare_motion requires a prepared plan_id"));
+        }
+        let document = match self.review_document(Arc::clone(&current), args) {
             Ok(doc) => doc,
             Err(error) => return Ok(error_text(error)),
         };
-        let requested = args.range.start..args.range.end;
-        if let Err(error) = ReviewMedia::validate_range(&document, &requested) {
-            return Ok(error_text(error.to_string()));
+        let window =
+            match ReviewWindow::new(args, &document, program.map(Arc::as_ref), self.codex_media) {
+                Ok(window) => window,
+                Err(error) => return Ok(error_text(error)),
+            };
+        for cut in program.into_iter().chain([&document]) {
+            if let Some(error) = self.document_availability_error(cut, "range review") {
+                return Ok(error);
+            }
         }
-        let handles = i64::from(args.handle_frames.unwrap_or(0));
-        let range = TimeCode((requested.start.0 - handles).max(0))
-            ..TimeCode(
-                requested
-                    .end
-                    .0
-                    .saturating_add(handles)
-                    .min(document.duration.0),
-            );
-        if let Err(error) = ReviewMedia::validate_range(&document, &range) {
-            return Ok(error_text(error.to_string()));
-        }
-        if let Some(error) = self.document_availability_error(&document, "range review") {
-            return Ok(error);
-        }
-        let result = self.render_review(&document, args, range);
-        // A render can outlive a manual edit. Never hand the caller a stale
-        // preview as evidence for the current cut.
+        let result = self.render_review(&document, program, args, &window);
         let (actual, _) = self.snapshot()?;
         if actual != revision {
             return Ok(revision_conflict_text(revision, actual));
@@ -130,89 +124,114 @@ impl KinewrightMcp {
     fn render_review(
         &self,
         document: &Arc<Document>,
+        program: Option<&Arc<Document>>,
         args: &ReviewRangeArgs,
-        range: Range<TimeCode>,
+        window: &ReviewWindow,
     ) -> Result<CallToolResult, String> {
-        // A blob resource becomes base64 text in the Codex model input.
-        let format = if self.codex_media {
-            ReviewFormat::FramesAndAudio
+        let mut blocks = Vec::new();
+        let mut manifest = if let Some(current) = program {
+            let a = self.render_take(current, window, Target::Program, &mut blocks)?;
+            let b = self.render_take(document, window, Target::PreparedPlan, &mut blocks)?;
+            json!({"target":"comparison","takes":{"A":a,"B":b}})
         } else {
-            args.format
+            let target = if args.asset_id.is_some() {
+                Target::Source
+            } else if args.plan_id.is_some() {
+                Target::PreparedPlan
+            } else {
+                Target::Program
+            };
+            self.render_take(document, window, target, &mut blocks)?
         };
-        let source = args.asset_id.is_some();
-        let sound = sound::review_sound(self.analysis.as_ref(), document, range.clone(), source)?;
-        let media = self
-            .analysis
-            .review_range(Arc::clone(document), range.clone(), format)
-            .map_err(|e| e.to_string())?;
-        let count = u8::try_from((range.end.0 - range.start.0).min(12)).unwrap_or(12);
-        let mut frames = storyboard_sample_frames(&range, count);
-        // Include the exact in point when handles extend the sampled window.
-        if let Err(next) = frames.binary_search(&args.range.start) {
-            let slot = next.min(frames.len() - 2);
-            frames[slot] = args.range.start;
-        }
-        let target = if source {
-            "source"
-        } else if args.plan_id.is_some() {
-            "prepared_plan"
-        } else {
-            "program"
-        };
-        let manifest = json!({
-            "timeline_revision": args.expected_revision,
-            "target": target,
-            "asset_id": args.asset_id,
-            "plan_id": args.plan_id,
-            "requested_format": args.format,
-            "format": format,
-            "model_receipt": "unconfirmed",
-            "requested": {"start": args.range.start, "end": args.range.end},
-            "covered": range,
-            "fps": {
-                "numerator": document.fps.numerator(),
-                "denominator": document.fps.denominator()
-            },
-            "resolution": media.resolution,
-            "audio": {
-                "mix": if source {"source"} else {"program"},
-                "rate": REVIEW_AUDIO_RATE, "channels": 2, "sample_frames": media.sample_frames,
-                "frame_peak_dbfs": media.frame_peak_dbfs,
-                "inputs": sound.inputs
-            },
-            "landmarks": landmarks(document, &frames, source)?,
-            "cached_words": sound.cached_words,
-            "sheet_columns": (format == ReviewFormat::FramesAndAudio)
-                .then_some(STORYBOARD_COLUMNS.min(u32::from(count))),
-        });
-        let description = match format {
-            ReviewFormat::Mp4 => {
-                "Embedded MP4. If motion or sound is missing, request frames_and_audio."
-            }
-            ReviewFormat::FramesAndAudio => {
+        manifest["timeline_revision"] = json!(args.expected_revision);
+        manifest["asset_id"] = json!(args.asset_id);
+        manifest["plan_id"] = json!(args.plan_id);
+        manifest["requested_format"] = json!(args.format);
+        manifest["format"] = json!(window.format);
+        manifest["model_receipt"] = json!("unconfirmed");
+        manifest["requested"] = json!(args.range.start..args.range.end);
+        manifest["covered"] = json!(window.range);
+        manifest["fps"] = json!(document.fps);
+
+        let description = match window.format {
+            ReviewOutput::Mp4 => "Embedded MP4. If motion or sound is missing, request motion.",
+            ReviewOutput::FramesAndAudio => {
                 "Sampled stills in landmark order and separate stereo WAV. frame_peak_dbfs starts at covered.start, one stereo sample peak per frame, floor -120. Motion between stills is unchecked."
             }
+            ReviewOutput::Motion => {
+                "Every frame in order, then a stereo WAV. Labels give absolute frame and sample offset in the WAV."
+            }
+            ReviewOutput::CompareMotion => {
+                "A is the program. B is the prepared edit. Each has every frame in order followed by its own stereo WAV. Labels give absolute frame and sample offset in that WAV."
+            }
         };
-        let mut content = vec![ContentBlock::text(format!(
-            "{description} Report only media you can perceive. {manifest}"
-        ))];
-        match format {
-            ReviewFormat::Mp4 => {
+        let motion = window.format.motion_limit().is_some();
+        let details = if motion {
+            blocks.push(ContentBlock::text(manifest.to_string()));
+            format!(
+                "Revision {}, frames {}..{} at {}/{} fps. Details follow the media.",
+                args.expected_revision,
+                window.range.start.0,
+                window.range.end.0,
+                document.fps.numerator(),
+                document.fps.denominator()
+            )
+        } else {
+            manifest.to_string()
+        };
+        let intro = format!("{description} Report only media you can perceive. {details}");
+        blocks.insert(0, ContentBlock::text(intro));
+        let mut result = CallToolResult::success(blocks);
+        // Claude Code 2.1.355 drops the labels between pictures when structuredContent is present.
+        if !motion {
+            result.structured_content = Some(manifest);
+        } else if crate::runtime::serialized_size(&result)
+            .is_none_or(|bytes| bytes > MAX_MOTION_BYTES)
+        {
+            return Err("motion review exceeds the media limit, request a shorter range".into());
+        }
+        Ok(result)
+    }
+
+    fn render_take(
+        &self,
+        document: &Arc<Document>,
+        window: &ReviewWindow,
+        target: Target,
+        blocks: &mut Vec<ContentBlock>,
+    ) -> Result<Value, String> {
+        let source = target == Target::Source;
+        let sound = sound::review_sound(
+            self.analysis.as_ref(),
+            document,
+            window.range.clone(),
+            source,
+        )?;
+        let mut marks = landmarks(document, &window.frames, source)?;
+        let media = self
+            .analysis
+            .review_range(
+                Arc::clone(document),
+                window.range.clone(),
+                window.format.media_format(),
+            )
+            .map_err(|e| e.to_string())?;
+        let mut resolution = media.resolution;
+        match window.format {
+            ReviewOutput::Mp4 => {
                 let uri = format!(
                     "kinewright://review/{}.mp4",
                     kinewright_media::sha256_bytes(&media.bytes)
                 );
-                content.push(ContentBlock::resource(
+                blocks.push(ContentBlock::resource(
                     ResourceContents::blob(BASE64.encode(media.bytes), uri)
                         .with_mime_type("video/mp4"),
                 ));
             }
-            ReviewFormat::FramesAndAudio => {
-                let (w, h) = document.resolution;
-                let width = u32::try_from(u64::from(w) * 224 / u64::from(h.max(w).max(1)))
-                    .unwrap_or(224)
-                    .max(1);
-                let images = frames
+            ReviewOutput::FramesAndAudio => {
+                let width = motion::proxy_width(document.resolution, 224);
+                let images = window
+                    .frames
                     .iter()
                     .map(|at| {
                         self.analysis
@@ -222,13 +241,123 @@ impl KinewrightMcp {
                     .map_err(|e| e.to_string())?;
                 let sheet = compose_contact_sheet(&images).map_err(|e| e.to_string())?;
                 let png = encode_png(&sheet).map_err(|e| e.to_string())?;
-                content.push(ContentBlock::image(BASE64.encode(png), "image/png"));
-                content.push(ContentBlock::audio(BASE64.encode(media.bytes), "audio/wav"));
+                blocks.push(ContentBlock::image(BASE64.encode(png), "image/png"));
+                blocks.push(ContentBlock::audio(BASE64.encode(media.bytes), "audio/wav"));
+            }
+            ReviewOutput::Motion | ReviewOutput::CompareMotion => {
+                let label = match (window.format, target) {
+                    (ReviewOutput::CompareMotion, Target::Program) => "A ",
+                    (ReviewOutput::CompareMotion, _) => "B ",
+                    _ => "",
+                };
+                resolution = Some(motion::pictures(
+                    self.analysis.as_ref(),
+                    document,
+                    window,
+                    label,
+                    &mut marks,
+                    blocks,
+                )?);
+                blocks.push(ContentBlock::audio(BASE64.encode(media.bytes), "audio/wav"));
             }
         }
-        let mut result = CallToolResult::success(content);
-        result.structured_content = Some(manifest);
-        Ok(result)
+        Ok(json!({
+            "target": target,
+            "resolution": resolution,
+            "audio": {
+                "mix": if source {"source"} else {"program"},
+                "rate": REVIEW_AUDIO_RATE, "channels": 2, "sample_frames": media.sample_frames,
+                "frame_peak_dbfs": media.frame_peak_dbfs,
+                "inputs": sound.inputs
+            },
+            "landmarks": marks,
+            "cached_words": sound.cached_words,
+            "sheet_columns": (window.format == ReviewOutput::FramesAndAudio)
+                .then_some(STORYBOARD_COLUMNS.min(u32::try_from(window.frames.len()).unwrap_or(12))),
+        }))
+    }
+}
+
+const MAX_MOTION_BYTES: u64 = 3_584 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Target {
+    Source,
+    Program,
+    PreparedPlan,
+}
+
+struct ReviewWindow {
+    format: ReviewOutput,
+    range: Range<TimeCode>,
+    frames: Vec<TimeCode>,
+}
+
+impl ReviewWindow {
+    fn new(
+        args: &ReviewRangeArgs,
+        document: &Document,
+        program: Option<&Document>,
+        codex: bool,
+    ) -> Result<Self, String> {
+        let requested = args.range.start..args.range.end;
+        ReviewMedia::validate_range(document, &requested).map_err(|e| e.to_string())?;
+        let mut duration = document.duration;
+        if let Some(cut) = program {
+            if cut.fps != document.fps {
+                return Err("compare_motion requires matching frame rates".into());
+            }
+            ReviewMedia::validate_range(cut, &requested).map_err(|e| e.to_string())?;
+            duration = duration.min(cut.duration);
+        }
+        let handles = i64::from(args.handle_frames.unwrap_or(0));
+        let range = TimeCode((requested.start.0 - handles).max(0))
+            ..TimeCode(requested.end.0.saturating_add(handles).min(duration.0));
+        ReviewMedia::validate_range(document, &range).map_err(|e| e.to_string())?;
+        let format = match args.format {
+            ReviewOutput::Mp4 if codex => ReviewOutput::FramesAndAudio,
+            format => format,
+        };
+        let len = range.end.0 - range.start.0;
+        let frames = if let Some(limit) = format.motion_limit() {
+            if len > limit {
+                return Err(format!(
+                    "motion review allows {limit} frames per cut including handles, request a shorter range"
+                ));
+            }
+            (range.start.0..range.end.0).map(TimeCode).collect()
+        } else {
+            let count = u8::try_from(len.min(12)).unwrap_or(12);
+            let mut frames = storyboard_sample_frames(&range, count);
+            if let Err(next) = frames.binary_search(&args.range.start) {
+                let slot = next.min(frames.len() - 2);
+                frames[slot] = args.range.start;
+            }
+            frames
+        };
+        Ok(Self {
+            format,
+            range,
+            frames,
+        })
+    }
+}
+
+impl ReviewOutput {
+    fn motion_limit(self) -> Option<i64> {
+        match self {
+            Self::Motion => Some(48),
+            Self::CompareMotion => Some(24),
+            Self::Mp4 | Self::FramesAndAudio => None,
+        }
+    }
+
+    fn media_format(self) -> ReviewFormat {
+        match self {
+            Self::Mp4 => ReviewFormat::Mp4,
+            _ => ReviewFormat::FramesAndAudio,
+        }
     }
 }
 

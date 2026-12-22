@@ -803,6 +803,15 @@ pub(super) struct SourceProgramEditArgs {
     pub(super) audio_track: Option<TrackId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ReviewOutput {
+    Mp4,
+    FramesAndAudio,
+    Motion,
+    CompareMotion,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReviewRangeArgs {
@@ -815,8 +824,10 @@ pub(super) struct ReviewRangeArgs {
     pub(super) plan_id: Option<PreparedPlanId>,
     /// Frames of context on each side, clipped at the media boundaries.
     pub(super) handle_frames: Option<u32>,
-    /// Choose `mp4` for motion or `frames_and_audio` for timed stills plus stereo WAV.
-    pub(super) format: kinewright_core::ReviewFormat,
+    /// `motion` gives every frame and a WAV (48 frames). `compare_motion` requires
+    /// `plan_id` and gives both cuts (24 frames each). Limits include handles.
+    /// Use `frames_and_audio` for an overview. On Codex, `mp4` returns this overview instead of embedded video.
+    pub(super) format: ReviewOutput,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2071,7 +2082,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "get_review_range",
-            "Watch and listen to synchronized video and audio from a source asset, the current program or a prepared edit. Trace cached words through nested shots with audio.inputs and clip_path. Inputs precede gain and effects. Request at most 6 seconds and 360 frames including handles. mp4 embeds a video resource. If unavailable use frames_and_audio for sampled pictures and a stereo mix. Only claim review of media you receive. No timeline or playback changes.",
+            "Review source, program or prepared edits with sound. Use motion for every frame plus stereo WAV (up to 48 frames, one for detail). Use compare_motion with plan_id for A/B at the same revision (24 frames per cut). Use frames_and_audio for an overview. An mp4 request returns that overview on Codex and embedded video elsewhere. All limits include handles, at most 6 seconds and 360 frames. Trace cached words with audio.inputs and clip_path before gain and effects. Only claim media you receive. No timeline or playback changes.",
             schema_object::<ReviewRangeArgs>(),
         )
         .with_annotations(read_only()),
