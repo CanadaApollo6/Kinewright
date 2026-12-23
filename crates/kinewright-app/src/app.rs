@@ -480,6 +480,7 @@ pub(crate) struct KinewrightApp {
     /// review; an off-UI reply of an older one is discarded.
     pub(crate) cache_inventory_generation: u64,
     pub(crate) branch_review_generation: u64,
+    pub(crate) edit_loop: Option<crate::edit_loop::EditLoop>,
     pub(crate) comparison: Option<crate::comparison::Review>,
     pub(crate) comparison_cache: crate::comparison::Cache,
     pub(crate) media_cache_clear_pending: Option<kinewright_core::MediaCacheFamily>,
@@ -762,6 +763,7 @@ impl KinewrightApp {
             media_workers: Vec::new(),
             cache_inventory_generation: 0,
             branch_review_generation: 0,
+            edit_loop: None,
             comparison: None,
             comparison_cache: crate::comparison::Cache::default(),
             media_cache_clear_pending: None,
@@ -1461,6 +1463,7 @@ impl KinewrightApp {
         self.mixer_levels = crate::mixer_ui::MixerMeterLevels::default();
         self.mixer_selection = None;
         self.clear_preview();
+        self.edit_loop = None;
         self.focused().retire_media();
         self.visual_cache = crate::visual_cache::VisualCache::new(crossbeam_channel::never());
         self.focused_mut().studio.feedback.cancel_recovery_retry();
@@ -2583,6 +2586,7 @@ impl KinewrightApp {
     }
 
     fn join_native_owners(&mut self) {
+        self.edit_loop = None;
         self.comparison = None;
         self.comparison_cache.clear();
         // Also covers owner destruction without the GUI's ordinary Quit callback.
@@ -4553,6 +4557,7 @@ impl eframe::App for KinewrightApp {
         let measured_frame = self.performance.as_ref().map(|_| std::time::Instant::now());
         self.update_window_title(ui.ctx());
         if ui.input(|input| input.viewport().close_requested()) {
+            self.edit_loop = None;
             self.close_comparison();
         }
         self.handle_close_request(ui.ctx());
@@ -4564,6 +4569,7 @@ impl eframe::App for KinewrightApp {
             return;
         }
         self.take_timeline_step(ui.ctx());
+        self.update_edit_loop(ui.ctx());
         if self.interchange_dialog.is_none() && !self.import_report_open {
             self.keyboard_shortcuts(ui.ctx());
             self.import_dropped_files(ui.ctx());
@@ -4581,6 +4587,7 @@ impl eframe::App for KinewrightApp {
             || self.focused().studio.selection.is_some()
             || ui.available_width() < 1000.0
         {
+            self.edit_loop = None;
             self.studio_layout(ui);
         } else {
             self.app_top_bar(ui);
@@ -4608,6 +4615,7 @@ impl eframe::App for KinewrightApp {
         self.show_ja1(ui.ctx());
         self.show_motion_plan_dialog(ui.ctx());
         self.show_solo_dialog(ui.ctx());
+        self.finish_edit_loop_frame(ui.ctx());
         if let Some(code) = self.screenshot_exit_code(ui.ctx()) {
             std::process::exit(code);
         }
@@ -4803,11 +4811,15 @@ impl KinewrightApp {
                     .inner_margin(egui::Margin::same(theme::margin(space::TWO))),
             )
             .show(ui, |ui| {
-                self.preview(ui);
-                ui.separator();
-                self.color_scopes_panel(ui);
-                ui.separator();
-                self.transport(ui);
+                if self.edit_loop.is_some() {
+                    self.edit_loop_monitor(ui);
+                } else {
+                    self.preview(ui);
+                    ui.separator();
+                    self.color_scopes_panel(ui);
+                    ui.separator();
+                    self.transport(ui);
+                }
                 ui.add_space(space::ONE);
                 ui.separator();
                 self.inspector_dock(ui);
@@ -7355,6 +7367,7 @@ pub(crate) mod in1_tests {
             media_workers: Vec::new(),
             cache_inventory_generation: 0,
             branch_review_generation: 0,
+            edit_loop: None,
             comparison: None,
             comparison_cache: crate::comparison::Cache::default(),
             media_cache_clear_pending: None,
@@ -12679,6 +12692,7 @@ mod in2b_tests {
             media_workers: Vec::new(),
             cache_inventory_generation: 0,
             branch_review_generation: 0,
+            edit_loop: None,
             comparison: None,
             comparison_cache: crate::comparison::Cache::default(),
             media_cache_clear_pending: None,

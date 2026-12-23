@@ -750,6 +750,7 @@ impl KinewrightApp {
     pub(crate) fn forget_drawn_timeline(&mut self) {
         // The open gesture's undo step belongs to the timeline left behind.
         self.begin_edit_gesture();
+        self.edit_loop = None;
         self.playback.pause();
         self.playing = false;
         self.resume_after_scrub = false;
@@ -953,7 +954,8 @@ impl KinewrightApp {
             self.focused_mut().shots.name_focus = None;
         }
         if output.response.lost_focus() {
-            let cancelled = ui.input(|input| input.key_pressed(egui::Key::Escape));
+            let cancelled =
+                ui.input_mut(|input| input.consume_key(input.modifiers, egui::Key::Escape));
             let draft = draft.trim();
             if !cancelled && !draft.is_empty() && draft != name {
                 self.send_shot_edit(Ok(vec![Operation::RenameComposite {

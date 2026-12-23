@@ -1350,11 +1350,13 @@ impl KinewrightApp {
             // A Studio selection reads its own retained snapshot, even when
             // the same asset ID in the manual edit has gone offline.
             && self.focused().studio.selection.is_none()
-            && self.playhead_media_asset_id() == Some(response.asset_id)
         {
-            self.clear_preview();
-            self.playback.pause();
-            self.playing = false;
+            self.recheck_loop_sources();
+            if self.playhead_media_asset_id() == Some(response.asset_id) {
+                self.clear_preview();
+                self.playback.pause();
+                self.playing = false;
+            }
         }
         self.complete_pending_source_edit_revalidation(response);
     }

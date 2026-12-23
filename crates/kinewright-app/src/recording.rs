@@ -1193,6 +1193,7 @@ impl KinewrightApp {
             self.note_recording_failure("Wait for the Studio project before recording");
             return;
         };
+        self.edit_loop = None;
         match start_recording(&mode, &directory) {
             Ok(active) => {
                 self.status = format!("Recording {}…", active.label.to_lowercase());

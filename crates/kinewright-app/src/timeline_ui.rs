@@ -1400,6 +1400,12 @@ impl KinewrightApp {
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 self.timeline_tool_picker(ui);
+                if ui.add(egui::Button::new("Loop Cut").selected(self.edit_loop.is_some()))
+                    .on_hover_text("Loop around the nearest edit while you trim (Shift+Space). Up/Down changes cuts. Esc stops.")
+                    .clicked()
+                {
+                    self.toggle_edit_loop();
+                }
                 ui.separator();
                 if icons::button(ui, Icon::Split, "Split at playhead (S)").clicked() {
                     self.split_at_playhead();
@@ -1484,6 +1490,8 @@ impl KinewrightApp {
                 {
                     zoom_target = (zoom_target / 1.25).max(minimum_zoom);
                 }
+                let room = (ui.available_width() - 88.0).max(44.0);
+                ui.spacing_mut().slider_width = ui.spacing().slider_width.min(room);
                 ui.add(
                     egui::Slider::new(&mut zoom_target, minimum_zoom..=MAXIMUM_ZOOM)
                         .logarithmic(true)
@@ -2477,6 +2485,11 @@ impl KinewrightApp {
                         );
                     }
 
+                    if let Some(review) = &self.edit_loop {
+                        review.paint_ruler(&painter, rect, |at| {
+                            rect.left() + at.0 as f32 * pixels_per_frame
+                        });
+                    }
                     let playhead_x = rect.left() + playhead_position.0 as f32 * pixels_per_frame;
                     painter.line_segment(
                         [
@@ -2661,6 +2674,9 @@ impl KinewrightApp {
             self.finish_timeline_drag(drag);
         }
         self.submit_inspector_edits(envelope_edits);
+        if seek.is_some() || scrub_started {
+            self.edit_loop = None;
+        }
         if scrub_started {
             self.resume_after_scrub = self.playing || self.pending_resume.take().is_some();
             self.qc_mask.set_scrubbing(true);

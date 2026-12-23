@@ -78,6 +78,35 @@ Hold **Alt** to bypass snapping during a roll or slide. If a trim would
 run past the available media or land between source frames at a different
 frame rate, the timeline explains why it cannot apply the edit.
 
+## Loop an edit point
+
+In the desktop editor, park the playhead near a cut and press
+**Shift+Space** or click **Loop Cut**. The monitor repeats one second
+before and after the nearest clip edge on any track. The gold line marks
+the cut. The white line follows playback. Your playhead and In and Out
+marks stay in place.
+
+To judge a J-cut, press **N** and Shift-drag the audio edge to the left.
+While you drag, you hear the last committed edit. Release to prepare the
+new picture and mix. If an agent is rendering a review, the loop waits
+for it to finish. The loop follows the same clip edge through trims
+and undo. If you paused, the new preview opens on the cut. If you
+removed that edge, the loop stops.
+
+| To do this | Use |
+| --- | --- |
+| Move between the audio and picture cuts | **Up** for the previous edge or **Down** for the next. Edges at the same time count once. |
+| Hear more of one side | Set **Before** and **After** independently to 0.5, 1, or 2 seconds. |
+| Pause on the cut | Click the signed frame count next to the timecode. |
+| Inspect a frame | Drag on the waveform or press **Left** or **Right** to pause and step. |
+| Pause or resume | Press **Space**. |
+| Return to the parked playhead | Press **Esc** or **Shift+Space**, or click **Exit**. Click the ruler or empty track space to exit and seek there. |
+
+Choose an edge inside the timeline. Gap edges count, but the start and
+end of the sequence do not. At a shared edge, select the clip you want
+the loop to follow before you start. Each side fits within the timeline
+and holds up to 120 whole frames. Playback requires an audio output.
+
 ## Audition a range
 
 Ask the editor to “play the cut into the reaction, try starting the next
@@ -377,9 +406,8 @@ should determine the next development work.
 
 ## What I would prioritize after that
 
-- **Premiere-style cutting.** Fast source selection, rolling a cut while
-  looping it, and reliable scrubbing on a
-  long dialogue timeline. Reproduce the [reported talk playback holds](PF1-PLAYBACK-PERFORMANCE.md)
+- **Premiere-style cutting.** Speed up source selection and scrubbing on
+  long dialogue timelines. Reproduce the [reported talk playback holds](PF1-PLAYBACK-PERFORMANCE.md)
   on the actual machine before trusting a timing comparison.
 - **Resolve-style finishing.** Make matching adjacent shots, isolating a
   voice, listening to the full mix and verifying the encoded delivery part

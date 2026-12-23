@@ -9,7 +9,7 @@ use crate::{
 };
 
 impl KinewrightApp {
-    fn program_playback_ready(&self) -> bool {
+    pub(crate) fn program_playback_ready(&self) -> bool {
         !(self.focused().studio.failure.is_some()
             || (self.focused().is_owned()
                 && self.focused().studio.selection.is_none()
@@ -19,6 +19,7 @@ impl KinewrightApp {
     /// All GUI play requests share the admitted namespace's readiness fence.
     pub(crate) fn play_program_from(&mut self, position: TimeCode) {
         if self.program_playback_ready() {
+            self.edit_loop = None;
             self.playback.play(position);
         }
     }
@@ -63,6 +64,7 @@ impl KinewrightApp {
     }
 
     pub(crate) fn seek_to(&mut self, position: TimeCode) {
+        self.edit_loop = None;
         self.pending_resume = None;
         let maximum = self.program_document().duration.0.saturating_sub(1).max(0);
         let position = TimeCode(position.0.clamp(0, maximum));
