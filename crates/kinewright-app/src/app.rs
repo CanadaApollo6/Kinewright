@@ -46,6 +46,9 @@ use crate::{
     transcript_ui::TranscriptScope,
 };
 
+mod motion_dialog;
+mod motion_library;
+
 fn inspect_project_document(
     path: &Path,
 ) -> Result<
@@ -193,23 +196,12 @@ fn motion_plan_refresh_cached(
     if valid {
         return;
     }
-    let planned = kinewright_agent::plan_motion(
-        document,
-        revision,
-        &kinewright_agent::MotionPlanArgs {
-            expected_revision: revision,
-            clip_id: dialog.clip,
-            preset: dialog.preset,
-            replace: dialog.replace,
-        },
-    );
+    let preview = dialog.plan(document, revision);
     dialog.cached = Some(CachedMotionPlan {
         revision,
         preset: dialog.preset,
         replace: dialog.replace,
-        preview: planned
-            .map(|plan| plan.operations)
-            .map_err(|error| error.to_string()),
+        preview,
     });
 }
 
@@ -223,6 +215,7 @@ pub(crate) struct MotionPlanDialog {
     pub(crate) preset: kinewright_agent::MotionPreset,
     pub(crate) replace: bool,
     cached: Option<CachedMotionPlan>,
+    controls: motion_dialog::Controls,
 }
 
 impl MotionPlanDialog {
@@ -231,6 +224,7 @@ impl MotionPlanDialog {
             clip,
             session,
             timeline,
+            controls: motion_dialog::Controls::default(),
             preset: kinewright_agent::MotionPreset::PushIn,
             replace: false,
             cached: None,
@@ -2848,78 +2842,49 @@ impl KinewrightApp {
         if document.timeline_id() != dialog.timeline {
             return;
         }
-        motion_plan_refresh_cached(&mut dialog, &document, revision);
-        let mut apply = false;
-        let mut cancel = false;
+        let mut action = motion_dialog::Action::Stay;
         egui::Window::new("Plan a move")
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label(format!("Move for clip {}", dialog.clip));
-                egui::ComboBox::from_id_salt("motion-plan-preset")
-                    .selected_text(dialog.preset.as_str())
-                    .show_ui(ui, |ui| {
-                        for (preset, name) in kinewright_agent::MOTION_PRESETS {
-                            ui.selectable_value(&mut dialog.preset, preset, name);
-                        }
-                    });
-                ui.checkbox(&mut dialog.replace, "Replace existing curves");
-                let preview = &dialog
-                    .cached
-                    .as_ref()
-                    .expect("planned or reused above")
-                    .preview;
-                let plannable = match preview {
-                    Ok(operations) => {
-                        for operation in operations {
-                            ui.label(operation_status(operation));
-                            // R25 parity where the person meets the agent:
-                            // each planned op names its by-hand sender.
-                            let variant = operation_variant_name(operation);
-                            if let Some(senders) = crate::inspector_ui::motion_gui_senders(&variant)
-                            {
-                                ui.colored_label(color::TEXT_MUTED, senders.join(" · "));
-                            }
-                        }
-                        true
-                    }
-                    Err(error) => {
-                        ui.colored_label(color::STATUS_DANGER, error);
-                        false
-                    }
-                };
-                ui.horizontal(|ui| {
-                    let apply_button = ui.add_enabled(plannable, egui::Button::new("Apply"));
-                    crate::mixer_ui::record_strip_rect("motion_plan_apply", apply_button.rect);
-                    if apply_button.clicked() {
-                        apply = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
+                action = dialog.show(ui, &document, revision, &self.data_dir);
             });
-        if apply {
-            if let Some(CachedMotionPlan {
-                revision: planned_revision,
-                preview: Ok(operations),
-                ..
-            }) = dialog.cached
-            {
-                let command = motion_plan_apply_command(planned_revision, operations);
-                if let Err(error) = self.projects[project].send_manual_command(command) {
-                    self.note_manual_send_error(
-                        error,
-                        IncidentSubject::Clip(dialog.clip),
-                        "Core actor stopped while applying the planned move",
-                    );
-                } else {
-                    self.status = format!("Applying the planned move to clip {}…", dialog.clip);
+        match action {
+            motion_dialog::Action::Stay => self.motion_plan_dialog = Some(dialog),
+            motion_dialog::Action::Cancel => {}
+            motion_dialog::Action::Saved(name) => {
+                self.status = format!("Saved motion preset “{name}”.");
+            }
+            motion_dialog::Action::Apply => {
+                if let Some(CachedMotionPlan {
+                    revision: planned_revision,
+                    preview: Ok(operations),
+                    ..
+                }) = dialog.cached
+                {
+                    self.submit_motion(project, dialog.clip, planned_revision, operations);
                 }
             }
-        } else if !cancel {
-            self.motion_plan_dialog = Some(dialog);
+        }
+    }
+
+    pub(crate) fn submit_motion(
+        &mut self,
+        project: usize,
+        clip: ClipId,
+        revision: TimelineRevision,
+        operations: Vec<Operation>,
+    ) {
+        let command = motion_plan_apply_command(revision, operations);
+        if let Err(error) = self.projects[project].send_manual_command(command) {
+            self.note_manual_send_error(
+                error,
+                IncidentSubject::Clip(clip),
+                "Core actor stopped while applying motion",
+            );
+        } else {
+            self.status = format!("Applying motion to clip {clip}…");
         }
     }
 
@@ -4811,18 +4776,7 @@ impl KinewrightApp {
                     .inner_margin(egui::Margin::same(theme::margin(space::TWO))),
             )
             .show(ui, |ui| {
-                if self.edit_loop.is_some() {
-                    self.edit_loop_monitor(ui);
-                } else {
-                    self.preview(ui);
-                    ui.separator();
-                    self.color_scopes_panel(ui);
-                    ui.separator();
-                    self.transport(ui);
-                }
-                ui.add_space(space::ONE);
-                ui.separator();
-                self.inspector_dock(ui);
+                self.monitor_dock(ui);
             });
         egui::CentralPanel::default()
             .frame(
@@ -4832,6 +4786,43 @@ impl KinewrightApp {
             )
             .show(ui, |ui| self.agent_panel(ui));
         self.matte_overlay.expire_unreported();
+    }
+
+    fn monitor_dock(&mut self, ui: &mut egui::Ui) {
+        if self.edit_loop.is_some() {
+            self.edit_loop_monitor(ui);
+            ui.separator();
+            self.inspector_dock(ui);
+            return;
+        }
+
+        let id = ui.make_persistent_id("focus-inspector");
+        let mut focused = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut focused, false, "Monitors");
+            ui.selectable_value(&mut focused, true, "Inspector");
+        });
+        ui.data_mut(|d| d.insert_temp(id, focused));
+        if focused {
+            let height = (ui.available_height() * 0.34).clamp(96.0, 320.0);
+            self.program_viewer(ui, height);
+            self.transport(ui);
+            ui.separator();
+            self.inspector_dock(ui);
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("monitor-stack")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    self.preview(ui);
+                    ui.separator();
+                    self.color_scopes_panel(ui);
+                    ui.separator();
+                    self.transport(ui);
+                    ui.separator();
+                    self.inspector_dock(ui);
+                });
+        }
     }
 }
 
@@ -6731,7 +6722,7 @@ mod tests {
                 planned += 1;
             }
         }
-        assert_eq!(planned, 12, "six presets × replace on/off");
+        assert_eq!(planned, kinewright_agent::MOTION_PRESETS.len() * 2);
     }
 
     /// AU5 §3.7 rule 63: the three frame domains, derived and never written

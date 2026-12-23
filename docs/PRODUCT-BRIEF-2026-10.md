@@ -1,9 +1,10 @@
 # Product brief, October 2026
 
-Status: agreed with Riel on 2026-10-20 through a structured interview; revised
-2026-12-21. This brief sets who Kinewright is for, what "done" means, and the order
-of work. Where it conflicts with older planning text, this brief wins.
-`ROADMAP-AND-WORKFLOWS.md` keeps the programme detail.
+Riel agreed to this brief on 2026-10-20. It defines who Kinewright is for,
+which videos come first and how to judge a finished edit. The
+[development roadmap](ROADMAP-AND-WORKFLOWS.md#development-priorities)
+sets the order for building features across those jobs. A specific need on
+Riel's next video can bring a feature forward.
 
 The 2026-12-21 revision makes three changes:
 
@@ -170,7 +171,7 @@ fixes, so Riel never has to file a report.
   - generative clutter removal;
   - 3D character animation in the Fern/Hoog style.
 
-## Jobs, in build order
+## Jobs, in priority order
 
 The jobs are the videos Riel wants to make, and how the work is judged. Since
 2026-12-21, composite shots come before the rest of this list: titles, cards, charts,
@@ -288,8 +289,10 @@ are in the [roadmap](ROADMAP-AND-WORKFLOWS.md#near-term-sequence).
 
 - **Background lane:** CC8 HDR and the rest of PF1-H, running alongside the jobs
   without blocking them.
-- **Parked:** more interchange formats, multicam, and features whose only reason is
-  that Premiere has them. Basic hand editing is not parked, because Riel uses it.
+- **Editorial work** includes multicam in the fifth roadmap priority. The goal
+  is to cut between synced cameras while keeping one continuous soundtrack.
+- **Parked** features include more interchange formats until a project needs
+  them. Riel uses basic hand editing throughout the work.
 
 ## Process
 

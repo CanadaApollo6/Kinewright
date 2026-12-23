@@ -82,7 +82,7 @@ pub use audio_repair::{
     REPAIR_WINDOW_MILLISECONDS, audio_repair_exceptions, hum_excess_hundredths, hum_shoulder_hertz,
 };
 pub use automation::{
-    AutomationCurve, AutomationCurveError, HoldStep, Keyframe, KeyframeInterpolation,
+    AutomationCurve, AutomationCurveError, CURVE_SCALE, HoldStep, Keyframe, KeyframeInterpolation,
     MAX_KEY_FRAME_OFFSET, PROVEN_VALUE_BOUND, clamp_project_curve, ease_kernel, rebase_clip_curve,
     rebase_clip_curve_keep_outside, shift_keys_keep_outside, value_at_keys,
 };

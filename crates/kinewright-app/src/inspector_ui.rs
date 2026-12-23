@@ -30,6 +30,9 @@ use crate::{
     timeline_ui::{is_internal_marker, linked_members, linked_transition_operations},
 };
 
+mod motion_graph;
+pub(crate) use motion_graph::graph_has_focus;
+
 const INSPECTOR_MAX_HEIGHT: f32 = 360.0;
 
 /// The incident code a refused inspector action carries.
@@ -92,6 +95,7 @@ pub(crate) struct InspectorEdits {
     playhead_request: Option<TimeCode>,
     /// The clip a MOTION "Plan move…" button targeted this frame (MO1 R25).
     motion_plan_request: Option<ClipId>,
+    graph_edit: Option<ClipId>,
     /// The clip (and full-res flag) a header "Solo" button targeted (MO2 R26).
     solo_request: Option<(ClipId, bool)>,
     /// Refusals a card produced while building a batch, for the app's error
@@ -1035,8 +1039,8 @@ impl KinewrightApp {
             self.open_solo_dialog(clip, full_res);
         }
         if !edits.operations.is_empty() {
-            match edits.coalesce_key {
-                Some(key) => {
+            match (edits.coalesce_key, edits.graph_edit) {
+                (Some(key), _) => {
                     let gesture = self.edit_gesture();
                     self.send_coalesced_value(
                         edits.operations,
@@ -1044,7 +1048,19 @@ impl KinewrightApp {
                         edits.matches_document,
                     );
                 }
-                None => self.send_operation_values(edits.operations, edits.matches_document),
+                (None, Some(clip)) => {
+                    if !self.refuse_ja1_manual_edit() {
+                        self.submit_motion(
+                            self.focused_project,
+                            clip,
+                            self.focused().revision,
+                            edits.operations,
+                        );
+                    }
+                }
+                (None, None) => {
+                    self.send_operation_values(edits.operations, edits.matches_document);
+                }
             }
         }
         for request in edits.look_requests {
@@ -4405,6 +4421,7 @@ pub(crate) const fn interpolation_label(interpolation: KeyframeInterpolation) ->
         KeyframeInterpolation::EaseIn => "Ease in",
         KeyframeInterpolation::EaseOut => "Ease out",
         KeyframeInterpolation::EaseInOut => "Ease in-out",
+        KeyframeInterpolation::Bezier { .. } => "Bézier",
     }
 }
 
@@ -4767,7 +4784,7 @@ pub(crate) fn motion_static_operation(
 
 /// N5 K4: keying is allowed only with the playhead over the clip —
 /// auto-key and "+ Key" are disabled outside it (Premiere behaviour). Pure.
-fn motion_playhead_keyable(at: TimeCode, clip_duration: TimeCode) -> bool {
+fn frame_in_clip(at: TimeCode, clip_duration: TimeCode) -> bool {
     at.0 >= 0 && at.0 < clip_duration.0
 }
 
@@ -4892,6 +4909,8 @@ fn motion_curve_list(
     pending: &mut InspectorEdits,
 ) {
     let row_key = format!("motion:{}:{}:{name}", clip.0, effect.id.0);
+    let graph =
+        motion_graph::Graph::new(clip, effect, name, curve, range.clone(), at, clip_duration);
     let mut next: Option<CurveWrite> = None;
     let mut removed_at: Option<TimeCode> = None;
     let mut live = false;
@@ -4932,7 +4951,7 @@ fn motion_curve_list(
     }
     ui.horizontal(|ui| {
         // N5 K4: "+ Key" is disabled with the playhead outside the clip.
-        let keyable = motion_playhead_keyable(at, clip_duration);
+        let keyable = frame_in_clip(at, clip_duration);
         let add = ui
             .add_enabled(keyable, egui::Button::new(MOTION_ADD_KEY).small())
             .on_hover_text("Add a key at the playhead, holding the value it has there.");
@@ -4956,7 +4975,9 @@ fn motion_curve_list(
                 name: name.to_owned(),
             });
         }
+        graph.toggle(ui);
     });
+    graph.show(ui, pending);
     if let Some(at) = removed_at {
         pending.push(Operation::RemoveEffectKeyframe {
             clip,
@@ -5057,7 +5078,7 @@ fn motion_param_row(
     // N5 K4: auto-key is disabled with the playhead outside the clip.
     // N5.1 L1: a static (curve-free) param is not keying, so it stays
     // editable outside the clip — only keyed controls disarm.
-    let keyable = motion_playhead_keyable(at, clip_duration);
+    let keyable = frame_in_clip(at, clip_duration);
     let editable = keyable || curve.is_none();
     let response = motion_value_control(ui, &mut value, parameter, editable);
     if response.drag_started() {
@@ -5143,7 +5164,7 @@ fn motion_enabled_row(
         ui.monospace(egui::RichText::new("enabled").size(type_size::CAPTION));
         // N5 K4: a keyed toggle auto-keys, so it disables outside the clip;
         // a static toggle is not keying and stays live.
-        let keyable = motion_playhead_keyable(at, clip_duration) || effect.enabled_curve.is_none();
+        let keyable = frame_in_clip(at, clip_duration) || effect.enabled_curve.is_none();
         let toggle = ui.add_enabled(keyable, egui::Checkbox::new(&mut enabled, ""));
         crate::mixer_ui::record_strip_rect("motion_toggle", toggle.rect);
         if effect.enabled_curve.is_some() {
@@ -5280,7 +5301,10 @@ fn motion_effect_card(
 ) {
     let at = TimeCode(playhead_local.clamp(-MAX_KEY_FRAME_OFFSET, MAX_KEY_FRAME_OFFSET));
     ui.group(|ui| {
-        ui.horizontal(|ui| {
+        let filter = ui.make_persistent_id(("animated_only", clip.id, effect.id));
+        let mut keyed = !effect.keyframes.is_empty()
+            && ui.data(|d| d.get_temp::<bool>(filter)).unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
             ui.label(effect_display_name(&effect.name));
             let (previous, next) = motion_neighbor_frames(
                 &motion_card_frames(effect),
@@ -5309,6 +5333,9 @@ fn motion_effect_card(
                     pending.request_playhead(target);
                 }
             }
+            if !effect.keyframes.is_empty() && ui.toggle_value(&mut keyed, "Keyed only").changed() {
+                ui.data_mut(|d| d.insert_temp(filter, keyed));
+            }
             let reset = ui.small_button("Reset effect").on_hover_text(if keep_fit {
                 "Restore every static to neutral except the still's baked fit, and enable the effect; keys are kept."
             } else {
@@ -5330,9 +5357,11 @@ fn motion_effect_card(
                 });
             }
         });
-        motion_enabled_row(ui, clip.id, effect, at, clip_duration, pending);
+        if !keyed || effect.enabled_curve.is_some() {
+            motion_enabled_row(ui, clip.id, effect, at, clip_duration, pending);
+        }
         for parameter in descriptor.parameters {
-            if !should_render_effect_parameter(descriptor, parameter.name) {
+            if (keyed && !effect.keyframes.contains_key(parameter.name)) || !should_render_effect_parameter(descriptor, parameter.name) {
                 continue;
             }
             ui.separator();
@@ -5355,7 +5384,14 @@ fn motion_section(
     pending: &mut InspectorEdits,
 ) {
     ui.add_space(space::TWO);
-    ui.label(theme::caps_label(MOTION_SECTION_LABEL, color::TEXT_MUTED));
+    ui.horizontal(|ui| {
+        ui.label(theme::caps_label(MOTION_SECTION_LABEL, color::TEXT_MUTED));
+        let plan = ui.small_button("Plan move…");
+        crate::mixer_ui::record_strip_rect("motion_plan_move", plan.rect);
+        if plan.clicked() {
+            pending.request_motion_plan(clip.id);
+        }
+    });
     let mut cards = 0usize;
     for effect in &clip.effects {
         if !is_motion_effect(&effect.name) {
@@ -5400,11 +5436,6 @@ fn motion_section(
                 pending.push(add_effect_operation(clip, descriptor));
             }
         }
-        let plan = ui.small_button("Plan move…");
-        crate::mixer_ui::record_strip_rect("motion_plan_move", plan.rect);
-        if plan.clicked() {
-            pending.request_motion_plan(clip.id);
-        }
     });
 }
 
@@ -5426,7 +5457,7 @@ fn clip_enable_header(
         // auto-keys, so it obeys the K4 outside-clip disable (no clamping to
         // the last frame); a static toggle is not keying and stays live.
         let mut enabled = enabled_toggle_displayed(clip.enabled, clip.enabled_curve.as_ref(), at);
-        let keyable = motion_playhead_keyable(at, clip_duration) || clip.enabled_curve.is_none();
+        let keyable = frame_in_clip(at, clip_duration) || clip.enabled_curve.is_none();
         let toggle = ui.add_enabled(keyable, egui::Checkbox::new(&mut enabled, "Enabled"));
         crate::mixer_ui::record_strip_rect("clip_enable_toggle", toggle.rect);
         if clip.enabled_curve.is_some() {
@@ -5466,7 +5497,7 @@ fn clip_enable_header(
     }
     ui.horizontal(|ui| {
         // N5 K4 parity: `+ Key` is disabled with the playhead outside the clip.
-        let keyable = motion_playhead_keyable(at, clip_duration);
+        let keyable = frame_in_clip(at, clip_duration);
         let add = ui
             .add_enabled(keyable, egui::Button::new(MOTION_ADD_KEY).small())
             .on_hover_text("Add an enable key at the playhead, holding the state it has there.");
@@ -11779,11 +11810,11 @@ mod tests {
     /// the frame past the end does not.
     #[test]
     fn keying_needs_the_playhead_over_the_clip() {
-        assert!(motion_playhead_keyable(TimeCode(0), TimeCode(30)));
-        assert!(motion_playhead_keyable(TimeCode(29), TimeCode(30)));
-        assert!(!motion_playhead_keyable(TimeCode(-1), TimeCode(30)));
-        assert!(!motion_playhead_keyable(TimeCode(30), TimeCode(30)));
-        assert!(!motion_playhead_keyable(TimeCode(9), TimeCode::ZERO));
+        assert!(frame_in_clip(TimeCode(0), TimeCode(30)));
+        assert!(frame_in_clip(TimeCode(29), TimeCode(30)));
+        assert!(!frame_in_clip(TimeCode(-1), TimeCode(30)));
+        assert!(!frame_in_clip(TimeCode(30), TimeCode(30)));
+        assert!(!frame_in_clip(TimeCode(9), TimeCode::ZERO));
     }
 
     /// MO1 R22 + N5 K4: nav neighbours skip the current frame, vanish at

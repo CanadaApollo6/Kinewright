@@ -1,0 +1,456 @@
+use std::path::Path;
+
+use eframe::egui;
+use kinewright_agent::{
+    MOTION_PRESETS, MotionOptions, MotionPlanArgs, MotionPlanError, MotionPreset,
+    plan_motion_with_options,
+};
+use kinewright_core::{Clip, Document, EffectId, Operation, TimeCode, TimelineRevision};
+
+use super::{
+    MotionPlanDialog,
+    motion_library::{self, SavedMove, Timing},
+    motion_plan_refresh_cached, operation_status, operation_variant_name,
+};
+use crate::{
+    inspector_ui::{effect_display_name, is_motion_effect, motion_gui_senders},
+    theme::{self, color},
+};
+
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+enum Page {
+    #[default]
+    Behaviours,
+    Saved,
+    Save,
+}
+
+#[derive(Default)]
+pub(super) struct Controls {
+    page: Page,
+    range: Option<[i64; 2]>,
+    strength: Option<u16>,
+    seed: Option<u32>,
+    names: Vec<String>,
+    selected: String,
+    saved: Option<SavedMove>,
+    confirm_delete: bool,
+    name: String,
+    card: Option<EffectId>,
+    timing: Timing,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) enum Action {
+    #[default]
+    Stay,
+    Cancel,
+    Saved(String),
+    Apply,
+}
+
+impl MotionPlanDialog {
+    pub(super) fn plan(
+        &self,
+        document: &Document,
+        revision: TimelineRevision,
+    ) -> Result<Vec<Operation>, String> {
+        if self.controls.page == Page::Saved {
+            return self
+                .controls
+                .saved
+                .as_ref()
+                .ok_or("Choose a saved preset.")?
+                .plan(document, self.clip, self.replace);
+        }
+        let args = MotionPlanArgs {
+            expected_revision: revision,
+            clip_id: self.clip,
+            preset: self.preset,
+            replace: self.replace,
+        };
+        let plan = plan_motion_with_options(document, revision, &args, self.options());
+        plan.map(|p| p.operations).map_err(|error| match error {
+            MotionPlanError::ExistingCurves { params, .. } => {
+                let names = params.split(", ").map(display_label).collect::<Vec<_>>().join(", ");
+                format!("Already animated on this clip ({names}). Choose Replace to overwrite these keys.")
+            }
+            _ => error.to_string(),
+        })
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        document: &Document,
+        revision: TimelineRevision,
+        root: &Path,
+    ) -> Action {
+        let Some(clip) = document.clip(self.clip) else {
+            return Action::Cancel;
+        };
+        let Ok(TimeCode(frames)) = document.clip_duration(clip) else {
+            return Action::Cancel;
+        };
+        ui.set_width(ui.ctx().content_rect().width().min(448.0) - 32.0);
+        ui.horizontal(|ui| {
+            for (page, label) in [
+                (Page::Behaviours, "Behaviours"),
+                (Page::Saved, "My presets"),
+                (Page::Save, "Save preset"),
+            ] {
+                if ui
+                    .selectable_value(&mut self.controls.page, page, label)
+                    .changed()
+                {
+                    self.replace = false;
+                    self.cached = None;
+                    self.controls.error = None;
+                    self.controls.confirm_delete = false;
+                    if page == Page::Saved {
+                        self.controls.refresh(root);
+                    }
+                }
+            }
+        });
+        ui.separator();
+        ui.label(theme::caps_label(
+            &format!("Clip {}   ·   {frames} frames", self.clip),
+            color::TEXT_MUTED,
+        ));
+        let previous_preset = self.preset;
+        let changed = match self.controls.page {
+            Page::Behaviours => self.behaviours(ui, frames),
+            Page::Saved => self.controls.choose(ui, root),
+            Page::Save => return self.controls.save_panel(ui, root, clip, frames),
+        };
+        if changed {
+            self.cached = None;
+            if self.controls.page == Page::Saved || self.preset != previous_preset {
+                self.replace = false;
+            }
+        }
+        let mut action = Action::Stay;
+        let mut ready = false;
+        if self.controls.page != Page::Saved || self.controls.saved.is_some() {
+            let complete = self.controls.page == Page::Saved
+                && self.controls.saved.as_ref().is_some_and(|m| !m.curves_only);
+            ui.checkbox(
+                &mut self.replace,
+                if complete {
+                    "Replace the entire matching effect"
+                } else {
+                    "Replace existing curves on affected channels"
+                },
+            );
+            motion_plan_refresh_cached(self, document, revision);
+            match &self.cached.as_ref().expect("refreshed").preview {
+                Ok(operations) => {
+                    ready = true;
+                    preview(ui, operations);
+                }
+                Err(error) => {
+                    ui.colored_label(color::STATUS_DANGER, error);
+                }
+            }
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            let apply = ui.add_enabled(ready, egui::Button::new("Apply"));
+            crate::mixer_ui::record_strip_rect("motion_plan_apply", apply.rect);
+            if apply.clicked() {
+                action = Action::Apply;
+            }
+            if ui.button("Cancel").clicked() {
+                action = Action::Cancel;
+            }
+        });
+        action
+    }
+
+    fn options(&self) -> MotionOptions {
+        MotionOptions {
+            range: self
+                .controls
+                .range
+                .map(|[first, last]| [TimeCode(first), TimeCode(last.saturating_add(1))]),
+            strength_percent: self.controls.strength,
+            wiggle_seed: self.controls.seed,
+        }
+    }
+
+    fn behaviours(&mut self, ui: &mut egui::Ui, frames: i64) -> bool {
+        let prior = (self.preset, self.options());
+        ui.horizontal_wrapped(|ui| {
+            for (preset, name) in MOTION_PRESETS {
+                if ui
+                    .selectable_value(&mut self.preset, preset, display_label(name))
+                    .changed()
+                {
+                    self.controls.range = None;
+                    self.controls.strength = None;
+                    self.controls.seed = None;
+                }
+            }
+        });
+        if self.preset.adjustable() {
+            ui.horizontal(|ui| {
+                ui.label("Strength");
+                let mut amount = self.controls.strength.unwrap_or(100);
+                if ui
+                    .add(egui::Slider::new(&mut amount, 1..=200).suffix("%"))
+                    .changed()
+                {
+                    self.controls.strength = (amount != 100).then_some(amount);
+                }
+                if self.preset == MotionPreset::Wiggle {
+                    ui.label("Seed");
+                    let mut seed = self.controls.seed.unwrap_or(0);
+                    if ui.add(egui::DragValue::new(&mut seed)).changed() {
+                        self.controls.seed = (seed != 0).then_some(seed);
+                    }
+                }
+            });
+        }
+        if self.preset != MotionPreset::Pip && frames >= 2 {
+            let mut custom = self.controls.range.is_some();
+            if ui
+                .checkbox(&mut custom, "Set first and last frame")
+                .changed()
+            {
+                let current = self
+                    .cached
+                    .as_ref()
+                    .filter(|c| c.preset == self.preset)
+                    .and_then(|c| c.preview.as_ref().ok())
+                    .and_then(|ops| {
+                        ops.iter().find_map(|op| {
+                            if let Operation::SetEffectKeyframes { curve, .. } = op {
+                                Some([curve.keyframes.first()?.at.0, curve.keyframes.last()?.at.0])
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                self.controls.range = custom.then_some(current.unwrap_or([0, frames - 1]));
+            }
+            if let Some([first, last]) = &mut self.controls.range {
+                ui.horizontal(|ui| {
+                    ui.label("First");
+                    ui.add(egui::DragValue::new(first).range(0..=frames - 2));
+                    ui.label("Last");
+                    ui.add(egui::DragValue::new(last).range(*first + 1..=frames - 1));
+                    ui.weak("Clip starts at 0");
+                });
+            }
+        }
+        prior != (self.preset, self.options())
+    }
+}
+
+fn display_label(name: &str) -> String {
+    match name {
+        "ken_burns" => "Ken Burns".into(),
+        "pip" => "Picture in picture".into(),
+        "scale_fine_hundredths" => "Scale".into(),
+        "rotation_centidegrees" => "Rotation".into(),
+        "x_basis_points" => "Position X".into(),
+        "y_basis_points" => "Position Y".into(),
+        "percent" => "Opacity".into(),
+        _ => {
+            let mut label = name.replace('_', " ");
+            if let Some(first) = label.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            label
+        }
+    }
+}
+
+fn preview(ui: &mut egui::Ui, operations: &[Operation]) {
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .id_salt("motion-channels")
+        .max_height(98.0)
+        .show(ui, |ui| {
+            let mut channel = |name: &str, curve: &kinewright_core::AutomationCurve| {
+                if let (Some(first), Some(last)) = (curve.keyframes.first(), curve.keyframes.last())
+                {
+                    ui.colored_label(
+                        color::ACCENT,
+                        format!(
+                            "{}  ·  {} keys  ·  frames {}–{}",
+                            display_label(name),
+                            curve.keyframes.len(),
+                            first.at.0,
+                            last.at.0
+                        ),
+                    );
+                }
+            };
+            for op in operations {
+                match op {
+                    Operation::SetEffectKeyframes { name, curve, .. } => channel(name, curve),
+                    Operation::AddEffect { effect, .. }
+                    | Operation::InsertEffect { effect, .. } => {
+                        if let Some(curve) = &effect.enabled_curve {
+                            channel("Enabled", curve);
+                        }
+                        for (name, curve) in &effect.keyframes {
+                            channel(name, curve);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    ui.collapsing(format!("Review changes ({})", operations.len()), |ui| {
+        egui::ScrollArea::vertical()
+            .max_height(136.0)
+            .show(ui, |ui| {
+                for op in operations {
+                    ui.label(operation_status(op));
+                    if let Some(senders) = motion_gui_senders(&operation_variant_name(op)) {
+                        ui.weak(senders.join(" · "));
+                    }
+                }
+            });
+    });
+}
+
+impl Controls {
+    fn refresh(&mut self, root: &Path) {
+        self.saved = None;
+        self.selected.clear();
+        match motion_library::names(root) {
+            Ok(names) => self.names = names,
+            Err(error) => {
+                self.names.clear();
+                self.error = Some(error);
+            }
+        }
+    }
+
+    fn choose(&mut self, ui: &mut egui::Ui, root: &Path) -> bool {
+        let previous = self.selected.clone();
+        if self.names.is_empty() {
+            ui.label("Save animation or a motion effect to reuse it in any project.");
+        } else {
+            egui::ComboBox::from_id_salt("choose_saved_motion")
+                .selected_text(if self.selected.is_empty() {
+                    "Choose preset…"
+                } else {
+                    &self.selected
+                })
+                .show_ui(ui, |ui| {
+                    for name in &self.names {
+                        ui.selectable_value(&mut self.selected, name.clone(), name);
+                    }
+                });
+        }
+        if self.selected != previous {
+            self.error = None;
+            self.confirm_delete = false;
+            self.saved = match motion_library::load(root, &self.selected) {
+                Ok(saved) => Some(saved),
+                Err(error) => {
+                    self.error = Some(error);
+                    None
+                }
+            };
+        }
+        if let Some(saved) = &self.saved {
+            let names = saved
+                .effects
+                .iter()
+                .map(|e| effect_display_name(&e.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            ui.label(format!("{names}  ·  {} source frames", saved.frames));
+            ui.weak(format!(
+                "Protected entrance {}f  ·  exit {}f",
+                saved.timing.intro, saved.timing.outro
+            ));
+        }
+        if !self.selected.is_empty() {
+            ui.horizontal(|ui| {
+                if self.confirm_delete {
+                    if ui.button("Delete this preset").clicked() {
+                        match motion_library::delete(root, &self.selected) {
+                            Ok(()) => {
+                                self.error = None;
+                                self.refresh(root);
+                            }
+                            Err(error) => self.error = Some(error),
+                        }
+                        self.confirm_delete = false;
+                    }
+                    if ui.button("Keep").clicked() {
+                        self.confirm_delete = false;
+                    }
+                } else if ui.small_button("Delete…").clicked() {
+                    self.confirm_delete = true;
+                }
+            });
+        }
+        self.show_error(ui);
+        previous != self.selected
+    }
+
+    fn show_error(&self, ui: &mut egui::Ui) {
+        if let Some(error) = &self.error {
+            ui.colored_label(color::STATUS_DANGER, error);
+        }
+    }
+
+    fn save_panel(&mut self, ui: &mut egui::Ui, root: &Path, clip: &Clip, frames: i64) -> Action {
+        ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("Preset name"));
+        ui.selectable_value(&mut self.card, None, "Animated channels only");
+        ui.horizontal_wrapped(|ui| {
+            for effect in clip.effects.iter().filter(|e| is_motion_effect(&e.name)) {
+                ui.selectable_value(
+                    &mut self.card,
+                    Some(effect.id),
+                    format!("Full {} #{}", effect_display_name(&effect.name), effect.id),
+                );
+            }
+        });
+        ui.label("Keep these frames at each end. The middle stretches to fit the next clip.");
+        let max = (frames - 2).max(0);
+        ui.horizontal(|ui| {
+            ui.label("Entrance");
+            ui.add(
+                egui::DragValue::new(&mut self.timing.intro)
+                    .range(0..=max)
+                    .suffix(" f"),
+            );
+            ui.label("Exit");
+            ui.add(
+                egui::DragValue::new(&mut self.timing.outro)
+                    .range(0..=max - self.timing.intro)
+                    .suffix(" f"),
+            );
+        });
+        let mut action = Action::Stay;
+        ui.horizontal(|ui| {
+            let name = self.name.trim();
+            if ui
+                .add_enabled(!name.is_empty(), egui::Button::new("Save preset"))
+                .clicked()
+            {
+                let result = SavedMove::capture(clip, frames, self.card, self.timing)
+                    .and_then(|preset| motion_library::save(root, name, &preset));
+                match result {
+                    Ok(()) => action = Action::Saved(name.into()),
+                    Err(error) => self.error = Some(error),
+                }
+            }
+            if ui.button("Cancel").clicked() {
+                action = Action::Cancel;
+            }
+        });
+        self.show_error(ui);
+        action
+    }
+}

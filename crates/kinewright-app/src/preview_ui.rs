@@ -956,7 +956,7 @@ impl KinewrightApp {
         self.source_controls(ui, &asset, source_state, revalidation_pending);
     }
 
-    fn program_viewer(&mut self, ui: &mut egui::Ui, frame_height: f32) {
+    pub(crate) fn program_viewer(&mut self, ui: &mut egui::Ui, frame_height: f32) {
         let available_width = ui.available_width();
         let playhead_state = self.playhead_media_state();
         let blocked = playhead_state

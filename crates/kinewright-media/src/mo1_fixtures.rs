@@ -2068,9 +2068,16 @@ fn mo1_export_document(video: &GeneratedMedia, still: &GeneratedMedia) -> Docume
             ("scale_fine_hundredths", baked_fine),
         ],
     );
+    let mut eased = scale_ramp_curve();
+    eased.keyframes[0].interpolation = KeyframeInterpolation::Bezier {
+        x1: 85,
+        y1: 0,
+        x2: 170,
+        y2: 0,
+    };
     ken_burns
         .keyframes
-        .insert("scale_percent".to_owned(), scale_ramp_curve());
+        .insert("scale_percent".to_owned(), eased);
     Document {
         investigator: None,
         imported_from: Vec::new(),
@@ -2155,6 +2162,18 @@ fn export_round_trip_carries_motion() {
     assert_ne!(reference[0], reference[2], "the push-in must move");
     assert_eq!(reference[3], reference[4], "the cut must land on plain");
     assert_ne!(reference[5], reference[9], "the Ken Burns must move");
+
+    let mut static_frame = document.clone();
+    let effect = &mut static_frame.tracks[0].clips[1].effects[0];
+    effect.keyframes.clear();
+    effect
+        .parameters
+        .insert("scale_percent".into(), ParamValue::Integer(103));
+    assert_eq!(
+        reference[7],
+        render_delivery_strip(&static_frame, 7..8)[0],
+        "cubic progress at halfway is one eighth, so 102.5% rounds to 103%"
+    );
 
     let directory = TempDirectory::new("mo1-r29-export");
     let output = directory.path("mo1-round-trip.mp4");

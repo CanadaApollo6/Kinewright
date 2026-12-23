@@ -1,13 +1,13 @@
-//! MO1 R20: `plan_motion`, the one motion planner.
+//! Revision-gated, editable motion proposals for visual clips.
 //!
 //! Revision-gated and evidence-only: it returns exact operations and applies
 //! nothing. Animated presets author whole-curve [`Operation::SetEffectKeyframes`]
-//! on the R1 fine triple (coarse values stay put, fractions ride fine — the
-//! canonical-writer rule), so every move is sub-pixel; `pip` writes static
-//! [`Operation::SetEffectParam`] instead. A missing `transform` effect is added
-//! neutral first. The planner never touches enable (R17).
+//! on opacity or transform channels; `pip` writes static
+//! [`Operation::SetEffectParam`] instead. A missing target effect is added
+//! neutral first. The planner never touches enable.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use kinewright_core::{
     AutomationCurve, Clip, ClipId, Document, Effect, EffectId, Keyframe, KeyframeInterpolation,
@@ -18,25 +18,42 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use thiserror::Error;
 
-/// MO1 R20: the six `plan_motion` presets, in registry order.
 #[cfg(test)]
-pub(crate) const MOTION_PRESET_NAMES: [&str; 6] = [
+pub(crate) const MOTION_PRESET_NAMES: [&str; 15] = [
     "push_in",
     "pull_out",
     "pan_left",
     "pan_right",
     "ken_burns",
     "pip",
+    "fade_in",
+    "fade_out",
+    "slide_in",
+    "slide_out",
+    "drift",
+    "spin",
+    "pulse",
+    "bounce",
+    "wiggle",
 ];
 
-/// MO1 R25: the six presets in registry order, for the in-app plan dialog.
-pub const MOTION_PRESETS: [(MotionPreset, &str); 6] = [
+/// The presets in registry order, for the in-app plan dialog.
+pub const MOTION_PRESETS: [(MotionPreset, &str); 15] = [
     (MotionPreset::PushIn, "push_in"),
     (MotionPreset::PullOut, "pull_out"),
     (MotionPreset::PanLeft, "pan_left"),
     (MotionPreset::PanRight, "pan_right"),
     (MotionPreset::KenBurns, "ken_burns"),
     (MotionPreset::Pip, "pip"),
+    (MotionPreset::FadeIn, "fade_in"),
+    (MotionPreset::FadeOut, "fade_out"),
+    (MotionPreset::SlideIn, "slide_in"),
+    (MotionPreset::SlideOut, "slide_out"),
+    (MotionPreset::Drift, "drift"),
+    (MotionPreset::Spin, "spin"),
+    (MotionPreset::Pulse, "pulse"),
+    (MotionPreset::Bounce, "bounce"),
+    (MotionPreset::Wiggle, "wiggle"),
 ];
 
 /// MO1 R20: the response budget. A proposal serializing past this fails
@@ -44,11 +61,10 @@ pub const MOTION_PRESETS: [(MotionPreset, &str); 6] = [
 pub(crate) const MOTION_RESPONSE_BUDGET_BYTES: usize = 4096;
 
 /// MO1 R20: the most keys one parameter curve in a proposal may carry. The
-/// shipped presets emit two; anything past the cap is decimated, endpoints
+/// shipped presets emit at most seven; anything past the cap is decimated, endpoints
 /// kept, rather than refused.
 pub(crate) const MOTION_MAX_KEYS_PER_CURVE: usize = 8;
 
-/// MO1 R20: the effect every preset moves.
 const MOTION_EFFECT_NAME: &str = "transform";
 
 /// MO1 R20: `pip` writes a static bottom-right quarter frame. Positive `y` is
@@ -67,6 +83,15 @@ pub enum MotionPreset {
     PanRight,
     KenBurns,
     Pip,
+    FadeIn,
+    FadeOut,
+    SlideIn,
+    SlideOut,
+    Drift,
+    Spin,
+    Pulse,
+    Bounce,
+    Wiggle,
 }
 
 impl MotionPreset {
@@ -80,6 +105,27 @@ impl MotionPreset {
             Self::PanRight => "pan_right",
             Self::KenBurns => "ken_burns",
             Self::Pip => "pip",
+            Self::FadeIn => "fade_in",
+            Self::FadeOut => "fade_out",
+            Self::SlideIn => "slide_in",
+            Self::SlideOut => "slide_out",
+            Self::Drift => "drift",
+            Self::Spin => "spin",
+            Self::Pulse => "pulse",
+            Self::Bounce => "bounce",
+            Self::Wiggle => "wiggle",
+        }
+    }
+
+    #[must_use]
+    pub const fn adjustable(self) -> bool {
+        !matches!(self, Self::Pip | Self::FadeIn | Self::FadeOut | Self::Spin)
+    }
+
+    const fn effect_name(self) -> &'static str {
+        match self {
+            Self::FadeIn | Self::FadeOut => "opacity",
+            _ => MOTION_EFFECT_NAME,
         }
     }
 }
@@ -95,11 +141,19 @@ pub struct MotionPlanArgs {
     pub expected_revision: TimelineRevision,
     /// The video-track clip the move lands on.
     pub clip_id: ClipId,
-    /// Which of the six moves to author.
+    /// Which move to author.
     pub preset: MotionPreset,
     /// Rebuild the target params' curves instead of refusing them.
     #[serde(default)]
     pub replace: bool,
+}
+
+/// Controls used while generating keys. No procedural state is needed for playback.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MotionOptions {
+    pub range: Option<[TimeCode; 2]>,
+    pub strength_percent: Option<u16>,
+    pub wiggle_seed: Option<u32>,
 }
 
 /// MO1 R20: why a motion proposal was refused.
@@ -110,19 +164,50 @@ pub enum MotionPlanError {
         expected: TimelineRevision,
         actual: TimelineRevision,
     },
+    #[error("{0}")]
+    InvalidOptions(&'static str),
     #[error("clip {0} does not exist")]
     MissingClip(ClipId),
     #[error("clip {clip} is not on a video track (track={track:?})")]
     UnsupportedTrack { clip: ClipId, track: TrackKind },
     #[error("clip {clip} is {duration} frames long; a move needs at least 2 frames")]
     ClipTooShort { clip: ClipId, duration: i64 },
+    #[error(
+        "clip {clip}'s motion range [{start}, {end}) is outside its {duration}-frame duration or empty"
+    )]
+    InvalidRange {
+        clip: ClipId,
+        start: TimeCode,
+        end: TimeCode,
+        duration: TimeCode,
+    },
+    #[error(
+        "clip {clip}'s motion range is {frames} frames long; this move needs at least {minimum} frames"
+    )]
+    RangeTooShort {
+        clip: ClipId,
+        frames: i64,
+        minimum: i64,
+    },
+    #[error("clip {clip}'s static pip preset requires the full clip range")]
+    StaticPresetRange { clip: ClipId },
     #[error("clip {clip} already carries curves on {params}; clear them or pass replace: true")]
     ExistingCurves { clip: ClipId, params: String },
     #[error("clip {clip}'s transform {effect} is disabled; enable it or animate an enabled one")]
     DisabledTransform { clip: ClipId, effect: EffectId },
+    #[error(
+        "clip {clip}'s {name} effect {effect} is disabled; enable it or animate an enabled one"
+    )]
+    DisabledEffect {
+        clip: ClipId,
+        effect: EffectId,
+        name: &'static str,
+    },
     #[error("the Core transform descriptor is unavailable")]
     MissingDescriptor,
-    #[error("could not allocate a fresh transform effect id")]
+    #[error("the Core {0} descriptor is unavailable")]
+    MissingEffectDescriptor(&'static str),
+    #[error("could not allocate a fresh motion effect id")]
     EffectIdExhausted,
     #[error("Core rejected the motion proposal: {0}")]
     CoreRejected(String),
@@ -134,12 +219,18 @@ impl MotionPlanError {
     pub(crate) const fn code(&self) -> &'static str {
         match self {
             Self::RevisionConflict { .. } => "revision_conflict",
+            Self::InvalidOptions(_) => "motion_options_invalid",
             Self::MissingClip(_) => "clip_not_found",
             Self::UnsupportedTrack { .. } => "unsupported_track_kind",
             Self::ClipTooShort { .. } => "clip_too_short",
+            Self::InvalidRange { .. } => "motion_range_invalid",
+            Self::RangeTooShort { .. } => "motion_range_too_short",
+            Self::StaticPresetRange { .. } => "motion_static_range",
             Self::ExistingCurves { .. } => "motion_curves_exist",
             Self::DisabledTransform { .. } => "motion_transform_disabled",
+            Self::DisabledEffect { .. } => "motion_effect_disabled",
             Self::MissingDescriptor => "missing_transform_descriptor",
+            Self::MissingEffectDescriptor(_) => "missing_motion_descriptor",
             Self::EffectIdExhausted => "effect_id_exhausted",
             Self::CoreRejected(_) => "motion_plan_core_rejected",
         }
@@ -152,12 +243,28 @@ impl MotionPlanError {
             Self::RevisionConflict { expected, actual } => {
                 json!({"expected_revision": expected, "actual_revision": actual})
             }
-            Self::MissingClip(clip) => json!({"clip_id": clip}),
+            Self::InvalidOptions(reason) => json!({"reason": reason}),
+            Self::MissingClip(clip) | Self::StaticPresetRange { clip } => json!({"clip_id": clip}),
             Self::UnsupportedTrack { clip, track } => {
                 json!({"clip_id": clip, "track_kind": track})
             }
             Self::ClipTooShort { clip, duration } => {
                 json!({"clip_id": clip, "duration_frames": duration})
+            }
+            Self::InvalidRange {
+                clip,
+                start,
+                end,
+                duration,
+            } => {
+                json!({"clip_id": clip, "start_frame": start, "end_frame": end, "duration_frames": duration})
+            }
+            Self::RangeTooShort {
+                clip,
+                frames,
+                minimum,
+            } => {
+                json!({"clip_id": clip, "range_frames": frames, "minimum_frames": minimum})
             }
             Self::ExistingCurves { clip, params } => {
                 json!({"clip_id": clip, "params": params})
@@ -165,7 +272,11 @@ impl MotionPlanError {
             Self::DisabledTransform { clip, effect } => {
                 json!({"clip_id": clip, "effect_id": effect})
             }
+            Self::DisabledEffect { clip, effect, name } => {
+                json!({"clip_id": clip, "effect_id": effect, "effect_name": name})
+            }
             Self::MissingDescriptor | Self::EffectIdExhausted => json!({}),
+            Self::MissingEffectDescriptor(name) => json!({"effect_name": name}),
             Self::CoreRejected(error) => json!({"error": error}),
         }
     }
@@ -184,49 +295,119 @@ pub struct MotionPlan {
     pub key_counts: Vec<(String, usize)>,
 }
 
-/// N5 K2: how one preset ramp derives its far end from the clip's existing
-/// static `S` — every move starts where the still is (no frame-0 jump) and
-/// travels the documented distance: additive points for pans and drifts,
-/// exact rational factors for the fine zoom (a ×6/5 looks the same whatever
-/// the base, so a baked still fit survives the move).
 #[derive(Debug, Clone, Copy)]
 enum RampSpec {
-    /// Ends `(S, S + delta)`.
     Offset(i64),
-    /// Ends `(S, S * num / den)`.
     Factor(i64, i64),
+    Absolute(i64),
+    FullTurn,
 }
 
-/// MO1 R20: the animated ramps one preset authors — `(param, spec)` over the
-/// clip ends, resolved against the target's static. `pan_left` slides the
-/// picture 2400 points toward the left edge (`x` decreases); `pan_right`
-/// mirrors it. `ken_burns` zooms ×23/20 while drifting down-left. Ends clamp
-/// to the R1 descriptor ranges, so the proposal cannot fail its own validation.
-const fn preset_ramps(preset: MotionPreset) -> &'static [(&'static str, RampSpec)] {
+struct MotionCurveSpec {
+    name: &'static str,
+    values: &'static [RampSpec],
+}
+
+const fn preset_curves(preset: MotionPreset) -> &'static [MotionCurveSpec] {
+    use RampSpec::{Absolute, Factor, FullTurn, Offset};
     match preset {
-        MotionPreset::PushIn => &[("scale_fine_hundredths", RampSpec::Factor(6, 5))],
-        MotionPreset::PullOut => &[("scale_fine_hundredths", RampSpec::Factor(5, 6))],
-        MotionPreset::PanLeft => &[("x_basis_points", RampSpec::Offset(-2_400))],
-        MotionPreset::PanRight => &[("x_basis_points", RampSpec::Offset(2_400))],
+        MotionPreset::PushIn => &[MotionCurveSpec {
+            name: "scale_fine_hundredths",
+            values: &[Offset(0), Factor(6, 5)],
+        }],
+        MotionPreset::PullOut => &[MotionCurveSpec {
+            name: "scale_fine_hundredths",
+            values: &[Offset(0), Factor(5, 6)],
+        }],
+        MotionPreset::PanLeft => &[MotionCurveSpec {
+            name: "x_basis_points",
+            values: &[Offset(0), Offset(-2_400)],
+        }],
+        MotionPreset::PanRight => &[MotionCurveSpec {
+            name: "x_basis_points",
+            values: &[Offset(0), Offset(2_400)],
+        }],
         MotionPreset::KenBurns => &[
-            ("scale_fine_hundredths", RampSpec::Factor(23, 20)),
-            ("x_basis_points", RampSpec::Offset(-1_600)),
-            ("y_basis_points", RampSpec::Offset(900)),
+            MotionCurveSpec {
+                name: "scale_fine_hundredths",
+                values: &[Offset(0), Factor(23, 20)],
+            },
+            MotionCurveSpec {
+                name: "x_basis_points",
+                values: &[Offset(0), Offset(-1_600)],
+            },
+            MotionCurveSpec {
+                name: "y_basis_points",
+                values: &[Offset(0), Offset(900)],
+            },
         ],
         MotionPreset::Pip => &[],
+        MotionPreset::FadeIn => &[MotionCurveSpec {
+            name: "percent",
+            values: &[Absolute(0), Offset(0)],
+        }],
+        MotionPreset::FadeOut => &[MotionCurveSpec {
+            name: "percent",
+            values: &[Offset(0), Absolute(0)],
+        }],
+        MotionPreset::SlideIn => &[MotionCurveSpec {
+            name: "x_basis_points",
+            values: &[Offset(-10_000), Offset(0)],
+        }],
+        MotionPreset::SlideOut => &[MotionCurveSpec {
+            name: "x_basis_points",
+            values: &[Offset(0), Offset(10_000)],
+        }],
+        MotionPreset::Drift => &[
+            MotionCurveSpec {
+                name: "x_basis_points",
+                values: &[Offset(0), Offset(1_200)],
+            },
+            MotionCurveSpec {
+                name: "y_basis_points",
+                values: &[Offset(0), Offset(-600)],
+            },
+        ],
+        MotionPreset::Spin => &[MotionCurveSpec {
+            name: "rotation_centidegrees",
+            values: &[Offset(0), FullTurn],
+        }],
+        MotionPreset::Pulse => &[MotionCurveSpec {
+            name: "scale_fine_hundredths",
+            values: &[Offset(0), Factor(11, 10), Offset(0)],
+        }],
+        MotionPreset::Bounce => &[MotionCurveSpec {
+            name: "y_basis_points",
+            values: &[
+                Offset(0),
+                Offset(-1_800),
+                Offset(0),
+                Offset(-600),
+                Offset(0),
+            ],
+        }],
+        MotionPreset::Wiggle => &[MotionCurveSpec {
+            name: "rotation_centidegrees",
+            values: &[
+                Offset(0),
+                Offset(-600),
+                Offset(500),
+                Offset(-400),
+                Offset(300),
+                Offset(-200),
+                Offset(0),
+            ],
+        }],
     }
 }
 
-/// N5 K2: resolve one ramp's ends against the target's existing static (or
-/// the descriptor neutral for a fresh transform), clamped to the
-/// parameter's range. Non-integer statics cannot occur on these params;
-/// they fall back to neutral rather than refusing.
-fn ramp_ends(
+fn motion_value(
     descriptor: kinewright_core::EffectDescriptor,
     existing: Option<&BTreeMap<String, ParamValue>>,
     name: &str,
     spec: RampSpec,
-) -> (i64, i64) {
+    strength: u16,
+) -> i64 {
     let (neutral, min, max) = descriptor
         .parameter(name)
         .map_or((0, i64::MIN, i64::MAX), |param| {
@@ -238,40 +419,74 @@ fn ramp_ends(
             ParamValue::Integer(stored) => Some(*stored),
             _ => None,
         })
-        .unwrap_or(neutral);
-    let to = match spec {
+        .unwrap_or(neutral)
+        .clamp(min, max);
+    let value = match spec {
         RampSpec::Offset(delta) => base.saturating_add(delta),
         RampSpec::Factor(num, den) => base.saturating_mul(num) / den.max(1),
+        RampSpec::Absolute(value) => value,
+        RampSpec::FullTurn if base > 0 => base - 36_000,
+        RampSpec::FullTurn => base + 36_000,
     };
-    (base.clamp(min, max), to.clamp(min, max))
+    (base + (value - base) * i64::from(strength) / 100).clamp(min, max)
 }
 
-/// MO1 R20: one two-key eased ramp from `from` at frame 0 to `to` at `end`.
-/// The trailing key's interpolation never evaluates (no segment follows it);
-/// it rides `EaseInOut` so the curve reads uniformly.
-fn ramp_curve(from: i64, to: i64, end: TimeCode) -> AutomationCurve {
+fn motion_curve(
+    descriptor: kinewright_core::EffectDescriptor,
+    existing: Option<&BTreeMap<String, ParamValue>>,
+    spec: &MotionCurveSpec,
+    range: &Range<TimeCode>,
+    preset: MotionPreset,
+    options: MotionOptions,
+) -> AutomationCurve {
+    let segments = i64::try_from(spec.values.len() - 1).unwrap_or(1);
+    let span = range.end.0 - range.start.0 - 1;
+    let interpolation = if preset == MotionPreset::Spin {
+        KeyframeInterpolation::Linear
+    } else {
+        KeyframeInterpolation::EaseInOut
+    };
+    let mut seed = options.wiggle_seed.filter(|seed| *seed != 0);
+    let keyframes = spec
+        .values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let value = match (value, seed.as_mut()) {
+                (RampSpec::Offset(delta), Some(state)) if *delta != 0 => {
+                    *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let amplitude = 50 + i64::from((*state >> 16) % 76);
+                    RampSpec::Offset(delta * amplitude / 100)
+                }
+                _ => *value,
+            };
+            let index = i64::try_from(index).unwrap_or(0);
+            Keyframe {
+                at: TimeCode(
+                    range.start.0
+                        + (span / segments) * index
+                        + (span % segments) * index / segments,
+                ),
+                value: motion_value(
+                    descriptor,
+                    existing,
+                    spec.name,
+                    value,
+                    options.strength_percent.unwrap_or(100),
+                ),
+                interpolation,
+                tangent_in: 0,
+                tangent_out: 0,
+            }
+        })
+        .collect();
     AutomationCurve {
-        keyframes: vec![
-            Keyframe {
-                at: TimeCode::ZERO,
-                value: from,
-                interpolation: KeyframeInterpolation::EaseInOut,
-                tangent_in: 0,
-                tangent_out: 0,
-            },
-            Keyframe {
-                at: end,
-                value: to,
-                interpolation: KeyframeInterpolation::EaseInOut,
-                tangent_in: 0,
-                tangent_out: 0,
-            },
-        ],
+        keyframes: decimate_keys(keyframes),
     }
 }
 
 /// MO1 R20: thin `keys` to at most [`MOTION_MAX_KEYS_PER_CURVE`]. Pure; the
-/// shipped presets emit two keys and never reach it, but the cap is enforced
+/// shipped presets stay below the cap, but the cap is enforced
 /// rather than assumed.
 ///
 /// N5 K6 tolerance contract, amended N5.1 L6 — the checkable numeric claims,
@@ -432,7 +647,7 @@ struct MotionTarget {
 /// live fine/basis curve underneath would drift.
 const PIP_CLEARED_CURVES: [&str; 3] = ["scale_fine_hundredths", "x_basis_points", "y_basis_points"];
 
-/// MO1 R20: resolve the transform one preset moves and refuse the params it
+/// MO1 R20: resolve the effect one preset moves and refuse the params it
 /// must not overwrite. Several same-named transforms stack legally (R19);
 /// the proposal targets the first in compositor order and names its id, so
 /// the evidence is exact. N5 K2: a disabled first transform yields to the
@@ -447,17 +662,25 @@ fn resolve_motion_target(
     let first = clip
         .effects
         .iter()
-        .find(|effect| effect.name == MOTION_EFFECT_NAME);
+        .find(|effect| effect.name == preset.effect_name());
     let existing = clip
         .effects
         .iter()
-        .find(|effect| effect.name == MOTION_EFFECT_NAME && effect.enabled);
+        .find(|effect| effect.name == preset.effect_name() && effect.enabled);
     if let (Some(disabled), None) = (first, existing)
         && !disabled.enabled
     {
-        return Err(MotionPlanError::DisabledTransform {
-            clip: clip.id,
-            effect: disabled.id,
+        return Err(if preset.effect_name() == MOTION_EFFECT_NAME {
+            MotionPlanError::DisabledTransform {
+                clip: clip.id,
+                effect: disabled.id,
+            }
+        } else {
+            MotionPlanError::DisabledEffect {
+                clip: clip.id,
+                effect: disabled.id,
+                name: preset.effect_name(),
+            }
         });
     }
     let (effect_id, created) = match existing {
@@ -474,7 +697,7 @@ fn resolve_motion_target(
             .chain(PIP_CLEARED_CURVES.iter().copied())
             .collect()
     } else {
-        preset_ramps(preset).iter().map(|(name, _)| *name).collect()
+        preset_curves(preset).iter().map(|spec| spec.name).collect()
     };
     let curved: Vec<&'static str> = target_params
         .iter()
@@ -501,7 +724,7 @@ fn resolve_motion_target(
     })
 }
 
-/// MO1 R20: the fresh neutral transform a preset creates when the clip has no
+/// MO1 R20: the fresh neutral effect a preset creates when the clip has no
 /// usable one — every parameter at its descriptor neutral.
 fn new_motion_effect(
     descriptor: kinewright_core::EffectDescriptor,
@@ -521,7 +744,7 @@ fn new_motion_effect(
         enabled: true,
         enabled_curve: None,
         id: target_effect_id,
-        name: MOTION_EFFECT_NAME.to_owned(),
+        name: descriptor.name.to_owned(),
         parameters,
         keyframes: BTreeMap::new(),
     }
@@ -530,17 +753,135 @@ fn new_motion_effect(
 /// MO1 R20: plan one preset against `document` at `actual_revision`. Pure over
 /// the snapshot; the proposed operations are verified against a scratch copy
 /// before they are returned, so a proposal the planner emits is one Core
-/// accepts.
+/// accepts. The full clip bounds the plan. The original six presets retain
+/// their full-clip timing. New behaviours use short defaults (fade 400 ms,
+/// slide 500 ms, drift 2 s, spin 1 s, pulse/wiggle 600 ms, bounce 800 ms),
+/// capped to the clip duration. Exits end at the clip's last frame; other
+/// behaviours start at frame zero. Use [`plan_motion_in_range`] for exact timing.
 ///
 /// # Errors
 ///
 /// Refuses revision conflicts, missing/non-video/too-short clips, existing
-/// curves without `replace`, a missing transform descriptor, and proposals
+/// curves without `replace`, a missing effect descriptor, and proposals
 /// Core itself rejects (see [`MotionPlanError`]).
 pub fn plan_motion(
     document: &Document,
     actual_revision: TimelineRevision,
     args: &MotionPlanArgs,
+) -> Result<MotionPlan, MotionPlanError> {
+    plan_motion_with_options(document, actual_revision, args, MotionOptions::default())
+}
+
+/// Plan editable motion over an exact clip-local half-open range.
+///
+/// Animated keys run from `range.start` through `range.end - 1`; evaluation
+/// outside the range holds the respective endpoint. `replace` rebuilds the
+/// target channels' whole curves. Static `PiP` accepts only the full clip.
+/// Pulse needs three frames, bounce five, wiggle seven, and other moves two.
+///
+/// # Errors
+/// Returns [`MotionPlanError`] for invalid or too-short ranges, revision or
+/// target conflicts, and proposals rejected by Core, as with [`plan_motion`].
+pub fn plan_motion_in_range(
+    document: &Document,
+    actual_revision: TimelineRevision,
+    args: &MotionPlanArgs,
+    range: Range<TimeCode>,
+) -> Result<MotionPlan, MotionPlanError> {
+    plan_motion_with_options(
+        document,
+        actual_revision,
+        args,
+        MotionOptions {
+            range: Some([range.start, range.end]),
+            ..Default::default()
+        },
+    )
+}
+
+fn default_motion_range(
+    document: &Document,
+    duration: TimeCode,
+    preset: MotionPreset,
+    minimum: i64,
+) -> Range<TimeCode> {
+    let millis = match preset {
+        MotionPreset::FadeIn | MotionPreset::FadeOut => 400,
+        MotionPreset::SlideIn | MotionPreset::SlideOut => 500,
+        MotionPreset::Drift => 2_000,
+        MotionPreset::Spin => 1_000,
+        MotionPreset::Pulse | MotionPreset::Wiggle => 600,
+        MotionPreset::Bounce => 800,
+        _ => return TimeCode::ZERO..duration,
+    };
+    let frames = (i64::from(document.fps.numerator()) * millis
+        / (i64::from(document.fps.denominator()) * 1_000))
+        .max(minimum)
+        .min(duration.0);
+    if matches!(preset, MotionPreset::FadeOut | MotionPreset::SlideOut) {
+        TimeCode(duration.0 - frames)..duration
+    } else {
+        TimeCode::ZERO..TimeCode(frames)
+    }
+}
+
+fn resolve_motion_range(
+    document: &Document,
+    duration: TimeCode,
+    args: &MotionPlanArgs,
+    options: MotionOptions,
+) -> Result<Range<TimeCode>, MotionPlanError> {
+    if options
+        .strength_percent
+        .is_some_and(|amount| !args.preset.adjustable() || !(1..=200).contains(&amount))
+    {
+        return Err(MotionPlanError::InvalidOptions(
+            "Use 1–200% strength on an adjustable move.",
+        ));
+    }
+    if options.wiggle_seed.is_some() && args.preset != MotionPreset::Wiggle {
+        return Err(MotionPlanError::InvalidOptions(
+            "Only wiggle accepts a seed.",
+        ));
+    }
+    let range = options.range.map(|[start, end]| start..end);
+    let minimum = preset_curves(args.preset)
+        .iter()
+        .map(|spec| i64::try_from(spec.values.len()).unwrap_or(i64::MAX))
+        .max()
+        .unwrap_or(2);
+    let range =
+        range.unwrap_or_else(|| default_motion_range(document, duration, args.preset, minimum));
+    if range.start < TimeCode::ZERO || range.start >= range.end || range.end > duration {
+        return Err(MotionPlanError::InvalidRange {
+            clip: args.clip_id,
+            start: range.start,
+            end: range.end,
+            duration,
+        });
+    }
+    if args.preset == MotionPreset::Pip && range != (TimeCode::ZERO..duration) {
+        return Err(MotionPlanError::StaticPresetRange { clip: args.clip_id });
+    }
+    if range.end.0 - range.start.0 < minimum {
+        return Err(MotionPlanError::RangeTooShort {
+            clip: args.clip_id,
+            frames: range.end.0 - range.start.0,
+            minimum,
+        });
+    }
+    Ok(range)
+}
+
+/// Plan a move with explicit timing, strength or repeatable wiggle variation.
+///
+/// # Errors
+/// Rejects invalid controls and the same conflicts as [`plan_motion`].
+pub fn plan_motion_with_options(
+    document: &Document,
+    actual_revision: TimelineRevision,
+    args: &MotionPlanArgs,
+    options: MotionOptions,
 ) -> Result<MotionPlan, MotionPlanError> {
     if args.expected_revision != actual_revision {
         return Err(MotionPlanError::RevisionConflict {
@@ -558,8 +899,14 @@ pub fn plan_motion(
             duration: duration.0,
         });
     }
-    let descriptor =
-        effect_descriptor(MOTION_EFFECT_NAME).ok_or(MotionPlanError::MissingDescriptor)?;
+    let range = resolve_motion_range(document, duration, args, options)?;
+    let descriptor = effect_descriptor(args.preset.effect_name()).ok_or_else(|| {
+        if args.preset.effect_name() == MOTION_EFFECT_NAME {
+            MotionPlanError::MissingDescriptor
+        } else {
+            MotionPlanError::MissingEffectDescriptor(args.preset.effect_name())
+        }
+    })?;
     let target = resolve_motion_target(document, clip, args.preset, args.replace)?;
     let target_effect_id = target.effect_id;
     let created_new_effect = target.created;
@@ -572,7 +919,6 @@ pub fn plan_motion(
         });
     }
     let mut key_counts = Vec::new();
-    let end = TimeCode(duration.0 - 1);
     if args.preset == MotionPreset::Pip {
         for name in target.curved {
             operations.push(Operation::ClearEffectKeyframes {
@@ -590,23 +936,25 @@ pub fn plan_motion(
             });
         }
     } else {
-        // N5 K2: ramps resolve against the target's statics (`None` for a
-        // fresh transform reads neutral), so the move starts where the clip is.
         let existing_params = clip
             .effects
             .iter()
             .find(|effect| effect.id == target_effect_id)
             .map(|effect| &effect.parameters);
-        for (name, spec) in preset_ramps(args.preset) {
-            let (from, to) = ramp_ends(descriptor, existing_params, name, *spec);
-            let curve = AutomationCurve {
-                keyframes: decimate_keys(ramp_curve(from, to, end).keyframes),
-            };
-            key_counts.push(((*name).to_owned(), curve.keyframes.len()));
+        for spec in preset_curves(args.preset) {
+            let curve = motion_curve(
+                descriptor,
+                existing_params,
+                spec,
+                &range,
+                args.preset,
+                options,
+            );
+            key_counts.push((spec.name.to_owned(), curve.keyframes.len()));
             operations.push(Operation::SetEffectKeyframes {
                 clip: args.clip_id,
                 effect: target_effect_id,
-                name: (*name).to_owned(),
+                name: spec.name.to_owned(),
                 curve,
             });
         }
@@ -635,8 +983,9 @@ pub fn plan_motion(
 #[cfg(test)]
 mod tests {
     use kinewright_core::{
-        AssetId, AudioMix, ClipContent, ColorContext, ColorDescription, FreezeFrame, MediaAsset,
-        MediaCatalog, MediaKind, MediaSourceFingerprint, Rational, Track, TrackId,
+        AssetId, AudioMix, ClipContent, ColorContext, ColorDescription, CompositeId, CompositeShot,
+        FreezeFrame, MediaAsset, MediaCatalog, MediaKind, MediaSourceFingerprint, Rational,
+        SolidColor, Title, Track, TrackId,
     };
 
     use super::*;
@@ -738,8 +1087,647 @@ mod tests {
         effect
     }
 
+    fn planned_curve<'a>(plan: &'a MotionPlan, parameter: &str) -> &'a AutomationCurve {
+        plan.operations
+            .iter()
+            .find_map(|operation| match operation {
+                Operation::SetEffectKeyframes { name, curve, .. } if name == parameter => {
+                    Some(curve)
+                }
+                _ => None,
+            })
+            .expect("the proposal carries the requested curve")
+    }
+
+    #[test]
+    fn new_preset_curves_have_distinct_short_editable_defaults() {
+        let document = motion_fixture(TrackKind::Video, 60, Vec::new());
+        for (preset, effect_name, parameter, frames, values) in [
+            (
+                MotionPreset::FadeIn,
+                "opacity",
+                "percent",
+                vec![0, 11],
+                vec![0, 100],
+            ),
+            (
+                MotionPreset::FadeOut,
+                "opacity",
+                "percent",
+                vec![48, 59],
+                vec![100, 0],
+            ),
+            (
+                MotionPreset::SlideIn,
+                "transform",
+                "x_basis_points",
+                vec![0, 14],
+                vec![-10_000, 0],
+            ),
+            (
+                MotionPreset::SlideOut,
+                "transform",
+                "x_basis_points",
+                vec![45, 59],
+                vec![0, 10_000],
+            ),
+            (
+                MotionPreset::Drift,
+                "transform",
+                "x_basis_points",
+                vec![0, 59],
+                vec![0, 1_200],
+            ),
+            (
+                MotionPreset::Spin,
+                "transform",
+                "rotation_centidegrees",
+                vec![0, 29],
+                vec![0, 36_000],
+            ),
+            (
+                MotionPreset::Pulse,
+                "transform",
+                "scale_fine_hundredths",
+                vec![0, 8, 17],
+                vec![10_000, 11_000, 10_000],
+            ),
+            (
+                MotionPreset::Bounce,
+                "transform",
+                "y_basis_points",
+                vec![0, 5, 11, 17, 23],
+                vec![0, -1_800, 0, -600, 0],
+            ),
+            (
+                MotionPreset::Wiggle,
+                "transform",
+                "rotation_centidegrees",
+                vec![0, 2, 5, 8, 11, 14, 17],
+                vec![0, -600, 500, -400, 300, -200, 0],
+            ),
+        ] {
+            let plan =
+                plan_motion(&document, TimelineRevision(7), &motion_args(preset, false)).unwrap();
+            let curve = planned_curve(&plan, parameter);
+            assert_eq!(
+                curve
+                    .keyframes
+                    .iter()
+                    .map(|key| key.at.0)
+                    .collect::<Vec<_>>(),
+                frames,
+                "{preset:?}"
+            );
+            assert_eq!(
+                curve
+                    .keyframes
+                    .iter()
+                    .map(|key| key.value)
+                    .collect::<Vec<_>>(),
+                values,
+                "{preset:?}"
+            );
+            let mut applied = document.clone();
+            apply_batch(&mut applied, &plan.operations).unwrap();
+            let effect = &applied.tracks[0].clips[0].effects[0];
+            assert_eq!(effect.name, effect_name);
+            if preset == MotionPreset::Drift {
+                assert_eq!(
+                    planned_curve(&plan, "y_basis_points").keyframes[1].value,
+                    -600
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn new_presets_apply_atomically_refuse_conflicts_and_replace_idempotently() {
+        for (preset, _) in &MOTION_PRESETS[6..] {
+            let document = motion_fixture(TrackKind::Video, 60, Vec::new());
+            let before = document.clone();
+            let plan =
+                plan_motion(&document, TimelineRevision(7), &motion_args(*preset, false)).unwrap();
+            assert_eq!(document, before, "planning is evidence only");
+            let wire = serde_json::to_value(&plan.operations).unwrap();
+            let operations: Vec<Operation> = serde_json::from_value(wire).unwrap();
+            let mut applied = document.clone();
+            apply_batch(&mut applied, &operations).unwrap();
+            assert!(matches!(
+                plan_motion(&applied, TimelineRevision(7), &motion_args(*preset, false)),
+                Err(MotionPlanError::ExistingCurves { .. })
+            ));
+            let replacement =
+                plan_motion(&applied, TimelineRevision(7), &motion_args(*preset, true)).unwrap();
+            let mut twice = applied.clone();
+            apply_batch(&mut twice, &replacement.operations).unwrap();
+            assert_eq!(twice, applied, "{preset:?}");
+            let mut invalid = operations;
+            invalid.push(Operation::SetEffectParam {
+                clip: ClipId(1),
+                effect: EffectId(0),
+                name: "percent".to_owned(),
+                value: ParamValue::Integer(10),
+            });
+            let mut failed = document.clone();
+            assert!(apply_batch(&mut failed, &invalid).is_err());
+            assert_eq!(
+                failed, before,
+                "{preset:?} leaves no added effect after failure"
+            );
+        }
+    }
+
+    #[test]
+    fn fades_reuse_enabled_opacity_preserve_statics_and_leave_transform_untouched() {
+        let transform = keyed_transform(EffectId(2), "scale_fine_hundredths", 15_000);
+        let mut disabled = new_motion_effect(effect_descriptor("opacity").unwrap(), EffectId(3));
+        disabled.enabled = false;
+        let mut opacity = new_motion_effect(effect_descriptor("opacity").unwrap(), EffectId(4));
+        opacity
+            .parameters
+            .insert("percent".to_owned(), ParamValue::Integer(40));
+        let document = motion_fixture(
+            TrackKind::Video,
+            60,
+            vec![transform.clone(), disabled.clone(), opacity.clone()],
+        );
+        for (preset, expected) in [
+            (MotionPreset::FadeIn, [0, 40]),
+            (MotionPreset::FadeOut, [40, 0]),
+        ] {
+            let plan =
+                plan_motion(&document, TimelineRevision(7), &motion_args(preset, false)).unwrap();
+            assert!(!plan.created_new_effect);
+            assert_eq!(plan.target_effect_id, EffectId(4));
+            assert_eq!(plan.operations.len(), 1);
+            assert_eq!(
+                planned_curve(&plan, "percent")
+                    .keyframes
+                    .iter()
+                    .map(|key| key.value)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let mut applied = document.clone();
+            apply_batch(&mut applied, &plan.operations).unwrap();
+            assert_eq!(
+                applied.tracks[0].clips[0].effects[..2],
+                [transform.clone(), disabled.clone()]
+            );
+            assert_eq!(
+                applied.tracks[0].clips[0].effects[2].parameters,
+                opacity.parameters
+            );
+        }
+        let disabled_only = motion_fixture(TrackKind::Video, 60, vec![disabled]);
+        let error = plan_motion(
+            &disabled_only,
+            TimelineRevision(7),
+            &motion_args(MotionPreset::FadeIn, true),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            MotionPlanError::DisabledEffect {
+                name: "opacity",
+                ..
+            }
+        ));
+        assert_eq!(error.code(), "motion_effect_disabled");
+        assert_eq!(error.details()["effect_id"], json!(3));
+    }
+
+    #[test]
+    fn new_transform_moves_preserve_photo_fit_and_unrelated_channels() {
+        let mut effect = keyed_transform(EffectId(1), "anchor_x_basis_points", 4_000);
+        for (name, value) in [
+            ("scale_percent", 80),
+            ("scale_x_percent", 120),
+            ("scale_y_percent", 75),
+            ("scale_fine_hundredths", 15_000),
+            ("x_percent", 30),
+            ("y_percent", -20),
+            ("x_basis_points", 700),
+            ("y_basis_points", -400),
+            ("rotation_centidegrees", 1_000),
+        ] {
+            effect
+                .parameters
+                .insert(name.to_owned(), ParamValue::Integer(value));
+        }
+        let document = motion_fixture(TrackKind::Video, 60, vec![effect.clone()]);
+        for (preset, _) in &MOTION_PRESETS[8..] {
+            let plan =
+                plan_motion(&document, TimelineRevision(7), &motion_args(*preset, false)).unwrap();
+            assert_eq!(plan.target_effect_id, EffectId(1));
+            assert!(!plan.created_new_effect);
+            let mut applied = document.clone();
+            apply_batch(&mut applied, &plan.operations).unwrap();
+            let result = &applied.tracks[0].clips[0].effects[0];
+            assert_eq!(
+                result.parameters, effect.parameters,
+                "{preset:?} keeps the fitted statics"
+            );
+            assert_eq!(
+                result.keyframes["anchor_x_basis_points"],
+                effect.keyframes["anchor_x_basis_points"]
+            );
+            for (name, _) in &plan.key_counts {
+                let curve = &result.keyframes[name];
+                let base = effect.static_integer_parameter(name).unwrap();
+                let preserved_end = if *preset == MotionPreset::SlideIn {
+                    curve.keyframes.last().unwrap()
+                } else {
+                    &curve.keyframes[0]
+                };
+                assert_eq!(preserved_end.value, base, "{preset:?} {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn spin_uses_a_full_turn_and_wiggle_is_deterministic_with_preserved_endpoints() {
+        for rotation in [-36_000, -1_000, 0, 1_000, 36_000] {
+            let mut effect = neutral_transform(EffectId(1));
+            effect.parameters.insert(
+                "rotation_centidegrees".to_owned(),
+                ParamValue::Integer(rotation),
+            );
+            let document = motion_fixture(TrackKind::Video, 60, vec![effect]);
+            let spin = plan_motion(
+                &document,
+                TimelineRevision(7),
+                &motion_args(MotionPreset::Spin, false),
+            )
+            .unwrap();
+            let curve = planned_curve(&spin, "rotation_centidegrees");
+            assert_eq!(curve.keyframes[0].value, rotation);
+            assert_eq!((curve.keyframes[1].value - rotation).abs(), 36_000);
+            assert!(
+                curve
+                    .keyframes
+                    .iter()
+                    .all(|key| key.interpolation == KeyframeInterpolation::Linear)
+            );
+            let args = motion_args(MotionPreset::Wiggle, false);
+            let a = plan_motion_in_range(
+                &document,
+                TimelineRevision(7),
+                &args,
+                TimeCode(7)..TimeCode(42),
+            )
+            .unwrap();
+            let b = plan_motion_in_range(
+                &document,
+                TimelineRevision(7),
+                &args,
+                TimeCode(7)..TimeCode(42),
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::to_value(&a.operations).unwrap(),
+                serde_json::to_value(&b.operations).unwrap()
+            );
+            let wiggle = planned_curve(&a, "rotation_centidegrees");
+            assert_eq!(wiggle.keyframes.len(), 7);
+            assert_eq!(
+                (wiggle.keyframes[0].at, wiggle.keyframes[0].value),
+                (TimeCode(7), rotation)
+            );
+            assert_eq!(
+                (wiggle.keyframes[6].at, wiggle.keyframes[6].value),
+                (TimeCode(41), rotation)
+            );
+            assert!(wiggle.keyframes.iter().any(|key| key.value != rotation));
+            assert!(
+                wiggle
+                    .keyframes
+                    .iter()
+                    .all(|key| (-36_000..=36_000).contains(&key.value))
+            );
+        }
+    }
+
+    #[test]
+    fn strength_and_seed_control_amplitude_without_changing_key_times() {
+        let doc = motion_fixture(TrackKind::Video, 60, Vec::new());
+        let plan = |preset, strength_percent, wiggle_seed| {
+            plan_motion_with_options(
+                &doc,
+                TimelineRevision(7),
+                &motion_args(preset, false),
+                MotionOptions {
+                    range: None,
+                    strength_percent,
+                    wiggle_seed,
+                },
+            )
+        };
+        let half = plan(MotionPreset::Pulse, Some(50), None).unwrap();
+        assert_eq!(
+            planned_curve(&half, "scale_fine_hundredths").keyframes[1].value,
+            10_500
+        );
+        let shake = |seed| {
+            plan(MotionPreset::Wiggle, Some(70), Some(seed))
+                .unwrap()
+                .operations
+        };
+        assert_eq!(shake(17), shake(17));
+        assert_ne!(shake(17), shake(18));
+        assert!(plan(MotionPreset::Pulse, None, Some(1)).is_err());
+        assert!(plan(MotionPreset::Wiggle, Some(201), None).is_err());
+        assert!(plan(MotionPreset::FadeIn, Some(50), None).is_err());
+    }
+
+    #[test]
+    fn new_moves_clamp_values_to_descriptor_ranges() {
+        let descriptor = effect_descriptor("transform").unwrap();
+        for upper in [false, true] {
+            let mut effect = new_motion_effect(descriptor, EffectId(1));
+            for parameter in descriptor.parameters {
+                effect.parameters.insert(
+                    parameter.name.to_owned(),
+                    ParamValue::Integer(if upper { parameter.max } else { parameter.min }),
+                );
+            }
+            let document = motion_fixture(TrackKind::Video, 60, vec![effect]);
+            for (preset, _) in &MOTION_PRESETS[8..] {
+                let plan =
+                    plan_motion(&document, TimelineRevision(7), &motion_args(*preset, false))
+                        .unwrap();
+                for (name, _) in &plan.key_counts {
+                    let parameter = descriptor.parameter(name).unwrap();
+                    assert!(
+                        planned_curve(&plan, name)
+                            .keyframes
+                            .iter()
+                            .all(|key| (parameter.min..=parameter.max).contains(&key.value)),
+                        "{preset:?} {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_ranges_retime_every_animated_preset_and_hold_endpoints() {
+        let mut document = motion_fixture(TrackKind::Video, 120, Vec::new());
+        document.tracks[0].clips[0].timeline_start = TimeCode(500);
+        document.duration = TimeCode(620);
+        for (preset, _) in MOTION_PRESETS {
+            if preset == MotionPreset::Pip {
+                continue;
+            }
+            let plan = plan_motion_in_range(
+                &document,
+                TimelineRevision(7),
+                &motion_args(preset, false),
+                TimeCode(17)..TimeCode(52),
+            )
+            .unwrap();
+            for (name, _) in &plan.key_counts {
+                let curve = planned_curve(&plan, name);
+                assert_eq!(curve.keyframes[0].at, TimeCode(17), "{preset:?}");
+                let last = curve.keyframes.last().unwrap();
+                assert_eq!(last.at, TimeCode(51));
+                assert_eq!(
+                    curve.value_at(TimeCode::ZERO),
+                    Some(curve.keyframes[0].value)
+                );
+                assert_eq!(curve.value_at(TimeCode(119)), Some(last.value));
+                assert!(
+                    curve
+                        .keyframes
+                        .windows(2)
+                        .all(|pair| pair[0].at < pair[1].at)
+                );
+            }
+            let mut applied = document.clone();
+            apply_batch(&mut applied, &plan.operations).unwrap();
+        }
+    }
+
+    #[test]
+    fn ranges_refuse_invalid_and_too_short_moves_and_partial_pip() {
+        let document = motion_fixture(TrackKind::Video, 60, Vec::new());
+        let args = motion_args(MotionPreset::PushIn, false);
+        for range in [
+            TimeCode(-1)..TimeCode(20),
+            TimeCode(20)..TimeCode(20),
+            TimeCode(25)..TimeCode(20),
+            TimeCode(0)..TimeCode(61),
+            TimeCode(i64::MIN)..TimeCode(i64::MAX),
+        ] {
+            let error =
+                plan_motion_in_range(&document, TimelineRevision(7), &args, range).unwrap_err();
+            assert!(matches!(error, MotionPlanError::InvalidRange { .. }));
+            assert_eq!(error.code(), "motion_range_invalid");
+        }
+        for (preset, minimum) in [
+            (MotionPreset::PushIn, 2),
+            (MotionPreset::Pulse, 3),
+            (MotionPreset::Bounce, 5),
+            (MotionPreset::Wiggle, 7),
+        ] {
+            let args = motion_args(preset, false);
+            let error = plan_motion_in_range(
+                &document,
+                TimelineRevision(7),
+                &args,
+                TimeCode(10)..TimeCode(10 + minimum - 1),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, MotionPlanError::RangeTooShort { minimum: actual, .. } if actual == minimum)
+            );
+            assert_eq!(error.code(), "motion_range_too_short");
+            assert_eq!(error.details()["minimum_frames"], json!(minimum));
+            assert!(
+                plan_motion_in_range(
+                    &document,
+                    TimelineRevision(7),
+                    &args,
+                    TimeCode(10)..TimeCode(10 + minimum)
+                )
+                .is_ok()
+            );
+            if minimum > 2 {
+                let short = motion_fixture(TrackKind::Video, minimum - 1, Vec::new());
+                assert!(matches!(
+                    plan_motion(&short, TimelineRevision(7), &args),
+                    Err(MotionPlanError::RangeTooShort { .. })
+                ));
+            }
+        }
+        let pip = motion_args(MotionPreset::Pip, false);
+        assert!(matches!(
+            plan_motion_in_range(
+                &document,
+                TimelineRevision(7),
+                &pip,
+                TimeCode(1)..TimeCode(60)
+            ),
+            Err(MotionPlanError::StaticPresetRange { .. })
+        ));
+        let full = plan_motion_in_range(
+            &document,
+            TimelineRevision(7),
+            &pip,
+            TimeCode::ZERO..TimeCode(60),
+        )
+        .unwrap();
+        let default = plan_motion(&document, TimelineRevision(7), &pip).unwrap();
+        assert_eq!(
+            serde_json::to_value(&full.operations).unwrap(),
+            serde_json::to_value(&default.operations).unwrap()
+        );
+        assert!(matches!(
+            plan_motion_in_range(
+                &document,
+                TimelineRevision(8),
+                &args,
+                TimeCode(-1)..TimeCode(99)
+            ),
+            Err(MotionPlanError::RevisionConflict { .. })
+        ));
+    }
+
+    #[test]
+    fn motion_ranges_use_playback_duration_in_project_frames() {
+        let mut document = motion_fixture(TrackKind::Video, 120, Vec::new());
+        document.tracks[0].clips[0].content = ClipContent::Media;
+        document.tracks[0].clips[0].speed_percent = 200;
+        document.media_pool[0].fps = Rational::new(60, 1).unwrap();
+        document.duration = TimeCode(30);
+        let args = motion_args(MotionPreset::SlideOut, false);
+        let plan = plan_motion_in_range(
+            &document,
+            TimelineRevision(7),
+            &args,
+            TimeCode(20)..TimeCode(30),
+        )
+        .unwrap();
+        assert_eq!(
+            planned_curve(&plan, "x_basis_points").keyframes[1].at,
+            TimeCode(29)
+        );
+        assert!(matches!(
+            plan_motion_in_range(
+                &document,
+                TimelineRevision(7),
+                &args,
+                TimeCode(20)..TimeCode(31)
+            ),
+            Err(MotionPlanError::InvalidRange {
+                duration: TimeCode(30),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn motion_supports_titles_solids_stills_freezes_and_composite_clips() {
+        for content in [
+            ClipContent::Title(Title::default()),
+            ClipContent::Solid(SolidColor::default()),
+            ClipContent::Freeze(FreezeFrame {
+                source_frame: TimeCode::ZERO,
+            }),
+            ClipContent::Composite(CompositeId(1)),
+        ] {
+            let mut document = motion_fixture(TrackKind::Video, 60, Vec::new());
+            document.tracks[0].clips[0].content = content;
+            if matches!(
+                document.tracks[0].clips[0].content,
+                ClipContent::Composite(_)
+            ) {
+                document.composites.push(CompositeShot {
+                    id: CompositeId(1),
+                    name: "Shot".to_owned(),
+                    tracks: Vec::new(),
+                    markers: Vec::new(),
+                    audio_mix: AudioMix::default(),
+                    fps: document.fps,
+                    resolution: document.resolution,
+                    duration: TimeCode::ZERO,
+                });
+            }
+            if matches!(document.tracks[0].clips[0].content, ClipContent::Freeze(_)) {
+                document.media_pool[0].kind = MediaKind::Image;
+                document.media_pool[0].duration = TimeCode(1);
+            }
+            for (preset, _) in MOTION_PRESETS {
+                let plan = plan_motion(&document, TimelineRevision(7), &motion_args(preset, false))
+                    .unwrap();
+                let mut applied = document.clone();
+                apply_batch(&mut applied, &plan.operations).unwrap();
+                assert_eq!(
+                    applied.tracks[0].clips[0].content,
+                    document.tracks[0].clips[0].content
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_presets_fit_wire_and_key_budgets_with_large_ids_and_frame_offsets() {
+        let duration = kinewright_core::MAX_KEY_FRAME_OFFSET + 1;
+        let mut document = motion_fixture(TrackKind::Video, duration, Vec::new());
+        document.tracks[0].clips[0].id = ClipId(u64::MAX);
+        document.tracks[0].clips[0].effects.push(new_motion_effect(
+            effect_descriptor("brightness").unwrap(),
+            EffectId(u64::MAX - 1),
+        ));
+        for (preset, _) in MOTION_PRESETS {
+            let args = MotionPlanArgs {
+                expected_revision: TimelineRevision(u64::MAX),
+                clip_id: ClipId(u64::MAX),
+                preset,
+                replace: false,
+            };
+            let plan = plan_motion_in_range(
+                &document,
+                TimelineRevision(u64::MAX),
+                &args,
+                TimeCode::ZERO..TimeCode(duration),
+            )
+            .unwrap();
+            assert_eq!(plan.target_effect_id, EffectId(u64::MAX));
+            assert!(plan.key_counts.iter().all(|(_, count)| *count <= 8));
+            let operations = serde_json::to_value(&plan.operations).unwrap();
+            let MotionProposal::Fits { text, body } = motion_response(&plan, operations) else {
+                panic!("{preset:?} exceeds the response budget");
+            };
+            assert!(text.len() + body.to_string().len() <= 4096, "{preset:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_presets_keep_full_clip_defaults_and_two_frame_support() {
+        for duration in [2, 60] {
+            let document = motion_fixture(TrackKind::Video, duration, Vec::new());
+            for (preset, _) in &MOTION_PRESETS[..6] {
+                let args = motion_args(*preset, false);
+                let default = plan_motion(&document, TimelineRevision(7), &args).unwrap();
+                let explicit = plan_motion_in_range(
+                    &document,
+                    TimelineRevision(7),
+                    &args,
+                    TimeCode::ZERO..TimeCode(duration),
+                )
+                .unwrap();
+                assert_eq!(
+                    serde_json::to_value(&default.operations).unwrap(),
+                    serde_json::to_value(&explicit.operations).unwrap()
+                );
+            }
+        }
+    }
+
     /// MO1 R20: every preset name round-trips through the wire enum, so the
-    /// registry order and the planner agree on the six.
+    /// registry order and the planner agree.
     #[test]
     fn every_preset_name_round_trips() {
         for name in MOTION_PRESET_NAMES {
@@ -749,7 +1737,7 @@ mod tests {
         }
     }
 
-    /// MO1 R25: the in-app plan dialog lists the same six presets in the
+    /// MO1 R25: the in-app plan dialog lists the same presets in the
     /// same registry order as the wire enum.
     #[test]
     fn gui_preset_list_matches_registry_order() {

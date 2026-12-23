@@ -536,12 +536,7 @@ fn paint_key_lane(
             egui::Stroke::NONE
         };
         painter.add(egui::Shape::convex_polygon(
-            vec![
-                egui::pos2(point.x, point.y - ENVELOPE_POINT_RADIUS),
-                egui::pos2(point.x + ENVELOPE_POINT_RADIUS, point.y),
-                egui::pos2(point.x, point.y + ENVELOPE_POINT_RADIUS),
-                egui::pos2(point.x - ENVELOPE_POINT_RADIUS, point.y),
-            ],
+            crate::theme::diamond(*point, ENVELOPE_POINT_RADIUS),
             tint,
             stroke,
         ));

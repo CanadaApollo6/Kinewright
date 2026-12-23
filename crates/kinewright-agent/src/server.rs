@@ -2385,7 +2385,7 @@ impl KinewrightMcp {
                 self.plan_clip_fades(&args)
             }
             "plan_motion" => {
-                let args: MotionPlanArgs = decode_args("plan_motion", arguments)?;
+                let args: schemas::MotionRequest = decode_args("plan_motion", arguments)?;
                 self.motion_plan(&args)
             }
             "preview_solo" => {
@@ -4174,9 +4174,19 @@ impl KinewrightMcp {
     /// R20 byte budget enforced on the way out: a proposal past 4 KiB fails
     /// closed with a summary that names the preset, the clip and the bytes,
     /// never a silently cut curve.
-    fn motion_plan(&self, args: &MotionPlanArgs) -> Result<CallToolResult, McpError> {
+    fn motion_plan(&self, args: &schemas::MotionRequest) -> Result<CallToolResult, McpError> {
         let (actual_revision, document) = self.snapshot()?;
-        let plan = match crate::motion::plan_motion(&document, actual_revision, args) {
+        let proposal = crate::motion::plan_motion_with_options(
+            &document,
+            actual_revision,
+            &args.plan,
+            crate::MotionOptions {
+                range: args.range,
+                strength_percent: args.strength_percent,
+                wiggle_seed: args.wiggle_seed,
+            },
+        );
+        let plan = match proposal {
             Ok(plan) => plan,
             Err(MotionPlanError::RevisionConflict { expected, actual }) => {
                 return Ok(revision_conflict_text(expected, actual));
@@ -16426,7 +16436,7 @@ mod tests {
                 metrics.input_schema_bytes,
                 metrics.description_bytes
             ),
-            (2_297, 1_337, 802),
+            (3_072, 2_149, 765),
             "{metrics:?}"
         );
 
@@ -17485,15 +17495,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (2_042_529, 5_660),
+            (2_082_458, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 1_879_884,
+            registry_metrics.input_schema_bytes, 1_919_826,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 135_580,
+            registry_metrics.description_bytes, 135_567,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -22537,6 +22547,27 @@ mod tests {
         assert!(summary.contains("refused by name"), "{summary}");
         assert!(summary.contains("replace is true"), "{summary}");
         assert!(summary.contains("4 KiB"), "{summary}");
+    }
+
+    #[test]
+    fn plan_motion_uses_explicit_clip_frames_and_rejects_unknown_timing_fields() {
+        let service = au4_service(mo1_motion_document(60, Vec::new()), NoopMedia::default());
+        let mut request = mo1_motion_request("fade_out", false);
+        let arguments = request.arguments.as_mut().unwrap();
+        arguments.insert("range".into(), json!([10, 19]));
+        let mut typo = arguments.clone();
+        typo.insert("ranges".into(), json!([3, 5]));
+        assert!(
+            serde_json::from_value::<schemas::MotionRequest>(serde_json::Value::Object(typo))
+                .is_err()
+        );
+        let result = service.call_blocking(request).unwrap();
+        let body = result.structured_content.unwrap();
+        assert_eq!(body["applied"], false);
+        let keys = &body["operations"][1]["SetEffectKeyframes"]["curve"]["keyframes"];
+        assert_eq!(keys[0]["at"], 10);
+        assert_eq!(keys[1]["at"], 18);
+        assert_eq!(keys[1]["value"], 0);
     }
 
     /// MO1 R20: the push-in golden through the real registry dispatch — exact

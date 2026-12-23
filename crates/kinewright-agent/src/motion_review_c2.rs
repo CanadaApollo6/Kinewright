@@ -74,10 +74,23 @@ fn args(preset: MotionPreset, replace: bool) -> MotionPlanArgs {
 
 #[test]
 fn rc2_every_preset_applies_is_deterministic_and_fits_budget() {
-    for duration in [2_i64, 60, 99_999] {
+    for duration in [2_i64, 7, 60, 99_999] {
         for (preset, name) in MOTION_PRESETS {
             let document = doc(duration, Vec::new());
-            let a = plan_motion(&document, TimelineRevision(3), &args(preset, false)).unwrap();
+            let result = plan_motion(&document, TimelineRevision(3), &args(preset, false));
+            let required = match preset {
+                MotionPreset::Pulse => 3,
+                MotionPreset::Bounce => 5,
+                MotionPreset::Wiggle => 7,
+                _ => 2,
+            };
+            if duration < required {
+                assert!(
+                    matches!(result, Err(MotionPlanError::RangeTooShort { minimum, .. }) if minimum == required)
+                );
+                continue;
+            }
+            let a = result.unwrap();
             let b =
                 plan_motion(&document.clone(), TimelineRevision(3), &args(preset, false)).unwrap();
             let bytes_a = serde_json::to_string(&a.operations).unwrap();

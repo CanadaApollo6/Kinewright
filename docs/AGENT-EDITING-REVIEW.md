@@ -107,6 +107,90 @@ end of the sequence do not. At a shared edge, select the clip you want
 the loop to follow before you start. Each side fits within the timeline
 and holds up to 120 whole frames. Playback requires an audio output.
 
+## Animate a clip
+
+Select a clip on a video track. Choose **Inspector** above the monitors to keep
+Program visible as you edit. Scroll to **Motion** and choose **Plan move…**.
+The same controls work on footage, stills, titles, solids and composite shots.
+
+1. Choose a behaviour. Fade and slide can enter or exit. Drift moves on two
+   axes. Spin makes one turn. Pulse, bounce and wiggle return to their starting
+   values. Use **Strength** to scale the movement where available. Set a
+   **Seed** to vary a wiggle and repeat it on another clip.
+2. For a cue such as a hand movement, turn on **Set first and last frame**.
+   Both numbers are inclusive and relative to the clip. The first frame is 0.
+   Pulse needs at least 3 frames, bounce 5 and wiggle 7.
+3. Check the affected channels and frames. **Replace** rewrites each affected
+   curve, including keys outside the chosen interval. Leave it off to protect
+   existing work.
+4. Choose **Apply**. The move becomes ordinary keyframes in one undo step.
+   Adjust individual keys in the inspector. A move holds its first and last
+   values outside the interval.
+
+### Shape the curve
+
+Choose **Keyed only** to hide static channels. Choose **Graph** on a keyed
+numeric parameter. The horizontal axis shows the frame within the clip.
+The vertical axis shows the value. Toggle **Fit keys** to zoom in on a
+short move or return to the full clip.
+
+- Drag a diamond to change its time and value. Hold **Shift** to move on
+  one axis. Release to commit the drag in one undo step and update Program.
+- Click between keys to select a segment. Choose an easing preset or
+  **Bézier**, then drag the round handles. **Out** and **In** also accept
+  percentages of elapsed time and of the change in value.
+- Double-click the plot to insert a key at the curve's current value.
+  Use the key's row for exact numbers. To remove a key, click its diamond
+  and press **Delete** while the graph has focus.
+
+Projects with custom Bézier keys need a version of Kinewright that can
+read those keys. The five earlier interpolation modes still work.
+
+### Reuse animation
+
+Open **Plan move…** on the clip with the finished animation. Select
+**Save preset**, enter a name and choose what to copy.
+
+- **Animated channels only** copies the exact key values and leaves other
+  channels alone. A scale curve sets the same scale on both clips. To keep
+  a still's fitted scale, use a preset without scale keys or adjust those
+  keys after applying it.
+- For a complete effect, choose its **Full** option. Replacing the corresponding
+  effect also replaces its static values, keys and enable state.
+
+Set **Entrance** and **Exit** in frames. For example, on a 61-frame clip,
+protect 10 frames at each end. Apply the preset to a 121-frame clip. A key at
+frame 8 stays at 8, a key at 30 moves to 60, and a key at 50 moves to 110.
+If two keys would land on the same frame, Kinewright refuses the move.
+
+On the destination clip, open **Plan move…** and select **My presets**.
+Choose the preset and apply it. Presets stay on this machine across projects.
+The project stores the resulting keys. Deleting the preset leaves applied
+moves intact. Timing adapts when you apply a preset. If you trim later,
+reapply it to fit the new length.
+
+### Plan a move as an agent
+
+Use `plan_motion` with the current revision. The agent's range excludes its
+end frame. This example puts a half-strength pulse on frames 4 through 20.
+
+```json
+{
+  "expected_revision": 12,
+  "clip_id": 7,
+  "preset": "pulse",
+  "range": [4, 21],
+  "strength_percent": 50
+}
+```
+
+Set `wiggle_seed` for a reproducible wiggle. For custom easing, set the
+outgoing key's `interpolation` to
+`{"bezier":{"x1":85,"y1":0,"x2":170,"y2":255}}`.
+Each coordinate runs from 0 to 255. X controls time and Y controls progress
+toward the next value. Prepare the returned operations, review the motion
+with `compare_motion` and commit the accepted version at the same revision.
+
 ## Audition a range
 
 Ask the editor to “play the cut into the reaction, try starting the next
