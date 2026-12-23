@@ -618,7 +618,7 @@ fn next_effect_id(document: &Document) -> Option<EffectId> {
 }
 
 /// MO1 R20: the clip plus its track kind, or why the clip cannot take a move.
-fn motion_clip(
+pub(crate) fn motion_clip(
     document: &Document,
     clip_id: ClipId,
 ) -> Result<(&Clip, TrackKind), MotionPlanError> {
@@ -638,9 +638,9 @@ fn motion_clip(
 
 /// MO1 R20: the effect one proposal targets — its id, whether the proposal
 /// creates it, and which of the preset's params already carry curves.
-struct MotionTarget {
-    effect_id: EffectId,
-    created: bool,
+pub(crate) struct MotionTarget {
+    pub(crate) effect_id: EffectId,
+    pub(crate) created: bool,
     curved: Vec<&'static str>,
 }
 
@@ -648,30 +648,55 @@ struct MotionTarget {
 /// live fine/basis curve underneath would drift.
 const PIP_CLEARED_CURVES: [&str; 3] = ["scale_fine_hundredths", "x_basis_points", "y_basis_points"];
 
+fn preset_target(
+    document: &Document,
+    clip: &Clip,
+    preset: MotionPreset,
+    replace: bool,
+) -> Result<MotionTarget, MotionPlanError> {
+    let target_params: Vec<&str> = if preset == MotionPreset::Pip {
+        PIP_STATICS
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(PIP_CLEARED_CURVES.iter().copied())
+            .collect()
+    } else {
+        preset_curves(preset).iter().map(|spec| spec.name).collect()
+    };
+    resolve_motion_target(
+        document,
+        clip,
+        preset.effect_name(),
+        &target_params,
+        replace,
+    )
+}
+
 /// MO1 R20: resolve the effect one preset moves and refuse the params it
 /// must not overwrite. Several same-named transforms stack legally (R19);
 /// the proposal targets the first in compositor order and names its id, so
 /// the evidence is exact. N5 K2: a disabled first transform yields to the
 /// first enabled one, else refuses typed — the planner never animates an
 /// effect that renders through.
-fn resolve_motion_target(
+pub(crate) fn resolve_motion_target(
     document: &Document,
     clip: &Clip,
-    preset: MotionPreset,
+    effect_name: &'static str,
+    target_params: &[&'static str],
     replace: bool,
 ) -> Result<MotionTarget, MotionPlanError> {
     let first = clip
         .effects
         .iter()
-        .find(|effect| effect.name == preset.effect_name());
+        .find(|effect| effect.name == effect_name);
     let existing = clip
         .effects
         .iter()
-        .find(|effect| effect.name == preset.effect_name() && effect.enabled);
+        .find(|effect| effect.name == effect_name && effect.enabled);
     if let (Some(disabled), None) = (first, existing)
         && !disabled.enabled
     {
-        return Err(if preset.effect_name() == MOTION_EFFECT_NAME {
+        return Err(if effect_name == MOTION_EFFECT_NAME {
             MotionPlanError::DisabledTransform {
                 clip: clip.id,
                 effect: disabled.id,
@@ -680,7 +705,7 @@ fn resolve_motion_target(
             MotionPlanError::DisabledEffect {
                 clip: clip.id,
                 effect: disabled.id,
-                name: preset.effect_name(),
+                name: effect_name,
             }
         });
     }
@@ -690,15 +715,6 @@ fn resolve_motion_target(
             next_effect_id(document).ok_or(MotionPlanError::EffectIdExhausted)?,
             true,
         ),
-    };
-    let target_params: Vec<&str> = if preset == MotionPreset::Pip {
-        PIP_STATICS
-            .iter()
-            .map(|(name, _)| *name)
-            .chain(PIP_CLEARED_CURVES.iter().copied())
-            .collect()
-    } else {
-        preset_curves(preset).iter().map(|spec| spec.name).collect()
     };
     let curved: Vec<&'static str> = target_params
         .iter()
@@ -727,7 +743,7 @@ fn resolve_motion_target(
 
 /// MO1 R20: the fresh neutral effect a preset creates when the clip has no
 /// usable one — every parameter at its descriptor neutral.
-fn new_motion_effect(
+pub(crate) fn new_motion_effect(
     descriptor: kinewright_core::EffectDescriptor,
     target_effect_id: EffectId,
 ) -> Effect {
@@ -908,7 +924,7 @@ pub fn plan_motion_with_options(
             MotionPlanError::MissingEffectDescriptor(args.preset.effect_name())
         }
     })?;
-    let target = resolve_motion_target(document, clip, args.preset, args.replace)?;
+    let target = preset_target(document, clip, args.preset, args.replace)?;
     let target_effect_id = target.effect_id;
     let created_new_effect = target.created;
 

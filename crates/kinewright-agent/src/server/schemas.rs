@@ -2186,6 +2186,12 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         )
         .with_annotations(read_only()),
         Tool::new(
+            "track_graphic",
+            "Attach a title, composite shot or graphic to a moving subject. Place the graphic first. Pick a source region in output coordinates on the graphic's first frame. Track the isolated source across the graphic, keeping the initial offset. Prepares editable transform X/Y keys. Review held frames and use corrections to reseed after occlusion or drift. Preview with get_review_range before committing.",
+            schema_object::<super::tracked_graphics::TrackGraphicArgs>(),
+        )
+        .with_annotations(read_only()),
+        Tool::new(
             "get_timeline_storyboard",
             "Render a bounded PNG contact sheet from the real timeline compositor with a cell-to-frame manifest and timeline revision. Use it to survey footage and as visual proof after editing.",
             schema_object::<StoryboardArgs>(),

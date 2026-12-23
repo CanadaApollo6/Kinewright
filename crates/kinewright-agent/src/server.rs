@@ -8,6 +8,7 @@ mod media_analysis;
 mod review_range;
 mod schemas;
 mod storyboards;
+pub mod tracked_graphics;
 mod tracking;
 
 pub use self::audio_planning::MIX_MEASUREMENT_SAMPLE_RATE;
@@ -2289,6 +2290,10 @@ impl KinewrightMcp {
             "track_mask_region" => {
                 let args: TrackMaskArgs = decode_args("track_mask_region", arguments)?;
                 self.track_mask_region(&args)
+            }
+            "track_graphic" => {
+                let args = decode_args("track_graphic", arguments)?;
+                self.track_graphic(&args)
             }
             "track_reframe_subject" => {
                 let args: TrackReframeArgs = decode_args("track_reframe_subject", arguments)?;
@@ -6374,6 +6379,7 @@ mod tests {
     include!("dialogue_tools_tests.rs");
     include!("dialogue_measurement_tests.rs");
     include!("dialogue_rehearsal_tests.rs");
+    include!("server/tracked_graphics_tests.rs");
     use super::*;
     #[test]
     fn dq1_word_search_normalises_model_spelling() {
@@ -6477,6 +6483,7 @@ mod tests {
         beat_requests: Mutex<Vec<AssetId>>,
         scene_requests: Mutex<Vec<AssetId>>,
         thumbnail_frames: BTreeMap<TimeCode, RgbaImage>,
+        cancel_at_thumbnail: Option<TimeCode>,
         candidate_thumbnail_frames: BTreeMap<TimeCode, RgbaImage>,
         candidate_effect_id: Option<EffectId>,
         /// Distinguish the candidate document by a stored primary parameter
@@ -6857,6 +6864,9 @@ mod tests {
             t: TimeCode,
             _max_w: u32,
         ) -> Result<RgbaImage, MediaError> {
+            if self.cancel_at_thumbnail == Some(t) {
+                kinewright_core::AgentCancel::current().unwrap().cancel();
+            }
             if let Some(error) = &self.render_error {
                 return Err(MediaError::Backend(error.clone()));
             }
@@ -12174,7 +12184,7 @@ mod tests {
         document.tracks.push(track);
         document.duration = document.duration.checked_add(TimeCode(10)).unwrap();
         document.validate().unwrap();
-        let isolated = tracking_isolation(&document, ClipId(1), EffectId(7));
+        let isolated = tracking_isolation(&document, ClipId(1), Some(EffectId(7)));
         assert_eq!(isolated.validate(), Ok(()));
         let hidden = isolated.clip(ClipId(99)).unwrap();
         assert!(!hidden.enabled && hidden.enabled_curve.is_none());
@@ -12326,7 +12336,7 @@ mod tests {
         }
         // IN1 §6.6: get_incidents and resolve_incident join the registry;
         // IN2 §4.1 rule 2 adds propose_fix beside them.
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 92);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 93);
 
         for name in [
             "plan_primary_correction",
@@ -12339,6 +12349,7 @@ mod tests {
             "track_matte_window",
             "track_mask_region",
             "track_reframe_subject",
+            "track_graphic",
             "get_color_qc",
             "get_audio_qc",
             "get_audio_repair",
@@ -14328,6 +14339,7 @@ mod tests {
             "plan_music_fit",
             "plan_speaker_multicam",
             "track_reframe_subject",
+            "track_graphic",
             "get_color_context",
             "render_color_proof",
             "get_delivery_profiles",
@@ -16317,7 +16329,7 @@ mod tests {
             }
         }
 
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 92);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 93);
         // IN1 §6.1 rule 3: nothing the dispatcher accepted before is now
         // refused, and no generated operation tool became invocable.
         let stranded = crate::schema::INSPECTOR_TOOL_NAMES
@@ -17505,15 +17517,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (2_134_945, 5_660),
+            (2_138_057, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 1_972_216,
+            registry_metrics.input_schema_bytes, 1_974_772,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 135_664,
+            registry_metrics.description_bytes, 136_060,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -23686,12 +23698,12 @@ mod tests {
     /// `set_solid_color`), registry-only the same way: counts `152 / 64 / 88`.
     /// MO2 Part B added `preview_solo`. IX1 adds two more inspectors for `155 / 64 / 91`.
     /// MO3 adds the seven composite shot operations and `get_composite_shot`,
-    /// registry-only. Range review brings the inventory to `165 / 71 / 92`.
+    /// registry-only. Range review and `track_graphic` bring it to `166 / 71 / 93`.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 165);
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 92);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 166);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 93);
         assert_eq!(operation_tools().unwrap().len(), 71);
         let generated = operation_tools().unwrap();
         for name in [

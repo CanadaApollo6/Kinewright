@@ -1,11 +1,13 @@
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use eframe::egui;
 use kinewright_agent::{
     MOTION_PRESETS, MotionOptions, MotionPlanArgs, MotionPlanError, MotionPreset,
     plan_motion_with_options,
 };
-use kinewright_core::{Clip, Document, EffectId, Operation, TimeCode, TimelineRevision};
+use kinewright_core::{Analysis, Clip, Document, EffectId, Operation, TimeCode, TimelineRevision};
+
+mod follow;
 
 use super::{
     MotionPlanDialog,
@@ -23,6 +25,7 @@ enum Page {
     Behaviours,
     Saved,
     Save,
+    Track,
 }
 
 #[derive(Default)]
@@ -39,6 +42,7 @@ pub(super) struct Controls {
     card: Option<EffectId>,
     timing: Timing,
     error: Option<String>,
+    follow: follow::Controls,
 }
 
 #[derive(Default)]
@@ -56,6 +60,9 @@ impl MotionPlanDialog {
         document: &Document,
         revision: TimelineRevision,
     ) -> Result<Vec<Operation>, String> {
+        if self.controls.page == Page::Track {
+            return Err("Track the subject before applying motion.".into());
+        }
         if self.controls.page == Page::Saved {
             return self
                 .controls
@@ -83,9 +90,10 @@ impl MotionPlanDialog {
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
-        document: &Document,
+        document: &Arc<Document>,
         revision: TimelineRevision,
         root: &Path,
+        analysis: &Arc<dyn Analysis>,
     ) -> Action {
         let Some(clip) = document.clip(self.clip) else {
             return Action::Cancel;
@@ -93,12 +101,18 @@ impl MotionPlanDialog {
         let Ok(TimeCode(frames)) = document.clip_duration(clip) else {
             return Action::Cancel;
         };
-        ui.set_width(ui.ctx().content_rect().width().min(448.0) - 32.0);
+        let width = if self.controls.page == Page::Track {
+            600.0
+        } else {
+            448.0
+        };
+        ui.set_width(ui.ctx().content_rect().width().min(width) - 32.0);
         ui.horizontal(|ui| {
             for (page, label) in [
                 (Page::Behaviours, "Behaviours"),
                 (Page::Saved, "My presets"),
                 (Page::Save, "Save preset"),
+                (Page::Track, "Track"),
             ] {
                 if ui
                     .selectable_value(&mut self.controls.page, page, label)
@@ -108,6 +122,7 @@ impl MotionPlanDialog {
                     self.cached = None;
                     self.controls.error = None;
                     self.controls.confirm_delete = false;
+                    self.controls.follow = follow::Controls::default();
                     if page == Page::Saved {
                         self.controls.refresh(root);
                     }
@@ -124,6 +139,12 @@ impl MotionPlanDialog {
             Page::Behaviours => self.behaviours(ui, frames),
             Page::Saved => self.controls.choose(ui, root),
             Page::Save => return self.controls.save_panel(ui, root, clip, frames),
+            Page::Track => {
+                return self
+                    .controls
+                    .follow
+                    .show(ui, document, revision, analysis, self.clip);
+            }
         };
         if changed {
             self.cached = None;
@@ -167,6 +188,20 @@ impl MotionPlanDialog {
             }
         });
         action
+    }
+
+    pub(super) fn take_apply(
+        &mut self,
+        revision: TimelineRevision,
+    ) -> Option<(TimelineRevision, Vec<Operation>)> {
+        if self.controls.page == Page::Track {
+            return self.controls.follow.take_apply(revision);
+        }
+        let cached = self.cached.take()?;
+        if cached.revision != revision {
+            return None;
+        }
+        Some((cached.revision, cached.preview.ok()?))
     }
 
     fn options(&self) -> MotionOptions {
@@ -467,5 +502,31 @@ impl Controls {
         });
         self.show_error(ui);
         action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kinewright_core::{ClipId, CompositeId};
+
+    #[test]
+    fn tracking_never_uses_a_behaviour_preview() {
+        let mut dialog = MotionPlanDialog::open(ClipId(1), 1, CompositeId(0));
+        dialog.cached = Some(super::super::CachedMotionPlan {
+            revision: TimelineRevision(9),
+            preset: dialog.preset,
+            replace: false,
+            preview: Ok(Vec::new()),
+        });
+        dialog.controls.page = Page::Track;
+        assert!(
+            dialog
+                .plan(&Document::default(), TimelineRevision(9))
+                .is_err()
+        );
+        assert!(dialog.take_apply(TimelineRevision(9)).is_none());
+        dialog.controls.page = Page::Behaviours;
+        assert!(dialog.take_apply(TimelineRevision(10)).is_none());
     }
 }

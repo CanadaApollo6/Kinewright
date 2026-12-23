@@ -1,13 +1,14 @@
 # Roadmap and development workflows
 
-Updated 2026-12-22. The [product brief](PRODUCT-BRIEF-2026-10.md) describes
+Updated 2026-12-23. The [product brief](PRODUCT-BRIEF-2026-10.md) describes
 the videos Riel wants to make. The [development priorities](#development-priorities)
 below set the order of work. The milestone documents record what each change tested.
 
-**Current workflow** · [Motion behaviours, reusable presets and the animation curve editor](AGENT-EDITING-REVIEW.md#animate-a-clip).
+**Current workflow** · [Track a graphic](AGENT-EDITING-REVIEW.md#track-a-graphic)
+and refine its [motion curves](AGENT-EDITING-REVIEW.md#animate-a-clip).
 
-**Next** · Attach graphics to tracked subjects. [Composite shots](#1-composite-shots-mo3)
-still need a real edit on Riel's desktop.
+**Next** · Save a corrected track once and share it across graphics and effects.
+[Composite shots](#1-composite-shots-mo3) still need a real edit on Riel's desktop.
 
 ## Development priorities
 
@@ -198,7 +199,7 @@ This table says what exists and what each track could do next. The
 | Track | Working today | Next, when it is needed |
 | --- | --- | --- |
 | Editorial and long-form | Three-point edits, slip/roll/slide, replace, fit-to-fill, bins, string-outs, sync groups, transcript editing, independent Source and Program viewers with track patching, selecting several clips at once | Copy and paste of clips, project resolution and frame-rate settings |
-| Motion, compositing, and retiming | GPU compositor, keyframe editing, full transform, blend modes, adjustment and solid clips, composite shots, stills, transitions, masks, chroma key, a tracker, constant-speed controls | Title templates, attaching a layer to a track, 3D, particles, speed ramps, track mattes |
+| Motion, compositing, and retiming | GPU compositor, keyframe editing, full transform, blend modes, adjustment and solid clips, composite shots, stills, transitions, masks, chroma key, tracked graphics, constant-speed controls | Title templates, shared saved tracks, 3D, particles, speed ramps, track mattes |
 | Colour | Managed SDR Rec.709 from import to delivery, primaries, wheels, curves, project-owned LUTs, windows and qualifiers, scopes, shot matching, QC, 8- and 10-bit H.264 | HDR (CC8, CC9) in the background lane |
 | Audio | Track, bus and master mixing, parametric EQ, dynamics, loudness metering and delivery, clip envelopes and automation, noise, hum and click repair, room tone | Riel's listening sessions, outdoor audio repair for job A |
 | Media and interchange | Verified source identity, relink, scoped cache clearing, hostile-media policy, sandboxed decoding, OTIO and FCPXML import | Proxies and hardware decoding. More formats are parked |
@@ -247,7 +248,10 @@ hold on Riel's desktop, in a real edit:
 
 ### 2. Motion and tracking
 
-Start with MO6 Part 1, then connect layers to saved tracks in MO8.
+The first MO8 workflow attaches a graphic to a subject, holds its position
+on a lost match and accepts manual corrections. It writes ordinary transform
+keys. Next, let several layers and effect centres share one saved track,
+with a way to review changes and detach any follower.
 The [development priorities](#development-priorities) give the order after tracking.
 Design tracked mattes (MO5) alongside MO8 so both can use the same corrected track.
 
@@ -721,7 +725,10 @@ CPU-reference twins; and an agent tracker that prepares keyframe operations.
 MO3 added composite shots: layers can be grouped into one clip, reused, nested and opened
 on their own.
 
-Only masks, colour windows and reframing can follow a track. Speed is constant
+Masks, colour windows, reframing and graphic layers can follow motion.
+Graphic tracking handles translation. The editor and agent can both correct
+a path before applying it and edit the resulting keys. Scale and rotation
+tracking and reusable source tracks remain open. Speed is constant
 per clip, and sound is muted under it. Titles support motion presets for the
 whole clip. Per-character animation and editable title templates are still
 planned. Everything is flat, with no depth or camera.
@@ -767,7 +774,7 @@ planned. Everything is flat, with no depth or camera.
 | MO5 — Mattes and keys | Multi-window `mask`, track-nominated mattes, `chroma_key` polish, tracker-driven mask planner with decimation and refusal | Matte containment on both lanes; track mattes match references; tracked mask holds with pinned occlusion behaviour; served quad unchanged |
 | MO6 — Behaviors, titles and templates | Part 1 includes behaviours, motion and effect presets, entrances and exits that survive trims, and Bézier handles. Part 2 adds a typewriter field, templates-as-sequences with field bindings, built-in set, specified transparent-export shape | Animated lower third on both lanes; template round-trips bound; presets preserve key values and fit timing on trims; a behavior renders the same every time and matches its keyframed version; built-ins match pinned renders; served quad unchanged |
 | MO7 — Workflow evaluation | Scenario authority with synthetic sources, technical gates as ordinary tests on both CI operating systems, scripted agent and person paths, a motion-workflow eval suite with blinded review, the IN3 post-render cut-boundary self-check over every scenario output, and an adversarial critic pass with timecoded evidence | All gates green on both OSes with lanes named; every workflow completable by agent and by hand; budgets green; human reviewer left only creative questions |
-| MO8 — Attach to a track | Saved tracks, and layers, effects or composite shots that follow them | Set by its design |
+| MO8 — Attach to a track | Editable graphic translation and correction. Saved tracks and shared followers remain open. | A rendered callout keeps its offset. A correction recovers the subject after a gap. One undo restores the shot. |
 | MO9 — Particles | Emitters placed in the scene, with a few presets | Set by its design |
 
 **Current status (2026-12-21): MO1 (2026-09-24), MO2 (2026-09-26) and PF1 (2026-10-17)

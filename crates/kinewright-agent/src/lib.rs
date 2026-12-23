@@ -94,6 +94,7 @@ mod schema;
 /// application's own tests reach it under `default-features = false`.
 mod scripted;
 mod server;
+pub use server::tracked_graphics;
 /// The session pump (IN2 §3.5). Not feature-gated, for the same reason.
 mod session;
 mod shots;
