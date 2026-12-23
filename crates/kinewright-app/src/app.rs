@@ -4695,18 +4695,33 @@ impl KinewrightApp {
                             self.show_thread_rail = !self.show_thread_rail;
                         }
                         ui.separator();
-                        let text = crate::display_text::display_text(
-                            &[&self.status],
-                            crate::display_text::ROW_CHARS,
-                        );
-                        crate::display_text::copyable_label(
-                            ui,
-                            egui::RichText::new(text).color(color::TEXT_MUTED),
-                            &self.status,
-                        );
+                        self.toolbar_status(ui);
                     });
                 });
             });
+    }
+
+    fn toolbar_status(&self, ui: &mut egui::Ui) {
+        use crate::display_text::{DETAIL_CHARS, copyable_label, display_text, fit_label};
+
+        let width = ui.available_width();
+        if width < ui.spacing().interact_size.x {
+            return;
+        }
+        let text = fit_label(ui, &egui::TextStyle::Body, width, |limit| {
+            display_text(&[&self.status], limit)
+        });
+        let shortened = text != self.status;
+        let response = copyable_label(
+            ui,
+            egui::RichText::new(text).color(color::TEXT_MUTED),
+            &self.status,
+        );
+        if shortened {
+            response.on_hover_ui(|ui| {
+                ui.label(display_text(&[&self.status], DETAIL_CHARS));
+            });
+        }
     }
 
     fn panel_layout(&mut self, ui: &mut egui::Ui) {
