@@ -73,6 +73,7 @@ pub(crate) struct EditLoop {
     after: Handle,
     paused: Option<TimeCode>,
     redraw: Duration,
+    text_edit_focused: bool,
     state: State,
 }
 
@@ -300,6 +301,7 @@ impl KinewrightApp {
             after: Handle::One,
             paused: None,
             redraw: Duration::ZERO,
+            text_edit_focused: false,
             state: State::Queued,
         });
         self.comparison_cache.clear();
@@ -335,6 +337,19 @@ impl KinewrightApp {
         match review.poll(self, ctx) {
             Ok(()) => self.edit_loop = Some(review),
             Err(e) => self.status = format!("Loop Cut stopped. {e}"),
+        }
+    }
+
+    pub(crate) fn finish_edit_loop_frame(&mut self, ctx: &egui::Context) {
+        let Some(review) = &mut self.edit_loop else {
+            return;
+        };
+        let was_typing = std::mem::replace(&mut review.text_edit_focused, ctx.text_edit_focused());
+        if !was_typing
+            && !ctx.egui_wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.edit_loop = None;
         }
     }
 

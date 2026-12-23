@@ -204,3 +204,41 @@ fn a_changed_source_blocks_only_the_cut_that_uses_it() {
     assert!(app.status.contains("Relink"), "{}", app.status);
     in1_shutdown(&mut app);
 }
+
+#[test]
+fn escape_leaves_a_text_field_before_closing_the_loop() {
+    let mut retire = crate::studio::tests::Retire::default();
+    let (mut app, engine) = in1_harness(cuts());
+    retire.arm(&engine);
+    app.toggle_edit_loop();
+    let ctx = egui::Context::default();
+    let paint = |app: &mut KinewrightApp, focus: bool| {
+        let mut input = egui::RawInput::default();
+        if !focus {
+            for pressed in [true, false] {
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        let _ = ctx.run_ui(input, |ui| {
+            let field = ui.text_edit_singleline(&mut String::new());
+            if focus {
+                field.request_focus();
+            }
+            app.finish_edit_loop_frame(ui.ctx());
+        });
+    };
+    paint(&mut app, true);
+    assert!(ctx.egui_wants_keyboard_input());
+    paint(&mut app, false);
+    assert!(!ctx.egui_wants_keyboard_input());
+    assert!(app.edit_loop.is_some());
+    paint(&mut app, false);
+    assert!(app.edit_loop.is_none());
+    in1_shutdown(&mut app);
+}

@@ -4593,12 +4593,6 @@ impl eframe::App for KinewrightApp {
             self.app_top_bar(ui);
             self.panel_layout(ui);
         }
-        if self.edit_loop.is_some()
-            && !ui.ctx().egui_wants_keyboard_input()
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.edit_loop = None;
-        }
         self.comparison_cache.finish_frame();
         self.show_export_dialog(ui.ctx());
         self.show_record_dialog(ui.ctx());
@@ -4621,6 +4615,7 @@ impl eframe::App for KinewrightApp {
         self.show_ja1(ui.ctx());
         self.show_motion_plan_dialog(ui.ctx());
         self.show_solo_dialog(ui.ctx());
+        self.finish_edit_loop_frame(ui.ctx());
         if let Some(code) = self.screenshot_exit_code(ui.ctx()) {
             std::process::exit(code);
         }
