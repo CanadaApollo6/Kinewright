@@ -1364,7 +1364,7 @@ impl KinewrightMcp {
         let isolated = Arc::new(tracking_isolation(
             request.document,
             request.clip_id,
-            request.excluded_effect,
+            Some(request.excluded_effect),
         ));
         let project_frame = |local: TimeCode| {
             request
@@ -2479,7 +2479,7 @@ pub(super) fn clamp_tracking_center(
 pub(super) fn tracking_isolation(
     document: &Document,
     clip: ClipId,
-    excluded: EffectId,
+    excluded: Option<EffectId>,
 ) -> Document {
     let mut isolated = document.clone();
     for candidate in isolated
@@ -2488,7 +2488,9 @@ pub(super) fn tracking_isolation(
         .flat_map(|track| &mut track.clips)
     {
         if candidate.id == clip {
-            candidate.effects.retain(|effect| effect.id != excluded);
+            candidate
+                .effects
+                .retain(|effect| Some(effect.id) != excluded);
         } else {
             candidate.enabled = false;
             candidate.enabled_curve = None;
@@ -2504,44 +2506,60 @@ pub(super) fn track_region(
     half_size: [u32; 2],
     search_radius_percent: u8,
 ) -> TrackingMatch {
-    let radius = [
-        previous
-            .width
-            .saturating_mul(u32::from(search_radius_percent))
+    track_template(
+        previous,
+        current,
+        previous_center,
+        previous_center,
+        half_size,
+        Search::Adjacent(search_radius_percent),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Search {
+    Adjacent(u8),
+    Graphic,
+    Correction,
+}
+
+pub(super) fn track_template(
+    previous: &kinewright_core::RgbaImage,
+    current: &kinewright_core::RgbaImage,
+    template_center: [u32; 2],
+    previous_center: [u32; 2],
+    half_size: [u32; 2],
+    search: Search,
+) -> TrackingMatch {
+    let (search_radius_percent, refinement_samples) = match search {
+        Search::Adjacent(percent) => (percent, 24),
+        Search::Graphic => (10, 80),
+        Search::Correction => (1, 80),
+    };
+    let radius = [previous.width, previous.height].map(|size| {
+        size.saturating_mul(u32::from(search_radius_percent))
             .div_ceil(100)
-            .max(1),
-        previous
-            .height
-            .saturating_mul(u32::from(search_radius_percent))
-            .div_ceil(100)
-            .max(1),
-    ];
-    let minimum = [
-        previous_center[0]
-            .saturating_sub(radius[0])
-            .max(half_size[0]),
-        previous_center[1]
-            .saturating_sub(radius[1])
-            .max(half_size[1]),
-    ];
-    let maximum = [
-        previous_center[0]
-            .saturating_add(radius[0])
-            .min(current.width.saturating_sub(half_size[0]).saturating_sub(1)),
-        previous_center[1].saturating_add(radius[1]).min(
-            current
-                .height
-                .saturating_sub(half_size[1])
+            .max(1)
+    });
+    let extent = [current.width, current.height];
+    let minimum = [0, 1].map(|axis| {
+        previous_center[axis]
+            .saturating_sub(radius[axis])
+            .max(half_size[axis])
+    });
+    let maximum = [0, 1].map(|axis| {
+        previous_center[axis].saturating_add(radius[axis]).min(
+            extent[axis]
+                .saturating_sub(half_size[axis])
                 .saturating_sub(1),
-        ),
-    ];
-    let coarse_step = radius[0].max(radius[1]).div_ceil(8).max(1);
-    let sample_step = half_size[0]
+        )
+    });
+    let mut refinement_radius = radius[0].max(radius[1]);
+    let diameter = half_size[0]
         .saturating_mul(2)
         .saturating_add(1)
-        .max(half_size[1].saturating_mul(2).saturating_add(1))
-        .div_ceil(24)
-        .max(1);
+        .max(half_size[1].saturating_mul(2).saturating_add(1));
+    let sample_step = diameter.div_ceil(24);
     let mut best = (
         u64::MAX,
         u32::MAX,
@@ -2549,38 +2567,53 @@ pub(super) fn track_region(
         previous_center[0],
         1_u64,
     );
-    for y in candidate_axis(minimum[1], maximum[1], coarse_step) {
-        for x in candidate_axis(minimum[0], maximum[0], coarse_step) {
-            best = best.min(tracking_candidate(
-                previous,
-                current,
-                previous_center,
-                [x, y],
-                half_size,
-                sample_step,
-            ));
+    if !matches!(search, Search::Correction) {
+        refinement_radius = refinement_radius.div_ceil(8);
+        for y in candidate_axis(minimum[1], maximum[1], refinement_radius) {
+            for x in candidate_axis(minimum[0], maximum[0], refinement_radius) {
+                best = best.min(tracking_candidate(
+                    previous,
+                    current,
+                    template_center,
+                    previous_center,
+                    [x, y],
+                    half_size,
+                    sample_step,
+                ));
+            }
         }
     }
     let coarse_center = [best.3, best.2];
-    let refine_minimum = [
-        coarse_center[0].saturating_sub(coarse_step).max(minimum[0]),
-        coarse_center[1].saturating_sub(coarse_step).max(minimum[1]),
-    ];
-    let refine_maximum = [
-        coarse_center[0].saturating_add(coarse_step).min(maximum[0]),
-        coarse_center[1].saturating_add(coarse_step).min(maximum[1]),
-    ];
-    for y in refine_minimum[1]..=refine_maximum[1] {
-        for x in refine_minimum[0]..=refine_maximum[0] {
-            best = best.min(tracking_candidate(
-                previous,
-                current,
-                previous_center,
-                [x, y],
-                half_size,
-                sample_step,
-            ));
+    let sample_step = diameter.div_ceil(refinement_samples);
+    best.0 = u64::MAX;
+    let mut refine = |center: [u32; 2]| {
+        let range = |axis: usize| {
+            center[axis]
+                .saturating_sub(refinement_radius)
+                .max(minimum[axis])
+                ..=center[axis]
+                    .saturating_add(refinement_radius)
+                    .min(maximum[axis])
+        };
+        for y in range(1) {
+            for x in range(0) {
+                best = best.min(tracking_candidate(
+                    previous,
+                    current,
+                    template_center,
+                    previous_center,
+                    [x, y],
+                    half_size,
+                    sample_step,
+                ));
+            }
         }
+    };
+    refine(coarse_center);
+    if matches!(search, Search::Graphic)
+        && (0..2).any(|i| coarse_center[i].abs_diff(previous_center[i]) > refinement_radius)
+    {
+        refine(previous_center);
     }
     let maximum_sad = best.4.saturating_mul(3 * u64::from(u8::MAX)).max(1);
     let error_basis_points = best.0.saturating_mul(10_000) / maximum_sad;
@@ -2593,9 +2626,10 @@ pub(super) fn track_region(
     }
 }
 
-pub(super) fn tracking_candidate(
+fn tracking_candidate(
     previous: &kinewright_core::RgbaImage,
     current: &kinewright_core::RgbaImage,
+    template_center: [u32; 2],
     previous_center: [u32; 2],
     candidate_center: [u32; 2],
     half_size: [u32; 2],
@@ -2604,7 +2638,7 @@ pub(super) fn tracking_candidate(
     let (score, samples) = region_sad(
         previous,
         current,
-        previous_center,
+        template_center,
         candidate_center,
         half_size,
         sample_step,

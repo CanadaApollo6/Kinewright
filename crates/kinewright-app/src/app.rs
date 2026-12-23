@@ -2837,6 +2837,7 @@ impl KinewrightApp {
         };
         let revision = self.projects[project].revision;
         let document = std::sync::Arc::clone(self.projects[project].view());
+        let analysis = self.projects[project].analysis();
         // The plan is for a clip on one timeline; stepping to another, or the
         // clip going away, ends it.
         if document.timeline_id() != dialog.timeline {
@@ -2848,7 +2849,7 @@ impl KinewrightApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
-                action = dialog.show(ui, &document, revision, &self.data_dir);
+                action = dialog.show(ui, &document, revision, &self.data_dir, &analysis);
             });
         match action {
             motion_dialog::Action::Stay => self.motion_plan_dialog = Some(dialog),
@@ -2857,12 +2858,7 @@ impl KinewrightApp {
                 self.status = format!("Saved motion preset “{name}”.");
             }
             motion_dialog::Action::Apply => {
-                if let Some(CachedMotionPlan {
-                    revision: planned_revision,
-                    preview: Ok(operations),
-                    ..
-                }) = dialog.cached
-                {
+                if let Some((planned_revision, operations)) = dialog.take_apply(revision) {
                     self.submit_motion(project, dialog.clip, planned_revision, operations);
                 }
             }

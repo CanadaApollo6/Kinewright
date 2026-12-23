@@ -146,6 +146,72 @@ short move or return to the full clip.
 Projects with custom Bézier keys need a version of Kinewright that can
 read those keys. The five earlier interpolation modes still work.
 
+### Track a graphic
+
+Place a title, image, or composite shot above the footage. On the first frame
+of the graphic, position it where you want it relative to the subject. For a
+callout above a runner, put the text above their head. The source clip must
+stay enabled for the full graphic on the same timeline. Put adjustments
+that change framing above both layers so they move together.
+
+1. Select the graphic and open **Inspector → Motion → Plan move… → Track**.
+   Choose the footage under **Follow in**. The preview isolates that layer.
+2. Drag a box around a distinctive feature, or click and adjust the box size.
+   Let the feature fill most of the box, with a clear edge and a little
+   background. If the box mostly covers the background, the tracker can
+   follow it after the subject disappears. Fine stripes and repeating
+   patterns can also pull the box onto the wrong feature.
+   Choose **Track subject** and watch the sample count as it runs.
+3. Scrub **Project frame** or choose **Next held frame**. Yellow marks samples where
+   the graphic holds its last trusted position. To correct drift, centre
+   the box on the **same feature** and choose **Track again**. Your click
+   sets the new centre. If the subject disappeared, click it on the first
+   frame where it returns. Only when the previous sample was held does
+   the tracker refine your click by looking for a close match within
+   roughly 1% of the frame. If it snaps to the wrong spot, keep that
+   correction and add another on the next frame.
+   Switching from a runner's chest to their face
+   will shift the callout. Use **×** to remove a correction.
+4. Choose **Apply**. Open the graph for `x_basis_points` or `y_basis_points`
+   to refine the move. A single undo restores the previous animation.
+
+The tracker matches the original patch until a correction supplies a new
+one. It searches within 10% of the picture width and height around the last
+trusted centre. It estimates positions between pixels on a 384-pixel-wide
+preview. Check slow moves at delivery size, where small errors become more
+visible. It measures translation only.
+Existing coarse position, scale and rotation still contribute to the move.
+Replacing fine position keys also replaces their automatic timing.
+
+The project saves the keys. If the underlying shot changes, run tracking
+again. The box, corrections and analysis last until you leave the Track tab.
+For long shots, increase the frame step. A track can contain 120 samples
+including the first and last frames and up to 16 manual corrections.
+
+#### Track a graphic as an agent
+
+Invoke `track_graphic` at the current revision. For example, clip 2 starts
+at project frame 0 above clip 1. Its subject starts 32% across and 48% down
+the picture, disappears, and returns at project frame 46.
+
+```json
+{
+  "expected_revision": 12,
+  "source_clip": 1,
+  "graphic_clip": 2,
+  "center": [3200, 4800],
+  "box_size": [1500, 1500],
+  "step_frames": 1,
+  "corrections": [{"frame": 46, "center": [6500, 5000]}]
+}
+```
+
+Use output coordinates in basis points. The box dimensions are full width
+and height. Omit `corrections` on a first pass. Check `held_frames` and
+review motion across the gap with `get_review_range`, `compare_motion` and
+the returned `prepared_edit_plan.plan_id`. Commit the reviewed plan at the
+same revision. Use `replace: true` only to replace existing fine X/Y keys.
+
 ### Reuse animation
 
 Open **Plan move…** on the clip with the finished animation. Select

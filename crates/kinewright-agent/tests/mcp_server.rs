@@ -2727,12 +2727,11 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
         kinewright_agent::compact_tool_names()
     );
 
-    // The internal registry has 165 tools, including 92 inspector names.
     let registry = kinewright_agent::capability_tool_names().unwrap();
     let operations = kinewright_agent::operation_tools().unwrap();
     assert_eq!(
         registry.len(),
-        165,
+        166,
         "AU1 adds set_track_mix and get_audio_levels; AU2 Part A adds no tool; \
          AU2 Part B adds set_audio_master, set_pan_law and get_audio_spectrum; \
          AU3 Part A adds get_audio_qc; AU3 Part B adds none; \
@@ -2748,7 +2747,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
          MO1 Part C adds plan_motion; \
          MO2 Part A generates set_clip_blend_mode, add_adjustment_clip, add_solid_clip and set_solid_color; \
          MO2 Part B adds preview_solo; IX1 adds two inspectors; \
-         MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range"
+         MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range and track_graphic"
     );
     assert_eq!(
         operations.len(),
@@ -2784,7 +2783,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
     }
     assert_eq!(
         registry.len() - operations.len(),
-        94,
+        95,
         "AU1 adds get_audio_levels; AU2 Part B adds get_audio_spectrum; \
          AU3 Part A adds get_audio_qc; AU3 Part B adds no inspector; \
          AU4 Part A adds no inspector; AU4 Part B adds the two planners; \
@@ -2878,7 +2877,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (165, 2_134_945, 1_972_216, 135_664),
+        (166, 2_138_057, 1_974_772, 136_060),
         "registry={registry_metrics:?}"
     );
 
@@ -10805,16 +10804,16 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
     let operations = kinewright_agent::operation_tools().unwrap();
     assert_eq!(
         registry.len(),
-        165,
+        166,
         "IN1 adds two capabilities, IN2 Part A adds propose_fix, MO1 A4a/b/c add six mutators, MO1 Part C adds plan_motion, MO2 Part A adds four mutators, MO2 Part B adds preview_solo; IX1 adds two inspectors; \
-         MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range"
+         MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range and track_graphic"
     );
     assert_eq!(
         operations.len(),
         71,
         "MO2 Part A adds four Operation variants and MO3 seven"
     );
-    assert_eq!(registry.len() - operations.len(), 94);
+    assert_eq!(registry.len() - operations.len(), 95);
     // MO2 R25/R30 (review 1 S1): the registry byte trio beside the counts.
     let registry_metrics = kinewright_agent::capability_tool_metrics().unwrap();
     assert_eq!(
@@ -10824,7 +10823,7 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (165, 2_134_945, 1_972_216, 135_664),
+        (166, 2_138_057, 1_974_772, 136_060),
         "registry={registry_metrics:?}"
     );
     let state = registry
@@ -12879,3 +12878,6 @@ async fn mo3_an_agent_makes_edits_nests_renders_and_undoes_composite_shots() {
 
 #[path = "mcp_server/review_range.rs"]
 mod review_range;
+
+#[path = "mcp_server/tracked_graphics.rs"]
+mod tracked_graphics;
