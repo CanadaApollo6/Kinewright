@@ -156,37 +156,78 @@ that change framing above both layers so they move together.
 
 1. Select the graphic and open **Inspector → Motion → Plan move… → Track**.
    Choose the footage under **Follow in**. The preview isolates that layer.
-2. Drag a box around a distinctive feature, or click and adjust the box size.
-   Let the feature fill most of the box, with a clear edge and a little
-   background. If the box mostly covers the background, the tracker can
-   follow it after the subject disappears. Fine stripes and repeating
-   patterns can also pull the box onto the wrong feature.
+2. Keep position alone for a label that stays upright at a fixed size.
+   Select **Scale** to match changes in size or **Rotation** to follow a
+   turn. Select both to attach a logo to a sign. The graphic keeps its
+   first-frame placement. Its offset from the subject scales and turns
+   with the options you select.
+3. Drag a box around a distinctive feature, or click and adjust the box size.
+   For position alone, let the feature fill most of the box with a clear
+   edge. For scale or rotation, keep the box inside the moving subject.
+   Pick an asymmetric detail such as a printed letter. A plain circle
+   gives no clue which way it turned. A detailed background can hold the
+   box in place as the subject turns. Fine stripes and repeating patterns
+   can also pull it onto the wrong feature.
    Choose **Track subject** and watch the sample count as it runs.
-3. Scrub **Project frame** or choose **Next held frame**. Yellow marks samples where
-   the graphic holds its last trusted position. To correct drift, centre
+4. Scrub **Project frame** or choose **Next held frame**. Yellow marks samples where
+   the selected channels hold their last trusted values. To correct drift, centre
    the box on the **same feature** and choose **Track again**. Your click
    sets the new centre. If the subject disappeared, click it on the first
-   frame where it returns. Only when the previous sample was held does
-   the tracker refine your click by looking for a close match within
-   roughly 1% of the frame. If it snaps to the wrong spot, keep that
-   correction and add another on the next frame.
+   frame where it returns. Only after a held sample can the centre snap
+   to a nearby match. Position tracking looks within roughly 1% of the
+   picture on each axis. With **Scale** or **Rotation** on, the centre
+   can snap up to six preview pixels on either axis. If it snaps to the
+   wrong spot, keep that correction and add another on the next frame.
+   You can mark several corrections using **Next held frame**. The previous
+   path stays visible while you edit corrections, **Frame step** or
+   **Replace**. Track again or restore those settings to enable **Apply**.
    Switching from a runner's chest to their face
    will shift the callout. Use **×** to remove a correction.
-4. Choose **Apply**. Open the graph for `x_basis_points` or `y_basis_points`
-   to refine the move. A single undo restores the previous animation.
+5. Scrub to check the box. When **Rotation** is on, the arrow shows how
+   far the feature has turned. Choose **Apply**.
+   One undo restores the previous animation. To refine the move, open
+   the graph for `x_basis_points`, `y_basis_points`, `scale_fine_hundredths`
+   or `rotation_centidegrees`.
 
 The tracker matches the original patch until a correction supplies a new
 one. It searches within 10% of the picture width and height around the last
 trusted centre. It estimates positions between pixels on a 384-pixel-wide
 preview. Check slow moves at delivery size, where small errors become more
-visible. It measures translation only.
-Existing coarse position, scale and rotation still contribute to the move.
-Replacing fine position keys also replaces their automatic timing.
+visible.
+
+Scale and rotation need a fixed transform anchor and a starting box at
+least one preview pixel wide and tall. Start with **Frame step**
+at **1f** for graphics up to 120 frames long. For longer graphics, split
+the graphic into shorter clips or increase the step. Kinewright adds extra
+position keys between samples when a straight line would cut across a turn.
+
+Between samples the tracker searches up to 20° in either direction and
+roughly 75% to 133% of the last size. It assumes uniform scale and rotation
+in the plane of the picture. Perspective changes can cause drift.
+
+When you correct a tracked frame, Kinewright estimates size and angle
+near your click while keeping the centre exactly where you placed it.
+After a held sample it searches all angles and sizes between half and
+twice the last trusted size. A turn of more than 180° during a gap can
+look like a shorter turn in the opposite direction.
+
+If the feature no longer matches or the best match falls outside the
+six-pixel limit, the tracker keeps the last trusted size and angle and
+starts following the patch at your click. Even a high match score can
+fall outside that limit. Check flagged frames under **Inspect samples**.
+Centre the box on the same feature or shrink it to exclude the background.
+Choose **Track again** and check the rest of the shot before applying.
+An incorrect size or angle can persist beyond the flagged frame.
+
+Existing coarse transforms and unselected channels still contribute to
+the result. Replacing a curve also replaces its automatic timing. If a key
+would exceed a transform limit, the whole plan stops at that frame. For
+example, the rotation curve must stay between −360° and +360°. Shorten
+the graphic or change its starting angle and track again.
 
 The project saves the keys. If the underlying shot changes, run tracking
 again. The box, corrections and analysis last until you leave the Track tab.
-For long shots, increase the frame step. A track can contain 120 samples
-including the first and last frames and up to 16 manual corrections.
+The 120 samples include the first and last frames and up to 16 corrections.
 
 #### Track a graphic as an agent
 
@@ -201,16 +242,26 @@ the picture, disappears, and returns at project frame 46.
   "graphic_clip": 2,
   "center": [3200, 4800],
   "box_size": [1500, 1500],
+  "motion": "position_scale_rotation",
   "step_frames": 1,
   "corrections": [{"frame": 46, "center": [6500, 5000]}]
 }
 ```
 
 Use output coordinates in basis points. The box dimensions are full width
-and height. Omit `corrections` on a first pass. Check `held_frames` and
-review motion across the gap with `get_review_range`, `compare_motion` and
-the returned `prepared_edit_plan.plan_id`. Commit the reviewed plan at the
-same revision. Use `replace: true` only to replace existing fine X/Y keys.
+and height. Omit `motion` for `position` or choose `position_scale`,
+`position_rotation` or `position_scale_rotation`. Each sample reports
+`scale_basis_points` relative to the first frame (10000 is unchanged) and
+`rotation_centidegrees` (9000 is 90° clockwise). Unselected channels
+report 10000 and 0 respectively.
+
+Omit `corrections` on a first pass. Check `held_frames`. After corrections,
+check `carried_pose_frames` for clicks that kept the previous size and angle.
+Those samples have `pose_carried: true`. Review motion across the gap with
+`get_review_range`, `compare_motion` and the returned
+`prepared_edit_plan.plan_id`. Commit the reviewed plan at the same revision.
+Set `replace` to `true` only if you intend to replace the fine X/Y curves and
+any selected fine scale and rotation curves.
 
 ### Reuse animation
 

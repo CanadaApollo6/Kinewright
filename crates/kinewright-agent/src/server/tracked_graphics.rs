@@ -22,11 +22,16 @@ use super::{
 };
 use crate::motion::{motion_clip, new_motion_effect, resolve_motion_target};
 
-const POSITION: [&str; 2] = ["x_basis_points", "y_basis_points"];
+mod similarity;
+
+const X: &str = "x_basis_points";
+const Y: &str = "y_basis_points";
+const SCALE: &str = "scale_fine_hundredths";
+const ROTATION: &str = "rotation_centidegrees";
 const PROXY_WIDTH: u32 = 384;
 const MIN_CONTRAST: u16 = 4;
 
-/// Centre on the same feature at an absolute project frame after the first. Only after a held sample can a close match within 1% of the frame refine the click.
+/// Centre on the same feature at an absolute project frame after the first. Only after a held sample can the centre snap to a match within 1% of the frame for position alone or six preview pixels for scale or rotation.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Correction {
@@ -34,7 +39,39 @@ pub struct Correction {
     pub center: [u16; 2],
 }
 
-/// Track translation over the full span of a graphic on a video track.
+/// Choose the editable transform channels to drive from the subject.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackMotion {
+    #[default]
+    Position,
+    PositionScale,
+    PositionRotation,
+    PositionScaleRotation,
+}
+
+impl TrackMotion {
+    #[must_use]
+    pub fn scale(self) -> bool {
+        matches!(self, Self::PositionScale | Self::PositionScaleRotation)
+    }
+
+    #[must_use]
+    pub fn rotation(self) -> bool {
+        matches!(self, Self::PositionRotation | Self::PositionScaleRotation)
+    }
+
+    fn channels(self) -> &'static [&'static str] {
+        match self {
+            Self::Position => &[X, Y],
+            Self::PositionScale => &[X, Y, SCALE],
+            Self::PositionRotation => &[X, Y, ROTATION],
+            Self::PositionScaleRotation => &[X, Y, SCALE, ROTATION],
+        }
+    }
+}
+
+/// Track a subject over the full span of a graphic on a video track.
 /// All points are [x, y] in output-frame basis points, from the top left.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -52,19 +89,57 @@ pub struct TrackGraphicArgs {
     /// Up to 16 corrections in strictly increasing project frame order.
     #[serde(default)]
     pub corrections: Vec<Correction>,
-    /// Permit replacing existing `x_basis_points` and `y_basis_points` animation.
+    /// Defaults to position. For scale or rotation, box a distinctive asymmetric feature with detail across both axes.
+    #[serde(default)]
+    pub motion: TrackMotion,
+    /// Permit replacing the selected fine position, fine scale and rotation curves.
     #[serde(default)]
     pub replace: bool,
 }
 
-/// Project-frame subject position. A held sample repeats the last trusted position.
+/// Subject motion at a project frame. Held samples repeat all last trusted values.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Sample {
     pub frame: TimeCode,
     pub center: [u16; 2],
+    /// Uniform scale relative to the starting box. 10000 means unchanged.
+    pub scale_basis_points: u32,
+    /// Clockwise angle relative to the starting box, in hundredths of a degree.
+    pub rotation_centidegrees: i32,
     /// RGB template similarity out of 10000, before the contrast check.
     pub confidence: u16,
     pub held: bool,
+    /// A correction set the centre but its unmatched scale and angle came from the last trusted sample.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pose_carried: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubjectPose {
+    pub center: [u16; 2],
+    pub scale_basis_points: u32,
+    pub rotation_centidegrees: i32,
+}
+
+impl SubjectPose {
+    #[must_use]
+    pub fn initial(center: [u16; 2]) -> Self {
+        Self {
+            center,
+            scale_basis_points: 10_000,
+            rotation_centidegrees: 0,
+        }
+    }
+}
+
+impl From<&Sample> for SubjectPose {
+    fn from(sample: &Sample) -> Self {
+        Self {
+            center: sample.center,
+            scale_basis_points: sample.scale_basis_points,
+            rotation_centidegrees: sample.rotation_centidegrees,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -478,7 +553,11 @@ fn track(
         render(&isolated, analysis, frame).map(smooth_for_matching)
     };
     let first = frames[0];
-    let mut template = Template::new(image_at(first)?, first, args.center, args.box_size, None)?;
+    let initial = image_at(first)?;
+    if args.motion != TrackMotion::Position {
+        return similarity::track(&initial, args, frames, progress, image_at);
+    }
+    let mut template = Template::new(initial, first, args.center, args.box_size, None)?;
     for correction in &args.corrections {
         Template::box_center(
             &template.image,
@@ -492,7 +571,10 @@ fn track(
     let mut samples = vec![Sample {
         frame: first,
         center: template.center(center, fraction),
+        scale_basis_points: 10_000,
+        rotation_centidegrees: 0,
         confidence: 10_000,
+        pose_carried: false,
         held: false,
     }];
     progress.completed.store(1, Ordering::Relaxed);
@@ -533,7 +615,10 @@ fn track(
         samples.push(Sample {
             frame,
             center: template.center(center, fraction),
+            scale_basis_points: 10_000,
+            rotation_centidegrees: 0,
             confidence,
+            pose_carried: false,
             held,
         });
         progress.completed.store(samples.len(), Ordering::Relaxed);
@@ -542,10 +627,10 @@ fn track(
 }
 
 impl Sample {
-    fn key(&self, axis: usize) -> Keyframe {
+    fn key(&self, value: i64) -> Keyframe {
         Keyframe {
             at: self.frame,
-            value: i64::from(self.center[axis]),
+            value,
             interpolation: if self.held {
                 KeyframeInterpolation::Hold
             } else {
@@ -558,56 +643,221 @@ impl Sample {
 }
 
 impl GraphicPlan {
-    /// Subject centre at a project frame, using the interpolation of the proposed keys.
-    #[must_use]
-    pub fn center_at(&self, frame: TimeCode) -> Option<[u16; 2]> {
+    fn at(&self, frame: TimeCode, value: impl Fn(&Sample) -> i64) -> Option<i64> {
         let index = self.samples.partition_point(|sample| sample.frame < frame);
         let next = self.samples.get(index)?;
         if next.frame == frame {
-            return Some(next.center);
+            return Some(value(next));
         }
         let previous = self.samples.get(index.checked_sub(1)?)?;
-        let coordinate = |axis| {
-            let pair = [previous.key(axis), next.key(axis)];
-            u16::try_from(kinewright_core::value_at_keys(&pair, frame.0)?).ok()
-        };
+        let pair = [previous.key(value(previous)), next.key(value(next))];
+        kinewright_core::value_at_keys(&pair, frame.0)
+    }
+
+    /// Subject centre at a project frame, using the interpolation of the proposed keys.
+    #[must_use]
+    pub fn center_at(&self, frame: TimeCode) -> Option<[u16; 2]> {
+        let coordinate = |i: usize| u16::try_from(self.at(frame, |s| i64::from(s.center[i]))?).ok();
         Some([coordinate(0)?, coordinate(1)?])
+    }
+
+    #[must_use]
+    pub fn pose_at(&self, frame: TimeCode) -> Option<SubjectPose> {
+        Some(SubjectPose {
+            center: self.center_at(frame)?,
+            scale_basis_points: u32::try_from(self.at(frame, |s| i64::from(s.scale_basis_points))?)
+                .ok()?,
+            rotation_centidegrees: i32::try_from(
+                self.at(frame, |s| i64::from(s.rotation_centidegrees))?,
+            )
+            .ok()?,
+        })
     }
 }
 
-fn position_curve(
-    samples: &[Sample],
-    axis: usize,
-    placement: i64,
-) -> Result<AutomationCurve, String> {
-    let start = &samples[0];
-    let mut keyframes = Vec::with_capacity(samples.len());
-    for sample in samples {
-        let value = placement + i64::from(sample.center[axis]) - i64::from(start.center[axis]);
-        if !(-10_000..=10_000).contains(&value) {
-            return Err(format!(
-                "The move exceeds {} at frame {}. Adjust the graphic's starting position.",
-                POSITION[axis], sample.frame
-            ));
-        }
-        keyframes.push(Keyframe {
-            at: TimeCode(sample.frame.0 - start.frame.0),
-            value,
-            ..sample.key(axis)
-        });
-    }
-    Ok(AutomationCurve {
-        keyframes,
-        motion: None,
+fn anchor_at(graphic: &Clip, at: TimeCode) -> [i64; 2] {
+    let last = graphic
+        .effects
+        .iter()
+        .rev()
+        .find(|e| e.name == "transform" && e.is_enabled_at(at));
+    ["anchor_x_basis_points", "anchor_y_basis_points"].map(|name| {
+        last.and_then(|effect| effect.integer_parameter_at(name, at))
+            .unwrap_or(5000)
     })
 }
 
-/// Prepare a translation relative to the graphic's first-frame placement.
+fn insert_arc_keys(path: &[Keyframe], output: &mut Vec<Keyframe>) {
+    if path.len() <= 2 {
+        return;
+    }
+    let endpoints = [path[0], path[path.len() - 1]];
+    if path[1..path.len() - 1].iter().any(|key| {
+        kinewright_core::value_at_keys(&endpoints, key.at.0)
+            .is_none_or(|linear| linear.abs_diff(key.value) > 1)
+    }) {
+        let mid = path.len() / 2;
+        insert_arc_keys(&path[..=mid], output);
+        output.push(path[mid]);
+        insert_arc_keys(&path[mid..], output);
+    }
+}
+
+struct Placement {
+    fine: [i64; 2],
+    scale: i64,
+    angle: i64,
+    pivot: [i64; 2],
+    resolution: (u32, u32),
+}
+
+impl Placement {
+    fn new(graphic: &Clip, target: kinewright_core::EffectId, resolution: (u32, u32)) -> Self {
+        let mut placement = Self {
+            fine: [0; 2],
+            scale: 10_000,
+            angle: 0,
+            pivot: anchor_at(graphic, TimeCode::ZERO),
+            resolution,
+        };
+        let mut offset = [0; 2];
+        for effect in graphic
+            .effects
+            .iter()
+            .filter(|e| e.name == "transform" && e.is_enabled_at(TimeCode::ZERO))
+        {
+            let read = |name, neutral| {
+                effect
+                    .integer_parameter_at(name, TimeCode::ZERO)
+                    .unwrap_or(neutral)
+            };
+            let fine = [read(X, 0), read(Y, 0)];
+            offset[0] += fine[0] + read("x_percent", 0) * 100;
+            offset[1] += fine[1] + read("y_percent", 0) * 100;
+            if effect.id == target {
+                placement.fine = fine;
+                placement.scale = read(SCALE, 10_000);
+                placement.angle = read(ROTATION, 0);
+            }
+        }
+        placement.pivot = [0, 1].map(|i| placement.pivot[i] + offset[i]);
+        placement
+    }
+
+    fn values(&self, start: &Sample, sample: SubjectPose) -> [i64; 4] {
+        let scale = (self.scale * i64::from(sample.scale_basis_points) + 5000) / 10_000;
+        let angle = self.angle + i64::from(sample.rotation_centidegrees);
+        let mut xy =
+            [0, 1].map(|i| self.fine[i] + i64::from(sample.center[i]) - i64::from(start.center[i]));
+        if sample.scale_basis_points != 10_000 || sample.rotation_centidegrees != 0 {
+            let extent = [self.resolution.0, self.resolution.1].map(f64::from);
+            let offset = [0, 1].map(|i| {
+                let delta = self.pivot[i] - i64::from(start.center[i]);
+                f64::from(i32::try_from(delta).unwrap()) * extent[i]
+            });
+            let ratio = f64::from(sample.scale_basis_points) / 10_000.0;
+            let (sin, cos) = (f64::from(sample.rotation_centidegrees) / 100.0)
+                .to_radians()
+                .sin_cos();
+            let [x, y] = offset;
+            let moved = [cos * x - sin * y, sin * x + cos * y];
+            for i in 0..2 {
+                xy[i] += i64::from(similarity::rounded(
+                    (ratio * moved[i] - offset[i]) / extent[i],
+                ));
+            }
+        }
+        [xy[0], xy[1], scale, angle]
+    }
+
+    fn curves(
+        &self,
+        plan: &GraphicPlan,
+        motion: TrackMotion,
+    ) -> Result<Vec<(&'static str, AutomationCurve)>, String> {
+        let descriptor = effect_descriptor("transform").ok_or("Missing transform descriptor.")?;
+        let samples = &plan.samples;
+        let selected = motion.channels();
+        let mut curves: Vec<_> = selected
+            .iter()
+            .map(|&name| {
+                (
+                    name,
+                    AutomationCurve {
+                        keyframes: Vec::with_capacity(samples.len()),
+                        motion: None,
+                    },
+                )
+            })
+            .collect();
+        let mut arc = Vec::new();
+        for (index, sample) in samples.iter().enumerate() {
+            arc.clear();
+            if motion.rotation() && index > 0 {
+                let previous = &samples[index - 1];
+                if !previous.held && previous.rotation_centidegrees != sample.rotation_centidegrees
+                {
+                    for frame in previous.frame.0 + 1..sample.frame.0 {
+                        let pose = plan
+                            .pose_at(TimeCode(frame))
+                            .ok_or("Could not interpolate subject motion.")?;
+                        arc.push(self.values(&samples[0], pose));
+                    }
+                }
+            }
+            let values = self.values(&samples[0], sample.into());
+            for (name, curve) in &mut curves {
+                let value = match *name {
+                    X => values[0],
+                    Y => values[1],
+                    SCALE => values[2],
+                    ROTATION => values[3],
+                    _ => unreachable!(),
+                };
+                let parameter = descriptor
+                    .parameter(name)
+                    .ok_or("Missing transform parameter.")?;
+                if !(parameter.min..=parameter.max).contains(&value) {
+                    return Err(format!(
+                        "The move exceeds {name} at frame {}. Adjust the graphic's starting transform or track a shorter range.",
+                        sample.frame
+                    ));
+                }
+                let key = Keyframe {
+                    at: TimeCode(sample.frame.0 - samples[0].frame.0),
+                    ..sample.key(value)
+                };
+                if !arc.is_empty() && matches!(*name, X | Y) {
+                    let axis = usize::from(*name == Y);
+                    let mut path = vec![*curve.keyframes.last().unwrap()];
+                    for values in &arc {
+                        let mut next = *path.last().unwrap();
+                        next.at.0 += 1;
+                        next.value = values[axis];
+                        if !(parameter.min..=parameter.max).contains(&next.value) {
+                            return Err(format!(
+                                "The turn exceeds {name} at frame {}. Move the graphic closer to the subject.",
+                                next.at.0 + samples[0].frame.0
+                            ));
+                        }
+                        path.push(next);
+                    }
+                    path.push(key);
+                    insert_arc_keys(&path, &mut curve.keyframes);
+                }
+                curve.keyframes.push(key);
+            }
+        }
+        Ok(curves)
+    }
+}
+
+/// Prepare editable motion around the subject relative to the first-frame placement.
 /// Submit the operations together at the requested revision.
 ///
 /// # Errors
 /// Refuses stale revisions, invalid input, conflicting animation, cancellation,
-/// failed renders and positions outside the transform range.
+/// failed renders and keys outside the transform range.
 pub fn plan(
     document: &Document,
     revision: TimelineRevision,
@@ -633,8 +883,14 @@ pub fn plan(
         graphic.timeline_start,
         frames[frames.len() - 1],
     )?;
-    let target = resolve_motion_target(document, graphic, "transform", &POSITION, args.replace)
-        .map_err(|error| error.to_string())?;
+    let target = resolve_motion_target(
+        document,
+        graphic,
+        "transform",
+        args.motion.channels(),
+        args.replace,
+    )
+    .map_err(|error| error.to_string())?;
     let existing = graphic
         .effects
         .iter()
@@ -642,11 +898,20 @@ pub fn plan(
     if existing.is_some_and(|effect| effect.enabled_curve.is_some()) {
         return Err("Choose a graphic with a continuously enabled transform.".into());
     }
+    if args.motion != TrackMotion::Position {
+        let first = anchor_at(graphic, TimeCode::ZERO);
+        if (1..duration.0).any(|frame| anchor_at(graphic, TimeCode(frame)) != first) {
+            return Err("Scale and rotation tracking need a fixed transform anchor. Make the anchor constant or track position alone.".into());
+        }
+    }
     let samples = track(document, analysis, args, &frames, progress)?;
     progress.check_cancelled()?;
-    let mut operations = Vec::new();
+    let mut result = GraphicPlan {
+        samples,
+        operations: Vec::new(),
+    };
     if target.created {
-        operations.push(Operation::AddEffect {
+        result.operations.push(Operation::AddEffect {
             clip: graphic.id,
             effect: new_motion_effect(
                 effect_descriptor("transform").ok_or("Missing transform descriptor.")?,
@@ -654,23 +919,18 @@ pub fn plan(
             ),
         });
     }
-    for (axis, name) in POSITION.into_iter().enumerate() {
-        let placement = existing
-            .and_then(|effect| effect.integer_parameter_at(name, TimeCode::ZERO))
-            .unwrap_or(0);
-        operations.push(Operation::SetEffectKeyframes {
+    let placement = Placement::new(graphic, target.effect_id, document.resolution);
+    for (name, curve) in placement.curves(&result, args.motion)? {
+        result.operations.push(Operation::SetEffectKeyframes {
             clip: graphic.id,
             effect: target.effect_id,
             name: name.into(),
-            curve: position_curve(&samples, axis, placement)?,
+            curve,
         });
     }
-    apply_batch(&mut document.clone(), &operations).map_err(|error| error.to_string())?;
+    apply_batch(&mut document.clone(), &result.operations).map_err(|error| error.to_string())?;
     progress.check_cancelled()?;
-    Ok(GraphicPlan {
-        samples,
-        operations,
-    })
+    Ok(result)
 }
 
 impl KinewrightMcp {
@@ -704,11 +964,26 @@ impl KinewrightMcp {
             .filter(|sample| sample.held)
             .map(|sample| sample.frame.0)
             .collect();
+        let carried: Vec<_> = result
+            .samples
+            .iter()
+            .filter(|s| s.pose_carried)
+            .map(|s| s.frame.0)
+            .collect();
+        let warning = if carried.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Check corrections at frames {carried:?}. Their size and angle came from the previous match."
+            )
+        };
         let body = serde_json::json!({
             "timeline_revision": revision,
             "graphic_clip": args.graphic_clip,
             "source_clip": args.source_clip,
+            "motion": args.motion,
             "held_frames": held,
+            "carried_pose_frames": carried,
             "samples": result.samples,
             "prepared_edit_plan": {
                 "plan_id": prepared.id,
@@ -718,7 +993,7 @@ impl KinewrightMcp {
         });
         Ok(success_structured(
             format!(
-                "Prepared edit plan {} for clip {}. Held {} of {} samples. Review held frames, correct the track if needed, then commit the reviewed plan.",
+                "Prepared edit plan {} for clip {}. Held {} of {} samples.{warning} Review held frames, correct the track if needed, then commit the reviewed plan.",
                 prepared.id,
                 args.graphic_clip,
                 held.len(),
