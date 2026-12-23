@@ -8631,6 +8631,62 @@ pub(crate) mod in1_tests {
     }
 
     #[test]
+    fn toolbar_fits_saved_path_between_record_and_threads() {
+        let (mut app, _engine) = in1_harness(Document::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        app.status = format!(
+            "Saved /home/editor/{}/Winter Recap.kinewright",
+            "Wide project/".repeat(8)
+        );
+        for (width, shortened) in [(1280.0, true), (1600.0, true), (2400.0, false)] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 720.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| app.app_top_bar(ui));
+            let label = |prefix: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text().starts_with(prefix) => {
+                            Some((
+                                text.galley.text(),
+                                text.galley.rect.translate(text.pos.to_vec2()),
+                            ))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {prefix} at {width}"))
+            };
+            let (path, status) = label("Saved ");
+            let (_, record) = label("Record");
+            let (_, threads) = label("Threads");
+            assert!(
+                record.right() < status.left() && status.right() < threads.left(),
+                "{width}: {record:?} {status:?} {threads:?}"
+            );
+            assert!(path.ends_with("Winter Recap.kinewright"), "{path}");
+            if shortened {
+                assert!(path.contains('…'));
+                let export = label("Export").1.center();
+                crate::ix1_tests::click_text(&ctx, export, egui::PointerButton::Primary, |ui| {
+                    app.app_top_bar(ui);
+                });
+                assert!(app.export_dialog.open);
+                app.export_dialog.open = false;
+            } else {
+                assert_eq!(path, app.status);
+            }
+        }
+        in1_shutdown(&mut app);
+    }
+
+    #[test]
     fn ix1_saved_project_missing_media_status_bounds_the_locator_before_layout() {
         use crate::ix1_tests::{
             assert_locator_layout, hostile_session_locator, prepare_edit, write_edit,
