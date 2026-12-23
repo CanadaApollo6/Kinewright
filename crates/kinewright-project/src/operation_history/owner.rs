@@ -609,12 +609,15 @@ impl OwnerHistory {
     }
     pub fn operations(&self, recorded: bool) -> Result<OwnerOperations, Error> {
         let reservation = self.reservation.capture()?;
-        let _window = reservation.workspace()?;
         let operations = if recorded {
+            let _window = reservation.workspace()?;
             // This reader independently owns the complete evaluation activity.
             self.core.op_log().ok_or(Error::InvalidPolicy)?.to_vec()
         } else {
-            self.core.applied_delta().cloned().collect()
+            let count = self.core.applied_delta().count();
+            let mut operations = Vec::with_capacity(count);
+            operations.extend(self.core.applied_delta().cloned());
+            operations
         };
         Ok(OwnerOperations {
             operations,
