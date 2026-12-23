@@ -128,7 +128,11 @@ jobs:
         with:
           name: tests-${{ inputs.os }}-${{ inputs.tier }}
           path: ci-artifacts
-      - if: ${{ !cancelled() && steps.download-tests.outcome == 'failure' }}
+      - name: Check for the test archive and its checksum
+        id: test-files
+        continue-on-error: true
+        run: test -s ci-artifacts/tests.tar.zst && test -s ci-artifacts/tests.sha256
+      - if: ${{ !cancelled() && (steps.download-tests.outcome == 'failure' || steps.test-files.outcome == 'failure') }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         timeout-minutes: 3
         with:
