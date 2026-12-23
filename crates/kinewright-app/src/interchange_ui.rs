@@ -18,7 +18,7 @@ use kinewright_project::interchange::{
 use crate::{
     display_text::{
         DETAIL_CHARS, ROW_CHARS, copyable_label, display_text, display_text_end,
-        display_text_with_prefix,
+        display_text_with_prefix, fit_label, text_width,
     },
     theme::{self, color, space, type_size},
 };
@@ -478,41 +478,6 @@ fn show_source_path(ui: &mut egui::Ui, path: &Path) {
             ui.label(display_text(&[&full], DETAIL_CHARS));
         });
     }
-}
-
-fn fit_label(
-    ui: &mut egui::Ui,
-    style: &egui::TextStyle,
-    width: f32,
-    text: impl Fn(usize) -> String,
-) -> String {
-    let full = text(ROW_CHARS);
-    if text_width(ui, &full, style) <= width {
-        return full;
-    }
-    let mut result = text(1);
-    let (mut low, mut high) = (2, ROW_CHARS);
-    while low < high {
-        let limit = usize::midpoint(low, high);
-        let candidate = text(limit);
-        if text_width(ui, &candidate, style) <= width {
-            result = candidate;
-            low = limit + 1;
-        } else {
-            high = limit;
-        }
-    }
-    result
-}
-
-fn text_width(ui: &mut egui::Ui, text: &str, style: &egui::TextStyle) -> f32 {
-    let font = style.resolve(ui.style());
-    ui.fonts_mut(|fonts| {
-        fonts
-            .layout_no_wrap(text.into(), font, egui::Color32::PLACEHOLDER)
-            .size()
-            .x
-    })
 }
 
 fn primary_button(text: &str) -> egui::Button<'_> {

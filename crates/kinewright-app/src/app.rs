@@ -4695,18 +4695,33 @@ impl KinewrightApp {
                             self.show_thread_rail = !self.show_thread_rail;
                         }
                         ui.separator();
-                        let text = crate::display_text::display_text(
-                            &[&self.status],
-                            crate::display_text::ROW_CHARS,
-                        );
-                        crate::display_text::copyable_label(
-                            ui,
-                            egui::RichText::new(text).color(color::TEXT_MUTED),
-                            &self.status,
-                        );
+                        self.toolbar_status(ui);
                     });
                 });
             });
+    }
+
+    fn toolbar_status(&self, ui: &mut egui::Ui) {
+        use crate::display_text::{DETAIL_CHARS, copyable_label, display_text, fit_label};
+
+        let width = ui.available_width();
+        if width < ui.spacing().interact_size.x {
+            return;
+        }
+        let text = fit_label(ui, &egui::TextStyle::Body, width, |limit| {
+            display_text(&[&self.status], limit)
+        });
+        let shortened = text != self.status;
+        let response = copyable_label(
+            ui,
+            egui::RichText::new(text).color(color::TEXT_MUTED),
+            &self.status,
+        );
+        if shortened {
+            response.on_hover_ui(|ui| {
+                ui.label(display_text(&[&self.status], DETAIL_CHARS));
+            });
+        }
     }
 
     fn panel_layout(&mut self, ui: &mut egui::Ui) {
@@ -8627,6 +8642,62 @@ pub(crate) mod in1_tests {
         assert!(app.error_log_open, "and the window pops open");
         assert_eq!(app.error_log.count_with_source("Incident"), 1);
         assert_eq!(incident.subject.label(), "Bus 3");
+        in1_shutdown(&mut app);
+    }
+
+    #[test]
+    fn toolbar_fits_saved_path_between_record_and_threads() {
+        let (mut app, _engine) = in1_harness(Document::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        app.status = format!(
+            "Saved /home/editor/{}/Winter Recap.kinewright",
+            "Wide project/".repeat(8)
+        );
+        for (width, shortened) in [(1280.0, true), (1600.0, true), (2400.0, false)] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 720.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| app.app_top_bar(ui));
+            let label = |prefix: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text().starts_with(prefix) => {
+                            Some((
+                                text.galley.text(),
+                                text.galley.rect.translate(text.pos.to_vec2()),
+                            ))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {prefix} at {width}"))
+            };
+            let (path, status) = label("Saved ");
+            let (_, record) = label("Record");
+            let (_, threads) = label("Threads");
+            assert!(
+                record.right() < status.left() && status.right() < threads.left(),
+                "{width}: {record:?} {status:?} {threads:?}"
+            );
+            assert!(path.ends_with("Winter Recap.kinewright"), "{path}");
+            if shortened {
+                assert!(path.contains('…'));
+                let export = label("Export").1.center();
+                crate::ix1_tests::click_text(&ctx, export, egui::PointerButton::Primary, |ui| {
+                    app.app_top_bar(ui);
+                });
+                assert!(app.export_dialog.open);
+                app.export_dialog.open = false;
+            } else {
+                assert_eq!(path, app.status);
+            }
+        }
         in1_shutdown(&mut app);
     }
 

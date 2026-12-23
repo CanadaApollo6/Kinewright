@@ -95,6 +95,41 @@ pub(crate) fn display_text_with_prefix(
     Some(output)
 }
 
+pub(crate) fn fit_label(
+    ui: &mut egui::Ui,
+    style: &egui::TextStyle,
+    width: f32,
+    text: impl Fn(usize) -> String,
+) -> String {
+    let full = text(ROW_CHARS);
+    if text_width(ui, &full, style) <= width {
+        return full;
+    }
+    let mut result = text(1);
+    let (mut low, mut high) = (2, ROW_CHARS);
+    while low < high {
+        let limit = usize::midpoint(low, high);
+        let candidate = text(limit);
+        if text_width(ui, &candidate, style) <= width {
+            result = candidate;
+            low = limit + 1;
+        } else {
+            high = limit;
+        }
+    }
+    result
+}
+
+pub(crate) fn text_width(ui: &mut egui::Ui, text: &str, style: &egui::TextStyle) -> f32 {
+    let font = style.resolve(ui.style());
+    ui.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(text.into(), font, egui::Color32::PLACEHOLDER)
+            .size()
+            .x
+    })
+}
+
 /// Keep the original available to copy from a shortened label's context menu.
 pub(crate) fn copyable_label(
     ui: &mut egui::Ui,
