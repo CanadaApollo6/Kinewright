@@ -1438,6 +1438,10 @@ mod mo1_proofs {
 
     const VMAX: i64 = super::PROVEN_VALUE_BOUND;
 
+    fn unexpected_bezier(_: i64, _: u8, _: u8, _: u8, _: u8) -> i64 {
+        unreachable!("preset interpolation reached the Bézier solver")
+    }
+
     fn preset_interpolation(tag: u8) -> KeyframeInterpolation {
         match tag {
             0 => KeyframeInterpolation::Hold,
@@ -1704,13 +1708,10 @@ mod mo1_proofs {
 
     /// H2 check: every key reads back its own value at its own frame.
     fn check_exact(keys: &[Keyframe]) -> bool {
-        let mut ok = true;
-        let mut index = 0;
-        while index < keys.len() {
-            ok &= super::value_at_keys(keys, keys[index].at.0) == Some(keys[index].value);
-            index += 1;
-        }
-        ok
+        let index: usize = kani::any();
+        kani::assume(index < keys.len());
+        let key = keys[index];
+        super::value_at_keys(keys, key.at.0) == Some(key.value)
     }
 
     /// H3 check: at-or-outside either end clamps to the end key's value.
@@ -1748,6 +1749,7 @@ mod mo1_proofs {
     // H1: between two keys, the value stays within [min, max] of the
     // containing pair, for all five interpolation kinds (all monotone).
     #[kani::proof]
+    #[kani::stub(super::cubic_progress, unexpected_bezier)]
     #[kani::unwind(8)]
     fn mo1_h1_n2() {
         let keys = sym_keys_2();
@@ -1762,6 +1764,7 @@ mod mo1_proofs {
     }
 
     #[kani::proof]
+    #[kani::stub(super::cubic_progress, unexpected_bezier)]
     #[kani::unwind(8)]
     fn mo1_h1_n3() {
         let keys = sym_keys_3();
@@ -1776,6 +1779,7 @@ mod mo1_proofs {
     }
 
     #[kani::proof]
+    #[kani::stub(super::cubic_progress, unexpected_bezier)]
     #[kani::unwind(8)]
     fn mo1_h1_n4() {
         let keys = sym_keys_4();
@@ -1791,6 +1795,7 @@ mod mo1_proofs {
 
     // H2: evaluation at a key's exact frame equals that key's value.
     #[kani::proof]
+    #[kani::stub(super::cubic_progress, unexpected_bezier)]
     #[kani::unwind(8)]
     fn mo1_h2_n2() {
         let keys = sym_keys_2();
@@ -1801,6 +1806,7 @@ mod mo1_proofs {
     }
 
     #[kani::proof]
+    #[kani::stub(super::cubic_progress, unexpected_bezier)]
     #[kani::unwind(8)]
     fn mo1_h2_n3() {
         let keys = sym_keys_3();
@@ -1811,6 +1817,7 @@ mod mo1_proofs {
     }
 
     #[kani::proof]
+    #[kani::stub(super::cubic_progress, unexpected_bezier)]
     #[kani::unwind(8)]
     fn mo1_h2_n4() {
         let keys = sym_keys_4();
@@ -1822,6 +1829,7 @@ mod mo1_proofs {
 
     // H3: evaluation clamps outside the first/last key.
     #[kani::proof]
+    #[kani::stub(super::cubic_progress, unexpected_bezier)]
     #[kani::unwind(8)]
     fn mo1_h3_n2() {
         let keys = sym_keys_2();
@@ -1834,6 +1842,7 @@ mod mo1_proofs {
     }
 
     #[kani::proof]
+    #[kani::stub(super::cubic_progress, unexpected_bezier)]
     #[kani::unwind(8)]
     fn mo1_h3_n3() {
         let keys = sym_keys_3();
@@ -1846,6 +1855,7 @@ mod mo1_proofs {
     }
 
     #[kani::proof]
+    #[kani::stub(super::cubic_progress, unexpected_bezier)]
     #[kani::unwind(8)]
     fn mo1_h3_n4() {
         let keys = sym_keys_4();

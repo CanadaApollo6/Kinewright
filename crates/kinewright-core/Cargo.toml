@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[package.metadata.kani.flags]
+unstable = "stubbing"
+
 [features]
 # AU6 12.1 item 9(b) / R26: `cc7_scenarios` and `au6_scenarios` are scenario
 # *data* for the workflow-evaluation slices, not product code. Without a gate
