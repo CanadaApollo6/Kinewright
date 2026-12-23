@@ -332,6 +332,7 @@ pub const AU6_E_DUCK_KEYFRAMES: [Keyframe; AU6_E_DUCK_KEYFRAME_COUNT] = [
 #[must_use]
 pub fn au6_duck_curve_within(frames: u32) -> AutomationCurve {
     AutomationCurve {
+        motion: None,
         keyframes: AU6_A_DUCK_KEYFRAMES
             .iter()
             .filter(|(at, _)| *at < i64::from(frames))
@@ -352,6 +353,7 @@ pub fn au6_a_duck_curve() -> AutomationCurve {
 #[must_use]
 pub fn au6_e_duck_curve() -> AutomationCurve {
     AutomationCurve {
+        motion: None,
         keyframes: AU6_E_DUCK_KEYFRAMES.to_vec(),
     }
 }

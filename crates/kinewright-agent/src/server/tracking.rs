@@ -163,6 +163,7 @@ impl KinewrightMcp {
             .collect::<Vec<_>>();
 
         let curve_for = |axis: usize| AutomationCurve {
+            motion: None,
             keyframes: observations
                 .iter()
                 .zip(&converted)
@@ -792,6 +793,7 @@ impl KinewrightMcp {
                 .to_owned()
         };
         let curve_for = |axis: usize| AutomationCurve {
+            motion: None,
             keyframes: observations
                 .iter()
                 .enumerate()

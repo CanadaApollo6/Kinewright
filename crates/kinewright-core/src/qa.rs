@@ -1411,6 +1411,7 @@ mod tests {
                     (
                         (*name).to_owned(),
                         crate::AutomationCurve {
+                            motion: None,
                             keyframes: keys
                                 .iter()
                                 .map(|(at, value)| crate::Keyframe {
@@ -1430,6 +1431,7 @@ mod tests {
 
     fn mo1_hold_curve(keys: &[(i64, i64)]) -> crate::AutomationCurve {
         crate::AutomationCurve {
+            motion: None,
             keyframes: keys
                 .iter()
                 .map(|(at, value)| crate::Keyframe {

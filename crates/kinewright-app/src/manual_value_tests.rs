@@ -253,6 +253,7 @@ fn curve(count: i64, value: i64) -> Operation {
         effect: EffectId(1),
         name: "exposure_milli_stops".into(),
         curve: AutomationCurve {
+            motion: None,
             keyframes: (0..count)
                 .map(|at| Keyframe {
                     at: TimeCode(at),

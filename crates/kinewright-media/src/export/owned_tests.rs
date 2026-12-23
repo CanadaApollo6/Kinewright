@@ -1065,6 +1065,7 @@ fn s5_owned_export_reserves_peak_generated_layers_before_rendering() {
         if n >= 5 {
             let value = i64::from(n == 5);
             clip.enabled_curve = Some(AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode::ZERO,

@@ -12,6 +12,7 @@ pub fn heavy() -> Document {
     template.effects[0].keyframes.insert(
         "exposure_milli_stops".into(),
         AutomationCurve {
+            motion: None,
             keyframes: (0..8)
                 .map(|i| Keyframe {
                     at: TimeCode(i * 8),

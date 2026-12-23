@@ -299,6 +299,7 @@ mod tests {
 
     fn enabled(keys: &[(i64, i64)]) -> AutomationCurve {
         AutomationCurve {
+            motion: None,
             keyframes: keys
                 .iter()
                 .map(|&(at, value)| Keyframe {

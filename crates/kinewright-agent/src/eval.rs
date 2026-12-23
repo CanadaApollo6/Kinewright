@@ -10515,6 +10515,7 @@ mod tests {
                 keyframes: BTreeMap::from([(
                     "focus_x_percent".to_owned(),
                     kinewright_core::AutomationCurve {
+                        motion: None,
                         keyframes: vec![kinewright_core::Keyframe {
                             at: TimeCode::ZERO,
                             value: 42,
@@ -10564,6 +10565,7 @@ mod tests {
                 (
                     "focus_x_basis_points".to_owned(),
                     kinewright_core::AutomationCurve {
+                        motion: None,
                         keyframes: vec![
                             kinewright_core::Keyframe {
                                 at: TimeCode::ZERO,
@@ -10585,6 +10587,7 @@ mod tests {
                 (
                     "focus_y_basis_points".to_owned(),
                     kinewright_core::AutomationCurve {
+                        motion: None,
                         keyframes: vec![kinewright_core::Keyframe {
                             at: TimeCode::ZERO,
                             value: 5_000,
@@ -11938,6 +11941,7 @@ mod tests {
     fn reframe_stability_rejects_eased_or_fast_virtual_camera_motion() {
         let mut final_document = document();
         let curve = |end: i64, interpolation| kinewright_core::AutomationCurve {
+            motion: None,
             keyframes: vec![
                 kinewright_core::Keyframe {
                     at: TimeCode::ZERO,
@@ -12762,6 +12766,7 @@ mod tests {
         effect.keyframes.insert(
             parameter.to_owned(),
             kinewright_core::AutomationCurve {
+                motion: None,
                 keyframes: frames
                     .iter()
                     .map(|frame| kinewright_core::Keyframe {

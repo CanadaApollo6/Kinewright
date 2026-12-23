@@ -785,6 +785,7 @@ fn push_in_step_sub_pixel() {
         keyframes: BTreeMap::from([(
             "scale_fine_hundredths".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode(0),
@@ -872,6 +873,7 @@ fn push_in_step_sub_pixel_on_lavapipe() {
     ramp.keyframes.insert(
         "scale_fine_hundredths".to_owned(),
         AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -989,6 +991,7 @@ fn push_in_survives_trim_in_then_out_on_lavapipe() {
     push_in.keyframes.insert(
         "scale_percent".to_owned(),
         AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(10),
@@ -1168,6 +1171,7 @@ fn ken_burns_still_renders() {
         effect.keyframes.insert(
             "scale_percent".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode(0),
@@ -2007,6 +2011,7 @@ fn disabled_clip_is_silent_in_the_mix() {
 /// A linear 100→120 master ramp over local frames 0..=4.
 fn scale_ramp_curve() -> AutomationCurve {
     AutomationCurve {
+        motion: None,
         keyframes: vec![
             Keyframe {
                 at: TimeCode(0),
@@ -2029,6 +2034,7 @@ fn scale_ramp_curve() -> AutomationCurve {
 /// A Hold step through `(at, value)` keys.
 fn hold_step_curve(keys: &[(i64, i64)]) -> AutomationCurve {
     AutomationCurve {
+        motion: None,
         keyframes: keys
             .iter()
             .map(|(at, value)| Keyframe {
@@ -2068,9 +2074,16 @@ fn mo1_export_document(video: &GeneratedMedia, still: &GeneratedMedia) -> Docume
             ("scale_fine_hundredths", baked_fine),
         ],
     );
+    let mut eased = scale_ramp_curve();
+    eased.keyframes[0].interpolation = KeyframeInterpolation::Bezier {
+        x1: 85,
+        y1: 0,
+        x2: 170,
+        y2: 0,
+    };
     ken_burns
         .keyframes
-        .insert("scale_percent".to_owned(), scale_ramp_curve());
+        .insert("scale_percent".to_owned(), eased);
     Document {
         investigator: None,
         imported_from: Vec::new(),
@@ -2155,6 +2168,18 @@ fn export_round_trip_carries_motion() {
     assert_ne!(reference[0], reference[2], "the push-in must move");
     assert_eq!(reference[3], reference[4], "the cut must land on plain");
     assert_ne!(reference[5], reference[9], "the Ken Burns must move");
+
+    let mut static_frame = document.clone();
+    let effect = &mut static_frame.tracks[0].clips[1].effects[0];
+    effect.keyframes.clear();
+    effect
+        .parameters
+        .insert("scale_percent".into(), ParamValue::Integer(103));
+    assert_eq!(
+        reference[7],
+        render_delivery_strip(&static_frame, 7..8)[0],
+        "cubic progress at halfway is one eighth, so 102.5% rounds to 103%"
+    );
 
     let directory = TempDirectory::new("mo1-r29-export");
     let output = directory.path("mo1-round-trip.mp4");

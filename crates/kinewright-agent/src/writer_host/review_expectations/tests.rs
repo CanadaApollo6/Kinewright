@@ -712,6 +712,7 @@ fn output_review_bounds_follow_animated_title_at_export_raster() {
         keyframes: BTreeMap::from([(
             "x_percent".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode::ZERO,
@@ -1067,6 +1068,7 @@ fn output_review_fix1_constant_keys_are_charged_for_every_evaluation() {
     effect.keyframes.insert(
         "x_percent".into(),
         AutomationCurve {
+            motion: None,
             keyframes: (0..10_000).map(|at| hold(at, 0)).collect(),
         },
     );
@@ -1105,6 +1107,7 @@ fn output_review_fix1_enable_scans_and_overlay_evaluation_share_one_limit() {
     asset.duration = TimeCode(400_000);
     let mut video = clip(1, 1, 0, 0, 300_000);
     video.enabled_curve = Some(AutomationCurve {
+        motion: None,
         keyframes: vec![hold(0, 1)],
     });
     let document = doc(

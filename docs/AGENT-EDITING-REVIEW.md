@@ -107,6 +107,125 @@ end of the sequence do not. At a shared edge, select the clip you want
 the loop to follow before you start. Each side fits within the timeline
 and holds up to 120 whole frames. Playback requires an audio output.
 
+## Animate a clip
+
+Select a clip on a video track. Choose **Inspector** above the monitors to keep
+Program visible as you edit. Scroll to **Motion** and choose **Plan move…**.
+The same controls work on footage, stills, titles, solids and composite shots.
+
+1. Choose a behaviour. Fade and slide can enter or exit. Drift moves on two
+   axes. Spin makes one turn. Pulse, bounce and wiggle return to their starting
+   values. Use **Strength** to scale the movement where available. Set a
+   **Seed** to vary a wiggle and repeat it on another clip.
+2. For a cue such as a hand movement, turn on **Set first and last frame**.
+   Both numbers are inclusive and relative to the clip. The first frame is 0.
+   Pulse needs at least 3 frames, bounce 5 and wiggle 7.
+3. Check the affected channels and frames. **Replace** rewrites each affected
+   curve, including keys outside the chosen interval. Leave it off to protect
+   existing work.
+4. Choose **Apply**. The move becomes ordinary keyframes in one undo step.
+   Adjust individual keys in the inspector. A move holds its first and last
+   values outside the interval.
+
+### Shape the curve
+
+Choose **Keyed only** to hide static channels. Choose **Graph** on a keyed
+numeric parameter. The horizontal axis shows the frame within the clip.
+The vertical axis shows the value. Toggle **Fit keys** to zoom in on a
+short move or return to the full clip.
+
+- Drag a diamond to change its time and value. Hold **Shift** to move on
+  one axis. Release to commit the drag in one undo step and update Program.
+- Click between keys to select a segment. Choose an easing preset or
+  **Bézier**, then drag the round handles. **Out** and **In** also accept
+  percentages of elapsed time and of the change in value.
+- Double-click the plot to insert a key at the curve's current value.
+  Use the key's row for exact numbers. To remove a key, click its diamond
+  and press **Delete** while the graph has focus.
+
+Projects with custom Bézier keys need a version of Kinewright that can
+read those keys. The five earlier interpolation modes still work.
+
+### Reuse animation
+
+Open **Plan move…** on the clip with the finished animation. Select
+**Save preset**, enter a name and choose what to copy.
+
+- **Animated channels only** copies the exact key values and leaves other
+  channels alone. A scale curve sets the same scale on both clips. To keep
+  a still's fitted scale, use a preset without scale keys or adjust those
+  keys after applying it.
+- For a complete effect, choose its **Full** option. Replacing the corresponding
+  effect also replaces its static values, keys and enable state.
+
+Set **Entrance** and **Exit** in frames. For example, on a 61-frame clip,
+protect 10 frames at each end. Apply the preset to a 121-frame clip. A key at
+frame 8 stays at 8, a key at 30 moves to 60, and a key at 50 moves to 110.
+If two keys would land on the same frame, Kinewright refuses the move.
+
+On the destination clip, open **Plan move…** and select **My presets**.
+Choose the preset and apply it. Presets stay on this machine across projects.
+The project stores the keys and their timing. Deleting the preset leaves the
+applied move intact.
+
+### Trim a clip with a saved move
+
+Find **Auto-fit** above the channel's keys in the Inspector. It shows the
+protected entrance and exit lengths. Trim the example above to 81 frames.
+The three keys now sit at 8, 40, and 70. Extend the clip to 121 frames to
+put them back at 8, 60, and 110. Each fit uses the saved positions so
+repeated trims do not accumulate rounding errors.
+
+- Adjust a value or a Bézier handle to change the shape. The next trim
+  keeps your edits. Move, add, or remove a key to make the current positions
+  the new timing reference for that channel.
+- Roll a cut, slide a neighbouring clip, or change playback speed. The
+  affected curves fit their new lengths in project frames. Undo restores
+  timing along with the edit.
+- When a mixed-rate slip would change the clip length by one frame, the
+  desktop Slip tool refuses it. An agent can apply the slip when the new
+  length fits the timeline and the animation. The keys fit the new length.
+- If the protected regions overlap or two keys would collide, the edit
+  stops. Choose **Detach** on the affected channel to keep its current
+  keys and return to ordinary trimming. On audio tracks, the Inspector
+  still offers **Detach** for fitted picture channels.
+- Splitting a clip leaves the animation playing continuously across the
+  cut and detaches both pieces. This also applies when an overwrite or
+  breaking apart a trimmed shot splits a clip.
+
+Only channels applied from **My presets** gain timing automatically.
+Existing curves and built-in moves keep their usual timing. Save and apply
+a preset to fit them to future trims. Projects that store automatic timing
+require a version of Kinewright that understands it.
+
+### Plan a move as an agent
+
+Look for `(auto-fit)` in `get_timeline_state`. Use `get_clip_info` to read
+the full JSON curve for each fitted channel, including `enabled`. Single-key
+operations keep automatic fitting. When replacing a whole curve with
+`SetEffectKeyframes`, copy its `motion` field to keep fitting or omit it to
+detach the channel.
+
+Use `plan_motion` with the current revision. The agent's range excludes its
+end frame. This example puts a half-strength pulse on frames 4 through 20.
+
+```json
+{
+  "expected_revision": 12,
+  "clip_id": 7,
+  "preset": "pulse",
+  "range": [4, 21],
+  "strength_percent": 50
+}
+```
+
+Set `wiggle_seed` for a reproducible wiggle. For custom easing, set the
+outgoing key's `interpolation` to
+`{"bezier":{"x1":85,"y1":0,"x2":170,"y2":255}}`.
+Each coordinate runs from 0 to 255. X controls time and Y controls progress
+toward the next value. Prepare the returned operations, review the motion
+with `compare_motion` and commit the accepted version at the same revision.
+
 ## Audition a range
 
 Ask the editor to “play the cut into the reaction, try starting the next

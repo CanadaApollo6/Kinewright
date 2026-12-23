@@ -18,6 +18,19 @@ use super::{
 };
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MotionRequest {
+    #[serde(flatten)]
+    pub plan: MotionPlanArgs,
+    /// Optional clip-local [start, end) frame interval. Keys hold beyond both ends.
+    pub range: Option<[TimeCode; 2]>,
+    /// Amplitude from 1 to 200 percent. Omit for fade, spin or pip.
+    pub strength_percent: Option<u16>,
+    /// Repeatable variation for wiggle only.
+    pub wiggle_seed: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct CapabilitySearchArgs {
     /// One optional case-insensitive query matched against names and one-line summaries.
     #[serde(default)]
@@ -1878,8 +1891,8 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         // the served quad does not move; the registry sextuple does.
         Tool::new(
             "plan_motion",
-            "Propose one revision-gated transform move on a video-track clip — push_in, pull_out, pan_left, pan_right, ken_burns, or static pip — refused by name when the target params already carry curves unless replace is true, and failing closed past a 4 KiB response budget. Animated presets author whole-curve SetEffectKeyframes on the fine triple (scale_fine_hundredths, x/y_basis_points) with two EaseInOut keys at the clip ends, so coarse values stay put and the move is sub-pixel; ken_burns zooms while drifting and is allowed on video. pip writes a static bottom-right quarter frame, clearing those params' curves first when replace rebuilds them. A missing transform effect is added neutral first. Returns exact operations; evidence-only, applies nothing until prepare_edit_plan and commit_edit_plan.",
-            schema_object::<MotionPlanArgs>(),
+            "Propose editable motion on a video clip, refused by name for existing target curves unless replace is true, within a 4 KiB response budget. Use fade_in or fade_out for opacity. Use slide_in, slide_out, drift, spin, pulse, bounce or wiggle for timed transform keys. Optional range gives clip-local frames [start, end). The endpoints hold outside the range. Replacement rewrites the entire affected channel. By default push_in, pull_out, pan_left, pan_right and ken_burns span the clip. Static pip places a quarter-size inset at bottom right. Missing effects are added neutral. Adjust outgoing easing with {bezier:{x1,y1,x2,y2}} using integers from 0 to 255. Review the returned operations before prepare_edit_plan and commit_edit_plan. This proposal applies nothing.",
+            schema_object::<MotionRequest>(),
         )
         .with_annotations(read_only()),
         Tool::new(

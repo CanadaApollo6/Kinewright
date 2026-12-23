@@ -894,6 +894,7 @@ mod tests {
             keyframes: std::collections::BTreeMap::from([(
                 "percent".to_owned(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: vec![
                         Keyframe {
                             at: TimeCode::ZERO,
@@ -1414,6 +1415,7 @@ mod tests {
 
     fn hold_curve(keys: &[(i64, i64)]) -> AutomationCurve {
         AutomationCurve {
+            motion: None,
             keyframes: keys
                 .iter()
                 .map(|(at, value)| Keyframe {

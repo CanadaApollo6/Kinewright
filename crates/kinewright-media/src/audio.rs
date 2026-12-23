@@ -579,7 +579,7 @@ impl ClipAudioShaping {
                 project_fps,
             ),
             transition: transition_audio_ramp(clip, sample_rate, project_fps),
-            curve: clip.audio_gain_curve.clone(),
+            curve: clip.audio_gain_curve.as_deref().cloned(),
             origin: clip.timeline_start,
             gain_tenth_db: i64::from(clip.audio_gain_tenth_db),
             curve_epoch: 0,
@@ -5827,6 +5827,7 @@ mod tests {
         gain.keyframes.insert(
             "gain_tenth_db".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode::ZERO,
@@ -7594,6 +7595,7 @@ mod tests {
         effect.keyframes.insert(
             "bypass".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode::ZERO,
@@ -8452,6 +8454,7 @@ mod tests {
         effect.keyframes.insert(
             "band1_gain_tenth_db".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode::ZERO,
@@ -10992,6 +10995,7 @@ mod tests {
 
     fn au4_curve(points: &[(i64, i64)], interpolation: KeyframeInterpolation) -> AutomationCurve {
         AutomationCurve {
+            motion: None,
             keyframes: points
                 .iter()
                 .map(|(at, value)| Keyframe {
@@ -11008,6 +11012,7 @@ mod tests {
     /// A `Hold` step: `{first: a}` held, then `{second: b}`.
     fn au4_hold_step_curve(first: i64, a: i64, second: i64, b: i64) -> AutomationCurve {
         AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(first),
@@ -11085,7 +11090,10 @@ mod tests {
         );
 
         // A curve whose `value_at` cannot answer falls back to the scalar too.
-        let empty = AutomationCurve { keyframes: vec![] };
+        let empty = AutomationCurve {
+            motion: None,
+            keyframes: vec![],
+        };
         let fallback = automation_step(Some(&empty), 77, TimeCode::ZERO, 0, rate, fps);
         assert_eq!((fallback.v0, fallback.v1), (77, 77));
     }
@@ -11388,10 +11396,10 @@ mod tests {
     /// and a master fader curve.
     fn parity_document_with_automation(voice: &Path, bed: &Path, fps: Rational) -> Document {
         let mut document = parity_document_with_track_mix(voice, bed, fps);
-        document.tracks[2].clips[0].audio_gain_curve = Some(au4_curve(
+        document.tracks[2].clips[0].audio_gain_curve = Some(Box::new(au4_curve(
             &[(0, -240), (5, 0), (9, -180)],
             KeyframeInterpolation::Linear,
-        ));
+        )));
         document.audio_mix.tracks[0].gain_curve = Some(au4_curve(
             &[(0, -120), (12, 60), (29, -300)],
             KeyframeInterpolation::Linear,
@@ -11401,6 +11409,7 @@ mod tests {
             KeyframeInterpolation::EaseInOut,
         ));
         document.audio_mix.buses[0].gain_curve = Some(AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode::ZERO,
@@ -11575,10 +11584,10 @@ mod tests {
         let mut document = document.clone();
         for track in &mut document.tracks {
             for clip in &mut track.clips {
-                clip.audio_gain_curve = Some(au4_curve(
+                clip.audio_gain_curve = Some(Box::new(au4_curve(
                     &[(0, i64::from(clip.audio_gain_tenth_db))],
                     KeyframeInterpolation::Linear,
-                ));
+                )));
             }
         }
         for entry in &mut document.audio_mix.tracks {
@@ -11668,10 +11677,10 @@ mod tests {
         let curve = au4_curve(&[(0, -180), (9, 0)], KeyframeInterpolation::Linear);
         let mut quiet = audio_clip(1, 1, 0..10, 0);
         quiet.audio_gain_tenth_db = -600;
-        quiet.audio_gain_curve = Some(curve.clone());
+        quiet.audio_gain_curve = Some(Box::new(curve.clone()));
         let mut unity = audio_clip(1, 1, 0..10, 0);
         unity.audio_gain_tenth_db = 0;
-        unity.audio_gain_curve = Some(curve);
+        unity.audio_gain_curve = Some(Box::new(curve));
 
         let quiet = ClipAudioShaping::new(&quiet, TimeCode(10), 48_000, fps);
         let unity = ClipAudioShaping::new(&unity, TimeCode(10), 48_000, fps);
@@ -11791,7 +11800,7 @@ mod tests {
             let mut cases: Vec<(&str, Vec<f32>, Document, u64)> = Vec::new();
 
             let mut clip = audio_clip(1, 1, 0..20, 0);
-            clip.audio_gain_curve = Some(step());
+            clip.audio_gain_curve = Some(Box::new(step()));
             let shaping = ClipAudioShaping::new(&clip, TimeCode(20), rate, fps);
             let mut enveloped = flat.clone();
             for (index, frame) in enveloped.chunks_mut(channels).enumerate() {
@@ -12030,10 +12039,10 @@ mod tests {
         let after_gain = mixer.next_chunk().unwrap().unwrap();
 
         let mut enveloped = gained.clone();
-        enveloped.tracks[0].clips[0].audio_gain_curve = Some(au4_curve(
+        enveloped.tracks[0].clips[0].audio_gain_curve = Some(Box::new(au4_curve(
             &[(0, -600), (5, 0)],
             KeyframeInterpolation::Linear,
-        ));
+        )));
         enveloped.validate().unwrap();
         assert!(mixer.update_clip_shaping(enveloped.timeline()));
 
@@ -12610,6 +12619,7 @@ mod tests {
         keyed.keyframes.insert(
             "reduction_tenth_db".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode::ZERO,
@@ -12873,6 +12883,7 @@ mod tests {
         keyed.keyframes.insert(
             "reduction_tenth_db".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode::ZERO,

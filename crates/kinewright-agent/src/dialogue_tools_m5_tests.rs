@@ -55,6 +55,7 @@ fn dq_m5_check_accepts_renderer_proven_clocks_and_enabled_origins() {
         let mut doc = document(source, project, start, end);
         if enabled {
             doc.tracks[0].clips[0].enabled_curve = Some(kinewright_core::AutomationCurve {
+                motion: None,
                 keyframes: [(0, 0), (23, 1)]
                     .into_iter()
                     .map(|(at, value)| kinewright_core::Keyframe {

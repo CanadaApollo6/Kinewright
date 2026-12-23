@@ -357,3 +357,259 @@ fn ripple_moves_and_three_point_splits_stills() {
     );
     doc.validate().unwrap();
 }
+
+fn animated_still() -> Document {
+    use kinewright_core::{
+        AutomationCurve, Effect, EffectId, Keyframe, KeyframeInterpolation, ProtectedFrames,
+    };
+    let mut doc = empty(30);
+    image_asset(&mut doc);
+    still(&mut doc, 0, 61);
+    let mut curve = AutomationCurve {
+        motion: None,
+        keyframes: [(0, 0), (8, 100), (30, 50), (52, 100), (60, 0)]
+            .into_iter()
+            .map(|(frame, value)| Keyframe {
+                at: TimeCode(frame),
+                value,
+                interpolation: KeyframeInterpolation::Linear,
+                tangent_in: 0,
+                tangent_out: 0,
+            })
+            .collect(),
+    };
+    curve
+        .fit_motion(
+            ProtectedFrames {
+                intro: 10,
+                outro: 10,
+            },
+            TimeCode(61),
+            TimeCode(61),
+        )
+        .unwrap();
+    Operation::AddEffect {
+        clip: ClipId(1),
+        effect: Effect {
+            id: EffectId(1),
+            name: "opacity".into(),
+            enabled: true,
+            enabled_curve: None,
+            parameters: std::collections::BTreeMap::new(),
+            keyframes: [("percent".into(), curve)].into(),
+        },
+    }
+    .apply_with_history_oracle(&mut doc)
+    .unwrap();
+    doc
+}
+
+fn opacity(doc: &Document, id: u64) -> &kinewright_core::AutomationCurve {
+    &doc.clip(ClipId(id)).unwrap().effects[0].keyframes["percent"]
+}
+
+fn positions(doc: &Document, id: u64) -> Vec<i64> {
+    opacity(doc, id)
+        .keyframes
+        .iter()
+        .map(|key| key.at.0)
+        .collect()
+}
+
+#[test]
+fn motion_follows_the_project_duration_through_copy_roll_slide_and_speed() {
+    let mut doc = animated_still();
+    video_asset(&mut doc);
+    media_clip(&mut doc, 61, 60, 120);
+    media_clip(&mut doc, 121, 120, 220);
+    Operation::CopyClipAttributes {
+        from_clip: ClipId(1),
+        to_clip: ClipId(3),
+        names: None,
+        include_keyframes: true,
+    }
+    .apply_with_history_oracle(&mut doc)
+    .unwrap();
+    assert_eq!(positions(&doc, 3), [0, 8, 50, 91, 99]);
+    Operation::RollEdit {
+        left_clip: ClipId(1),
+        right_clip: ClipId(2),
+        to: TimeCode(51),
+    }
+    .apply_with_history_oracle(&mut doc)
+    .unwrap();
+    assert_eq!(positions(&doc, 1), [0, 8, 25, 42, 50]);
+    Operation::SlideClip {
+        clip: ClipId(2),
+        to: TimeCode(71),
+    }
+    .apply_with_history_oracle(&mut doc)
+    .unwrap();
+    assert_eq!(positions(&doc, 1), [0, 8, 35, 62, 70]);
+    assert_eq!(positions(&doc, 3), [0, 8, 40, 71, 79]);
+    Operation::SetClipSpeed {
+        clip: ClipId(3),
+        speed_percent: 200,
+    }
+    .apply_with_history_oracle(&mut doc)
+    .unwrap();
+    assert_eq!(positions(&doc, 3), [0, 8, 20, 31, 39]);
+}
+
+#[test]
+fn a_mixed_rate_slip_refits_the_exit_and_round_trips() {
+    let mut doc = animated_still();
+    Operation::AddAsset {
+        asset: asset(1, MediaKind::Video, 600, fps(60)),
+    }
+    .apply_with_history_oracle(&mut doc)
+    .unwrap();
+    media_clip(&mut doc, 61, 0, 61);
+    Operation::CopyClipAttributes {
+        from_clip: ClipId(1),
+        to_clip: ClipId(2),
+        names: None,
+        include_keyframes: true,
+    }
+    .apply_with_history_oracle(&mut doc)
+    .unwrap();
+    assert_eq!(positions(&doc, 2), [0, 8, 15, 22, 30]);
+    let original = doc.clone();
+    for source_in in [1, 0] {
+        Operation::SlipClip {
+            clip: ClipId(2),
+            new_source_in: TimeCode(source_in),
+        }
+        .apply_with_history_oracle(&mut doc)
+        .unwrap();
+        if source_in == 1 {
+            assert_eq!(positions(&doc, 2), [0, 8, 15, 21, 29]);
+        }
+    }
+    assert_eq!(doc, original);
+}
+
+#[test]
+fn splitting_an_animated_still_holds_the_original_animation_across_the_cut() {
+    let mut doc = animated_still();
+    let original = opacity(&doc, 1).clone();
+    Operation::SplitClip {
+        clip: ClipId(1),
+        at: TimeCode(23),
+    }
+    .apply_with_history_oracle(&mut doc)
+    .unwrap();
+    assert!(opacity(&doc, 1).motion.is_none());
+    assert!(opacity(&doc, 2).motion.is_none());
+    for frame in 0..61 {
+        let (id, local) = if frame < 23 {
+            (1, frame)
+        } else {
+            (2, frame - 23)
+        };
+        assert_eq!(
+            opacity(&doc, id).value_at(TimeCode(local)),
+            original.value_at(TimeCode(frame))
+        );
+    }
+}
+
+#[test]
+fn moving_an_animated_key_updates_the_reference_until_timing_is_detached() {
+    use kinewright_core::EffectId;
+    let mut doc = animated_still();
+    let write = |curve| Operation::SetEffectKeyframes {
+        clip: ClipId(1),
+        effect: EffectId(1),
+        name: "percent".into(),
+        curve,
+    };
+    let mut moved = opacity(&doc, 1).clone();
+    moved.keyframes[2].at = TimeCode(20);
+    write(moved).apply_with_history_oracle(&mut doc).unwrap();
+    let trim = |end| Operation::TrimClip {
+        clip: ClipId(1),
+        new_source: TimeCode(0)..TimeCode(end),
+    };
+    trim(41).apply_with_history_oracle(&mut doc).unwrap();
+    assert_eq!(positions(&doc, 1), [0, 8, 15, 32, 40]);
+    let mut fixed = opacity(&doc, 1).clone();
+    fixed.motion = None;
+    write(fixed).apply_with_history_oracle(&mut doc).unwrap();
+    trim(30).apply_with_history_oracle(&mut doc).unwrap();
+    assert_eq!(positions(&doc, 1), [0, 8, 15, 32, 40]);
+}
+
+#[test]
+fn enabled_keys_follow_edits_but_timing_cannot_move_to_clip_or_audio_curves() {
+    use kinewright_core::EffectId;
+    let mut doc = animated_still();
+    let mut enabled = opacity(&doc, 1).clone();
+    for key in &mut enabled.keyframes {
+        key.value = i64::from(key.value > 0);
+    }
+    let clip = ClipId(1);
+    let effect = EffectId(1);
+    video_asset(&mut doc);
+    media_clip(&mut doc, 61, 0, 61);
+    let original = doc.clone();
+    let clip_enable = Operation::SetClipEnabledCurve {
+        clip,
+        curve: Some(enabled.clone()),
+    };
+    assert!(matches!(
+        clip_enable.apply(&mut doc),
+        Err(OpError::InvalidEffectAutomation { .. })
+    ));
+    let gain = Operation::SetClipGainEnvelope {
+        clip: ClipId(2),
+        curve: Some(enabled.clone()),
+    };
+    assert!(
+        matches!(gain.apply(&mut doc), Err(OpError::InvalidClipGainEnvelope { reason, .. })
+        if reason == kinewright_core::AutomationCurveError::InvalidMotionOwner.to_string())
+    );
+    assert_eq!(doc, original);
+    let mut key = enabled.keyframes[2];
+    key.at = TimeCode(20);
+    for op in [
+        Operation::SetEffectKeyframes {
+            clip,
+            effect,
+            name: "enabled".into(),
+            curve: enabled,
+        },
+        Operation::UpsertEffectKeyframe {
+            clip,
+            effect,
+            name: "enabled".into(),
+            key,
+        },
+        Operation::RemoveEffectKeyframe {
+            clip,
+            effect,
+            name: "enabled".into(),
+            at: TimeCode(30),
+        },
+        Operation::TrimClip {
+            clip,
+            new_source: TimeCode::ZERO..TimeCode(41),
+        },
+    ] {
+        op.apply_with_history_oracle(&mut doc).unwrap();
+    }
+    let fitted = doc.tracks[0].clips[0].effects[0]
+        .enabled_curve
+        .as_mut()
+        .unwrap();
+    assert_eq!(
+        fitted
+            .keyframes
+            .iter()
+            .map(|key| key.at.0)
+            .collect::<Vec<_>>(),
+        [0, 8, 15, 32, 40]
+    );
+    fitted.keyframes[2].at = TimeCode(16);
+    assert!(doc.validate().is_err());
+}

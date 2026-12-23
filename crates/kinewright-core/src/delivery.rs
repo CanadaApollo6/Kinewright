@@ -1647,6 +1647,7 @@ mod tests {
             keyframes: BTreeMap::from([(
                 "focus_x_percent".to_owned(),
                 crate::AutomationCurve {
+                    motion: None,
                     keyframes: vec![
                         crate::Keyframe {
                             at: TimeCode::ZERO,
@@ -1759,6 +1760,7 @@ mod tests {
             keyframes: BTreeMap::from([(
                 "focus_x_percent".to_owned(),
                 crate::AutomationCurve {
+                    motion: None,
                     keyframes: vec![crate::Keyframe {
                         at: TimeCode::ZERO,
                         value: 10,

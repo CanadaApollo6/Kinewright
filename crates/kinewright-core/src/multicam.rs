@@ -978,6 +978,7 @@ fn plan_subject_reframe_scaled(
         )
     };
     let curve_for = |values: Vec<i64>| AutomationCurve {
+        motion: None,
         keyframes: normalized
             .iter()
             .zip(values)

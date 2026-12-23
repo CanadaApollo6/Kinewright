@@ -974,6 +974,7 @@ mod tests {
         };
         let mut document = shot();
         let curve = Some(AutomationCurve {
+            motion: None,
             keyframes: vec![Keyframe {
                 at: TimeCode(238),
                 value: -42,

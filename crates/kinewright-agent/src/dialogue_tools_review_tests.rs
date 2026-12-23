@@ -231,6 +231,7 @@ fn dq_tools_review_enabled_origins_have_renderer_conformance() {
         112,
     );
     doc.tracks[0].clips[0].enabled_curve = Some(kinewright_core::AutomationCurve {
+        motion: None,
         keyframes: [(0, 0), (23, 1)]
             .into_iter()
             .map(|(at, value)| kinewright_core::Keyframe {
@@ -533,6 +534,7 @@ fn dq_tools_review_transcript_real_enabled_gap_starts_new_group() {
     let fps = Rational::new(100, 1).unwrap();
     let mut doc = document(fps, fps, 0, 400);
     doc.tracks[0].clips[0].enabled_curve = Some(kinewright_core::AutomationCurve {
+        motion: None,
         keyframes: [(0, 1), (100, 0), (200, 1)]
             .into_iter()
             .map(|(at, value)| kinewright_core::Keyframe {

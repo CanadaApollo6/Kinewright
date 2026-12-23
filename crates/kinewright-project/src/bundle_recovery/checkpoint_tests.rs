@@ -57,6 +57,7 @@ fn history_admission_effect(keys: i64) -> kinewright_core::Effect {
         keyframes: BTreeMap::from([(
             "exposure_milli_stops".into(),
             AutomationCurve {
+                motion: None,
                 keyframes: (0..keys)
                     .map(|at| Keyframe {
                         at: TimeCode(at),

@@ -708,6 +708,121 @@ async fn mo1_plan_motion_push_in_applies() {
     server.shutdown();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn plan_motion_custom_easing_survives_prepare_and_commit() {
+    let generated = managed_color_media();
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let asset = media.probe(generated.path()).unwrap();
+    let core = Core::for_test(single_clip_document(asset)).unwrap();
+    let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+    let plan = invoke_capability(
+        &client,
+        "plan_motion",
+        json!({
+            "expected_revision":0,"clip_id":1,"range":[4,21],"preset":"pulse","strength_percent":50
+        }),
+    )
+    .await;
+    assert_eq!(plan.is_error, Some(false), "{plan:?}");
+    let mut ops = plan.structured_content.unwrap()["operations"].take();
+    let keys = &mut ops[1]["SetEffectKeyframes"]["curve"]["keyframes"];
+    assert_eq!(keys[0]["at"], 4);
+    assert_eq!(keys[1]["value"], 10_500);
+    assert_eq!(keys[2]["at"], 20);
+    keys[0]["interpolation"] = json!({"bezier":{"x1":0,"y1":0,"x2":0,"y2":255}});
+    let prepared = prepare_plan(&client, 0, ops).await;
+    assert_eq!(prepared.is_error, Some(false), "{prepared:?}");
+    assert!(query_document(&core).tracks[0].clips[0].effects.is_empty());
+    let committed = client
+        .call_tool(commit_request(0, &prepared))
+        .await
+        .unwrap();
+    assert_eq!(committed.is_error, Some(false), "{committed:?}");
+    let after = query_document(&core);
+    let curve = &after.tracks[0].clips[0].effects[0].keyframes["scale_fine_hundredths"];
+    assert_eq!(curve.value_at(TimeCode(5)), Some(10_250));
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_trim_preserves_a_saved_moves_timing_through_prepare_and_commit() {
+    let generated = managed_color_media();
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let mut doc = single_clip_document(media.probe(generated.path()).unwrap());
+    let curve: kinewright_core::AutomationCurve = serde_json::from_value(json!({
+        "motion":{"frames":60, "positions":[0,5,30,54,59], "protected":{"intro":5,"outro":5}},
+        "keyframes":[
+            {"at":0,"value":0,"interpolation":"linear"},
+            {"at":5,"value":100,"interpolation":{"bezier":{"x1":45,"y1":200,"x2":170,"y2":255}}},
+            {"at":30,"value":80,"interpolation":"ease_in_out"},
+            {"at":54,"value":100,"interpolation":"linear"},
+            {"at":59,"value":0,"interpolation":"linear"}
+        ]
+    }))
+    .unwrap();
+    let mut enabled = curve.clone();
+    for key in &mut enabled.keyframes {
+        key.value = i64::from(key.value > 0);
+    }
+    doc.tracks[0].clips[0].effects.push(Effect {
+        enabled: true,
+        enabled_curve: Some(enabled),
+        id: EffectId(1),
+        name: "opacity".into(),
+        parameters: std::collections::BTreeMap::new(),
+        keyframes: [("percent".into(), curve.clone())].into(),
+    });
+    let core = Core::for_test(doc.clone()).unwrap();
+    let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+    let trim = |end| json!([{"TrimClip":{"clip":1,"new_source":{"start":10,"end":end}}}]);
+    let too_short = prepare_plan(&client, 0, trim(19)).await;
+    assert_eq!(too_short.is_error, Some(true), "{too_short:?}");
+    let prepared = prepare_plan(&client, 0, trim(50)).await;
+    assert_eq!(prepared.is_error, Some(false), "{prepared:?}");
+    assert_eq!(query_document(&core), doc);
+    let committed = client
+        .call_tool(commit_request(0, &prepared))
+        .await
+        .unwrap();
+    assert_eq!(committed.is_error, Some(false), "{committed:?}");
+    let after = query_document(&core);
+    let mut expected = curve;
+    for (key, at) in expected.keyframes.iter_mut().zip([0, 5, 20, 34, 39]) {
+        key.at = TimeCode(at);
+    }
+    assert_eq!(
+        after.tracks[0].clips[0].effects[0].keyframes["percent"],
+        expected
+    );
+    let state = client
+        .call_tool(CallToolRequestParams::new("get_timeline_state"))
+        .await
+        .unwrap();
+    let summary = &state.content[0].as_text().unwrap().text;
+    assert_eq!(summary.matches("(auto-fit)").count(), 2, "{summary}");
+    let info = invoke_capability(&client, "get_clip_info", json!({"clip_id":1})).await;
+    let text = &info.content[0].as_text().unwrap().text;
+    let enabled = after.tracks[0].clips[0].effects[0]
+        .enabled_curve
+        .as_ref()
+        .unwrap();
+    for (name, channel) in [("percent", &expected), ("enabled", enabled)] {
+        let json = serde_json::to_string(channel).unwrap();
+        assert!(text.contains(&format!("{name}={json}")), "{text}");
+    }
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
 /// CC5 §7 / §9.2.15: `plan_secondary_correction` → `prepare_edit_plan` →
 /// `commit_edit_plan` lands the exact `matte_*` parameters across the live
 /// transport, and the plan itself applies nothing.
@@ -2763,7 +2878,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (165, 2_042_529, 1_879_884, 135_580),
+        (165, 2_134_945, 1_972_216, 135_664),
         "registry={registry_metrics:?}"
     );
 
@@ -10709,7 +10824,7 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (165, 2_042_529, 1_879_884, 135_580),
+        (165, 2_134_945, 1_972_216, 135_664),
         "registry={registry_metrics:?}"
     );
     let state = registry

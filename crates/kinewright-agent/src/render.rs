@@ -83,6 +83,20 @@ pub fn render_timeline_state(document: &Document) -> String {
                 .map(|clip| clip.id.to_string())
                 .collect::<Vec<_>>()
                 .join(",");
+            let fitted = caption_clips
+                .iter()
+                .filter(|clip| {
+                    clip.effects.iter().any(|effect| {
+                        effect
+                            .keyframes
+                            .values()
+                            .chain(&effect.enabled_curve)
+                            .any(|curve| curve.motion.is_some())
+                    })
+                })
+                .map(|clip| clip.id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
             let presets = caption_clips
                 .iter()
                 .filter_map(|clip| match &clip.content {
@@ -116,7 +130,7 @@ pub fn render_timeline_state(document: &Document) -> String {
                 })
                 .max()
                 .unwrap_or(start);
-            let _ = writeln!(
+            let _ = write!(
                 output,
                 "  captions cues={} clip_ids={} timeline={}..{} presets={} motions={}",
                 caption_clips.len(),
@@ -126,6 +140,10 @@ pub fn render_timeline_state(document: &Document) -> String {
                 presets,
                 motions,
             );
+            if !fitted.is_empty() {
+                let _ = write!(output, " (auto-fit) fitted_clip_ids={fitted}");
+            }
+            output.push('\n');
         }
         for clip in &track.clips {
             if let ClipContent::Freeze(freeze) = &clip.content {
@@ -431,7 +449,7 @@ pub fn render_clip_info(document: &Document, clip_id: ClipId) -> Result<String, 
             frame_and_seconds(end, document.fps),
             frame_and_seconds(duration, document.fps),
             render_title(title),
-            render_effects(&clip.effects),
+            render_effect_list(&clip.effects, MotionDetail::Full),
             render_transition(clip.transition_in.as_ref()),
             render_clip_blend(clip),
             render_clip_info_track_mix(document, track),
@@ -461,7 +479,7 @@ pub fn render_clip_info(document: &Document, clip_id: ClipId) -> Result<String, 
             frame_and_seconds(duration, document.fps),
             frame_and_seconds(clip.source_range.start, fps),
             frame_and_seconds(clip.source_range.end, fps),
-            render_effects(&clip.effects),
+            render_effect_list(&clip.effects, MotionDetail::Full),
             render_transition(clip.transition_in.as_ref()),
             render_clip_audio(clip),
             render_clip_speed(clip),
@@ -487,7 +505,7 @@ pub fn render_clip_info(document: &Document, clip_id: ClipId) -> Result<String, 
             frame_and_seconds(clip.timeline_start, document.fps),
             frame_and_seconds(end, document.fps),
             frame_and_seconds(duration, document.fps),
-            render_effects(&clip.effects),
+            render_effect_list(&clip.effects, MotionDetail::Full),
             render_transition(clip.transition_in.as_ref()),
             render_clip_blend(clip),
             render_clip_info_track_mix(document, track),
@@ -517,7 +535,7 @@ pub fn render_clip_info(document: &Document, clip_id: ClipId) -> Result<String, 
             frame_and_seconds(end, document.fps),
             frame_and_seconds(duration, document.fps),
             frame_and_seconds(freeze.source_frame, asset.fps),
-            render_effects(&clip.effects),
+            render_effect_list(&clip.effects, MotionDetail::Full),
             render_transition(clip.transition_in.as_ref()),
             render_clip_blend(clip),
             render_clip_info_track_mix(document, track),
@@ -556,7 +574,7 @@ pub fn render_clip_info(document: &Document, clip_id: ClipId) -> Result<String, 
                 .unwrap_or(TimeCode::ZERO),
             asset.fps,
         ),
-        render_effects(&clip.effects),
+        render_effect_list(&clip.effects, MotionDetail::Full),
         render_transition(clip.transition_in.as_ref()),
         render_clip_speed(clip),
         render_clip_blend(clip),
@@ -593,7 +611,7 @@ fn render_clip_audio(clip: &kinewright_core::Clip) -> String {
             clip.audio_gain_tenth_db,
             clip.audio_fade_in_frames.0,
             clip.audio_fade_out_frames.0,
-            render_named_curve(",envelope:", clip.audio_gain_curve.as_ref()),
+            render_named_curve(",envelope:", clip.audio_gain_curve.as_deref()),
         )
     }
 }
@@ -1306,7 +1324,17 @@ fn is_rendered_profile_band(name: &str) -> bool {
     is_noise_profile_parameter(name) && NOISE_PROFILE_PARAMETER_NAMES.contains(&name)
 }
 
+#[derive(Clone, Copy)]
+enum MotionDetail {
+    Summary,
+    Full,
+}
+
 fn render_effects(effects: &[Effect]) -> String {
+    render_effect_list(effects, MotionDetail::Summary)
+}
+
+fn render_effect_list(effects: &[Effect], detail: MotionDetail) -> String {
     if effects.is_empty() {
         return "none".to_owned();
     }
@@ -1334,13 +1362,29 @@ fn render_effects(effects: &[Effect]) -> String {
             }
             rendered.push_str(&profile);
         }
-        if !effect.keyframes.is_empty() {
-            rendered.push_str("; keyframes=");
-            for (curve_index, (name, curve)) in effect.keyframes.iter().enumerate() {
-                if curve_index != 0 {
-                    rendered.push('|');
-                }
-                let _ = write!(rendered, "{name}{}", render_curve(curve));
+        let enabled = effect
+            .enabled_curve
+            .iter()
+            .filter(|curve| curve.motion.is_some());
+        let channels = effect
+            .keyframes
+            .iter()
+            .map(|(name, curve)| (name.as_str(), curve))
+            .chain(enabled.map(|curve| ("enabled", curve)));
+        for (index, (name, curve)) in channels.enumerate() {
+            rendered.push_str(if index == 0 { "; keyframes=" } else { "|" });
+            rendered.push_str(name);
+            if curve.motion.is_none() {
+                rendered.push_str(&render_curve(curve));
+            } else if matches!(detail, MotionDetail::Full) {
+                rendered.push('=');
+                rendered.push_str(
+                    &serde_json::to_string(curve)
+                        .expect("motion curves have a fixed JSON representation"),
+                );
+            } else {
+                rendered.push_str(&render_curve(curve));
+                rendered.push_str(" (auto-fit)");
             }
         }
         rendered.push(')');
@@ -1721,9 +1765,34 @@ assets:
         .unwrap();
         apply_batch(&mut document, &operations).unwrap();
 
+        let caption = document
+            .tracks
+            .iter_mut()
+            .flat_map(|track| &mut track.clips)
+            .find(|clip| clip.id == ClipId(2))
+            .unwrap();
+        let curve = caption
+            .effects
+            .iter_mut()
+            .flat_map(|effect| effect.keyframes.values_mut())
+            .next()
+            .unwrap();
+        curve
+            .fit_motion(
+                kinewright_core::ProtectedFrames::default(),
+                TimeCode(30),
+                TimeCode(30),
+            )
+            .unwrap();
         let rendered = render_timeline_state(&document);
         assert!(rendered.contains("captions cues=12 clip_ids=1,2,3,4,5,6,7,8,9,10,11,12"));
-        assert!(rendered.contains("presets=social motions=pop"));
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line
+                    .ends_with("presets=social motions=pop (auto-fit) fitted_clip_ids=2")),
+            "{rendered}"
+        );
         assert!(!rendered.contains("Caption number"));
         assert!(
             rendered.len() < 600,
@@ -1926,11 +1995,11 @@ assets:
             .flat_map(|track| &mut track.clips)
             .find(|clip| clip.id == ClipId(11))
             .unwrap();
-        clip.audio_gain_curve = Some(curve(&[
+        clip.audio_gain_curve = Some(Box::new(curve(&[
             (0, 0, KeyframeInterpolation::Linear),
             (30, -60, KeyframeInterpolation::Hold),
             (59, -120, KeyframeInterpolation::EaseInOut),
-        ]));
+        ])));
         document.audio_mix.tracks = vec![kinewright_core::TrackMix {
             track: TrackId(7),
             gain_tenth_db: 0,
@@ -2246,6 +2315,7 @@ assets:
 
     fn curve(keyframes: &[(i64, i64, KeyframeInterpolation)]) -> AutomationCurve {
         AutomationCurve {
+            motion: None,
             keyframes: keyframes
                 .iter()
                 .map(|(at, value, interpolation)| kinewright_core::Keyframe {

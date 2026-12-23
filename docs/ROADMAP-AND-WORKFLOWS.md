@@ -1,14 +1,53 @@
 # Roadmap and development workflows
 
-Status: active operating plan; reworked 2026-12-21. **The
-[product brief](PRODUCT-BRIEF-2026-10.md) sets who Kinewright is for, what done
-means, and the job order; where they conflict, the brief wins.** This is the
-forward-looking companion to the numbered milestone documents. Those documents preserve
-what was attempted and verified; this document defines what Kinewright works on next
-and how a capability becomes part of the editor.
+Updated 2026-12-22. The [product brief](PRODUCT-BRIEF-2026-10.md) describes
+the videos Riel wants to make. The [development priorities](#development-priorities)
+below set the order of work. The milestone documents record what each change tested.
 
-**Now: [composite shots](#1-composite-shots-mo3) are built and waiting for Riel to use
-them on a real edit. Next in the compositing line: behaviors and presets.**
+**Current workflow** · [Motion behaviours, reusable presets and the animation curve editor](AGENT-EDITING-REVIEW.md#animate-a-clip).
+
+**Next** · Attach graphics to tracked subjects. [Composite shots](#1-composite-shots-mo3)
+still need a real edit on Riel's desktop.
+
+## Development priorities
+
+Use Premiere as the editorial benchmark, Resolve for colour and sound, and HitFilm for
+compositing inside the edit. Give the agent and the editor the same controls. A person
+should be able to pick up any proposed edit, inspect it, change it and undo it.
+
+| Order | Area | What to build and how to judge it |
+| --- | --- | --- |
+| 1 | Motion graphics | Apply a fade, slide, drift, spin, pulse, bounce or wiggle. Refine the generated keys with Bézier handles. Reuse a move on a longer clip without slowing the entrance or exit. Follow with typography and editable title templates. |
+| 2 | Motion tracking | Attach a title, effect or composite shot to a subject. Correct drift by hand and recover the track after an occlusion. |
+| 3 | Automated finishing | Watch and listen to the exported file. Trace a defect back to a timeline range and propose a correction. Show which ranges were checked and which were skipped. Include visible composites in Studio review. |
+| 4 | Compositing | Combine track mattes, animated masks, keying, shape tools, layer parenting and procedural effects in an editable shot. |
+| 5 | Editorial depth | Cut between synced cameras, ramp speed, refine source selections and trims, and sustain playback through long sequences. |
+| 6 | Colour finishing | Match shots, track local corrections and preserve colour through managed SDR and HDR delivery. Check the rendered shots together. |
+| 7 | Audio post | Isolate dialogue, repair spectral defects, edit at sample precision and automate the mix. Listen for damaged consonants and changes in room tone. |
+| 8 | 3D and visual effects | Place models and particles beside footage. Match the camera, depth, light and motion blur. Revisit the [Blender design](BL0-BLENDER-PROGRAMME.md) before choosing a renderer. |
+| 9 | Agent intelligence | Carry story intent and project style across a long edit. Explain take choices, check continuity and apply creative notes selectively. Exercise these skills throughout the preceding work. |
+
+### Motion graphics checkpoint
+
+[Saved moves fit later trims](AGENT-EDITING-REVIEW.md#trim-a-clip-with-a-saved-move)
+by the editor or the agent. A title can keep its entrance, exit, and edited
+Bézier handles as its duration changes. Reuse this timing for editable title
+templates. Keep the text and layout editable as well.
+
+### Practice edits
+
+- Make a 60 to 90 second talking-head piece. Choose takes, keep deliberate pauses,
+  split picture and sound at a cut, cover an edit, add graphics, mix dialogue and
+  caption the result. Play the exported file. Then give the agent one revision note.
+  “Leave the reaction a beat longer and bring the label in on the hand movement.”
+  Check both changes in context and compare the rest of the cut with the original.
+- Build a branded comparison of two NFL tight ends. Reuse the animation for a new
+  pair of players with different names, statistics and screen time. Keep the text,
+  timing and graphics editable inside Kinewright.
+
+Keep investigating long-form playback stalls, intermittent audio gaps during loop
+capture and the 144-sample seek discrepancy observed on a WebM with uneven Opus
+timestamps. Test overlapping decoded ranges before attributing a sync error to a cut.
 
 ## The outcome
 
@@ -159,19 +198,18 @@ This table says what exists and what each track could do next. The
 | Track | Working today | Next, when it is needed |
 | --- | --- | --- |
 | Editorial and long-form | Three-point edits, slip/roll/slide, replace, fit-to-fill, bins, string-outs, sync groups, transcript editing, independent Source and Program viewers with track patching, selecting several clips at once | Copy and paste of clips, project resolution and frame-rate settings |
-| Motion, compositing, and retiming | GPU compositor, keyframe editing, full transform, blend modes, adjustment and solid clips, composite shots, stills, transitions, masks, chroma key, a tracker, constant-speed controls | Behaviors and presets, attaching to a track, 3D, particles, speed ramps, track mattes |
+| Motion, compositing, and retiming | GPU compositor, keyframe editing, full transform, blend modes, adjustment and solid clips, composite shots, stills, transitions, masks, chroma key, a tracker, constant-speed controls | Title templates, attaching a layer to a track, 3D, particles, speed ramps, track mattes |
 | Colour | Managed SDR Rec.709 from import to delivery, primaries, wheels, curves, project-owned LUTs, windows and qualifiers, scopes, shot matching, QC, 8- and 10-bit H.264 | HDR (CC8, CC9) in the background lane |
 | Audio | Track, bus and master mixing, parametric EQ, dynamics, loudness metering and delivery, clip envelopes and automation, noise, hum and click repair, room tone | Riel's listening sessions, outdoor audio repair for job A |
 | Media and interchange | Verified source identity, relink, scoped cache clearing, hostile-media policy, sandboxed decoding, OTIO and FCPXML import | Proxies and hardware decoding. More formats are parked |
 | Delivery and performance | Shared preview/export path, H.264/AAC export queue and profiles, decoded checks of the written file | Talk-playback holds (PF1-H item H-T), other codecs when a video needs one |
 | Creator workflows | Captions, titles, transcript operations, reframing | Titles and templates built on composite shots, styled cards, publish kit |
 | Agent and Studio | Compact seven-tool runtime, plans bound to a revision, agent branches, typed incidents and investigator sessions, Studio with versions, pointing and sealed review (Linux) | Person separation (JA-2), take choice (JA-4), code clips (AW2), task-scoped capability packs |
-| Multicam | Sync groups and angle-planning primitives | Parked |
+| Multicam | Sync groups and angle-planning primitives | Cut between synced angles |
 
 ## Near-term sequence
 
-The exit gate, not the calendar, decides when a step is finished. One step at a time is
-the main work.
+Check each step in a real edit. Keep unfinished checks visible when starting the next one.
 
 ### 1. Composite shots (MO3)
 
@@ -207,20 +245,11 @@ hold on Riel's desktop, in a real edit:
   flat, with no proxy or render step;
 - a composite shot built by an agent opens, edits and undoes like one made by hand.
 
-### 2. The rest of the compositing line
+### 2. Motion and tracking
 
-*Proposed order. Each step gets its own short design first.*
-
-| Step | What Riel gets | What it builds on |
-| --- | --- | --- |
-| 2. Behaviors and presets (MO6 Part 1) | Movement without keyframes: fade, slide, drift, spin, wiggle, pulse. Save any effect or move as a preset and reuse it. A behavior can be turned into ordinary keyframes | Keyframes and transforms, already built. Needs typed, repeatable motion rather than free-form expressions |
-| 3. Attach to a track (MO8) | Pin a title, card, effect or composite shot to something moving in the shot | The tracker exists but only drives masks, colour windows and reframing. MO5's tracked mattes use the same tracks, so the two are designed together |
-| 4. 3D in the scene | Layers with depth, a camera that can move, and 3D models beside the footage | BL3 in the [Blender design](BL0-BLENDER-PROGRAMME.md) covers models. BL0 puts it behind Remotion clips and background Blender renders, so the shorter design should check whether models can come in without those |
-| 5. Particles (MO9) | Dust, sparks, smoke, snow and similar, placed in the scene | Composite shots, and the camera from step 4 |
-
-Speed ramps (MO4), mattes and keys (MO5), and titles and templates (MO6 Part 2) join
-when a video needs them. Templates are saved composite shots, so they get much cheaper
-after step 1.
+Start with MO6 Part 1, then connect layers to saved tracks in MO8.
+The [development priorities](#development-priorities) give the order after tracking.
+Design tracked mattes (MO5) alongside MO8 so both can use the same corrected track.
 
 ### Job-driven order
 
@@ -233,22 +262,20 @@ publishes a real video with it:
 4. screen demos;
 5. launch videos.
 
-*Proposed:* after composite shots, whatever Riel's next video needs goes first, whether it
-comes from this list or from the compositing line. If nothing is pressing, work continues
-down the compositing line.
+A specific need on the next video can bring a later priority forward.
 
 Job A is the furthest along. Studio (JA-1) is built on Linux through stage S6, with the S7
 practice video still to do. Person separation (JA-2) and take choice (JA-4) are designed
 but not started.
 
 PF1-H item H-T (talk-playback holds) belongs to job A. CC8 HDR and the rest of PF1-H stay
-in the background lane. More interchange formats, multicam, and features whose only
-reason is that Premiere has them are parked. The mapping is in the
+in the background lane. Multicam belongs to the editorial work above.
+Additional interchange formats can wait for a project that needs them. The mapping is in the
 [product brief](PRODUCT-BRIEF-2026-10.md#programme-mapping).
 
 ### Fixes for Riel's own machine
 
-These came out of the December 2026 review and can land beside step 1. None has been sized
+These came out of the December 2026 review and can land alongside motion work. None has been sized
 yet:
 
 - **Studio's agents do not start when mise has several Claude or Codex versions.** Studio
@@ -694,9 +721,10 @@ CPU-reference twins; and an agent tracker that prepares keyframe operations.
 MO3 added composite shots: layers can be grouped into one clip, reused, nested and opened
 on their own.
 
-The limits: only masks, colour windows and reframing can follow a track. Speed is
-constant per clip, and sound is muted under it. Titles animate as a whole, with no
-presets or templates. Everything is flat, with no depth or camera.
+Only masks, colour windows and reframing can follow a track. Speed is constant
+per clip, and sound is muted under it. Titles support motion presets for the
+whole clip. Per-character animation and editable title templates are still
+planned. Everything is flat, with no depth or camera.
 
 ### Motion architecture principles
 
@@ -737,7 +765,7 @@ presets or templates. Everything is flat, with no depth or camera.
 | **MO3 — Composite shots (built)**, designed as “compound clips” | `CompositeShot` table with unique IDs and cycle validation; opening a shot swaps its timeline into the document; nested frame mapping; audio mixdown; make/break with step in/out; multi-select on the timeline | No golden byte changes; a nest renders as its flat equivalent (both lanes); mixdown nulls; plays on the main timeline as smoothly as the flat equivalent, without a proxy; served quad unchanged |
 | MO4 — Speed ramps and time remap | `ClipTimeMap`; `Clip.time_remap` with keep-outside survival; Nearest/Blend sampling; rubber-band retime editor; budgeted `plan_speed_ramp` | Ramps hold endpoints across trims; reverse mirrors the source walk; Hold-vs-Hide differ at the boundary; pinned blend-vs-nearest diff; served quad unchanged |
 | MO5 — Mattes and keys | Multi-window `mask`, track-nominated mattes, `chroma_key` polish, tracker-driven mask planner with decimation and refusal | Matte containment on both lanes; track mattes match references; tracked mask holds with pinned occlusion behaviour; served quad unchanged |
-| MO6 — Behaviors, titles and templates | Part 1: behaviors, entrance/exit presets, effect/motion presets. Part 2: Bezier keyframe handles, typewriter field, templates-as-sequences with field bindings, built-in set, specified transparent-export shape | Animated lower third on both lanes; template round-trips bound; presets apply keys verbatim; a behavior renders the same every time and matches its keyframed version; built-ins match pinned renders; served quad unchanged |
+| MO6 — Behaviors, titles and templates | Part 1 includes behaviours, motion and effect presets, entrances and exits that survive trims, and Bézier handles. Part 2 adds a typewriter field, templates-as-sequences with field bindings, built-in set, specified transparent-export shape | Animated lower third on both lanes; template round-trips bound; presets preserve key values and fit timing on trims; a behavior renders the same every time and matches its keyframed version; built-ins match pinned renders; served quad unchanged |
 | MO7 — Workflow evaluation | Scenario authority with synthetic sources, technical gates as ordinary tests on both CI operating systems, scripted agent and person paths, a motion-workflow eval suite with blinded review, the IN3 post-render cut-boundary self-check over every scenario output, and an adversarial critic pass with timecoded evidence | All gates green on both OSes with lanes named; every workflow completable by agent and by hand; budgets green; human reviewer left only creative questions |
 | MO8 — Attach to a track | Saved tracks, and layers, effects or composite shots that follow them | Set by its design |
 | MO9 — Particles | Emitters placed in the scene, with a few presets | Set by its design |

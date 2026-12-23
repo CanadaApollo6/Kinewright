@@ -5086,6 +5086,7 @@ mod tests {
         node.keyframes.insert(
             "matte_window0_center_x_basis_points".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode::ZERO,

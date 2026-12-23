@@ -293,12 +293,13 @@ fn audio(
         losses.push(Loss::approximation(LossCode::GainKeysMapped));
     }
     if !frames.is_empty() {
-        clip.audio_gain_curve = Some(AutomationCurve {
+        clip.audio_gain_curve = Some(Box::new(AutomationCurve {
+            motion: None,
             keyframes: frames
                 .into_iter()
                 .map(|(at, value)| linear(at, value))
                 .collect(),
-        });
+        }));
     }
     let fade_in = raw
         .fade_in

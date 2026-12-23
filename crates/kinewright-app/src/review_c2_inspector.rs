@@ -122,6 +122,7 @@ fn transform(id: u64, statics: &[(&str, i64)], curves: &[(&str, Vec<Keyframe>)])
                 (
                     (*name).to_owned(),
                     AutomationCurve {
+                        motion: None,
                         keyframes: keys.clone(),
                     },
                 )
@@ -140,7 +141,13 @@ fn opacity(keys: Vec<Keyframe>, parked: i64) -> Effect {
         keyframes: if keys.is_empty() {
             BTreeMap::new()
         } else {
-            BTreeMap::from([("percent".to_owned(), AutomationCurve { keyframes: keys })])
+            BTreeMap::from([(
+                "percent".to_owned(),
+                AutomationCurve {
+                    motion: None,
+                    keyframes: keys,
+                },
+            )])
         },
     }
 }

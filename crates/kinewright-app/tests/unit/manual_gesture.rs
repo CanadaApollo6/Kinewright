@@ -739,7 +739,7 @@ impl NumericFamily {
         }
         if matches!(self, Self::Keyframe) {
             document.tracks[1].clips[0].audio_gain_curve =
-                Some(upsert_keyframe(None, TimeCode(0), 0));
+                Some(Box::new(upsert_keyframe(None, TimeCode(0), 0)));
         }
         if matches!(self, Self::MixerEffect) {
             document.audio_mix.master.effects.push(Effect {
@@ -772,7 +772,7 @@ impl NumericFamily {
             Self::Keyframe => envelope_block(
                 ui,
                 clip.id,
-                clip.audio_gain_curve.as_ref(),
+                clip.audio_gain_curve.as_deref(),
                 1_000_000,
                 0,
                 0,
@@ -857,7 +857,7 @@ impl NumericFamily {
                 integer_value(&clip.effects[0].parameters["matte_hue_center_centidegrees"])
             }
             Self::ClipFade => clip.audio_fade_in_frames.0,
-            Self::Keyframe => clip.audio_gain_curve.as_ref().unwrap().keyframes[0].value,
+            Self::Keyframe => clip.audio_gain_curve.as_deref().unwrap().keyframes[0].value,
             Self::TrackGain => i64::from(document.audio_mix.track(TrackId(3)).gain_tenth_db),
             Self::MixerEffect => integer_value(
                 &document.audio_mix.master.effects[0].parameters["threshold_tenth_db"],

@@ -69,6 +69,7 @@ fn check(case: Case) {
     let mut clip: Clip = serde_json::from_value(serde_json::json!({"id":1,"asset":1,"source_range":{"start":case.source.start,"end":case.source.end},"timeline_start":case.timeline_start,"effects":[],"transition_in":null})).unwrap();
     let (audible_source, project_start) = if let Some(from) = case.enabled_from {
         clip.enabled_curve = Some(AutomationCurve {
+            motion: None,
             keyframes: [(TimeCode::ZERO, 0), (from, 1)]
                 .into_iter()
                 .map(|(at, value)| kinewright_core::Keyframe {

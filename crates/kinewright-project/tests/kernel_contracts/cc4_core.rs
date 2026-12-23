@@ -176,6 +176,7 @@ fn set_keyframes(
         effect: EffectId(id),
         name: name.to_owned(),
         curve: AutomationCurve {
+            motion: None,
             keyframes: keyframes
                 .iter()
                 .map(|(at, value, interpolation)| Keyframe {
@@ -1845,6 +1846,7 @@ fn convert_legacy_look_carries_enabled_and_curve() {
     );
     legacy.enabled = false;
     let curve = AutomationCurve {
+        motion: None,
         keyframes: vec![
             Keyframe {
                 at: TimeCode(0),

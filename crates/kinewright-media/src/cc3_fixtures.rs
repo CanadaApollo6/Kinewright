@@ -2276,6 +2276,7 @@ fn cc3_degenerate_automation_truncates_on_cpu_and_gpu() {
         effect: EffectId(11),
         name: "master_point_count".to_owned(),
         curve: AutomationCurve {
+            motion: None,
             keyframes: vec![Keyframe {
                 at: TimeCode(0),
                 value: 4,
@@ -2292,6 +2293,7 @@ fn cc3_degenerate_automation_truncates_on_cpu_and_gpu() {
         effect: EffectId(11),
         name: "master_x1".to_owned(),
         curve: AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -2672,6 +2674,7 @@ fn cc3_serialization_and_history_preserve_both_nodes() {
                 effect: EffectId(21),
                 name: "bypass".to_owned(),
                 curve: AutomationCurve {
+                    motion: None,
                     keyframes: vec![
                         Keyframe {
                             at: TimeCode(0),
@@ -2695,6 +2698,7 @@ fn cc3_serialization_and_history_preserve_both_nodes() {
                 effect: EffectId(22),
                 name: "master_y3".to_owned(),
                 curve: AutomationCurve {
+                    motion: None,
                     keyframes: vec![Keyframe {
                         at: TimeCode(5),
                         value: 2_100,
@@ -2929,6 +2933,7 @@ fn cc3_illegal_edits_are_rejected_atomically_with_field_observed_and_allowed() {
             effect: EffectId(32),
             name: "master_point_count".to_owned(),
             curve: AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode(0),
@@ -2968,6 +2973,7 @@ fn cc3_illegal_edits_are_rejected_atomically_with_field_observed_and_allowed() {
         effect: EffectId(32),
         name: "master_point_count".to_owned(),
         curve: AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -2994,6 +3000,7 @@ fn cc3_illegal_edits_are_rejected_atomically_with_field_observed_and_allowed() {
         effect: EffectId(32),
         name: "master_x1".to_owned(),
         curve: AutomationCurve {
+            motion: None,
             keyframes: vec![Keyframe {
                 at: TimeCode(0),
                 value: 4_000,

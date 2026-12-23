@@ -3268,6 +3268,7 @@ mod tests {
         transform.keyframes.insert(
             "x_percent".into(),
             kinewright_core::AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     kinewright_core::Keyframe {
                         at: TimeCode(0),

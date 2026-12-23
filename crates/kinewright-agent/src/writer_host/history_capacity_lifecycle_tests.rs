@@ -106,6 +106,7 @@ fn history_admission_native_copy_run() -> C5Fix10Run {
         keyframes: std::collections::BTreeMap::from([(
             "exposure_milli_stops".into(),
             AutomationCurve {
+                motion: None,
                 keyframes: (0..1000)
                     .map(|at| Keyframe {
                         at: TimeCode(at),

@@ -321,12 +321,12 @@ mod tests {
         .unwrap();
         let mut document: Document =
             serde_json::from_value(cases["SplitClip"]["document"].clone()).unwrap();
-        let template = document.tracks[0].clips[0].clone();
+        let mut template = document.tracks[0].clips[0].clone();
+        template.effects.clear();
         document.tracks[0].clips = (0..4)
             .map(|index| {
                 let mut clip = template.clone();
                 clip.id = crate::ClipId(index + 1);
-                clip.effects.clear();
                 clip.timeline_start = crate::TimeCode(i64::try_from(index).unwrap() * 100);
                 clip
             })
@@ -343,6 +343,7 @@ mod tests {
         .apply(&mut document)
         .unwrap();
         let after = capacity::document_bytes(&document).unwrap();
+        assert!(after - before >= enclosing_growth);
         assert!(
             after - before > 2 * clip_payload,
             "TOUCHED_PAYLOAD_MISSES_ENCLOSING_ARRAY"

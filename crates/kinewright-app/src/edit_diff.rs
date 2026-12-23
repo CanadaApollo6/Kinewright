@@ -943,6 +943,7 @@ mod tests {
             track: TrackId(1),
             parameter: "gain_tenth_db".to_owned(),
             curve: Some(AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     kinewright_core::Keyframe {
                         at: TimeCode(40),
@@ -995,6 +996,7 @@ mod tests {
             track: TrackId(1),
             parameter: "gain_tenth_db".to_owned(),
             curve: Some(AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     kinewright_core::Keyframe {
                         at: TimeCode(10),
@@ -1212,6 +1214,7 @@ mod tests {
             track: TrackId(1),
             parameter: "gain_tenth_db".to_owned(),
             curve: Some(AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     kinewright_core::Keyframe {
                         at: TimeCode(40),

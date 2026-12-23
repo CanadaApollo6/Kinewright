@@ -168,6 +168,7 @@ fn sound_edits_on_a_picture_only_clip_are_refused() {
             Operation::SetClipGainEnvelope {
                 clip,
                 curve: Some(AutomationCurve {
+                    motion: None,
                     keyframes: vec![Keyframe {
                         at: TimeCode(0),
                         value: -30,

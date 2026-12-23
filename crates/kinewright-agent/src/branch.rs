@@ -554,6 +554,98 @@ mod tests {
         );
     }
 
+    #[test]
+    fn comparison_reads_empty_and_applied_delta_while_manual_workspace_is_held() {
+        use kinewright_project::operation_history::{HistoryPool, PoolLimits, Role};
+
+        let pool = HistoryPool::new(PoolLimits::default());
+        let branch = TimelineBranch::new(
+            &pool,
+            "comparison",
+            TimelineRevision(0),
+            Arc::new(Document::default()),
+        )
+        .unwrap();
+        let (lease, _) = pool.usage(Role::Task).unwrap();
+        {
+            let _workspace = pool.workspace(Role::Ordinary).unwrap();
+            let comparison = branch.compare().unwrap();
+            assert!(comparison.operations.is_empty());
+            assert!(comparison.document.media_pool.is_empty());
+            assert_eq!(comparison.branch_revision, TimelineRevision(0));
+            assert_eq!(pool.usage(Role::Task).unwrap(), (2 * lease, 0));
+        }
+        assert_eq!(pool.usage(Role::Task).unwrap(), (lease, 0));
+
+        let operations = [
+            Operation::AddAsset { asset: asset(1) },
+            Operation::AddAsset { asset: asset(2) },
+            Operation::AddAsset { asset: asset(3) },
+            Operation::AddAsset { asset: asset(4) },
+        ];
+        for command in [
+            Command::DoBatch(operations[..2].to_vec()),
+            Command::Do(operations[2].clone()),
+            Command::Do(operations[3].clone()),
+            Command::Undo,
+        ] {
+            assert!(matches!(
+                branch.core().request(command).unwrap(),
+                Event::DocumentChanged { .. }
+            ));
+        }
+
+        let _workspace = pool.workspace(Role::Ordinary).unwrap();
+        let comparison = branch.compare().unwrap();
+        assert_eq!(comparison.operations.operations(), &operations[..3]);
+        assert_eq!(
+            comparison.document.media_pool,
+            vec![asset(1), asset(2), asset(3)]
+        );
+        assert_eq!(comparison.branch_revision, TimelineRevision(4));
+    }
+
+    #[test]
+    fn comparison_refuses_retained_capacity_and_recovers_when_a_reader_drops() {
+        use kinewright_project::operation_history::{
+            Error as HistoryError, HistoryPool, PoolLimits, Role,
+        };
+
+        let limits = PoolLimits::default();
+        let pool = HistoryPool::new(limits);
+        let branch = TimelineBranch::new(
+            &pool,
+            "comparison",
+            TimelineRevision(0),
+            Arc::new(Document::default()),
+        )
+        .unwrap();
+        let operation = Operation::AddAsset { asset: asset(1) };
+        assert!(matches!(
+            branch
+                .core()
+                .request(Command::Do(operation.clone()))
+                .unwrap(),
+            Event::DocumentChanged { .. }
+        ));
+
+        let (lease, _) = pool.usage(Role::Task).unwrap();
+        let capacity = limits.retained[Role::Task as usize] / lease;
+        let mut readers: Vec<_> = (1..capacity).map(|_| branch.compare().unwrap()).collect();
+        assert_eq!(
+            branch.compare().unwrap_err(),
+            BranchError::Actor(kinewright_project::operation_actor::Error::History(
+                HistoryError::PoolFull(Role::Task)
+            ))
+        );
+
+        drop(readers.pop().expect("at least one reader must fit"));
+        let recovered = branch.compare().unwrap();
+        assert_eq!(recovered.operations.operations(), &[operation]);
+        assert_eq!(recovered.document.media_pool, vec![asset(1)]);
+        assert_eq!(recovered.branch_revision, TimelineRevision(1));
+    }
+
     fn asset(id: u64) -> MediaAsset {
         MediaAsset {
             remote_locator: None,

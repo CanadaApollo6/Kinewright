@@ -99,7 +99,8 @@ fn fixture() -> Fixture {
         ..sound(2, 2, 7..47, 12)
     };
     let mut curved = sound(4, 3, 0..70, 10);
-    curved.audio_gain_curve = Some(AutomationCurve {
+    curved.audio_gain_curve = Some(Box::new(AutomationCurve {
+        motion: None,
         keyframes: [(0, -120), (30, 20), (69, -60)]
             .map(|(at, value)| Keyframe {
                 at: TimeCode(at),
@@ -109,7 +110,7 @@ fn fixture() -> Fixture {
                 tangent_out: 0,
             })
             .to_vec(),
-    });
+    }));
     let document = Document {
         fps: rate,
         resolution: (64, 64),

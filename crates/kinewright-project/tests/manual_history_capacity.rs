@@ -45,6 +45,7 @@ fn heavy_document(clips: i64) -> Document {
             keyframes: BTreeMap::from([(
                 "exposure_milli_stops".into(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: (0..1000)
                         .map(|at| Keyframe {
                             at: TimeCode(at),

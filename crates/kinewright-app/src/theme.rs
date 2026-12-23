@@ -126,6 +126,15 @@ pub(crate) mod type_size {
 const INTER_MEDIUM: &str = "InterMedium";
 const INTER_SEMIBOLD: &str = "InterSemiBold";
 
+pub(crate) fn diamond(centre: egui::Pos2, reach: f32) -> Vec<egui::Pos2> {
+    vec![
+        egui::pos2(centre.x, centre.y - reach),
+        egui::pos2(centre.x + reach, centre.y),
+        egui::pos2(centre.x, centre.y + reach),
+        egui::pos2(centre.x - reach, centre.y),
+    ]
+}
+
 pub(crate) fn timecode_font() -> FontId {
     FontId::new(type_size::TIMECODE, FontFamily::Monospace)
 }

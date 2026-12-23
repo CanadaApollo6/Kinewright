@@ -387,34 +387,24 @@ impl KinewrightApp {
     pub(crate) fn keyboard_shortcuts(&mut self, ctx: &egui::Context) {
         let envelope_hover = self.focused_mut().envelope_hover.take();
         let key_lane_hover = self.focused_mut().key_lane_hover.take();
-        if ctx.egui_wants_keyboard_input() {
+        let graph_focused = crate::inspector_ui::graph_has_focus(ctx);
+        if !graph_focused && ctx.egui_wants_keyboard_input() {
             return;
         }
-        if envelope_hover.is_some()
-            && ctx.input(|input| {
-                !input.modifiers.ctrl
-                    && !input.modifiers.shift
-                    && !input.modifiers.alt
-                    && (input.key_pressed(egui::Key::Delete)
-                        || input.key_pressed(egui::Key::Backspace))
-            })
-            && self.remove_hovered_envelope_key(envelope_hover)
+        let delete =
+            ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace));
+        if delete
+            && ctx.input(|i| i.modifiers.is_none())
+            && ((envelope_hover.is_some() && self.remove_hovered_envelope_key(envelope_hover))
+                || (key_lane_hover.is_some() && self.remove_hovered_lane_key(key_lane_hover)))
         {
+            ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Delete);
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace);
+            });
             return;
         }
-        // MO1 R23: the lane arbitrates after the envelope — one pointer can
-        // only hover one of them, so the order is a tie-break that never
-        // fires, kept explicit.
-        if key_lane_hover.is_some()
-            && ctx.input(|input| {
-                !input.modifiers.ctrl
-                    && !input.modifiers.shift
-                    && !input.modifiers.alt
-                    && (input.key_pressed(egui::Key::Delete)
-                        || input.key_pressed(egui::Key::Backspace))
-            })
-            && self.remove_hovered_lane_key(key_lane_hover)
-        {
+        if graph_focused && delete {
             return;
         }
         if self.focused().transcript_selection.is_some()

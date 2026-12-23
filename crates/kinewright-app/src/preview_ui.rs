@@ -956,7 +956,7 @@ impl KinewrightApp {
         self.source_controls(ui, &asset, source_state, revalidation_pending);
     }
 
-    fn program_viewer(&mut self, ui: &mut egui::Ui, frame_height: f32) {
+    pub(crate) fn program_viewer(&mut self, ui: &mut egui::Ui, frame_height: f32) {
         let available_width = ui.available_width();
         let playhead_state = self.playhead_media_state();
         let blocked = playhead_state
@@ -2978,6 +2978,7 @@ pub(crate) mod mo2_tests {
         doc.tracks[0].clips[0].effects[0].keyframes.insert(
             "x_percent".into(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![Keyframe {
                     at: TimeCode(0),
                     value: 0,
@@ -3033,6 +3034,7 @@ pub(crate) mod mo2_tests {
                 tangent_out: 0,
             };
             let curve = AutomationCurve {
+                motion: None,
                 keyframes: vec![key],
             };
             let keys = &mut doc.tracks[0].clips[0].effects[0].keyframes;

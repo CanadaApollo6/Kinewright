@@ -6,12 +6,13 @@ use thiserror::Error;
 
 use crate::TimeCode;
 
-const CURVE_SCALE: i64 = 1_000_000;
+/// Time and progress at the end of a normalized interpolation segment.
+pub const CURVE_SCALE: i64 = 1_000_000;
 
 /// MO1 R31: the proven value bound. Every green H1–H3/H6 cell proves its
 /// property for key values within `±PROVEN_VALUE_BOUND`; the sweep test below
 /// pins every non-hold descriptor range plus the clip/track/bus/master curve
-/// ranges inside it, so every validated document evaluates inside the proof.
+/// ranges inside it. The Kani harness covers the five preset interpolations.
 pub const PROVEN_VALUE_BOUND: i64 = 1_000_000;
 
 /// MO1 review F3: the keep-outside position bound. `validate_ordered`
@@ -33,6 +34,14 @@ pub enum KeyframeInterpolation {
     EaseIn,
     EaseOut,
     EaseInOut,
+    /// Cubic timing curve from (0, 0) to (255, 255). X is elapsed time
+    /// and Y is progress from this key's value to the next.
+    Bezier {
+        x1: u8,
+        y1: u8,
+        x2: u8,
+        y2: u8,
+    },
 }
 
 /// One exact, clip-local parameter value on an automation curve.
@@ -72,10 +81,16 @@ const fn i64_is_zero(value: &i64) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct AutomationCurve {
     pub keyframes: Vec<Keyframe>,
+    /// Preset timing for refitting a clip effect when its project duration changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(default)]
+    pub motion: Option<Box<crate::MotionTiming>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum AutomationCurveError {
+    #[error("motion timing belongs to clip effects only")]
+    InvalidMotionOwner,
     #[error("automation curve must contain at least one keyframe")]
     Empty,
     #[error("automation keyframe positions must be non-negative")]
@@ -100,12 +115,15 @@ pub struct HoldStep {
 }
 
 impl AutomationCurve {
-    /// Validate the structural invariants shared by every automatable parameter.
+    /// Validate a curve for an audio parameter or envelope.
     ///
     /// # Errors
     ///
-    /// Returns an error for empty, negative, duplicate, or unsorted keyframes.
+    /// Rejects motion timing and empty, negative, duplicate, or unsorted keyframes.
     pub fn validate(&self) -> Result<(), AutomationCurveError> {
+        if self.motion.is_some() {
+            return Err(AutomationCurveError::InvalidMotionOwner);
+        }
         let Some(first) = self.keyframes.first() else {
             return Err(AutomationCurveError::Empty);
         };
@@ -290,6 +308,7 @@ pub fn rebase_clip_curve(
         return single_key_at(curve, TimeCode::ZERO, delta_local);
     }
     AutomationCurve {
+        motion: None,
         keyframes: keys.into_values().collect(),
     }
 }
@@ -321,6 +340,7 @@ pub fn clamp_project_curve(curve: &AutomationCurve, new_duration: TimeCode) -> A
     }
     insert_boundary_key(&mut keys, curve, boundary, boundary);
     AutomationCurve {
+        motion: None,
         keyframes: keys.into_values().collect(),
     }
 }
@@ -329,6 +349,7 @@ pub fn clamp_project_curve(curve: &AutomationCurve, new_duration: TimeCode) -> A
 /// `source`.
 fn single_key_at(curve: &AutomationCurve, at: TimeCode, source: TimeCode) -> AutomationCurve {
     AutomationCurve {
+        motion: None,
         keyframes: vec![boundary_key(curve, at, source)],
     }
 }
@@ -406,14 +427,33 @@ pub fn value_at_keys(keys: &[Keyframe], at: i64) -> Option<i64> {
     None
 }
 
-/// MO1 R31: slice-level easing kernel over `0..=CURVE_SCALE`, proved through
-/// H1 with all five kinds symbolic. Plain `i64` arithmetic: at the top of the
-/// domain (`t == 1_000_000`) `t * t` is at most `1e12` and the `EaseInOut`
-/// product `sq * (3S − 2t)` at most `3e12` — six orders below `i64::MAX` —
-/// and every green cell's passing overflow checks prove it.
+fn cubic_progress(value: i64, x1: u8, y1: u8, x2: u8, y2: u8) -> i64 {
+    const UNIT: i128 = 1_000_000_000;
+    const HANDLE_MAX: i128 = u8::MAX as i128;
+    const DENOMINATOR: i128 = HANDLE_MAX * UNIT * UNIT * UNIT / CURVE_SCALE as i128;
+    fn coordinate(t: i128, a: u8, b: u8) -> i128 {
+        let u = UNIT - t;
+        3 * u * t * (u * i128::from(a) + t * i128::from(b)) + HANDLE_MAX * t * t * t
+    }
+    let target = i128::from(value) * DENOMINATOR;
+    let (mut lo, mut hi) = (0, UNIT);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if coordinate(mid, x1, x2) < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let progress = (coordinate(lo, y1, y2) + DENOMINATOR / 2) / DENOMINATOR;
+    i64::try_from(progress).expect("cubic progress lies between its endpoints")
+}
+
+/// Evaluate a segment at a fraction of its duration, in millionths.
 #[must_use]
 pub fn ease_kernel(value: i64, interpolation: KeyframeInterpolation) -> i64 {
     match interpolation {
+        KeyframeInterpolation::Bezier { x1, y1, x2, y2 } => cubic_progress(value, x1, y1, x2, y2),
         KeyframeInterpolation::Hold => 0,
         KeyframeInterpolation::Linear => value,
         KeyframeInterpolation::EaseIn => value * value / CURVE_SCALE,
@@ -474,7 +514,10 @@ pub fn rebase_clip_curve_keep_outside(
     let mut shifted = Vec::with_capacity(curve.keyframes.len());
     shifted.resize(curve.keyframes.len(), curve.keyframes[0]);
     shift_keys_keep_outside(&curve.keyframes, delta_local.0, &mut shifted);
-    AutomationCurve { keyframes: shifted }
+    AutomationCurve {
+        motion: None,
+        keyframes: shifted,
+    }
 }
 
 #[cfg(test)]
@@ -483,6 +526,7 @@ mod tests {
 
     fn curve(interpolation: KeyframeInterpolation) -> AutomationCurve {
         AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(10),
@@ -500,6 +544,56 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn cubic_easing_solves_time_before_interpolating_the_value() {
+        let curve: AutomationCurve = serde_json::from_value(serde_json::json!({
+            "keyframes": [
+                {"at":0,"value":0,"interpolation":{"bezier":{"x1":0,"y1":0,"x2":0,"y2":255}}},
+                {"at":8,"value":1000,"interpolation":"linear"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(curve.value_at(TimeCode(1)), Some(500));
+        assert_eq!(curve.value_at(TimeCode(0)), Some(0));
+        assert_eq!(curve.value_at(TimeCode(8)), Some(1000));
+        let encoded = serde_json::to_vec(&curve).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<AutomationCurve>(&encoded).unwrap(),
+            curve
+        );
+    }
+
+    #[test]
+    fn crossed_and_vertical_handles_stay_bounded_and_preserve_endpoints() {
+        for x1 in [0, 1, 128, 255] {
+            for x2 in [0, 127, 254, 255] {
+                for (y1, y2) in [(255, 0), (0, 255), (255, 255), (0, 0), (x1, x2)] {
+                    let kind = KeyframeInterpolation::Bezier { x1, y1, x2, y2 };
+                    assert_eq!(ease_kernel(0, kind), 0);
+                    assert_eq!(ease_kernel(CURVE_SCALE, kind), CURVE_SCALE);
+                    let mut last = 0;
+                    for t in (0..=CURVE_SCALE).step_by(1000) {
+                        let eased = ease_kernel(t, kind);
+                        assert!((last..=CURVE_SCALE).contains(&eased));
+                        if (x1, x2) == (y1, y2) {
+                            assert_eq!(eased, t);
+                        }
+                        last = eased;
+                    }
+                }
+            }
+        }
+        let steep = KeyframeInterpolation::Bezier {
+            x1: 255,
+            y1: 0,
+            x2: 0,
+            y2: 255,
+        };
+        assert!(ease_kernel(499_999, steep) < 500_000);
+        assert_eq!(ease_kernel(500_000, steep), 500_000);
+        assert!(ease_kernel(500_001, steep) > 500_000);
     }
 
     #[test]
@@ -558,7 +652,13 @@ mod tests {
         assert!(held.holds_at(TimeCode(19)));
         assert_eq!(held.value_at(TimeCode(20)), Some(100));
         // An empty curve has no value to change.
-        assert!(AutomationCurve { keyframes: vec![] }.holds_at(TimeCode(3)));
+        assert!(
+            AutomationCurve {
+                motion: None,
+                keyframes: vec![]
+            }
+            .holds_at(TimeCode(3))
+        );
     }
 
     /// AU4 §3.1: `hold_step_at` is `Some` exactly at a key whose *preceding*
@@ -566,6 +666,7 @@ mod tests {
     #[test]
     fn hold_step_at_reports_the_held_value_and_the_following_key() {
         let stepped = AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(10),
@@ -626,6 +727,7 @@ mod tests {
     #[test]
     fn validate_ordered_is_sign_agnostic_but_still_ordered() {
         let ordered = |positions: &[i64]| AutomationCurve {
+            motion: None,
             keyframes: positions
                 .iter()
                 .map(|at| Keyframe {
@@ -668,6 +770,7 @@ mod tests {
     fn validate_ordered_bounds_keyframe_positions() {
         let bound = super::MAX_KEY_FRAME_OFFSET;
         let ordered = |positions: &[i64]| AutomationCurve {
+            motion: None,
             keyframes: positions
                 .iter()
                 .map(|at| Keyframe {
@@ -697,10 +800,15 @@ mod tests {
     #[test]
     fn rejects_empty_negative_duplicate_and_unsorted_curves() {
         assert_eq!(
-            AutomationCurve { keyframes: vec![] }.validate(),
+            AutomationCurve {
+                motion: None,
+                keyframes: vec![]
+            }
+            .validate(),
             Err(AutomationCurveError::Empty)
         );
         let invalid = |positions: &[i64]| AutomationCurve {
+            motion: None,
             keyframes: positions
                 .iter()
                 .map(|at| Keyframe {
@@ -781,6 +889,7 @@ mod tests {
         // reads back exactly, never touching the value maths.
         let giant = 9_007_199_254_740_991_i64;
         let held = AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -803,6 +912,7 @@ mod tests {
         // A `Linear` curve whose key-value difference overflows `i64`
         // returns `None` instead of panicking or wrapping.
         let overflowing = AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -826,6 +936,7 @@ mod tests {
         // returns `None`; at the midpoint (eased 5e5 → 9e18, fits) it
         // still reads back exactly.
         let wide = AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -855,6 +966,7 @@ mod tests {
     #[test]
     fn hold_arm_reads_back_before_overflowable_subtraction() {
         let held = AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -882,6 +994,7 @@ mod tests {
     #[test]
     fn method_matches_kernel_and_i64_matches_i128_in_bounds() {
         let reference = AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -942,6 +1055,12 @@ mod tests {
             KeyframeInterpolation::EaseIn,
             KeyframeInterpolation::EaseOut,
             KeyframeInterpolation::EaseInOut,
+            KeyframeInterpolation::Bezier {
+                x1: 255,
+                y1: 0,
+                x2: 0,
+                y2: 255,
+            },
         ] {
             for (start_value, end_value) in [
                 (-1_000_000, 1_000_000),
@@ -1000,6 +1119,10 @@ mod tests {
                 let offset = i128::from(at - start.at.0);
                 let linear = offset.saturating_mul(SCALE) / span;
                 let eased = match start.interpolation {
+                    KeyframeInterpolation::Bezier { .. } => i128::from(ease_kernel(
+                        i64::try_from(linear).unwrap(),
+                        start.interpolation,
+                    )),
                     KeyframeInterpolation::Hold => 0,
                     KeyframeInterpolation::Linear => linear,
                     KeyframeInterpolation::EaseIn => linear * linear / SCALE,
@@ -1065,9 +1188,6 @@ mod tests {
         );
     }
 
-    /// MO1 R6: evaluation ignores both tangent fields for every
-    /// interpolation kind — no `KeyframeInterpolation` variant was added, so
-    /// every existing match stays exhaustive and behaviour is unchanged.
     #[test]
     fn nonzero_tangents_change_no_evaluation() {
         for kind in [
@@ -1076,8 +1196,15 @@ mod tests {
             KeyframeInterpolation::EaseIn,
             KeyframeInterpolation::EaseOut,
             KeyframeInterpolation::EaseInOut,
+            KeyframeInterpolation::Bezier {
+                x1: 255,
+                y1: 0,
+                x2: 0,
+                y2: 255,
+            },
         ] {
             let plain = AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode(0),
@@ -1096,6 +1223,7 @@ mod tests {
                 ],
             };
             let keyed = AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         tangent_in: -1_000_000,
@@ -1124,6 +1252,7 @@ mod tests {
     #[test]
     fn keep_outside_shift_preserves_tangents_verbatim() {
         let curve = AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(10),
@@ -1183,7 +1312,10 @@ mod tests {
                 tangent_out: 0,
             },
         ];
-        let orig = AutomationCurve { keyframes: keys };
+        let orig = AutomationCurve {
+            motion: None,
+            keyframes: keys,
+        };
         for delta in [-32, -20, -1, 0, 1, 7, 32] {
             let shifted = super::rebase_clip_curve_keep_outside(&orig, TimeCode(delta));
             for at in [-8, -1, 0, 5, 10, 17, 25, 33, 40, 41, 64] {
@@ -1200,9 +1332,26 @@ mod tests {
 mod mo1_proptest {
     use proptest::prelude::*;
 
-    use super::{AutomationCurve, Keyframe, KeyframeInterpolation, PROVEN_VALUE_BOUND, TimeCode};
+    use super::{
+        AutomationCurve, CURVE_SCALE, Keyframe, KeyframeInterpolation, PROVEN_VALUE_BOUND,
+        TimeCode, ease_kernel,
+    };
 
     proptest! {
+        #[test]
+        fn cubic_progress_is_bounded_for_all_handle_orders(
+            [x1, y1, x2, y2] in any::<[u8; 4]>(),
+            a in 0..=CURVE_SCALE,
+            b in 0..=CURVE_SCALE,
+        ) {
+            let easing = KeyframeInterpolation::Bezier { x1, y1, x2, y2 };
+            let start = ease_kernel(a.min(b), easing);
+            let end = ease_kernel(a.max(b), easing);
+            prop_assert!(0 <= start && start <= end && end <= CURVE_SCALE);
+            prop_assert_eq!(ease_kernel(0, easing), 0);
+            prop_assert_eq!(ease_kernel(CURVE_SCALE, easing), CURVE_SCALE);
+        }
+
         /// MO1 R33 fallback (erratum MR1): H6 translation-equivariance as proptest
         /// plus segment-local reasoning — H6-N2 as Kani timed out at 900 s.
         ///
@@ -1219,14 +1368,15 @@ mod mo1_proptest {
         /// order; H1–H3 prove the evaluation properties; this proptest covers
         /// their composition over randomized curves, deltas, and frames.
         /// Randomized H6: shifted keys read the shifted frame identically.
-        /// Values `±PROVEN_VALUE_BOUND`, all five kinds, `|delta| <= 32`,
+        /// Values `±PROVEN_VALUE_BOUND`, all kinds, `|delta| <= 32`,
         /// frames covering tails plus the keyed interval.
         #[test]
         fn proptest_translation_equivariance(
             base in 0..=8i64,
             gap_vals in prop::collection::vec(1..=8i64, 5),
             val_vals in prop::collection::vec(-PROVEN_VALUE_BOUND..=PROVEN_VALUE_BOUND, 6),
-            tag_vals in prop::collection::vec(0..5u8, 6),
+            tag_vals in prop::collection::vec(0..6u8, 6),
+            handles in any::<[u8; 4]>(),
             key_count in 2..=6usize,
             delta in -32..=32i64,
             at in -8..=64i64,
@@ -1247,13 +1397,14 @@ mod mo1_proptest {
                         1 => KeyframeInterpolation::Linear,
                         2 => KeyframeInterpolation::EaseIn,
                         3 => KeyframeInterpolation::EaseOut,
-                        _ => KeyframeInterpolation::EaseInOut,
+                        4 => KeyframeInterpolation::EaseInOut,
+                        _ => KeyframeInterpolation::Bezier { x1: handles[0], y1: handles[1], x2: handles[2], y2: handles[3] },
                     },
                     tangent_in: 0,
                     tangent_out: 0,
                 })
                 .collect();
-            let orig = AutomationCurve { keyframes: keys };
+            let orig = AutomationCurve { motion: None, keyframes: keys };
             let shifted = super::rebase_clip_curve_keep_outside(&orig, TimeCode(delta));
             let expected = orig.value_at(TimeCode(at));
             let actual = shifted.value_at(TimeCode(at - delta));
@@ -1287,7 +1438,11 @@ mod mo1_proofs {
 
     const VMAX: i64 = super::PROVEN_VALUE_BOUND;
 
-    fn kind_of(tag: u8) -> KeyframeInterpolation {
+    fn unexpected_bezier(_: i64, _: u8, _: u8, _: u8, _: u8) -> i64 {
+        unreachable!("preset interpolation reached the Bézier solver")
+    }
+
+    fn preset_interpolation(tag: u8) -> KeyframeInterpolation {
         match tag {
             0 => KeyframeInterpolation::Hold,
             1 => KeyframeInterpolation::Linear,
@@ -1344,14 +1499,14 @@ mod mo1_proofs {
             Keyframe {
                 at: TimeCode(ats[0]),
                 value: values[0],
-                interpolation: kind_of(tags[0]),
+                interpolation: preset_interpolation(tags[0]),
                 tangent_in: 0,
                 tangent_out: 0,
             },
             Keyframe {
                 at: TimeCode(ats[1]),
                 value: values[1],
-                interpolation: kind_of(tags[1]),
+                interpolation: preset_interpolation(tags[1]),
                 tangent_in: 0,
                 tangent_out: 0,
             },
@@ -1370,21 +1525,21 @@ mod mo1_proofs {
             Keyframe {
                 at: TimeCode(ats[0]),
                 value: values[0],
-                interpolation: kind_of(tags[0]),
+                interpolation: preset_interpolation(tags[0]),
                 tangent_in: 0,
                 tangent_out: 0,
             },
             Keyframe {
                 at: TimeCode(ats[1]),
                 value: values[1],
-                interpolation: kind_of(tags[1]),
+                interpolation: preset_interpolation(tags[1]),
                 tangent_in: 0,
                 tangent_out: 0,
             },
             Keyframe {
                 at: TimeCode(ats[2]),
                 value: values[2],
-                interpolation: kind_of(tags[2]),
+                interpolation: preset_interpolation(tags[2]),
                 tangent_in: 0,
                 tangent_out: 0,
             },
@@ -1404,28 +1559,28 @@ mod mo1_proofs {
             Keyframe {
                 at: TimeCode(ats[0]),
                 value: values[0],
-                interpolation: kind_of(tags[0]),
+                interpolation: preset_interpolation(tags[0]),
                 tangent_in: 0,
                 tangent_out: 0,
             },
             Keyframe {
                 at: TimeCode(ats[1]),
                 value: values[1],
-                interpolation: kind_of(tags[1]),
+                interpolation: preset_interpolation(tags[1]),
                 tangent_in: 0,
                 tangent_out: 0,
             },
             Keyframe {
                 at: TimeCode(ats[2]),
                 value: values[2],
-                interpolation: kind_of(tags[2]),
+                interpolation: preset_interpolation(tags[2]),
                 tangent_in: 0,
                 tangent_out: 0,
             },
             Keyframe {
                 at: TimeCode(ats[3]),
                 value: values[3],
-                interpolation: kind_of(tags[3]),
+                interpolation: preset_interpolation(tags[3]),
                 tangent_in: 0,
                 tangent_out: 0,
             },
@@ -1443,14 +1598,14 @@ mod mo1_proofs {
             Keyframe {
                 at: TimeCode(ats[0]),
                 value: values[0],
-                interpolation: kind_of(tags[0]),
+                interpolation: preset_interpolation(tags[0]),
                 tangent_in: 0,
                 tangent_out: 0,
             },
             Keyframe {
                 at: TimeCode(ats[1]),
                 value: values[1],
-                interpolation: kind_of(tags[1]),
+                interpolation: preset_interpolation(tags[1]),
                 tangent_in: 0,
                 tangent_out: 0,
             },
@@ -1466,21 +1621,21 @@ mod mo1_proofs {
             Keyframe {
                 at: TimeCode(ats[0]),
                 value: values[0],
-                interpolation: kind_of(tags[0]),
+                interpolation: preset_interpolation(tags[0]),
                 tangent_in: 0,
                 tangent_out: 0,
             },
             Keyframe {
                 at: TimeCode(ats[1]),
                 value: values[1],
-                interpolation: kind_of(tags[1]),
+                interpolation: preset_interpolation(tags[1]),
                 tangent_in: 0,
                 tangent_out: 0,
             },
             Keyframe {
                 at: TimeCode(ats[2]),
                 value: values[2],
-                interpolation: kind_of(tags[2]),
+                interpolation: preset_interpolation(tags[2]),
                 tangent_in: 0,
                 tangent_out: 0,
             },
@@ -1496,28 +1651,28 @@ mod mo1_proofs {
             Keyframe {
                 at: TimeCode(ats[0]),
                 value: values[0],
-                interpolation: kind_of(tags[0]),
+                interpolation: preset_interpolation(tags[0]),
                 tangent_in: 0,
                 tangent_out: 0,
             },
             Keyframe {
                 at: TimeCode(ats[1]),
                 value: values[1],
-                interpolation: kind_of(tags[1]),
+                interpolation: preset_interpolation(tags[1]),
                 tangent_in: 0,
                 tangent_out: 0,
             },
             Keyframe {
                 at: TimeCode(ats[2]),
                 value: values[2],
-                interpolation: kind_of(tags[2]),
+                interpolation: preset_interpolation(tags[2]),
                 tangent_in: 0,
                 tangent_out: 0,
             },
             Keyframe {
                 at: TimeCode(ats[3]),
                 value: values[3],
-                interpolation: kind_of(tags[3]),
+                interpolation: preset_interpolation(tags[3]),
                 tangent_in: 0,
                 tangent_out: 0,
             },
@@ -1553,13 +1708,10 @@ mod mo1_proofs {
 
     /// H2 check: every key reads back its own value at its own frame.
     fn check_exact(keys: &[Keyframe]) -> bool {
-        let mut ok = true;
-        let mut index = 0;
-        while index < keys.len() {
-            ok &= super::value_at_keys(keys, keys[index].at.0) == Some(keys[index].value);
-            index += 1;
-        }
-        ok
+        let index: usize = kani::any();
+        kani::assume(index < keys.len());
+        let key = keys[index];
+        super::value_at_keys(keys, key.at.0) == Some(key.value)
     }
 
     /// H3 check: at-or-outside either end clamps to the end key's value.
@@ -1597,6 +1749,7 @@ mod mo1_proofs {
     // H1: between two keys, the value stays within [min, max] of the
     // containing pair, for all five interpolation kinds (all monotone).
     #[kani::proof]
+    #[kani::stub(super::cubic_progress, unexpected_bezier)]
     #[kani::unwind(8)]
     fn mo1_h1_n2() {
         let keys = sym_keys_2();
@@ -1611,6 +1764,7 @@ mod mo1_proofs {
     }
 
     #[kani::proof]
+    #[kani::stub(super::cubic_progress, unexpected_bezier)]
     #[kani::unwind(8)]
     fn mo1_h1_n3() {
         let keys = sym_keys_3();
@@ -1625,6 +1779,7 @@ mod mo1_proofs {
     }
 
     #[kani::proof]
+    #[kani::stub(super::cubic_progress, unexpected_bezier)]
     #[kani::unwind(8)]
     fn mo1_h1_n4() {
         let keys = sym_keys_4();
@@ -1640,6 +1795,7 @@ mod mo1_proofs {
 
     // H2: evaluation at a key's exact frame equals that key's value.
     #[kani::proof]
+    #[kani::stub(super::cubic_progress, unexpected_bezier)]
     #[kani::unwind(8)]
     fn mo1_h2_n2() {
         let keys = sym_keys_2();
@@ -1650,6 +1806,7 @@ mod mo1_proofs {
     }
 
     #[kani::proof]
+    #[kani::stub(super::cubic_progress, unexpected_bezier)]
     #[kani::unwind(8)]
     fn mo1_h2_n3() {
         let keys = sym_keys_3();
@@ -1660,6 +1817,7 @@ mod mo1_proofs {
     }
 
     #[kani::proof]
+    #[kani::stub(super::cubic_progress, unexpected_bezier)]
     #[kani::unwind(8)]
     fn mo1_h2_n4() {
         let keys = sym_keys_4();
@@ -1671,6 +1829,7 @@ mod mo1_proofs {
 
     // H3: evaluation clamps outside the first/last key.
     #[kani::proof]
+    #[kani::stub(super::cubic_progress, unexpected_bezier)]
     #[kani::unwind(8)]
     fn mo1_h3_n2() {
         let keys = sym_keys_2();
@@ -1683,6 +1842,7 @@ mod mo1_proofs {
     }
 
     #[kani::proof]
+    #[kani::stub(super::cubic_progress, unexpected_bezier)]
     #[kani::unwind(8)]
     fn mo1_h3_n3() {
         let keys = sym_keys_3();
@@ -1695,6 +1855,7 @@ mod mo1_proofs {
     }
 
     #[kani::proof]
+    #[kani::stub(super::cubic_progress, unexpected_bezier)]
     #[kani::unwind(8)]
     fn mo1_h3_n4() {
         let keys = sym_keys_4();

@@ -6037,6 +6037,7 @@ mod tests {
             keyframes: BTreeMap::from([(
                 "exposure_milli_stops".to_owned(),
                 kinewright_core::AutomationCurve {
+                    motion: None,
                     keyframes: vec![kinewright_core::Keyframe {
                         at: kinewright_core::TimeCode::ZERO,
                         value: 250,
@@ -6400,6 +6401,7 @@ mod tests {
         node.keyframes.insert(
             "gain_red_thousandths".to_owned(),
             kinewright_core::AutomationCurve {
+                motion: None,
                 keyframes: vec![kinewright_core::Keyframe {
                     at: kinewright_core::TimeCode::ZERO,
                     value: 1_200,
@@ -6688,6 +6690,7 @@ mod tests {
         node.keyframes.insert(
             "master_y1".to_owned(),
             kinewright_core::AutomationCurve {
+                motion: None,
                 keyframes: vec![kinewright_core::Keyframe {
                     at: kinewright_core::TimeCode::ZERO,
                     value: 4_000,
@@ -8176,6 +8179,7 @@ mod tests {
         node.keyframes.insert(
             "matte_window0_shape_token".to_owned(),
             kinewright_core::AutomationCurve {
+                motion: None,
                 keyframes: vec![kinewright_core::Keyframe {
                     at: TimeCode(0),
                     value: 1,
@@ -8226,6 +8230,7 @@ mod tests {
         node.keyframes.insert(
             "matte_mix_basis_points".to_owned(),
             kinewright_core::AutomationCurve {
+                motion: None,
                 keyframes: vec![kinewright_core::Keyframe {
                     at: TimeCode(0),
                     value: 5_000,
@@ -8920,6 +8925,7 @@ mod tests {
     #[test]
     fn secondary_plan_moves_a_window_on_a_node_whose_matte_enabled_is_keyframed() {
         let hold = |value: i64| kinewright_core::AutomationCurve {
+            motion: None,
             keyframes: vec![kinewright_core::Keyframe {
                 at: TimeCode(0),
                 value,
