@@ -217,6 +217,7 @@ fn keyed_effect(
         keyframes: BTreeMap::from([(
             parameter.to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![Keyframe {
                     at: TimeCode(10),
                     value,

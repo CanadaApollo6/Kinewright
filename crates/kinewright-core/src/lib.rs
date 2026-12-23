@@ -38,6 +38,7 @@ mod incident;
 mod journal;
 mod media;
 mod model;
+mod motion_timing;
 mod multicam;
 mod operation;
 pub mod output_review;
@@ -271,6 +272,7 @@ pub use model::{
     validate_lut_asset,
 };
 pub use model::{clip_support_fields, document_support_fields, operation_support_fields};
+pub use motion_timing::{MOTION_EFFECT_NAMES, MotionTiming, ProtectedFrames};
 pub use multicam::{
     ReframeFocusBounds, SpeakerAngleAssignment, SpeakerMulticamCut, SpeakerMulticamError,
     SpeakerMulticamPlan, SpeakerMulticamSettings, SubjectCenterBasisPointSample,

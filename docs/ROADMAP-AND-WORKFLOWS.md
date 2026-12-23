@@ -27,13 +27,12 @@ should be able to pick up any proposed edit, inspect it, change it and undo it.
 | 8 | 3D and visual effects | Place models and particles beside footage. Match the camera, depth, light and motion blur. Revisit the [Blender design](BL0-BLENDER-PROGRAMME.md) before choosing a renderer. |
 | 9 | Agent intelligence | Carry story intent and project style across a long edit. Explain take choices, check continuity and apply creative notes selectively. Exercise these skills throughout the preceding work. |
 
-### Follow-up for motion graphics
+### Motion graphics checkpoint
 
-Today a preset fits the clip when you apply it. After a trim, reapply the preset
-to fit the new duration. The next step for templates is to keep the entrance and
-exit timing through later trims, including changes made by the agent. Test this by
-shortening a title after adjusting a Bézier handle. Both the entrance and exit
-should keep their timing and the edited curve should survive.
+[Saved moves fit later trims](AGENT-EDITING-REVIEW.md#trim-a-clip-with-a-saved-move)
+by the editor or the agent. A title can keep its entrance, exit, and edited
+Bézier handles as its duration changes. Reuse this timing for editable title
+templates. Keep the text and layout editable as well.
 
 ### Practice edits
 
@@ -199,7 +198,7 @@ This table says what exists and what each track could do next. The
 | Track | Working today | Next, when it is needed |
 | --- | --- | --- |
 | Editorial and long-form | Three-point edits, slip/roll/slide, replace, fit-to-fill, bins, string-outs, sync groups, transcript editing, independent Source and Program viewers with track patching, selecting several clips at once | Copy and paste of clips, project resolution and frame-rate settings |
-| Motion, compositing, and retiming | GPU compositor, keyframe editing, full transform, blend modes, adjustment and solid clips, composite shots, stills, transitions, masks, chroma key, a tracker, constant-speed controls | Behaviors and presets, attaching to a track, 3D, particles, speed ramps, track mattes |
+| Motion, compositing, and retiming | GPU compositor, keyframe editing, full transform, blend modes, adjustment and solid clips, composite shots, stills, transitions, masks, chroma key, a tracker, constant-speed controls | Title templates, attaching a layer to a track, 3D, particles, speed ramps, track mattes |
 | Colour | Managed SDR Rec.709 from import to delivery, primaries, wheels, curves, project-owned LUTs, windows and qualifiers, scopes, shot matching, QC, 8- and 10-bit H.264 | HDR (CC8, CC9) in the background lane |
 | Audio | Track, bus and master mixing, parametric EQ, dynamics, loudness metering and delivery, clip envelopes and automation, noise, hum and click repair, room tone | Riel's listening sessions, outdoor audio repair for job A |
 | Media and interchange | Verified source identity, relink, scoped cache clearing, hostile-media policy, sandboxed decoding, OTIO and FCPXML import | Proxies and hardware decoding. More formats are parked |
@@ -722,9 +721,10 @@ CPU-reference twins; and an agent tracker that prepares keyframe operations.
 MO3 added composite shots: layers can be grouped into one clip, reused, nested and opened
 on their own.
 
-The limits: only masks, colour windows and reframing can follow a track. Speed is
-constant per clip, and sound is muted under it. Titles animate as a whole, with no
-presets or templates. Everything is flat, with no depth or camera.
+Only masks, colour windows and reframing can follow a track. Speed is constant
+per clip, and sound is muted under it. Titles support motion presets for the
+whole clip. Per-character animation and editable title templates are still
+planned. Everything is flat, with no depth or camera.
 
 ### Motion architecture principles
 
@@ -765,7 +765,7 @@ presets or templates. Everything is flat, with no depth or camera.
 | **MO3 — Composite shots (built)**, designed as “compound clips” | `CompositeShot` table with unique IDs and cycle validation; opening a shot swaps its timeline into the document; nested frame mapping; audio mixdown; make/break with step in/out; multi-select on the timeline | No golden byte changes; a nest renders as its flat equivalent (both lanes); mixdown nulls; plays on the main timeline as smoothly as the flat equivalent, without a proxy; served quad unchanged |
 | MO4 — Speed ramps and time remap | `ClipTimeMap`; `Clip.time_remap` with keep-outside survival; Nearest/Blend sampling; rubber-band retime editor; budgeted `plan_speed_ramp` | Ramps hold endpoints across trims; reverse mirrors the source walk; Hold-vs-Hide differ at the boundary; pinned blend-vs-nearest diff; served quad unchanged |
 | MO5 — Mattes and keys | Multi-window `mask`, track-nominated mattes, `chroma_key` polish, tracker-driven mask planner with decimation and refusal | Matte containment on both lanes; track mattes match references; tracked mask holds with pinned occlusion behaviour; served quad unchanged |
-| MO6 — Behaviors, titles and templates | Part 1 includes behaviours, motion and effect presets, protected entrances and exits, and Bézier handles. Part 2 adds a typewriter field, templates-as-sequences with field bindings, built-in set, specified transparent-export shape | Animated lower third on both lanes; template round-trips bound; presets apply keys verbatim; a behavior renders the same every time and matches its keyframed version; built-ins match pinned renders; served quad unchanged |
+| MO6 — Behaviors, titles and templates | Part 1 includes behaviours, motion and effect presets, entrances and exits that survive trims, and Bézier handles. Part 2 adds a typewriter field, templates-as-sequences with field bindings, built-in set, specified transparent-export shape | Animated lower third on both lanes; template round-trips bound; presets preserve key values and fit timing on trims; a behavior renders the same every time and matches its keyframed version; built-ins match pinned renders; served quad unchanged |
 | MO7 — Workflow evaluation | Scenario authority with synthetic sources, technical gates as ordinary tests on both CI operating systems, scripted agent and person paths, a motion-workflow eval suite with blinded review, the IN3 post-render cut-boundary self-check over every scenario output, and an adversarial critic pass with timecoded evidence | All gates green on both OSes with lanes named; every workflow completable by agent and by hand; budgets green; human reviewer left only creative questions |
 | MO8 — Attach to a track | Saved tracks, and layers, effects or composite shots that follow them | Set by its design |
 | MO9 — Particles | Emitters placed in the scene, with a few presets | Set by its design |

@@ -2978,6 +2978,7 @@ pub(crate) mod mo2_tests {
         doc.tracks[0].clips[0].effects[0].keyframes.insert(
             "x_percent".into(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![Keyframe {
                     at: TimeCode(0),
                     value: 0,
@@ -3033,6 +3034,7 @@ pub(crate) mod mo2_tests {
                 tangent_out: 0,
             };
             let curve = AutomationCurve {
+                motion: None,
                 keyframes: vec![key],
             };
             let keys = &mut doc.tracks[0].clips[0].effects[0].keyframes;

@@ -1232,6 +1232,7 @@ mod tests {
 
     fn curve(keys: &[Keyframe]) -> AutomationCurve {
         AutomationCurve {
+            motion: None,
             keyframes: keys.to_vec(),
         }
     }

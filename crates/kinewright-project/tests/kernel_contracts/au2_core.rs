@@ -421,6 +421,7 @@ fn keyed_effect(
         keyframes: BTreeMap::from([(
             parameter.to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![Keyframe {
                     at: TimeCode(10),
                     value,
@@ -1126,6 +1127,7 @@ fn the_master_chain_carries_the_bus_rules_with_master_flavoured_errors() {
                     keyframes: BTreeMap::from([(
                         "gain_tenth_db".to_owned(),
                         AutomationCurve {
+                            motion: None,
                             keyframes: vec![Keyframe {
                                 at: TimeCode(60),
                                 value: -60,
@@ -1443,6 +1445,7 @@ fn a_coalesced_bus_fader_drag_is_one_undo_entry() {
 fn bus_effects_reject_disabled_or_keyframed_enable() {
     let base = document_with_one_clip();
     let curve = AutomationCurve {
+        motion: None,
         keyframes: vec![Keyframe {
             at: TimeCode(0),
             value: 1,
@@ -1498,6 +1501,7 @@ fn bus_effect_curves_still_reject_negative_positions() {
         keyframes: BTreeMap::from([(
             "gain_tenth_db".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode(-10),
@@ -1540,6 +1544,7 @@ fn bus_effect_curves_still_reject_negative_positions() {
 fn master_effects_reject_disabled_or_keyframed_enable() {
     let base = document_with_one_clip();
     let curve = AutomationCurve {
+        motion: None,
         keyframes: vec![Keyframe {
             at: TimeCode(0),
             value: 0,

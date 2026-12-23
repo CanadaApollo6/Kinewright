@@ -116,8 +116,11 @@ fn clip_payload(clip: &Clip) -> Result<u64, BudgetError> {
         } else {
             payload(&clip.effects)?
         },
-        clip.audio_gain_curve.as_ref().map_or(Ok(0), |curve| {
-            allocation::<crate::Keyframe>(curve.keyframes.capacity())
+        clip.audio_gain_curve.as_deref().map_or(Ok(0), |curve| {
+            sum([
+                size_of::<crate::AutomationCurve>() as u64 + 16,
+                allocation::<crate::Keyframe>(curve.keyframes.capacity())?,
+            ])
         })?,
         clip.enabled_curve.as_ref().map_or(Ok(0), |curve| {
             allocation::<crate::Keyframe>(curve.keyframes.capacity())
@@ -168,9 +171,12 @@ pub(crate) fn operation_owned_bytes(operation: &crate::Operation) -> Result<u64,
 }
 fn transport_clip_payload(clip: &Clip) -> Result<u64, BudgetError> {
     let mut bytes = sum([clip_payload(clip)?, transport_padding(&clip.effects)?])?;
-    for curve in [&clip.audio_gain_curve, &clip.enabled_curve]
-        .into_iter()
-        .flatten()
+    for curve in [
+        clip.audio_gain_curve.as_deref(),
+        clip.enabled_curve.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
     {
         bytes = sum([bytes, transport_padding(&curve.keyframes)?])?;
     }

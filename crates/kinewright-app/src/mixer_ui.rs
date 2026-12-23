@@ -2516,6 +2516,7 @@ mod tests {
     /// A two-key ride over the fixture's 30 project frames (AU4 §2.5).
     fn gain_ride() -> kinewright_core::AutomationCurve {
         kinewright_core::AutomationCurve {
+            motion: None,
             keyframes: vec![
                 kinewright_core::Keyframe {
                     at: TimeCode::ZERO,
@@ -2537,6 +2538,7 @@ mod tests {
 
     fn pan_ride() -> kinewright_core::AutomationCurve {
         kinewright_core::AutomationCurve {
+            motion: None,
             keyframes: vec![kinewright_core::Keyframe {
                 at: TimeCode::ZERO,
                 value: -40,

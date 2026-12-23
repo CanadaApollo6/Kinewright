@@ -419,6 +419,7 @@ fn document_and_every_operation_variant_round_trip_through_json() {
             track: TrackId(1),
             parameter: "pan_percent".to_owned(),
             curve: Some(AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode::ZERO,
@@ -558,6 +559,7 @@ fn document_and_every_operation_variant_round_trip_through_json() {
             effect: EffectId(1),
             name: "percent".to_owned(),
             curve: AutomationCurve {
+                motion: None,
                 keyframes: vec![Keyframe {
                     at: TimeCode::ZERO,
                     value: 25,
@@ -591,6 +593,7 @@ fn document_and_every_operation_variant_round_trip_through_json() {
         Operation::SetClipGainEnvelope {
             clip: ClipId(1),
             curve: Some(AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode::ZERO,
@@ -687,6 +690,7 @@ fn document_and_every_operation_variant_round_trip_through_json() {
         Operation::SetClipEnabledCurve {
             clip: ClipId(1),
             curve: Some(AutomationCurve {
+                motion: None,
                 keyframes: vec![Keyframe {
                     at: TimeCode::ZERO,
                     value: 1,
@@ -2689,6 +2693,7 @@ fn primary_correction_operations_validate_bounds_and_keyframes() {
     }
 
     let curve = AutomationCurve {
+        motion: None,
         keyframes: vec![
             Keyframe {
                 at: TimeCode::ZERO,
@@ -2728,6 +2733,7 @@ fn primary_correction_operations_validate_bounds_and_keyframes() {
             effect: EffectId(7),
             name: "contrast_pivot_basis_points".to_owned(),
             curve: AutomationCurve {
+                motion: None,
                 keyframes: vec![Keyframe {
                     at: TimeCode::ZERO,
                     value: 10_001,
@@ -2815,6 +2821,7 @@ fn effect_keyframes_are_exact_validated_and_atomically_clearable() {
     .apply_with_history_oracle(&mut doc)
     .unwrap();
     let curve = AutomationCurve {
+        motion: None,
         keyframes: vec![
             Keyframe {
                 at: TimeCode::ZERO,
@@ -2844,38 +2851,35 @@ fn effect_keyframes_are_exact_validated_and_atomically_clearable() {
     assert_eq!(effect.integer_parameter_at("percent", TimeCode(5)), Some(0));
     assert_eq!(effect.keyframes.get("percent"), Some(&curve));
 
-    // MO1 R13: negative and past-the-end keys now pass ordered-only
-    // validation (see the au4 keep-outside matrix); unordered, out-of-range,
-    // and empty curves are still refused.
+    let at_five = |value| Keyframe {
+        at: TimeCode(5),
+        value,
+        interpolation: KeyframeInterpolation::Linear,
+        tangent_in: 0,
+        tangent_out: 0,
+    };
+    let mut fitted = curve.clone();
+    fitted
+        .fit_motion(
+            kinewright_core::ProtectedFrames::default(),
+            TimeCode(20),
+            doc.clip_duration(doc.clip(ClipId(1)).unwrap()).unwrap(),
+        )
+        .unwrap();
     for invalid in [
+        fitted,
         AutomationCurve {
-            keyframes: vec![
-                Keyframe {
-                    at: TimeCode(5),
-                    value: 0,
-                    interpolation: KeyframeInterpolation::Linear,
-                    tangent_in: 0,
-                    tangent_out: 0,
-                },
-                Keyframe {
-                    at: TimeCode(5),
-                    value: 50,
-                    interpolation: KeyframeInterpolation::Linear,
-                    tangent_in: 0,
-                    tangent_out: 0,
-                },
-            ],
+            motion: None,
+            keyframes: vec![at_five(0), at_five(50)],
         },
         AutomationCurve {
-            keyframes: vec![Keyframe {
-                at: TimeCode(5),
-                value: 101,
-                interpolation: KeyframeInterpolation::Linear,
-                tangent_in: 0,
-                tangent_out: 0,
-            }],
+            motion: None,
+            keyframes: vec![at_five(101)],
         },
-        AutomationCurve { keyframes: vec![] },
+        AutomationCurve {
+            motion: None,
+            keyframes: vec![],
+        },
     ] {
         let before = doc.clone();
         assert!(
@@ -2985,6 +2989,7 @@ fn audio_buses_validate_routing_effect_domains_and_project_keyframes_atomically(
         keyframes: BTreeMap::from([(
             "gain_tenth_db".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![Keyframe {
                     at: TimeCode(20),
                     value: -60,
@@ -3051,6 +3056,7 @@ fn audio_buses_validate_routing_effect_domains_and_project_keyframes_atomically(
                 keyframes: BTreeMap::from([(
                     "gain_tenth_db".to_owned(),
                     AutomationCurve {
+                        motion: None,
                         keyframes: vec![Keyframe {
                             at: doc.duration,
                             value: 0,
@@ -3103,6 +3109,7 @@ fn audio_buses_validate_routing_effect_domains_and_project_keyframes_atomically(
                 keyframes: BTreeMap::from([(
                     "bypass".to_owned(),
                     AutomationCurve {
+                        motion: None,
                         keyframes: vec![Keyframe {
                             at: TimeCode(20),
                             value: 1,
@@ -3130,6 +3137,7 @@ fn audio_buses_validate_routing_effect_domains_and_project_keyframes_atomically(
                 keyframes: BTreeMap::from([(
                     "rms_window_milliseconds".to_owned(),
                     AutomationCurve {
+                        motion: None,
                         keyframes: vec![Keyframe {
                             at: TimeCode(20),
                             value: 40,
@@ -3157,6 +3165,7 @@ fn audio_buses_validate_routing_effect_domains_and_project_keyframes_atomically(
                 keyframes: BTreeMap::from([(
                     "lookahead_milliseconds".to_owned(),
                     AutomationCurve {
+                        motion: None,
                         keyframes: vec![Keyframe {
                             at: TimeCode(20),
                             value: 3,
@@ -3552,6 +3561,7 @@ fn the_two_automation_operations_require_their_curve_field_on_the_wire() {
 #[allow(clippy::too_many_lines)]
 fn clip_gain_envelope_validates_bounds_titles_and_freezes_atomically() {
     let curve = |points: &[(i64, i64)]| AutomationCurve {
+        motion: None,
         keyframes: points
             .iter()
             .map(|(at, value)| Keyframe {
@@ -3577,7 +3587,11 @@ fn clip_gain_envelope_validates_bounds_titles_and_freezes_atomically() {
     .apply_with_history_oracle(&mut document)
     .unwrap();
     assert_eq!(
-        document.clip(ClipId(1)).unwrap().audio_gain_curve.as_ref(),
+        document
+            .clip(ClipId(1))
+            .unwrap()
+            .audio_gain_curve
+            .as_deref(),
         Some(&accepted)
     );
 
@@ -3598,6 +3612,7 @@ fn clip_gain_envelope_validates_bounds_titles_and_freezes_atomically() {
     let rejections: Vec<(AutomationCurve, OpError)> = vec![
         (
             AutomationCurve {
+                motion: None,
                 keyframes: Vec::new(),
             },
             OpError::InvalidClipGainEnvelope {
@@ -3695,7 +3710,7 @@ fn clip_gain_envelope_validates_bounds_titles_and_freezes_atomically() {
         .flat_map(|track| &mut track.clips)
         .filter(|clip| clip.id == title_clip)
     {
-        clip.audio_gain_curve = Some(curve(&[(0, -100)]));
+        clip.audio_gain_curve = Some(Box::new(curve(&[(0, -100)])));
     }
     assert_eq!(
         hand_edited.validate(),
@@ -3734,6 +3749,7 @@ fn clip_gain_envelope_validates_bounds_titles_and_freezes_atomically() {
 #[allow(clippy::too_many_lines)]
 fn track_automation_validates_its_vocabulary_ranges_and_project_bound_atomically() {
     let curve = |points: &[(i64, i64)]| AutomationCurve {
+        motion: None,
         keyframes: points
             .iter()
             .map(|(at, value)| Keyframe {
@@ -3767,6 +3783,7 @@ fn track_automation_validates_its_vocabulary_ranges_and_project_bound_atomically
         (
             "gain_tenth_db",
             AutomationCurve {
+                motion: None,
                 keyframes: Vec::new(),
             },
             OpError::InvalidTrackAutomation {
@@ -3823,6 +3840,7 @@ fn track_automation_validates_its_vocabulary_ranges_and_project_bound_atomically
             track: TrackId(1),
             parameter: "pan".to_owned(),
             curve: Some(AutomationCurve {
+                motion: None,
                 keyframes: Vec::new(),
             }),
         }
@@ -6399,6 +6417,7 @@ fn in1_a_hand_edited_assumed_from_is_rejected_on_load() {
 
 fn linear_curve(points: &[(i64, i64)]) -> AutomationCurve {
     AutomationCurve {
+        motion: None,
         keyframes: points
             .iter()
             .map(|(at, value)| Keyframe {
@@ -6414,6 +6433,7 @@ fn linear_curve(points: &[(i64, i64)]) -> AutomationCurve {
 
 fn hold_curve(points: &[(i64, i64)]) -> AutomationCurve {
     AutomationCurve {
+        motion: None,
         keyframes: points
             .iter()
             .map(|(at, value)| Keyframe {
@@ -6507,7 +6527,7 @@ fn three_point_insert_routes_split_halves_through_keep_outside() {
             "colour at right-local {local}"
         );
         assert_eq!(
-            right.audio_gain_curve.as_ref().unwrap().value_at(at),
+            right.audio_gain_curve.as_deref().unwrap().value_at(at),
             ramp.value_at(before),
             "envelope at right-local {local}"
         );
@@ -6560,6 +6580,7 @@ fn unique_curve(pairs: &[(i64, i64)]) -> AutomationCurve {
         deduped.insert(*at, *value);
     }
     AutomationCurve {
+        motion: None,
         keyframes: deduped
             .into_iter()
             .enumerate()

@@ -652,7 +652,10 @@ fn envelope_remove_key(keys: &[Keyframe], index: usize) -> Option<Vec<Keyframe>>
 fn envelope_operation(clip: ClipId, keys: Vec<Keyframe>) -> Operation {
     Operation::SetClipGainEnvelope {
         clip,
-        curve: Some(AutomationCurve { keyframes: keys }),
+        curve: Some(AutomationCurve {
+            motion: None,
+            keyframes: keys,
+        }),
     }
 }
 
@@ -848,12 +851,24 @@ pub(crate) fn opacity_insert_keys(
 
 /// MO1 R24: the operation one band drag or insert writes — the whole curve,
 /// the envelope's rule.
-pub(crate) fn opacity_operation(clip: ClipId, effect: EffectId, keys: Vec<Keyframe>) -> Operation {
+pub(crate) fn opacity_operation(
+    clip: ClipId,
+    effect: EffectId,
+    displayed: Option<(&AutomationCurve, TimeCode)>,
+    keys: Vec<Keyframe>,
+) -> Operation {
+    let mut curve = AutomationCurve {
+        motion: displayed.and_then(|(curve, _)| curve.motion.clone()),
+        keyframes: keys,
+    };
+    if let Some((previous, duration)) = displayed {
+        curve.reanchor_moved_keys(previous, duration);
+    }
     Operation::SetEffectKeyframes {
         clip,
         effect,
         name: "percent".to_owned(),
-        curve: AutomationCurve { keyframes: keys },
+        curve,
     }
 }
 
@@ -1047,7 +1062,7 @@ pub(crate) fn envelope_delete_action(
     };
     let Some(curve) = document
         .clip(hover.clip)
-        .and_then(|clip| clip.audio_gain_curve.as_ref())
+        .and_then(|clip| clip.audio_gain_curve.as_deref())
     else {
         return EnvelopeDelete::Clip;
     };
@@ -1786,7 +1801,7 @@ impl KinewrightApp {
                             let envelope_shown =
                                 envelope_is_offered(duration, pixels_per_frame, show_envelopes);
                             let envelope_curve =
-                                clip.audio_gain_curve.as_ref().filter(|_| envelope_shown);
+                                clip.audio_gain_curve.as_deref().filter(|_| envelope_shown);
                             if let Some(band) = envelope_kind
                                 .filter(|_| envelope_shown)
                                 .and_then(|kind| envelope_band_rect(clip_rect, kind))
@@ -2093,7 +2108,15 @@ impl KinewrightApp {
                                         );
                                         let unchanged = moved == keys;
                                         envelope_edits.extend_live_value(
-                                            vec![opacity_operation(clip.id, effect.id, moved)],
+                                            vec![opacity_operation(
+                                                clip.id,
+                                                effect.id,
+                                                effect
+                                                    .keyframes
+                                                    .get("percent")
+                                                    .map(|curve| (curve, duration)),
+                                                moved,
+                                            )],
                                             opacity_coalesce_key(clip.id),
                                             unchanged,
                                         );
@@ -2129,7 +2152,13 @@ impl KinewrightApp {
                                         );
                                         if inserted != keys {
                                             envelope_edits.push(opacity_operation(
-                                                clip.id, effect.id, inserted,
+                                                clip.id,
+                                                effect.id,
+                                                effect
+                                                    .keyframes
+                                                    .get("percent")
+                                                    .map(|curve| (curve, duration)),
+                                                inserted,
                                             ));
                                         }
                                     }
@@ -5770,6 +5799,7 @@ mod tests {
 
     fn envelope_curve(keys: &[(i64, i64)]) -> AutomationCurve {
         AutomationCurve {
+            motion: None,
             keyframes: keys
                 .iter()
                 .map(|(at, value)| Keyframe {
@@ -6046,7 +6076,8 @@ mod tests {
         use kinewright_project::operation_actor::Core;
 
         let mut document = linked_fixture();
-        document.tracks[1].clips[0].audio_gain_curve = Some(envelope_curve(&[(0, 0), (20, 0)]));
+        document.tracks[1].clips[0].audio_gain_curve =
+            Some(Box::new(envelope_curve(&[(0, 0), (20, 0)])));
         let clip = document.tracks[1].clips[0].id;
         let key = kinewright_core::envelope_coalesce_key(clip);
         assert_eq!(key, format!("envelope:{clip}"));
@@ -6284,7 +6315,7 @@ mod tests {
     fn delete_over_a_hovered_envelope_key_removes_the_key_and_not_the_clip() {
         let mut document = linked_fixture();
         document.tracks[1].clips[0].audio_gain_curve =
-            Some(envelope_curve(&[(0, 0), (15, -200), (29, 0)]));
+            Some(Box::new(envelope_curve(&[(0, 0), (15, -200), (29, 0)])));
         let clip = document.tracks[1].clips[0].id;
 
         // No band hovered: Delete still deletes the selected clip.
@@ -6327,7 +6358,7 @@ mod tests {
         );
         let remaining = applied
             .clip(clip)
-            .and_then(|clip| clip.audio_gain_curve.as_ref())
+            .and_then(|clip| clip.audio_gain_curve.as_deref())
             .expect("the envelope survives");
         assert_eq!(
             remaining
@@ -6340,7 +6371,7 @@ mod tests {
         );
 
         let mut single = document.clone();
-        single.tracks[1].clips[0].audio_gain_curve = Some(envelope_curve(&[(0, 0)]));
+        single.tracks[1].clips[0].audio_gain_curve = Some(Box::new(envelope_curve(&[(0, 0)])));
         assert_eq!(
             envelope_delete_action(&single, Some(EnvelopeHover { clip, index: 0 })),
             EnvelopeDelete::RefuseLastKey,
@@ -6414,12 +6445,14 @@ mod tests {
                     (
                         "scale_fine_hundredths".to_owned(),
                         AutomationCurve {
+                            motion: None,
                             keyframes: vec![lane_key(-20, 10_000), lane_key(0, 10_000)],
                         },
                     ),
                     (
                         "x_basis_points".to_owned(),
                         AutomationCurve {
+                            motion: None,
                             keyframes: vec![lane_key(15, 800)],
                         },
                     ),
@@ -6428,6 +6461,7 @@ mod tests {
             Effect {
                 enabled: true,
                 enabled_curve: Some(AutomationCurve {
+                    motion: None,
                     keyframes: vec![lane_key(29, 1)],
                 }),
                 id: EffectId(2),
@@ -6436,6 +6470,7 @@ mod tests {
                 keyframes: BTreeMap::from([(
                     "percent".to_owned(),
                     AutomationCurve {
+                        motion: None,
                         keyframes: vec![lane_key(15, 100), lane_key(29, 90)],
                     },
                 )]),
@@ -6455,6 +6490,7 @@ mod tests {
 
         let mut with_clip_curve = document.clone();
         with_clip_curve.tracks[0].clips[0].enabled_curve = Some(AutomationCurve {
+            motion: None,
             keyframes: vec![lane_key(7, 1)],
         });
         assert_eq!(
@@ -6639,6 +6675,7 @@ mod tests {
         document.tracks[0].clips[0].effects = vec![Effect {
             enabled: false,
             enabled_curve: Some(AutomationCurve {
+                motion: None,
                 keyframes: vec![lane_key(15, 1)],
             }),
             id: EffectId(1),
@@ -6647,6 +6684,7 @@ mod tests {
             keyframes: BTreeMap::from([(
                 "x_basis_points".to_owned(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: vec![lane_key(15, 100)],
                 },
             )]),
@@ -6706,6 +6744,7 @@ mod tests {
             keyframes: BTreeMap::from([(
                 "scale_fine_hundredths".to_owned(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: vec![lane_key(0, 11_000)],
                 },
             )]),
@@ -6835,6 +6874,7 @@ mod tests {
             keyframes: BTreeMap::from([(
                 "percent".to_owned(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: vec![lane_key(0, 50), lane_key(15, 100)],
                 },
             )]),
@@ -6956,6 +6996,7 @@ mod tests {
             }]
         );
         let curve = AutomationCurve {
+            motion: None,
             keyframes: vec![lane_key(0, 0), lane_key(20, 100)],
         };
         let inserted = opacity_insert_keys(Some(&curve), TimeCode(10), 40);
@@ -6963,6 +7004,35 @@ mod tests {
             inserted.iter().map(|key| key.value).collect::<Vec<_>>(),
             vec![0, 50, 100]
         );
+    }
+
+    #[test]
+    fn live_opacity_moves_from_one_displayed_curve_keep_the_final_position() {
+        let (mut document, clip, _) = opacity_gate_fixture();
+        let duration = TimeCode(30);
+        let effect = &mut document.tracks[0].clips[0].effects[0];
+        let curve = effect.keyframes.get_mut("percent").unwrap();
+        curve
+            .fit_motion(
+                kinewright_core::ProtectedFrames::default(),
+                TimeCode(45),
+                duration,
+            )
+            .unwrap();
+        let displayed = curve.clone();
+        for at in [displayed.keyframes[1].at, TimeCode(13), TimeCode(18)] {
+            let moved = opacity_move_key(&displayed.keyframes, 1, at, 80, duration);
+            opacity_operation(clip, EffectId(1), Some((&displayed, duration)), moved)
+                .apply(&mut document)
+                .unwrap();
+            if at == displayed.keyframes[1].at {
+                let written = &document.clip(clip).unwrap().effects[0].keyframes["percent"];
+                assert_eq!(written.motion, displayed.motion);
+            }
+        }
+        let final_curve = &document.clip(clip).unwrap().effects[0].keyframes["percent"];
+        assert_eq!(final_curve.keyframes[1].at, TimeCode(18));
+        assert!(final_curve.motion.is_some());
     }
 
     /// MO1 §10 gate 10: a band drag produces exactly the curve the
@@ -6978,7 +7048,7 @@ mod tests {
         let mut banded = document.clone();
         kinewright_core::apply_batch(
             &mut banded,
-            std::slice::from_ref(&opacity_operation(clip, EffectId(1), moved)),
+            std::slice::from_ref(&opacity_operation(clip, EffectId(1), None, moved)),
         )
         .expect("the band's Set applies");
 
@@ -7034,13 +7104,14 @@ mod tests {
         let (document, clip, stored) = opacity_gate_fixture();
         let duration = TimeCode(30);
         let curve = AutomationCurve {
+            motion: None,
             keyframes: stored.clone(),
         };
         let inserted = envelope_insert_key(&curve, TimeCode(9));
         let mut via_band = document.clone();
         kinewright_core::apply_batch(
             &mut via_band,
-            std::slice::from_ref(&opacity_operation(clip, EffectId(1), inserted)),
+            std::slice::from_ref(&opacity_operation(clip, EffectId(1), None, inserted)),
         )
         .unwrap();
         let mut via_op = document.clone();
@@ -7087,6 +7158,7 @@ mod tests {
                 opacity_operation(
                     clip,
                     EffectId(1),
+                    None,
                     opacity_move_key(&stored, 1, TimeCode(at), 80, duration),
                 ),
                 key.clone(),

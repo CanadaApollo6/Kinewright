@@ -122,6 +122,7 @@ fn set_keyframes(
         effect: EffectId(id),
         name: name.to_owned(),
         curve: AutomationCurve {
+            motion: None,
             keyframes: keyframes
                 .iter()
                 .map(|(at, value, interpolation)| Keyframe {
@@ -720,6 +721,7 @@ fn degenerate_resolved_curves_truncate_to_the_longest_increasing_prefix() {
     animated.keyframes.insert(
         "master_point_count".to_owned(),
         AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),

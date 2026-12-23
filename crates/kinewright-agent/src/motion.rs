@@ -481,6 +481,7 @@ fn motion_curve(
         })
         .collect();
     AutomationCurve {
+        motion: None,
         keyframes: decimate_keys(keyframes),
     }
 }
@@ -1075,6 +1076,7 @@ mod tests {
         effect.keyframes.insert(
             name.to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![Keyframe {
                     at: TimeCode::ZERO,
                     value,
@@ -1929,6 +1931,7 @@ mod tests {
         effect.keyframes.insert(
             "rotation_centidegrees".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![Keyframe {
                     at: TimeCode::ZERO,
                     value: 900,
@@ -2110,6 +2113,7 @@ mod tests {
             effect.keyframes.insert(
                 name.to_owned(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: vec![Keyframe {
                         at: TimeCode::ZERO,
                         value,

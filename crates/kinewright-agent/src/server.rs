@@ -5125,6 +5125,7 @@ mod tracking_tests {
         constant.keyframes.insert(
             "scale_percent".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![Keyframe {
                     at: TimeCode(0),
                     value: 50,
@@ -5141,6 +5142,7 @@ mod tracking_tests {
         moving.keyframes.insert(
             "scale_percent".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode(0),
@@ -5171,6 +5173,7 @@ mod tracking_tests {
         moving_offset.keyframes.insert(
             "x_percent".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode(0),
@@ -5293,6 +5296,7 @@ mod tracking_tests {
         moving.keyframes.insert(
             "scale_percent".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode(0),
@@ -9863,6 +9867,7 @@ mod tests {
                 effect: EffectId(1),
                 name: "matte_invert".to_owned(),
                 curve: kinewright_core::AutomationCurve {
+                    motion: None,
                     keyframes: vec![kinewright_core::Keyframe {
                         at: TimeCode(0),
                         value: 1,
@@ -10183,6 +10188,7 @@ mod tests {
             keyframes: BTreeMap::from([(
                 "scale_percent".to_owned(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: vec![
                         Keyframe {
                             at: TimeCode(0),
@@ -10822,6 +10828,7 @@ mod tests {
             keyframes: BTreeMap::from([(
                 "scale_percent".to_owned(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: vec![
                         Keyframe {
                             at: TimeCode(0),
@@ -11953,6 +11960,7 @@ mod tests {
         transform.keyframes.insert(
             "scale_percent".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode(0),
@@ -12081,6 +12089,7 @@ mod tests {
             vec![Effect {
                 enabled: true,
                 enabled_curve: Some(AutomationCurve {
+                    motion: None,
                     keyframes: vec![
                         Keyframe {
                             at: TimeCode(0),
@@ -14604,6 +14613,7 @@ mod tests {
             keyframes: BTreeMap::from([(
                 "exposure_milli_stops".to_owned(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: vec![
                         Keyframe {
                             at: TimeCode::ZERO,
@@ -17495,15 +17505,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (2_082_458, 5_660),
+            (2_134_945, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 1_919_826,
+            registry_metrics.input_schema_bytes, 1_972_216,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 135_567,
+            registry_metrics.description_bytes, 135_664,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -21496,6 +21506,7 @@ mod tests {
         let mut document = au4_ducking_document();
         document.audio_mix.tracks.push(TrackMix {
             gain_curve: Some(AutomationCurve {
+                motion: None,
                 keyframes: vec![Keyframe {
                     at: TimeCode::ZERO,
                     value: -50,
@@ -21540,6 +21551,7 @@ mod tests {
                     track: TrackId(1),
                     parameter: TRACK_AUTOMATION_PARAMETERS[0].to_owned(),
                     curve: Some(AutomationCurve {
+                        motion: None,
                         keyframes: vec![Keyframe {
                             at: TimeCode::ZERO,
                             value: 0,
@@ -22633,6 +22645,7 @@ mod tests {
         effect.keyframes.insert(
             "scale_fine_hundredths".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![Keyframe {
                     at: TimeCode::ZERO,
                     value: 11_000,

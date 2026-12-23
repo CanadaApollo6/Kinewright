@@ -181,9 +181,11 @@ fn rc2_decimation_keeps_the_curve_within_tolerance() {
         })
         .collect();
     let original = AutomationCurve {
+        motion: None,
         keyframes: keys.clone(),
     };
     let thinned = AutomationCurve {
+        motion: None,
         keyframes: decimate_keys(keys),
     };
     assert!(thinned.keyframes.len() <= MOTION_MAX_KEYS_PER_CURVE);

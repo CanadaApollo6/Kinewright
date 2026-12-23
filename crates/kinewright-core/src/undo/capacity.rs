@@ -1,4 +1,5 @@
 //! Typed capacity bounds and the single candidate copy that preserves capacity.
+use crate::MotionTiming;
 use crate::undo::Error;
 use crate::{
     AssetId, AudioBus, AudioBusId, AudioMaster, AudioMix, AutomationCurve, BinId, BlendMode, Clip,
@@ -63,6 +64,7 @@ impl Heap for $t {fn measured(&self, _layout: Allocation) ->Result<u64,Error>{co
 impl Preserve for $t {fn copied(&self, _layout: Allocation)->Self{inline_copy(self)}}
 )*};}
 inline!(
+    crate::ProtectedFrames,
     crate::ClipMove,
     bool,
     u8,
@@ -461,7 +463,25 @@ fields!(Title {
     fade_out_frames,
     caption_preset
 });
-fields!(AutomationCurve { keyframes });
+fields!(MotionTiming {
+    protected,
+    reference_frames,
+    reference_positions
+});
+impl<T: Heap> Heap for Box<T> {
+    fn measured(&self, layout: Allocation) -> Result<u64, Error> {
+        sum([
+            Ok(size_of::<T>() as u64 + 16),
+            self.as_ref().measured(layout),
+        ])
+    }
+}
+impl<T: Preserve> Preserve for Box<T> {
+    fn copied(&self, layout: Allocation) -> Self {
+        Box::new(self.as_ref().copied(layout))
+    }
+}
+fields!(AutomationCurve { keyframes, motion });
 fields!(Keyframe {
     at,
     value,
@@ -910,12 +930,7 @@ impl Heap for Operation {
             Self::InComposite {
                 composite,
                 operation,
-            } => sum([
-                composite.measured(layout),
-                allocation::<Self>(1),
-                Ok(16),
-                operation.measured(layout),
-            ]),
+            } => sum([composite.measured(layout), operation.measured(layout)]),
         }
     }
 }

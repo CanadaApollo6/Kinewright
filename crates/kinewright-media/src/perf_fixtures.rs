@@ -365,9 +365,13 @@ pub(crate) fn social((w, h): (u32, u32)) -> Workload {
                 tangent_out: 0,
             };
             let keyframes = vec![key(0, from), key(449, to)];
-            motion
-                .keyframes
-                .insert(name.to_owned(), AutomationCurve { keyframes });
+            motion.keyframes.insert(
+                name.to_owned(),
+                AutomationCurve {
+                    motion: None,
+                    keyframes,
+                },
+            );
         }
         caption.effects.push(motion);
         caption

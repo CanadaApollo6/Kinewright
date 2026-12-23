@@ -190,6 +190,7 @@ fn set_keyframes(
 
 fn curve(keyframes: &[(i64, i64, KeyframeInterpolation)]) -> AutomationCurve {
     AutomationCurve {
+        motion: None,
         keyframes: keyframes
             .iter()
             .map(|(at, value, interpolation)| Keyframe {

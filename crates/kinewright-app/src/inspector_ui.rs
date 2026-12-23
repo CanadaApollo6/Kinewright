@@ -4571,7 +4571,10 @@ pub(crate) fn apply_keyframe_row_action(
         }
         let mut keyframes = curve.keyframes.clone();
         keyframes.remove(index);
-        return Some(CurveWrite::Set(AutomationCurve { keyframes }));
+        return Some(CurveWrite::Set(AutomationCurve {
+            motion: curve.motion.clone(),
+            keyframes,
+        }));
     }
     let edited = action.edited?;
     if index >= curve.keyframes.len() {
@@ -4599,7 +4602,10 @@ pub(crate) fn apply_keyframe_row_action(
         tangent_in: stored.tangent_in,
         tangent_out: stored.tangent_out,
     };
-    Some(CurveWrite::Set(AutomationCurve { keyframes }))
+    Some(CurveWrite::Set(AutomationCurve {
+        motion: curve.motion.clone(),
+        keyframes,
+    }))
 }
 
 /// AU4 §5.4 rule 114 and §5.5: add or replace the key at one frame, keeping
@@ -4626,21 +4632,17 @@ pub(crate) fn upsert_keyframe(
             },
         ),
     }
-    AutomationCurve { keyframes }
+    AutomationCurve {
+        motion: curve.and_then(|c| c.motion.clone()),
+        keyframes,
+    }
 }
 
 /// MO1 R22: the motion effects, in card order. The opacity band (R24) reads
 /// the same table, so cards and band cannot disagree on what "motion" means.
 /// (The R23 key lane unions *all* effect owners, motion or colour, so it
 /// deliberately does not consult this table.)
-pub(crate) const MOTION_EFFECT_NAMES: [&str; 6] = [
-    "transform",
-    "opacity",
-    "crop",
-    "reframe",
-    "mask",
-    "chroma_key",
-];
+pub(crate) use kinewright_core::MOTION_EFFECT_NAMES;
 
 /// MO1 R22: whether one effect is edited on a MOTION card rather than in the
 /// generic `Effects` section.
@@ -4891,6 +4893,50 @@ fn clip_enable_toggle_operations(
         .collect()
 }
 
+fn motion_timing_control(ui: &mut egui::Ui, curve: &AutomationCurve) -> Option<CurveWrite> {
+    let protected = curve.motion.as_ref()?.protected();
+    ui.horizontal_wrapped(|ui| {
+        ui.small(format!(
+            "Auto-fit  ·  In {}f  ·  Out {}f",
+            protected.intro, protected.outro
+        ));
+        let detach = ui
+            .small_button("Detach")
+            .on_hover_text("Keep the current keys and stop fitting this channel to later trims.");
+        crate::mixer_ui::record_strip_rect("motion_detach", detach.rect);
+        detach.clicked().then(|| {
+            CurveWrite::Set(AutomationCurve {
+                keyframes: curve.keyframes.clone(),
+                motion: None,
+            })
+        })
+    })
+    .inner
+}
+
+fn hidden_motion_channel(
+    ui: &mut egui::Ui,
+    clip: ClipId,
+    effect: &Effect,
+    name: &str,
+    curve: &AutomationCurve,
+    pending: &mut InspectorEdits,
+) {
+    if curve.motion.is_none() {
+        return;
+    }
+    ui.separator();
+    ui.monospace(format!("{} #{} · {name}", effect.name, effect.id));
+    if let Some(CurveWrite::Set(curve)) = motion_timing_control(ui, curve) {
+        pending.push(Operation::SetEffectKeyframes {
+            clip,
+            effect: effect.id,
+            name: name.into(),
+            curve,
+        });
+    }
+}
+
 /// MO1 R22: one motion parameter's keyframe list with `+ Key at playhead` and
 /// `Clear`. Row edits fold whole-curve through `SetEffectKeyframes`; the
 /// row's remove button sends `RemoveEffectKeyframe` so a last-key delete
@@ -4924,6 +4970,7 @@ fn motion_curve_list(
         .filter(|(focused_clip, _)| *focused_clip == clip)
         .map(|(_, frame)| frame);
     if let Some(curve) = curve {
+        next = motion_timing_control(ui, curve);
         for index in 0..curve.keyframes.len() {
             let focused = focus.is_some_and(|frame| {
                 curve
@@ -4986,7 +5033,10 @@ fn motion_curve_list(
             at,
         });
     } else if let Some(applied) = next {
-        let next_curve = applied.into_curve().expect("a row edit is never a clear");
+        let mut next_curve = applied.into_curve().expect("a row edit is never a clear");
+        if let Some(displayed) = curve {
+            next_curve.reanchor_moved_keys(displayed, clip_duration);
+        }
         let unchanged = Some(&next_curve) == curve;
         let operation = Operation::SetEffectKeyframes {
             clip,
@@ -5260,16 +5310,7 @@ fn clip_playhead_local(clip: &Clip, position: TimeCode) -> i64 {
 /// unplaced clip keeps the section (fail-open). Pure; provable without a
 /// window.
 fn clip_shows_motion(document: &kinewright_core::Document, clip: &Clip) -> bool {
-    !matches!(
-        document.tracks.iter().find_map(|track| {
-            track
-                .clips
-                .iter()
-                .any(|member| member.id == clip.id)
-                .then_some(track.kind)
-        }),
-        Some(TrackKind::Audio)
-    )
+    clip_track_kind(document, clip.id) != Some(TrackKind::Audio)
 }
 
 /// Whether this clip carries a baked still fit — a Freeze over an Image
@@ -5361,7 +5402,13 @@ fn motion_effect_card(
             motion_enabled_row(ui, clip.id, effect, at, clip_duration, pending);
         }
         for parameter in descriptor.parameters {
-            if (keyed && !effect.keyframes.contains_key(parameter.name)) || !should_render_effect_parameter(descriptor, parameter.name) {
+            if !should_render_effect_parameter(descriptor, parameter.name) {
+                if let Some(curve) = effect.keyframes.get(parameter.name) {
+                    hidden_motion_channel(ui, clip.id, effect, parameter.name, curve, pending);
+                }
+                continue;
+            }
+            if keyed && !effect.keyframes.contains_key(parameter.name) {
                 continue;
             }
             ui.separator();
@@ -5469,8 +5516,10 @@ fn clip_enable_header(
             }
         }
     });
-    if on_video_track(document, clip.id) {
-        blend_and_solo_row(ui, clip, pending);
+    match clip_track_kind(document, clip.id) {
+        Some(TrackKind::Video) => blend_and_solo_row(ui, clip, pending),
+        Some(TrackKind::Audio) => hidden_motion_controls(ui, clip, pending),
+        None => {}
     }
     let row_key = format!("clip_enable:{}", clip.id.0);
     let mut next: Option<CurveWrite> = None;
@@ -5595,9 +5644,23 @@ pub(crate) const fn blend_label(mode: BlendMode) -> &'static str {
     }
 }
 
-fn on_video_track(document: &kinewright_core::Document, clip: ClipId) -> bool {
-    (document.tracks.iter())
-        .any(|track| track.kind == TrackKind::Video && track.clips.iter().any(|c| c.id == clip))
+fn clip_track_kind(document: &kinewright_core::Document, clip: ClipId) -> Option<TrackKind> {
+    document
+        .tracks
+        .iter()
+        .find(|track| track.clips.iter().any(|c| c.id == clip))
+        .map(|track| track.kind)
+}
+
+fn hidden_motion_controls(ui: &mut egui::Ui, clip: &Clip, pending: &mut InspectorEdits) {
+    for effect in &clip.effects {
+        for (name, curve) in &effect.keyframes {
+            hidden_motion_channel(ui, clip.id, effect, name, curve, pending);
+        }
+        if let Some(curve) = &effect.enabled_curve {
+            hidden_motion_channel(ui, clip.id, effect, "enabled", curve, pending);
+        }
+    }
 }
 
 /// MO2 R26: the solid colour editor — picker plus R/G/B fields, each drag or
@@ -6047,7 +6110,7 @@ fn clip_audio_controls(
     envelope_block(
         ui,
         audio_clip.id,
-        audio_clip.audio_gain_curve.as_ref(),
+        audio_clip.audio_gain_curve.as_deref(),
         duration,
         playhead_local,
         audio_clip.audio_gain_tenth_db,
@@ -6309,6 +6372,7 @@ mod tests {
     #[test]
     fn converted_look_effect_carries_enabled_and_curve() {
         let curve = AutomationCurve {
+            motion: None,
             keyframes: vec![Keyframe {
                 at: TimeCode(0),
                 value: 0,
@@ -6502,6 +6566,7 @@ mod tests {
             keyframes: BTreeMap::from([(
                 "shadows_percent".to_owned(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: vec![Keyframe {
                         at: TimeCode::ZERO,
                         value: 40,
@@ -6670,6 +6735,7 @@ mod tests {
             keyframes: BTreeMap::from([(
                 "exposure_milli_stops".to_owned(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: vec![Keyframe {
                         at: TimeCode::ZERO,
                         value: 250,
@@ -6960,6 +7026,7 @@ mod tests {
         let link = Some(LinkId(7));
         let mut keyed = media_clip(ClipId(10), AssetId(1), link);
         keyed.enabled_curve = Some(AutomationCurve {
+            motion: None,
             keyframes: vec![Keyframe {
                 at: TimeCode(0),
                 value: 1,
@@ -7288,6 +7355,7 @@ mod tests {
     fn keyed_enable_toggle_clamps_a_negative_playhead_to_zero() {
         let mut keyed = media_clip(ClipId(10), kinewright_core::AssetId(1), None);
         keyed.enabled_curve = Some(AutomationCurve {
+            motion: None,
             keyframes: Vec::new(),
         });
         let document = Document {
@@ -7938,6 +8006,7 @@ mod tests {
             effect.keyframes.insert(
                 name.to_owned(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: vec![Keyframe {
                         at: TimeCode::ZERO,
                         value: 2,
@@ -7951,6 +8020,7 @@ mod tests {
         effect.keyframes.insert(
             COLOR_NODE_BYPASS_PARAMETER.to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![Keyframe {
                     at: TimeCode::ZERO,
                     value: 1,
@@ -7994,6 +8064,7 @@ mod tests {
             keyframes: BTreeMap::from([(
                 "master_point_count".to_owned(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: vec![Keyframe {
                         at: TimeCode::ZERO,
                         value: 16,
@@ -8007,6 +8078,7 @@ mod tests {
         effect.keyframes.insert(
             COLOR_NODE_BYPASS_PARAMETER.to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode::ZERO,
@@ -8186,6 +8258,7 @@ mod tests {
         effect.keyframes.insert(
             "master_x1".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode::ZERO,
@@ -8250,6 +8323,7 @@ mod tests {
             keyframes: BTreeMap::from([(
                 parameter.to_owned(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: vec![Keyframe {
                         at: TimeCode::ZERO,
                         value,
@@ -8565,6 +8639,7 @@ mod tests {
         effect.keyframes.insert(
             LUT_ASSET_ID_PARAMETER.to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![Keyframe {
                     at: TimeCode::ZERO,
                     value: 9,
@@ -8577,6 +8652,7 @@ mod tests {
         effect.keyframes.insert(
             LUT_MIX_PARAMETER.to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![Keyframe {
                     at: TimeCode::ZERO,
                     value: 4_000,
@@ -8990,6 +9066,7 @@ mod tests {
         keyframed.keyframes.insert(
             COLOR_NODE_BYPASS_PARAMETER.to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![Keyframe {
                     at: TimeCode::ZERO,
                     value: 1,
@@ -9388,6 +9465,7 @@ mod tests {
             effect.keyframes.insert(
                 "matte_window0_center_x_basis_points".to_owned(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: vec![Keyframe {
                         at: TimeCode::ZERO,
                         value: 8_000,
@@ -9520,6 +9598,7 @@ mod tests {
         assert_eq!(stored_matte(&document).window_count, 2);
 
         let curve = |value: i64| AutomationCurve {
+            motion: None,
             keyframes: vec![Keyframe {
                 at: TimeCode::ZERO,
                 value,
@@ -9590,6 +9669,7 @@ mod tests {
         assert_eq!(stored_matte(&document).window_count, 2);
 
         let hold = |value: i64| AutomationCurve {
+            motion: None,
             keyframes: vec![Keyframe {
                 at: TimeCode::ZERO,
                 value,
@@ -9671,6 +9751,7 @@ mod tests {
                 effect: EffectId(1),
                 name: "matte_window0_feather_basis_points".to_owned(),
                 curve: AutomationCurve {
+                    motion: None,
                     keyframes: vec![Keyframe {
                         at: TimeCode::ZERO,
                         value: 4_000,
@@ -11297,6 +11378,7 @@ mod tests {
 
     fn envelope_fixture() -> AutomationCurve {
         AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode::ZERO,
@@ -11454,6 +11536,7 @@ mod tests {
             [Operation::SetClipGainEnvelope {
                 clip: ClipId(2),
                 curve: Some(AutomationCurve {
+                    motion: None,
                     keyframes: vec![Keyframe {
                         at: TimeCode(15),
                         value: -30,
@@ -11598,6 +11681,7 @@ mod tests {
         assert_eq!(next.keyframes.len(), 2);
         // Removing the last one clears the owner: an empty curve is invalid.
         let single = AutomationCurve {
+            motion: None,
             keyframes: vec![curve.keyframes[0]],
         };
         assert_eq!(
@@ -11628,6 +11712,7 @@ mod tests {
             keyframes: BTreeMap::from([(
                 "percent".to_owned(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: vec![
                         Keyframe {
                             at: TimeCode(-20),
@@ -11782,6 +11867,7 @@ mod tests {
     #[test]
     fn auto_key_onto_an_existing_key_keeps_its_tangents() {
         let curve = AutomationCurve {
+            motion: None,
             keyframes: vec![Keyframe {
                 at: TimeCode(9),
                 value: 50,
@@ -11837,6 +11923,7 @@ mod tests {
     fn card_frames_union_params_with_the_enabled_sibling() {
         let mut effect = motion_opacity_effect();
         effect.enabled_curve = Some(AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(15),
@@ -11903,6 +11990,7 @@ mod tests {
     #[test]
     fn the_generalised_fold_keeps_negatives_and_tangents() {
         let curve = AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(-20),
@@ -12224,6 +12312,7 @@ mod tests {
         }
 
         let curve = AutomationCurve {
+            motion: None,
             keyframes: vec![Keyframe {
                 at: TimeCode(15),
                 value: 100,
@@ -12386,6 +12475,7 @@ mod tests {
     fn keyed_toggle_outside_the_clip_writes_no_key() {
         let mut effect = motion_opacity_effect();
         effect.enabled_curve = Some(AutomationCurve {
+            motion: None,
             keyframes: vec![Keyframe {
                 at: TimeCode::ZERO,
                 value: 1,
@@ -12450,6 +12540,37 @@ mod tests {
         assert!(
             wrote.is_empty(),
             "no drag frame outside the clip writes: {wrote:?}"
+        );
+    }
+
+    #[test]
+    fn fitted_reframe_focus_can_be_detached() {
+        let mut effect = motion_opacity_effect();
+        effect.name = "reframe".into();
+        effect.parameters.clear();
+        let mut curve = effect.keyframes.remove("percent").unwrap();
+        let duration = TimeCode(60);
+        curve
+            .fit_motion(
+                kinewright_core::ProtectedFrames::default(),
+                duration,
+                duration,
+            )
+            .unwrap();
+        effect
+            .keyframes
+            .insert("focus_x_basis_points".into(), curve.clone());
+        let clip = media_clip(ClipId(2), kinewright_core::AssetId(1), None);
+        let pending = motion_press(&clip, &effect, 0, duration, "motion_detach");
+        curve.motion = None;
+        assert_eq!(
+            pending.operations(),
+            &[Operation::SetEffectKeyframes {
+                clip: clip.id,
+                effect: effect.id,
+                name: "focus_x_basis_points".into(),
+                curve
+            }]
         );
     }
 
@@ -12903,6 +13024,7 @@ mod tests {
             BTreeMap::from([(
                 "percent".to_owned(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: vec![
                         Keyframe {
                             at: TimeCode(0),
@@ -13061,7 +13183,10 @@ mod tests {
             ]),
             keyframes: BTreeMap::from([(
                 "scale_fine_hundredths".to_owned(),
-                AutomationCurve { keyframes: keys },
+                AutomationCurve {
+                    motion: None,
+                    keyframes: keys,
+                },
             )]),
         }
     }
@@ -13172,6 +13297,7 @@ mod tests {
     fn header_sender_drivers() -> Vec<(&'static str, &'static str, Vec<String>)> {
         let mut keyed_clip = media_clip(ClipId(2), AssetId(1), None);
         keyed_clip.enabled_curve = Some(AutomationCurve {
+            motion: None,
             keyframes: vec![sender_key(0, 1)],
         });
         let header_keyed = header_document(keyed_clip.clone());
@@ -13230,6 +13356,7 @@ mod tests {
         lane_clip.effects[0].keyframes = BTreeMap::from([(
             "x_basis_points".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![sender_key(15, 100)],
             },
         )]);
@@ -13254,6 +13381,7 @@ mod tests {
                 sender_variants(vec![crate::timeline_ui::opacity_operation(
                     ClipId(2),
                     EffectId(1),
+                    None,
                     crate::timeline_ui::opacity_drag_keys(
                         &band_keys,
                         0,
@@ -13270,6 +13398,7 @@ mod tests {
                 sender_variants(vec![crate::timeline_ui::opacity_operation(
                     ClipId(2),
                     EffectId(1),
+                    None,
                     crate::timeline_ui::opacity_insert_keys(None, TimeCode(9), 40),
                 )]),
             ),
@@ -13479,6 +13608,7 @@ mod tests {
             [Operation::SetClipEnabledCurve {
                 clip: ClipId(2),
                 curve: Some(AutomationCurve {
+                    motion: None,
                     keyframes: vec![Keyframe {
                         at: TimeCode(9),
                         value: 1,
@@ -13492,6 +13622,7 @@ mod tests {
         // And `Clear` on a curved clip nulls it.
         let mut curved = clip.clone();
         curved.enabled_curve = Some(AutomationCurve {
+            motion: None,
             keyframes: vec![Keyframe {
                 at: TimeCode::ZERO,
                 value: 1,
@@ -13577,6 +13708,7 @@ mod rr_probe {
         let mut effect = super::tests::motion_opacity_effect();
         effect.enabled = true;
         effect.enabled_curve = Some(AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode::ZERO,
@@ -14029,6 +14161,36 @@ pub(crate) mod mo2_parity {
             inspector_press(&ctx, &mut app, &mut time, name);
         }
         (mo2_applied(&app), app)
+    }
+
+    #[test]
+    fn an_audio_track_clip_can_detach_picture_timing_to_unblock_a_trim() {
+        let mut clip = media_clip(ClipId(2), AssetId(1), None);
+        let mut effect = super::tests::motion_opacity_effect();
+        let curve = effect.keyframes.get_mut("percent").unwrap();
+        curve
+            .fit_motion(
+                kinewright_core::ProtectedFrames { intro: 6, outro: 0 },
+                TimeCode(30),
+                TimeCode(30),
+            )
+            .unwrap();
+        let keys = curve.keyframes.clone();
+        clip.effects.push(effect);
+        let mut document = mo2_document(clip);
+        document.tracks[0].kind = TrackKind::Audio;
+        document.media_pool[0].kind = MediaKind::AudioVideo;
+        let trim = Operation::TrimClip {
+            clip: ClipId(2),
+            new_source: TimeCode(0)..TimeCode(5),
+        };
+        assert!(kinewright_core::apply_batch(&mut document, std::slice::from_ref(&trim)).is_err());
+        let (ops, _) = inspector_sends(document.clone(), &["motion_detach"]);
+        kinewright_core::apply_batch(&mut document, &ops).unwrap();
+        kinewright_core::apply_batch(&mut document, &[trim]).unwrap();
+        let fitted = &document.tracks[0].clips[0].effects[0].keyframes["percent"];
+        assert_eq!(fitted.keyframes, keys);
+        assert!(fitted.motion.is_none());
     }
 
     /// The generated inspector's green channel dragged in the real app.

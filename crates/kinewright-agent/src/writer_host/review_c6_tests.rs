@@ -130,6 +130,7 @@ fn s5_c6_clean_overlay_doc() -> Document {
         keyframes: std::collections::BTreeMap::from([(
             "x_percent".into(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode(0),

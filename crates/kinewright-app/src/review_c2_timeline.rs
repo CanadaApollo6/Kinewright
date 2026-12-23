@@ -37,7 +37,10 @@ fn opacity_clip(keys: Vec<Keyframe>) -> Clip {
             parameters: BTreeMap::from([("percent".to_owned(), ParamValue::Integer(80))]),
             keyframes: BTreeMap::from([(
                 "percent".to_owned(),
-                AutomationCurve { keyframes: keys },
+                AutomationCurve {
+                    motion: None,
+                    keyframes: keys,
+                },
             )]),
         }],
         transition_in: None,
@@ -78,7 +81,7 @@ fn rc2_band_drag_with_kept_outside_keys_matches_the_op_path() {
     let mut banded = document.clone();
     apply_batch(
         &mut banded,
-        std::slice::from_ref(&opacity_operation(ClipId(1), EffectId(1), moved)),
+        std::slice::from_ref(&opacity_operation(ClipId(1), EffectId(1), None, moved)),
     )
     .unwrap();
     apply_batch(

@@ -785,6 +785,7 @@ fn push_in_step_sub_pixel() {
         keyframes: BTreeMap::from([(
             "scale_fine_hundredths".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode(0),
@@ -872,6 +873,7 @@ fn push_in_step_sub_pixel_on_lavapipe() {
     ramp.keyframes.insert(
         "scale_fine_hundredths".to_owned(),
         AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -989,6 +991,7 @@ fn push_in_survives_trim_in_then_out_on_lavapipe() {
     push_in.keyframes.insert(
         "scale_percent".to_owned(),
         AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(10),
@@ -1168,6 +1171,7 @@ fn ken_burns_still_renders() {
         effect.keyframes.insert(
             "scale_percent".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode(0),
@@ -2007,6 +2011,7 @@ fn disabled_clip_is_silent_in_the_mix() {
 /// A linear 100→120 master ramp over local frames 0..=4.
 fn scale_ramp_curve() -> AutomationCurve {
     AutomationCurve {
+        motion: None,
         keyframes: vec![
             Keyframe {
                 at: TimeCode(0),
@@ -2029,6 +2034,7 @@ fn scale_ramp_curve() -> AutomationCurve {
 /// A Hold step through `(at, value)` keys.
 fn hold_step_curve(keys: &[(i64, i64)]) -> AutomationCurve {
     AutomationCurve {
+        motion: None,
         keyframes: keys
             .iter()
             .map(|(at, value)| Keyframe {

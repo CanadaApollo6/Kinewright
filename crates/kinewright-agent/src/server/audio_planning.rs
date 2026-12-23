@@ -2423,7 +2423,10 @@ pub(super) fn ducking_curve(
             _ => deduped.push(keyframe),
         }
     }
-    let curve = AutomationCurve { keyframes: deduped };
+    let curve = AutomationCurve {
+        motion: None,
+        keyframes: deduped,
+    };
     curve
         .validate()
         .map_err(|error| format!("the ducking curve is not valid: {error}"))?;

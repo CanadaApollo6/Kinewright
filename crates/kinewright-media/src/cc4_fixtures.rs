@@ -3654,6 +3654,7 @@ fn cc4_recovery_rejections_are_typed_and_leave_the_store_untouched() {
     );
 
     let hold = AutomationCurve {
+        motion: None,
         keyframes: vec![
             Keyframe {
                 at: TimeCode(0),
@@ -3893,6 +3894,7 @@ fn cc4_serialization_and_history_preserve_assets_and_nodes() {
                 effect: EffectId(2),
                 name: "mix_basis_points".to_owned(),
                 curve: AutomationCurve {
+                    motion: None,
                     keyframes: vec![
                         Keyframe {
                             at: TimeCode(0),
@@ -3916,6 +3918,7 @@ fn cc4_serialization_and_history_preserve_assets_and_nodes() {
                 effect: EffectId(1),
                 name: "lut_asset_id".to_owned(),
                 curve: AutomationCurve {
+                    motion: None,
                     keyframes: vec![Keyframe {
                         at: TimeCode(0),
                         value: 1,
@@ -4305,6 +4308,7 @@ fn cc4_illegal_lut_edits_are_rejected_atomically_with_field_observed_and_allowed
             effect: EffectId(1),
             name: name.to_owned(),
             curve: AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode(0),

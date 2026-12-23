@@ -709,7 +709,7 @@ fn operation_tool(
             " The pan law decides how each track's pan_percent becomes per-channel gains. balance is the default and leaves centre an exact identity, so a centred document renders bit-identically. constant_power places centre at -3.01 dB on both channels and keeps L^2 + R^2 equal to 1 at every position; switching to it changes the output of every panned and centred track. A one-channel output device applies no pan under either law, and channels beyond the first two take the unpanned gain. The law is a document-level setting; there is no per-track override.",
         ),
         "SetEffectKeyframes" => description.push_str(
-            " The curve uses clip-local integer frame offsets and fixed-point parameter values. Keyframes must be non-negative, strictly ordered, inside the clip, and inside the parameter's documented range. Outgoing interpolation accepts hold, linear, ease_in, ease_out, ease_in_out or bezier with x1, y1, x2, y2 in 0..255.",
+            " The curve uses clip-local integer frame offsets and fixed-point parameter values. Order keys strictly by frame and keep values within the parameter range. Clip effects may keep keys outside the clip. Copy the curve's motion field from get_clip_info to retain auto-fit, or omit it to detach. Outgoing interpolation accepts hold, linear, ease_in, ease_out, ease_in_out or bezier with x1, y1, x2, y2 in 0..255.",
         ),
         "ClearEffectKeyframes" => description.push_str(
             " Removes automation from one registered parameter and restores its static parameter value.",

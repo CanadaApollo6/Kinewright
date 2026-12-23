@@ -2411,6 +2411,7 @@ fn ja1_s5a_fix2_pan_law_and_enable_curves_are_modelled() {
             let clip = &mut document.tracks[0].clips[0];
             clip.enabled = false;
             clip.enabled_curve = Some(kinewright_core::AutomationCurve {
+                motion: None,
                 keyframes: vec![kinewright_core::Keyframe {
                     at: TimeCode::ZERO,
                     value: 1,

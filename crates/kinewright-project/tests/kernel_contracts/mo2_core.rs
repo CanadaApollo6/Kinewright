@@ -286,6 +286,7 @@ fn effect(id: u64, name: &str) -> Effect {
 
 fn curve(points: &[(i64, i64, KeyframeInterpolation)]) -> AutomationCurve {
     AutomationCurve {
+        motion: None,
         keyframes: points
             .iter()
             .map(|&(at, value, interpolation)| Keyframe {

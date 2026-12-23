@@ -5970,6 +5970,7 @@ mod tests {
 
     fn curve() -> kinewright_core::AutomationCurve {
         kinewright_core::AutomationCurve {
+            motion: None,
             keyframes: vec![kinewright_core::Keyframe {
                 at: kinewright_core::TimeCode::ZERO,
                 value: -60,
@@ -5982,6 +5983,7 @@ mod tests {
 
     fn two_key_curve() -> kinewright_core::AutomationCurve {
         kinewright_core::AutomationCurve {
+            motion: None,
             keyframes: vec![
                 kinewright_core::Keyframe {
                     at: kinewright_core::TimeCode::ZERO,

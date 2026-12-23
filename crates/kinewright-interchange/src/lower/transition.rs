@@ -154,10 +154,10 @@ fn split(
     entering.clip.source_range.start = TimeCode(trim);
     entering.clip.timeline_start = TimeCode(new_cut);
     if let Some(gain) = &entering.clip.audio_gain_curve {
-        head.audio_gain_curve = Some(rebase_gain_segment(gain, -before, full_len));
+        head.audio_gain_curve = Some(Box::new(rebase_gain_segment(gain, -before, full_len)));
         let body_length = entering.end - new_cut;
         entering.clip.audio_gain_curve =
-            (body_length > 0).then(|| rebase_gain_segment(gain, after, body_length));
+            (body_length > 0).then(|| Box::new(rebase_gain_segment(gain, after, body_length)));
     }
     clamp_fades(entering, notes);
     Ok(Some(Candidate {
@@ -237,7 +237,13 @@ fn fade_out(
             id: EffectId(outgoing.clip.id.0),
             name: "opacity".into(),
             parameters: BTreeMap::from([("percent".into(), ParamValue::Integer(100))]),
-            keyframes: BTreeMap::from([("percent".into(), AutomationCurve { keyframes })]),
+            keyframes: BTreeMap::from([(
+                "percent".into(),
+                AutomationCurve {
+                    motion: None,
+                    keyframes,
+                },
+            )]),
             enabled: true,
             enabled_curve: None,
         });

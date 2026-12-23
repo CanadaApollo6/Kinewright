@@ -280,6 +280,7 @@ fn dedup_keyframes<const N: usize>(keyframes: [Keyframe; N]) -> AutomationCurve 
         deduped.insert(keyframe.at, keyframe);
     }
     AutomationCurve {
+        motion: None,
         keyframes: deduped.into_values().collect(),
     }
 }

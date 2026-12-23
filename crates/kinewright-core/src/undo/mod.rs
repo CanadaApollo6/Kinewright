@@ -1446,6 +1446,12 @@ mod charge_tests {
             charge.decoded >= std::mem::size_of::<Operation>() as u64 + typed,
             "MAP_PAYLOAD_TYPED_CAPACITY_FLOOR"
         );
+        let in_shot = operation.inside(crate::CompositeId(1));
+        assert_eq!(
+            in_shot.heap().unwrap(),
+            typed + std::mem::size_of::<Operation>() as u64 + 16,
+            "A composite edit owns one boxed operation"
+        );
     }
 }
 

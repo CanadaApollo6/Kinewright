@@ -81,10 +81,16 @@ const fn i64_is_zero(value: &i64) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct AutomationCurve {
     pub keyframes: Vec<Keyframe>,
+    /// Preset timing for refitting a clip effect when its project duration changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(default)]
+    pub motion: Option<Box<crate::MotionTiming>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum AutomationCurveError {
+    #[error("motion timing belongs to clip effects only")]
+    InvalidMotionOwner,
     #[error("automation curve must contain at least one keyframe")]
     Empty,
     #[error("automation keyframe positions must be non-negative")]
@@ -109,12 +115,15 @@ pub struct HoldStep {
 }
 
 impl AutomationCurve {
-    /// Validate the structural invariants shared by every automatable parameter.
+    /// Validate a curve for an audio parameter or envelope.
     ///
     /// # Errors
     ///
-    /// Returns an error for empty, negative, duplicate, or unsorted keyframes.
+    /// Rejects motion timing and empty, negative, duplicate, or unsorted keyframes.
     pub fn validate(&self) -> Result<(), AutomationCurveError> {
+        if self.motion.is_some() {
+            return Err(AutomationCurveError::InvalidMotionOwner);
+        }
         let Some(first) = self.keyframes.first() else {
             return Err(AutomationCurveError::Empty);
         };
@@ -299,6 +308,7 @@ pub fn rebase_clip_curve(
         return single_key_at(curve, TimeCode::ZERO, delta_local);
     }
     AutomationCurve {
+        motion: None,
         keyframes: keys.into_values().collect(),
     }
 }
@@ -330,6 +340,7 @@ pub fn clamp_project_curve(curve: &AutomationCurve, new_duration: TimeCode) -> A
     }
     insert_boundary_key(&mut keys, curve, boundary, boundary);
     AutomationCurve {
+        motion: None,
         keyframes: keys.into_values().collect(),
     }
 }
@@ -338,6 +349,7 @@ pub fn clamp_project_curve(curve: &AutomationCurve, new_duration: TimeCode) -> A
 /// `source`.
 fn single_key_at(curve: &AutomationCurve, at: TimeCode, source: TimeCode) -> AutomationCurve {
     AutomationCurve {
+        motion: None,
         keyframes: vec![boundary_key(curve, at, source)],
     }
 }
@@ -502,7 +514,10 @@ pub fn rebase_clip_curve_keep_outside(
     let mut shifted = Vec::with_capacity(curve.keyframes.len());
     shifted.resize(curve.keyframes.len(), curve.keyframes[0]);
     shift_keys_keep_outside(&curve.keyframes, delta_local.0, &mut shifted);
-    AutomationCurve { keyframes: shifted }
+    AutomationCurve {
+        motion: None,
+        keyframes: shifted,
+    }
 }
 
 #[cfg(test)]
@@ -511,6 +526,7 @@ mod tests {
 
     fn curve(interpolation: KeyframeInterpolation) -> AutomationCurve {
         AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(10),
@@ -636,7 +652,13 @@ mod tests {
         assert!(held.holds_at(TimeCode(19)));
         assert_eq!(held.value_at(TimeCode(20)), Some(100));
         // An empty curve has no value to change.
-        assert!(AutomationCurve { keyframes: vec![] }.holds_at(TimeCode(3)));
+        assert!(
+            AutomationCurve {
+                motion: None,
+                keyframes: vec![]
+            }
+            .holds_at(TimeCode(3))
+        );
     }
 
     /// AU4 §3.1: `hold_step_at` is `Some` exactly at a key whose *preceding*
@@ -644,6 +666,7 @@ mod tests {
     #[test]
     fn hold_step_at_reports_the_held_value_and_the_following_key() {
         let stepped = AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(10),
@@ -704,6 +727,7 @@ mod tests {
     #[test]
     fn validate_ordered_is_sign_agnostic_but_still_ordered() {
         let ordered = |positions: &[i64]| AutomationCurve {
+            motion: None,
             keyframes: positions
                 .iter()
                 .map(|at| Keyframe {
@@ -746,6 +770,7 @@ mod tests {
     fn validate_ordered_bounds_keyframe_positions() {
         let bound = super::MAX_KEY_FRAME_OFFSET;
         let ordered = |positions: &[i64]| AutomationCurve {
+            motion: None,
             keyframes: positions
                 .iter()
                 .map(|at| Keyframe {
@@ -775,10 +800,15 @@ mod tests {
     #[test]
     fn rejects_empty_negative_duplicate_and_unsorted_curves() {
         assert_eq!(
-            AutomationCurve { keyframes: vec![] }.validate(),
+            AutomationCurve {
+                motion: None,
+                keyframes: vec![]
+            }
+            .validate(),
             Err(AutomationCurveError::Empty)
         );
         let invalid = |positions: &[i64]| AutomationCurve {
+            motion: None,
             keyframes: positions
                 .iter()
                 .map(|at| Keyframe {
@@ -859,6 +889,7 @@ mod tests {
         // reads back exactly, never touching the value maths.
         let giant = 9_007_199_254_740_991_i64;
         let held = AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -881,6 +912,7 @@ mod tests {
         // A `Linear` curve whose key-value difference overflows `i64`
         // returns `None` instead of panicking or wrapping.
         let overflowing = AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -904,6 +936,7 @@ mod tests {
         // returns `None`; at the midpoint (eased 5e5 → 9e18, fits) it
         // still reads back exactly.
         let wide = AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -933,6 +966,7 @@ mod tests {
     #[test]
     fn hold_arm_reads_back_before_overflowable_subtraction() {
         let held = AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -960,6 +994,7 @@ mod tests {
     #[test]
     fn method_matches_kernel_and_i64_matches_i128_in_bounds() {
         let reference = AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -1169,6 +1204,7 @@ mod tests {
             },
         ] {
             let plain = AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode(0),
@@ -1187,6 +1223,7 @@ mod tests {
                 ],
             };
             let keyed = AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         tangent_in: -1_000_000,
@@ -1215,6 +1252,7 @@ mod tests {
     #[test]
     fn keep_outside_shift_preserves_tangents_verbatim() {
         let curve = AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(10),
@@ -1274,7 +1312,10 @@ mod tests {
                 tangent_out: 0,
             },
         ];
-        let orig = AutomationCurve { keyframes: keys };
+        let orig = AutomationCurve {
+            motion: None,
+            keyframes: keys,
+        };
         for delta in [-32, -20, -1, 0, 1, 7, 32] {
             let shifted = super::rebase_clip_curve_keep_outside(&orig, TimeCode(delta));
             for at in [-8, -1, 0, 5, 10, 17, 25, 33, 40, 41, 64] {
@@ -1363,7 +1404,7 @@ mod mo1_proptest {
                     tangent_out: 0,
                 })
                 .collect();
-            let orig = AutomationCurve { keyframes: keys };
+            let orig = AutomationCurve { motion: None, keyframes: keys };
             let shifted = super::rebase_clip_curve_keep_outside(&orig, TimeCode(delta));
             let expected = orig.value_at(TimeCode(at));
             let actual = shifted.value_at(TimeCode(at - delta));

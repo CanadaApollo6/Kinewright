@@ -2800,6 +2800,7 @@ mod tests {
                 keyframes: BTreeMap::from([(
                     "exposure_milli_stops".to_owned(),
                     kinewright_core::AutomationCurve {
+                        motion: None,
                         keyframes: vec![kinewright_core::Keyframe {
                             at: TimeCode::ZERO,
                             value: 500,

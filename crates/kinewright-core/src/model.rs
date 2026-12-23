@@ -503,7 +503,7 @@ pub struct Clip {
     /// which becomes the parked value (AU4 §2.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(default)]
-    pub audio_gain_curve: Option<crate::AutomationCurve>,
+    pub audio_gain_curve: Option<Box<crate::AutomationCurve>>,
     /// Constant playback speed for a media clip as an integer percentage.
     /// The validated range is 10..=1000; 100 is real time. Speed scales the
     /// clip's effective source frame rate, so 50 doubles the project duration
@@ -2055,6 +2055,7 @@ mod tests {
             keyframes: BTreeMap::from([(
                 "exposure_milli_stops".to_owned(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: vec![Keyframe {
                         at: TimeCode(3),
                         value: 1_250,
@@ -2074,6 +2075,7 @@ mod tests {
         let mut disabled = effect("brightness");
         disabled.enabled = false;
         disabled.enabled_curve = Some(AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -2117,6 +2119,7 @@ mod tests {
         assert!(!effect.is_enabled_at(TimeCode(5)));
         // A curve overrides the static flag in both directions.
         effect.enabled_curve = Some(AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -2140,6 +2143,7 @@ mod tests {
         // A `Linear` 0 → 1 ramp steps at the first frame whose rounded value
         // reaches 1 (frame 5 of 0..10: 0.5 rounds to 1, away from zero).
         effect.enabled_curve = Some(AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -2216,6 +2220,7 @@ mod tests {
         let mut disabled = clip();
         disabled.enabled = false;
         disabled.enabled_curve = Some(AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -2271,6 +2276,7 @@ mod tests {
         clip.enabled = false;
         assert!(!clip.is_enabled_at(TimeCode(5)));
         clip.enabled_curve = Some(AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -2311,6 +2317,7 @@ mod tests {
         let mut clip = clip();
         clip.enabled = false;
         clip.enabled_curve = Some(AutomationCurve {
+            motion: None,
             keyframes: vec![hold(0, 1), hold(10, 0), hold(20, 1)],
         });
         assert!(clip.is_enabled_at(TimeCode(0)));
@@ -2327,6 +2334,7 @@ mod tests {
         let mut effect = effect("brightness");
         effect.enabled = false;
         effect.enabled_curve = Some(AutomationCurve {
+            motion: None,
             keyframes: vec![Keyframe {
                 at: TimeCode(0),
                 value: 1,
@@ -2340,6 +2348,7 @@ mod tests {
         assert_eq!(on.enabled_curve, None);
         assert!(on.keyframes.is_empty());
         effect.enabled_curve = Some(AutomationCurve {
+            motion: None,
             keyframes: vec![Keyframe {
                 at: TimeCode(0),
                 value: 0,

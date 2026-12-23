@@ -3263,6 +3263,7 @@ fn cc5_keyframed_window_motion_moves_the_covered_set() {
         effect: EffectId(1),
         name: "matte_window0_center_x_basis_points".to_owned(),
         curve: AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -3344,6 +3345,7 @@ fn cc5_keyframed_window_motion_moves_the_covered_set() {
         effect: EffectId(1),
         name: "matte_window0_shape_token".to_owned(),
         curve: AutomationCurve {
+            motion: None,
             keyframes: vec![
                 Keyframe {
                     at: TimeCode(0),
@@ -5017,6 +5019,7 @@ pub(crate) fn assert_tracked_window_contains_the_subject(
         effect.keyframes.insert(
             name.to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: sample_frames
                     .iter()
                     .zip(centres)
@@ -5227,7 +5230,10 @@ fn cc5_tracked_shot_window_contains_the_subject_at_every_frame() {
             clip: ClipId(1),
             effect: EffectId(1),
             name: name.to_owned(),
-            curve: AutomationCurve { keyframes },
+            curve: AutomationCurve {
+                motion: None,
+                keyframes,
+            },
         }
         .apply(&mut document)
         .expect("the tracked centres are ordinary linear keyframes");

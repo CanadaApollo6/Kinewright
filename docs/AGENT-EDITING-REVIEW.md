@@ -165,11 +165,46 @@ If two keys would land on the same frame, Kinewright refuses the move.
 
 On the destination clip, open **Plan move…** and select **My presets**.
 Choose the preset and apply it. Presets stay on this machine across projects.
-The project stores the resulting keys. Deleting the preset leaves applied
-moves intact. Timing adapts when you apply a preset. If you trim later,
-reapply it to fit the new length.
+The project stores the keys and their timing. Deleting the preset leaves the
+applied move intact.
+
+### Trim a clip with a saved move
+
+Find **Auto-fit** above the channel's keys in the Inspector. It shows the
+protected entrance and exit lengths. Trim the example above to 81 frames.
+The three keys now sit at 8, 40, and 70. Extend the clip to 121 frames to
+put them back at 8, 60, and 110. Each fit uses the saved positions so
+repeated trims do not accumulate rounding errors.
+
+- Adjust a value or a Bézier handle to change the shape. The next trim
+  keeps your edits. Move, add, or remove a key to make the current positions
+  the new timing reference for that channel.
+- Roll a cut, slide a neighbouring clip, or change playback speed. The
+  affected curves fit their new lengths in project frames. Undo restores
+  timing along with the edit.
+- When a mixed-rate slip would change the clip length by one frame, the
+  desktop Slip tool refuses it. An agent can apply the slip when the new
+  length fits the timeline and the animation. The keys fit the new length.
+- If the protected regions overlap or two keys would collide, the edit
+  stops. Choose **Detach** on the affected channel to keep its current
+  keys and return to ordinary trimming. On audio tracks, the Inspector
+  still offers **Detach** for fitted picture channels.
+- Splitting a clip leaves the animation playing continuously across the
+  cut and detaches both pieces. This also applies when an overwrite or
+  breaking apart a trimmed shot splits a clip.
+
+Only channels applied from **My presets** gain timing automatically.
+Existing curves and built-in moves keep their usual timing. Save and apply
+a preset to fit them to future trims. Projects that store automatic timing
+require a version of Kinewright that understands it.
 
 ### Plan a move as an agent
+
+Look for `(auto-fit)` in `get_timeline_state`. Use `get_clip_info` to read
+the full JSON curve for each fitted channel, including `enabled`. Single-key
+operations keep automatic fitting. When replacing a whole curve with
+`SetEffectKeyframes`, copy its `motion` field to keep fitting or omit it to
+detach the channel.
 
 Use `plan_motion` with the current revision. The agent's range excludes its
 end frame. This example puts a half-strength pulse on frames 4 through 20.

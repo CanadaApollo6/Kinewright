@@ -6,7 +6,7 @@ use std::{
 };
 
 use kinewright_core::{
-    Clip, ClipId, Document, Effect, EffectId, Operation, TrackKind, apply_batch,
+    Clip, ClipId, Document, Effect, EffectId, Operation, TimeCode, TrackKind, apply_batch,
 };
 use serde::{Deserialize, Serialize};
 
@@ -14,49 +14,7 @@ use crate::inspector_ui::is_motion_effect;
 
 const MAX_BYTES: usize = 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Timing {
-    pub intro: i64,
-    pub outro: i64,
-}
-
-impl Timing {
-    fn fit(self, effect: &mut Effect, source: i64, target: i64) -> Result<(), String> {
-        let Self { intro, outro } = self;
-        let protected = intro
-            .checked_add(outro)
-            .ok_or("Invalid protected frames.")?;
-        if intro < 0 || outro < 0 || source <= protected || target <= protected {
-            return Err("The protected entrance and exit need more frames.".into());
-        }
-        let span = i128::from(source - 1 - protected);
-        let fit = i128::from(target - 1 - protected);
-        for curve in effect
-            .keyframes
-            .values_mut()
-            .chain(&mut effect.enabled_curve)
-        {
-            curve.validate_ordered().map_err(|e| e.to_string())?;
-            for key in &mut curve.keyframes {
-                let at = key.at.0;
-                key.at.0 = if at <= intro {
-                    at
-                } else if at >= source - 1 - outro {
-                    at.checked_add(target - source)
-                        .ok_or("A key is too far outside the clip.")?
-                } else {
-                    let position = (i128::from(at - intro) * fit + span / 2) / span;
-                    intro + i64::try_from(position).map_err(|e| e.to_string())?
-                };
-            }
-            curve
-                .validate_ordered()
-                .map_err(|_| "The clip is too short to keep every key separate.")?;
-        }
-        Ok(())
-    }
-}
+pub(super) use kinewright_core::ProtectedFrames as Timing;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +23,10 @@ pub(super) struct SavedMove {
     pub timing: Timing,
     pub effects: Vec<Effect>,
     pub curves_only: bool,
+}
+
+pub(super) fn has_animation(effect: &Effect) -> bool {
+    !effect.keyframes.is_empty() || effect.enabled_curve.is_some()
 }
 
 impl SavedMove {
@@ -76,14 +38,14 @@ impl SavedMove {
     ) -> Result<Self, String> {
         let mut effects = Vec::new();
         for effect in clip.effects.iter().filter(|e| is_motion_effect(&e.name)) {
-            if card.map_or(
-                effect.keyframes.is_empty() && effect.enabled_curve.is_none(),
-                |id| id != effect.id,
-            ) {
+            if card.map_or(!has_animation(effect), |id| id != effect.id) {
                 continue;
             }
             let mut saved = effect.clone();
             saved.id = EffectId(0);
+            for curve in saved.keyframes.values_mut().chain(&mut saved.enabled_curve) {
+                curve.motion = None;
+            }
             if card.is_none() {
                 saved.parameters.clear();
                 saved.enabled = true;
@@ -101,6 +63,16 @@ impl SavedMove {
     }
 
     fn validate(&self) -> Result<(), String> {
+        if self.timing.intro < 0
+            || self.timing.outro < 0
+            || self
+                .timing
+                .intro
+                .checked_add(self.timing.outro)
+                .is_none_or(|total| total >= self.frames)
+        {
+            return Err("The protected entrance and exit need more frames.".into());
+        }
         if self.effects.is_empty() {
             return Err("Add keyframes first, or choose a whole motion effect.".into());
         }
@@ -109,9 +81,7 @@ impl SavedMove {
         }
         if self.curves_only
             && self.effects.iter().any(|effect| {
-                !effect.enabled
-                    || !effect.parameters.is_empty()
-                    || (effect.keyframes.is_empty() && effect.enabled_curve.is_none())
+                !effect.enabled || !effect.parameters.is_empty() || !has_animation(effect)
             })
         {
             return Err("An animation preset must contain only animated channels.".into());
@@ -139,7 +109,7 @@ impl SavedMove {
             .flat_map(|track| &track.clips)
             .find(|clip| clip.id == clip_id)
             .ok_or("Select a video clip for this preset.")?;
-        let target = doc.clip_duration(clip).map_err(|e| e.to_string())?.0;
+        let target = doc.clip_duration(clip).map_err(|e| e.to_string())?;
         let mut last_id = doc
             .every_clip()
             .flat_map(|c| &c.effects)
@@ -148,7 +118,9 @@ impl SavedMove {
             .unwrap_or(0);
         let mut ops = Vec::new();
         for mut saved in self.effects.iter().cloned() {
-            self.timing.fit(&mut saved, self.frames, target)?;
+            for curve in saved.keyframes.values_mut().chain(&mut saved.enabled_curve) {
+                curve.fit_motion(self.timing, TimeCode(self.frames), target)?;
+            }
             let mut matches = clip
                 .effects
                 .iter()
@@ -287,8 +259,7 @@ pub(super) fn delete(root: &Path, name: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use kinewright_core::{
-        AutomationCurve, Keyframe, KeyframeInterpolation, ParamValue, SolidColor, TimeCode, Track,
-        TrackId,
+        AutomationCurve, Keyframe, KeyframeInterpolation, ParamValue, SolidColor, Track, TrackId,
     };
     use kinewright_media::test_support::TempDirectory;
 
@@ -330,6 +301,7 @@ mod tests {
             keyframes: [(
                 "x_basis_points".into(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: [
                         (-1, -1000),
                         (0, 0),
@@ -419,6 +391,69 @@ mod tests {
     }
 
     #[test]
+    fn applied_motion_survives_a_handle_edit_save_reopen_and_both_trims() {
+        let preset = SavedMove::capture(
+            &source().tracks[0].clips[0],
+            61,
+            None,
+            Timing {
+                intro: 10,
+                outro: 10,
+            },
+        )
+        .unwrap();
+        let mut doc = solid(121);
+        let clip = doc.tracks[0].clips[0].id;
+        let ops = preset.plan(&doc, clip, false).unwrap();
+        apply_batch(&mut doc, &ops).unwrap();
+        let effect = &doc.clip(clip).unwrap().effects[0];
+        let mut curve = effect.keyframes["x_basis_points"].clone();
+        let adjusted = KeyframeInterpolation::Bezier {
+            x1: 11,
+            y1: 47,
+            x2: 130,
+            y2: 201,
+        };
+        curve.keyframes[3].interpolation = adjusted;
+        Operation::SetEffectKeyframes {
+            clip,
+            effect: effect.id,
+            name: "x_basis_points".into(),
+            curve,
+        }
+        .apply(&mut doc)
+        .unwrap();
+        let mut reopened: Document =
+            serde_json::from_slice(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        for (first, end, middle) in [(0, 81, 40), (20, 81, 30), (20, 121, 50), (0, 121, 60)] {
+            Operation::TrimClip {
+                clip,
+                new_source: TimeCode(first)..TimeCode(end),
+            }
+            .apply(&mut reopened)
+            .unwrap();
+            let keys =
+                &reopened.clip(clip).unwrap().effects[0].keyframes["x_basis_points"].keyframes;
+            let last = end - first - 1;
+            assert_eq!(
+                keys.iter().map(|k| k.at.0).collect::<Vec<_>>(),
+                [-1, 0, 8, middle, last - 10, last, last + 5]
+            );
+            assert_eq!(keys[3].interpolation, adjusted);
+        }
+        assert_eq!(doc, reopened);
+        assert!(
+            Operation::TrimClip {
+                clip,
+                new_source: TimeCode(0)..TimeCode(15)
+            }
+            .apply(&mut reopened)
+            .is_err()
+        );
+        assert_eq!(doc, reopened);
+    }
+
+    #[test]
     fn replacing_a_whole_effect_preserves_its_position_id_and_siblings() {
         let original = source();
         let preset = SavedMove::capture(
@@ -456,16 +491,24 @@ mod tests {
         assert!(preset.plan(&doc, clip, false).is_err());
         let ops = preset.plan(&doc, clip, true).unwrap();
         apply_batch(&mut doc, &ops).unwrap();
-        assert_eq!(
-            doc.clip(clip).unwrap().effects,
-            [
-                Effect {
-                    id: EffectId(3),
-                    ..animated()
-                },
-                opacity
-            ]
+        let mut replaced = doc.clip(clip).unwrap().effects[0].clone();
+        assert!(
+            replaced
+                .keyframes
+                .get_mut("x_basis_points")
+                .unwrap()
+                .motion
+                .take()
+                .is_some()
         );
+        assert_eq!(
+            replaced,
+            Effect {
+                id: EffectId(3),
+                ..animated()
+            }
+        );
+        assert_eq!(doc.clip(clip).unwrap().effects[1..], [opacity]);
     }
 
     #[test]
@@ -481,11 +524,5 @@ mod tests {
                 .plan(&other, other.tracks[0].clips[0].id, true)
                 .is_err()
         );
-    }
-
-    #[test]
-    fn retiming_never_silently_merges_keys() {
-        let mut effect = animated();
-        assert!(Timing::default().fit(&mut effect, 61, 3).is_err());
     }
 }

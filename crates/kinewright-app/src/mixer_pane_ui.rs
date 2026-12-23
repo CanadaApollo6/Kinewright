@@ -2425,6 +2425,7 @@ mod tests {
     /// Ten keys, so the list has to scroll inside its four visible rows.
     fn ten_key_curve() -> AutomationCurve {
         AutomationCurve {
+            motion: None,
             keyframes: (0..10)
                 .map(|index| kinewright_core::Keyframe {
                     at: TimeCode(index * 10),
@@ -2561,6 +2562,7 @@ mod tests {
         effects[0].keyframes.insert(
             "gain_tenth_db".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     kinewright_core::Keyframe {
                         at: TimeCode::ZERO,
@@ -2604,6 +2606,7 @@ mod tests {
         eq[0].keyframes.insert(
             "band1_gain_tenth_db".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     kinewright_core::Keyframe {
                         at: TimeCode::ZERO,

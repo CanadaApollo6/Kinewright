@@ -9,7 +9,7 @@ use kinewright_core::{Clip, Document, EffectId, Operation, TimeCode, TimelineRev
 
 use super::{
     MotionPlanDialog,
-    motion_library::{self, SavedMove, Timing},
+    motion_library::{self, SavedMove, Timing, has_animation},
     motion_plan_refresh_cached, operation_status, operation_variant_name,
 };
 use crate::{
@@ -368,10 +368,12 @@ impl Controls {
                 .collect::<Vec<_>>()
                 .join(", ");
             ui.label(format!("{names}  ·  {} source frames", saved.frames));
-            ui.weak(format!(
-                "Protected entrance {}f  ·  exit {}f",
-                saved.timing.intro, saved.timing.outro
-            ));
+            if saved.effects.iter().any(has_animation) {
+                ui.weak(format!(
+                    "Auto-fit on trim  ·  entrance {}f  ·  exit {}f",
+                    saved.timing.intro, saved.timing.outro
+                ));
+            }
         }
         if !self.selected.is_empty() {
             ui.horizontal(|ui| {
@@ -404,19 +406,8 @@ impl Controls {
         }
     }
 
-    fn save_panel(&mut self, ui: &mut egui::Ui, root: &Path, clip: &Clip, frames: i64) -> Action {
-        ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("Preset name"));
-        ui.selectable_value(&mut self.card, None, "Animated channels only");
-        ui.horizontal_wrapped(|ui| {
-            for effect in clip.effects.iter().filter(|e| is_motion_effect(&e.name)) {
-                ui.selectable_value(
-                    &mut self.card,
-                    Some(effect.id),
-                    format!("Full {} #{}", effect_display_name(&effect.name), effect.id),
-                );
-            }
-        });
-        ui.label("Keep these frames at each end. The middle stretches to fit the next clip.");
+    fn timing_controls(&mut self, ui: &mut egui::Ui, frames: i64) {
+        ui.label("Keep these frames at each end. The middle fits the clip when you apply the preset and when you trim it.");
         let max = (frames - 2).max(0);
         ui.horizontal(|ui| {
             ui.label("Entrance");
@@ -432,6 +423,30 @@ impl Controls {
                     .suffix(" f"),
             );
         });
+    }
+
+    fn save_panel(&mut self, ui: &mut egui::Ui, root: &Path, clip: &Clip, frames: i64) -> Action {
+        ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("Preset name"));
+        ui.selectable_value(&mut self.card, None, "Animated channels only");
+        let effects = clip.effects.iter().filter(|e| is_motion_effect(&e.name));
+        ui.horizontal_wrapped(|ui| {
+            for effect in effects.clone() {
+                ui.selectable_value(
+                    &mut self.card,
+                    Some(effect.id),
+                    format!("Full {} #{}", effect_display_name(&effect.name), effect.id),
+                );
+            }
+        });
+        let timing = if effects
+            .filter(|e| self.card.is_none_or(|id| id == e.id))
+            .any(has_animation)
+        {
+            self.timing_controls(ui, frames);
+            self.timing
+        } else {
+            Timing::default()
+        };
         let mut action = Action::Stay;
         ui.horizontal(|ui| {
             let name = self.name.trim();
@@ -439,7 +454,7 @@ impl Controls {
                 .add_enabled(!name.is_empty(), egui::Button::new("Save preset"))
                 .clicked()
             {
-                let result = SavedMove::capture(clip, frames, self.card, self.timing)
+                let result = SavedMove::capture(clip, frames, self.card, timing)
                     .and_then(|preset| motion_library::save(root, name, &preset));
                 match result {
                     Ok(()) => action = Action::Saved(name.into()),

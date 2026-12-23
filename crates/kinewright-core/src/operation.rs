@@ -2100,7 +2100,7 @@ fn set_clip_gain_envelope(
     if let Some(curve) = curve {
         validate_clip_gain_curve(clip_id, curve, clip_duration)?;
     }
-    doc.tracks[track_index].clips[clip_index].audio_gain_curve = curve.cloned();
+    doc.tracks[track_index].clips[clip_index].audio_gain_curve = curve.cloned().map(Box::new);
     Ok(())
 }
 
@@ -2699,8 +2699,20 @@ fn split_clip(doc: &mut Document, clip_id: ClipId, at: TimeCode) -> Result<(), O
     };
     let new_id = doc.next_clip_id()?;
 
-    doc.tracks[track_index].clips[clip_index].source_range.end = source_split;
+    let left = &mut doc.tracks[track_index].clips[clip_index];
+    left.source_range.end = source_split;
     let mut right = original;
+    for part in [left, &mut right] {
+        for effect in &mut part.effects {
+            for curve in effect
+                .keyframes
+                .values_mut()
+                .chain(&mut effect.enabled_curve)
+            {
+                curve.motion = None;
+            }
+        }
+    }
     right.id = new_id;
     right.source_range.start = source_split;
     right.timeline_start = at;
@@ -3207,6 +3219,14 @@ fn slip_clip(doc: &mut Document, clip_id: ClipId, new_source_in: TimeCode) -> Re
         validate_clip_range(doc, clip, &(new_source_in..new_source_out))?;
     }
     doc.tracks[track_index].clips[clip_index].source_range = new_source_in..new_source_out;
+    let new_duration = doc.clip_duration(&doc.tracks[track_index].clips[clip_index])?;
+    if new_duration != duration {
+        refit_motion(
+            clip_id,
+            &mut doc.tracks[track_index].clips[clip_index].effects,
+            new_duration,
+        )?;
+    }
     Ok(())
 }
 
@@ -3418,30 +3438,44 @@ fn replace_clip(
     Ok(())
 }
 
-/// AU4 §2.4: `E(delta_local, new_duration)` — rule 13 applied to **both** the
-/// clip envelope and every clip-effect curve in `clip.effects`, one policy for
-/// one time base.
-///
-/// `delta_local` is `new_timeline_start - old_timeline_start` in project
-/// frames and is **signed**; `new_duration` is `doc.clip_duration(clip)` after
-/// the operation's own rewrite, never the source-range span.
-/// MO1 R11/R12: keep-outside owners shift (drop nothing, insert no
-/// boundary key); audio owners keep AU4 exactly (drop + seam). Clips reject
-/// audio effects outright, so every effect keyframe map here — and both
-/// `enabled_curve` siblings — are keep-outside; only the gain envelope
-/// takes the AU4 path. Every operation that rewrites clip extents funnels
-/// through here (directly or via `survive_clip_edit`), so R12's per-row
-/// policy holds by construction.
+fn refit_motion(clip: ClipId, effects: &mut [Effect], duration: TimeCode) -> Result<(), OpError> {
+    for effect in effects {
+        for (name, curve) in effect
+            .keyframes
+            .iter_mut()
+            .map(|(n, c)| (n.as_str(), c))
+            .chain(
+                effect
+                    .enabled_curve
+                    .iter_mut()
+                    .map(|c| (ENABLED_CURVE_NAME, c)),
+            )
+        {
+            curve
+                .refit_motion(duration)
+                .map_err(|reason| OpError::InvalidEffectAutomation {
+                    effect: effect.name.clone(),
+                    name: name.to_owned(),
+                    reason: format!("{reason} Keep clip {clip} longer or choose Detach on this channel in the Inspector."),
+                })?;
+        }
+    }
+    Ok(())
+}
+
 fn rebase_clip_automation(clip: &mut Clip, delta_local: TimeCode, new_duration: TimeCode) {
-    if let Some(curve) = &clip.audio_gain_curve {
-        clip.audio_gain_curve = Some(crate::rebase_clip_curve(curve, delta_local, new_duration));
+    if let Some(curve) = clip.audio_gain_curve.as_deref_mut() {
+        *curve = crate::rebase_clip_curve(curve, delta_local, new_duration);
     }
     for effect in &mut clip.effects {
-        for curve in effect.keyframes.values_mut() {
-            *curve = crate::rebase_clip_curve_keep_outside(curve, delta_local);
-        }
-        if let Some(curve) = &effect.enabled_curve {
-            effect.enabled_curve = Some(crate::rebase_clip_curve_keep_outside(curve, delta_local));
+        for curve in effect
+            .keyframes
+            .values_mut()
+            .chain(&mut effect.enabled_curve)
+        {
+            if curve.motion.is_none() {
+                *curve = crate::rebase_clip_curve_keep_outside(curve, delta_local);
+            }
         }
     }
     if let Some(curve) = &clip.enabled_curve {
@@ -3479,9 +3513,9 @@ fn survive_clip_edit(
     clip_index: usize,
     delta_local: TimeCode,
 ) -> Result<(), OpError> {
-    let clip = doc.tracks[track_index].clips[clip_index].clone();
-    let new_duration = doc.clip_duration(&clip)?;
+    let new_duration = doc.clip_duration(&doc.tracks[track_index].clips[clip_index])?;
     let clip = &mut doc.tracks[track_index].clips[clip_index];
+    refit_motion(clip.id, &mut clip.effects, new_duration)?;
     rebase_clip_automation(clip, delta_local, new_duration);
     clamp_clip_audio_fades(clip, new_duration);
     Ok(())
@@ -3538,6 +3572,7 @@ fn ripple_delete_curve(
         );
     }
     AutomationCurve {
+        motion: None,
         keyframes: keys.into_values().collect(),
     }
 }
@@ -3559,6 +3594,7 @@ fn ripple_insert_curve(
     project_duration: TimeCode,
 ) -> AutomationCurve {
     let shifted = AutomationCurve {
+        motion: None,
         keyframes: curve
             .keyframes
             .iter()
@@ -4293,12 +4329,20 @@ fn set_effect_param(
     Ok(())
 }
 
+fn effect_curve<'a>(effect: &'a Effect, name: &str) -> Option<&'a AutomationCurve> {
+    if name == ENABLED_CURVE_NAME {
+        effect.enabled_curve.as_ref()
+    } else {
+        effect.keyframes.get(name)
+    }
+}
+
 fn set_effect_keyframes(
     doc: &mut Document,
     clip_id: ClipId,
     effect_id: EffectId,
     name: &str,
-    curve: AutomationCurve,
+    mut curve: AutomationCurve,
 ) -> Result<(), OpError> {
     let (track_index, clip_index) = find_clip(doc, clip_id)?;
     let clip_duration = doc.clip_duration(&doc.tracks[track_index].clips[clip_index])?;
@@ -4310,8 +4354,11 @@ fn set_effect_keyframes(
             clip: clip_id,
             effect: effect_id,
         })?;
+    if let Some(previous) = effect_curve(effect, name) {
+        curve.reanchor_moved_keys(previous, clip_duration);
+    }
     if name == ENABLED_CURVE_NAME {
-        validate_enabled_curve(&effect.name, &curve)?;
+        validate_enabled_curve(&effect.name, &curve, clip_duration)?;
         effect.enabled_curve = Some(curve);
         return Ok(());
     }
@@ -4397,54 +4444,22 @@ fn upsert_effect_keyframe(
     key: Keyframe,
 ) -> Result<(), OpError> {
     let (track_index, clip_index) = find_clip(doc, clip_id)?;
-    let clip_duration = doc.clip_duration(&doc.tracks[track_index].clips[clip_index])?;
     let effect = doc.tracks[track_index].clips[clip_index]
         .effects
-        .iter_mut()
+        .iter()
         .find(|effect| effect.id == effect_id)
         .ok_or(OpError::MissingEffect {
             clip: clip_id,
             effect: effect_id,
         })?;
-    if name == ENABLED_CURVE_NAME {
-        let mut prospective = effect.enabled_curve.clone().unwrap_or(AutomationCurve {
-            keyframes: Vec::new(),
-        });
-        insert_key_sorted(&mut prospective.keyframes, key);
-        validate_enabled_curve(&effect.name, &prospective)?;
-        effect.enabled_curve = Some(prospective);
-        return Ok(());
-    }
-    let descriptor = crate::effect_descriptor(&effect.name)
-        .and_then(|descriptor| descriptor.parameter(name))
-        .ok_or_else(|| OpError::UnknownEffectParam {
-            effect: effect.name.clone(),
-            name: name.to_owned(),
-        })?;
-    let mut prospective = effect
-        .keyframes
-        .get(name)
+    let mut curve = effect_curve(effect, name)
         .cloned()
         .unwrap_or(AutomationCurve {
+            motion: None,
             keyframes: Vec::new(),
         });
-    insert_key_sorted(&mut prospective.keyframes, key);
-    validate_curve(
-        clip_id,
-        clip_duration,
-        effect_id,
-        &effect.name,
-        descriptor,
-        name,
-        &prospective,
-    )?;
-    if crate::classify_color_node(effect) == Some(crate::ColorNodeKind::Curves) {
-        let mut keyframes = effect.keyframes.clone();
-        keyframes.insert(name.to_owned(), prospective.clone());
-        validate_curve_keyframe_policy(&effect.name, &keyframes)?;
-    }
-    effect.keyframes.insert(name.to_owned(), prospective);
-    Ok(())
+    insert_key_sorted(&mut curve.keyframes, key);
+    set_effect_keyframes(doc, clip_id, effect_id, name, curve)
 }
 
 /// MO1 R16: remove one key; a missing key is success with no change.
@@ -4461,6 +4476,7 @@ fn remove_effect_keyframe(
     at: TimeCode,
 ) -> Result<(), OpError> {
     let (track_index, clip_index) = find_clip(doc, clip_id)?;
+    let clip_duration = doc.clip_duration(&doc.tracks[track_index].clips[clip_index])?;
     let effect = doc.tracks[track_index].clips[clip_index]
         .effects
         .iter_mut()
@@ -4470,19 +4486,19 @@ fn remove_effect_keyframe(
             effect: effect_id,
         })?;
     if name == ENABLED_CURVE_NAME {
-        let Some(sibling) = effect.enabled_curve.clone() else {
+        let Some(mut sibling) = effect.enabled_curve.clone() else {
             return Ok(());
         };
         let Some(position) = sibling.keyframes.iter().position(|key| key.at == at) else {
             return Ok(());
         };
-        let mut keys = sibling.keyframes;
-        let removed = keys.remove(position);
-        if keys.is_empty() {
+        let removed = sibling.keyframes.remove(position);
+        if sibling.keyframes.is_empty() {
             effect.enabled = removed.value >= 1;
             effect.enabled_curve = None;
         } else {
-            effect.enabled_curve = Some(AutomationCurve { keyframes: keys });
+            sibling.reanchor_motion(clip_duration);
+            effect.enabled_curve = Some(sibling);
         }
         return Ok(());
     }
@@ -4495,15 +4511,14 @@ fn remove_effect_keyframe(
             name: name.to_owned(),
         });
     }
-    let Some(curve) = effect.keyframes.get(name).cloned() else {
+    let Some(mut curve) = effect.keyframes.get(name).cloned() else {
         return Ok(());
     };
     let Some(position) = curve.keyframes.iter().position(|key| key.at == at) else {
         return Ok(());
     };
-    let mut keys = curve.keyframes;
-    let removed = keys.remove(position);
-    if keys.is_empty() {
+    let removed = curve.keyframes.remove(position);
+    if curve.keyframes.is_empty() {
         validate_effect_parameter(&effect.name, name, &ParamValue::Integer(removed.value))?;
         if crate::classify_color_node(effect) == Some(crate::ColorNodeKind::Curves) {
             let mut prospective = effect.clone();
@@ -4517,9 +4532,8 @@ fn remove_effect_keyframe(
             .insert(name.to_owned(), ParamValue::Integer(removed.value));
         effect.keyframes.remove(name);
     } else {
-        effect
-            .keyframes
-            .insert(name.to_owned(), AutomationCurve { keyframes: keys });
+        curve.reanchor_motion(clip_duration);
+        effect.keyframes.insert(name.to_owned(), curve);
     }
     Ok(())
 }
@@ -4648,6 +4662,11 @@ fn copy_clip_attributes(
             });
         }
     }
+    refit_motion(
+        to_id,
+        &mut result,
+        doc.clip_duration(&doc.tracks[to_track].clips[to_index])?,
+    )?;
     doc.tracks[to_track].clips[to_index].effects = result;
     Ok(())
 }
@@ -4988,7 +5007,7 @@ fn validate_effect_automation(
         )?;
     }
     if let Some(curve) = &effect.enabled_curve {
-        validate_enabled_curve(&effect.name, curve)?;
+        validate_enabled_curve(&effect.name, curve, clip_duration)?;
     }
     validate_curve_keyframe_policy(&effect.name, &effect.keyframes)?;
     Ok(())
@@ -4998,7 +5017,12 @@ fn validate_effect_automation(
 /// interpolation — non-`Hold` kinds act as a step (the ≥ 1 test in
 /// `is_enabled_at`), so no hold-only refusal applies. As a keep-outside
 /// owner it validates ordered-only with no outside check.
-fn validate_enabled_curve(effect_name: &str, curve: &AutomationCurve) -> Result<(), OpError> {
+fn validate_enabled_curve(
+    effect_name: &str,
+    curve: &AutomationCurve,
+    duration: TimeCode,
+) -> Result<(), OpError> {
+    validate_motion_curve(effect_name, ENABLED_CURVE_NAME, curve, duration)?;
     curve
         .validate_ordered()
         .map_err(|error| OpError::InvalidEffectAutomation {
@@ -5028,6 +5052,13 @@ fn validate_enabled_curve(effect_name: &str, curve: &AutomationCurve) -> Result<
 /// downstream parses the `effect` field, so the clip identifier rides there
 /// (`"clip 1"`) with the `"enabled"` name.
 fn validate_clip_enabled_curve(clip: ClipId, curve: &AutomationCurve) -> Result<(), OpError> {
+    if curve.motion.is_some() {
+        return Err(OpError::InvalidEffectAutomation {
+            effect: format!("clip {}", clip.0),
+            name: ENABLED_CURVE_NAME.to_owned(),
+            reason: crate::AutomationCurveError::InvalidMotionOwner.to_string(),
+        });
+    }
     curve
         .validate_ordered()
         .map_err(|error| OpError::InvalidEffectAutomation {
@@ -5049,6 +5080,28 @@ fn validate_clip_enabled_curve(clip: ClipId, curve: &AutomationCurve) -> Result<
     Ok(())
 }
 
+fn validate_motion_curve(
+    effect: &str,
+    name: &str,
+    curve: &AutomationCurve,
+    duration: TimeCode,
+) -> Result<(), OpError> {
+    if curve.motion.is_none() {
+        return Ok(());
+    }
+    let invalid = |reason| OpError::InvalidEffectAutomation {
+        effect: effect.to_owned(),
+        name: name.to_owned(),
+        reason,
+    };
+    if !crate::MOTION_EFFECT_NAMES.contains(&effect) {
+        return Err(invalid(
+            "Only motion effects support fitting to clip length.".into(),
+        ));
+    }
+    curve.validate_motion(duration).map_err(invalid)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_curve(
     clip: ClipId,
@@ -5065,6 +5118,7 @@ fn validate_curve(
     // audio owners keep strict `validate` and the outside arm, so
     // `EffectKeyframeOutsideClip` is raised only for audio-effect owners.
     // Hold-only and value-range policies apply exactly as today, both sides.
+    validate_motion_curve(effect_name, name, curve, clip_duration)?;
     let audio_owner = crate::is_audio_effect(effect_name);
     let structural = if audio_owner {
         curve.validate()

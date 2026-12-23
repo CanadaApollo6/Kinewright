@@ -429,6 +429,7 @@ fn s5_c6_clean_captions_and_titles_pass_including_animated_extremes() {
             (
                 "x_percent".into(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: vec![
                         Keyframe {
                             at: TimeCode(0),
@@ -450,6 +451,7 @@ fn s5_c6_clean_captions_and_titles_pass_including_animated_extremes() {
             (
                 "scale_percent".into(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: vec![
                         Keyframe {
                             at: TimeCode(0),
@@ -2122,6 +2124,7 @@ fn s5_c6_fix2_outside_cue_slide_fade_early_ghost_and_unmeasurable_probe() {
         keyframes: BTreeMap::from([(
             "x_percent".into(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![
                     Keyframe {
                         at: TimeCode(0),
@@ -2553,6 +2556,7 @@ fn s5_c6_fix2_delivery_bitrate_moving_grain_calibration() {
             keyframes: BTreeMap::from([(
                 "x_percent".into(),
                 AutomationCurve {
+                    motion: None,
                     keyframes: vec![
                         Keyframe {
                             at: TimeCode(0),

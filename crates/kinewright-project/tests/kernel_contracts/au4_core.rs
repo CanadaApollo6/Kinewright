@@ -102,6 +102,7 @@ fn document_with_three_clips() -> Document {
 
 fn linear(points: &[(i64, i64)]) -> AutomationCurve {
     AutomationCurve {
+        motion: None,
         keyframes: points
             .iter()
             .map(|(at, value)| Keyframe {
@@ -117,6 +118,7 @@ fn linear(points: &[(i64, i64)]) -> AutomationCurve {
 
 fn shaped(points: &[(i64, i64, KeyframeInterpolation)]) -> AutomationCurve {
     AutomationCurve {
+        motion: None,
         keyframes: points
             .iter()
             .map(|(at, value, interpolation)| Keyframe {
@@ -139,7 +141,11 @@ fn clip(doc: &Document, id: ClipId) -> &Clip {
 }
 
 fn envelope(doc: &Document, id: ClipId) -> AutomationCurve {
-    clip(doc, id).audio_gain_curve.clone().expect("envelope")
+    clip(doc, id)
+        .audio_gain_curve
+        .as_deref()
+        .cloned()
+        .expect("envelope")
 }
 
 /// The clip envelope read at an absolute **project** frame, which is what the
@@ -332,6 +338,7 @@ fn resolution_the_display_bound_and_the_two_coalesce_keys_are_exact() {
     assert_eq!(envelope_at(&doc, ClipId(1), 45), -300);
 
     let empty = AutomationCurve {
+        motion: None,
         keyframes: Vec::new(),
     };
     assert_eq!(empty.value_at(TimeCode(5)), None);
@@ -562,6 +569,7 @@ fn hand_edited_track_automation_is_rejected_during_document_validation() {
             track: TrackId(1),
             parameter: "gain".to_owned(),
             curve: Some(AutomationCurve {
+                motion: None,
                 keyframes: Vec::new(),
             }),
         }
@@ -1845,6 +1853,7 @@ fn enabled_curve_values_outside_zero_to_one_are_refused() {
 fn enabled_curve_accepts_negative_and_outside_but_not_unordered() {
     for curve in [
         AutomationCurve {
+            motion: None,
             keyframes: vec![Keyframe {
                 at: TimeCode(-5),
                 value: 1,
@@ -1872,7 +1881,10 @@ fn enabled_curve_accepts_negative_and_outside_but_not_unordered() {
         .unwrap();
     }
     for curve in [
-        AutomationCurve { keyframes: vec![] },
+        AutomationCurve {
+            motion: None,
+            keyframes: vec![],
+        },
         linear(&[(30, 0), (30, 1)]),
         linear(&[(20, 0), (10, 1)]),
     ] {
@@ -1928,7 +1940,13 @@ fn keep_outside_effect_curves_accept_negative_and_outside_keys() {
         .unwrap();
     }
     for keyframes in [
-        BTreeMap::from([("percent".to_owned(), AutomationCurve { keyframes: vec![] })]),
+        BTreeMap::from([(
+            "percent".to_owned(),
+            AutomationCurve {
+                motion: None,
+                keyframes: vec![],
+            },
+        )]),
         BTreeMap::from([("percent".to_owned(), linear(&[(10, 0), (10, 50)]))]),
     ] {
         let mut doc = document_with_one_clip();
@@ -1969,6 +1987,7 @@ fn clip_enabled_curve_accepts_any_position_and_zero_to_one_values() {
         linear(&[(-30, 0), (90, 1)]),
         linear(&[(0, 1), (9, 0)]),
         AutomationCurve {
+            motion: None,
             keyframes: vec![Keyframe {
                 at: TimeCode(-5),
                 value: 1,
@@ -1984,7 +2003,10 @@ fn clip_enabled_curve_accepts_any_position_and_zero_to_one_values() {
     }
     for (curve, reason) in [
         (
-            AutomationCurve { keyframes: vec![] },
+            AutomationCurve {
+                motion: None,
+                keyframes: vec![],
+            },
             "automation curve must contain at least one keyframe",
         ),
         (
@@ -2569,6 +2591,7 @@ fn ripples_move_track_curves_and_never_clip_curves() {
 fn push_in_survives_trim_in_then_out() {
     let mut doc = document_with_one_clip();
     let push_in = AutomationCurve {
+        motion: None,
         keyframes: vec![
             Keyframe {
                 at: TimeCode(10),
@@ -2635,6 +2658,7 @@ fn push_in_survives_trim_in_then_out() {
 fn split_copies_keys_to_both_halves() {
     let mut doc = document_with_one_clip();
     let flight = AutomationCurve {
+        motion: None,
         keyframes: vec![
             Keyframe {
                 at: TimeCode(10),

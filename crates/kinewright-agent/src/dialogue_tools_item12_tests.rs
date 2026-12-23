@@ -240,6 +240,7 @@ fn dq_tools_item12_unproven_sync_origin_refuses_changed_extents() {
         100,
     );
     doc.tracks[1].clips[0].enabled_curve = Some(kinewright_core::AutomationCurve {
+        motion: None,
         keyframes: [(0, 0), (1, 1)]
             .into_iter()
             .map(|(at, value)| kinewright_core::Keyframe {

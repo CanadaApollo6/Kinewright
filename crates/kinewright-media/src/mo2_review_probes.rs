@@ -781,6 +781,7 @@ fn curve(points: &[(i64, i64)], hold: bool) -> AutomationCurve {
         KeyframeInterpolation::Linear
     };
     AutomationCurve {
+        motion: None,
         keyframes: points
             .iter()
             .map(|&(at, value)| Keyframe {
@@ -1215,6 +1216,7 @@ fn rereview_projection_enabled_curve_on(context: GpuContext) {
     );
     let mut cover = solid(3, BLUE, BlendMode::Normal, vec![]);
     cover.enabled_curve = Some(AutomationCurve {
+        motion: None,
         keyframes: vec![Keyframe {
             at: TimeCode(0),
             value: 1,

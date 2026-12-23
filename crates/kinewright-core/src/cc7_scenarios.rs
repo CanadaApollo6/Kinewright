@@ -1750,6 +1750,7 @@ pub fn cc7_track_keyframe_operations() -> Vec<Operation> {
             effect: CC7_NODE_EFFECT_ID,
             name: (*name).to_owned(),
             curve: AutomationCurve {
+                motion: None,
                 keyframes: CC7_TRACK_SURVIVING_SAMPLE_FRAMES
                     .iter()
                     .zip(cc7_track_keyframe_centres(axis))

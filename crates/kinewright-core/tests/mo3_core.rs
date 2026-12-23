@@ -313,6 +313,7 @@ fn breaking_a_trimmed_shot_moves_its_automation() {
     let shot = &mut document.composites[0];
     let mut automated = TrackMix::neutral(shot.tracks[0].id);
     automated.gain_curve = Some(AutomationCurve {
+        motion: None,
         keyframes: [(7, -40), (137, -170)]
             .map(|(at, value)| Keyframe {
                 at: TimeCode(at),
@@ -543,6 +544,7 @@ fn breaking_a_shot_cannot_outgrow_what_can_be_saved() {
         let track = showing(&document)[0].0;
         let mut automated = TrackMix::neutral(track);
         automated.gain_curve = Some(AutomationCurve {
+            motion: None,
             keyframes: (0..5_000)
                 .map(|at| Keyframe {
                     at: TimeCode(at),
@@ -784,6 +786,7 @@ fn a_shot_reframed_by_hand_is_delivered_that_way() {
         keyframes: BTreeMap::from([(
             "focus_x_percent".to_owned(),
             AutomationCurve {
+                motion: None,
                 keyframes: vec![key(0, 30), key(59, 70)],
             },
         )]),
