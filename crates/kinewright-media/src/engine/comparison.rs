@@ -77,7 +77,7 @@ impl Window {
             .collect::<Vec<_>>();
         if edges.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(MediaError::Backend(
-                "A/B needs distinct audio frame boundaries".into(),
+                "Playback needs distinct audio frame boundaries".into(),
             ));
         }
         Ok(Self { range, rate, edges })
@@ -93,7 +93,7 @@ impl Window {
 
     fn resolution(&self, (w, h): (u32, u32)) -> Result<(u32, u32), MediaError> {
         if w == 0 || h == 0 {
-            return Err(MediaError::Backend("Invalid A/B dimensions".into()));
+            return Err(MediaError::Backend("Invalid preview dimensions".into()));
         }
         // Retain at most 48 MiB of RGBA per side, including portrait video.
         let frames = u64::try_from(self.edges.len() - 1).unwrap_or(240);
@@ -123,6 +123,23 @@ fn review_permit(media: &SessionMedia) -> Result<std::sync::MutexGuard<'_, ()>, 
         .review_render
         .try_lock()
         .map_err(|_| MediaError::Backend("Another review is rendering. Try again shortly.".into()))
+}
+
+fn wait_for_review<'a>(
+    media: &'a SessionMedia,
+    cancel: &AgentCancel,
+) -> Result<std::sync::MutexGuard<'a, ()>, MediaError> {
+    use std::sync::TryLockError;
+    while !cancel.is_cancelled() {
+        match media.review_render.try_lock() {
+            Ok(permit) => return Ok(permit),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(15)),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(MediaError::Backend("The review renderer stopped.".into()));
+            }
+        }
+    }
+    Err(MediaError::Cancelled)
 }
 
 impl Version {
@@ -227,7 +244,7 @@ impl Version {
             drop(mixer);
             let count = usize::try_from(range.end.0 - range.start.0).unwrap_or_default();
             if samples.len() != 2 * window.edges[count] {
-                return Err(MediaError::Backend("Incomplete A/B audio mix".into()));
+                return Err(MediaError::Backend("Incomplete preview audio mix".into()));
             }
             if pictures.is_empty() {
                 let mut renderer = media.renderer_for(doc)?;
@@ -648,7 +665,7 @@ impl DeviceOutput {
     fn current() -> Result<Self, MediaError> {
         let device = cpal::default_host()
             .default_output_device()
-            .ok_or_else(|| MediaError::Backend("No audio output device for A/B playback".into()))?;
+            .ok_or_else(|| MediaError::Backend("No audio output device for playback".into()))?;
         let supported = device.default_output_config().map_err(backend)?;
         let mut config = supported.config();
         // Switch at a callback boundary. Target 10 ms where the device
@@ -658,7 +675,7 @@ impl DeviceOutput {
                 cpal::BufferSize::Fixed((config.sample_rate / 100).clamp(min, max));
         }
         if config.channels == 0 {
-            return Err(MediaError::Backend("A/B output has no channels".into()));
+            return Err(MediaError::Backend("Audio output has no channels".into()));
         }
         Ok(Self {
             device,
@@ -677,7 +694,7 @@ impl DeviceOutput {
             cpal::SampleFormat::I16 => output.stream::<i16>(&device, config),
             cpal::SampleFormat::U16 => output.stream::<u16>(&device, config),
             other => Err(MediaError::Backend(format!(
-                "Unsupported A/B audio format {other:?}"
+                "Unsupported audio output format {other:?}"
             ))),
         }?;
         stream.play().map_err(backend)?;
@@ -791,7 +808,7 @@ impl PreparedComparison {
         let window = Window::for_range(&doc, range, 48_000)?;
         let stamps = source_stamps(&media, &doc, cancel)?;
         let version = {
-            let _permit = review_permit(&media)?;
+            let _permit = wait_for_review(&media, cancel)?;
             Version::render(
                 &media,
                 &doc,
@@ -907,14 +924,20 @@ impl PreparedComparison {
     ) -> Result<ComparisonPlayer, MediaError> {
         if !self.is_current(cancel)? {
             return Err(MediaError::Backend(
-                "A/B sources changed. Retry to refresh both cuts.".into(),
+                "Sources changed. Start playback again to refresh the preview.".into(),
             ));
         }
         if rate != self.window.rate {
             // Re-mix at the device rate without decoding the pictures again.
             self.window = Window::for_range(&self.documents[0], self.window.range.clone(), rate)?;
+            let shared = Arc::ptr_eq(&self.media[0], &self.media[1])
+                && Arc::ptr_eq(&self.documents[0], &self.documents[1]);
             let remix = |i: usize, version: &mut Version| -> Result<(), MediaError> {
-                let _permit = review_permit(&self.media[i])?;
+                let _permit = if shared {
+                    wait_for_review(&self.media[i], cancel)?
+                } else {
+                    review_permit(&self.media[i])?
+                };
                 let pictures = std::mem::take(&mut version.pictures);
                 *version = Version::render(
                     &self.media[i],
@@ -928,9 +951,7 @@ impl PreparedComparison {
             };
             let [a, b] = &mut self.versions;
             remix(0, a)?;
-            if Arc::ptr_eq(&self.media[0], &self.media[1])
-                && Arc::ptr_eq(&self.documents[0], &self.documents[1])
-            {
+            if shared {
                 *b = a.clone();
             } else {
                 remix(1, b)?;
@@ -1174,7 +1195,7 @@ impl ComparisonPlayer {
     /// Returns a failure if the stream or either local read grant failed.
     pub fn update(&mut self) -> Result<(), MediaError> {
         if self.transport.control.failed.load(Ordering::Acquire) {
-            return Err(MediaError::Backend("A/B output stopped".into()));
+            return Err(MediaError::Backend("Audio output stopped".into()));
         }
         for grant in self
             .prepared
@@ -1220,11 +1241,7 @@ impl ComparisonPlayer {
     }
     #[must_use]
     pub fn position(&self) -> TimeCode {
-        TimeCode(
-            self.prepared.window.range.start.0
-                + i64::try_from(self.prepared.window.frame(self.transport.sample))
-                    .unwrap_or_default(),
-        )
+        self.frame_for_display(Duration::ZERO).0
     }
     /// Scrubbing pauses on the exact first sample of the selected frame.
     pub fn seek(&mut self, at: TimeCode) {
@@ -1241,9 +1258,29 @@ impl ComparisonPlayer {
     }
     #[must_use]
     pub fn picture(&self) -> Option<&FrameTexture> {
-        self.prepared.versions[self.side().index()]
-            .pictures
-            .get(self.prepared.window.frame(self.transport.sample))
+        self.frame_for_display(Duration::ZERO).1
+    }
+    /// Return the loop picture expected after one redraw, at most one frame
+    /// ahead. Paused frames and the audio cursor stay sample-exact.
+    #[must_use]
+    pub fn frame_for_display(&self, redraw: Duration) -> (TimeCode, Option<&FrameTexture>) {
+        let window = &self.prepared.window;
+        let sample = self.transport.sample;
+        let mut index = window.frame(sample);
+        if !redraw.is_zero()
+            && self.transport.current.is_some()
+            && !self.transport.control.continuous.load(Ordering::Acquire)
+            && elapsed_samples(redraw, window.rate) >= window.edges[index + 1] - sample
+        {
+            index = (index + 1) % (window.edges.len() - 1);
+        }
+        let at = TimeCode(window.range.start.0 + i64::try_from(index).unwrap_or_default());
+        (
+            at,
+            self.prepared.versions[self.side().index()]
+                .pictures
+                .get(index),
+        )
     }
     #[must_use]
     pub fn peaks(&self, side: ComparisonSide) -> &[f32] {
@@ -1563,6 +1600,48 @@ mod tests {
     }
 
     #[test]
+    fn edit_loop_waits_for_an_agent_review_and_can_cancel_a_queued_remix() {
+        let file = comparison_clip();
+        let engine = super::super::FfmpegMediaEngine::legacy_fixture().unwrap();
+        let doc = crate::test_support::single_clip_document(engine.probe(file.path()).unwrap());
+        let origin = MediaSourceOrigin::new_project();
+        let media = engine
+            .engine()
+            .legacy_media(origin.legacy_media().unwrap(), Arc::new(doc));
+        let cancel = AgentCancel::default();
+        let range = TimeCode(9)..TimeCode(16);
+        std::thread::scope(|scope| {
+            let agent = review_permit(&media).unwrap();
+            let preparing = scope.spawn(|| {
+                PreparedComparison::prepare_loop(Arc::clone(&media), range.clone(), &cancel, || {})
+            });
+            std::thread::sleep(Duration::from_millis(80));
+            drop(agent);
+            let prepared = preparing.join().unwrap().unwrap();
+            assert_eq!(prepared.window.range, range);
+
+            let agent = review_permit(&media).unwrap();
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let token = cancel.clone();
+            scope.spawn(move || {
+                let result =
+                    prepared.connect(&token, 44_100, |out| Ok(Driver::Stepped(Box::new(out))));
+                tx.send(result.map(|_| ())).unwrap();
+            });
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_millis(80)),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout)
+            ));
+            cancel.cancel();
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(5)),
+                Ok(Err(MediaError::Cancelled))
+            ));
+            drop(agent);
+        });
+    }
+
+    #[test]
     fn edit_loop_repeats_the_exact_mix_and_picture_range_at_device_rate() {
         let file = comparison_clip();
         let engine = super::super::FfmpegMediaEngine::legacy_fixture().unwrap();
@@ -1587,12 +1666,21 @@ mod tests {
         assert!(first.iter().any(|v| v.abs() > 0.03));
         assert_eq!(player.position(), TimeCode(15));
         assert!(player.picture().unwrap().rgba[0] > 200);
+        let (at, picture) = player.frame_for_display(Duration::from_millis(10));
+        assert_eq!(at, TimeCode(9));
+        assert!(picture.unwrap().rgba[0] < 50);
+        assert_eq!(player.position(), TimeCode(15));
         let repeated = player.test_output(2 * length + 1);
         assert_eq!(&repeated[..2 * length], &first);
         assert_eq!(&repeated[2 * length..4 * length], &first);
         assert_eq!(&repeated[4 * length..], &first[..2]);
         assert_eq!(player.position(), TimeCode(9));
         assert!(player.picture().unwrap().rgba[0] < 50);
+        let display = |p: &ComparisonPlayer, ms| p.frame_for_display(Duration::from_millis(ms)).0;
+        assert_eq!(display(&player, 10), TimeCode(9));
+        assert_eq!(display(&player, 500), TimeCode(10));
+        player.seek(TimeCode(15));
+        assert_eq!(display(&player, 500), TimeCode(15));
     }
 
     #[test]
