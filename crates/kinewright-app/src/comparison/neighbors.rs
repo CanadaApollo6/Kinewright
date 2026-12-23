@@ -299,7 +299,7 @@ impl Monitor {
         let old = self.player.take_previous()?;
         self.neighbors.rotate(old, &mut self.charges);
         self.centre = self.neighbors.current.0;
-        self.texture = None;
+        self.texture = super::Picture::default();
         Some(self.neighbors.current)
     }
 

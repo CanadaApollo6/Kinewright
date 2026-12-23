@@ -3,16 +3,18 @@ use std::collections::HashSet;
 
 use eframe::egui;
 use kinewright_core::{
-    ClipContent, Document, FrameRounding, IncidentSubject, LabelIncident, TimeCode,
-    clip_effective_fps, map_frames_with_rounding,
+    ClipContent, FrameRounding, IncidentSubject, LabelIncident, TimeCode, clip_effective_fps,
+    map_frames_with_rounding,
 };
 
 use crate::app::{KinewrightApp, MaterialTab};
+use crate::edit_loop::point::adjacent_edit;
 use crate::timeline_ui::TimelineTool;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum KeyAction {
     TogglePlayback,
+    LoopCut,
     Split,
     Delete,
     RippleDelete,
@@ -44,8 +46,9 @@ pub(crate) enum KeyAction {
 }
 
 #[cfg(test)]
-const ALL_ACTIONS: [KeyAction; 30] = [
+const ALL_ACTIONS: [KeyAction; 31] = [
     KeyAction::TogglePlayback,
+    KeyAction::LoopCut,
     KeyAction::Split,
     KeyAction::Delete,
     KeyAction::RippleDelete,
@@ -87,7 +90,7 @@ pub(crate) struct KeyBinding {
     pub(crate) description: &'static str,
 }
 
-pub(crate) const KEYMAP: [KeyBinding; 32] = [
+pub(crate) const KEYMAP: [KeyBinding; 33] = [
     KeyBinding {
         key: egui::Key::Space,
         ctrl: false,
@@ -95,6 +98,14 @@ pub(crate) const KEYMAP: [KeyBinding; 32] = [
         action: KeyAction::TogglePlayback,
         shortcut: "Space",
         description: "Play / pause",
+    },
+    KeyBinding {
+        key: egui::Key::Space,
+        ctrl: false,
+        shift: true,
+        action: KeyAction::LoopCut,
+        shortcut: "Shift+Space",
+        description: "Loop the nearest cut or stop looping (Up/Down changes cuts)",
     },
     KeyBinding {
         key: egui::Key::S,
@@ -372,27 +383,6 @@ fn pressed_action(input: &egui::InputState) -> Option<KeyAction> {
     })
 }
 
-/// The nearest clip boundary on any track after `from`, or before it.
-fn adjacent_edit(document: &Document, from: TimeCode, forward: bool) -> Option<TimeCode> {
-    let edits = document
-        .tracks
-        .iter()
-        .flat_map(|track| &track.clips)
-        .flat_map(|clip| {
-            let end = document
-                .clip_duration(clip)
-                .ok()
-                .and_then(|duration| clip.timeline_start.checked_add(duration));
-            [Some(clip.timeline_start), end]
-        })
-        .flatten();
-    if forward {
-        edits.filter(|edit| *edit > from).min()
-    } else {
-        edits.filter(|edit| *edit < from).max()
-    }
-}
-
 impl KinewrightApp {
     pub(crate) fn keyboard_shortcuts(&mut self, ctx: &egui::Context) {
         let envelope_hover = self.focused_mut().envelope_hover.take();
@@ -439,6 +429,10 @@ impl KinewrightApp {
             return;
         }
         if let Some(action) = ctx.input(pressed_action) {
+            if action == KeyAction::LoopCut && ctx.content_rect().width() < 1000.0 {
+                self.status = "Widen the window to show the timeline and loop a cut.".into();
+                return;
+            }
             self.perform_key_action(action);
         }
     }
@@ -464,7 +458,11 @@ impl KinewrightApp {
                 "Choose Current edit or Edit a copy before using editing controls.".into();
             return;
         }
+        if self.edit_loop_key(action) {
+            return;
+        }
         match action {
+            KeyAction::LoopCut => self.toggle_edit_loop(),
             KeyAction::TogglePlayback => self.toggle_playback(),
             KeyAction::Split => self.split_at_playhead(),
             KeyAction::Delete => self.delete_selected(),
@@ -669,7 +667,7 @@ mod tests {
             .collect::<HashSet<_>>();
         assert_eq!(bindings.len(), KEYMAP.len(), "duplicate key binding");
 
-        assert_eq!(KEYMAP.len(), 32);
+        assert_eq!(KEYMAP.len(), 33);
         let actions = KEYMAP
             .iter()
             .map(|binding| binding.action)
@@ -714,6 +712,10 @@ mod tests {
             Some(KeyAction::Split)
         );
         assert_eq!(tapped(egui::Key::S, egui::Modifiers::ALT), None);
+        assert_eq!(
+            tapped(egui::Key::Space, egui::Modifiers::SHIFT),
+            Some(KeyAction::LoopCut)
+        );
         assert_eq!(tapped(egui::Key::Y, ctrl), Some(KeyAction::Redo));
         assert_eq!(
             tapped(egui::Key::Y, egui::Modifiers::NONE),

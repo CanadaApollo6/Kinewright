@@ -125,7 +125,7 @@ pub(crate) struct Cache {
     // A cancelled worker may still be finishing its current frame. Only
     // workers wait here, so replacement never competes for the same decoder
     // budget or reports its predecessor as a busy review.
-    render: Arc<Mutex<()>>,
+    pub(crate) render: Arc<Mutex<()>>,
 }
 
 impl Cache {
@@ -162,7 +162,7 @@ struct Monitor {
     neighbors: Neighbors,
     player: ComparisonPlayer,
     centre: i64,
-    texture: Option<(Side, TimeCode, egui::TextureHandle)>,
+    texture: Picture,
     charges: Vec<LifetimeGuard>,
 }
 
@@ -251,7 +251,7 @@ impl Sources {
             neighbors: Neighbors::new(&range, self.duration),
             centre: range.start.0 + (range.end.0 - range.start.0) / 2,
             player,
-            texture: None,
+            texture: Picture::default(),
             charges,
         })
     }
@@ -383,6 +383,7 @@ impl KinewrightApp {
 
     fn offer_loop(&mut self, ui: &mut egui::Ui, key: LoopKey) {
         if self.comparison.is_some()
+            || self.edit_loop.is_some()
             || self.playing
             || self.resume_after_scrub
             || self.pending_resume.is_some()
@@ -471,6 +472,7 @@ impl KinewrightApp {
         let Some(sources) = self.loop_sources(&key) else {
             return;
         };
+        self.edit_loop = None;
         let centre = key.centre;
         let Slot {
             key,
@@ -871,7 +873,7 @@ impl Monitor {
     fn picture(&mut self, ui: &egui::Ui, rect: egui::Rect) {
         let p = &self.player;
         ui.painter().rect_filled(rect, 4, color::LETTERBOX);
-        let Some(frame) = p.picture() else {
+        let Some((id, size)) = self.texture.current(ui.ctx(), p, Duration::ZERO) else {
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -881,28 +883,41 @@ impl Monitor {
             );
             return;
         };
-        if !matches!(&self.texture,Some((side,at,_)) if (*side,*at)==(p.side(),p.position())) {
+        let scale = (rect.width() / size.x).min(rect.height() / size.y);
+        egui::Image::new((id, size * scale)).paint_at(
+            ui,
+            egui::Rect::from_center_size(rect.center(), size * scale),
+        );
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Picture(Option<(Side, TimeCode, egui::TextureHandle)>);
+
+impl Picture {
+    pub(crate) fn current(
+        &mut self,
+        ctx: &egui::Context,
+        p: &ComparisonPlayer,
+        redraw: Duration,
+    ) -> Option<(egui::TextureId, egui::Vec2)> {
+        let (at, frame) = p.frame_for_display(redraw);
+        let frame = frame?;
+        if !matches!(&self.0,Some((side,shown,_)) if (*side,*shown)==(p.side(),at)) {
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [frame.width as usize, frame.height as usize],
                 &frame.rgba,
             );
-            let texture = if let Some((_, _, mut texture)) = self.texture.take() {
+            let texture = if let Some((_, _, mut texture)) = self.0.take() {
                 texture.set(image, egui::TextureOptions::LINEAR);
                 texture
             } else {
-                ui.ctx()
-                    .load_texture("ab-review", image, egui::TextureOptions::LINEAR)
+                ctx.load_texture("review-picture", image, egui::TextureOptions::LINEAR)
             };
-            self.texture = Some((p.side(), p.position(), texture));
+            self.0 = Some((p.side(), at, texture));
         }
-        if let Some((_, _, texture)) = &self.texture {
-            let size = texture.size_vec2();
-            let scale = (rect.width() / size.x).min(rect.height() / size.y);
-            egui::Image::new((texture.id(), size * scale)).paint_at(
-                ui,
-                egui::Rect::from_center_size(rect.center(), size * scale),
-            );
-        }
+        let (_, _, texture) = self.0.as_ref()?;
+        Some((texture.id(), texture.size_vec2()))
     }
 }
 

@@ -495,7 +495,10 @@ impl KinewrightApp {
 
     #[allow(clippy::too_many_lines)]
     fn timeline_transcript_ui(&mut self, ui: &mut egui::Ui) {
-        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        if self.focused().transcript_selection.is_some()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
             self.focused_mut().transcript_selection = None;
         }
         let (projection, statuses) = self.timeline_transcript_projection();

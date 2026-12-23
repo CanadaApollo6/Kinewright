@@ -10,6 +10,7 @@ mod curve_editor_widget;
 mod director_readiness;
 mod display_text;
 mod edit_diff;
+mod edit_loop;
 mod error_ui;
 mod export_ui;
 mod icons;
