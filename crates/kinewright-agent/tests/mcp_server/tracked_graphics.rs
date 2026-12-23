@@ -3,7 +3,7 @@ use super::{
     McpServer, StreamableHttpClientTransport, TimeCode, Track, TrackId, TrackKind,
     invoke_capability, json, query_document,
 };
-use kinewright_core::{Operation, SolidColor, Title, TitlePosition, apply_batch};
+use kinewright_core::{ClipContent, Operation, SolidColor, Title, TitlePosition, apply_batch};
 use rmcp::ServiceExt as _;
 
 fn moving_subject() -> Document {
@@ -133,5 +133,160 @@ async fn tracked_graphic_keeps_the_rendered_title_offset_and_undo_restores_the_s
     assert_eq!(stale.is_error, Some(true));
     core.request(Command::Undo).unwrap();
     assert_eq!(query_document(&core), before);
+    client.cancel().await.unwrap();
+}
+
+struct TitleGeometry {
+    offset: [f64; 2],
+    radius: f64,
+    angle: f64,
+}
+
+fn title_geometry(media: &dyn Analysis, doc: &Arc<Document>, frame: i64) -> TitleGeometry {
+    let image = media
+        .thumbnail_for_document(Arc::clone(doc), TimeCode(frame), 320)
+        .unwrap();
+    let mut total = 0.0;
+    let (mut x, mut y, mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for (i, pixel) in image.pixels.as_chunks::<4>().0.iter().enumerate() {
+        let weight = f64::from(pixel[0]);
+        if weight == 0.0 {
+            continue;
+        }
+        let index = u32::try_from(i).unwrap();
+        let u = f64::from(index % image.width) + 0.5;
+        let v = f64::from(index / image.width) + 0.5;
+        total += weight;
+        x += weight * u;
+        y += weight * v;
+        xx += weight * u * u;
+        xy += weight * u * v;
+        yy += weight * v * v;
+    }
+    assert!(total > 1000.0, "missing title at {frame}");
+    x /= total;
+    y /= total;
+    xx = xx / total - x * x;
+    yy = yy / total - y * y;
+    xy = xy / total - x * y;
+    TitleGeometry {
+        offset: [x - 320.0 * 0.38, y - 180.0 * 0.42],
+        radius: (xx + yy).sqrt(),
+        angle: 0.5 * (2.0 * xy).atan2(xx - yy).to_degrees(),
+    }
+}
+
+fn spinning_subject() -> Document {
+    let mut doc = moving_subject();
+    doc.tracks[0].clips[0].effects[0] = serde_json::from_value(json!({
+        "id":1, "name":"transform", "parameters":{"x_percent":-12,"y_percent":-8},
+        "keyframes":{
+            "scale_percent":{"keyframes":[
+                {"at":1,"value":15,"interpolation":"linear"},
+                {"at":7,"value":21,"interpolation":"linear"}
+            ]},
+            "rotation_centidegrees":{"keyframes":[
+                {"at":1,"value":0,"interpolation":"linear"},
+                {"at":7,"value":4200,"interpolation":"linear"}
+            ]}
+        }
+    }))
+    .unwrap();
+    let graphic = &mut doc.tracks[1].clips[0];
+    let ClipContent::Title(title) = &mut graphic.content else {
+        unreachable!()
+    };
+    title.position = TitlePosition::Center;
+    title.text = "HHHH".into();
+    title.font_size_token = 2;
+    graphic.effects.push(
+        serde_json::from_value(json!({
+            "id":2,"name":"transform","parameters":{
+                "scale_percent":115,"scale_fine_hundredths":9000,"rotation_centidegrees":-1200,
+                "anchor_x_basis_points":4300,"anchor_y_basis_points":6000,
+                "x_percent":7,"y_basis_points":-600
+            }
+        }))
+        .unwrap(),
+    );
+    doc
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zoom_and_turn_orbit_the_rendered_graphic_around_the_selected_feature() {
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let doc = spinning_subject();
+    let core = Core::for_test(doc.clone()).unwrap();
+    let server = McpServer::start(core.clone(), media.clone(), media.clone()).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+    let reply = invoke_capability(
+        &client,
+        "track_graphic",
+        json!({
+            "expected_revision":0,"source_clip":1,"graphic_clip":2,
+            "center":[3800,4200],"box_size":[2100,2400],"step_frames":1,
+            "motion":"position_scale_rotation"
+        }),
+    )
+    .await;
+    assert_eq!(reply.is_error, Some(false), "{reply:?}");
+    let body = reply.structured_content.unwrap();
+    assert_eq!(body["held_frames"], json!([]), "{body}");
+    assert_eq!(query_document(&core), doc);
+    let commit = client
+        .call_tool(
+            CallToolRequestParams::new("commit_edit_plan").with_arguments(
+                json!({"expected_revision":0,"plan_id":body["prepared_edit_plan"]["plan_id"]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(commit.is_error, Some(false), "{commit:?}");
+    let after = Arc::new(query_document(&core));
+    let before = Arc::new(doc.clone());
+    let initial = title_geometry(media.as_ref(), &before, 1);
+    let render = |doc: &Arc<Document>| {
+        media
+            .thumbnail_for_document(Arc::clone(doc), TimeCode(1), 320)
+            .unwrap()
+            .pixels
+    };
+    assert_eq!(render(&before), render(&after));
+    assert_eq!(after.tracks[1].clips[0].effects[0].keyframes.len(), 4);
+    for f in 1..=7_i32 {
+        let measured = title_geometry(media.as_ref(), &after, i64::from(f));
+        let scale = 1.0 + f64::from(f - 1) / 15.0;
+        let angle = f64::from((f - 1) * 7);
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let [x, y] = initial.offset;
+        let expected = [cos * x - sin * y, sin * x + cos * y];
+        for (actual, reference) in measured.offset.into_iter().zip(expected) {
+            assert!(
+                (actual - scale * reference).abs() <= 2.0,
+                "frame {f}, offset {actual}, expected {}, {body}",
+                scale * reference
+            );
+        }
+        let zoom = measured.radius / initial.radius;
+        let turn = measured.angle - initial.angle;
+        assert!(
+            (zoom - scale).abs() < 0.04,
+            "frame {f} measured {zoom}, expected {scale}"
+        );
+        assert!(
+            (turn - angle).abs() < 1.5,
+            "frame {f} measured {turn}, expected {angle}"
+        );
+    }
+    core.request(Command::Undo).unwrap();
+    assert_eq!(query_document(&core), doc);
+    core.request(Command::Redo).unwrap();
+    assert_eq!(&query_document(&core), after.as_ref());
     client.cancel().await.unwrap();
 }

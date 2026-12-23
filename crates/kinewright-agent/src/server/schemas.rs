@@ -2187,7 +2187,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "track_graphic",
-            "Attach a title, composite shot or graphic to a moving subject. Place the graphic first. Pick a source region in output coordinates on the graphic's first frame. Track the isolated source across the graphic, keeping the initial offset. Prepares editable transform X/Y keys. Review held frames and use corrections to reseed after occlusion or drift. Preview with get_review_range before committing.",
+            "Attach a title, composite shot or graphic to a moving subject. Place the graphic first. Pick a source region in output coordinates on the graphic's first frame. Track the isolated source across the graphic. Position is the default. Select motion to also scale or rotate the graphic and its offset around the subject. Prepares editable transform keys. Review held frames and use corrections to reseed after occlusion or drift. Scale and rotation need a fixed graphic anchor. Check carried_pose_frames for corrections that kept the previous size and angle. Preview with get_review_range before committing.",
             schema_object::<super::tracked_graphics::TrackGraphicArgs>(),
         )
         .with_annotations(read_only()),
