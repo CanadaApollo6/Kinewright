@@ -38,9 +38,16 @@ copy, while the editor can still change the name or place it in full.
 The warning compares text boxes on one still frame. It can miss a clash
 while the letters move.
 
-**Next** · Use the [practice edit](#practice-edits) to check the lower
-third over a moving interview subject. [Composite shots](#1-composite-shots-mo3)
-still need a real edit on Riel's desktop.
+The [interview edit](#practice-edits) now runs 65.68 seconds. Hill's name
+appears as she lifts her head. [Top captions](M19-CAPTIONS.md#burn-in-titles)
+leave the lower third clear. A single agent edit moved the label 19 frames
+earlier and held the wider shot for ten more frames. The two H.264 exports
+had identical decoded audio. All 1,513 frames outside those changes matched
+within the compression tolerance.
+
+**Next** · Check the last line by ear and try the revision on a shot with
+a visible hand cue. [Composite shots](#1-composite-shots-mo3) still need
+a real edit on Riel's desktop.
 
 ## Development priorities
 
@@ -74,6 +81,12 @@ templates. Keep the text and layout editable as well.
   caption the result. Play the exported file. Then give the agent one revision note.
   “Leave the reaction a beat longer and bring the label in on the hand movement.”
   Check both changes in context and compare the rest of the cut with the original.
+  In the Hill interview, a question card covers the picture cut four frames
+  after the sound changes. The close-up offered a head lift for the cue.
+  On a 25 fps timeline the name moved from frame 241 to 222 and the punch-in
+  from 661 to 671. Applying the same revision with 21 editable captions
+  already in place gave the same saved project as adding them afterwards.
+  One undo restored the previous cut, including the caption track.
 - Build a branded comparison of two NFL tight ends. Reuse the animation for a new
   pair of players with different names, statistics and screen time. Keep the text,
   timing and graphics editable inside Kinewright.

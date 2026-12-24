@@ -7,7 +7,7 @@ use thiserror::Error;
 use crate::{
     AutomationCurve, CaptionPreset, ClipId, Document, Effect, EffectId, Keyframe,
     KeyframeInterpolation, Operation, ParamValue, Rational, TimeCode, TimelineTranscriptWord,
-    TitlePosition, Track, TrackId, TrackKind,
+    TitlePosition, Track, TrackKind,
 };
 
 const MAX_CAPTION_CHARACTERS: usize = 48;
@@ -128,23 +128,11 @@ pub fn animated_caption_operations_at(
         return Err(CaptionPlanError::NoCues);
     }
     let track_id = document
-        .tracks
-        .iter()
-        .map(|track| track.id.0)
-        .max()
-        .unwrap_or(0)
-        .checked_add(1)
-        .map(TrackId)
-        .ok_or(CaptionPlanError::TrackIdExhausted)?;
+        .next_track_id()
+        .map_err(|_| CaptionPlanError::TrackIdExhausted)?;
     let first_clip_id = document
-        .tracks
-        .iter()
-        .flat_map(|track| &track.clips)
-        .map(|clip| clip.id.0)
-        .max()
-        .unwrap_or(0)
-        .checked_add(1)
-        .ok_or(CaptionPlanError::ClipIdExhausted)?;
+        .next_clip_id()
+        .map_err(|_| CaptionPlanError::ClipIdExhausted)?;
     let effects_per_cue = usize::from(motion != CaptionMotion::None)
         + usize::from(matches!(
             motion,
@@ -181,6 +169,7 @@ pub fn animated_caption_operations_at(
             title,
         });
         let clip = first_clip_id
+            .0
             .checked_add(u64::try_from(index).unwrap_or(u64::MAX))
             .map(ClipId)
             .ok_or(CaptionPlanError::ClipIdExhausted)?;
@@ -933,6 +922,61 @@ mod tests {
             assert_eq!(title.caption_preset, Some(preset));
             assert_eq!(title.text, "Hello");
         }
+    }
+
+    #[test]
+    fn caption_placement_keeps_the_preset_typography() {
+        for preset in CaptionPreset::ALL {
+            for position in [TitlePosition::Top, TitlePosition::Center] {
+                let mut document = Document::default();
+                let operations = animated_caption_operations_at(
+                    &document,
+                    &[cue(0, 60, "Helen Hill")],
+                    preset,
+                    CaptionMotion::None,
+                    Some(position),
+                )
+                .unwrap();
+                apply_batch(&mut document, &operations).unwrap();
+                let mut expected = preset.title("Helen Hill");
+                expected.position = position;
+                assert_eq!(
+                    document.tracks[0].clips[0].content,
+                    ClipContent::Title(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn animated_captions_leave_a_saved_graphic_untouched() {
+        let mut document = Document::default();
+        let shot = crate::CompositeId(1);
+        let graphic =
+            caption_title_operations(&document, &[cue(0, 70, "Helen Hill")], CaptionPreset::Clean)
+                .unwrap();
+        Operation::AddComposite {
+            composite: shot,
+            name: "Lower third".into(),
+        }
+        .apply(&mut document)
+        .unwrap();
+        for operation in graphic {
+            operation.inside(shot).apply(&mut document).unwrap();
+        }
+        let original = document.composites.clone();
+        let captions = animated_caption_operations(
+            &document,
+            &[cue(0, 40, "My name is"), cue(40, 80, "Helen Hill")],
+            CaptionPreset::Clean,
+            CaptionMotion::Fade,
+        )
+        .unwrap();
+        apply_batch(&mut document, &captions).unwrap();
+        assert_eq!(document.composites, original);
+        let clips = &document.tracks[0].clips;
+        assert_eq!(clips.len(), 2);
+        assert!(clips.iter().all(|clip| clip.effects.len() == 1));
     }
 
     #[test]

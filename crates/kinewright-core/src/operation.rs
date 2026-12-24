@@ -5608,10 +5608,11 @@ fn validate_title(clip: ClipId, title: &Title, duration: TimeCode) -> Result<(),
         validate_title_parameter(descriptor.name, &value)?;
     }
     if let Some(preset) = title.caption_preset {
+        // A preset supplies the default position. Caption plans can place
+        // the same typography above a subject or an existing lower third.
         let resolved = preset.title("");
         if title.font_size_token != resolved.font_size_token
             || title.color_token != resolved.color_token
-            || title.position != resolved.position
             || title.alignment != resolved.alignment
             || title.background_scrim != resolved.background_scrim
         {
