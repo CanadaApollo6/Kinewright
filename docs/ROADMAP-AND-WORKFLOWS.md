@@ -24,9 +24,15 @@ the decoded H.264 export on software Vulkan.
 let authors offer the guest's name and role while keeping the artwork fixed.
 Editors and agents can still open the copied shot to adjust any layer.
 
-**Next** · Try a comparison graphic with two names, statistics and a shared
-colour scheme. Check whether long names fit and the labels stay readable
-when the second graphic has less screen time.
+A 21-second tennis results edit used one 20-layer design with 12 named
+fields. The first card lasted ten seconds and the second lasted eight.
+At 1280×720 the longest surname cleared the score by 72 pixels. The
+second card held still for 6.7 seconds. Longer names can still run into
+the score.
+
+**Next** · Set the length when placing a graphic. Shortening the second
+card took 21 trims. Keep the entrance and exit at their original speed
+and change only how long the graphic holds still.
 [Composite shots](#1-composite-shots-mo3) still need a real edit on Riel's desktop.
 
 ## Development priorities
