@@ -26,8 +26,8 @@ def tree(get, repository, sha):
 
 
 def testing(run):
-    """A queued, running or finished run that tests its commit. Cancelled runs prove nothing."""
-    return run["status"] != "completed" or run["conclusion"] in ("success", "failure", "timed_out")
+    """A queued, running or passed run. After a failure or cancellation, the pull request run tests again."""
+    return run["status"] != "completed" or run["conclusion"] == "success"
 
 
 def duplicate_of(event, repository, merge_sha, get=api, pause=time.sleep, attempts=6):
@@ -43,9 +43,13 @@ def duplicate_of(event, repository, merge_sha, get=api, pause=time.sleep, attemp
             pause(5)
         runs = get(f"repos/{repository}/actions/workflows/{WORKFLOW}/runs"
                    f"?event=push&head_sha={head['sha']}")["workflow_runs"]
-        found = next((run for run in runs if testing(run)), None)
-        if found:
-            return found["html_url"], "the push run tests the same tree"
+        # Another branch at this commit has its own run, which a later push there can cancel.
+        latest = max((run for run in runs if run["head_branch"] == head["ref"]),
+                     key=lambda run: run["run_number"], default=None)
+        if latest and testing(latest):
+            return latest["html_url"], "the push run tests the same tree"
+        if latest:
+            return None, f"the push run ended as {latest['conclusion']}"
     return None, "no push run tests this commit"
 
 
@@ -60,7 +64,7 @@ def main():
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
         output.write(summary + "\n")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-        output.write(f"run={'false' if url else 'true'}\n")
+        output.write(f"run={'false' if url else 'true'}\nsummary={summary}\n")
 
 
 if __name__ == "__main__":

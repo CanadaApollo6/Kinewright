@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_scope
 
 REPO = "owner/project"
-EVENT = {"pull_request": {"head": {"sha": "head", "repo": {"full_name": REPO}}}}
+EVENT = {"pull_request": {"head": {"sha": "head", "ref": "topic", "repo": {"full_name": REPO}}}}
 
 
 def github(runs, merge_tree="same"):
@@ -20,7 +20,9 @@ def github(runs, merge_tree="same"):
             return {"tree": {"sha": merge_tree if path.endswith("/merge") else "same"}}
         assert "event=push" in path and "head_sha=head" in path, path
         page = pages.pop(0) if len(pages) > 1 else pages[0]
-        return {"workflow_runs": [{"status": s, "conclusion": c, "html_url": "push-run"} for s, c in page]}
+        return {"workflow_runs": [{"status": s, "conclusion": c, "html_url": "push-run", "run_number": n,
+                                   "head_branch": branch[0] if branch else "topic"}
+                                  for n, (s, c, *branch) in enumerate(page)]}
     return get
 
 
@@ -32,7 +34,7 @@ def decide(get, event=EVENT):
 
 class Scope(unittest.TestCase):
     def test_defers_to_a_push_run_of_the_same_tree(self):
-        for run in (("queued", None), ("in_progress", None), ("completed", "success"), ("completed", "failure")):
+        for run in (("queued", None), ("in_progress", None), ("completed", "success")):
             self.assertEqual(decide(github([[run]])), ("push-run", 0), run)
 
     def test_waits_for_a_push_run_that_github_lists_late(self):
@@ -44,12 +46,17 @@ class Scope(unittest.TestCase):
     def test_tests_here_when_no_push_run_exists(self):
         self.assertEqual(decide(github([[]]))[0], None)
 
-    def test_tests_here_when_the_push_run_was_cancelled(self):
-        self.assertEqual(decide(github([[("completed", "cancelled")]]))[0], None)
+    def test_tests_here_when_the_latest_push_run_did_not_pass(self):
+        for conclusion in ("failure", "timed_out", "cancelled", "startup_failure"):
+            runs = [("completed", "success"), ("completed", conclusion)]
+            self.assertEqual(decide(github([runs])), (None, 0), conclusion)
+
+    def test_ignores_runs_of_another_branch_at_the_same_commit(self):
+        self.assertIsNone(decide(github([[("in_progress", None, "other")]]))[0])
 
     def test_tests_forks_and_deleted_forks_here(self):
         for repo in ({"full_name": "someone/project"}, None):
-            event = {"pull_request": {"head": {"sha": "head", "repo": repo}}}
+            event = {"pull_request": {"head": {"sha": "head", "ref": "topic", "repo": repo}}}
             self.assertEqual(decide(github([[("completed", "success")]]), event), (None, 0))
 
 

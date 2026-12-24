@@ -42,6 +42,7 @@ jobs:
       actions: read
     outputs:
       run: ${{ steps.pull-request.outputs.run || 'true' }}
+      summary: ${{ steps.pull-request.outputs.summary }}
     steps:
       - if: github.event_name == 'pull_request'
         uses: actions/checkout@v4
@@ -279,8 +280,9 @@ jobs:
           nice -n 19 python3 -I -c 'from pathlib import Path; assert "test result: ok. 2 passed; 0 failed; 0 ignored;" in Path("cohere-recognition.log").read_text()'
 
   result:
-    name: CI result
-    if: always() && needs.scope.outputs.run != 'false'
+    # A run that tested nothing must never report a passing `CI result`.
+    name: ${{ needs.scope.outputs.run == 'false' && 'CI result is on another run' || 'CI result' }}
+    if: always()
     needs: [scope, minimal-ffmpeg, pf1-wrapper, lint, checks, linux, linux-slow, recognition-slow]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -288,7 +290,12 @@ jobs:
       RESULTS: ${{ toJSON(needs) }}
       SLOW_EXPECTED: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || contains(github.event.head_commit.message, '[slow-tier]'))) }}
     steps:
+      - if: needs.scope.outputs.run == 'false'
+        env:
+          SUMMARY: ${{ needs.scope.outputs.summary }}
+        run: echo "$SUMMARY"
       - name: Require every scheduled job
+        if: needs.scope.outputs.run != 'false'
         run: |
           python - <<'PYTHON'
           import json, os
