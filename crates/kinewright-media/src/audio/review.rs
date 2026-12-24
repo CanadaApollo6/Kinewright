@@ -47,7 +47,39 @@ pub fn review_audio_spans(
         samples.start,
         &mut Vec::new(),
         &mut spans,
+        MAX_LEAF_INTERVALS,
     )?;
+    Ok(spans)
+}
+
+/// Every source interval heard through a composite shot over the whole
+/// timeline. Clips played directly on the timeline are left out, but count
+/// towards `limit`.
+///
+/// # Errors
+/// Returns an error for invalid audio routing, excessive composite depth, or
+/// more than `limit` intervals.
+pub fn review_shot_audio_spans(
+    document: &Document,
+    limit: usize,
+) -> Result<Vec<ReviewAudioSpan>, MediaError> {
+    let mut spans = Vec::new();
+    let shows_shot = (document.tracks.iter())
+        .flat_map(|track| &track.clips)
+        .any(|clip| clip.content.composite().is_some());
+    if shows_shot {
+        let end = frame_to_samples(document.duration, REVIEW_AUDIO_RATE, document.fps);
+        collect_spans(
+            document.timeline(),
+            None,
+            0..end,
+            0,
+            &mut Vec::new(),
+            &mut spans,
+            limit,
+        )?;
+        spans.retain(|span| span.clip_path.len() > 1);
+    }
     Ok(spans)
 }
 
@@ -58,6 +90,7 @@ fn collect_spans(
     project_start: u64,
     clip_path: &mut Vec<ClipId>,
     spans: &mut Vec<ReviewAudioSpan>,
+    limit: usize,
 ) -> Result<(), MediaError> {
     let decode_from = input.start;
     let decode_until = input.end;
@@ -81,9 +114,9 @@ fn collect_spans(
         clip_path.push(segment.clip.id);
         match segment.source {
             SoundSource::Media(asset) => {
-                if spans.len() == MAX_LEAF_INTERVALS {
+                if spans.len() == limit {
                     return Err(MediaError::Backend(format!(
-                        "review audio exceeds {MAX_LEAF_INTERVALS} leaf intervals"
+                        "review audio exceeds {limit} leaf intervals"
                     )));
                 }
                 spans.push(ReviewAudioSpan {
@@ -113,6 +146,7 @@ fn collect_spans(
                     start,
                     clip_path,
                     spans,
+                    limit,
                 )?;
             }
         }
@@ -232,6 +266,14 @@ mod tests {
                 span(&[103, 101, 20], 80_000..102_400, 19_200..41_600),
             ]
         );
+        assert_eq!(
+            review_shot_audio_spans(&doc, 2).unwrap(),
+            vec![
+                span(&[102, 101, 20], 16_000..64_000, 19_200..67_200),
+                span(&[103, 101, 20], 80_000..128_000, 19_200..67_200),
+            ]
+        );
+        assert!(review_shot_audio_spans(&doc, 1).is_err());
     }
 
     #[test]

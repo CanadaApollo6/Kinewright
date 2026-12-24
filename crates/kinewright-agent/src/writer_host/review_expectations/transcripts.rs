@@ -41,7 +41,8 @@ impl SourceTranscripts {
 }
 
 /// Read the stored transcript of each admitted source with audio that a clip
-/// of `document` uses. `read` returns the store entry for a content digest
+/// of `document` uses, on the main timeline or inside a composite shot it
+/// reaches. `read` returns the store entry for a content digest
 /// and source clock; this function never recognises speech.
 ///
 /// # Errors
@@ -52,8 +53,8 @@ pub fn load_source_transcripts(
     read: impl Fn(&str, Rational, TimeCode) -> Result<Option<StoredSourceTranscript>, MediaError>,
 ) -> Result<SourceTranscripts, ReviewExpectationError> {
     let used: BTreeSet<_> = document
-        .tracks
-        .iter()
+        .reachable_tracks()
+        .into_iter()
         .flat_map(|track| &track.clips)
         .filter(|clip| clip.content.is_media())
         .map(|clip| clip.asset)

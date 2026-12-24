@@ -58,7 +58,7 @@ use crate::{
 };
 
 mod review;
-pub use review::{REVIEW_AUDIO_RATE, ReviewAudioSpan, review_audio_spans};
+pub use review::{REVIEW_AUDIO_RATE, ReviewAudioSpan, review_audio_spans, review_shot_audio_spans};
 
 const AV_TIME_BASE: i64 = 1_000_000;
 const BUFFER_SECONDS: usize = 2;

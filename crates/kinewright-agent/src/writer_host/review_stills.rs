@@ -679,6 +679,28 @@ fn project_frame_to_output_micros(
     (at <= limit).then_some(at)
 }
 
+pub(super) fn parent_shot_overlaps(parent: &Document, start_us: u64, end_us: u64) -> bool {
+    parent
+        .tracks
+        .iter()
+        .flat_map(|track| &track.clips)
+        .any(|clip| {
+            if clip.content.composite().is_none() || (!clip.enabled && clip.enabled_curve.is_none())
+            {
+                return false;
+            }
+            let end = parent
+                .clip_duration(clip)
+                .ok()
+                .and_then(|duration| clip.timeline_start.checked_add(duration));
+            let start = ExactMicros::frames(clip.timeline_start, parent.fps).ok();
+            let end = end.and_then(|frame| ExactMicros::frames(frame, parent.fps).ok());
+            start
+                .zip(end)
+                .is_none_or(|(start, end)| start.floor() < end_us && start_us < end.floor())
+        })
+}
+
 fn map_parent_output_span_to_candidate(
     parent_doc: &Document,
     parent_manifest: &OwnedInputManifest,
@@ -699,7 +721,7 @@ fn map_parent_output_span_to_candidate(
                 continue;
             }
             for clip in &track.clips {
-                if !clip.enabled {
+                if !clip.enabled || clip.content.composite().is_some() {
                     continue;
                 }
                 let Some(parent_asset) = parent_doc.asset(clip.asset) else {
@@ -1082,6 +1104,19 @@ pub(super) fn extract_plan_input_from_snapshot(
                                                     ),
                                                 });
                                             } else {
+                                                if parent_shot_overlaps(
+                                                    &parent_doc,
+                                                    entry.observation.output.start_micros,
+                                                    entry.observation.output.end_micros,
+                                                ) {
+                                                    input.uncovered_regions.push(UncoveredStillRegion {
+                                                        reason: ReviewStillReason::RepairedRegion,
+                                                        detail: format!(
+                                                            "parent blocking entry '{}' overlaps a composite shot. Only direct media was mapped.",
+                                                            entry.observation.line_or_beat,
+                                                        ),
+                                                    });
+                                                }
                                                 input.repaired_regions.extend(mapped);
                                             }
                                         }

@@ -118,8 +118,26 @@ and 64 clips. Projects close to the scope limit may have fewer available IDs.
 
 An editor can move a graded clip into a shot with its effects intact. The default scope
 does not grant permission to tune those effects or create new ones, including copies
-produced by splitting a graded clip. Version review still refuses a version that shows
-a shot because it cannot check the contents yet.
+produced by splitting a graded clip.
+
+### In a Studio version review
+
+Version review follows every clip that shows a shot, including shots inside shots and a
+shot used more than once. Each place a recording is seen or heard gets its own entry with
+its time in the export. A disabled clip, a muted track and the part of a clip that runs
+past its shot's contents get none. A frame that only such an empty part covers is
+reported as a hole.
+
+| Inside a shot | What the review does |
+| --- | --- |
+| Sound at a fixed level | Compares it with the recording, through the levels and pans at each depth. Speech is checked word by word. |
+| Sound with a fade, volume or pan automation, an audio effect, ducking or an enable curve | Leaves it unchecked and says why. The version cannot be sealed. |
+| Picture | The report marks frames as skipped with the reason `CompositeShot` and sends them to visual review. It still checks edit timing. A one or two frame cutaway over another layer can trigger a flash finding. |
+| A caption, title or image card | Lists it and applies the usual delivery rules to its text. Its pixels are not checked, so the overlay row is unknown and the version cannot be sealed. |
+
+A version whose whole picture is inside shots has no frame to measure sync against, so
+its sync stays unmeasured if it also has sound. To get a sealed review in these cases,
+break the shot apart first, or keep titles on the main timeline.
 
 ## Picture
 

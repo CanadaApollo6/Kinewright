@@ -944,6 +944,7 @@ fn picture_defects(
         ExclusionReason::OverlayUnresolved,
         ExclusionReason::OverlayCovered,
         ExclusionReason::Generated,
+        ExclusionReason::CompositeShot,
     ] {
         for range in runs(count, |index| {
             frames[index].state == FrameState::Excluded(reason)

@@ -8,10 +8,13 @@ use kinewright_core::output_review::{
     ReviewSegmentId, ReviewSpan, SegmentSampling, TranscriptIdentity,
 };
 use kinewright_core::{
-    AssetId, AudibleClockError, ClipContent, Document, ExactMicros, TimeCode, TrackKind,
-    clip_effective_fps,
+    AssetId, AudibleClockError, ClipContent, ClipId, Document, ExactMicros, OpError, TimeCode,
+    TrackId, TrackKind, clip_effective_fps,
 };
-use kinewright_media::{enabled_clip_runs, frame_to_samples, timeline_audio_segments};
+use kinewright_media::{
+    ShotPicture, ShotPictureRun, enabled_clip_runs, frame_to_samples, frames_covering_samples,
+    review_shot_audio_spans, timeline_audio_segments,
+};
 use std::{collections::BTreeMap, ops::Range};
 
 const MIX_RATE: u32 = 48_000;
@@ -27,11 +30,14 @@ pub(super) struct TimingEvidence {
 
 pub(super) fn derive(
     input: &ReviewExpectationInput<'_>,
+    shots: &[ShotPictureRun],
     work: &mut DerivationWork,
 ) -> Result<TimingEvidence, ReviewExpectationError> {
     let transcripts = admitted_transcripts(input, work)?;
-    let audio = audio_segments(input.document, work)?;
-    let video = video_segments(input, audio.len(), work)?;
+    let mut audio = audio_segments(input.document, work)?;
+    append_shot_audio(input.document, &mut audio, work)?;
+    let mut video = video_segments(input, audio.len(), work)?;
+    append_shot_video(input, shots, audio.len(), &mut video, work)?;
     let landmarks = landmarks(input, &audio, &video, &transcripts, work)?;
     let mut words = Vec::new();
     let mut uncovered_speech_segments = Vec::new();
@@ -189,7 +195,7 @@ fn audio_segments(
         }
         let asset = document
             .asset(segment.asset)
-            .ok_or(kinewright_core::OpError::MissingAsset(segment.asset))?;
+            .ok_or(OpError::MissingAsset(segment.asset))?;
         let samples = |frames: Range<TimeCode>, fps| -> Result<_, AudibleClockError> {
             // Outside the review clock domain the mix's sample conversion
             // can saturate both boundaries and look like an empty segment.
@@ -211,8 +217,10 @@ fn audio_segments(
                 clip: segment.clip,
                 lane: ReviewLane::Audio,
                 project_start: segment.project.start,
+                nested: 0,
             },
             track: segment.track,
+            inside: Vec::new(),
             asset: segment.asset,
             source: time(source.start)?..time(source.start + count)?,
             project: segment.project,
@@ -243,7 +251,7 @@ fn video_segments(
             work.charge(1 + 2 * document.media_pool.len())?;
             let asset = document
                 .asset(clip.asset)
-                .ok_or(kinewright_core::OpError::MissingAsset(clip.asset))?;
+                .ok_or(OpError::MissingAsset(clip.asset))?;
             let (sampling, trim) = match &clip.content {
                 ClipContent::Freeze(freeze) => {
                     let frame = freeze.source_frame;
@@ -294,8 +302,10 @@ fn video_segments(
                         clip: clip.id,
                         lane: ReviewLane::Video,
                         project_start: project.start,
+                        nested: 0,
                     },
                     track: track.id,
+                    inside: Vec::new(),
                     asset: asset.id,
                     source: if matches!(sampling, SegmentSampling::VideoHold { .. }) {
                         trim.clone()
@@ -310,6 +320,111 @@ fn video_segments(
         }
     }
     Ok(mapped)
+}
+
+/// The main-timeline track holding a clip that shows a shot, and the path
+/// from there to the clip that plays.
+fn shot_place(
+    document: &Document,
+    clip_path: &[ClipId],
+) -> Result<(ClipId, TrackId, Vec<ClipId>), ReviewExpectationError> {
+    let (&shown, inside) = clip_path.split_first().ok_or(AudibleClockError)?;
+    let track = document
+        .tracks
+        .iter()
+        .find(|track| track.clips.iter().any(|clip| clip.id == shown))
+        .ok_or(OpError::MissingClip(shown))?;
+    Ok((shown, track.id, inside.to_vec()))
+}
+
+/// Number the stretches of one lane found inside shots, from 1.
+fn nested_ordinal(earlier: usize) -> u32 {
+    u32::try_from(earlier + 1).expect("review segments are bounded")
+}
+
+/// Add the sound heard through composite shots, once for each place a clip
+/// is heard.
+fn append_shot_audio(
+    document: &Document,
+    audio: &mut Vec<ReviewSegment>,
+    work: &mut DerivationWork,
+) -> Result<(), ReviewExpectationError> {
+    let spans = review_shot_audio_spans(document, MAX_REVIEW_SEGMENTS)?;
+    work.charge(spans.len().saturating_mul(1 + document.tracks.len()))?;
+    let time = |sample: u64| ExactMicros::new(u128::from(sample) * 1_000_000, u64::from(MIX_RATE));
+    for (index, span) in spans.into_iter().enumerate() {
+        bound("segments", audio.len() + 1, MAX_REVIEW_SEGMENTS)?;
+        let (clip, track, inside) = shot_place(document, &span.clip_path)?;
+        let project = frames_covering_samples(&span.project_samples, MIX_RATE, document.fps);
+        audio.push(ReviewSegment {
+            id: ReviewSegmentId {
+                clip,
+                lane: ReviewLane::Audio,
+                project_start: project.start,
+                nested: nested_ordinal(index),
+            },
+            track,
+            inside,
+            asset: span.asset,
+            source: time(span.source_samples.start)?..time(span.source_samples.end)?,
+            project,
+            output: time(span.project_samples.start)?..time(span.project_samples.end)?,
+            sampling: SegmentSampling::Audio,
+        });
+    }
+    Ok(())
+}
+
+/// Add the recordings drawn inside composite shots, once for each place a
+/// clip is drawn.
+fn append_shot_video(
+    input: &ReviewExpectationInput<'_>,
+    shots: &[ShotPictureRun],
+    audio_count: usize,
+    video: &mut Vec<ReviewSegment>,
+    work: &mut DerivationWork,
+) -> Result<(), ReviewExpectationError> {
+    let document = input.document;
+    work.charge(
+        shots
+            .len()
+            .saturating_mul(1 + document.tracks.len() + document.media_pool.len()),
+    )?;
+    for (index, run) in shots.iter().enumerate() {
+        let ShotPicture::Media { asset, source } = &run.picture else {
+            continue;
+        };
+        let output = output_frames(run.project.clone(), document.fps, input.settings.fps)?;
+        if output.is_empty() {
+            continue;
+        }
+        bound(
+            "segments",
+            audio_count + video.len() + 1,
+            MAX_REVIEW_SEGMENTS,
+        )?;
+        let source_fps = document
+            .asset(*asset)
+            .ok_or(OpError::MissingAsset(*asset))?
+            .fps;
+        let (clip, track, inside) = shot_place(document, &run.clip_path)?;
+        video.push(ReviewSegment {
+            id: ReviewSegmentId {
+                clip,
+                lane: ReviewLane::Video,
+                project_start: run.project.start,
+                nested: nested_ordinal(index),
+            },
+            track,
+            inside,
+            asset: *asset,
+            source: times(source.clone(), source_fps)?,
+            project: run.project.clone(),
+            output: times(output, input.settings.fps)?,
+            sampling: SegmentSampling::InsideShot { source_fps },
+        });
+    }
+    Ok(())
 }
 
 fn scale(
@@ -381,7 +496,9 @@ fn landmarks(
     let mix_sample = ExactMicros::new(1_000_000, u64::from(MIX_RATE))?;
     work.charge(sort_work(video.len()))?;
     let mut video_runs: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for picture in video {
+    // Inside a shot, sound and picture come out of separate clips and the
+    // picture is not a copy of its source, so nothing there is paired.
+    for picture in video.iter().filter(|picture| picture.id.nested == 0) {
         video_runs.entry(picture.id.clip).or_default().push(picture);
     }
     let lookup = search_work(transcripts.len()) + search_work(video_runs.len());
@@ -408,7 +525,7 @@ fn landmarks(
             let asset = input
                 .document
                 .asset(sound.asset)
-                .ok_or(kinewright_core::OpError::MissingAsset(sound.asset))?;
+                .ok_or(OpError::MissingAsset(sound.asset))?;
             let source_frame = ExactMicros::frames(TimeCode(1), asset.fps)?;
             let clock_uncertainty = source_frame
                 .checked_add(project_frame)?

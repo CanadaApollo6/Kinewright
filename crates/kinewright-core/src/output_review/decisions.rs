@@ -275,6 +275,31 @@ mod tests {
     use crate::output_review::*;
     use crate::{ExactMicros, Rational, TimeCode};
 
+    /// A cut without composite shots is recorded as it was before segments
+    /// could be inside one, and such records still read.
+    #[test]
+    fn mo3_a_main_timeline_segment_keeps_its_recorded_form() {
+        let mut id = ReviewSegmentId {
+            clip: ClipId(3),
+            lane: ReviewLane::Audio,
+            project_start: TimeCode(7),
+            nested: 0,
+        };
+        let recorded = r#"{"clip":3,"lane":"Audio","project_start":7}"#;
+        assert_eq!(serde_json::to_string(&id).unwrap(), recorded);
+        assert_eq!(
+            serde_json::from_str::<ReviewSegmentId>(recorded).unwrap(),
+            id
+        );
+        id.nested = 2;
+        let nested = serde_json::to_string(&id).unwrap();
+        assert_ne!(nested, recorded);
+        assert_eq!(
+            serde_json::from_str::<ReviewSegmentId>(&nested).unwrap(),
+            id
+        );
+    }
+
     #[test]
     fn output_review_v1_requires_seven_explicit_passes() {
         use RequiredReviewRow::*;

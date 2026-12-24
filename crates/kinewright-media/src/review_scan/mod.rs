@@ -520,6 +520,9 @@ pub enum ExclusionReason {
     OverlayCovered,
     /// A non-media clip (title, card, solid, generated).
     Generated,
+    /// A composite shot draws on the frame. Its layers are not compared
+    /// against their sources.
+    CompositeShot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

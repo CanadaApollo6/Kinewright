@@ -1,8 +1,8 @@
 use super::*;
 use kinewright_core::output_review::{
     DeliveryException, EligibilityReason, MAX_REVIEW_ELEMENT_TEXT_BYTES, MAX_REVIEW_ELEMENTS,
-    MAX_REVIEW_WORD_BYTES, MAX_REVIEW_WORDS, OverlayPixels, OverlayText, OverlayUnknown,
-    ReviewLane, delivery_eligibility,
+    MAX_REVIEW_WORD_BYTES, MAX_REVIEW_WORDS, OffOutputAnnotation, OverlayPixels, OverlayText,
+    OverlayUnknown, ReviewLane, ReviewSegment, SegmentSampling, delivery_eligibility,
 };
 use kinewright_core::{
     AssetId, AutomationCurve, BlendMode, CaptionPreset, ClipContent, DeliveryEncodeDepth,
@@ -1446,28 +1446,240 @@ fn output_review_stored_transcripts_absent_audio_proves_no_speech() {
     assert_eq!(expectations.kept_words.known().count(), 0);
 }
 
-/// Leaving the shot out would call everything in it unexpected.
-#[test]
-fn mo3_a_shown_composite_shot_is_refused_by_name() {
+/// A silent picture for two seconds, then a shot of a talking head under a
+/// title. The shot is shown twice, the second time from its frame 10 to ten
+/// frames past its end. Returns the clips showing it.
+fn shot_document() -> (Document, [ClipId; 2]) {
     let mut document = doc(
-        vec![asset(1, MediaKind::AudioVideo)],
-        vec![track(1, vec![clip(1, 1, 0, 0, 60)])],
+        vec![asset(1, MediaKind::AudioVideo), asset(2, MediaKind::Video)],
+        vec![
+            track(1, vec![clip(1, 2, 0, 0, 60), clip(2, 1, 60, 30, 90)]),
+            track(2, vec![title(3, 60, "Take 2", false)]),
+        ],
     );
     kinewright_core::apply_batch(
         &mut document,
         &[kinewright_core::Operation::MakeComposite {
             composite: kinewright_core::CompositeId(1),
-            name: "sky".into(),
-            clips: vec![ClipId(1)],
+            name: "head".into(),
+            clips: vec![ClipId(2), ClipId(3)],
         }],
     )
     .unwrap();
-    let shown = document.tracks[0].clips[0].id;
+    let mut shown = [ClipId(0), ClipId(50)];
+    let clips = document
+        .tracks
+        .iter_mut()
+        .map(|track| &mut track.clips)
+        .find(|clips| clips.iter().any(|clip| clip.content.composite().is_some()))
+        .unwrap();
+    let mut again = clips
+        .iter()
+        .find(|clip| clip.content.composite().is_some())
+        .unwrap()
+        .clone();
+    shown[0] = again.id;
+    again.id = shown[1];
+    again.timeline_start = TimeCode(120);
+    again.source_range = TimeCode(10)..TimeCode(70);
+    clips.push(again);
+    document.duration = TimeCode(180);
+    (document, shown)
+}
+
+#[test]
+fn mo3_repair_crossing_into_a_shot_needs_review_even_when_direct_media_maps() {
+    use crate::writer_host::review_stills::parent_shot_overlaps;
+
+    let (document, _) = shot_document();
+    let micros = |frame| {
+        ExactMicros::frames(TimeCode(frame), document.fps)
+            .unwrap()
+            .floor()
+    };
+    assert!(!parent_shot_overlaps(&document, micros(55), micros(60)));
+    assert!(parent_shot_overlaps(&document, micros(55), micros(61)));
+    assert!(!parent_shot_overlaps(&document, micros(180), micros(185)));
+}
+
+fn nested(record: &ReviewExpectations, lane: ReviewLane) -> Vec<&ReviewSegment> {
+    (record.segments.iter())
+        .filter(|segment| segment.id.nested != 0 && segment.id.lane == lane)
+        .collect()
+}
+
+/// Each place a shot is shown has its own segments and words, on the output
+/// clock, ending where the shot's contents do.
+#[test]
+fn mo3_a_shot_is_mapped_at_every_place_it_is_shown() {
+    let (document, shown) = shot_document();
+    let fps = document.fps;
     let manifest = manifest(&document);
-    assert!(matches!(
-        derive(&document, &manifest, &[], &annotations()),
-        Err(ReviewExpectationError::CompositeShot(id)) if id == shown
-    ));
-    document.tracks[0].clips[0].enabled = false;
-    assert!(derive(&document, &manifest, &[], &annotations()).is_ok());
+    let words = [
+        word("first", 1_100_000, 1_200_000),
+        word("both", 2_000_000, 2_200_000),
+    ];
+    let record = derive(&document, &manifest, &[transcript(&words)], &annotations()).unwrap();
+    let frames = |start, end| times(TimeCode(start)..TimeCode(end), fps).unwrap();
+    for lane in [ReviewLane::Audio, ReviewLane::Video] {
+        let found = nested(&record, lane);
+        assert_eq!(
+            found
+                .iter()
+                .map(|segment| (
+                    segment.id.clip,
+                    segment.inside.clone(),
+                    segment.asset,
+                    segment.project.clone(),
+                    segment.output.clone(),
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    shown[0],
+                    vec![ClipId(2)],
+                    AssetId(1),
+                    TimeCode(60)..TimeCode(120),
+                    frames(60, 120),
+                ),
+                (
+                    shown[1],
+                    vec![ClipId(2)],
+                    AssetId(1),
+                    TimeCode(120)..TimeCode(170),
+                    frames(120, 170),
+                ),
+            ],
+            "{lane:?}"
+        );
+        assert_ne!(found[0].id, found[1].id);
+        assert!(
+            (document.tracks.iter())
+                .filter(|track| track.id == found[0].track)
+                .any(|track| track.clips.iter().any(|clip| clip.id == shown[0]))
+        );
+    }
+    let picture = nested(&record, ReviewLane::Video);
+    assert_eq!(picture[0].source, frames(30, 90));
+    assert_eq!(picture[1].source, frames(40, 90));
+    assert_eq!(
+        picture[0].sampling,
+        SegmentSampling::InsideShot { source_fps: fps }
+    );
+    let sound = nested(&record, ReviewLane::Audio);
+    assert_eq!(
+        record
+            .kept_words
+            .known()
+            .map(|word| (word.text.as_str(), word.segment, word.output.clone()))
+            .collect::<Vec<_>>(),
+        [
+            ("first", sound[0].id, us(2_100_000)..us(2_200_000)),
+            ("both", sound[0].id, us(3_000_000)..us(3_200_000)),
+            (
+                "both",
+                sound[1].id,
+                ExactMicros::new(14_000_000, 3).unwrap()..ExactMicros::new(14_600_000, 3).unwrap()
+            ),
+        ]
+    );
+    assert!(record.kept_words.is_determined());
+    assert!(!record.av_landmarks.is_determined());
+}
+
+/// A title in a shot is judged for delivery like any other, but is never
+/// reported as checked on the output.
+#[test]
+fn mo3_text_inside_a_shot_is_listed_and_left_unresolved() {
+    let (document, _) = shot_document();
+    let manifest = manifest(&document);
+    let record = derive(&document, &manifest, &[], &annotations()).unwrap();
+    let frames = |start, end| times(TimeCode(start)..TimeCode(end), document.fps).unwrap();
+    let titles: Vec<_> = record.overlays.titles.known().collect();
+    assert_eq!(titles.len(), 2);
+    for (title, output) in titles.iter().zip([frames(60, 90), frames(120, 140)]) {
+        assert_eq!(title.element, ClipId(3));
+        assert_eq!(title.text, OverlayText::Expected("Take 2".into()));
+        assert_eq!(title.cue, output);
+        assert_eq!(title.visible.len(), 1);
+        assert_eq!(title.visible[0].output, output);
+        assert_eq!(title.visible[0].bounds, Err(OverlayUnknown::InsideShot));
+    }
+    assert!(!record.overlays.is_resolved());
+    assert!(
+        delivery_eligibility(&record).contains(&DeliveryException::Element {
+            element: ClipId(3),
+            reason: EligibilityReason::NumericCharacter,
+        })
+    );
+    // An author's declaration about it is kept rather than refused.
+    let mut declared = annotations();
+    declared.sourced_elements = vec![ClipId(3)];
+    let record = derive(&document, &manifest, &[], &declared).unwrap();
+    assert!(record.overlays.titles.known().all(|title| title.sourced));
+    assert!(record.overlays.annotated_off_output.is_empty());
+}
+
+/// Nothing hidden or silent inside a shot is expected on the output.
+#[test]
+fn mo3_hidden_and_silent_parts_of_a_shot_are_not_expected() {
+    let (mut document, shown) = shot_document();
+    let manifest = manifest(&document);
+    let mut declared = annotations();
+    declared.sourced_elements = vec![ClipId(3)];
+
+    let shot = &mut document.composites[0];
+    let head = (shot.tracks.iter())
+        .find(|track| track.clips.iter().any(|clip| clip.id == ClipId(2)))
+        .unwrap()
+        .id;
+    shot.audio_mix.tracks = vec![kinewright_core::TrackMix {
+        track: head,
+        gain_tenth_db: 0,
+        pan_percent: 0,
+        gain_curve: None,
+        pan_curve: None,
+        mute: true,
+        solo: false,
+    }];
+    for clip in shot.tracks.iter_mut().flat_map(|track| &mut track.clips) {
+        clip.enabled = clip.id != ClipId(3);
+    }
+    let record = derive(&document, &manifest, &[], &declared).unwrap();
+    assert!(nested(&record, ReviewLane::Audio).is_empty());
+    assert_eq!(nested(&record, ReviewLane::Video).len(), 2);
+    assert_eq!(record.overlays.titles.known().count(), 0);
+    assert_eq!(
+        record.overlays.annotated_off_output,
+        [OffOutputAnnotation {
+            element: ClipId(3),
+            sourced: true,
+            text_card: false,
+        }]
+    );
+
+    // Switching off one clip that shows the shot leaves the other.
+    for clip in document
+        .tracks
+        .iter_mut()
+        .flat_map(|track| &mut track.clips)
+    {
+        clip.enabled = clip.id != shown[0];
+    }
+    let record = derive(&document, &manifest, &[], &declared).unwrap();
+    let left = nested(&record, ReviewLane::Video);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id.clip, shown[1]);
+}
+
+/// The speech of a recording used only inside a shot is still looked up.
+#[test]
+fn mo3_a_recording_used_only_in_a_shot_has_its_transcript_loaded() {
+    let (document, _) = shot_document();
+    let kept = loaded_speech(&document, |_, _, _| Ok(Some(stored_transcript(1, 800_000))));
+    assert_eq!(kept.transcripts.len(), 1);
+    assert!(kept.kept_words.is_determined());
+    let missing = loaded_speech(&document, |_, _, _| Ok(None));
+    assert_eq!(missing.uncovered_speech_segments.len(), 2);
+    assert!(!missing.kept_words.is_determined());
 }

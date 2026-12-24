@@ -70,10 +70,6 @@ pub enum ReviewExpectationError {
     AnnotationTextCard(ClipId),
     #[error("intended pause must be nonempty and contained in the project")]
     AnnotationPause,
-    #[error(
-        "clip {0} shows a composite shot, and version review cannot check what is inside one yet"
-    )]
-    CompositeShot(ClipId),
     #[error("the export raster must have positive dimensions within the review limit")]
     Raster,
     #[error("transcript for asset {0} does not match one admitted source and selected stream")]
@@ -112,8 +108,9 @@ pub fn derive_review_expectations(
     let duration = document.duration;
     let output_frames =
         map_frames_with_rounding(duration, document.fps, settings.fps, FrameRounding::Ceil)?;
-    let evidence = timing::derive(input, &mut work)?;
-    let overlays = overlays::derive(input, annotations, &mut work)?;
+    let shots = kinewright_media::shot_picture_runs(document, |units| work.charge(units))?;
+    let evidence = timing::derive(input, &shots, &mut work)?;
+    let overlays = overlays::derive(input, annotations, &shots, &mut work)?;
     let intended_pauses = intended_pauses(document, annotations)?;
     Ok(ReviewExpectations {
         identity: ReviewCutIdentity {
@@ -188,15 +185,12 @@ fn validate_limits(
     let mut clips = 0;
     let mut elements = 0;
     let mut work = DerivationWork::default();
-    for track in &input.document.tracks {
+    // The main timeline comes first, then the shots it reaches.
+    let main_tracks = input.document.tracks.len();
+    for (index, track) in input.document.reachable_tracks().into_iter().enumerate() {
         clips += track.clips.len();
         bound("clips", clips, MAX_REVIEW_CLIPS)?;
         for clip in &track.clips {
-            // Leaving it out would call everything in the shot unexpected.
-            if clip.content.composite().is_some() && (clip.enabled || clip.enabled_curve.is_some())
-            {
-                return Err(ReviewExpectationError::CompositeShot(clip.id));
-            }
             if overlays::element_kind(input.document, clip).is_some() {
                 elements += 1;
                 bound("elements", elements, MAX_REVIEW_ELEMENTS)?;
@@ -209,7 +203,11 @@ fn validate_limits(
                     MAX_REVIEW_ELEMENT_TEXT_BYTES,
                 )?;
             }
-            work.register(input.document, clip)?;
+            if index < main_tracks {
+                work.register(input.document, clip)?;
+            } else {
+                work.charge(1)?;
+            }
         }
     }
     Ok(work)

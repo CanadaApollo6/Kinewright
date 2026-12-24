@@ -8,8 +8,8 @@ use kinewright_core::output_review::{
     SegmentSampling,
 };
 use kinewright_core::{
-    BlendMode, Clip, ClipContent, Document, ExactMicros, MediaAsset, Rational, TimeCode,
-    TitlePixelBounds, TrackId, TrackKind,
+    AudioMix, BlendMode, Clip, ClipContent, ClipId, Document, ExactMicros, MediaAsset, MediaError,
+    Rational, TimeCode, TitlePixelBounds, Track, TrackId, TrackKind,
 };
 
 use super::{ExclusionReason, ReviewScanInputs};
@@ -63,6 +63,8 @@ pub(super) struct VideoPart<'a> {
     pub frames: Range<u64>,
     /// Position of the segment's track, bottom first.
     pub layer: usize,
+    /// The same at each level inside the composite shot, outermost first.
+    pub inner_layers: Vec<usize>,
     pub asset: Option<&'a MediaAsset>,
     /// Why no frame of this segment can be a plain mapping, if any.
     pub excluded: Option<ExclusionReason>,
@@ -73,7 +75,10 @@ pub(super) struct VideoPart<'a> {
 /// One audio segment as the sound checks see it.
 pub(super) struct AudioPart<'a> {
     pub segment: &'a ReviewSegment,
+    /// The clip on the main timeline, whose gain and fades apply last.
     pub clip: Option<&'a Clip>,
+    /// Where a composite shot's sound comes from, outermost level first.
+    pub levels: Vec<ShotLevel<'a>>,
     pub asset: Option<&'a MediaAsset>,
     /// Silent by the document (track mute, another track's solo, a disabled
     /// clip): the encode is expected silent here.
@@ -185,6 +190,9 @@ pub(super) struct Plan<'a> {
     /// Every video-track clip by project-frame span and track layer, or
     /// `None` when a span could not be determined from the document.
     pictures: Option<Vec<Picture<'a>>>,
+    /// Project frames on which a composite shot draws something, in order,
+    /// or `None` when they could not be determined.
+    shots: Option<Vec<Range<i64>>>,
     /// Every title on output is in the overlay record, so its cells are
     /// masked rather than its frames excluded.
     titles_masked: bool,
@@ -210,6 +218,74 @@ fn find_clip(
         })
 }
 
+/// One level inside a composite shot, on the way to the clip that plays.
+pub(super) struct ShotLevel<'a> {
+    pub mix: &'a AudioMix,
+    pub track: &'a Track,
+    /// Position of the track in its shot, bottom first.
+    pub layer: usize,
+    pub clip: &'a Clip,
+}
+
+/// Follow a segment's clips through the shots they are in, or `None` when the
+/// document does not hold them.
+fn shot_levels<'a>(
+    document: &'a Document,
+    shown: Option<&'a Clip>,
+    inside: &[ClipId],
+) -> Option<Vec<ShotLevel<'a>>> {
+    let mut levels: Vec<ShotLevel<'a>> = Vec::with_capacity(inside.len());
+    for &id in inside {
+        let showing = levels.last().map_or(shown, |level| Some(level.clip))?;
+        let shot = document.composite_timeline(showing.content.composite()?)?;
+        let (layer, track, clip) =
+            (shot.tracks.iter().enumerate()).find_map(|(layer, track)| {
+                let clip = track.clips.iter().find(|clip| clip.id == id)?;
+                Some((layer, track, clip))
+            })?;
+        levels.push(ShotLevel {
+            mix: shot.audio_mix,
+            track,
+            layer,
+            clip,
+        });
+    }
+    Some(levels)
+}
+
+/// Why the sound of a shot is not a fixed gain of the source before the clip
+/// showing the shot shapes it.
+fn uncomparable_shot(levels: &[ShotLevel<'_>]) -> Option<&'static str> {
+    levels.iter().find_map(|level| {
+        let clip = level.clip;
+        let track = level.track.id;
+        let mix = level.mix.tracks.iter().find(|mix| mix.track == track);
+        uncomparable(level.mix, track, Some(clip), mix).or_else(|| {
+            (clip.audio_gain_curve.is_some()
+                || clip.audio_fade_in_frames.0 > 1
+                || clip.audio_fade_out_frames.0 > 1
+                || (clip.transition_in.as_ref()).is_some_and(|fade| fade.duration.0 > 1))
+            .then_some("fades inside a composite shot")
+        })
+    })
+}
+
+/// The project frames on which a composite shot draws something.
+fn shot_frames(document: &Document) -> Option<Vec<Range<i64>>> {
+    let runs = crate::shot_picture_runs(document, |_| Ok::<_, MediaError>(())).ok()?;
+    let mut frames: Vec<Range<i64>> = Vec::new();
+    // Runs come in order of their first frame.
+    for run in runs {
+        match frames.last_mut() {
+            Some(last) if run.project.start.0 <= last.end => {
+                last.end = last.end.max(run.project.end.0);
+            }
+            _ => frames.push(run.project.start.0..run.project.end.0),
+        }
+    }
+    Some(frames)
+}
+
 /// One video-track clip on the project-frame grid.
 struct Picture<'a> {
     frames: Range<i64>,
@@ -218,9 +294,21 @@ struct Picture<'a> {
 }
 
 impl Picture<'_> {
-    /// An adjustment layer changes what is below it but draws nothing.
+    /// An adjustment layer changes what is below it but draws nothing. What a
+    /// composite shot draws depends on the frame: see `Plan::shot_drawn`.
     fn draws(&self) -> bool {
-        !matches!(self.clip.content, ClipContent::Adjustment)
+        !matches!(
+            self.clip.content,
+            ClipContent::Adjustment | ClipContent::Composite(_)
+        )
+    }
+
+    /// Whether the clip leaves what is below it alone while it draws nothing,
+    /// as a composite shot does past the end of its contents.
+    fn is_clear_when_empty(&self) -> bool {
+        self.clip.content.composite().is_some()
+            && self.clip.transition_in.is_none()
+            && self.clip.effects.is_empty()
     }
 
     fn shown_at(&self, project: i64) -> bool {
@@ -259,7 +347,7 @@ fn asset(document: &Document, id: kinewright_core::AssetId) -> Option<&MediaAsse
 /// measured, not modelled; anything that changes level over time or by
 /// signal is not.
 fn uncomparable(
-    document: &Document,
+    mixer: &AudioMix,
     track: TrackId,
     clip: Option<&Clip>,
     mix: Option<&kinewright_core::TrackMix>,
@@ -282,7 +370,6 @@ fn uncomparable(
     if mix.is_some_and(|mix| mix.gain_curve.is_some() || mix.pan_curve.is_some()) {
         return Some("track automation");
     }
-    let mixer = &document.audio_mix;
     if mixer.buses.iter().any(|bus| {
         bus.tracks.contains(&track)
             && (bus.gain_curve.is_some()
@@ -323,7 +410,9 @@ impl<'a> Plan<'a> {
             .map(|segment| {
                 let found = find_clip(document, segment.track, segment.id.clip);
                 let asset = asset(document, segment.asset);
+                let levels = shot_levels(document, found.map(|(_, clip)| clip), &segment.inside);
                 let excluded = match found {
+                    _ if segment.id.nested != 0 => Some(ExclusionReason::CompositeShot),
                     None => Some(ExclusionReason::Generated),
                     Some((_, clip)) if !matches!(clip.content, ClipContent::Media) => {
                         Some(ExclusionReason::Generated)
@@ -347,6 +436,7 @@ impl<'a> Plan<'a> {
                     segment,
                     frames: clock.frames(&segment.output),
                     layer: found.map_or(0, |(layer, _)| layer),
+                    inner_layers: levels.iter().flatten().map(|level| level.layer).collect(),
                     asset,
                     excluded,
                     transition,
@@ -400,7 +490,27 @@ impl<'a> Plan<'a> {
                     // An enable curve switches the clip on somewhere: not
                     // muted, but uncomparable (R11).
                     || clip.is_none_or(|clip| !clip.enabled && clip.enabled_curve.is_none());
-                let uncomparable = uncomparable(document, segment.track, clip, mix);
+                let levels = shot_levels(document, clip, &segment.inside);
+                let uncomparable = uncomparable(&document.audio_mix, segment.track, clip, mix)
+                    .or_else(|| match &levels {
+                        Some(levels) => uncomparable_shot(levels),
+                        None => Some("composite shot not found"),
+                    });
+                let levels = levels.unwrap_or_default();
+                let mut silent = mix.map_or([false; 2], |mix| {
+                    if mix.pan_curve.is_some() {
+                        [false; 2]
+                    } else {
+                        silent_channels(mix.pan_percent)
+                    }
+                });
+                for level in &levels {
+                    let mut mixes = level.mix.tracks.iter();
+                    if let Some(mix) = mixes.find(|mix| mix.track == level.track.id) {
+                        let [left, right] = silent_channels(mix.pan_percent);
+                        silent = [silent[0] || left, silent[1] || right];
+                    }
+                }
                 let continued = [
                     ends.contains(&key(segment, segment.output.start, segment.source.start)),
                     starts.contains(&key(segment, segment.output.end, segment.source.end)),
@@ -409,14 +519,9 @@ impl<'a> Plan<'a> {
                     segment,
                     clip,
                     asset: asset(document, segment.asset),
+                    levels,
                     muted,
-                    silent_channels: mix.map_or([false; 2], |mix| {
-                        if mix.pan_curve.is_some() {
-                            [false; 2]
-                        } else {
-                            silent_channels(mix.pan_percent)
-                        }
-                    }),
+                    silent_channels: silent,
                     continued,
                     uncomparable,
                 }
@@ -443,6 +548,7 @@ impl<'a> Plan<'a> {
             overlays,
             project_fps: expectations.project_fps,
             pictures: pictures(document),
+            shots: shot_frames(document),
             titles_masked: expectations.overlays.is_resolved(),
             document,
         }
@@ -452,23 +558,38 @@ impl<'a> Plan<'a> {
     /// `None` when the document's spans could not be determined.
     pub(super) fn pictured(&self, frame: u64) -> Option<bool> {
         let project = self.project_frame(frame);
+        let shot = self.shot_drawn(project)?;
         Some(
-            self.pictures
+            shot || self
+                .pictures
                 .as_ref()?
                 .iter()
                 .any(|picture| picture.draws() && picture.shown_at(project)),
         )
     }
 
+    /// Whether a composite shot draws anything on project frame `project`.
+    fn shot_drawn(&self, project: i64) -> Option<bool> {
+        let shots = self.shots.as_ref()?;
+        let next = shots.partition_point(|frames| frames.end <= project);
+        Some(
+            shots
+                .get(next)
+                .is_some_and(|frames| frames.contains(&project)),
+        )
+    }
+
     /// Whether another clip on a higher layer (a picture or an adjustment)
     /// changes output frame `frame` of `part`; `None` when undetermined.
-    /// Titles are not counted when the overlay record masks their cells.
+    /// Titles are not counted when the overlay record masks their cells, and
+    /// `frame_use` has already set aside the frames a composite shot draws on.
     fn covered_above(&self, part: &VideoPart<'_>, frame: u64) -> Option<bool> {
         let project = self.project_frame(frame);
         Some(self.pictures.as_ref()?.iter().any(|picture| {
             picture.layer > part.layer
                 && picture.clip.id != part.segment.id.clip
                 && !(self.titles_masked && matches!(picture.clip.content, ClipContent::Title(_)))
+                && !picture.is_clear_when_empty()
                 && picture.shown_at(project)
         }))
     }
@@ -509,7 +630,7 @@ impl<'a> Plan<'a> {
                 i64::try_from(source.min(last).max(i128::from(source_in.0))).ok()
             }
             SegmentSampling::VideoHold { frame, .. } => Some(frame.0),
-            SegmentSampling::Audio => None,
+            SegmentSampling::Audio | SegmentSampling::InsideShot { .. } => None,
         }
     }
 
@@ -517,7 +638,8 @@ impl<'a> Plan<'a> {
     pub(super) fn source_fps(part: &VideoPart<'_>) -> Option<Rational> {
         match part.segment.sampling {
             SegmentSampling::Video { source_fps, .. }
-            | SegmentSampling::VideoHold { source_fps, .. } => Some(source_fps),
+            | SegmentSampling::VideoHold { source_fps, .. }
+            | SegmentSampling::InsideShot { source_fps } => Some(source_fps),
             SegmentSampling::Audio => None,
         }
     }
@@ -525,6 +647,11 @@ impl<'a> Plan<'a> {
     /// How the picture checks use output frame `frame`; `cursor` must have
     /// been advanced to it.
     pub(super) fn frame_use(&self, frame: u64, cursor: &FrameCursor) -> FrameUse {
+        // Named even when the shot is under or over something else, so the
+        // report says which frames were not compared because of a shot.
+        if self.shot_drawn(self.project_frame(frame)) != Some(false) {
+            return FrameUse::Excluded(ExclusionReason::CompositeShot);
+        }
         let (index, part) = match cursor.video() {
             // A generated clip (title, solid, held frame without a mapped
             // segment) has no source to compare against.
@@ -594,7 +721,7 @@ impl<'a> Plan<'a> {
             .video()
             .iter()
             .map(|&index| &self.video[index])
-            .max_by_key(|part| part.layer)
+            .max_by_key(|part| (part.layer, &part.inner_layers))
             .map(|part| part.segment.asset)
     }
 
