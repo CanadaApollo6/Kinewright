@@ -168,6 +168,17 @@ impl Requests {
             })
             .flatten()
     }
+    /// Forget a job that stopped for missing weights, so the next request runs it again.
+    pub fn release_awaiting_model(&self, path: &Path) {
+        self.states.change(path, Entry::evictable, |entry| {
+            (
+                entry.filter(|entry| {
+                    !matches!(entry.status(), TranscriptStatus::AwaitingModel { .. })
+                }),
+                (),
+            )
+        });
+    }
     pub fn invalidate_finished(&self, path: &Path) {
         self.states.change(path, Entry::evictable, |entry| {
             (

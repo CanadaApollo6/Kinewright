@@ -101,6 +101,15 @@ impl KinewrightApp {
         })
     }
 
+    fn transcript_awaits_model(&self) -> bool {
+        self.focused().document.media_pool.iter().any(|asset| {
+            matches!(
+                self.focused().analysis().transcript_status(asset),
+                TranscriptStatus::AwaitingModel { .. }
+            )
+        })
+    }
+
     pub(crate) fn remove_filler_words(&mut self) {
         let words = match self
             .focused()
@@ -123,6 +132,8 @@ impl KinewrightApp {
         if selected_indices.is_empty() {
             let message = if words.is_empty() && self.transcription_in_progress() {
                 "The transcript is still being generated - try removing fillers again in a moment"
+            } else if words.is_empty() && self.transcript_awaits_model() {
+                "Download the speech model from the Transcript panel first"
             } else if words.is_empty() {
                 "There is no transcript to scan; add footage with speech first"
             } else {

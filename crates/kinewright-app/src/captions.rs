@@ -73,6 +73,12 @@ pub(crate) fn caption_readiness(
             TranscriptStatus::Failed(error) => {
                 return Err(format!("Transcript failed for {}: {error}", asset.name));
             }
+            TranscriptStatus::AwaitingModel { .. } => {
+                return Err(format!(
+                    "Download the speech model to transcribe {}",
+                    asset.name
+                ));
+            }
             _ => return Err(format!("Transcript is not ready for {}", asset.name)),
         }
     }

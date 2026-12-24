@@ -36,6 +36,13 @@ pub struct ModelSpec {
     pub streaming: bool,
     pub languages: &'static [&'static str],
 }
+impl ModelSpec {
+    /// Bytes fetched to install this model.
+    #[must_use]
+    pub fn download_bytes(&self) -> u64 {
+        self.files.iter().map(|file| file.bytes).sum()
+    }
+}
 
 pub const COHERE_2B_MODEL: ModelSpec = ModelSpec {
     id: "cohere-transcribe-2.0",
@@ -116,6 +123,12 @@ pub(crate) const ALL_MODELS: [&ModelSpec; 4] = [
     &ENGLISH_MODEL,
     &PARAKEET_MODEL,
 ];
+
+/// The pinned model with this id.
+#[must_use]
+pub fn model_by_id(id: &str) -> Option<&'static ModelSpec> {
+    ALL_MODELS.into_iter().find(|model| model.id == id)
+}
 
 #[derive(Debug)]
 pub enum ModelError {
@@ -478,6 +491,34 @@ fn hash(file: &mut impl Read, cancel: &ExportCancellation) -> Result<String, Err
     }
     Ok(result)
 }
+/// The verified installation of `spec` under `data`, or `None` when its weights are missing or
+/// altered. This never downloads and never creates the model directory.
+pub(crate) fn installed(
+    spec: &'static ModelSpec,
+    data: &Path,
+    cancel: &ExportCancellation,
+) -> Result<Option<PathBuf>, Error> {
+    let root = data.join("models").join(spec.id);
+    for file in spec.files {
+        match verify_at(
+            data,
+            file,
+            &root.join(file.name),
+            &root.join("verified"),
+            cancel,
+        ) {
+            Ok(_) => {}
+            Err(Error::Model(
+                ModelError::Missing
+                | ModelError::WrongLength { .. }
+                | ModelError::WrongHash { .. }
+                | ModelError::Changed,
+            )) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Some(root))
+}
 static INSTALL: Mutex<()> = Mutex::new(());
 /// Serialises model installers, including explicit voice-model preparation.
 pub fn provision(
@@ -611,6 +652,28 @@ mod tests {
                 .unwrap()
                 .next()
                 .is_none()
+        );
+    }
+    #[test]
+    fn installed_model_check_accepts_verified_weights_and_never_creates_them() {
+        let data = TempDirectory::new("installed-model-check");
+        let cancel = ExportCancellation::default();
+        assert!(installed(&SPEC, data.root(), &cancel).unwrap().is_none());
+        assert!(
+            !data.path("models").exists(),
+            "looking for a missing model leaves no installation behind"
+        );
+        let path = path(data.root());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for refused in [b"a".as_slice(), b"abd"] {
+            fs::write(&path, refused).unwrap();
+            assert!(installed(&SPEC, data.root(), &cancel).unwrap().is_none());
+            assert_eq!(fs::read(&path).unwrap(), refused);
+        }
+        fs::write(&path, b"abc").unwrap();
+        assert_eq!(
+            installed(&SPEC, data.root(), &cancel).unwrap().as_deref(),
+            path.parent()
         );
     }
     #[test]

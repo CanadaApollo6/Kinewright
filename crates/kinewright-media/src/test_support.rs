@@ -183,14 +183,17 @@ impl Drop for SpeechClip {
 ///
 /// Panics if the media engine cannot initialize.
 pub fn test_engine(data_dir_env: &str) -> crate::SessionMedia {
-    std::env::var_os(data_dir_env).map_or_else(
+    let media = std::env::var_os(data_dir_env).map_or_else(
         || FfmpegMediaEngine::legacy_fixture().expect("media engine should start"),
         |path| {
             FfmpegMediaEngine::new_with_data_dir(PathBuf::from(path))
                 .expect("media engine should start")
                 .into_legacy_fixture()
         },
-    )
+    );
+    // Evals and gated real-model tests asked for recognition; nobody is there to approve.
+    media.speech_models().allow_unattended_downloads();
+    media
 }
 
 #[must_use]
@@ -219,6 +222,9 @@ pub fn wait_for_transcript(
             TranscriptStatus::Ready(transcript) => return transcript,
             TranscriptStatus::NoSpeech => panic!("NeMo reported no speech for SAPI audio"),
             TranscriptStatus::Failed(error) => panic!("transcription failed: {error}"),
+            TranscriptStatus::AwaitingModel { model_name, .. } => {
+                panic!("{model_name} is not installed")
+            }
             _ => {}
         }
         assert!(Instant::now() < deadline, "transcription timed out");

@@ -58,6 +58,11 @@ fn pending(status: TranscriptStatus) -> Refusal {
                     .expect("percentage")
             }),
         },
+        TranscriptStatus::AwaitingModel { .. } => {
+            return failed(
+                "speech model not installed; ask the person to download it in Kinewright's Settings",
+            );
+        }
         TranscriptStatus::Failed(reason) => return failed(reason),
         TranscriptStatus::Cancelled => return failed("measurement cancelled"),
         TranscriptStatus::Ready(_) | TranscriptStatus::NoSpeech => {
@@ -353,6 +358,17 @@ mod tests {
                 expected
             );
         }
+        let Refusal::MeasurementPending {
+            status: MeasurementStatus::Failed { reason },
+        } = pending(TranscriptStatus::AwaitingModel {
+            model_id: "pinned".into(),
+            model_name: "pinned".into(),
+            download_bytes: 4,
+        })
+        else {
+            panic!("a model only the person can approve is not reported as running")
+        };
+        assert!(reason.contains("ask the person to download it"), "{reason}");
         let Refusal::MeasurementPending {
             status: MeasurementStatus::Failed { reason },
         } = failed("é".repeat(200))

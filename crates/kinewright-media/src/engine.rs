@@ -1261,6 +1261,12 @@ impl FfmpegMediaEngine {
         self.gpu.observed_adapter()
     }
 
+    /// This engine's recognition-model downloads. They run only when the person approves one.
+    #[must_use]
+    pub fn speech_models(&self) -> crate::SpeechModels {
+        self.transcripts.speech_models()
+    }
+
     /// Opt in to SDR display; initialization and self-check run on the preview.
     pub fn enable_display(&self, config: crate::DisplayConfig) -> crate::DisplaySession {
         let (session, shared) = crate::display::DisplayPool::session(&config);

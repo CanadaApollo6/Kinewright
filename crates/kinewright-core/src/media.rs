@@ -1682,6 +1682,13 @@ pub enum TranscriptStatus {
     NotRequested,
     Queued,
     Hashing,
+    /// Recognition stopped because its model is not installed. Only the person can approve
+    /// the download, so this waits for them instead of running.
+    AwaitingModel {
+        model_id: String,
+        model_name: String,
+        download_bytes: u64,
+    },
     DownloadingModel {
         model_name: String,
         downloaded_bytes: u64,
@@ -2920,6 +2927,15 @@ fn transcript_job_status(asset: AssetId, status: TranscriptStatus) -> AnalysisJo
             AnalysisPhase::Hashing,
             None,
             None,
+        ),
+        TranscriptStatus::AwaitingModel { model_name, .. } => job(
+            asset,
+            AnalysisKind::Transcript,
+            AnalysisPhase::Unavailable,
+            None,
+            Some(format!(
+                "speech model {model_name:?} is not installed; the person must approve its download in Kinewright"
+            )),
         ),
         TranscriptStatus::DownloadingModel {
             downloaded_bytes,

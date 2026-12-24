@@ -123,12 +123,13 @@ pub(crate) struct TimelineTranscript {
 
 // Progress changes leave the same mapped words and caption readiness.
 fn same_projection_status(previous: &TranscriptStatus, current: &TranscriptStatus) -> bool {
-    use TranscriptStatus::{Failed, NoSpeech, Ready};
+    use TranscriptStatus::{AwaitingModel, Failed, NoSpeech, Ready};
     match (previous, current) {
         (Ready(left), Ready(right)) => Arc::ptr_eq(left, right),
         (Failed(left), Failed(right)) => left == right,
-        (NoSpeech, NoSpeech) => true,
-        (Ready(_) | NoSpeech | Failed(_), _) | (_, Ready(_) | NoSpeech | Failed(_)) => false,
+        (NoSpeech, NoSpeech) | (AwaitingModel { .. }, AwaitingModel { .. }) => true,
+        (Ready(_) | NoSpeech | Failed(_) | AwaitingModel { .. }, _)
+        | (_, Ready(_) | NoSpeech | Failed(_) | AwaitingModel { .. }) => false,
         _ => true,
     }
 }
@@ -369,7 +370,14 @@ impl KinewrightApp {
             asset.fps.denominator()
         ));
         let status = self.focused().analysis().transcript_status(&asset);
+        if let Some(model) = self.awaited_speech_model(std::slice::from_ref(&status)) {
+            self.speech_model_offer(ui, model);
+            return;
+        }
         match status {
+            TranscriptStatus::AwaitingModel { model_name, .. } => {
+                ui.label(format!("{model_name} is not installed."));
+            }
             TranscriptStatus::NotRequested => {
                 self.focused().analysis().request_transcription(asset);
                 ui.label("Transcription queued…");
@@ -504,12 +512,15 @@ impl KinewrightApp {
         let (projection, statuses) = self.timeline_transcript_projection();
         let words = &projection.words;
         let caption_cues = &projection.cues;
+        let awaited_model = self.awaited_speech_model(&statuses);
         if words.is_empty() {
             self.focused_mut().transcript_selection = None;
             ui.horizontal(|ui| {
                 add_captions_button(ui, caption_cues);
             });
-            if statuses.iter().any(TranscriptStatus::is_running) {
+            if let Some(model) = awaited_model {
+                self.speech_model_offer(ui, model);
+            } else if statuses.iter().any(TranscriptStatus::is_running) {
                 ui.label("Transcribing…");
                 ui.ctx().request_repaint_after(Duration::from_millis(100));
             } else if statuses
@@ -532,6 +543,9 @@ impl KinewrightApp {
                 ui.ctx().request_repaint_after(Duration::from_millis(100));
             }
             return;
+        }
+        if let Some(model) = awaited_model {
+            self.speech_model_offer(ui, model);
         }
 
         let mut selected = self

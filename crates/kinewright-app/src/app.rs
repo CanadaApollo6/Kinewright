@@ -430,6 +430,8 @@ pub(crate) struct KinewrightApp {
     /// re-notes it on the way back. Each entry is a noted `(asset,
     /// error)` episode; an asset leaving `Failed` re-arms its own entries.
     pub(crate) transcript_noted: BTreeSet<(AssetId, String)>,
+    /// The speech-model download offer: what was declined, and which installs were seen.
+    pub(crate) speech_model: crate::speech_model_ui::SpeechModelPrompt,
     /// Modal 1's edge (`IN2B` §7 rule 6): the damage note fires on the
     /// first damage render per run, never again.
     pub(crate) recovery_damage_noted: bool,
@@ -741,6 +743,7 @@ impl KinewrightApp {
             solo_dialog: None,
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),
+            speech_model: crate::speech_model_ui::SpeechModelPrompt::default(),
             recovery_damage_noted: false,
             recovery_unavailable_noted: false,
             pending_router_conflicts: Vec::new(),
@@ -3742,6 +3745,7 @@ impl KinewrightApp {
         // Site 5 (`IN2B` §7 rule 3, N6/H11): transcript failures edge here,
         // per asset, whether the panel is open or not.
         self.poll_transcript_failure();
+        self.poll_speech_model(ctx);
         self.recover_stranded_ab_hold(ctx);
         self.release_hidden_monitor_gain();
         if self.poll_lut_workers() {
@@ -7373,6 +7377,7 @@ pub(crate) mod in1_tests {
             solo_dialog: None,
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),
+            speech_model: crate::speech_model_ui::SpeechModelPrompt::default(),
             recovery_damage_noted: false,
             recovery_unavailable_noted: false,
             pending_router_conflicts: Vec::new(),
@@ -12754,6 +12759,7 @@ mod in2b_tests {
             solo_dialog: None,
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),
+            speech_model: crate::speech_model_ui::SpeechModelPrompt::default(),
             recovery_damage_noted: false,
             recovery_unavailable_noted: false,
             pending_router_conflicts: Vec::new(),

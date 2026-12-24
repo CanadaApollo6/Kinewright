@@ -74,10 +74,41 @@ installs remove their partial file. A successful verification receipt records
 file identity, length, modification time and native change time. An unchanged
 file reuses that receipt without hashing 700 MB on every start. Changed metadata
 forces a new hash; missing, short or altered weights are refused before native
-loading and asset jobs download a verified replacement. Windows retains a handle
-that excludes writes and deletion while the weights are loaded. Linux retains
-the verified inode and checks its stamp and pathname before each session; the
+loading. Replacing them needs the same approval as a first download, described
+below. Windows retains a handle that excludes writes and deletion while the
+weights are loaded. Linux retains the verified inode and checks its stamp and pathname before each session; the
 private model cache must not be edited during inference.
+
+### Downloads need the person's approval
+
+Recognition never downloads weights by itself. Opening a project, importing media,
+showing a panel and an agent's request all check for a verified local model first.
+Cached transcripts need no model. When the weights are missing or altered, the job
+stops at `TranscriptStatus::AwaitingModel` with the model's id, name and download
+size. It creates no `models/` directory and makes no network request. An installed
+model is used without network access.
+
+The app offers the download where a transcript is needed: the Transcript panel,
+and a Studio spoken note that reported `AwaitingModel`. Settings always has the
+same offer. It names the model and its size. **Download** approves one attempt for
+that model. **Not now** folds the offer to one line for the session. Progress,
+**Cancel download** and a failure's reason appear in the same place. A failed or
+cancelled download is never retried without another press. The approval is not
+saved, because a finished download no longer needs one.
+
+`FfmpegMediaEngine::speech_models` returns the `SpeechModels` handle behind that
+offer. It downloads on its own thread, so queued recognition with an installed
+model continues. While it runs, waiting transcripts report `DownloadingModel`.
+When the weights at the model's path change, a waiting transcript returns to
+`NotRequested`. This also covers weights another engine or process installed. After
+a download finishes, the app requests the released transcripts again and retries
+the open spoken note.
+
+Agents see `status=awaiting-model` and are told to ask the person. The analysis
+job reports `unavailable` with the reason. No MCP tool can approve a download.
+`kinewright-eval` and the opt-in real-model tests have nobody to ask, so their
+engine calls `SpeechModels::allow_unattended_downloads`. The app never does.
+`recognizer::provision` remains the explicit installer for tools.
 
 ## Sessions, clocks and memory
 
@@ -137,7 +168,7 @@ punctuation through `normalize_transcript_word`.
 
 Voice notes use the same worker and cache recipe. They remain bounded by the
 existing recording limits. Silence needs no model. Missing or altered weights
-return `AwaitingModel`; explicit preparation uses the same installer. Inference
+return `AwaitingModel`; an approved download uses the same installer. Inference
 does not download a model while handling a voice note. Native word intervals may
 overlap; voice validation requires ordered starts and ends and valid bounds.
 

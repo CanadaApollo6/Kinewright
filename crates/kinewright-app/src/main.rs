@@ -47,6 +47,7 @@ mod settings_ui;
 mod shots;
 mod slash;
 mod solo_ui;
+mod speech_model_ui;
 mod studio;
 mod studio_feedback;
 mod studio_review;

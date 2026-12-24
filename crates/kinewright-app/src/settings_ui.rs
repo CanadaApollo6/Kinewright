@@ -125,6 +125,8 @@ impl KinewrightApp {
                 ui.add_space(space::TWO);
                 self.show_investigator_settings(ui);
                 ui.add_space(space::TWO);
+                self.show_speech_model_settings(ui);
+                ui.add_space(space::TWO);
                 ui.label(theme::caps_label("PROVIDERS", color::TEXT_MUTED));
                 ui.add_space(space::ONE);
                 egui::ScrollArea::vertical()
