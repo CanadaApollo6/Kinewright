@@ -1,0 +1,497 @@
+//! The still part of a graphic, and copies that make it longer or shorter.
+//!
+//! Everything before the still part keeps its distance from the start of the
+//! shot, and everything after it keeps its distance from the end. The work grows
+//! with the number of layers and keys, never with the number of frames.
+
+use std::{collections::BTreeMap, ops::Range};
+
+use kinewright_core::{
+    AutomationCurve, Clip, ClipContent, ClipId, CompositeShot, Effect, KeyframeInterpolation,
+    Marker, MotionTiming, ProtectedFrames, TimeCode, TrackKind,
+};
+
+use super::{Field, changes_by_layer, check_layer, layers};
+
+/// The frames of a shot that a copy can repeat or leave out.
+///
+/// Every title that is ever switched on is on the timeline here with all its
+/// words, and nothing moves. An effect can still hide a title.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hold {
+    /// The first still frame.
+    pub start: TimeCode,
+    /// The frame after the last still frame.
+    pub end: TimeCode,
+    /// The shortest copy, which keeps at least one still frame.
+    pub minimum_duration: TimeCode,
+}
+
+/// Find the frames of a graphic that can change length: the longest still part,
+/// or the later of two equal ones.
+///
+/// # Errors
+///
+/// Returns why a copy can only have the original length.
+pub fn hold(shot: &CompositeShot) -> Result<Hold, String> {
+    hold_for_changes(shot, &BTreeMap::new())
+}
+
+/// A field error says nothing about whether the shot can change length.
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum HoldError {
+    #[error("{0}")]
+    InvalidFields(String),
+    #[error("{0}")]
+    FixedLength(String),
+}
+
+/// Find the still part on the original clock with the copy's words in place.
+///
+/// # Errors
+///
+/// Returns why the fields are invalid or only the original length is available.
+pub fn hold_with_fields(shot: &CompositeShot, changes: &[Field]) -> Result<Hold, HoldError> {
+    let changes = changes_by_layer(shot, changes).map_err(HoldError::InvalidFields)?;
+    hold_for_changes(shot, &changes).map_err(HoldError::FixedLength)
+}
+
+fn hold_for_changes(
+    shot: &CompositeShot,
+    changes: &BTreeMap<ClipId, &Field>,
+) -> Result<Hold, String> {
+    let still = still_part(shot, changes)?;
+    let (spare, _) = spare_frames(shot, &still)?;
+    Ok(Hold {
+        start: TimeCode(still.start),
+        end: TimeCode(still.end),
+        minimum_duration: TimeCode(shot.duration.0 - spare),
+    })
+}
+
+/// The shot at a new length, with frames added or removed just before the end
+/// of its still part.
+pub(super) fn retimed(
+    shot: &CompositeShot,
+    duration: TimeCode,
+    changes: &BTreeMap<ClipId, &Field>,
+) -> Result<CompositeShot, String> {
+    let still = still_part(shot, changes)?;
+    let (spare, limit) = spare_frames(shot, &still)?;
+    let shortest = shot.duration.0 - spare;
+    if duration.0 < shortest {
+        return Err(match limit {
+            Limit::Motion => format!(
+                "“{}” needs at least {shortest} frames. Its opening and ending use the rest.",
+                shot.name
+            ),
+            Limit::Marker(marker) if marker.label.is_empty() => format!(
+                "Marker {} is in the still part, so this copy needs at least {shortest} frames.",
+                marker.id
+            ),
+            Limit::Marker(marker) => format!(
+                "Marker “{}” is in the still part, so this copy needs at least {shortest} frames.",
+                marker.label
+            ),
+            Limit::Fitted(layer) => format!(
+                "Layer {layer} needs room between its entrance and exit keys. Use at least {shortest} frames."
+            ),
+            Limit::Protected(layer, frames) => format!(
+                "Layer {layer} protects {frames} frames of its entrance and exit, so this copy needs at least {shortest} frames."
+            ),
+        });
+    }
+
+    let change = duration.0 - shot.duration.0;
+    let mut copy = shot.clone();
+    copy.duration = duration;
+    for marker in &mut copy.markers {
+        if marker.position.0 >= still.end {
+            shift(&mut marker.position, change)?;
+        }
+    }
+    for track in &mut copy.tracks {
+        if track.kind == TrackKind::Video {
+            for clip in &mut track.clips {
+                move_ending(clip, still.end, change)?;
+            }
+        }
+    }
+    Ok(copy)
+}
+
+/// Move the part of a layer at or after frame `end` of the shot by `change`
+/// frames.
+fn move_ending(clip: &mut Clip, end: i64, change: i64) -> Result<(), String> {
+    let end = end - clip.timeline_start.0;
+    if end <= 0 {
+        return shift(&mut clip.timeline_start, change);
+    }
+    if length(clip)? < end {
+        return Ok(());
+    }
+    shift(&mut clip.source_range.end, change)?;
+    let length = TimeCode(length(clip)?);
+    let id = clip.id;
+    for curve in curves_mut(clip) {
+        for key in &mut curve.keyframes {
+            if key.at.0 >= end {
+                shift(&mut key.at, change)?;
+            }
+        }
+        // Fitted keys are checked against the layer's length, and later trims
+        // start from the positions recorded here.
+        let moved = match curve.motion.as_deref().map(MotionTiming::protected) {
+            Some(protected) => curve.fit_motion(protected, length, length),
+            None => curve.validate_ordered().map_err(|error| error.to_string()),
+        };
+        moved.map_err(|reason| {
+            format!("Layer {id} cannot keep its timing at this length. {reason}")
+        })?;
+    }
+    Ok(())
+}
+
+fn shift(at: &mut TimeCode, change: i64) -> Result<(), String> {
+    *at = at
+        .checked_add(TimeCode(change))
+        .ok_or("This length runs past the last timeline frame.")?;
+    Ok(())
+}
+
+/// What stops a copy from being any shorter.
+enum Limit<'a> {
+    Motion,
+    Marker(&'a Marker),
+    Fitted(ClipId),
+    Protected(ClipId, i64),
+}
+
+/// Core can fit a single unprotected value at frame zero to any length,
+/// including one frame. It has no entrance or exit to keep apart.
+fn fitted_bounds(curve: &AutomationCurve) -> Option<ProtectedFrames> {
+    let protected = curve.motion.as_ref()?.protected();
+    if protected == ProtectedFrames::default()
+        && let [key] = curve.keyframes.as_slice()
+        && key.at == TimeCode::ZERO
+    {
+        return None;
+    }
+    Some(protected)
+}
+
+/// How many still frames a copy can leave out, and what needs the others.
+fn spare_frames<'a>(
+    shot: &'a CompositeShot,
+    still: &Range<i64>,
+) -> Result<(i64, Limit<'a>), String> {
+    let mut spare = (still.end - still.start - 1, Limit::Motion);
+    let mut keep = |frames: i64, limit| {
+        if frames < spare.0 {
+            spare = (frames.max(0), limit);
+        }
+    };
+    for marker in &shot.markers {
+        if still.contains(&marker.position.0) {
+            keep(still.end - 1 - marker.position.0, Limit::Marker(marker));
+        }
+    }
+    for clip in layers(shot) {
+        let layer = Layer::new(clip)?;
+        if layer.start >= still.end || layer.end() < still.end {
+            continue;
+        }
+        for curve in curves(clip) {
+            let Some(protected) = fitted_bounds(curve) else {
+                continue;
+            };
+            let total = protected.intro.saturating_add(protected.outro);
+            // Core cannot refit a curve with no frame between its two protected
+            // parts, so later trims of the copy need one.
+            let needed = total.saturating_add(2);
+            keep(
+                layer.length.saturating_sub(needed),
+                if total == 0 {
+                    Limit::Fitted(clip.id)
+                } else {
+                    Limit::Protected(clip.id, total)
+                },
+            );
+            // A later trim scales interior keys but pins the two ends. Keep
+            // each interior key strictly between those ends on the new clock.
+            let exit = layer.length - 1 - protected.outro;
+            let cut = still.end - layer.start;
+            for key in &curve.keyframes {
+                let at = key.at.0;
+                if protected.intro < at && at < exit {
+                    let room = if at < cut {
+                        exit - 1 - at
+                    } else {
+                        at - 1 - protected.intro
+                    };
+                    keep(room, Limit::Fitted(clip.id));
+                }
+            }
+        }
+    }
+    Ok(spare)
+}
+
+/// The longest run of frames where nothing changes and every title shows all
+/// its words.
+fn still_part(
+    shot: &CompositeShot,
+    changes: &BTreeMap<ClipId, &Field>,
+) -> Result<Range<i64>, String> {
+    let duration = shot.duration.0;
+    if duration <= 0 {
+        return Err("This shot has no frames.".to_owned());
+    }
+    let mut busy = Vec::new();
+    for clip in layers(shot) {
+        let layer = Layer::new(clip)?;
+        if layer.end() > duration {
+            return Err(format!("Layer {} ends after the shot.", clip.id));
+        }
+        let mut moves = layer.moves();
+        if longest_gap(&mut moves, duration).is_none() {
+            return Err(format!(
+                "Layer {} moves from the first frame to the last, so this graphic has no still part to make longer or shorter. Keep {duration} frames.",
+                clip.id
+            ));
+        }
+        busy.append(&mut moves);
+        layer.add_incomplete_title(duration, changes.get(&clip.id).copied(), &mut busy);
+    }
+    longest_gap(&mut busy, duration).ok_or_else(|| {
+        format!(
+            "The titles in “{}” are never all on screen, complete and still at the same time, so there is no single hold to change. Keep {duration} frames.",
+            shot.name
+        )
+    })
+}
+
+/// The longest run of frames from 0 to `end` that no span covers, or the later
+/// of two equal ones. An empty span covers nothing but still splits a run.
+fn longest_gap(spans: &mut [Range<i64>], end: i64) -> Option<Range<i64>> {
+    spans.sort_unstable_by_key(|span| span.start);
+    let mut free = 0;
+    let mut longest: Option<Range<i64>> = None;
+    for span in spans.iter().chain([&(end..end)]) {
+        let gap = free..span.start;
+        if !gap.is_empty()
+            && longest
+                .as_ref()
+                .is_none_or(|longest| gap.end - gap.start >= longest.end - longest.start)
+        {
+            longest = Some(gap);
+        }
+        free = free.max(span.end);
+    }
+    longest
+}
+
+/// A layer's place in the shot. Its own frames count from its start.
+struct Layer<'a> {
+    clip: &'a Clip,
+    start: i64,
+    length: i64,
+}
+
+impl<'a> Layer<'a> {
+    fn new(clip: &'a Clip) -> Result<Self, String> {
+        check_layer(clip)?;
+        let length = length(clip)?;
+        let start = clip.timeline_start.0;
+        if start < 0 || length <= 0 || start.checked_add(length).is_none() {
+            return Err(format!("Layer {} has no valid length.", clip.id));
+        }
+        Ok(Self {
+            clip,
+            start,
+            length,
+        })
+    }
+
+    const fn end(&self) -> i64 {
+        self.start + self.length
+    }
+
+    /// The frames of the shot that show the layer's frames `from..to`.
+    fn span(&self, from: i64, to: i64) -> Range<i64> {
+        self.start + from.clamp(0, self.length)..self.start + to.clamp(0, self.length)
+    }
+
+    /// The frames of a move that comes to rest at `to`. A move that arrives on
+    /// the layer's last frame is never seen at rest.
+    fn moving(&self, from: i64, to: i64) -> Range<i64> {
+        let rests = to < self.length - 1;
+        self.span(from, if rests { to } else { self.length })
+    }
+
+    /// Where the layer changes. Its start, its end and each key split a still
+    /// part, so whatever moves with the ending is never inside one.
+    fn moves(&self) -> Vec<Range<i64>> {
+        let mut spans = vec![self.span(0, 0), self.span(self.length, self.length)];
+        if let Some(transition) = &self.clip.transition_in
+            && transition.duration.0 > 1
+        {
+            spans.push(self.moving(0, transition.duration.0 - 1));
+        }
+        if let ClipContent::Title(title) = &self.clip.content {
+            // The renderer shows a fade of one frame as no fade.
+            if title.fade_in_frames.0 > 1 {
+                spans.push(self.moving(0, title.fade_in_frames.0 - 1));
+            }
+            if title.fade_out_frames.0 > 1 {
+                spans.push(self.span(
+                    self.length.saturating_sub(title.fade_out_frames.0),
+                    self.length,
+                ));
+            }
+        }
+        for curve in curves(self.clip) {
+            spans.extend(pieces(curve).map(|piece| match piece.value {
+                Some(_) => self.span(piece.from, piece.from),
+                None => self.moving(piece.from, piece.to),
+            }));
+            // Keep every key of a protected entrance and exit in place, even
+            // where the curve is flat between two of them.
+            if let Some(protected) = fitted_bounds(curve) {
+                let exit = (self.length - 1).saturating_sub(protected.outro);
+                let keys = || curve.keyframes.iter().map(|key| key.at.0);
+                if let Some(last) = keys().rfind(|at| *at <= protected.intro) {
+                    spans.push(self.span(0, last));
+                }
+                if let Some(first) = keys().find(|at| *at >= exit) {
+                    spans.push(self.span(first, self.length));
+                }
+            }
+        }
+        spans
+    }
+
+    /// Add the frames where a title is missing, switched off or without some of
+    /// its words. A title that is never switched on does not count.
+    fn add_incomplete_title(
+        &self,
+        duration: i64,
+        change: Option<&Field>,
+        spans: &mut Vec<Range<i64>>,
+    ) {
+        let ClipContent::Title(title) = &self.clip.content else {
+            return;
+        };
+        let switch = self.clip.enabled_curve.as_ref();
+        let last = TimeCode(self.length - 1);
+        let ever_on = self.clip.is_enabled_at(TimeCode::ZERO)
+            || self.clip.is_enabled_at(last)
+            || switch.is_some_and(|curve| {
+                curve
+                    .keyframes
+                    .iter()
+                    .any(|key| key.value >= 1 && (TimeCode::ZERO..last).contains(&key.at))
+            });
+        if !ever_on {
+            return;
+        }
+        // A pause that showed the full original name may show only the
+        // first word of its replacement. Use the same refit as the edit.
+        let mut edited;
+        let title = if let Some(Field::Text { value, .. }) = change
+            && *value != title.text
+        {
+            edited = title.clone();
+            edited.set_text(value.clone());
+            &edited
+        } else {
+            title
+        };
+        spans.extend([0..self.start, self.end()..duration]);
+        let words = i64::try_from(title.word_count()).unwrap_or(i64::MAX);
+        let reveal = title.words_revealed_curve.as_deref();
+        if reveal.is_none() && i64::from(title.words_revealed) < words {
+            spans.push(0..duration);
+        }
+        for (curve, needed) in [(switch, 1), (reveal, words)] {
+            spans.extend(
+                curve
+                    .into_iter()
+                    .flat_map(pieces)
+                    .filter(|piece| piece.value.is_some_and(|value| value < needed))
+                    .map(|piece| self.span(piece.from, piece.to)),
+            );
+        }
+    }
+}
+
+fn length(clip: &Clip) -> Result<i64, String> {
+    clip.source_range
+        .end
+        .checked_sub(clip.source_range.start)
+        .map(|length| length.0)
+        .ok_or_else(|| format!("Layer {} has no valid length.", clip.id))
+}
+
+/// The frames `from..to` of a curve, with their value or `None` while it moves.
+struct Piece {
+    from: i64,
+    to: i64,
+    value: Option<i64>,
+}
+
+/// Split a curve at its keys. The first and last values hold outside them.
+fn pieces(curve: &AutomationCurve) -> impl Iterator<Item = Piece> {
+    let keys = &curve.keyframes;
+    let before = keys.first().map(|first| Piece {
+        from: i64::MIN,
+        to: first.at.0,
+        value: Some(first.value),
+    });
+    let after = keys.last().map(|last| Piece {
+        from: last.at.0,
+        to: i64::MAX,
+        value: Some(last.value),
+    });
+    let between = keys.windows(2).map(|pair| {
+        let still =
+            pair[0].interpolation == KeyframeInterpolation::Hold || pair[0].value == pair[1].value;
+        Piece {
+            from: pair[0].at.0,
+            to: pair[1].at.0,
+            value: still.then_some(pair[0].value),
+        }
+    });
+    before.into_iter().chain(between).chain(after)
+}
+
+/// Every curve that a copied layer keeps, on or off.
+fn curves(clip: &Clip) -> impl Iterator<Item = &AutomationCurve> {
+    let words = match &clip.content {
+        ClipContent::Title(title) => title.words_revealed_curve.as_deref(),
+        _ => None,
+    };
+    clip.effects
+        .iter()
+        .flat_map(|effect| effect.keyframes.values().chain(&effect.enabled_curve))
+        .chain(&clip.enabled_curve)
+        .chain(words)
+}
+
+/// The same curves as [`curves`], to change.
+fn curves_mut(clip: &mut Clip) -> impl Iterator<Item = &mut AutomationCurve> {
+    let words = match &mut clip.content {
+        ClipContent::Title(title) => title.words_revealed_curve.as_deref_mut(),
+        _ => None,
+    };
+    clip.effects
+        .iter_mut()
+        .flat_map(|effect: &mut Effect| {
+            effect
+                .keyframes
+                .values_mut()
+                .chain(&mut effect.enabled_curve)
+        })
+        .chain(&mut clip.enabled_curve)
+        .chain(words)
+}

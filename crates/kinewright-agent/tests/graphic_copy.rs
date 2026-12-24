@@ -3,7 +3,7 @@
 //! Each copy is compared with the source shot edited in place by ordinary
 //! operations, which is what a correct copy has to look like.
 
-use std::sync::Arc;
+use std::{iter, ops::Range, sync::Arc};
 
 use kinewright_agent::graphic_copy::{Field, Plan, fields, plan};
 use kinewright_core::{
@@ -155,6 +155,83 @@ fn project() -> Document {
     document
 }
 
+/// The lower third of the interview edit on a small dark plate, with larger
+/// type to match. The bar leaves on plain keys, so nothing in the project
+/// marks them as an exit.
+fn interview() -> Document {
+    let mut document = Document {
+        resolution: (192, 128),
+        ..Document::default()
+    };
+    let slides = json!({
+        "id": 1, "name": "transform",
+        "parameters": {"scale_x_percent": 44, "scale_y_percent": 20, "y_percent": 22},
+        "keyframes": {"x_basis_points": {"keyframes": [
+            {"at": 0, "value": 7500, "interpolation": "linear"},
+            {"at": 7, "value": 2800, "interpolation": "linear"},
+            {"at": 62, "value": 2800, "interpolation": "linear"},
+            {"at": 69, "value": 7500, "interpolation": "linear"}
+        ]}}
+    });
+    let name = json!({
+        "text": "GUEST NAME", "font_size_token": 2, "color_token": 0,
+        "position": "lower_third", "alignment": "right", "background_scrim": false,
+        "fade_in_frames": 8, "fade_out_frames": 12,
+        "words_revealed_curve": {"keyframes": [
+            {"at": 0, "value": 0, "interpolation": "hold"},
+            {"at": 6, "value": 1, "interpolation": "linear"},
+            {"at": 14, "value": 2, "interpolation": "linear"}
+        ]}
+    });
+    let operations = [
+        video_track(1),
+        video_track(2),
+        Operation::AddSolidClip {
+            track: TrackId(1),
+            timeline_start: TimeCode::ZERO,
+            duration: TimeCode(240),
+            color: SolidColor {
+                r: 24,
+                g: 24,
+                b: 24,
+            },
+        },
+        Operation::AddComposite {
+            composite: SHOT,
+            name: "Lower third".into(),
+        },
+        video_track(3).inside(SHOT),
+        video_track(4).inside(SHOT),
+        Operation::AddSolidClip {
+            track: TrackId(3),
+            timeline_start: TimeCode::ZERO,
+            duration: TimeCode(70),
+            color: GREEN,
+        }
+        .inside(SHOT),
+        Operation::AddTitle {
+            track: TrackId(4),
+            at: TimeCode::ZERO,
+            duration: TimeCode(70),
+            title: serde_json::from_value(name).unwrap(),
+        }
+        .inside(SHOT),
+        Operation::AddEffect {
+            clip: BAR,
+            effect: serde_json::from_value(slides).unwrap(),
+        }
+        .inside(SHOT),
+        Operation::AddCompositeClip {
+            track: TrackId(2),
+            composite: SHOT,
+            at: TimeCode::ZERO,
+            source: TimeCode::ZERO..TimeCode(70),
+        },
+    ];
+    apply_batch(&mut document, &operations).unwrap();
+    document
+}
+
 /// New words and a new bar colour, by the source shot's own clip ids.
 fn look(text: &str, color: SolidColor) -> Vec<Field> {
     vec![
@@ -209,7 +286,7 @@ fn place(
     at: i64,
     changes: &[Field],
 ) -> (Plan, Arc<Document>) {
-    let mut plan = plan(document, SHOT, name, TimeCode(at), None, changes).unwrap();
+    let mut plan = plan(document, SHOT, name, TimeCode(at), None, changes, None).unwrap();
     assert_eq!(plan.duration, TimeCode(LENGTH));
     assert_eq!((plan.track, plan.creates_track), (TrackId(2), false));
     let operations = std::mem::take(&mut plan.operations);
@@ -219,9 +296,9 @@ fn place(
 
 fn frame(media: &dyn Analysis, document: &Arc<Document>, at: i64) -> Vec<u8> {
     let image = media
-        .thumbnail_for_document(Arc::clone(document), TimeCode(at), 320)
+        .thumbnail_for_document(Arc::clone(document), TimeCode(at), document.resolution.0)
         .unwrap();
-    assert_eq!((image.width, image.height), (320, 180));
+    assert_eq!((image.width, image.height), document.resolution);
     image.pixels
 }
 
@@ -325,6 +402,77 @@ fn copies_of_a_lower_third_play_their_own_words_colour_and_animation() {
 }
 
 #[test]
+fn shorter_and_longer_copies_of_a_lower_third_enter_and_leave_at_the_same_speed() {
+    let media = FfmpegMediaEngine::legacy_fixture().unwrap();
+    let before = Arc::new(interview());
+    let core = Core::for_test(Arc::clone(&before)).unwrap();
+    // A word more than the source, so the reveal is refitted as well.
+    let changes = look("MIA LEE HILL", RED);
+
+    // Where each copy starts, its length, and how long it has to hold still
+    // between 14 frames of entrance and 12 of exit.
+    let copies = [(75, 50, 24), (130, 100, 74)];
+    let mut after = Arc::clone(&before);
+    for (start, length, _) in copies {
+        let (name, at) = (format!("{length} frames"), TimeCode(start));
+        let duration = Some(TimeCode(length));
+        let plan = plan(&after, SHOT, &name, at, None, &changes, duration).unwrap();
+        assert_eq!(plan.duration, TimeCode(length));
+        after = request(&core, Command::DoBatch(plan.operations));
+    }
+
+    // The reference is the source at its own 70 frames, edited in place.
+    let mut edited = Document::clone(&before);
+    apply_batch(&mut edited, &edits(SHOT, changes)).unwrap();
+    let edited = Arc::new(edited);
+    let pictures = |frames: Range<i64>| -> Vec<Vec<u8>> {
+        frames.map(|at| frame(&media, &edited, at)).collect()
+    };
+    let (entrance, exit) = (pictures(0..15), pictures(58..70));
+    let still = &entrance[14];
+
+    let empty = frame(&media, &before, 72);
+    for (start, length, held) in copies {
+        let expected = entrance[..14]
+            .iter()
+            .chain(iter::repeat_n(still, held))
+            .chain(&exit);
+        for (local, picture) in (0..).zip(expected) {
+            assert!(
+                frame(&media, &after, start + local) == *picture,
+                "the {length}-frame copy is wrong {local} frames in"
+            );
+        }
+        for outside in [start - 1, start + length] {
+            assert!(frame(&media, &after, outside) == empty, "frame {outside}");
+        }
+    }
+    let mut rest = Document::clone(&after);
+    rest.composites.retain(|shot| shot.id == SHOT);
+    rest.tracks[1].clips.truncate(1);
+    assert_eq!(rest, *before, "only the copies are new");
+
+    // Timing that is one frame out shows only if neighbouring frames differ.
+    // The bar arrives at 7 and the second word at 8. The name fades on its own
+    // from 58, and the bar joins it from 62.
+    assert!(exit[0] == *still, "the source moves between 14 and 58");
+    for moving in [&entrance[..9], &exit[..]] {
+        assert!(moving.windows(2).all(|pair| pair[0] != pair[1]));
+    }
+    // An exit that is missing or early shows only if the bar and the name are
+    // both there while the shot is still, and both go.
+    let seen = |picture: &[u8]| bar_and_words(picture, 0);
+    let (bar, words) = seen(still);
+    assert!(bar > 1000 && words > 20, "bar {bar}, words {words}");
+    for (sliding, no_words) in [seen(&entrance[2]), seen(&exit[9])] {
+        assert!(sliding > 0 && 2 * sliding < bar && no_words == 0);
+    }
+    assert_eq!(seen(&exit[11]), (0, 0));
+    let (unnamed, first_word) = (seen(&entrance[5]).1, seen(&entrance[7]).1);
+    assert!(unnamed == 0 && first_word > 0 && first_word < words);
+}
+
+#[test]
 fn copies_of_a_lower_third_survive_saving_and_h264_export() {
     let media = FfmpegMediaEngine::legacy_fixture().unwrap();
     let directory = TempDirectory::new("graphic-copy");
@@ -358,6 +506,7 @@ fn copies_of_a_lower_third_survive_saving_and_h264_export() {
     let exported = media.probe(&output).unwrap();
     assert_eq!(exported.duration, loaded.duration);
     let exported = Arc::new(single_clip_document(exported));
+    assert_eq!(exported.resolution, loaded.resolution);
 
     // Encoding shifts every value a little, so each exported frame has to be
     // closest to its own preview: right words, right colour, right moment.

@@ -8,6 +8,10 @@ use kinewright_core::{
     TimeCode, TitleParameterKind, Track, TrackId, TrackKind, title_parameter_descriptor,
 };
 
+mod timing;
+
+pub use timing::{Hold, HoldError, hold, hold_with_fields};
+
 /// The most tracks, layers, effects and markers one shot can have together.
 /// Core checks the whole project after each step, so this bounds the wait.
 const MAX_PARTS: usize = 128;
@@ -47,6 +51,7 @@ pub struct Plan {
     /// The main timeline track that clip is on.
     pub track: TrackId,
     pub creates_track: bool,
+    /// The length of the new shot and of the clip that shows it.
     pub duration: TimeCode,
 }
 
@@ -102,12 +107,17 @@ fn layer_field(clip: &Clip) -> Option<Field> {
 /// other layer stays as it is. A layer the author kept fixed cannot be changed,
 /// and the copy offers the same fields as `source`. With no `track`, the copy
 /// goes on the topmost video track, or on a new one above it when that track is
-/// not free.
+/// not free for the whole length.
+///
+/// With no `duration`, or the length `source` already has, the copy keeps every
+/// frame. Any other length adds or removes frames at the end of the still part
+/// that [`hold_with_fields`] finds with the new words, and all movement keeps
+/// its speed.
 ///
 /// # Errors
 ///
-/// Returns why the shot cannot be copied, or which name, change or position
-/// was refused.
+/// Returns why the shot cannot be copied, or which name, change, position or
+/// length was refused.
 pub fn plan(
     document: &Document,
     source: CompositeId,
@@ -115,10 +125,16 @@ pub fn plan(
     at: TimeCode,
     track: Option<TrackId>,
     changes: &[Field],
+    duration: Option<TimeCode>,
 ) -> Result<Plan, String> {
     let shot = template(document, source)?;
     let name = new_name(document, name)?;
     let changes = changes_by_layer(shot, changes)?;
+    let retimed = duration
+        .filter(|duration| *duration != shot.duration)
+        .map(|duration| timing::retimed(shot, duration, &changes))
+        .transpose()?;
+    let shot = retimed.as_ref().unwrap_or(shot);
     let existing = destination(document, track, at, shot.duration)?;
 
     let composite = document

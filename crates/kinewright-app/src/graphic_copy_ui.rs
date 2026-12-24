@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use eframe::egui;
-use kinewright_agent::graphic_copy::{self, Field, Plan};
+use kinewright_agent::graphic_copy::{self, Field, Hold, HoldError, Plan};
 use kinewright_core::{
     COMPOSITE_NAME_MAX_BYTES, ClipContent, ClipId, Command, CompositeId, CompositeShot, Document,
     Event, IncidentSubject, MAIN_TIMELINE, Operation, TemplateFields, TimeCode, TimelineRevision,
@@ -37,6 +37,10 @@ pub(crate) struct GraphicCopyDialog {
     session: u64,
     template: CompositeShot,
     name: String,
+    /// The length as typed, in frames. The planner decides whether it fits.
+    length: String,
+    /// The part of the shot that can change length, or why none can.
+    hold: Result<Hold, HoldError>,
     fields: Result<Vec<Field>, String>,
     planned: Option<Planned>,
     sent: Option<Sent>,
@@ -72,7 +76,8 @@ impl KinewrightApp {
                 egui::Button::new("Use as template…").small(),
             )
             .on_hover_text(
-                "Place a separate copy with its own words and colours. This shot does not change",
+                "Place a separate copy with its own words, colours and length. This shot does not \
+                 change",
             );
         if let Some(reason) = blocked {
             button = button.on_disabled_hover_text(reason);
@@ -103,6 +108,8 @@ impl KinewrightApp {
         self.graphic_copy_dialog = Some(GraphicCopyDialog {
             session: session.id,
             name: copy_name(document, &template.name),
+            length: template.duration.to_string(),
+            hold: graphic_copy::hold(template).map_err(HoldError::FixedLength),
             fields: graphic_copy::fields(document, shot),
             template: template.clone(),
             planned: None,
@@ -206,7 +213,7 @@ impl KinewrightApp {
 }
 
 impl GraphicCopyDialog {
-    /// A fixed copy has only a name to keep when the author opens up fields.
+    /// A fixed copy keeps its name and length when the author opens up fields.
     pub(crate) fn refresh_fixed_copy(
         &mut self,
         session: u64,
@@ -261,7 +268,21 @@ impl GraphicCopyDialog {
                 self.template.name
             ));
         }
-        graphic_copy::plan(document, self.template.id, &self.name, at, None, fields)
+        let duration = self.length.trim().parse().map(TimeCode).map_err(|_| {
+            format!(
+                "Can’t use that length. Type a whole number of frames or choose {}.",
+                reset_label(self.template.duration)
+            )
+        })?;
+        graphic_copy::plan(
+            document,
+            self.template.id,
+            &self.name,
+            at,
+            None,
+            fields,
+            Some(duration),
+        )
     }
 
     fn show(
@@ -283,6 +304,8 @@ impl GraphicCopyDialog {
                     .inner;
                 if changed {
                     self.planned = None;
+                    // The length controls precede the fields that can change the hold.
+                    ui.ctx().request_repaint();
                 }
             });
         ui.separator();
@@ -297,8 +320,9 @@ impl GraphicCopyDialog {
                 Ok(plan) => {
                     ui.label(format!("Main timeline: {}", moment(at, document)));
                     ui.label(format!(
-                        "Length: {} · Track: {}",
+                        "Length {} · {} · {}",
                         format_timecode(plan.duration, document.fps),
+                        frame_count(plan.duration),
                         track_name(plan, document)
                     ));
                     true
@@ -351,14 +375,32 @@ impl GraphicCopyDialog {
             .labelled_by(name_label.id);
         record_strip_rect("graphic_copy_name", name.rect);
         let mut changed = name.changed();
+        ui.add_space(space::TWO);
+        // Editing the words can remove the pause. Keep Reset available
+        // until the draft is back at the original length.
+        if let Err(HoldError::FixedLength(reason)) = &self.hold
+            && self.length == self.template.duration.to_string()
+        {
+            ui.label(format!(
+                "Fixed length of {}",
+                frame_count(self.template.duration)
+            ));
+            ui.label(reason);
+        } else {
+            changed |= length_field(ui, &mut self.length, self.template.duration);
+            if let Ok(hold) = self.hold {
+                ui.label(hold_note(hold));
+            }
+        }
         if fields.is_empty() {
             ui.add_space(space::TWO);
             ui.label(
-                "Every layer in this shot is fixed, so the copy will look the same. To let words \
-                 or colours change, choose Template fields… on the shot.",
+                "Every layer in this shot is fixed, so the copy keeps the same words and colours. \
+                 To let them change, choose Template fields… on the shot.",
             );
         }
-        for field in fields {
+        let mut text_changed = false;
+        for field in &mut *fields {
             ui.add_space(space::TWO);
             let (Field::Text { clip, .. } | Field::Color { clip, .. }) = field;
             let label = field_label(&self.template, *clip);
@@ -375,13 +417,65 @@ impl GraphicCopyDialog {
                         )
                         .labelled_by(label.id);
                     record_keyed_rect("graphic_copy_text", clip.0, text.rect);
+                    text_changed |= text.changed();
                     text.changed()
                 }
                 Field::Color { clip, value } => color_field(ui, *clip, value, label.id),
             };
         }
+        if text_changed {
+            self.hold = graphic_copy::hold_with_fields(&self.template, fields);
+        }
         changed
     }
+}
+
+fn length_field(ui: &mut egui::Ui, length: &mut String, original: TimeCode) -> bool {
+    ui.horizontal_wrapped(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        let label = ui.label("Length in frames");
+        let field = ui
+            .add(
+                egui::TextEdit::singleline(length)
+                    .id_salt("graphic-copy-length")
+                    .desired_width(64.0),
+            )
+            .labelled_by(label.id);
+        record_strip_rect("graphic_copy_length", field.rect);
+        let reset = ui.add_enabled(
+            *length != original.to_string(),
+            egui::Button::new(reset_label(original)),
+        );
+        record_strip_rect("graphic_copy_length_reset", reset.rect);
+        if reset.clicked() {
+            *length = original.to_string();
+        }
+        field.changed() || reset.clicked()
+    })
+    .inner
+}
+
+fn reset_label(original: TimeCode) -> String {
+    format!("Reset to {original}")
+}
+
+/// Which frames of the original stretch, and how short they let a copy be.
+fn hold_note(hold: Hold) -> String {
+    let last = hold.end.0 - 1;
+    let frames = if hold.start.0 == last {
+        format!("frame {last}")
+    } else {
+        format!("frames {}–{last}", hold.start)
+    };
+    format!(
+        "The shot holds still on {frames}. Use at least {}.",
+        frame_count(hold.minimum_duration)
+    )
+}
+
+fn frame_count(frames: TimeCode) -> String {
+    let unit = if frames.0 == 1 { "frame" } else { "frames" };
+    format!("{frames} {unit}")
 }
 
 fn color_field(
@@ -484,7 +578,7 @@ fn track_name(plan: &Plan, document: &Document) -> String {
         .find(|(_, track)| track.id == plan.track)
         .map_or_else(
             || format!("track {}", plan.track),
-            |(index, track)| lane_caption(track, index).0,
+            |(index, track)| format!("Track {}", lane_caption(track, index).0),
         )
 }
 

@@ -18,7 +18,9 @@ pub(super) struct Request {
     name: String,
     /// First frame on the main timeline.
     at: TimeCode,
-    /// Optional destination video track. It must be free for the whole shot.
+    /// Copy length in frames. Omit to keep the original length.
+    duration: Option<TimeCode>,
+    /// Optional destination video track. It must be free for the whole copy.
     track_id: Option<TrackId>,
     #[serde(default)]
     fields: Vec<Field>,
@@ -37,6 +39,7 @@ impl KinewrightMcp {
             request.at,
             request.track_id,
             &request.fields,
+            request.duration,
         ) {
             Ok(plan) => plan,
             Err(error) => return Ok(error_text(error)),
@@ -45,13 +48,34 @@ impl KinewrightMcp {
             Ok(plan) => plan,
             Err(error) => return Ok(error_text(error)),
         };
+        let shot = document
+            .composite(request.composite)
+            .expect("planned source shot");
+        let hold = graphic_copy::hold_with_fields(shot, &request.fields);
+        let timing = hold.as_ref().map_or_else(
+            ToString::to_string,
+            |h| {
+                format!(
+                    "With these words, the shot holds still from frame {} up to frame {} (exclusive) on its original timeline. Minimum length in frames is {}.",
+                    h.start, h.end, h.minimum_duration
+                )
+            },
+        );
         Ok(success_structured(
             format!(
-                "Prepared a copy of shot {} as shot {} on track {} at frame {}. Review plan {} before committing.",
-                request.composite, plan.composite, plan.track, request.at, prepared.id
+                "Prepared a {}-frame copy of shot {} as shot {} on track {} at frame {}. {timing} Review plan {} before committing.",
+                plan.duration,
+                request.composite,
+                plan.composite,
+                plan.track,
+                request.at,
+                prepared.id
             ),
             json!({
                 "timeline_revision":revision, "source_composite":request.composite,
+                "source_hold":hold.ok().map(|h| json!({
+                    "start":h.start, "end_exclusive":h.end, "minimum_duration":h.minimum_duration
+                })),
                 "placement":{"composite":plan.composite,"clip":plan.clip,"at":request.at,
                     "duration":plan.duration,"track_id":plan.track,"creates_track":plan.creates_track},
                 "prepared_edit_plan":{"plan_id":prepared.id,"expected_revision":revision,"preview":prepared.preview}

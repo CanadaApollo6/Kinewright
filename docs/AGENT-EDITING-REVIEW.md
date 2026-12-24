@@ -401,7 +401,26 @@ Group the name, role and colour bar into a [composite shot](MO3-COMPOSITE-SHOTS.
 Keep that shot for the first guest. To add the next guest, move the playhead
 on the main timeline and choose **Use as template…** on the shot's card in
 the media bin. Name the copy, change the titles and solid colours, and
-check the start, length and track. Choose **Place copy**.
+check the start and track.
+
+To give the next guest more or less screen time, set **Length in frames**.
+The copy keeps the timing of the entrance and exit. Only the still part
+changes length. For example, at 30 fps you can shorten a ten-second results
+card to eight seconds by entering 240.
+
+Kinewright finds the longest pause when all the titles have revealed
+their words. Changing a name can change that pause. The dialog shows
+its frame range in the original shot and the shortest copy you can make.
+Markers inside the pause and keys that scale on later trims can limit
+how much you can cut. Markers after the pause move with the exit.
+
+If the graphic moves throughout or the titles take turns, including
+when a title is split in two, keep the original length. A graphic with
+no exit can lose its last pause if the entrance finishes on the last
+frame. To make a longer version, copy the original again.
+
+Choose **Place copy** and check that the text stays readable. An effect
+can hide a title even after its last word appears.
 
 Double-click the new clip to edit its layers. Each copy has its own text,
 colours, effects and keyframes. One Undo removes the placement and the
@@ -411,8 +430,8 @@ original changes, choose **Add to timeline** instead.
 The shot must match the project's frame size and rate. Use at least one
 title, with optional solids and adjustment layers. Leave footage, audio,
 nested shots and linked motion outside the template. The limit is 128
-tracks, layers, effects and markers combined. Copies keep the visible
-length of each trimmed layer and start its source range at zero. Empty
+tracks, layers, effects and markers combined. At the original length, copies
+keep each trimmed layer's visible span. Source ranges start at zero. Empty
 audio tracks, mix settings and unused motion paths stay with the original.
 
 #### Choose what changes for each guest
@@ -420,15 +439,16 @@ audio tracks, mix settings and unused motion paths stay with the original.
 On the shot's card, choose **Template fields…**. Check the name and role
 titles, label them **Speaker** and **Role**, and uncheck the colour bar
 to keep the same colour for each guest. Choose **Save**. The next time
-you choose **Use as template…**, only those two text boxes appear.
+you choose **Use as template…**, the two titles are editable and the bar
+keeps its colour.
 Each new shot gets its own copy of the field list.
 
 You can still edit any layer by opening the shot. Deleting a layer removes
 its field. Splitting one leaves the field on the first piece. If you
 overwrite the start of a layer, the remaining piece loses its field.
 
-Clear all the checkboxes to offer an unchanged copy. To offer every title
-and solid again, choose **Reset** and then **Save**.
+Clear all the checkboxes to fix the words and colours. To offer every
+title and solid again, choose **Reset** and then **Save**.
 
 Older versions of Kinewright cannot open projects with custom field lists.
 Keep an earlier copy if someone on the team uses an older build.
@@ -438,7 +458,7 @@ Keep an earlier copy if someone on the team uses an older build.
 Find the shot in `get_timeline_state`, then read its layer IDs with
 `get_composite_shot`. Call `plan_graphic_copy` through `invoke_capability`.
 For example, if shot 1 has a title on clip 2 and a solid on clip 1, these
-arguments prepare a new guest at frame 150.
+arguments prepare a 100-frame copy for a new guest at frame 150.
 
 ```json
 {
@@ -446,6 +466,7 @@ arguments prepare a new guest at frame 150.
   "composite": 1,
   "name": "Guest two",
   "at": 150,
+  "duration": 100,
   "fields": [
     {"clip": 2, "text": "Robin Wu"},
     {"clip": 1, "color": {"r": 12, "g": 23, "b": 34}}
@@ -453,12 +474,18 @@ arguments prepare a new guest at frame 150.
 }
 ```
 
-Omit any field to keep its original value. The full shot goes on the
-top video track if it fits, or on a new track above it. Supply `track_id`
-to require a particular free video track. Review the returned placement
-and `prepared_edit_plan`, then pass its `plan_id` and `expected_revision`
-to `commit_edit_plan`. After committing, use the new shot ID in
-`placement.composite` to inspect the copy.
+Omit any field to keep its original value. Without `duration`, the copy
+keeps the original length. To change it, pass the total frame count as
+`duration`. The returned `source_hold` uses the new words and the original
+frame numbers from `start` up to, but excluding, `end_exclusive`.
+Its `minimum_duration` is the shortest copy in frames. A null
+`source_hold` means only the original length is available.
+
+The copy goes on the top video track if it fits, or on a new track above
+it. Supply `track_id` to require a particular free video track. Review the
+returned placement and `prepared_edit_plan`, then pass its `plan_id` and
+`expected_revision` to `commit_edit_plan`. After committing, use the new
+shot ID in `placement.composite` to inspect the copy.
 
 `get_composite_shot` reports `template_fields=all` or the number of
 editable fields followed by their layer IDs, kinds and names. For a

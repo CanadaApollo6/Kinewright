@@ -1,4 +1,4 @@
-use kinewright_core::{ClipContent, ParamValue, SolidColor};
+use kinewright_core::{ClipContent, ParamValue, SolidColor, TimeCode};
 
 use super::*;
 use crate::graphic_copy_ui::tests::{
@@ -237,6 +237,7 @@ fn resetting_fixed_layers_keeps_the_open_copy_name_and_offers_the_fields() {
     choose(&mut bench, &[]);
     bench.press("shot_template:1", CARDS);
     bench.write_in("graphic_copy_name", "Guest intro", COPY);
+    bench.write_in("graphic_copy_length", "45", COPY);
     assert!(bench.rect("graphic_copy_text:11").is_none());
     bench.press("shot_template_fields:1", CARDS);
     bench.press("template_fields_reset", FIELDS);
@@ -248,6 +249,7 @@ fn resetting_fixed_layers_keeps_the_open_copy_name_and_offers_the_fields() {
     let document = bench.document();
     let copy = &document.composites[3];
     assert_eq!(copy.name, "Guest intro");
+    assert_eq!(copy.duration, TimeCode(45));
     assert_eq!(contents(copy)[1], title("Sam Lee"));
 }
 

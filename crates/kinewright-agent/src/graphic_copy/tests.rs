@@ -8,6 +8,8 @@ use kinewright_project::operation_actor::Core;
 
 use super::*;
 
+mod timing;
+
 const CARD: CompositeId = CompositeId(1);
 const BAR: ClipId = ClipId(1);
 const PERSON: ClipId = ClipId(2);
@@ -193,7 +195,7 @@ fn title_text(clip: ClipId, value: &str) -> Field {
 }
 
 fn copy(document: &Document, name: &str, changes: &[Field]) -> Result<Plan, String> {
-    plan(document, CARD, name, TimeCode(100), None, changes)
+    plan(document, CARD, name, TimeCode(100), None, changes, None)
 }
 
 /// Edit the stored template and check that every entry point refuses it.
@@ -370,7 +372,7 @@ fn copies_and_their_copies_keep_the_chosen_fields() {
             panic!("the job is a title");
         };
         let change = title_text(role, job);
-        let plan = plan(&document, source, name, TimeCode(at), None, &[change]).unwrap();
+        let plan = plan(&document, source, name, TimeCode(at), None, &[change], None).unwrap();
         assert_eq!(field_edits(&plan), 1);
         let after = applied(&document, &plan);
         after.validate().unwrap();
@@ -405,10 +407,11 @@ fn a_template_with_no_fields_allows_only_identical_copies() {
     for (name, at) in [("First", 100), ("Second", 200)] {
         assert!(fields(&document, source).unwrap().is_empty());
         for change in all_fields(&document, source).unwrap() {
-            let refused = plan(&document, source, name, TimeCode(at), None, &[change]).unwrap_err();
+            let refused =
+                plan(&document, source, name, TimeCode(at), None, &[change], None).unwrap_err();
             assert!(refused.contains("is fixed"), "{refused}");
         }
-        let plan = plan(&document, source, name, TimeCode(at), None, &[]).unwrap();
+        let plan = plan(&document, source, name, TimeCode(at), None, &[], None).unwrap();
         document = applied(&document, &plan);
         assert_eq!(look(&document, plan.composite), look(&document, CARD));
         source = plan.composite;
@@ -424,7 +427,7 @@ fn copies_are_edited_separately() {
     let mut document = project();
     let first = copy(&document, "First", &[title_text(ROLE, "One")]).unwrap();
     document = applied(&document, &first);
-    let second = plan(&document, CARD, "Second", TimeCode(160), None, &[]).unwrap();
+    let second = plan(&document, CARD, "Second", TimeCode(160), None, &[], None).unwrap();
     document = applied(&document, &second);
     assert_eq!(first.track, second.track);
     let before = document.clone();
@@ -455,6 +458,7 @@ fn copies_are_edited_separately() {
         TimeCode(300),
         None,
         &[],
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -510,6 +514,7 @@ fn the_copy_uses_the_top_track_when_it_is_free_or_goes_above_it() {
             TimeCode(frame),
             track.map(TrackId),
             &[],
+            None,
         )
     };
 
