@@ -38,7 +38,7 @@ def log(binary, names):
 
 
 class Sharding(unittest.TestCase):
-    def test_project_slow_cases_are_isolated_but_fast_keeps_one_batch(self):
+    def test_project_slow_cases_have_own_processes_but_fast_keeps_one_batch(self):
         entries = [entry for entry in st.read_manifest() if entry[0] == "kinewright_project"]
         self.assertEqual(len(entries), 16)
         names = [entry[1] for entry in entries]
@@ -58,7 +58,11 @@ class Sharding(unittest.TestCase):
         slow_units = [unit for shard in slow["shards"] for unit in shard]
         self.assertEqual(len(slow_units), len(names), "PROJECT_SLOW_TESTS_HAVE_SEPARATE_PROCESSES")
         self.assertEqual(sorted(unit["tests"][0] for unit in slow_units), sorted(names))
-        self.assertTrue(all(unit["isolated"] and not unit["full"] for unit in slow_units))
+        self.assertFalse(any(unit["full"] for unit in slow_units))
+        for unit in slow_units:
+            self.assertEqual(unit["isolated"], not unit["tests"][0].startswith(cs.FOUR_THREAD_PREFIX),
+                             "FOUR_THREAD_TESTS_RUN_ALONE")
+        self.assertTrue(any(not unit["isolated"] for unit in slow_units), "FOUR_THREAD_PREFIX_MATCHES_TESTS")
         self.assertTrue(all(len(unit["tests"]) == 1 and unit["timeout_seconds"] == 600 for unit in slow_units))
         self.assertGreater(sum(bool(shard) for shard in slow["shards"]), 1)
 
@@ -77,7 +81,7 @@ class Sharding(unittest.TestCase):
                 project = [(i, unit) for i, shard in enumerate(data["shards"]) for unit in shard
                            if data["suites"][unit["suite"]]["label"] == "kinewright_project"]
                 self.assertEqual(len(project), 16)
-                self.assertTrue(all(len(unit["tests"]) == 1 and unit["isolated"] for _, unit in project))
+                self.assertTrue(all(len(unit["tests"]) == 1 and not unit["full"] for _, unit in project))
                 self.assertGreater(len({index for index, _ in project}), 1, "PROJECT_CORPUS_USES_MULTIPLE_SHARDS")
                 self.assertTrue(all(0 < unit["estimate"] < 600 for _, unit in project))
                 self.assertTrue(all(unit["timeout_seconds"] == 600 for _, unit in project))
@@ -87,6 +91,14 @@ class Sharding(unittest.TestCase):
                        if data["suites"][unit["suite"]]["label"] == "kinewright_app"]
                 self.assertEqual(len(app), 1)
                 self.assertFalse(app[0]["isolated"], "APP_TEST_ORDER_STAYS_IN_ONE_PROCESS")
+
+    def test_display_estimates_include_the_measured_fixture_preparation(self):
+        name = cs.DISPLAY_PARITY_PREFIX + "talk_recut_matches_ten_frames_exactly"
+        measured = {"unit_seconds": {"linux": {"fast": {"kinewright_media": {name: 11}}}},
+                    "preparation_seconds": {"linux": {name: 200}}}
+        with mock.patch.object(st, "host_os", return_value="linux"), mock.patch.object(cs, "load", return_value=measured):
+            self.assertEqual(cs.weights("fast")[0]["kinewright_media", name], 211)
+            self.assertEqual(cs.weights("slow")[0].get(("kinewright_media", name)), None)
 
     def test_app_batch_finishes_before_slow_project_processes_on_its_runner(self):
         entries = [("kinewright_app", "app", "source", "any"),

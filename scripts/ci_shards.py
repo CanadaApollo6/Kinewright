@@ -4,7 +4,7 @@
 Nextest archives avoid compilation on test runners. Run libtest batches directly
 because mcp_server has crashed with per-test filtering and the app has order-sensitive
 fixtures. Media and agent library tests, plus slow Project tests, get separate
-processes, at most four per runner.
+processes, at most four per runner. A test that starts four threads runs alone.
 All result logs retain the existing slow_tests.py ignored-reason proof.
 """
 from __future__ import annotations
@@ -29,6 +29,8 @@ import ci_display_inputs
 
 DISPLAY_PARITY_PREFIX = "display::tests::i5_production_workload_"
 COMPILER_PROBE = "writer_host::hooks_tests::tests::s4b_c5_fix2_public_writes_cannot_spend_terminal_reserve"
+# Each of these tests starts four threads of its own, enough to fill a runner.
+FOUR_THREAD_PREFIX = "operation_history::stored::session_model::long_generated_sessions_"
 CONTROL_PREFIX = "writer_host::hooks_tests::tests::te14_fix1_"
 
 
@@ -74,6 +76,8 @@ def weights(tier="slow"):
         if match:
             b, p, *_ = line.split()
             result[b, p] = int(match.group(1 if st.host_os() == "linux" else 2))
+            if p.startswith(FOUR_THREAD_PREFIX):
+                result[b, p] /= 4  # The manifest timed four of these tests sharing one runner.
     try:
         measured = load(st.ROOT / "ci" / "test-timings.json")
     except (OSError, ValueError):
@@ -82,6 +86,10 @@ def weights(tier="slow"):
     for binary, tests in measured.get("unit_seconds", {}).get(os_name, {}).get(tier, {}).items():
         result.update({(binary, name): seconds for name, seconds in tests.items()
                        if isinstance(seconds, (int, float)) and math.isfinite(seconds) and seconds >= 0})
+    if tier == "fast":
+        # A display runner builds its fixture first unless main cached that exact source tree.
+        for name, seconds in measured.get("preparation_seconds", {}).get(os_name, {}).items():
+            result["kinewright_media", name] = result.get(("kinewright_media", name), 0) + seconds
     batches = measured.get("batch_seconds", {}).get(os_name, {}).get(tier, {})
     return result, {binary: seconds for binary, seconds in batches.items()
                     if isinstance(seconds, (int, float)) and math.isfinite(seconds) and seconds >= 0}
@@ -124,7 +132,8 @@ def plan(listing, tier, count):
                 continue
             control_batch = names == controls
             display_batch = names == display_names
-            isolated = split and not control_batch and not display_batch and not any(p.startswith(DISPLAY_PARITY_PREFIX) for p in names)
+            whole_runner = any(p.startswith((DISPLAY_PARITY_PREFIX, FOUR_THREAD_PREFIX)) for p in names)
+            isolated = split and not control_batch and not display_batch and not whole_runner
             cost = sum(estimates.get((suite["label"], p), 60 if p.startswith("pf1_s2c_witness::") else 2) for p in names if p not in suite["ignored"])
             if not split:
                 cost = {"kinewright_app": 342 if tier == "fast" else 28, "mcp_server": 182,
