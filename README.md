@@ -77,6 +77,8 @@ Kinewright is a **native desktop** video editor for Linux, written in Rust, not 
 
 There is no published release yet, so build from source (below). When releases are cut, each one publishes a native Linux x64 tarball on [Releases](https://github.com/CanadaApollo6/Kinewright/releases) — see [docs/RELEASING.md](docs/RELEASING.md). Manual editing works with no setup; the chat panel lights up automatically when it detects an agent CLI.
 
+Studio runs the `claude` or `codex` your `PATH` names. When that is a [mise](https://mise.jdx.dev) shim and mise keeps several versions, Studio uses the one mise has selected: `MISE_CLAUDE_VERSION` or `MISE_CODEX_VERSION` if set, otherwise your global version (`mise use -g claude@<version>`, mise 2026.10.8 or later). A project's own mise configuration is ignored. To choose an executable yourself, set `KINEWRIGHT_CLAUDE_EXECUTABLE` or `KINEWRIGHT_CODEX_EXECUTABLE` to its full path. Studio never guesses: with no selection it stops and says how to make one.
+
 **Build from source**
 
 See [docs/BUILDING.md](docs/BUILDING.md) for the full walkthrough.

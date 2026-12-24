@@ -279,17 +279,16 @@ in the background lane. Multicam belongs to the editorial work above.
 Additional interchange formats can wait for a project that needs them. The mapping is in the
 [product brief](PRODUCT-BRIEF-2026-10.md#programme-mapping).
 
-### Fixes for Riel's own machine
+### Studio on Linux
 
-These came out of the December 2026 review and can land alongside motion work. None has been sized
-yet:
+- When mise keeps several installations, Studio checks the Claude or Codex version
+  variable and then the global selection. [Explicit executable paths](../README.md#getting-started)
+  still take precedence.
+- The [speech model](TRANSCRIPTION.md) downloads only when the editor chooses
+  **Download**. A missing model leaves spoken notes and transcripts waiting.
 
-- **Studio's agents do not start when mise has several Claude or Codex versions.** Studio
-  refuses to guess between them, and Riel's machine has many of each. The workaround
-  is to set `KINEWRIGHT_CLAUDE_EXECUTABLE` and `KINEWRIGHT_CODEX_EXECUTABLE` to full paths.
-- **Studio cannot open a project that was saved from the ordinary editor.**
-- **The speech model (0.5 to 2.3 GB) downloads at startup without asking.**
-- **Studio refuses camera files with extra tracks,** which the ordinary editor now imports.
+The ordinary editor still handles projects created outside Studio and camera files
+with extra tracks such as timecode.
 
 ### Dropped on 2026-12-21
 
