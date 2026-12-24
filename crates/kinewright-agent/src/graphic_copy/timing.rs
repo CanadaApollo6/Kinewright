@@ -70,12 +70,12 @@ fn hold_for_changes(
 }
 
 /// The shot at a new length, with frames added or removed just before the end
-/// of its still part.
+/// of its still part. The start of the hold stays at the same frame.
 pub(super) fn retimed(
     shot: &CompositeShot,
     duration: TimeCode,
     changes: &BTreeMap<ClipId, &Field>,
-) -> Result<CompositeShot, String> {
+) -> Result<(CompositeShot, TimeCode), String> {
     let still = still_part(shot, changes)?;
     let (spare, limit) = spare_frames(shot, &still)?;
     let shortest = shot.duration.0 - spare;
@@ -117,7 +117,7 @@ pub(super) fn retimed(
             }
         }
     }
-    Ok(copy)
+    Ok((copy, TimeCode(still.start)))
 }
 
 /// Move the part of a layer at or after frame `end` of the shot by `change`
@@ -239,7 +239,7 @@ fn spare_frames<'a>(
 
 /// The longest run of frames where nothing changes and every title shows all
 /// its words.
-fn still_part(
+pub(super) fn still_part(
     shot: &CompositeShot,
     changes: &BTreeMap<ClipId, &Field>,
 ) -> Result<Range<i64>, String> {

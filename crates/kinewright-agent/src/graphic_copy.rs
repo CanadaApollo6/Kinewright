@@ -8,8 +8,10 @@ use kinewright_core::{
     TimeCode, TitleParameterKind, Track, TrackId, TrackKind, title_parameter_descriptor,
 };
 
+mod overlap;
 mod timing;
 
+pub use overlap::TextOverlap;
 pub use timing::{Hold, HoldError, hold, hold_with_fields};
 
 /// The most tracks, layers, effects and markers one shot can have together.
@@ -53,6 +55,12 @@ pub struct Plan {
     pub creates_track: bool,
     /// The length of the new shot and of the clip that shows it.
     pub duration: TimeCode,
+    /// Pairs of titles that the new words push into each other, in ID order.
+    /// None of them stops the copy from being placed.
+    ///
+    /// No pairs does not mean that the text is clear. This compares text areas
+    /// on the first still frame only, and leaves out what it cannot follow.
+    pub text_overlaps: Vec<TextOverlap>,
 }
 
 /// The values a copy of the shot can change: the fields its author chose, in
@@ -127,14 +135,17 @@ pub fn plan(
     changes: &[Field],
     duration: Option<TimeCode>,
 ) -> Result<Plan, String> {
-    let shot = template(document, source)?;
+    let source_shot = template(document, source)?;
     let name = new_name(document, name)?;
-    let changes = changes_by_layer(shot, changes)?;
+    let by_layer = changes_by_layer(source_shot, changes)?;
     let retimed = duration
-        .filter(|duration| *duration != shot.duration)
-        .map(|duration| timing::retimed(shot, duration, &changes))
+        .filter(|duration| *duration != source_shot.duration)
+        .map(|duration| timing::retimed(source_shot, duration, &by_layer))
         .transpose()?;
-    let shot = retimed.as_ref().unwrap_or(shot);
+    let (shot, still_start) = match &retimed {
+        Some((shot, start)) => (shot, Some(*start)),
+        None => (source_shot, None),
+    };
     let existing = destination(document, track, at, shot.duration)?;
 
     let composite = document
@@ -174,7 +185,7 @@ pub fn plan(
         for clip in clips {
             let copy = next_clip()?;
             copied.insert(clip.id, copy);
-            copy_layer(clip, copy, id, changes.get(&clip.id).copied(), &mut inside)?;
+            copy_layer(clip, copy, id, by_layer.get(&clip.id).copied(), &mut inside)?;
         }
         operations.extend(inside.into_iter().map(|step| step.inside(composite)));
     }
@@ -213,6 +224,7 @@ pub fn plan(
         track,
         creates_track: existing.is_none(),
         duration: shot.duration,
+        text_overlaps: overlap::text_overlaps(document, shot, &by_layer, still_start),
     })
 }
 

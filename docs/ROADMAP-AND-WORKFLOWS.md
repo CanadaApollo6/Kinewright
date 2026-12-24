@@ -31,12 +31,16 @@ speed and left 6.7 seconds to read the result. All 240 preview frames
 matched the earlier eight-second edit, which took 21 trims. Both edits
 produced identical H.264 files on the test machine.
 
-**Next** · Keep long names clear of the score. At 1280×720 the name
-Vandenberg-Castellanos left 72 pixels of space. Replacing it with
-Featherstonehaugh-Adeyemi put the score over the last letters.
-Help editors spot the overlap before placing a copy.
+At 1280×720, Vandenberg-Castellanos left 72 pixels before the score.
+Featherstonehaugh-Adeyemi ran into it. **Use as template** and
+`plan_graphic_copy` now flag the surname and score at frame 29 of that
+copy, while the editor can still change the name or place it in full.
+The warning compares text boxes on one still frame. It can miss a clash
+while the letters move.
 
-[Composite shots](#1-composite-shots-mo3) still need a real edit on Riel's desktop.
+**Next** · Use the [practice edit](#practice-edits) to check the lower
+third over a moving interview subject. [Composite shots](#1-composite-shots-mo3)
+still need a real edit on Riel's desktop.
 
 ## Development priorities
 

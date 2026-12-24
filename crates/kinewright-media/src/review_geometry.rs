@@ -60,6 +60,44 @@ pub fn review_overlay_geometry(
     bounds: TitlePixelBounds,
     raster: (u32, u32),
 ) -> Result<OverlayGeometry, MediaError> {
+    overlay_geometry(document, clip, at, bounds, raster, Extent::Review)
+}
+
+/// Project the title's text box onto the document's pixel grid. Adjacent
+/// boxes share an edge even when the compositor filters the pixels there.
+///
+/// # Errors
+/// Returns an error if the clip's project duration cannot be represented.
+pub fn project_text_box(
+    document: &Document,
+    clip: &Clip,
+    at: TimeCode,
+    bounds: TitlePixelBounds,
+) -> Result<OverlayGeometry, MediaError> {
+    overlay_geometry(
+        document,
+        clip,
+        at,
+        bounds,
+        document.resolution,
+        Extent::Layout,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Extent {
+    Review,
+    Layout,
+}
+
+fn overlay_geometry(
+    document: &Document,
+    clip: &Clip,
+    at: TimeCode,
+    bounds: TitlePixelBounds,
+    raster: (u32, u32),
+    extent: Extent,
+) -> Result<OverlayGeometry, MediaError> {
     let mut transition = transition_render_params(clip, at);
     if let ClipContent::Title(title) = &clip.content {
         transition.alpha *= title_alpha(document, clip, title, at)?;
@@ -74,6 +112,7 @@ pub fn review_overlay_geometry(
         bounds,
         raster,
         params_for_at(&clip.effects, transition, Some(local)),
+        extent,
     ))
 }
 
@@ -183,6 +222,7 @@ fn project(
     bounds: TitlePixelBounds,
     raster: (u32, u32),
     mut params: LayerParams,
+    extent: Extent,
 ) -> OverlayGeometry {
     if params.opacity <= 0.0 || params.scale_x == 0.0 || params.scale_y == 0.0 {
         return OverlayGeometry::Hidden;
@@ -229,6 +269,18 @@ fn project(
     }
     if left.max(0.0) >= right.min(width) || top.max(0.0) >= bottom.min(height) {
         return OverlayGeometry::Hidden;
+    }
+    if matches!(extent, Extent::Layout) {
+        // Use the same rounding for both sides. Output review also needs
+        // the neighbouring pixels touched by filtering, so it rounds out.
+        #[allow(clippy::cast_possible_truncation)]
+        let pixels = TitlePixelBounds {
+            left: left.round().max(0.0) as i32,
+            top: top.round().max(0.0) as i32,
+            right: right.round().min(width) as i32,
+            bottom: bottom.round().min(height) as i32,
+        };
+        return OverlayGeometry::Visible(pixels);
     }
     // The compositor rounds to f32 and samples with filtering on transformed
     // quads. Static identity bounds already include layout's pixel padding.
@@ -318,9 +370,12 @@ mod tests {
                                 params.coverage_edge = edge;
                                 let actual =
                                     rasterized_bounds(raster, &params).expect("visible test quad");
-                                let OverlayGeometry::Visible(expected) =
-                                    project(full, (raster.0.into(), raster.1.into()), params)
-                                else {
+                                let OverlayGeometry::Visible(expected) = project(
+                                    full,
+                                    (raster.0.into(), raster.1.into()),
+                                    params,
+                                    Extent::Review,
+                                ) else {
                                     panic!("a rasterized quad must have expected bounds");
                                 };
                                 assert!(

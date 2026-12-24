@@ -419,8 +419,14 @@ when a title is split in two, keep the original length. A graphic with
 no exit can lose its last pause if the entrance finishes on the last
 frame. To make a longer version, copy the original again.
 
-Choose **Place copy** and check that the text stays readable. An effect
-can hide a title even after its last word appears.
+If a longer name runs into a score, the dialog can warn you and identify
+both layers. Shorten the name or keep it as typed. Choose **Place copy**
+when you're ready, even if the warning is still there.
+
+The check compares text boxes on the first frame of the pause. It flags
+overlap that your edits introduce or increase. Letters can still have
+space between them inside overlapping boxes. Check the graphic in motion
+after placing it, especially if there's no pause or an effect hides a title.
 
 Double-click the new clip to edit its layers. Each copy has its own text,
 colours, effects and keyframes. One Undo removes the placement and the
@@ -480,6 +486,16 @@ keeps the original length. To change it, pass the total frame count as
 frame numbers from `start` up to, but excluding, `end_exclusive`.
 Its `minimum_duration` is the shortest copy in frames. A null
 `source_hold` means only the original length is available.
+
+When the plan includes `text_overlaps`, review the named layers before
+committing. Each pair gives the template layer IDs and labels. Add the
+pair's `at` frame to `placement.at` to check that moment on the main
+timeline. If more than four pairs overlap, the plan lists the first four
+and gives the full count in `text_overlaps_total`.
+
+Check the copy in motion even when `text_overlaps` is absent. The planner
+compares text boxes on one still frame and skips the check entirely when
+`source_hold` is null.
 
 The copy goes on the top video track if it fits, or on a new track above
 it. Supply `track_id` to require a particular free video track. Review the
