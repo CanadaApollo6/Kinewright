@@ -48,6 +48,20 @@ use crate::{
 
 mod motion_dialog;
 mod motion_library;
+mod studio_copy;
+
+/// Whether two project files keep their media in the same assets directory.
+/// The directory takes the file's stem, so `edit.json` shares `edit.kinewright`'s.
+fn shares_project_assets(first: &Path, second: &Path) -> bool {
+    let assets = |path: &Path| {
+        kinewright_project::canonical_project_identity(path)
+            .map(|path| path.with_extension("kinewright-assets"))
+    };
+    match (assets(first), assets(second)) {
+        (Ok(first), Ok(second)) => same_project_file(&first, &second),
+        _ => false,
+    }
+}
 
 fn inspect_project_document(
     path: &Path,
@@ -566,6 +580,7 @@ pub(crate) struct KinewrightApp {
     pub(crate) look_ab_hold: Option<crate::inspector_ui::MirroredAbHold>,
     /// Whether the held card reported itself during the previous frame.
     pub(crate) look_ab_hold_seen: bool,
+    studio_copy: Option<studio_copy::StudioCopyJob>,
     performance: Option<crate::performance::PerformanceProbe>,
 }
 
@@ -800,6 +815,7 @@ impl KinewrightApp {
             show_media_rail: false,
             pending_project_action: None,
             pending_export_close: None,
+            studio_copy: None,
             #[cfg(all(test, target_os = "linux"))]
             export_close_witness: None,
             discarded_close_revisions: BTreeMap::new(),
@@ -975,7 +991,7 @@ impl KinewrightApp {
         }
         let was_legacy = !self.focused().source_admission.is_studio();
         if was_legacy && self.focused().project_path.is_some() {
-            self.status = "Studio cannot attach this legacy project yet. Your edits remain here; local editing and Save are available.".into();
+            self.begin_studio_copy();
             return;
         }
         if was_legacy && let Err(error) = self.focused_mut().flush_incidents_if_changed() {
@@ -1002,20 +1018,11 @@ impl KinewrightApp {
                 )
                 .map_err(|e| e.to_string())?
             } else {
-                let owner = if let Some(path) = &session.project_path {
-                    kinewright_project::editing_session::Ja1EditingSession::activate(
-                        path,
-                        session.source_admission.clone(),
-                        &session.core,
-                        None,
-                    )
-                } else {
-                    kinewright_project::editing_session::Ja1EditingSession::new(
-                        &crate::recovery::directory().map_err(|error| error.to_string())?,
-                        &session.core,
-                        kinewright_project::storage_budget::StorageLimits::default(),
-                    )
-                }
+                let owner = kinewright_project::editing_session::Ja1EditingSession::new(
+                    &crate::recovery::directory().map_err(|error| error.to_string())?,
+                    &session.core,
+                    kinewright_project::storage_budget::StorageLimits::default(),
+                )
                 .map_err(|e| e.to_string())?;
                 crate::ja1_attachment::Ja1Attachment::new(owner).map_err(|e| e.to_string())?
             };
@@ -1092,12 +1099,12 @@ impl KinewrightApp {
         if let Ok(cwd) = std::env::current_dir() {
             root_paths.push(cwd);
         }
-        if let Some(parent) = self
-            .projects
-            .get(index)
-            .expect("activation session")
+        let session = &self.projects[index];
+        // A Studio copy may be saved beside its original, wherever that is.
+        if let Some(parent) = session
             .project_path
             .as_deref()
+            .or(session.studio_copy_of.as_deref())
             .and_then(Path::parent)
         {
             root_paths.push(parent.to_path_buf());
@@ -1116,7 +1123,7 @@ impl KinewrightApp {
             self.status = attachment.message.clone();
         }
     }
-    pub(crate) fn start_ja1(&mut self, action: crate::ja1_attachment::Action) {
+    pub(crate) fn start_ja1(&mut self, mut action: crate::ja1_attachment::Action) {
         if let crate::ja1_attachment::Action::OpenCapture(path) = &action {
             self.open_project(path);
             return;
@@ -1130,6 +1137,30 @@ impl KinewrightApp {
                 self.status = message;
             }
             return;
+        }
+        if let crate::ja1_attachment::Action::FirstSave(path)
+        | crate::ja1_attachment::Action::SaveAs(path)
+        | crate::ja1_attachment::Action::RescueTo(path) = &mut action
+        {
+            // As in an ordinary Save, and before anything compares the name.
+            if path.extension().is_none() {
+                path.set_extension("kinewright");
+            }
+            let refusal = self.studio_copy_save_refusal(path).or_else(|| {
+                let origin = self.focused().studio_copy_of.as_deref()?;
+                shares_project_assets(origin, path).then(|| {
+                    format!(
+                        "{} would share its media folder with {}, the original of this Studio copy. Choose another file name.",
+                        path.display(),
+                        origin.display()
+                    )
+                })
+            });
+            if let Some(refusal) = refusal {
+                self.focused_mut().ja1_job_notice = Some(refusal.clone());
+                self.status = refusal;
+                return;
+            }
         }
         if !action.keeps_identity() && self.refuse_unkept_voice(self.focused_project) {
             return;
@@ -1176,6 +1207,7 @@ impl KinewrightApp {
         reason = "one attachment job completion transition"
     )]
     fn poll_ja1(&mut self, ctx: &egui::Context) {
+        self.poll_studio_copy(ctx);
         let ready: Vec<_> = self
             .projects
             .iter()
@@ -1244,8 +1276,14 @@ impl KinewrightApp {
                         if let Some(asset) = attachment.imported_media.take() {
                             session.pending_timeline_adds.push(asset);
                         }
+                        let message = attachment.message.clone();
                         session.ja1 = Some(attachment);
                         session.install_ja1_view();
+                        // The next host status replaces the attachment's message.
+                        // A copy still without a file keeps the reason on screen.
+                        if session.studio_copy_note().is_some() {
+                            session.ja1_job_notice = Some(message);
+                        }
                     }
                     Err(_) => {
                         self.status = "Studio operation stopped unexpectedly. Its attachment and in-session retained data were dropped. This context is fenced; reopen the saved project to inspect what reached storage. Unsaved work may be lost.".into();
@@ -1340,8 +1378,44 @@ impl KinewrightApp {
         };
         let mut open = attachment.panel_open;
         let mut action = None;
+        let mut go_to = None;
+        let mut close = false;
         if attachment.read_only() {
+            let note = self.focused().studio_copy_note();
+            // The close and quit prompts are ordinary windows, which this modal
+            // would cover. The copy stays read-only while one is open.
+            if note.is_some()
+                && (self.pending_project_action.is_some() || self.pending_export_close.is_some())
+            {
+                return;
+            }
             egui::Modal::new(egui::Id::new("ja1-choice")).show(ctx, |ui| {
+                if let Some(note) = note {
+                    ui.label(note);
+                    if let Some(notice) = &self.focused().ja1_job_notice
+                        && *notice != attachment.message
+                    {
+                        ui.label(notice);
+                    }
+                    // The modal covers the tabs, so it offers the same way out.
+                    ui.horizontal_wrapped(|ui| {
+                        for (index, project) in self.projects.iter().enumerate() {
+                            if index != self.focused_project
+                                && ui
+                                    .button(format!("Go to {}", project.display_name()))
+                                    .clicked()
+                            {
+                                go_to = Some(index);
+                            }
+                        }
+                        close = ui
+                            .add_enabled(
+                                self.projects.len() > 1,
+                                egui::Button::new("Close this copy…"),
+                            )
+                            .clicked();
+                    });
+                }
                 action = attachment.show(ui);
             });
         } else if open {
@@ -1356,7 +1430,15 @@ impl KinewrightApp {
         if let Some(attachment) = &mut self.focused_mut().ja1 {
             attachment.panel_open = open;
         }
-        if let Some(action) = action {
+        if close {
+            self.request_close_project(self.focused_project);
+            ctx.request_repaint();
+        } else if let Some(index) = go_to {
+            if !self.refuse_unkept_voice(self.focused_project) {
+                self.focus_project(index);
+            }
+            ctx.request_repaint();
+        } else if let Some(action) = action {
             self.start_ja1(action);
         }
     }
@@ -2652,6 +2734,7 @@ impl KinewrightApp {
             .projects
             .iter()
             .any(|p| p.ja1_job.is_some() || p.ja1_activation.is_some())
+            || self.studio_copy.is_some()
         {
             self.resume_export_queues();
             self.status = "Wait for the current Studio operation before closing.".into();
@@ -4339,7 +4422,12 @@ impl KinewrightApp {
                 ui.close();
                 self.choose_project(ui.ctx());
             }
-            if ui.button("Studio recovery and rescue…").clicked() {
+            let studio_label = if self.focused().opens_as_studio_copy() {
+                "Open a copy in Studio"
+            } else {
+                "Studio recovery and rescue…"
+            };
+            if ui.button(studio_label).clicked() {
                 ui.close();
                 if let Some(ja1) = &mut self.focused_mut().ja1 {
                     ja1.panel_open = true;
@@ -7424,6 +7512,7 @@ pub(crate) mod in1_tests {
             show_media_rail: false,
             pending_project_action: None,
             pending_export_close: None,
+            studio_copy: None,
             #[cfg(all(test, target_os = "linux"))]
             export_close_witness: None,
             discarded_close_revisions: BTreeMap::new(),
@@ -12806,6 +12895,7 @@ mod in2b_tests {
             show_media_rail: false,
             pending_project_action: None,
             pending_export_close: None,
+            studio_copy: None,
             #[cfg(all(test, target_os = "linux"))]
             export_close_witness: None,
             discarded_close_revisions: BTreeMap::new(),
@@ -18800,13 +18890,25 @@ pub(crate) fn ja_s2h_legacy_activation_witness() {
         locked: false,
     }))
     .unwrap();
-    let expected = core.export_history().unwrap();
+    let expected = core.snapshot_identity().unwrap();
+    let edit = Arc::clone(&core.export_history().unwrap().history().document);
     in1_tests::in1_drain_core(&mut app, 0);
     assert!(app.focused().recovery.writer().is_some());
-    app.enable_ja1();
+    let sessions = temp.path("sessions");
+    std::fs::create_dir(&sessions).unwrap();
+    crate::recovery::with_ja_directory(sessions.clone(), || app.enable_ja1());
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while app.studio_copy.is_some() {
+        assert!(Instant::now() < deadline, "the Studio copy did not finish");
+        app.poll_ja1(&ctx);
+        std::thread::yield_now();
+    }
+    assert_eq!(app.projects.len(), 1, "a refused copy opens no tab");
+    assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 0);
     assert!(
         app.focused().ja1.is_none(),
-        "legacy activation must refuse before replacing its local writer"
+        "a copy never replaces the ordinary project's local writer"
     );
     assert!(
         app.focused().recovery.writer().is_some(),
@@ -18817,17 +18919,20 @@ pub(crate) fn ja_s2h_legacy_activation_witness() {
         core.attachment_state(),
         Ok(kinewright_core::AttachmentState::Live)
     );
-    assert_eq!(core.export_history().unwrap(), expected);
+    assert_eq!(core.snapshot_identity().unwrap(), expected);
     assert_eq!(std::fs::read(&path).unwrap(), original);
-    assert!(app.status.contains("legacy project"), "{}", app.status);
-    assert!(app.status.contains("Save are available"));
+    assert!(
+        app.status.contains("no recorded fingerprint"),
+        "{}",
+        app.status
+    );
+    assert!(app.status.contains("The original is unchanged"));
     assert!(app.save_project(false), "{}", app.status);
-    assert_eq!(core.export_history().unwrap(), expected);
-    let serialized =
-        kinewright_project::serialize_project_document(&expected.history().document).unwrap();
+    assert_eq!(core.snapshot_identity().unwrap(), expected);
+    let serialized = kinewright_project::serialize_project_document(&edit).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), serialized.as_bytes());
     let (reopened, _, _) = kinewright_project::load_document(&path).unwrap();
-    assert_eq!(reopened, *expected.history().document);
+    assert_eq!(reopened, *edit);
     in2b_tests::in2b_quiesce_engine(&engine);
     in1_tests::in2_cleanup(&mut app);
     app.focused_mut()
@@ -18857,3 +18962,7 @@ mod late_paint_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "app/checkpoint_recovery_tests.rs"]
 mod checkpoint_recovery_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "app/studio_copy_controls_tests.rs"]
+mod studio_copy_controls_tests;

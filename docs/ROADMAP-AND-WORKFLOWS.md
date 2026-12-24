@@ -284,11 +284,13 @@ Additional interchange formats can wait for a project that needs them. The mappi
 - When mise keeps several installations, Studio checks the Claude or Codex version
   variable and then the global selection. [Explicit executable paths](../README.md#getting-started)
   still take precedence.
+- **File → Open a copy in Studio** opens a separate tab with the current edit. Save it
+  under a new name. Projects with imported colour looks still need the ordinary editor.
 - The [speech model](TRANSCRIPTION.md) downloads only when the editor chooses
   **Download**. A missing model leaves spoken notes and transcripts waiting.
-
-The ordinary editor still handles projects created outside Studio and camera files
-with extra tracks such as timecode.
+- Studio and the ordinary editor use the same rules for [choosing streams](MS2-MEDIA-SANDBOX.md).
+  Extra tracks such as timecode can stay in camera files. Studio still limits stream
+  count and decoder memory.
 
 ### Dropped on 2026-12-21
 

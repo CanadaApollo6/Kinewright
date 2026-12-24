@@ -1332,6 +1332,17 @@ release choices retain the rules above. Source-bound C6 evidence and its exact g
 are recorded in `docs/reports/ja1-s2/c6.md` and `c6-gate.sh`; native Windows/hosted slow
 and physical storage lanes require their separately recorded results.
 
+Activating a saved ordinary project never converts it in place. The app checks that there
+is room for another history and a save snapshot. It refuses imported looks until export
+and recovery can read them from Studio storage. `OrdinaryCopy::prepare` runs off the UI
+thread and seals the live document's media, built-in looks and title font in a new
+temporary session store. Every media entry must match the recorded fingerprint and
+interpretation. One mismatch refuses the whole copy and removes the store. The app then
+opens a second, unsaved session on a new Core with an empty Undo history. The original
+session keeps its writer, journal, sidecar and Undo history, and its assets directory is
+only read. The copy's first Save uses the ordinary unsaved bootstrap, and the App refuses
+the original's path as that destination.
+
 ### C9 accepted manual history
 
 A named Studio attachment starts its manual stream from an exact acknowledged

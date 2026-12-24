@@ -1046,6 +1046,8 @@ pub(crate) struct Recovery {
     directory: Option<PathBuf>,
     path: PathBuf,
     journal: JournalLifecycle,
+    /// A stopped Studio copy journal, locked until its edit is safe elsewhere.
+    studio_copy: Option<(LockedJournal, PathBuf)>,
     pending: Vec<PendingJournal>,
     kept_recordings: Vec<KeptRecording>,
     additional_kept_recordings: usize,
@@ -1095,6 +1097,7 @@ impl Recovery {
             directory: None,
             path: PathBuf::new(),
             journal: JournalLifecycle::Idle,
+            studio_copy: None,
             pending: vec![],
             kept_recordings: vec![],
             additional_kept_recordings: 0,
@@ -1188,6 +1191,7 @@ impl Recovery {
             path: directory.join("uninitialized.journal"),
             directory: Some(directory),
             journal: JournalLifecycle::Idle,
+            studio_copy: None,
             pending,
             kept_recordings: vec![],
             additional_kept_recordings: 0,
@@ -1967,6 +1971,48 @@ impl Recovery {
         }
         self.authority = None;
         self.path = PathBuf::new();
+    }
+
+    /// Stop recording a Studio copy and keep its journal. Until the copy has
+    /// its own file, this may be the only recovery of the edit it was made
+    /// from. The lock stops another Kinewright from discarding the journal.
+    pub(crate) fn hold_for_studio_copy(&mut self) {
+        let recorder = match self.stop_active() {
+            Ok(Some(recorder)) => recorder,
+            Ok(None) => return,
+            Err(error) => {
+                *lock_unpoisoned(&self.runtime_error) = Some(error);
+                return;
+            }
+        };
+        let (Some(directory), Some(name)) = (&self.directory_owner, recorder.path.file_name())
+        else {
+            return;
+        };
+        // Without the lock the journal stays on disk, and startup offers it.
+        self.studio_copy = LockedJournal::open_for_removal(&directory.io_path().join(name))
+            .ok()
+            .filter(|file| {
+                file.matches_identity(&recorder.identity)
+                    .unwrap_or_default()
+            })
+            .map(|file| (file, recorder.path.clone()));
+    }
+
+    /// The Studio copy was saved to its own file, or the person discarded it.
+    pub(crate) fn retire_studio_copy(&mut self) {
+        let Some((file, path)) = self.studio_copy.take() else {
+            return;
+        };
+        if let (Some(directory), Some(name)) = (&self.directory_owner, path.file_name())
+            && let Err(error) = file.unlink(&directory.io_path().join(name))
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            *lock_unpoisoned(&self.runtime_error) = Some(format!(
+                "could not remove recovery journal {}: {error}",
+                path.display()
+            ));
+        }
     }
 
     pub(crate) fn preserve_at_process_exit(&mut self) {
@@ -3931,6 +3977,7 @@ mod tests {
             directory: Some(PathBuf::from("recovery")),
             path: PathBuf::from("recovery").join("active.journal"),
             journal: JournalLifecycle::Idle,
+            studio_copy: None,
             pending: Vec::new(),
             kept_recordings: vec![],
             additional_kept_recordings: 0,
