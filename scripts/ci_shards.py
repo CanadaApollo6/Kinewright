@@ -153,7 +153,7 @@ def plan(listing, tier, count):
             units.append({"suite": suite_index, "tests": names, "full": not split and tier == "fast",
                           "isolated": isolated, "estimate": cost, "compiler_inputs": compiler, "display": display,
                           "preserved": control_batch or compiler,
-                          "dedicated": display or control_batch or compiler or (not isolated and cost > 120 and suite["label"] != "kinewright_app"),
+                          "dedicated": display or control_batch or compiler or (not isolated and cost > 180 and suite["label"] != "kinewright_app"),
                           "threads": 1 if control_batch else (1 if suite["label"] == "kinewright_media" else 4),
                           "timeout_seconds": 1800 if display else 600})
     shards = [[] for _ in range(count)]

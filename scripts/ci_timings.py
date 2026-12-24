@@ -5,9 +5,10 @@
 
 The planner balances shards with these numbers, so a stale table leaves some runners
 idle while others hold the whole run open. Each entry is the median over the given
-runs. Pass several recent green runs that include the slow tier; needs `gh`.
+runs. Pass several recent green runs, most of them with the slow tier; needs `gh`.
 """
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import re
@@ -39,7 +40,10 @@ def collect(directory, tier, seconds):
             suite, tests = plan["suites"][unit["suite"]], unit["tests"]
             if set(tests) <= set(suite["ignored"]):
                 continue
-            split = unit["isolated"] or unit.get("display", False)
+            four_threads = tests[0].startswith(cs.FOUR_THREAD_PREFIX)
+            if four_threads and unit["isolated"]:
+                continue  # An older plan ran it beside three others, which takes four times as long.
+            split = unit["isolated"] or four_threads or unit.get("display", False)
             if split and len(tests) == 1:
                 seconds["unit"][tier, suite["label"], tests[0]].append(run["seconds"])
             else:
@@ -53,12 +57,15 @@ def collect(directory, tier, seconds):
 
 def main(runs):
     seconds = {"unit": defaultdict(list), "batch": defaultdict(list), "preparation": defaultdict(list)}
-    for run in runs:
-        with tempfile.TemporaryDirectory(prefix="kinewright-timings-") as temp:
-            subprocess.run(["gh", "run", "download", run, "--dir", temp,
-                            "--pattern", "metadata-*", "--pattern", "results-*"], cwd=st.ROOT, check=True)
+    with tempfile.TemporaryDirectory(prefix="kinewright-timings-") as temp:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda run: subprocess.run(
+                ["gh", "run", "download", run, "--dir", str(Path(temp) / run),
+                 "--pattern", "metadata-*", "--pattern", "results-*"], cwd=st.ROOT, check=True), runs))
+        for run in runs:
             for tier in ("fast", "slow"):
-                collect(Path(temp), tier, seconds)
+                if (Path(temp) / run / f"metadata-ubuntu-24.04-{tier}").is_dir():
+                    collect(Path(temp) / run, tier, seconds)
     path = st.ROOT / "ci" / "test-timings.json"
     table = cs.load(path)
     units, batches = {"fast": {}, "slow": {}}, {"fast": {}, "slow": {}}
