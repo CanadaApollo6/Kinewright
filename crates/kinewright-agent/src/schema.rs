@@ -335,6 +335,7 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::AddLutAsset { .. } => "add_lut_asset",
         Operation::RemoveLutAsset { .. } => "remove_lut_asset",
         Operation::SetTitleParam { .. } => "set_title_param",
+        Operation::SetTitleRevealCurve { .. } => "set_title_reveal_curve",
         Operation::SetClipAudio { .. } => "set_clip_audio",
         Operation::SetClipGainEnvelope { .. } => "set_clip_gain_envelope",
         Operation::AddTransition { .. } => "add_transition",
@@ -714,6 +715,9 @@ fn operation_tool(
         ),
         "SetEffectKeyframes" => description.push_str(
             " The curve uses clip-local integer frame offsets and fixed-point parameter values. Order keys strictly by frame and keep values within the parameter range. Clip effects may keep keys outside the clip. Copy the curve's motion field from get_clip_info to retain auto-fit, or omit it to detach. Outgoing interpolation accepts hold, linear, ease_in, ease_out, ease_in_out or bezier with x1, y1, x2, y2 in 0..255.",
+        ),
+        "SetTitleRevealCurve" => description.push_str(
+            " Titles only. Key values count words shown from the first, 0..=256; a value past the last word shows the whole title. Frames are clip-local, strictly ordered, and may lie outside the clip. null clears the curve. plan_motion preset typewriter writes this for you.",
         ),
         "ClearEffectKeyframes" => description.push_str(
             " Removes automation from one registered parameter and restores its static parameter value.",
@@ -1158,6 +1162,7 @@ mod tests {
                 "copy_clip_attributes",
                 "remove_lut_asset",
                 "set_title_param",
+                "set_title_reveal_curve",
                 "set_clip_audio",
                 // AU4 §4.3: declared immediately after `SetClipAudio`.
                 "set_clip_gain_envelope",

@@ -9855,6 +9855,8 @@ mod tests {
                 fade_in_frames: TimeCode(5),
                 fade_out_frames: TimeCode(15),
                 caption_preset: None,
+                words_revealed: kinewright_core::TITLE_MAX_WORDS,
+                words_revealed_curve: None,
             }),
         ));
         final_document.duration = TimeCode(122);

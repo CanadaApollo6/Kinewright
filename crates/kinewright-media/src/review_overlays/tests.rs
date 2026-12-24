@@ -417,6 +417,8 @@ fn s5_c6_clean_captions_and_titles_pass_including_animated_extremes() {
             fade_in_frames: TimeCode(3),
             fade_out_frames: TimeCode(3),
             caption_preset: None,
+            words_revealed: kinewright_core::TITLE_MAX_WORDS,
+            words_revealed_curve: None,
         },
     );
     animated_title.effects.push(Effect {
@@ -1470,6 +1472,8 @@ fn s5_c6_fix1_translucent_partial_opacity_and_tiny_unmeasurable_overlays() {
             fade_in_frames: TimeCode::ZERO,
             fade_out_frames: TimeCode::ZERO,
             caption_preset: None,
+            words_revealed: kinewright_core::TITLE_MAX_WORDS,
+            words_revealed_curve: None,
         },
     );
     tiny_title.effects.push(Effect {
@@ -2153,6 +2157,8 @@ fn s5_c6_fix2_outside_cue_slide_fade_early_ghost_and_unmeasurable_probe() {
         fade_in_frames: TimeCode(12),
         fade_out_frames: TimeCode(8),
         caption_preset: None,
+        words_revealed: kinewright_core::TITLE_MAX_WORDS,
+        words_revealed_curve: None,
     };
     let mut lower_clip = title_clip(2, 36, 28, lower_third);
     lower_clip.effects.push(slide_transform);
@@ -2372,6 +2378,8 @@ fn s5_c6_fix2_outside_cue_slide_fade_early_ghost_and_unmeasurable_probe() {
         fade_in_frames: TimeCode::ZERO,
         fade_out_frames: TimeCode::ZERO,
         caption_preset: None,
+        words_revealed: kinewright_core::TITLE_MAX_WORDS,
+        words_revealed_curve: None,
     };
     let unmeas_probe_doc = document_with(
         vec![
@@ -2545,6 +2553,8 @@ fn s5_c6_fix2_delivery_bitrate_moving_grain_calibration() {
                 fade_in_frames: TimeCode(2),
                 fade_out_frames: TimeCode(2),
                 caption_preset: None,
+                words_revealed: kinewright_core::TITLE_MAX_WORDS,
+                words_revealed_curve: None,
             },
         );
         c.effects.push(Effect {

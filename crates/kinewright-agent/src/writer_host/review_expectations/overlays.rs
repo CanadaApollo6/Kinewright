@@ -285,7 +285,9 @@ fn dynamic_overlay(clip: &Clip) -> bool {
             .effects
             .iter()
             .any(|fx| fx.enabled_curve.is_some() || !fx.keyframes.is_empty())
-        || matches!(&clip.content, ClipContent::Title(title) if title.fade_in_frames.0 > 1 || title.fade_out_frames.0 > 1)
+        || matches!(&clip.content, ClipContent::Title(title) if title.fade_in_frames.0 > 1
+            || title.fade_out_frames.0 > 1
+            || title.words_revealed_curve.is_some())
 }
 
 fn base(

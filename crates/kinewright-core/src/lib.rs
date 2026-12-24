@@ -310,8 +310,8 @@ pub use time::{
     speed_scaled_fps,
 };
 pub use title::{
-    CaptionPreset, TITLE_COLORS, TITLE_FONT_SIZES, TITLE_PARAMETER_DESCRIPTORS, Title,
-    TitleColorDescriptor, TitleFontSizeDescriptor, TitleLayout, TitleParameterDescriptor,
+    CaptionPreset, TITLE_COLORS, TITLE_FONT_SIZES, TITLE_MAX_WORDS, TITLE_PARAMETER_DESCRIPTORS,
+    Title, TitleColorDescriptor, TitleFontSizeDescriptor, TitleLayout, TitleParameterDescriptor,
     TitleParameterKind, TitlePixelBounds, TitlePosition, title_color, title_font_bytes,
     title_font_size, title_layout, title_parameter_descriptor, title_parameter_value,
 };

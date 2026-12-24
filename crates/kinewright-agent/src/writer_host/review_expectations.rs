@@ -255,6 +255,11 @@ impl DerivationWork {
                 .fold(0, usize::saturating_add);
             bound("derivation_work", units, MAX_REVIEW_DERIVATION_WORK)?;
         }
+        if let kinewright_core::ClipContent::Title(title) = &clip.content
+            && let Some(curve) = &title.words_revealed_curve
+        {
+            units = units.saturating_add(curve.keyframes.len());
+        }
         self.charge(units)?;
         if clip.enabled_curve.is_some() {
             // Audio and video may each scan the clip's project clock.

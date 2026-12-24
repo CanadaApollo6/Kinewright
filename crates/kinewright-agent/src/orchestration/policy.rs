@@ -79,6 +79,7 @@ operation_names! {
     SetClipEnabledCurve => "set_clip_enabled_curve", CopyClipAttributes => "copy_clip_attributes",
     ConvertLegacyLook => "convert_legacy_look", AddLutAsset => "add_lut_asset",
     RemoveLutAsset => "remove_lut_asset", SetTitleParam => "set_title_param",
+    SetTitleRevealCurve => "set_title_reveal_curve",
     SetClipAudio => "set_clip_audio", SetClipGainEnvelope => "set_clip_gain_envelope",
     AddTransition => "add_transition", RemoveTransition => "remove_transition",
     SetMarkerParam => "set_marker_param", AddFreezeFrame => "add_freeze_frame",
@@ -830,7 +831,9 @@ impl TaskPolicy {
                 self.object(&format!("lut:{lut_asset}"))?;
                 self.fields(&["document.lut_assets"])?;
             }
-            Operation::SetTitleParam { clip, .. } | Operation::SetSolidColor { clip, .. } => {
+            Operation::SetTitleParam { clip, .. }
+            | Operation::SetTitleRevealCurve { clip, .. }
+            | Operation::SetSolidColor { clip, .. } => {
                 self.allow(Domain::Motion)?;
                 self.clip(document, *clip, tracks)?;
                 self.fields(&["clip.content"])?;

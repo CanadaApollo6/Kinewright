@@ -178,6 +178,7 @@ pub(super) fn reservation(
         | O::SetClipEnabledCurve { .. }
         | O::SetClipGainEnvelope { .. }
         | O::SetTitleParam { .. }
+        | O::SetTitleRevealCurve { .. }
         | O::SetMarkerParam { .. }
         | O::SetAudioMaster { .. } => DocumentBound {
             encoded: encoded.saturating_mul(4).saturating_add(256),

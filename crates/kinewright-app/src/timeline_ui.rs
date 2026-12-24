@@ -440,7 +440,7 @@ fn envelope_hit(points: &[egui::Pos2], rect: egui::Rect, pointer: egui::Pos2) ->
 }
 
 /// MO1 R23: the lane's diamonds — the distinct clip-local frames carrying
-/// any effect key, unioned over owners (param curves and `enabled` siblings
+/// any effect or title word key, unioned over owners (param curves and `enabled` siblings
 /// alike) and sorted. N5 K4: clipped to `0..duration` at both ends —
 /// kept-outside keys reappear on trim-out; the clip's own enable curve is
 /// not an effect key and stays out. Pure.
@@ -455,11 +455,24 @@ fn key_lane_diamonds(clip: &Clip, duration: TimeCode) -> Vec<i64> {
                 .chain(effect.enabled_curve.iter())
                 .flat_map(|curve| curve.keyframes.iter().map(|key| key.at.0))
         })
+        .chain(
+            title_reveal_curve(clip)
+                .into_iter()
+                .flat_map(|curve| curve.keyframes.iter().map(|key| key.at.0)),
+        )
         .filter(|frame| *frame >= 0 && *frame < duration.0)
         .collect();
     frames.sort_unstable();
     frames.dedup();
     frames
+}
+
+/// The keys that reveal a title's words, if the clip has any.
+fn title_reveal_curve(clip: &Clip) -> Option<&AutomationCurve> {
+    match &clip.content {
+        ClipContent::Title(title) => title.words_revealed_curve.as_deref(),
+        _ => None,
+    }
 }
 
 /// MO1 R23: the lane strip — below the 19 px label strip, clear of the
@@ -967,6 +980,9 @@ pub(crate) enum KeyLaneDelete {
         clip: ClipId,
         frame: TimeCode,
         removes: Vec<(EffectId, String)>,
+        /// The word keys a title keeps, when it had one at the frame. Empty
+        /// clears the curve, so the whole title shows.
+        title_keys: Option<Vec<Keyframe>>,
     },
 }
 
@@ -1001,13 +1017,19 @@ pub(crate) fn key_lane_delete_action(
             removes.push((effect.id, "enabled".to_owned()));
         }
     }
-    if removes.is_empty() {
+    let title_keys = title_reveal_curve(clip).and_then(|curve| {
+        let mut keys = curve.keyframes.clone();
+        keys.retain(|key| key.at != hover.frame);
+        (keys.len() != curve.keyframes.len()).then_some(keys)
+    });
+    if removes.is_empty() && title_keys.is_none() {
         return KeyLaneDelete::Clip;
     }
     KeyLaneDelete::RemoveKeys {
         clip: hover.clip,
         frame: hover.frame,
         removes,
+        title_keys,
     }
 }
 
@@ -1022,6 +1044,7 @@ pub(crate) fn key_lane_delete_operations(action: &KeyLaneDelete) -> Vec<Operatio
             clip,
             frame,
             removes,
+            title_keys,
         } => removes
             .iter()
             .map(|(effect, name)| Operation::RemoveEffectKeyframe {
@@ -1030,6 +1053,17 @@ pub(crate) fn key_lane_delete_operations(action: &KeyLaneDelete) -> Vec<Operatio
                 name: name.clone(),
                 at: *frame,
             })
+            .chain(
+                title_keys
+                    .iter()
+                    .map(|keys| Operation::SetTitleRevealCurve {
+                        clip: *clip,
+                        curve: (!keys.is_empty()).then(|| AutomationCurve {
+                            motion: None,
+                            keyframes: keys.clone(),
+                        }),
+                    }),
+            )
             .collect(),
     }
 }
@@ -6559,6 +6593,57 @@ mod tests {
         assert_eq!(key_lane_hit(strip, &points, egui::pos2(190.0, 200.0)), None);
     }
 
+    #[test]
+    fn title_word_keys_show_on_the_lane_and_delete() {
+        let mut document = linked_fixture();
+        document.tracks[0].clips[0].content = ClipContent::Title(Title {
+            text: "One two".to_owned(),
+            words_revealed_curve: Some(Box::new(AutomationCurve {
+                motion: None,
+                keyframes: vec![lane_key(-5, 0), lane_key(3, 0), lane_key(15, 2)],
+            })),
+            ..Title::default()
+        });
+        let clip = document.tracks[0].clips[0].id;
+        assert_eq!(
+            key_lane_diamonds(&document.tracks[0].clips[0], TimeCode(30)),
+            [3, 15]
+        );
+        let delete = |document: &Document, frame| {
+            key_lane_delete_operations(&key_lane_delete_action(
+                document,
+                Some(KeyLaneHover {
+                    clip,
+                    frame: TimeCode(frame),
+                }),
+            ))
+        };
+        assert_eq!(
+            delete(&document, 3),
+            [Operation::SetTitleRevealCurve {
+                clip,
+                curve: Some(AutomationCurve {
+                    motion: None,
+                    keyframes: vec![lane_key(-5, 0), lane_key(15, 2)],
+                }),
+            }]
+        );
+        assert!(delete(&document, 4).is_empty(), "no key, so the clip goes");
+
+        let ClipContent::Title(title) = &mut document.tracks[0].clips[0].content else {
+            unreachable!("the clip is the title set above");
+        };
+        title.words_revealed_curve = Some(Box::new(AutomationCurve {
+            motion: None,
+            keyframes: vec![lane_key(15, 2)],
+        }));
+        assert_eq!(
+            delete(&document, 15),
+            [Operation::SetTitleRevealCurve { clip, curve: None }],
+            "the last key clears the reveal"
+        );
+    }
+
     /// MO1 R23: Delete over a hovered diamond removes the frame's key from
     /// every owner curve holding it — one batch, the clip kept — and a
     /// last-key delete performs R16's last-key-to-static. Stale reports
@@ -6585,6 +6670,7 @@ mod tests {
             clip: target,
             frame,
             removes,
+            title_keys: None,
         } = hovered
         else {
             panic!("a hovered diamond is removed, not the clip: {hovered:?}");

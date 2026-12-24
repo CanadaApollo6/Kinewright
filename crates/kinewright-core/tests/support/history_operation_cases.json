@@ -9006,6 +9006,108 @@
       }
     }
   },
+  "SetTitleRevealCurve": {
+    "document": {
+      "color_context": {
+        "delivery": {
+          "bit_depth": 8,
+          "confidence_basis_points": 10000,
+          "matrix": "bt709",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "limited",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "monitoring": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "pipeline_state": "managed_sdr_v1",
+        "working": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "linear",
+          "white_point": "d65"
+        }
+      },
+      "duration": 80,
+      "fps": {
+        "denominator": 1,
+        "numerator": 30
+      },
+      "media_pool": [],
+      "resolution": [
+        1920,
+        1080
+      ],
+      "tracks": [
+        {
+          "clips": [],
+          "id": 1,
+          "kind": "Video"
+        },
+        {
+          "clips": [
+            {
+              "asset": 0,
+              "content": {
+                "title": {
+                  "background_scrim": true,
+                  "color_token": 0,
+                  "fade_in_frames": 0,
+                  "fade_out_frames": 12,
+                  "font_size_token": 1,
+                  "position": "lower_third",
+                  "text": "Lower third"
+                }
+              },
+              "effects": [],
+              "id": 2,
+              "link": 1,
+              "source_range": {
+                "end": 80,
+                "start": 50
+              },
+              "timeline_start": 50,
+              "transition_in": null
+            }
+          ],
+          "id": 2,
+          "kind": "Video"
+        }
+      ]
+    },
+    "operation": {
+      "SetTitleRevealCurve": {
+        "clip": 2,
+        "curve": {
+          "keyframes": [
+            {
+              "at": 0,
+              "value": 0,
+              "interpolation": "linear"
+            },
+            {
+              "at": 12,
+              "value": 2,
+              "interpolation": "linear"
+            }
+          ]
+        }
+      }
+    }
+  },
   "SetTrackAutomation": {
     "document": {
       "color_context": {

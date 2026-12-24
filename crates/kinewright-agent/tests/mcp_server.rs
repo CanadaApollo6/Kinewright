@@ -2732,7 +2732,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
     let operations = kinewright_agent::operation_tools().unwrap();
     assert_eq!(
         registry.len(),
-        167,
+        168,
         "AU1 adds set_track_mix and get_audio_levels; AU2 Part A adds no tool; \
          AU2 Part B adds set_audio_master, set_pan_law and get_audio_spectrum; \
          AU3 Part A adds get_audio_qc; AU3 Part B adds none; \
@@ -2748,11 +2748,12 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
          MO1 Part C adds plan_motion; \
          MO2 Part A generates set_clip_blend_mode, add_adjustment_clip, add_solid_clip and set_solid_color; \
          MO2 Part B adds preview_solo; IX1 adds two inspectors; \
-         MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range, track_graphic and motion_track"
+         MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range, track_graphic and motion_track; \
+         MO6 generates set_title_reveal_curve"
     );
     assert_eq!(
         operations.len(),
-        71,
+        72,
         "AU2 Part B generates two more mutators; neither part of AU3 generates one; \
          AU4 Part A generates two more; AU4 Part B generates none; \
          AU5 Part A generates none, because it adds no Operation variant; \
@@ -2762,7 +2763,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
          MO1 A4b adds SetEffectEnabled, SetClipEnabled and SetClipEnabledCurve; \
          MO1 A4c adds CopyClipAttributes; \
          MO2 Part A adds SetClipBlendMode, AddAdjustmentClip, AddSolidClip and SetSolidColor; \
-         MO3 adds the seven composite shot operations"
+         MO3 adds the seven composite shot operations; MO6 adds SetTitleRevealCurve"
     );
     for name in [
         "set_track_mix",
@@ -2878,7 +2879,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (167, 480_592, 316_518, 136_690),
+        (168, 489_782, 325_059, 137_168),
         "registry={registry_metrics:?}"
     );
 
@@ -10805,14 +10806,15 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
     let operations = kinewright_agent::operation_tools().unwrap();
     assert_eq!(
         registry.len(),
-        167,
+        168,
         "IN1 adds two capabilities, IN2 Part A adds propose_fix, MO1 A4a/b/c add six mutators, MO1 Part C adds plan_motion, MO2 Part A adds four mutators, MO2 Part B adds preview_solo; IX1 adds two inspectors; \
-         MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range, track_graphic and motion_track"
+         MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range, track_graphic and motion_track; \
+         MO6 generates set_title_reveal_curve"
     );
     assert_eq!(
         operations.len(),
-        71,
-        "MO2 Part A adds four Operation variants and MO3 seven"
+        72,
+        "MO2 Part A adds four Operation variants, MO3 seven and MO6 one"
     );
     assert_eq!(registry.len() - operations.len(), 96);
     // MO2 R25/R30 (review 1 S1): the registry byte trio beside the counts.
@@ -10824,7 +10826,7 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (167, 480_592, 316_518, 136_690),
+        (168, 489_782, 325_059, 137_168),
         "registry={registry_metrics:?}"
     );
     let state = registry

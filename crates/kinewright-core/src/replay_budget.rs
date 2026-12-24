@@ -97,19 +97,30 @@ pub(crate) fn payload_memory_bound(bytes: &[u8]) -> Result<u64, BudgetError> {
     Ok(charge.get())
 }
 
-fn content_payload(content: &ClipContent) -> u64 {
-    match content {
-        ClipContent::Title(title) => title.text.capacity() as u64,
+fn content_payload(content: &ClipContent) -> Result<u64, BudgetError> {
+    Ok(match content {
+        ClipContent::Title(title) => sum([
+            title.text.capacity() as u64,
+            title
+                .words_revealed_curve
+                .as_deref()
+                .map_or(Ok(0), |curve| {
+                    sum([
+                        size_of::<crate::AutomationCurve>() as u64 + 16,
+                        transport_vector_bytes(&curve.keyframes)?,
+                    ])
+                })?,
+        ])?,
         ClipContent::Media
         | ClipContent::Freeze(_)
         | ClipContent::Adjustment
         | ClipContent::Solid(_)
         | ClipContent::Composite(_) => 0,
-    }
+    })
 }
 fn clip_payload(clip: &Clip) -> Result<u64, BudgetError> {
     sum([
-        content_payload(&clip.content),
+        content_payload(&clip.content)?,
         allocation::<crate::Effect>(clip.effects.capacity())?,
         if clip.effects.is_empty() {
             0
@@ -199,7 +210,7 @@ fn identity_owned_bytes(
         parent.map_or(Ok(0), transport_clip_payload)?,
     ])?;
     for (_, content) in contents {
-        bytes = sum([bytes, content_payload(content)])?;
+        bytes = sum([bytes, content_payload(content)?])?;
     }
     for clip in results {
         bytes = sum([bytes, transport_clip_payload(clip)?])?;
@@ -389,6 +400,7 @@ pub(crate) fn operation_workspace_bytes(
         | Operation::SetEffectEnabled { .. }
         | Operation::SetClipEnabled { .. }
         | Operation::SetClipEnabledCurve { .. }
+        | Operation::SetTitleRevealCurve { .. }
         | Operation::AddLutAsset { .. }
         | Operation::RemoveLutAsset { .. }
         | Operation::SetClipAudio { .. }
