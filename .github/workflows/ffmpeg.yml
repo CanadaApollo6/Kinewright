@@ -7,7 +7,7 @@ on:
         value: ${{ jobs.linux.outputs.key }}
 jobs:
   linux:
-    name: Minimal FFmpeg (ubuntu-24.04)
+    name: FFmpeg and speech SDKs (ubuntu-24.04)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     outputs:
@@ -22,24 +22,12 @@ jobs:
           producer: 'true'
       - name: Source admission witnesses
         run: python -B scripts/test_ffmpeg_build.py
-  # Builds NeMo-Speech and Cohere-v2 once and saves their caches. A cold
-  # Cohere-v2 build compiles about 380 Vulkan shader steps, longer than the 8-minute
-  # setup limit of the jobs that use it, and actions/cache saves only when a job
-  # succeeds. Without this producer a new runner image can never warm its own cache.
-  speech:
-    name: Speech SDKs (${{ matrix.os }})
-    needs: linux
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
+      # Build NeMo-Speech and Cohere-v2 once and save their caches. A cold
+      # Cohere-v2 build compiles about 380 Vulkan shader steps, longer than the 8-minute
+      # setup limit of the jobs that use it, and actions/cache saves only when a job
+      # succeeds. Without this producer a new runner image can never warm its own cache.
+      # Every consumer waits for this and for FFmpeg, so one job makes both. A second
+      # job would repeat the checkout, the apt install and the FFmpeg restore.
       - uses: ./.github/actions/ci-native
         with:
-          ffmpeg-key: ${{ needs.linux.outputs.key }}
+          ffmpeg-key: ${{ steps.profiles.outputs.key }}
