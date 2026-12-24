@@ -279,7 +279,9 @@ pub use timeline::{
 };
 mod data_dir;
 pub use data_dir::{data_subdirectory, default_data_dir};
-pub use transcript::{StoredSourceTranscript, stored_source_transcript};
+pub use transcript::{
+    SpeechModelState, SpeechModels, StoredSourceTranscript, stored_source_transcript,
+};
 #[cfg(any(test, feature = "test-util"))]
 pub use transcript::{
     TranscriptInferenceHold, provision_voice_model, test_store_source_transcript,

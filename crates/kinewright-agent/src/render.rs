@@ -761,6 +761,13 @@ pub fn render_asset_transcript(asset: AssetId, status: &TranscriptStatus) -> Str
         }
         TranscriptStatus::Queued => format!("asset {asset} transcript status=queued"),
         TranscriptStatus::Hashing => format!("asset {asset} transcript status=hashing"),
+        TranscriptStatus::AwaitingModel {
+            model_name,
+            download_bytes,
+            ..
+        } => format!(
+            "asset {asset} transcript status=awaiting-model model={model_name:?} bytes={download_bytes}; ask the person to approve the download in Kinewright's Settings, because requesting again cannot start it"
+        ),
         TranscriptStatus::DownloadingModel {
             model_name,
             downloaded_bytes,
@@ -1555,6 +1562,23 @@ mod tests {
                 })
                 .collect(),
         }))
+    }
+
+    #[test]
+    fn a_missing_speech_model_tells_the_agent_to_ask_the_person() {
+        let rendered = render_asset_transcript(
+            AssetId(3),
+            &TranscriptStatus::AwaitingModel {
+                model_id: "pinned".into(),
+                model_name: "Pinned".into(),
+                download_bytes: 42,
+            },
+        );
+        assert!(
+            rendered.contains("status=awaiting-model model=\"Pinned\" bytes=42")
+                && rendered.contains("ask the person to approve the download"),
+            "{rendered}"
+        );
     }
 
     #[test]

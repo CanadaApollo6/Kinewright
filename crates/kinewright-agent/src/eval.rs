@@ -3104,6 +3104,11 @@ fn verify_rendered_transcript(
             TranscriptStatus::Failed(error) => {
                 return Err(format!("post-render transcription failed: {error}"));
             }
+            TranscriptStatus::AwaitingModel { model_name, .. } => {
+                return Err(format!(
+                    "post-render transcription needs {model_name}, which is not installed"
+                ));
+            }
             TranscriptStatus::NotRequested
             | TranscriptStatus::Queued
             | TranscriptStatus::Hashing

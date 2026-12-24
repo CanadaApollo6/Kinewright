@@ -47,7 +47,9 @@ impl TranscriptInferenceHold {
 }
 
 mod requests;
+mod speech_models;
 use requests::{Recipe, Requests};
+pub use speech_models::{SpeechModelState, SpeechModels};
 
 // A status key, never a locator. Owned jobs always carry their certified descriptor.
 pub(crate) fn owned_dialogue_asset(
@@ -72,6 +74,7 @@ pub(crate) struct TranscriptService {
     jobs: crate::worker::OwnedWorker<TranscriptWork>,
     requests: Requests,
     profiles: Requests,
+    models: SpeechModels,
     root: CacheDirectory,
     #[cfg(any(test, feature = "test-util"))]
     inference_gate: InferenceGate,
@@ -109,6 +112,7 @@ impl Drop for TranscriptService {
     fn drop(&mut self) {
         self.requests.shutdown();
         self.profiles.shutdown();
+        self.models.shutdown();
     }
 }
 impl TranscriptService {
@@ -160,6 +164,8 @@ impl TranscriptService {
         let requests = if profile_only {
             &self.profiles
         } else {
+            // Reading the status releases a refusal that newly installed weights settle.
+            let _ = self.status(&asset.path);
             &self.requests
         };
         let recipe = Recipe {
@@ -188,7 +194,11 @@ impl TranscriptService {
                 None,
             );
         }
-        dialogue_cache_miss_status(requests.status(&path))
+        dialogue_cache_miss_status(if profile_only {
+            requests.status(&path)
+        } else {
+            self.status(&path)
+        })
     }
     pub(crate) fn new(data_dir: PathBuf) -> Result<Self, MediaError> {
         let data_dir = crate::data_dir::ensure_root(data_dir)?;
@@ -197,6 +207,7 @@ impl TranscriptService {
         let root = cache_root(&data_dir, "transcripts", CACHE_VERSION)?;
         let mut worker = TranscriptWorker::new(data_dir, root.clone(), requests.clone());
         let profiles = worker.profiles.clone();
+        let models = worker.models.clone();
         #[cfg(any(test, feature = "test-util"))]
         let inference_gate = Arc::clone(&worker.inference_gate);
         let jobs = spawn_worker(
@@ -220,6 +231,7 @@ impl TranscriptService {
             jobs,
             requests,
             profiles,
+            models,
             root,
             #[cfg(any(test, feature = "test-util"))]
             inference_gate,
@@ -305,6 +317,8 @@ impl TranscriptService {
     ) -> TranscriptStatus {
         let _authority = crate::locator::LocatorAuthority::enter(&grant);
         let path = asset.path.clone();
+        // Reading the status releases a refusal that newly installed weights settle.
+        let _ = self.status(&path);
         if let Some((recipe, cancellation)) = self.requests.admit_cached_miss(&path) {
             match recognizer::model_for_language(recipe.language.as_deref()) {
                 Ok(model) => self.enqueue(
@@ -328,10 +342,18 @@ impl TranscriptService {
                 }
             }
         }
-        dialogue_cache_miss_status(self.requests.status(&path))
+        dialogue_cache_miss_status(self.status(&path))
     }
     pub(crate) fn status(&self, path: &Path) -> TranscriptStatus {
-        self.requests.status(path)
+        self.models
+            .refine(self.requests.status(path))
+            .unwrap_or_else(|| {
+                self.requests.release_awaiting_model(path);
+                self.requests.status(path)
+            })
+    }
+    pub(crate) fn speech_models(&self) -> SpeechModels {
+        self.models.clone()
     }
     pub(crate) fn retire(&self, authority: kinewright_core::LegacyMediaIdentity) {
         self.requests.retire(authority);
@@ -501,6 +523,7 @@ struct TranscriptWorker {
     data_dir: PathBuf,
     requests: Requests,
     profiles: Requests,
+    models: SpeechModels,
     store: TranscriptStore,
     #[cfg(any(test, feature = "test-util"))]
     inference_gate: InferenceGate,
@@ -510,6 +533,7 @@ impl TranscriptWorker {
         Self {
             store: TranscriptStore::new(root),
             profiles: Requests::new(),
+            models: SpeechModels::new(data_dir.clone()),
             data_dir,
             requests,
             #[cfg(any(test, feature = "test-util"))]
@@ -590,24 +614,9 @@ impl TranscriptWorker {
         } else {
             crate::sound_profile::audio_stream(&asset.path)?
         };
-        let model = job.model;
-        let model_root = recognizer::provision(
-            model,
-            &self.data_dir,
-            cancellation,
-            |downloaded_bytes, total_bytes| {
-                self.requests.update(
-                    &asset.path,
-                    cancellation,
-                    TranscriptStatus::DownloadingModel {
-                        model_name: model.name.into(),
-                        downloaded_bytes,
-                        total_bytes,
-                    },
-                );
-            },
-        )
-        .map_err(MediaError::from)?;
+        let Some(model_root) = self.model_root(job)? else {
+            return Ok(());
+        };
         self.update(
             job,
             TranscriptStatus::Transcribing {
@@ -658,6 +667,45 @@ impl TranscriptWorker {
         cancelled(cancellation)?;
         self.finish(job, stored.into_asset(asset.id)?);
         Ok(())
+    }
+    /// The job's verified weights, or `None` once it waits for the person to approve a download.
+    fn model_root(&self, job: &TranscriptJob) -> Result<Option<PathBuf>, MediaError> {
+        let model = job.model;
+        let seen = self.models.stamp(model);
+        if let Some(root) = recognizer::model::installed(model, &self.data_dir, &job.cancellation)?
+        {
+            return Ok(Some(root));
+        }
+        if self.models.unattended() {
+            return self
+                .models
+                .install(
+                    model,
+                    &job.cancellation,
+                    &mut |downloaded_bytes, total_bytes| {
+                        self.update(
+                            job,
+                            TranscriptStatus::DownloadingModel {
+                                model_name: model.name.into(),
+                                downloaded_bytes,
+                                total_bytes,
+                            },
+                        );
+                    },
+                )
+                .map(Some)
+                .map_err(Into::into);
+        }
+        self.models.refuse(model, seen);
+        self.update(
+            job,
+            TranscriptStatus::AwaitingModel {
+                model_id: model.id.into(),
+                model_name: model.name.into(),
+                download_bytes: model.download_bytes(),
+            },
+        );
+        Ok(None)
     }
     fn fill_profile(
         &self,
@@ -1165,24 +1213,9 @@ pub(crate) fn transcribe_voice_wav(
     let stored = if let Some(cached) = cached {
         cached
     } else {
-        let root = data_dir.join("models").join(model.id);
-        let path = root.join(model.files[0].name);
-        match recognizer::model::verify_at(
-            data_dir,
-            &model.files[0],
-            &path,
-            &root.join("verified"),
-            cancellation,
-        ) {
-            Ok(_) => {}
-            Err(recognizer::Error::Model(
-                recognizer::ModelError::Missing
-                | recognizer::ModelError::WrongLength { .. }
-                | recognizer::ModelError::WrongHash { .. }
-                | recognizer::ModelError::Changed,
-            )) => return Ok(VoiceTranscript::AwaitingModel),
-            Err(error) => return Err(error.into()),
-        }
+        let Some(root) = recognizer::model::installed(model, data_dir, cancellation)? else {
+            return Ok(VoiceTranscript::AwaitingModel);
+        };
         let result = recognizer::queue::samples(
             data_dir,
             &root,
@@ -1976,6 +2009,7 @@ mod measurement_tests {
         sound_profile::{ProfileIdentity, SoundMeasurement, SoundProfileCache},
         test_support::{GeneratedMedia, TempDirectory, wav_f32},
     };
+    use std::fs;
 
     fn measured_asset() -> (GeneratedMedia, MediaAsset) {
         crate::initialize_ffmpeg().unwrap();
@@ -2128,5 +2162,210 @@ mod measurement_tests {
                 .is_none(),
             "a model change cannot request level remeasurement"
         );
+    }
+
+    fn wait_for(
+        service: &TranscriptService,
+        path: &Path,
+        wanted: impl Fn(&TranscriptStatus) -> bool,
+    ) -> TranscriptStatus {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let status = service.status(path);
+            if wanted(&status) {
+                return status;
+            }
+            assert!(std::time::Instant::now() < deadline, "stuck at {status:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    fn awaiting(status: &TranscriptStatus) -> bool {
+        matches!(status, TranscriptStatus::AwaitingModel { .. })
+    }
+    fn settled(models: &SpeechModels) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while models.active().is_some() {
+            assert!(std::time::Instant::now() < deadline, "download never ended");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn missing_model_waits_for_one_approval_per_download() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_audio, asset) = measured_asset();
+        let data = TempDirectory::new("speech-model-consent");
+        let service = TranscriptService::new(data.root().into()).unwrap();
+        let grant = crate::locator::fixture_grant();
+        let _authority = crate::locator::LocatorAuthority::enter(&grant);
+        let models = service.speech_models();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&attempts);
+        models.set_test_installer(move |_, _, _, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Err(recognizer::Error::Model(recognizer::ModelError::Download(
+                "offline".into(),
+            )))
+        });
+        let model = default_model();
+
+        // Project open, a panel and an agent may all ask; none of them is an approval.
+        for _ in 0..3 {
+            service.request(asset.clone(), None, grant.clone());
+            let status = wait_for(&service, &asset.path, awaiting);
+            assert_eq!(
+                status,
+                TranscriptStatus::AwaitingModel {
+                    model_id: model.id.into(),
+                    model_name: model.name.into(),
+                    download_bytes: model.files[0].bytes,
+                }
+            );
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        assert!(!data.path("models").exists(), "nothing was provisioned");
+        assert_eq!(models.state(model), SpeechModelState::Missing);
+
+        models.download(model);
+        settled(&models);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            models.state(model),
+            SpeechModelState::Failed("model download: offline".into())
+        );
+        // The failed approval is spent: asking again waits instead of retrying the network.
+        service.request(asset.clone(), None, grant.clone());
+        wait_for(&service, &asset.path, awaiting);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(models.installs(), 0);
+    }
+
+    #[test]
+    fn approved_download_reports_progress_cancels_and_releases_waiting_transcripts() {
+        let (_audio, asset) = measured_asset();
+        let data = TempDirectory::new("speech-model-progress");
+        let service = TranscriptService::new(data.root().into()).unwrap();
+        let grant = crate::locator::fixture_grant();
+        let _authority = crate::locator::LocatorAuthority::enter(&grant);
+        let models = service.speech_models();
+        let model = default_model();
+        service.request(asset.clone(), None, grant);
+        wait_for(&service, &asset.path, awaiting);
+
+        models.set_test_installer(|model, _, cancellation, progress| {
+            progress(1_000, Some(model.files[0].bytes));
+            while !cancellation.is_cancelled() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(recognizer::Error::Cancelled)
+        });
+        models.download(model);
+        let status = wait_for(&service, &asset.path, |status| {
+            matches!(
+                status,
+                TranscriptStatus::DownloadingModel {
+                    downloaded_bytes: 1_000,
+                    ..
+                }
+            )
+        });
+        assert_eq!(
+            status,
+            TranscriptStatus::DownloadingModel {
+                model_name: model.name.into(),
+                downloaded_bytes: 1_000,
+                total_bytes: Some(model.files[0].bytes),
+            }
+        );
+        models.cancel();
+        assert_eq!(models.state(model), SpeechModelState::Missing);
+        assert!(awaiting(&service.status(&asset.path)));
+
+        models.set_test_installer(|model, data, _, _| {
+            let root = data.join("models").join(model.id);
+            fs::create_dir_all(&root)?;
+            fs::write(root.join(model.files[0].name), b"weights")?;
+            Ok(root)
+        });
+        models.download(model);
+        settled(&models);
+        assert_eq!(models.installs(), 1);
+        assert_eq!(
+            service.status(&asset.path),
+            TranscriptStatus::NotRequested,
+            "new weights let the waiting transcript be requested again"
+        );
+    }
+
+    #[test]
+    fn installed_weights_are_used_offline_and_only_unattended_tools_install_by_themselves() {
+        const FILE: recognizer::ModelFile = recognizer::ModelFile {
+            name: "synthetic.gguf",
+            url: "https://invalid.example/unused",
+            bytes: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        };
+        static MODEL: recognizer::ModelSpec = recognizer::ModelSpec {
+            id: "synthetic",
+            name: "Synthetic",
+            files: &[FILE],
+            ..recognizer::COHERE_NANO_MODEL
+        };
+        let (_audio, asset) = measured_asset();
+        let data = TempDirectory::new("speech-model-installed");
+        let requests = Requests::new();
+        let recipe = Recipe {
+            identity: Identity::default_recognizer(),
+            language: None,
+        };
+        let job = TranscriptJob {
+            source: None,
+            profile_only: false,
+            cancellation: requests.admit(&asset.path, &recipe).unwrap(),
+            asset,
+            model: &MODEL,
+            recipe,
+        };
+        let worker = TranscriptWorker::new(
+            data.root().into(),
+            cache_root(data.root(), "transcripts", CACHE_VERSION).unwrap(),
+            requests,
+        );
+        worker
+            .models
+            .set_test_installer(|_, _, _, _| panic!("no approval was given"));
+        let root = data.path("models/synthetic");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(FILE.name), b"abc").unwrap();
+        assert_eq!(worker.model_root(&job).unwrap().as_ref(), Some(&root));
+        assert_eq!(worker.models.state(&MODEL), SpeechModelState::Present);
+
+        fs::write(root.join(FILE.name), b"abd").unwrap();
+        assert_eq!(worker.model_root(&job).unwrap(), None);
+        assert_eq!(
+            worker.models.state(&MODEL),
+            SpeechModelState::Missing,
+            "Settings must offer to replace the rejected weights even at the expected size"
+        );
+        assert!(
+            awaiting(&worker.requests.status(&job.asset.path)),
+            "an altered model asks before it is replaced"
+        );
+
+        let installed = root.clone();
+        worker.models.set_test_installer(move |_, _, _, progress| {
+            progress(3, Some(3));
+            Ok(installed.clone())
+        });
+        worker.models.allow_unattended_downloads();
+        assert_eq!(worker.model_root(&job).unwrap(), Some(root));
+        assert!(matches!(
+            worker.requests.status(&job.asset.path),
+            TranscriptStatus::DownloadingModel {
+                downloaded_bytes: 3,
+                total_bytes: Some(3),
+                ..
+            }
+        ));
     }
 }

@@ -7,7 +7,7 @@ use std::{
 };
 
 /// The installed CLI named `command`: the person's explicit path, or the one
-/// their shell runs from PATH, or, behind a mise shim, mise's only install.
+/// their shell runs from PATH, or, behind a mise shim, the install mise selects.
 /// It is measured whole while its size and mtime hold still; the launch seals
 /// the bytes it measures again into a private image. No exact build is
 /// required: the version floor and the fail-closed stream readers hold a newer
@@ -56,6 +56,8 @@ struct Resolution<'a> {
     /// `KINEWRIGHT_<COMMAND>_EXECUTABLE`, the person's explicit choice.
     explicit: Option<std::ffi::OsString>,
     path: Option<std::ffi::OsString>,
+    /// `MISE_<COMMAND>_VERSION`, which overrides mise's configuration.
+    mise_version: Option<std::ffi::OsString>,
     /// mise's data folder.
     data: Option<PathBuf>,
 }
@@ -73,6 +75,7 @@ impl<'a> Resolution<'a> {
             product,
             explicit: std::env::var_os(explicit_variable(command)),
             path: std::env::var_os("PATH"),
+            mise_version: std::env::var_os(mise_version_variable(command)),
             data,
         }
     }
@@ -82,13 +85,78 @@ fn explicit_variable(command: &str) -> String {
     format!("KINEWRIGHT_{}_EXECUTABLE", command.to_ascii_uppercase())
 }
 
+fn mise_version_variable(command: &str) -> String {
+    format!("MISE_{}_VERSION", command.to_ascii_uppercase())
+}
+
+/// The install that mise's `name` link records. The link is read, never
+/// followed: its text must be the bare name of one of the real install folders
+/// already `found` beside it, so a redirected link selects nothing.
+fn linked_install<'a>(installs: &Path, name: &Path, found: &'a [PathBuf]) -> Option<&'a PathBuf> {
+    use std::path::Component;
+    let bare = |path: &Path| {
+        let mut parts = path.components().filter(|part| *part != Component::CurDir);
+        match (parts.next(), parts.next()) {
+            (Some(Component::Normal(name)), None) => Some(name.to_owned()),
+            _ => None,
+        }
+    };
+    let target = bare(&std::fs::read_link(installs.join(bare(name)?)).ok()?)?;
+    found
+        .iter()
+        .find(|install| install.file_name() == Some(&target))
+}
+
+/// Which of several installs mise selects, read without running mise or
+/// parsing any configuration. `MISE_<COMMAND>_VERSION` decides when it is set,
+/// as it does for mise; a value that names no install is refused rather than
+/// passed over. Else it is the `global` link, where mise (2026.10.8 and later)
+/// records the version its global and system configuration select. A project's
+/// own mise configuration never takes part, and `latest` alone is no choice.
+fn selected_install<'a>(
+    resolution: &Resolution<'_>,
+    installs: &Path,
+    found: &'a [PathBuf],
+) -> io::Result<&'a PathBuf> {
+    let Resolution {
+        command, product, ..
+    } = *resolution;
+    let variable = explicit_variable(command);
+    if let Some(version) = resolution
+        .mise_version
+        .as_ref()
+        .filter(|version| !version.is_empty())
+    {
+        return found
+            .iter()
+            .find(|install| install.file_name() == Some(version))
+            .or_else(|| linked_install(installs, Path::new(version), found))
+            .ok_or_else(|| {
+                let selector = mise_version_variable(command);
+                io::Error::other(format!(
+                    "Several {product} installs are kept by mise, and {selector} does not name \
+                     one of them. Set {selector} to an installed version, or set {variable} to \
+                     the full path of the {product} executable to use"
+                ))
+            });
+    }
+    linked_install(installs, Path::new("global"), found).ok_or_else(|| {
+        io::Error::other(format!(
+            "Several {product} installs are kept by mise, and mise records no global version to \
+             use. Choose one with `mise use -g {command}@<version>` (mise 2026.10.8 or later), or \
+             set {variable} to the full path of the {product} executable to use"
+        ))
+    })
+}
+
 /// Never runs a shim and never picks silently. An explicit path wins. Else
 /// the first `command` on PATH is the one the person's shell runs; when it is
-/// a mise shim (or PATH has none), mise's selection would decide, and that is
-/// read only when it needs no execution: exactly one real install folder. A
-/// later PATH entry is never used in a shim's place, a `latest` or other link
-/// is never followed, and an install whose executable leaves its own folder is
-/// refused. Several installs refuse with how to name the executable.
+/// a mise shim (or PATH has none), mise's selection decides, and it is read
+/// without execution: the only real install folder, or the one of several that
+/// [`selected_install`] finds recorded. A later PATH entry is never used in a
+/// shim's place, no link is ever followed to an install, and an install whose
+/// executable leaves its own folder is refused. Several installs with no
+/// recorded selection refuse with how to choose one.
 fn resolve_without_running(resolution: &Resolution<'_>) -> io::Result<PathBuf> {
     let Resolution {
         command, product, ..
@@ -140,13 +208,7 @@ fn resolve_without_running(resolution: &Resolution<'_>) -> io::Result<PathBuf> {
     let install = match found.as_slice() {
         [] => return Err(missing()),
         [install] => std::fs::canonicalize(install)?,
-        _ => {
-            return Err(io::Error::other(format!(
-                "Several {product} installs are kept by mise, and Kinewright cannot tell which one \
-                 mise selects without running it. Set {variable} to the full path of the {product} \
-                 executable to use."
-            )));
-        }
+        several => std::fs::canonicalize(selected_install(resolution, &installs, several)?)?,
     };
     [install.join("bin").join(command), install.join(command)]
         .into_iter()
@@ -367,8 +429,8 @@ mod tests {
     }
     /// Astra re-check: the resolver never runs mise and never picks silently.
     /// A shim decides through mise's only install, never through a later PATH
-    /// entry; several installs refuse with the explicit path to set; a
-    /// redirected `latest` link is never followed.
+    /// entry; several installs with no recorded selection refuse with the
+    /// explicit path to set; a redirected `latest` link is never followed.
     #[test]
     fn s4b_c6_resolver_follows_the_shim_or_refuses() {
         use std::os::unix::fs::symlink;
@@ -387,15 +449,17 @@ mod tests {
         symlink("mise", shims.join("claude")).unwrap();
         let decoy = file(root.path("decoy/claude"));
         let path = std::env::join_paths([&shims, &decoy.parent().unwrap().to_path_buf()]).unwrap();
-        let resolve = |data: &Path, explicit: Option<&Path>| {
+        let resolve_from = |path: &std::ffi::OsStr, data: &Path, explicit: Option<&Path>| {
             resolve_without_running(&Resolution {
                 command: "claude",
                 product: "Claude Code",
                 explicit: explicit.map(|path| path.as_os_str().to_owned()),
-                path: Some(path.clone()),
+                path: Some(path.to_owned()),
+                mise_version: None,
                 data: Some(data.to_path_buf()),
             })
         };
+        let resolve = |data: &Path, explicit: Option<&Path>| resolve_from(&path, data, explicit);
 
         // One real install: it, not the later decoy.
         let one = root.path("one");
@@ -444,8 +508,8 @@ mod tests {
             "C6_RESOLVER_INSTALL_ESCAPE {refused}"
         );
 
-        // Several installs and no readable selection: refused, naming the
-        // explicit path, never the decoy or the newest.
+        // Several installs and no recorded selection: refused, naming the
+        // explicit path, never the decoy, the newest or `latest`.
         let several = root.path("several");
         file(several.join("installs/claude/2.1.316/claude"));
         let newest = file(several.join("installs/claude/2.1.317/claude"));
@@ -477,14 +541,128 @@ mod tests {
 
         // A direct install first on PATH is what the shell runs.
         let direct = std::env::join_paths([decoy.parent().unwrap(), &shims]).unwrap();
-        let found = resolve_without_running(&Resolution {
-            command: "claude",
-            product: "Claude Code",
-            explicit: None,
-            path: Some(direct),
-            data: Some(several.clone()),
-        });
+        let found = resolve_from(&direct, &several, None);
         assert_eq!(found.unwrap(), decoy, "C6_RESOLVER_DIRECT_FIRST");
+    }
+    /// Several installs behind a shim: mise's recorded selection decides for
+    /// both providers, even when it is not the newest install, and a record
+    /// that names anything but an install beside it selects nothing.
+    #[test]
+    fn several_mise_installs_follow_the_recorded_selection() {
+        use std::os::unix::fs::symlink;
+        let root = kinewright_media::test_support::TempDirectory::new_in(
+            &kinewright_media::test_support::workspace_target_dir(),
+            "mise-selection",
+        );
+        let file = |path: PathBuf| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"x").unwrap();
+            std::fs::canonicalize(path).unwrap()
+        };
+        // The two layouts mise unpacks: Claude at the top, Codex under `bin`.
+        for (command, product, inside) in [
+            ("claude", "Claude Code", "claude"),
+            ("codex", "Codex", "bin/codex"),
+        ] {
+            let shims = root.path(&format!("{command}/shims"));
+            file(shims.join("mise"));
+            symlink("mise", shims.join(command)).unwrap();
+            let decoy = file(root.path(&format!("{command}/decoy/{command}")));
+            let path = std::env::join_paths([shims.as_path(), decoy.parent().unwrap()]).unwrap();
+            let data = root.path(&format!("{command}/data"));
+            let installs = data.join("installs").join(command);
+            let [old, chosen, newest] = ["2.1.9", "2.1.10", "2.2.0"]
+                .map(|version| file(installs.join(version).join(inside)));
+            let link = |name: &str, target: &Path| {
+                let _ = std::fs::remove_file(installs.join(name));
+                symlink(target, installs.join(name)).unwrap();
+            };
+            link("latest", Path::new("./2.2.0"));
+            link("2.1", Path::new("./2.1.10"));
+            let resolve = |version: Option<&str>, explicit: Option<&Path>| {
+                resolve_without_running(&Resolution {
+                    command,
+                    product,
+                    explicit: explicit.map(|path| path.as_os_str().to_owned()),
+                    path: Some(path.clone()),
+                    mise_version: version.map(Into::into),
+                    data: Some(data.clone()),
+                })
+            };
+            let refused = |version: Option<&str>| resolve(version, None).unwrap_err().to_string();
+            let variable = explicit_variable(command);
+
+            // `latest` alone is no choice; the refusal names both repairs.
+            let words = refused(None);
+            assert!(
+                words.contains(&format!("Several {product} installs"))
+                    && words.contains(&format!("mise use -g {command}@"))
+                    && words.contains(&variable),
+                "MISE_NO_SELECTION {words}"
+            );
+
+            // The global selection decides, though it is not the newest.
+            link("global", Path::new("./2.1.10"));
+            assert_eq!(resolve(None, None).unwrap(), chosen, "MISE_GLOBAL");
+            assert_eq!(resolve(Some(""), None).unwrap(), chosen, "MISE_EMPTY_ENV");
+
+            // The explicit path still wins, and a bad one still refuses.
+            assert_eq!(resolve(Some("2.2.0"), Some(&old)).unwrap(), old);
+            let words = resolve(None, Some(Path::new(command)))
+                .unwrap_err()
+                .to_string();
+            assert!(words.contains(&format!("{variable} must name")), "{words}");
+
+            // mise's own variable overrides the global selection, by version
+            // or by a selector mise keeps a link for; it is never passed over.
+            for (version, expected) in [("2.1.9", &old), ("2.1", &chosen), ("latest", &newest)] {
+                assert_eq!(&resolve(Some(version), None).unwrap(), expected);
+            }
+            for version in ["9.9.9", "2.1.9 2.2.0", "../claude/2.1.9", "..", "/", "."] {
+                let words = refused(Some(version));
+                assert!(
+                    words.contains(&format!("{} does not name", mise_version_variable(command)))
+                        && words.contains(&variable),
+                    "MISE_ENV_REFUSED {version:?} {words}"
+                );
+            }
+
+            // A record that leaves the folder, chains or dangles is no choice.
+            let outside = root.path(&format!("{command}/outside"));
+            file(outside.join(inside));
+            for target in [
+                outside.as_path(),
+                &installs.join("2.1.10"),
+                Path::new("../../../outside"),
+                Path::new("./2.1.10/../2.2.0"),
+                Path::new("./latest"),
+                Path::new("./9.9.9"),
+                Path::new("."),
+            ] {
+                link("global", target);
+                let words = refused(None);
+                assert!(
+                    words.contains("records no global version"),
+                    "MISE_REDIRECTED {target:?} {words}"
+                );
+            }
+
+            // A real folder named `global` is the person's, not a record.
+            std::fs::remove_file(installs.join("global")).unwrap();
+            file(installs.join("global").join(inside));
+            assert!(refused(None).contains("records no global version"));
+            std::fs::remove_dir_all(installs.join("global")).unwrap();
+
+            // The selected install may not lend an executable from elsewhere,
+            // and another install never stands in for it.
+            link("global", Path::new("./2.1.10"));
+            std::fs::remove_file(&chosen).unwrap();
+            symlink(&decoy, &chosen).unwrap();
+            assert!(
+                refused(None).contains("inside its own folder"),
+                "MISE_SELECTED_ESCAPE"
+            );
+        }
     }
     #[test]
     fn te15_b1_fix_two_installs_keep_the_repair_words() {
@@ -502,6 +680,7 @@ mod tests {
                 product,
                 explicit: None,
                 path: None,
+                mise_version: None,
                 data: Some(temp.root().into()),
             })
             .unwrap_err();

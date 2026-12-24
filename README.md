@@ -71,11 +71,13 @@ Kinewright is a **native desktop** video editor for Linux, written in Rust, not 
   - [Kiro CLI](https://kiro.dev/docs/cli) (Kiro subscription)
   - [Devin](https://docs.devin.ai) (Devin subscription)
   - [Copilot CLI](https://docs.github.com/copilot/how-tos/copilot-cli) (Copilot subscription)
-- Everything else (FFmpeg, Cohere Transcribe 2 runtime, NeMo-Speech) is bundled or downloaded automatically
+- FFmpeg and both speech runtimes are included. For transcripts, choose **Download** when Kinewright shows the model and its size. You can keep editing without downloading it.
 
 **Install**
 
 There is no published release yet, so build from source (below). When releases are cut, each one publishes a native Linux x64 tarball on [Releases](https://github.com/CanadaApollo6/Kinewright/releases) — see [docs/RELEASING.md](docs/RELEASING.md). Manual editing works with no setup; the chat panel lights up automatically when it detects an agent CLI.
+
+Studio runs the `claude` or `codex` your `PATH` names. When that is a [mise](https://mise.jdx.dev) shim and mise keeps several versions, Studio uses the one mise has selected: `MISE_CLAUDE_VERSION` or `MISE_CODEX_VERSION` if set, otherwise your global version (`mise use -g claude@<version>`, mise 2026.10.8 or later). A project's own mise configuration is ignored. To choose an executable yourself, set `KINEWRIGHT_CLAUDE_EXECUTABLE` or `KINEWRIGHT_CODEX_EXECUTABLE` to its full path. Studio never guesses: with no selection it stops and says how to make one.
 
 **Build from source**
 
@@ -157,7 +159,7 @@ Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for the bui
 
 ## License
 
-[GPL-3.0-only](LICENSE). Kinewright bundles a GPL build of [FFmpeg](https://ffmpeg.org/) (which is why the GPL is a feature here, not a constraint), the [Inter](https://rsms.me/inter/) and [JetBrains Mono](https://www.jetbrains.com/lp/mono/) typefaces (SIL OFL 1.1), an isolated MIT-licensed Cohere Transcribe 2 runtime (`cohere_v2_c`, built from CrispASR, ggml, and llamafile_sgemm), and the Apache-2.0 [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) runtime. It downloads Cohere Transcribe 2 (2B or Nano) GGUF weights under Apache-2.0 on first use, or NVIDIA Parakeet TDT v3 weights under CC-BY-4.0 for 16 additional European language hints; see [transcription assets](docs/TRANSCRIPTION.md), [Cohere model notices](LICENSES/Cohere-models-NOTICE.txt), and [NVIDIA model notices](LICENSES/NVIDIA-models-NOTICE.txt).
+[GPL-3.0-only](LICENSE). Kinewright bundles a GPL build of [FFmpeg](https://ffmpeg.org/) (which is why the GPL is a feature here, not a constraint), the [Inter](https://rsms.me/inter/) and [JetBrains Mono](https://www.jetbrains.com/lp/mono/) typefaces (SIL OFL 1.1), an isolated MIT-licensed Cohere Transcribe 2 runtime (`cohere_v2_c`, built from CrispASR, ggml, and llamafile_sgemm), and the Apache-2.0 [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) runtime. With your approval, the editor downloads Cohere Transcribe 2 (2B or Nano) GGUF weights under Apache-2.0, or NVIDIA Parakeet TDT v3 weights under CC-BY-4.0 for 16 additional European language hints. See [transcription assets](docs/TRANSCRIPTION.md), [Cohere model notices](LICENSES/Cohere-models-NOTICE.txt), and [NVIDIA model notices](LICENSES/NVIDIA-models-NOTICE.txt).
 
 ---
 

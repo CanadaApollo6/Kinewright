@@ -5004,6 +5004,11 @@ fn wait_for_transcript_result(
                 )));
             }
             TranscriptStatus::Failed(error) => return Err(EvalError::Fixture(error)),
+            TranscriptStatus::AwaitingModel { model_name, .. } => {
+                return Err(EvalError::Fixture(format!(
+                    "asset {label} needs {model_name}, which is not installed"
+                )));
+            }
             _ => {}
         }
         if Instant::now() >= deadline {

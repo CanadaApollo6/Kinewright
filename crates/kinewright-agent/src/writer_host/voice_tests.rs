@@ -462,6 +462,14 @@ mod tests {
                 }) {
                     assert!(status.text.is_empty());
                     assert_eq!(status.voice.audio_ref, upload.audio);
+                    assert_eq!(
+                        status.awaiting_model, !silence,
+                        "only a missing model offers its download"
+                    );
+                    assert!(
+                        !temp.path("no-model").join("models").exists(),
+                        "a voice note never installs the model itself"
+                    );
                     break;
                 }
                 assert!(
@@ -700,6 +708,7 @@ mod tests {
                         end_micros: 900_000,
                     }])),
                     progress: "Saving transcript".into(),
+                    awaiting_model: false,
                 },
             );
         }
@@ -786,6 +795,7 @@ mod tests {
                     }])),
                     envelope,
                     progress: "Saving transcript".into(),
+                    awaiting_model: false,
                 },
             );
             owner.owner().unwrap().voice_note(&upload.note).unwrap()

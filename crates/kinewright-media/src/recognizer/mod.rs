@@ -7,7 +7,7 @@ pub(crate) mod queue;
 use kinewright_core::ExportCancellation;
 pub use model::{
     COHERE_2B_MODEL, COHERE_NANO_MODEL, ENGLISH_MODEL, Engine, ModelError, ModelFile, ModelSpec,
-    PARAKEET_MODEL, provision,
+    PARAKEET_MODEL, model_by_id, provision,
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::Path};

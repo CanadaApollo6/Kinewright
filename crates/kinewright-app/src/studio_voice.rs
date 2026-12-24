@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-type Reply = Receiver<Result<HostReply, String>>;
+type Reply = Receiver<Result<(HostReply, Option<u64>), String>>;
 struct UploadReply {
     descriptor: VoiceUpload,
     result: Result<HostReply, String>,
@@ -63,6 +63,8 @@ struct PendingChoice {
 #[serde(deny_unknown_fields)]
 pub(crate) struct KeptVoice {
     comment: CommentId,
+    #[serde(skip)]
+    model_installs_seen: u64,
     capture: Option<crate::recording::feedback_capture::KeptCapture>,
     upload: Option<VoiceUpload>,
     status: Option<kinewright_agent::writer_host::VoiceStatus>,
@@ -229,6 +231,7 @@ impl KinewrightApp {
             .entry(note.clone())
             .or_insert_with(|| KeptVoice {
                 comment,
+                model_installs_seen: 0,
                 capture: None,
                 upload: None,
                 status: None,
@@ -794,9 +797,20 @@ impl KinewrightApp {
                 }
                 if let Some(rx) = &reply {
                     match rx.try_recv() {
-                        Ok(Ok(response)) => {
+                        Ok(Ok((response, installation))) => {
                             reply = None;
                             if let Some(updated) = response.voice {
+                                if response.error.is_none()
+                                    && let Some(installation) = installation
+                                    && let Some(draft) = self
+                                        .focused_mut()
+                                        .studio
+                                        .feedback
+                                        .voices
+                                        .get_mut(&updated.voice.note_id)
+                                {
+                                    draft.model_installs_seen = installation;
+                                }
                                 status = updated;
                                 keep = true;
                                 if !self.focused().studio.voice.edited {
@@ -825,13 +839,22 @@ impl KinewrightApp {
                 {
                     if let Ok(client) = self.voice_client() {
                         let note = status.voice.note_id.clone();
+                        let installs = self.lut_publisher.speech_models().installs();
+                        let draft = self.focused().studio.feedback.voices.get(&note);
+                        let retry = status.awaiting_model
+                            && draft.is_some_and(|d| installs > d.model_installs_seen);
                         let (tx, rx) = std::sync::mpsc::sync_channel(1);
                         if std::thread::Builder::new()
                             .name("studio-voice-status".into())
                             .spawn(move || {
+                                let first = if retry {
+                                    HostCommand::StartTranscription { note: note.clone() }
+                                } else {
+                                    HostCommand::VoiceStatus { note: note.clone() }
+                                };
                                 let _ = tx.send(
                                     client
-                                        .request(HostCommand::VoiceStatus { note: note.clone() })
+                                        .request(first)
                                         .and_then(|reply| {
                                             if reply
                                                 .voice
@@ -845,6 +868,7 @@ impl KinewrightApp {
                                                 Ok(reply)
                                             }
                                         })
+                                        .map(|reply| (reply, retry.then_some(installs)))
                                         .map_err(|e| e.to_string()),
                                 );
                             })
@@ -879,8 +903,10 @@ impl KinewrightApp {
         let mut retry = false;
         let mut choose = false;
         let mut transcribe = None;
+        let mut offer_model = false;
         let mut edited = false;
         let mut selected = None;
+        let installs = self.lut_publisher.speech_models().installs();
         let drafts = self
             .focused()
             .studio
@@ -926,7 +952,8 @@ impl KinewrightApp {
             }
         }
         ui.group(|ui| {
-            let voice = &mut self.focused_mut().studio.voice;
+            let studio = &mut self.focused_mut().studio;
+            let voice = &mut studio.voice;
             ui.label("Spoken note");
             if !voice.message.is_empty() {
                 use crate::display_text::{ROW_CHARS, copyable_label, display_text};
@@ -980,6 +1007,13 @@ impl KinewrightApp {
                     if ui.button("Transcribe saved audio").clicked() {
                         transcribe = Some(status.voice.note_id.clone());
                     }
+                    // A finished download retries by itself on the next poll.
+                    offer_model = status.awaiting_model
+                        && studio
+                            .feedback
+                            .voices
+                            .get(&status.voice.note_id)
+                            .is_none_or(|draft| installs <= draft.model_installs_seen);
                 }
                 State::Idle => {
                     stop = ui
@@ -989,6 +1023,9 @@ impl KinewrightApp {
                 }
             }
         });
+        if offer_model {
+            self.speech_model_offer(ui, kinewright_media::recognizer::default_model());
+        }
         if edited && let Err(why) = self.keep_voice_editor() {
             self.focused_mut().studio.voice.message = why;
         }
@@ -1394,6 +1431,101 @@ mod tests {
     ) {
         reopen_at(app, fixture, engine, None);
     }
+    #[test]
+    fn a_spoken_note_offers_the_missing_model_and_retries_after_the_download() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        fn saved_awaiting(app: &KinewrightApp) -> bool {
+            matches!(
+                &app.focused().studio.voice.state,
+                State::Saved { status, .. } if status.awaiting_model
+            )
+        }
+        fn poll_until(app: &mut KinewrightApp, ready: impl Fn(&KinewrightApp) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !ready(app) {
+                app.voice_frame();
+                assert!(
+                    Instant::now() < deadline,
+                    "{}",
+                    app.focused().studio.voice.message
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        // A provisioned root would transcribe the tone instead of waiting for a model.
+        if std::env::var_os("KINEWRIGHT_STUDIO_VOICE_MODEL_DATA_DIR").is_some() {
+            return;
+        }
+        hosted_case(|app, fixture, engine| {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&attempts);
+            let models = engine.speech_models();
+            models.set_test_installer(move |_, data, _, _| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(data.to_path_buf())
+            });
+            let tone = fixture.root.path("tone.wav");
+            run_ffmpeg(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=16000",
+                    "-t",
+                    "0.25",
+                    "-ac",
+                    "1",
+                    "-c:a",
+                    "pcm_s16le",
+                ],
+                &tone,
+            );
+            let record = |app: &mut KinewrightApp| {
+                app.begin_spoken_note(crate::recording::FeedbackInput::Wav(tone.clone()))
+                    .unwrap();
+                let captured = finished(app);
+                send_capture(app, captured, false);
+                wait_saved(app);
+                poll_until(app, saved_awaiting);
+                app.focused().studio.voice.note.clone().unwrap()
+            };
+            let earliest = record(app);
+            let earlier = record(app);
+            let current = record(app);
+
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| app.voice_controls(ui));
+            let painted = crate::theme::painted_text(&output).join("\n");
+            assert!(
+                painted.contains("Transcripts need a speech model"),
+                "{painted}"
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 0);
+            let at = crate::ix1_tests::layout_text_position(&output, |text| {
+                text.starts_with("Download (")
+            });
+            let _ = crate::ix1_tests::click_text(&ctx, at, egui::PointerButton::Primary, |ui| {
+                app.voice_controls(ui);
+            });
+            // Leave the first two jobs unpolled when switching notes. The third
+            // must still get a slot once either transcription has finished.
+            for note in [current, earlier, earliest] {
+                if app.focused().studio.voice.note.as_ref() != Some(&note) {
+                    app.restore_spoken_note(&note).unwrap();
+                }
+                poll_until(app, |app| {
+                    matches!(&app.focused().studio.voice.state,
+                    State::Saved { status, reply: None, .. } if status.voice.note_id == note
+                        && status.progress == "Transcribing…" && !status.awaiting_model)
+                });
+            }
+            // The fake installer leaves this host without weights.
+            poll_until(app, saved_awaiting);
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(models.installs(), 1);
+        });
+    }
     /// Close this host and reopen `path`, or the project's own path.
     fn reopen_at(
         app: &mut KinewrightApp,
@@ -1763,6 +1895,7 @@ mod tests {
                     NoteId::fresh().unwrap(),
                     KeptVoice {
                         comment: comment.clone(),
+                        model_installs_seen: 0,
                         capture: None,
                         upload: None,
                         status: None,

@@ -23,6 +23,9 @@ pub struct VoiceStatus {
     pub capture_error: Option<String>,
     pub progress: String,
     pub text: String,
+    /// The last attempt stopped because the speech model is not installed.
+    #[serde(default)]
+    pub awaiting_model: bool,
 }
 pub(super) struct Job {
     pub(super) note: VoiceNoteHandle,
@@ -31,6 +34,13 @@ pub(super) struct Job {
     pub(super) completion: Option<VoiceTranscript>,
     pub(super) envelope: MetadataEnvelope,
     pub(super) progress: String,
+    pub(super) awaiting_model: bool,
+}
+
+impl Job {
+    fn occupies_slot(&self) -> bool {
+        self.task.is_some() || self.completion.is_some()
+    }
 }
 
 impl HostClient {
@@ -294,31 +304,21 @@ impl HostCommandOwner {
                             capture_error: log.capture_status.and_then(|s| s.capture_error),
                             progress: "Audio saved".into(),
                             text: String::new(),
+                            awaiting_model: false,
                         }
                     },
                 );
             }
             HostCommand::StartTranscription { note } => {
-                if self
-                    .voice_jobs
-                    .values()
-                    .filter(|job| job.task.is_some() || job.completion.is_some())
-                    .count()
-                    >= 2
-                {
-                    return Err(BundleError::Capacity("voice inference and pending slot").into());
-                }
                 if self.voice_jobs.contains_key(&note) {
                     self.poll_voice(&note)?;
                 }
                 let handle = self.owner()?.voice_note(&note)?;
                 let voice = handle.snapshot()?.voice;
                 if voice.original_asr_ref.is_none()
-                    && !self
-                        .voice_jobs
-                        .get(&note)
-                        .is_some_and(|j| j.task.is_some() || j.completion.is_some())
+                    && !self.voice_jobs.get(&note).is_some_and(Job::occupies_slot)
                 {
+                    self.require_voice_slot()?;
                     let data_dir = self
                         .config
                         .data_dir
@@ -349,6 +349,7 @@ impl HostCommandOwner {
                             completion: None,
                             envelope,
                             progress: "Transcribing…".into(),
+                            awaiting_model: false,
                         },
                     );
                 }
@@ -404,6 +405,26 @@ impl HostCommandOwner {
         }
         Ok(())
     }
+    fn require_voice_slot(&mut self) -> Result<(), HostError> {
+        // The editor polls only the open note. Collect completions left by
+        // switching notes before refusing a third request.
+        let busy: Vec<_> = self
+            .voice_jobs
+            .iter()
+            .filter(|(_, job)| job.occupies_slot())
+            .map(|(note, _)| note.clone())
+            .collect();
+        if busy.len() < 2 {
+            return Ok(());
+        }
+        for note in busy {
+            self.poll_voice(&note)?;
+            if !self.voice_jobs[&note].occupies_slot() {
+                return Ok(());
+            }
+        }
+        Err(BundleError::Capacity("voice inference and pending slot").into())
+    }
     fn poll_voice(&mut self, note: &NoteId) -> Result<(), HostError> {
         let Some(mut job) = self.voice_jobs.remove(note) else {
             return Ok(());
@@ -415,9 +436,10 @@ impl HostCommandOwner {
                         job.task = None;
                         match done.result {
                             Ok(t) => {
+                                job.awaiting_model = matches!(t, VoiceTranscript::AwaitingModel);
                                 job.progress = match &t {
                                     VoiceTranscript::AwaitingModel => format!(
-                                        "{} is not installed. Audio is saved; install the model to transcribe.",
+                                        "{} is not installed. Audio is saved; download the model to transcribe.",
                                         kinewright_media::recognizer::default_model().name
                                     ),
                                     VoiceTranscript::NoSpeech => {
@@ -499,6 +521,10 @@ impl HostCommandOwner {
                 |j| j.progress.clone(),
             ),
             text,
+            awaiting_model: self
+                .voice_jobs
+                .get(note)
+                .is_some_and(|job| job.awaiting_model),
             voice: snapshot.voice,
             anchor: snapshot.anchor,
             complete: snapshot.complete,
