@@ -13,8 +13,14 @@ through a partial occlusion against busy shelves. One correction at frame
 100 reduced mean position error over frames 101–117 from 20.38 to 5.00
 pixels at 320×240. The tracker held its position for the last four frames.
 
-**Next** · Try [independent lower thirds](AGENT-EDITING-REVIEW.md#reuse-a-lower-third-with-a-new-name)
-on an interview, then let template authors name and expose selected fields.
+A local edit of [Dan Streible's interview with Helen Hill](https://commons.wikimedia.org/wiki/File:HelenHillInterview.theora.ogv)
+placed two [independent lower thirds](AGENT-EDITING-REVIEW.md#reuse-a-lower-third-with-a-new-name)
+over eight silent seconds. Moving the bar to the lower right kept it clear
+of Hill's mouth. The two copies retained their own text, colour and animation
+through undo, redo and reopening. The check compared 18 preview frames with
+the decoded H.264 export on software Vulkan.
+
+**Next** · Let template authors name and expose selected fields.
 [Composite shots](#1-composite-shots-mo3) still need a real edit on Riel's desktop.
 
 ## Development priorities
