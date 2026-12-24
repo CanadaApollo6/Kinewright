@@ -90,7 +90,7 @@ jobs:
       #
       # One call compiles the crate once instead of once per harness. On this runner
       # all fourteen took 280 s with -j 2 and 351 s with -j 4. Used memory peaked at
-      # 2.3 GB. The count must match the list, so a renamed proof cannot drop out.
+      # 2.3 GB. Kani matches harness names by substring, so check the total and every name.
       - name: Verify admitted proofs
         run: |
           set -euo pipefail
@@ -105,3 +105,6 @@ jobs:
           cargo kani -p kinewright-core "${harnesses[@]/#/--harness=}" -j 2 --output-format terse | tee kani.log
           count=${#harnesses[@]}
           grep -qF "Complete - $count successfully verified harnesses, 0 failures, $count total." kani.log
+          for harness in "${harnesses[@]}"; do
+            grep -q "Checking harness [a-z0-9_:]*::$harness\.\.\." kani.log || { echo "$harness did not run"; exit 1; }
+          done
