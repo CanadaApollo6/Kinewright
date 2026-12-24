@@ -902,7 +902,7 @@ fn composite_expected_overlay(
                 ..clip_title.clone()
             };
             transition.alpha *= title_alpha(frozen_document, clip, &expected_title, project_at)?;
-            let rendered = rasterizer.rasterize(&expected_title, resolution)?;
+            let rendered = rasterizer.rasterize(&expected_title.evaluated_at(local), resolution)?;
             (rendered.width, rendered.height, rendered.rgba)
         }
         OverlayPixels::PinnedImage {

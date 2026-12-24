@@ -24,7 +24,7 @@ pub const PROVEN_VALUE_BOUND: i64 = 1_000_000;
 pub const MAX_KEY_FRAME_OFFSET: i64 = 1 << 40;
 
 /// Interpolation applied from a keyframe to the next keyframe.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[serde(deny_unknown_fields)]
 pub enum KeyframeInterpolation {
@@ -45,7 +45,7 @@ pub enum KeyframeInterpolation {
 }
 
 /// One exact, clip-local parameter value on an automation curve.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Keyframe {
     /// Exact frame in the owner's time base. Effect operations use clip-local
@@ -77,7 +77,7 @@ const fn i64_is_zero(value: &i64) -> bool {
 ///
 /// Evaluation is entirely integer based so preview, export, undo/redo, and
 /// agent inspection agree at every project frame.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AutomationCurve {
     pub keyframes: Vec<Keyframe>,

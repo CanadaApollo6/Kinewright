@@ -979,7 +979,13 @@ impl KinewrightMcp {
                         ),
                     }));
                 };
-                if document_title != &title_layer.title {
+                // The resolver has already picked the word count for this frame.
+                let expected_title = kinewright_core::Title {
+                    words_revealed: title_layer.title.words_revealed,
+                    words_revealed_curve: None,
+                    ..document_title.clone()
+                };
+                if expected_title != title_layer.title {
                     return Ok(color_proof_error_result(ColorProofError::RenderFailed {
                         stage: "visual_layer_resolution",
                         message: format!(

@@ -282,12 +282,14 @@ fn visual_layers_on(
                 }));
             }
             ClipContent::Title(title) => {
+                let title = title
+                    .evaluated_at(TimeCode(project_at.0.saturating_sub(clip.timeline_start.0)));
                 let mut transition = transition;
-                transition.alpha *= title_alpha_on(timeline, clip, title, project_at)?;
+                transition.alpha *= title_alpha_on(timeline, clip, &title, project_at)?;
                 layers.push(TimelineVisualLayer::Title(TimelineTitleLayer {
                     track: track.id,
                     clip: clip.id,
-                    title: title.clone(),
+                    title,
                     effects,
                     transition,
                     blend_mode,
@@ -762,6 +764,9 @@ fn title_alpha_on(
         .clip_duration(clip)
         .map_err(|error| MediaError::Backend(error.to_string()))?;
     let offset = project_at.0.saturating_sub(clip.timeline_start.0);
+    if !title.background_scrim && title.evaluated_at(TimeCode(offset)).words_revealed == Some(0) {
+        return Ok(0.0);
+    }
     let remaining = duration.0.saturating_sub(offset).saturating_sub(1);
     let fade_in = if title.fade_in_frames.0 <= 1 {
         1.0
@@ -1115,6 +1120,63 @@ mod tests {
             panic!("top track must resolve to a title layer");
         };
         assert!(title.transition.alpha.abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn title_layers_carry_the_words_shown_at_each_frame() {
+        let key = |at, value| Keyframe {
+            at: TimeCode(at),
+            value,
+            interpolation: KeyframeInterpolation::Linear,
+            tangent_in: 0,
+            tangent_out: 0,
+        };
+        let mut document = fixture();
+        let clip = &mut document.tracks[0].clips[0];
+        clip.timeline_start = TimeCode(2);
+        clip.source_range = TimeCode(0)..TimeCode(8);
+        clip.content = ClipContent::Title(Title {
+            text: "One two".to_owned(),
+            background_scrim: false,
+            words_revealed_curve: Some(Box::new(AutomationCurve {
+                motion: None,
+                keyframes: vec![key(0, 0), key(4, 2)],
+            })),
+            ..Title::default()
+        });
+        document.tracks[0].clips.truncate(1);
+        document.tracks.truncate(1);
+
+        let shown = |document: &Document, at| {
+            let layers = visual_layers_at(document, TimeCode(at)).unwrap();
+            let [TimelineVisualLayer::Title(layer)] = layers.as_slice() else {
+                panic!("one title layer at frame {at}");
+            };
+            assert_eq!(layer.title.words_revealed_curve, None);
+            (
+                layer.title.words_revealed,
+                layer.transition.alpha > f32::EPSILON,
+            )
+        };
+        // Clip-local frames 0, 1, 3 and 4. Linear counts round to the nearest word.
+        assert_eq!(shown(&document, 2), (Some(0), false), "nothing to draw");
+        assert_eq!(shown(&document, 3), (Some(1), true));
+        assert_eq!(
+            shown(&document, 5),
+            (None, true),
+            "1.5 rounds up to every word"
+        );
+        assert_eq!(shown(&document, 9), (None, true));
+
+        let ClipContent::Title(title) = &mut document.tracks[0].clips[0].content else {
+            unreachable!("the clip is the title set above");
+        };
+        title.background_scrim = true;
+        assert_eq!(
+            shown(&document, 2),
+            (Some(0), true),
+            "the scrim still draws"
+        );
     }
 
     #[test]

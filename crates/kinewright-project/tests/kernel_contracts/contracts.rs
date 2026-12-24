@@ -580,6 +580,10 @@ fn document_and_every_operation_variant_round_trip_through_json() {
             name: "text".to_owned(),
             value: ParamValue::Text("Chapter one".to_owned()),
         },
+        Operation::SetTitleRevealCurve {
+            clip: ClipId(1),
+            curve: None,
+        },
         Operation::SetClipAudio {
             clip: ClipId(1),
             gain_tenth_db: -60,

@@ -12,10 +12,10 @@ use kinewright_core::{
     LutAssetSource, LutAvailabilityKind, LutAvailabilityStatus, LutNodeParams,
     MARKER_COLOR_TOKEN_COUNT, MATTE_MIX_BASIS_POINTS_MAX, MATTE_WINDOW_LIMIT, MAX_KEY_FRAME_OFFSET,
     Marker, MarkerId, MatteParams, MatteQualifierParams, MatteWindowParams, MediaKind, Operation,
-    ParamValue, ResolvedCurves, TITLE_COLORS, TITLE_FONT_SIZES, TRANSITION_DESCRIPTORS, TimeCode,
-    Title, TitlePosition, TrackKind, Transition, color_node_inactive_reason,
-    effect_compatibility_stage, envelope_coalesce_key, is_audio_effect, is_legacy_display_effect,
-    is_lut_color_node, is_matte_capable_color_node, is_matte_parameter,
+    ParamValue, ResolvedCurves, TITLE_COLORS, TITLE_FONT_SIZES, TITLE_MAX_WORDS,
+    TRANSITION_DESCRIPTORS, TimeCode, Title, TitlePosition, TrackKind, Transition,
+    color_node_inactive_reason, effect_compatibility_stage, envelope_coalesce_key, is_audio_effect,
+    is_legacy_display_effect, is_lut_color_node, is_matte_capable_color_node, is_matte_parameter,
 };
 use kinewright_media::BuiltinLook;
 
@@ -1701,6 +1701,14 @@ impl KinewrightApp {
             }
         }
         let clip_duration = title_document.clip_duration(clip).unwrap_or(TimeCode::ZERO);
+        word_reveal_section(
+            ui,
+            clip.id,
+            title,
+            playhead_local,
+            clip_duration,
+            &mut pending,
+        );
         // N5 K5: audio-only clips show no MOTION section at all.
         if clip_shows_motion(&title_document, clip) {
             motion_section(
@@ -4683,7 +4691,7 @@ pub(crate) fn is_motion_effect(name: &str) -> bool {
 /// MO1 R25: the §4 motion operations, defined once — the rebuilt parity test
 /// enumerates this list against the agent's operation registry.
 #[cfg(test)]
-pub(crate) const MOTION_OPERATIONS: [&str; 11] = [
+pub(crate) const MOTION_OPERATIONS: [&str; 12] = [
     "UpsertEffectKeyframe",
     "RemoveEffectKeyframe",
     "SetEffectEnabled",
@@ -4695,6 +4703,7 @@ pub(crate) const MOTION_OPERATIONS: [&str; 11] = [
     "SetEffectParam",
     "AddEffect",
     "RemoveEffect",
+    "SetTitleRevealCurve",
 ];
 
 pub(crate) fn motion_gui_senders(operation: &str) -> Option<&'static [&'static str]> {
@@ -4720,6 +4729,11 @@ pub(crate) fn motion_gui_senders(operation: &str) -> Option<&'static [&'static s
         ]),
         "SetEffectParam" => Some(&["effect editor (static edits)", "plan 'Apply' confirmation"]),
         "AddEffect" => Some(&["MOTION '+ effect' buttons", "plan 'Apply' confirmation"]),
+        "SetTitleRevealCurve" => Some(&[
+            "title inspector (word rows, '+ Key at playhead')",
+            "timeline key lane (hover + Delete)",
+            "plan 'Apply' confirmation",
+        ]),
         "plan_motion" => Some(&["plan 'Apply' confirmation"]),
         _ => None,
     }
@@ -5978,6 +5992,135 @@ fn title_param_operation(clip: ClipId, name: &str, value: ParamValue) -> Operati
         clip,
         name: name.to_owned(),
         value,
+    }
+}
+
+/// The slider for a title whose word count is fixed.
+fn word_count_slider(
+    ui: &mut egui::Ui,
+    clip: ClipId,
+    shown: i64,
+    total: i64,
+    pending: &mut InspectorEdits,
+) {
+    let mut value = shown;
+    let slider = ui.add(crate::inspector_ui::intent_slider(
+        &mut value,
+        0..=total,
+        |slider| slider.text("Words shown").integer(),
+    ));
+    if slider.drag_started() {
+        pending.begin_gesture();
+    }
+    if slider.changed() {
+        let words = if value >= total {
+            i64::from(TITLE_MAX_WORDS)
+        } else {
+            value
+        };
+        let operation = title_param_operation(clip, "words_revealed", ParamValue::Integer(words));
+        if is_live_drag(&slider) {
+            pending.push_live_value(
+                operation,
+                format!("title_param:{}:words_revealed", clip.0),
+                value == shown,
+            );
+        } else {
+            pending.push_value(operation, value == shown);
+        }
+    }
+}
+
+/// How many words of a title show: a slider, or the rows of its keys.
+fn word_reveal_section(
+    ui: &mut egui::Ui,
+    clip: ClipId,
+    title: &Title,
+    playhead_local: i64,
+    clip_duration: TimeCode,
+    pending: &mut InspectorEdits,
+) {
+    let total = i64::try_from(title.word_count()).unwrap_or(i64::MAX);
+    let curve = title.words_revealed_curve.as_deref();
+    if total == 0 && curve.is_none() {
+        return;
+    }
+    let every_word = i64::from(TITLE_MAX_WORDS);
+    let at = TimeCode(playhead_local.clamp(-MAX_KEY_FRAME_OFFSET, MAX_KEY_FRAME_OFFSET));
+    let shown = title
+        .evaluated_at(at)
+        .words_revealed
+        .map_or(total, i64::from);
+    let live_key = format!("title_reveal:{}", clip.0);
+    let mut next: Option<CurveWrite> = None;
+    let mut live = false;
+    if let Some(curve) = curve {
+        ui.horizontal(|ui| {
+            ui.label(format!("Words shown: {shown} of {total}"));
+            ui.colored_label(color::STATUS_WARNING, "KEYFRAMED");
+        });
+        let focus = ui
+            .data(|data| {
+                data.get_temp::<(ClipId, TimeCode)>(egui::Id::new(
+                    crate::timeline_ui::KEYFRAME_FOCUS_MEMORY_ID,
+                ))
+            })
+            .filter(|(focused_clip, _)| *focused_clip == clip)
+            .map(|(_, frame)| frame);
+        for (index, key) in curve.keyframes.iter().enumerate() {
+            let focused = focus == Some(key.at);
+            let action = keyframe_row(ui, &live_key, curve, index, -MAX_KEY_FRAME_OFFSET, focused);
+            if action.gesture_started {
+                pending.begin_gesture();
+            }
+            if let Some(applied) = apply_keyframe_row_action(
+                curve,
+                index,
+                &action,
+                0..=every_word,
+                -MAX_KEY_FRAME_OFFSET,
+            ) {
+                live = action.live && !action.removed;
+                next = Some(applied);
+            }
+        }
+    } else {
+        word_count_slider(ui, clip, shown, total, pending);
+    }
+    ui.horizontal(|ui| {
+        let add = ui
+            .add_enabled(
+                frame_in_clip(at, clip_duration),
+                egui::Button::new(MOTION_ADD_KEY).small(),
+            )
+            .on_hover_text("Add a key at the playhead, holding the words shown there.");
+        crate::mixer_ui::record_strip_rect("title_reveal_add_key", add.rect);
+        if add.clicked() {
+            let value = curve.and_then(|curve| curve.value_at(at)).unwrap_or(shown);
+            next = Some(CurveWrite::Set(upsert_keyframe(curve, at, value)));
+            live = false;
+        }
+        let clear = ui
+            .add_enabled(curve.is_some(), egui::Button::new(MOTION_CLEAR).small())
+            .on_hover_text("Remove the word keys.");
+        crate::mixer_ui::record_strip_rect("title_reveal_clear", clear.rect);
+        if clear.clicked() {
+            next = Some(CurveWrite::Clear);
+            live = false;
+        }
+    });
+    if let Some(applied) = next {
+        let next_curve = applied.into_curve();
+        let unchanged = next_curve.as_ref() == curve;
+        let operation = Operation::SetTitleRevealCurve {
+            clip,
+            curve: next_curve,
+        };
+        if live {
+            pending.push_live_value(operation, live_key, unchanged);
+        } else {
+            pending.push_value(operation, unchanged);
+        }
     }
 }
 
@@ -12890,7 +13033,7 @@ mod tests {
             .collect();
         assert_eq!(
             MOTION_OPERATIONS.len(),
-            11,
+            12,
             "the §4 motion set, pinned so a quiet add/remove fails here"
         );
         for operation in MOTION_OPERATIONS {
@@ -12960,6 +13103,77 @@ mod tests {
             );
             (crate::mixer_ui::take_strip_rects(), pending)
         })
+    }
+
+    /// Press one recorded word reveal control and return the frame's edits.
+    fn press_word_reveal_button(
+        title: &Title,
+        playhead_local: i64,
+        button: &str,
+    ) -> InspectorEdits {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        press_recorded(button, |events, time| {
+            let mut pending = InspectorEdits::default();
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 400.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = crate::mixer_ui::take_strip_rects();
+                    word_reveal_section(
+                        ui,
+                        ClipId(2),
+                        title,
+                        playhead_local,
+                        TimeCode(30),
+                        &mut pending,
+                    );
+                },
+            );
+            (crate::mixer_ui::take_strip_rects(), pending)
+        })
+    }
+
+    #[test]
+    fn title_word_keys_are_added_at_the_playhead_and_cleared() {
+        let reveal = |keys: &[(i64, i64)]| Operation::SetTitleRevealCurve {
+            clip: ClipId(2),
+            curve: (!keys.is_empty()).then(|| AutomationCurve {
+                motion: None,
+                keyframes: keys
+                    .iter()
+                    .map(|(at, value)| sender_key(*at, *value))
+                    .collect(),
+            }),
+        };
+        let mut title = Title {
+            text: "One two three four".to_owned(),
+            ..Title::default()
+        };
+        // The first key holds what the title already shows: every word.
+        assert_eq!(
+            press_word_reveal_button(&title, 9, "title_reveal_add_key").operations(),
+            [reveal(&[(9, 4)])]
+        );
+        title.words_revealed_curve = Some(Box::new(AutomationCurve {
+            motion: None,
+            keyframes: vec![sender_key(0, 0), sender_key(20, 4)],
+        }));
+        assert_eq!(
+            press_word_reveal_button(&title, 10, "title_reveal_add_key").operations(),
+            [reveal(&[(0, 0), (10, 2), (20, 4)])]
+        );
+        assert_eq!(
+            press_word_reveal_button(&title, 10, "title_reveal_clear").operations(),
+            [reveal(&[])]
+        );
     }
 
     /// One clip + video asset document for the header drivers.
@@ -13343,6 +13557,22 @@ mod tests {
                         &header_static.tracks[0].clips[0].clone(),
                         9,
                         "clip_enable_toggle",
+                    )
+                    .operations()
+                    .to_vec(),
+                ),
+            ),
+            (
+                "SetTitleRevealCurve",
+                "title inspector + Key",
+                sender_variants(
+                    press_word_reveal_button(
+                        &Title {
+                            text: "One two".to_owned(),
+                            ..Title::default()
+                        },
+                        9,
+                        "title_reveal_add_key",
                     )
                     .operations()
                     .to_vec(),

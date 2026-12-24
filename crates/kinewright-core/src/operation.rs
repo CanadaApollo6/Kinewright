@@ -415,6 +415,17 @@ pub enum Operation {
         name: String,
         value: ParamValue,
     },
+    /// Replace or clear the keys that reveal a title's words, in clip-local
+    /// frames.
+    SetTitleRevealCurve {
+        clip: ClipId,
+        /// Values are word counts, 0..=256. Keys may lie outside the clip.
+        /// `null` clears the curve. The field is required: an omitted `curve`
+        /// is an error, never a silent clear.
+        #[serde(deserialize_with = "deserialize_required_curve")]
+        #[schemars(required, with = "RequiredNullableCurve")]
+        curve: Option<AutomationCurve>,
+    },
     /// Replace all constant audio shaping values for one media clip.
     SetClipAudio {
         clip: ClipId,
@@ -1722,6 +1733,9 @@ fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<(), OpError> 
         ),
         Operation::SetTitleParam { clip, name, value } => {
             set_title_param(doc, *clip, name, value.clone())
+        }
+        Operation::SetTitleRevealCurve { clip, curve } => {
+            set_title_reveal_curve(doc, *clip, curve.as_ref())
         }
         Operation::SetClipAudio {
             clip,
@@ -3504,6 +3518,11 @@ fn rebase_clip_automation(clip: &mut Clip, delta_local: TimeCode, new_duration: 
     if let Some(curve) = &clip.enabled_curve {
         clip.enabled_curve = Some(crate::rebase_clip_curve_keep_outside(curve, delta_local));
     }
+    if let ClipContent::Title(title) = &mut clip.content
+        && let Some(curve) = title.words_revealed_curve.as_deref_mut()
+    {
+        *curve = crate::rebase_clip_curve_keep_outside(curve, delta_local);
+    }
 }
 
 /// AU4 §2.4 rule 26.1: clamp a clip's audio fades against its new **project**
@@ -4733,7 +4752,7 @@ fn set_title_param(
     };
     validate_title_parameter(name, &value)?;
     match (name, value) {
-        ("text", ParamValue::Text(value)) => title.text = value,
+        ("text", ParamValue::Text(value)) => title.set_text(value),
         ("font_size_token", ParamValue::Integer(value)) => {
             title.font_size_token =
                 u8::try_from(value).map_err(|_| OpError::TitleParamOutOfRange {
@@ -4786,6 +4805,11 @@ fn set_title_param(
         ("fade_out_frames", ParamValue::Integer(value)) => {
             title.fade_out_frames = TimeCode(value);
         }
+        ("words_revealed", ParamValue::Integer(value)) => {
+            title.words_revealed = u16::try_from(value)
+                .ok()
+                .filter(|words| *words < crate::TITLE_MAX_WORDS);
+        }
         _ => {
             return Err(OpError::InvalidTitleParamType {
                 name: name.to_owned(),
@@ -4793,6 +4817,22 @@ fn set_title_param(
         }
     }
     validate_title(clip_id, title, duration)
+}
+
+fn set_title_reveal_curve(
+    doc: &mut Document,
+    clip_id: ClipId,
+    curve: Option<&AutomationCurve>,
+) -> Result<(), OpError> {
+    let (track_index, clip_index) = find_clip(doc, clip_id)?;
+    let ClipContent::Title(title) = &mut doc.tracks[track_index].clips[clip_index].content else {
+        return Err(OpError::NotTitleClip(clip_id));
+    };
+    if let Some(curve) = curve {
+        validate_title_reveal_curve(clip_id, curve)?;
+    }
+    title.words_revealed_curve = curve.cloned().map(Box::new);
+    Ok(())
 }
 
 fn add_transition(
@@ -5504,7 +5544,28 @@ fn validate_title_parameter(name: &str, value: &ParamValue) -> Result<(), OpErro
     Ok(())
 }
 
+fn validate_title_reveal_curve(clip: ClipId, curve: &AutomationCurve) -> Result<(), OpError> {
+    const NAME: &str = "words_revealed";
+    let ordered = if curve.motion.is_some() {
+        Err(crate::AutomationCurveError::InvalidMotionOwner)
+    } else {
+        curve.validate_ordered()
+    };
+    ordered.map_err(|error| OpError::InvalidEffectAutomation {
+        effect: format!("title clip {clip}"),
+        name: NAME.to_owned(),
+        reason: error.to_string(),
+    })?;
+    curve
+        .keyframes
+        .iter()
+        .try_for_each(|key| validate_title_parameter(NAME, &ParamValue::Integer(key.value)))
+}
+
 fn validate_title(clip: ClipId, title: &Title, duration: TimeCode) -> Result<(), OpError> {
+    if let Some(curve) = title.words_revealed_curve.as_deref() {
+        validate_title_reveal_curve(clip, curve)?;
+    }
     for descriptor in crate::TITLE_PARAMETER_DESCRIPTORS {
         let value = crate::title_parameter_value(title, descriptor.name)
             .expect("every title descriptor has a typed value");
@@ -6617,6 +6678,7 @@ impl Operation {
             | Self::CopyClipAttributes { to_clip: clip, .. }
             | Self::ConvertLegacyLook { clip, .. }
             | Self::SetTitleParam { clip, .. }
+            | Self::SetTitleRevealCurve { clip, .. }
             | Self::SetClipAudio { clip, .. }
             | Self::SetClipGainEnvelope { clip, .. }
             | Self::AddTransition { clip, .. }
@@ -7003,7 +7065,7 @@ mod tests {
     /// Read off `Operation`'s own declaration — which id fields the variant
     /// carries — rather than off the accessor, so a variant that answers with
     /// the wrong kind fails here (review-2 S4).
-    const OPERATION_SUBJECTS: [(&str, &str); 76] = [
+    const OPERATION_SUBJECTS: [(&str, &str); 77] = [
         ("SetMotionTrack", "Project"),
         ("AddAsset", "Asset"),
         ("RelinkAsset", "Asset"),
@@ -7062,6 +7124,7 @@ mod tests {
         ("AddLutAsset", "LutAsset"),
         ("RemoveLutAsset", "LutAsset"),
         ("SetTitleParam", "Clip"),
+        ("SetTitleRevealCurve", "Clip"),
         ("SetClipAudio", "Clip"),
         ("SetClipGainEnvelope", "Clip"),
         ("AddTransition", "Clip"),
@@ -7339,8 +7402,8 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 76, "`Operation` has 76 distinct variants");
-        assert_eq!(implemented.len(), 76, "the accessor covers every variant");
+        assert_eq!(declared.len(), 77, "`Operation` has 77 distinct variants");
+        assert_eq!(implemented.len(), 77, "the accessor covers every variant");
         for (variant, kind) in &declared {
             assert_eq!(
                 implemented.get(variant),

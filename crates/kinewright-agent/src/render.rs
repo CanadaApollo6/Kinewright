@@ -583,8 +583,11 @@ pub fn render_clip_info(document: &Document, clip_id: ClipId) -> Result<String, 
 }
 
 fn render_title(title: &Title) -> String {
+    let words = title
+        .words_revealed
+        .map_or_else(String::new, |words| format!(" words_revealed={words}"));
     format!(
-        "text={:?} font_size_token={} color_token={} position={} scrim={} fade_in_frames={} fade_out_frames={}",
+        "text={:?} font_size_token={} color_token={} position={} scrim={} fade_in_frames={} fade_out_frames={}{words}{}",
         title.text,
         title.font_size_token,
         title.color_token,
@@ -592,6 +595,10 @@ fn render_title(title: &Title) -> String {
         title.background_scrim,
         title.fade_in_frames,
         title.fade_out_frames,
+        render_named_curve(
+            " words_revealed_curve=",
+            title.words_revealed_curve.as_deref()
+        ),
     )
 }
 
@@ -2355,7 +2362,7 @@ assets:
                     background_scrim: false,
                     fade_in_frames: TimeCode(6),
                     fade_out_frames: TimeCode(9),
-                    caption_preset: None,
+                    ..Title::default()
                 }),
                 timeline_start: TimeCode(30),
                 effects: Vec::new(),
@@ -2522,7 +2529,7 @@ assets:
                     background_scrim: false,
                     fade_in_frames: TimeCode(6),
                     fade_out_frames: TimeCode(9),
-                    caption_preset: None,
+                    ..Title::default()
                 }),
                 timeline_start: TimeCode(30),
                 effects: Vec::new(),
@@ -2548,6 +2555,30 @@ assets:
         assert!(info.contains("content=title"));
         assert!(info.contains("timeline=30f/1.000s..90f/3.000s duration=60f/2.000s"));
         assert!(info.contains("position=lower_third"));
+        assert!(!info.contains("words_revealed"), "{info}");
+
+        kinewright_core::apply_batch(
+            &mut document,
+            &[kinewright_core::Operation::SetTitleRevealCurve {
+                clip: ClipId(12),
+                curve: Some(AutomationCurve {
+                    motion: None,
+                    keyframes: [(0, 0), (14, 2)]
+                        .map(|(at, value)| kinewright_core::Keyframe {
+                            at: TimeCode(at),
+                            value,
+                            interpolation: kinewright_core::KeyframeInterpolation::Linear,
+                            tangent_in: 0,
+                            tangent_out: 0,
+                        })
+                        .to_vec(),
+                }),
+            }],
+        )
+        .unwrap();
+        let info = render_clip_info(&document, ClipId(12)).unwrap();
+        let keys = "fade_out_frames=9 words_revealed_curve=[0:0:Linear,14:2:Linear]";
+        assert!(info.contains(keys), "{info}");
     }
 
     #[test]

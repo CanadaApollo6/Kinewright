@@ -10,8 +10,9 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use kinewright_core::{
-    AutomationCurve, Clip, ClipId, Document, Effect, EffectId, Keyframe, KeyframeInterpolation,
-    Operation, ParamValue, TimeCode, TimelineRevision, TrackKind, apply_batch, effect_descriptor,
+    AutomationCurve, Clip, ClipContent, ClipId, Document, Effect, EffectId, Keyframe,
+    KeyframeInterpolation, Operation, ParamValue, TimeCode, TimelineRevision, TrackKind,
+    apply_batch, effect_descriptor,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -56,6 +57,10 @@ pub const MOTION_PRESETS: [(MotionPreset, &str); 15] = [
     (MotionPreset::Wiggle, "wiggle"),
 ];
 
+/// The presets that only apply to a title clip.
+pub const TITLE_MOTION_PRESETS: [(MotionPreset, &str); 1] =
+    [(MotionPreset::Typewriter, "typewriter")];
+
 /// MO1 R20: the response budget. A proposal serializing past this fails
 /// closed with a summary, never a silently cut curve.
 pub(crate) const MOTION_RESPONSE_BUDGET_BYTES: usize = 4096;
@@ -92,6 +97,7 @@ pub enum MotionPreset {
     Pulse,
     Bounce,
     Wiggle,
+    Typewriter,
 }
 
 impl MotionPreset {
@@ -114,12 +120,16 @@ impl MotionPreset {
             Self::Pulse => "pulse",
             Self::Bounce => "bounce",
             Self::Wiggle => "wiggle",
+            Self::Typewriter => "typewriter",
         }
     }
 
     #[must_use]
     pub const fn adjustable(self) -> bool {
-        !matches!(self, Self::Pip | Self::FadeIn | Self::FadeOut | Self::Spin)
+        !matches!(
+            self,
+            Self::Pip | Self::FadeIn | Self::FadeOut | Self::Spin | Self::Typewriter
+        )
     }
 
     const fn effect_name(self) -> &'static str {
@@ -203,6 +213,10 @@ pub enum MotionPlanError {
         effect: EffectId,
         name: &'static str,
     },
+    #[error("clip {0} is not a title; typewriter reveals the words of a title")]
+    TitleRequired(ClipId),
+    #[error("title clip {0} has no words to reveal")]
+    TitleEmpty(ClipId),
     #[error("the Core transform descriptor is unavailable")]
     MissingDescriptor,
     #[error("the Core {0} descriptor is unavailable")]
@@ -229,6 +243,8 @@ impl MotionPlanError {
             Self::ExistingCurves { .. } => "motion_curves_exist",
             Self::DisabledTransform { .. } => "motion_transform_disabled",
             Self::DisabledEffect { .. } => "motion_effect_disabled",
+            Self::TitleRequired(_) => "motion_title_required",
+            Self::TitleEmpty(_) => "motion_title_empty",
             Self::MissingDescriptor => "missing_transform_descriptor",
             Self::MissingEffectDescriptor(_) => "missing_motion_descriptor",
             Self::EffectIdExhausted => "effect_id_exhausted",
@@ -244,7 +260,10 @@ impl MotionPlanError {
                 json!({"expected_revision": expected, "actual_revision": actual})
             }
             Self::InvalidOptions(reason) => json!({"reason": reason}),
-            Self::MissingClip(clip) | Self::StaticPresetRange { clip } => json!({"clip_id": clip}),
+            Self::MissingClip(clip)
+            | Self::StaticPresetRange { clip }
+            | Self::TitleRequired(clip)
+            | Self::TitleEmpty(clip) => json!({"clip_id": clip}),
             Self::UnsupportedTrack { clip, track } => {
                 json!({"clip_id": clip, "track_kind": track})
             }
@@ -289,7 +308,8 @@ pub struct MotionPlan {
     pub clip_id: ClipId,
     pub preset: MotionPreset,
     pub operations: Vec<Operation>,
-    pub target_effect_id: EffectId,
+    /// `None` for a move that keys the clip's content, not an effect.
+    pub target_effect_id: Option<EffectId>,
     pub created_new_effect: bool,
     /// Parameter name to key count, in emission order.
     pub key_counts: Vec<(String, usize)>,
@@ -341,7 +361,7 @@ const fn preset_curves(preset: MotionPreset) -> &'static [MotionCurveSpec] {
                 values: &[Offset(0), Offset(900)],
             },
         ],
-        MotionPreset::Pip => &[],
+        MotionPreset::Pip | MotionPreset::Typewriter => &[],
         MotionPreset::FadeIn => &[MotionCurveSpec {
             name: "percent",
             values: &[Absolute(0), Offset(0)],
@@ -562,7 +582,7 @@ pub(crate) fn motion_response(plan: &MotionPlan, operations: Value) -> MotionPro
         "expected_revision": plan.expected_revision.0,
         "clip_id": plan.clip_id.0,
         "preset": plan.preset.as_str(),
-        "target_effect_id": plan.target_effect_id.0,
+        "target_effect_id": plan.target_effect_id.map(|effect| effect.0),
         "created_new_effect": plan.created_new_effect,
         "key_counts": key_counts,
         "evidence_only": true,
@@ -916,6 +936,9 @@ pub fn plan_motion_with_options(
             duration: duration.0,
         });
     }
+    if args.preset == MotionPreset::Typewriter {
+        return plan_typewriter(document, actual_revision, clip, duration, args, options);
+    }
     let range = resolve_motion_range(document, duration, args, options)?;
     let descriptor = effect_descriptor(args.preset.effect_name()).ok_or_else(|| {
         if args.preset.effect_name() == MOTION_EFFECT_NAME {
@@ -991,18 +1014,82 @@ pub fn plan_motion_with_options(
         clip_id: args.clip_id,
         preset: args.preset,
         operations,
-        target_effect_id,
+        target_effect_id: Some(target_effect_id),
         created_new_effect,
         key_counts,
+    })
+}
+
+/// How long `typewriter` takes for each word unless a range is given.
+const TYPEWRITER_WORD_MILLIS: i64 = 250;
+
+/// Plan the word reveal of one title: two linear keys, no words to all of them.
+fn plan_typewriter(
+    document: &Document,
+    revision: TimelineRevision,
+    clip: &Clip,
+    duration: TimeCode,
+    args: &MotionPlanArgs,
+    options: MotionOptions,
+) -> Result<MotionPlan, MotionPlanError> {
+    const NAME: &str = "words_revealed";
+    let ClipContent::Title(title) = &clip.content else {
+        return Err(MotionPlanError::TitleRequired(clip.id));
+    };
+    let words = i64::try_from(title.word_count()).unwrap_or(i64::MAX);
+    if words == 0 {
+        return Err(MotionPlanError::TitleEmpty(clip.id));
+    }
+    if title.words_revealed_curve.is_some() && !args.replace {
+        return Err(MotionPlanError::ExistingCurves {
+            clip: clip.id,
+            params: NAME.to_owned(),
+        });
+    }
+    let frames = i64::from(document.fps.numerator())
+        .saturating_mul(TYPEWRITER_WORD_MILLIS)
+        .saturating_mul(words)
+        / (i64::from(document.fps.denominator()) * 1_000);
+    let default_end = TimeCode(frames.max(2).min(duration.0));
+    let options = MotionOptions {
+        range: options.range.or(Some([TimeCode::ZERO, default_end])),
+        ..options
+    };
+    let range = resolve_motion_range(document, duration, args, options)?;
+    let key = |at, value| Keyframe {
+        at,
+        value,
+        interpolation: KeyframeInterpolation::Linear,
+        tangent_in: 0,
+        tangent_out: 0,
+    };
+    let operations = vec![Operation::SetTitleRevealCurve {
+        clip: clip.id,
+        curve: Some(AutomationCurve {
+            motion: None,
+            keyframes: vec![key(range.start, 0), key(TimeCode(range.end.0 - 1), words)],
+        }),
+    }];
+    let mut candidate = document.clone();
+    apply_batch(&mut candidate, &operations)
+        .map_err(|error| MotionPlanError::CoreRejected(error.to_string()))?;
+    Ok(MotionPlan {
+        expected_revision: revision,
+        clip_id: clip.id,
+        preset: args.preset,
+        operations,
+        target_effect_id: None,
+        created_new_effect: false,
+        key_counts: vec![(NAME.to_owned(), 2)],
     })
 }
 
 #[cfg(test)]
 mod tests {
     use kinewright_core::{
-        AssetId, AudioMix, ClipContent, ColorContext, ColorDescription, CompositeId, CompositeShot,
-        FreezeFrame, MediaAsset, MediaCatalog, MediaKind, MediaSourceFingerprint, Rational,
-        SolidColor, Title, Track, TrackId,
+        AssetId, AudioMix, ColorContext, ColorDescription, CompositeId, CompositeShot, FreezeFrame,
+        MediaAsset, MediaCatalog, MediaKind, MediaSourceFingerprint, Rational, SolidColor, Title,
+        Track, TrackId,
     };
 
     use super::*;
@@ -1220,6 +1307,92 @@ mod tests {
         }
     }
 
+    fn title_fixture(text: &str, duration: i64) -> Document {
+        let mut document = motion_fixture(TrackKind::Video, duration, Vec::new());
+        document.tracks[0].clips[0].content = ClipContent::Title(Title {
+            text: text.to_owned(),
+            ..Title::default()
+        });
+        document
+    }
+
+    fn reveal_keys(plan: &MotionPlan) -> Vec<(i64, i64)> {
+        let [
+            Operation::SetTitleRevealCurve {
+                curve: Some(curve), ..
+            },
+        ] = plan.operations.as_slice()
+        else {
+            panic!("one reveal operation, got {:?}", plan.operations);
+        };
+        curve
+            .keyframes
+            .iter()
+            .map(|key| (key.at.0, key.value))
+            .collect()
+    }
+
+    #[test]
+    fn typewriter_reveals_a_title_word_by_word() {
+        let args = motion_args(MotionPreset::Typewriter, false);
+        let document = title_fixture("One two three four", 60);
+        let plan = plan_motion(&document, TimelineRevision(7), &args).unwrap();
+        assert_eq!(reveal_keys(&plan), [(0, 0), (29, 4)]);
+        assert_eq!(
+            (plan.target_effect_id, plan.created_new_effect),
+            (None, false)
+        );
+        let MotionProposal::Fits { body, .. } =
+            motion_response(&plan, serde_json::to_value(&plan.operations).unwrap())
+        else {
+            panic!("two keys fit the response budget");
+        };
+        assert_eq!(body["target_effect_id"], Value::Null);
+        assert_eq!(body["key_counts"]["words_revealed"], json!(2));
+
+        // A clip shorter than the default, and an exact range.
+        let short = title_fixture("One two three four", 10);
+        let plan = plan_motion(&short, TimelineRevision(7), &args).unwrap();
+        assert_eq!(reveal_keys(&plan), [(0, 0), (9, 4)]);
+        let range = TimeCode(6)..TimeCode(20);
+        let plan = plan_motion_in_range(&document, TimelineRevision(7), &args, range).unwrap();
+        assert_eq!(reveal_keys(&plan), [(6, 0), (19, 4)]);
+
+        let mut revealed = document;
+        apply_batch(&mut revealed, &plan.operations).unwrap();
+        let error = plan_motion(&revealed, TimelineRevision(7), &args).unwrap_err();
+        assert_eq!(error.code(), "motion_curves_exist");
+        let replace = motion_args(MotionPreset::Typewriter, true);
+        let plan = plan_motion(&revealed, TimelineRevision(7), &replace).unwrap();
+        assert_eq!(reveal_keys(&plan), [(0, 0), (29, 4)]);
+    }
+
+    #[test]
+    fn typewriter_needs_a_title_with_words() {
+        let args = motion_args(MotionPreset::Typewriter, false);
+        for (document, code) in [
+            (
+                motion_fixture(TrackKind::Video, 60, Vec::new()),
+                "motion_title_required",
+            ),
+            (title_fixture(" \n ", 60), "motion_title_empty"),
+        ] {
+            let error = plan_motion(&document, TimelineRevision(7), &args).unwrap_err();
+            assert_eq!(error.code(), code);
+        }
+        let error = plan_motion_with_options(
+            &title_fixture("One two", 60),
+            TimelineRevision(7),
+            &args,
+            MotionOptions {
+                strength_percent: Some(50),
+                ..MotionOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "motion_options_invalid");
+    }
+
     #[test]
     fn new_presets_apply_atomically_refuse_conflicts_and_replace_idempotently() {
         for (preset, _) in &MOTION_PRESETS[6..] {
@@ -1278,7 +1451,7 @@ mod tests {
             let plan =
                 plan_motion(&document, TimelineRevision(7), &motion_args(preset, false)).unwrap();
             assert!(!plan.created_new_effect);
-            assert_eq!(plan.target_effect_id, EffectId(4));
+            assert_eq!(plan.target_effect_id, Some(EffectId(4)));
             assert_eq!(plan.operations.len(), 1);
             assert_eq!(
                 planned_curve(&plan, "percent")
@@ -1339,7 +1512,7 @@ mod tests {
         for (preset, _) in &MOTION_PRESETS[8..] {
             let plan =
                 plan_motion(&document, TimelineRevision(7), &motion_args(*preset, false)).unwrap();
-            assert_eq!(plan.target_effect_id, EffectId(1));
+            assert_eq!(plan.target_effect_id, Some(EffectId(1)));
             assert!(!plan.created_new_effect);
             let mut applied = document.clone();
             apply_batch(&mut applied, &plan.operations).unwrap();
@@ -1713,7 +1886,7 @@ mod tests {
                 TimeCode::ZERO..TimeCode(duration),
             )
             .unwrap();
-            assert_eq!(plan.target_effect_id, EffectId(u64::MAX));
+            assert_eq!(plan.target_effect_id, Some(EffectId(u64::MAX)));
             assert!(plan.key_counts.iter().all(|(_, count)| *count <= 8));
             let operations = serde_json::to_value(&plan.operations).unwrap();
             let MotionProposal::Fits { text, body } = motion_response(&plan, operations) else {
@@ -1778,7 +1951,7 @@ mod tests {
             &motion_args(MotionPreset::PushIn, false),
         )
         .expect("a clean clip plans");
-        assert_eq!(plan.target_effect_id, EffectId(1));
+        assert_eq!(plan.target_effect_id, Some(EffectId(1)));
         assert!(plan.created_new_effect);
         assert_eq!(plan.key_counts, [("scale_fine_hundredths".to_owned(), 2)]);
         let Operation::AddEffect { clip, effect } = &plan.operations[0] else {
@@ -1895,7 +2068,7 @@ mod tests {
             &motion_args(MotionPreset::PushIn, false),
         )
         .expect("a static transform plans");
-        assert_eq!(plan.target_effect_id, EffectId(4));
+        assert_eq!(plan.target_effect_id, Some(EffectId(4)));
         assert!(!plan.created_new_effect);
         assert_eq!(plan.operations.len(), 1);
         assert!(matches!(
@@ -2111,7 +2284,7 @@ mod tests {
             &motion_args(MotionPreset::PushIn, false),
         )
         .expect("an enabled transform plans");
-        assert_eq!(plan.target_effect_id, EffectId(2));
+        assert_eq!(plan.target_effect_id, Some(EffectId(2)));
         assert!(!plan.created_new_effect);
     }
 

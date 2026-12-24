@@ -3,9 +3,11 @@ use std::{path::Path, sync::Arc};
 use eframe::egui;
 use kinewright_agent::{
     MOTION_PRESETS, MotionOptions, MotionPlanArgs, MotionPlanError, MotionPreset,
-    plan_motion_with_options,
+    TITLE_MOTION_PRESETS, plan_motion_with_options,
 };
-use kinewright_core::{Analysis, Clip, Document, EffectId, Operation, TimeCode, TimelineRevision};
+use kinewright_core::{
+    Analysis, Clip, ClipContent, Document, EffectId, Operation, TimeCode, TimelineRevision,
+};
 
 mod follow;
 
@@ -137,7 +139,7 @@ impl MotionPlanDialog {
         ));
         let previous_preset = self.preset;
         let changed = match self.controls.page {
-            Page::Behaviours => self.behaviours(ui, frames),
+            Page::Behaviours => self.behaviours(ui, clip, frames),
             Page::Saved => self.controls.choose(ui, root),
             Page::Save => return self.controls.save_panel(ui, root, clip, frames),
             Page::Track => {
@@ -216,10 +218,10 @@ impl MotionPlanDialog {
         }
     }
 
-    fn behaviours(&mut self, ui: &mut egui::Ui, frames: i64) -> bool {
+    fn behaviours(&mut self, ui: &mut egui::Ui, clip: &Clip, frames: i64) -> bool {
         let prior = (self.preset, self.options());
         ui.horizontal_wrapped(|ui| {
-            for (preset, name) in MOTION_PRESETS {
+            for (preset, name) in moves_for(clip) {
                 if ui
                     .selectable_value(&mut self.preset, preset, display_label(name))
                     .changed()
@@ -262,11 +264,14 @@ impl MotionPlanDialog {
                     .and_then(|c| c.preview.as_ref().ok())
                     .and_then(|ops| {
                         ops.iter().find_map(|op| {
-                            if let Operation::SetEffectKeyframes { curve, .. } = op {
-                                Some([curve.keyframes.first()?.at.0, curve.keyframes.last()?.at.0])
-                            } else {
-                                None
-                            }
+                            let (Operation::SetEffectKeyframes { curve, .. }
+                            | Operation::SetTitleRevealCurve {
+                                curve: Some(curve), ..
+                            }) = op
+                            else {
+                                return None;
+                            };
+                            Some([curve.keyframes.first()?.at.0, curve.keyframes.last()?.at.0])
                         })
                     });
                 self.controls.range = custom.then_some(current.unwrap_or([0, frames - 1]));
@@ -285,6 +290,14 @@ impl MotionPlanDialog {
     }
 }
 
+/// The moves the dialog offers for a clip.
+fn moves_for(clip: &Clip) -> impl Iterator<Item = (MotionPreset, &'static str)> + use<> {
+    let title = matches!(clip.content, ClipContent::Title(_)).then_some(TITLE_MOTION_PRESETS);
+    MOTION_PRESETS
+        .into_iter()
+        .chain(title.into_iter().flatten())
+}
+
 fn display_label(name: &str) -> String {
     match name {
         "ken_burns" => "Ken Burns".into(),
@@ -294,6 +307,7 @@ fn display_label(name: &str) -> String {
         "x_basis_points" => "Position X".into(),
         "y_basis_points" => "Position Y".into(),
         "percent" => "Opacity".into(),
+        "words_revealed" => "Words shown".into(),
         _ => {
             let mut label = name.replace('_', " ");
             if let Some(first) = label.get_mut(..1) {
@@ -328,6 +342,9 @@ fn preview(ui: &mut egui::Ui, operations: &[Operation]) {
             for op in operations {
                 match op {
                     Operation::SetEffectKeyframes { name, curve, .. } => channel(name, curve),
+                    Operation::SetTitleRevealCurve {
+                        curve: Some(curve), ..
+                    } => channel("words_revealed", curve),
                     Operation::AddEffect { effect, .. }
                     | Operation::InsertEffect { effect, .. } => {
                         if let Some(curve) = &effect.enabled_curve {
@@ -509,7 +526,66 @@ impl Controls {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kinewright_core::{ClipId, CompositeId};
+    use kinewright_core::{ClipId, CompositeId, Title, Track, TrackId, TrackKind, apply_batch};
+
+    #[test]
+    fn only_a_title_offers_typewriter_and_it_plans_word_keys() {
+        let mut document = Document::default();
+        apply_batch(
+            &mut document,
+            &[
+                Operation::AddTrack {
+                    track: Track {
+                        id: TrackId(1),
+                        kind: TrackKind::Video,
+                        name: None,
+                        sync_lock: true,
+                        clips: Vec::new(),
+                    },
+                },
+                Operation::AddTitle {
+                    track: TrackId(1),
+                    at: TimeCode::ZERO,
+                    duration: TimeCode(60),
+                    title: Title {
+                        text: "One two".into(),
+                        ..Title::default()
+                    },
+                },
+            ],
+        )
+        .unwrap();
+        let title = document.tracks[0].clips[0].clone();
+        let offers =
+            |clip: &Clip| moves_for(clip).any(|(move_, _)| move_ == MotionPreset::Typewriter);
+        assert!(offers(&title));
+        assert!(!offers(&Clip {
+            content: ClipContent::Adjustment,
+            ..title.clone()
+        }));
+
+        let mut dialog = MotionPlanDialog::open(title.id, 1, CompositeId(0));
+        dialog.preset = MotionPreset::Typewriter;
+        dialog.controls.range = Some([5, 14]);
+        let operations = dialog.plan(&document, TimelineRevision(3)).unwrap();
+        let [
+            Operation::SetTitleRevealCurve {
+                curve: Some(curve), ..
+            },
+        ] = operations.as_slice()
+        else {
+            panic!("one word reveal, got {operations:?}");
+        };
+        let keys: Vec<_> = curve.keyframes.iter().map(|k| (k.at.0, k.value)).collect();
+        assert_eq!(keys, [(5, 0), (14, 2)]);
+        assert_eq!(
+            operation_status(&operations[0]),
+            format!("Set 2 word reveal keyframes on title clip {}", title.id)
+        );
+        apply_batch(&mut document, &operations).unwrap();
+        let refused = dialog.plan(&document, TimelineRevision(3)).unwrap_err();
+        assert!(refused.contains("Words shown"), "{refused}");
+    }
 
     #[test]
     fn tracking_never_uses_a_behaviour_preview() {

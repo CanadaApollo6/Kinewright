@@ -5252,6 +5252,16 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
         Operation::SetTitleParam { clip, name, .. } => {
             format!("Set {name} on title clip {clip}")
         }
+        Operation::SetTitleRevealCurve { clip, curve } => curve.as_ref().map_or_else(
+            || format!("Cleared the word reveal on title clip {clip}"),
+            |curve| {
+                let keys = curve.keyframes.len();
+                format!(
+                    "Set {keys} word reveal keyframe{} on title clip {clip}",
+                    plural_s(keys)
+                )
+            },
+        ),
         Operation::SetClipAudio { clip, .. } => format!("Set audio on clip {clip}"),
         Operation::SetClipGainEnvelope { clip, curve } => curve.as_ref().map_or_else(
             || format!("Cleared the gain envelope on clip {clip}"),

@@ -123,7 +123,7 @@ pub use models::{
 };
 pub use motion::{
     MOTION_PRESETS, MotionOptions, MotionPlan, MotionPlanArgs, MotionPlanError, MotionPreset,
-    plan_motion, plan_motion_in_range, plan_motion_with_options,
+    TITLE_MOTION_PRESETS, plan_motion, plan_motion_in_range, plan_motion_with_options,
 };
 pub use muse::{MUSE_SANDBOX_NOTICE, MuseDriver, muse_models};
 pub use render::{render_asset_transcript, render_clip_info, render_timeline_state};

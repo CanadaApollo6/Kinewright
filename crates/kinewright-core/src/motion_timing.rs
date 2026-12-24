@@ -12,7 +12,7 @@ pub const MOTION_EFFECT_NAMES: [&str; 6] = [
     "chroma_key",
 ];
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProtectedFrames {
     pub intro: i64,
@@ -21,7 +21,7 @@ pub struct ProtectedFrames {
 
 /// Original clip length and key positions in project frames. Trims reuse this
 /// reference. Moving, adding or removing a key resets it to the current clip.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MotionTiming {
     pub(crate) protected: ProtectedFrames,

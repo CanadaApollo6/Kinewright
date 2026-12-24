@@ -731,6 +731,46 @@ fn two_track_effect_export_matches_preview_after_h264_redecode() {
 
 #[test]
 fn title_export_pixels_match_preview_after_h264_redecode() {
+    let lit = title_export_matches_preview(Title {
+        text: "Preview = Export".to_owned(),
+        ..Title::default()
+    });
+    assert!(lit > 500, "only {lit} lit title pixels");
+}
+
+#[test]
+fn typewriter_title_export_matches_preview_after_h264_redecode() {
+    let title = Title {
+        text: "Reveal Reveal Reveal".to_owned(),
+        font_size_token: 2,
+        background_scrim: false,
+        ..Title::default()
+    };
+    let full = title_export_matches_preview(title.clone());
+    let key = |at, value| kinewright_core::Keyframe {
+        at: TimeCode(at),
+        value,
+        interpolation: kinewright_core::KeyframeInterpolation::Linear,
+        tangent_in: 0,
+        tangent_out: 0,
+    };
+    // One of the three words shows at frame 5, the frame compared.
+    let revealed = title_export_matches_preview(Title {
+        words_revealed_curve: Some(Box::new(kinewright_core::AutomationCurve {
+            motion: None,
+            keyframes: vec![key(2, 0), key(5, 1), key(9, 3)],
+        })),
+        ..title
+    });
+    assert!(
+        revealed > 0 && (full / 4..=full * 2 / 5).contains(&revealed),
+        "expected one of three identical words, saw {revealed} of {full} lit pixels"
+    );
+}
+
+/// Compare frame 5 of a title's preview with its export, and count the
+/// preview's lit pixels.
+fn title_export_matches_preview(title: Title) -> usize {
     let engine = TeardownObservedEngine::new();
     let document = Document {
         investigator: None,
@@ -753,10 +793,7 @@ fn title_export_pixels_match_preview_after_h264_redecode() {
                 id: ClipId(1),
                 asset: AssetId::default(),
                 source_range: TimeCode(0)..TimeCode(10),
-                content: ClipContent::Title(Title {
-                    text: "Preview = Export".to_owned(),
-                    ..Title::default()
-                }),
+                content: ClipContent::Title(title),
                 timeline_start: TimeCode::ZERO,
                 effects: Vec::new(),
                 transition_in: None,
@@ -781,17 +818,13 @@ fn title_export_pixels_match_preview_after_h264_redecode() {
     engine.set_document(std::sync::Arc::new(document.clone()));
     engine.request_frame(TimeCode(5));
     let preview = receive_frame(&frames, TimeCode(5));
-    assert!(
-        preview
-            .rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|pixel| pixel[..3] != [0, 0, 0])
-            .count()
-            > 500,
-        "preview contains no visible title pixels"
-    );
+    let lit = preview
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[..3] != [0, 0, 0])
+        .count();
 
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -830,6 +863,7 @@ fn title_export_pixels_match_preview_after_h264_redecode() {
     assert_title_frame_close(&preview, &decoded);
     decode_engine.finish();
     engine.finish();
+    lit
 }
 
 #[test]
@@ -1044,6 +1078,23 @@ fn assert_title_frame_close(
     assert_eq!(
         (preview.width, preview.height),
         (exported.width, exported.height)
+    );
+    let mut visible = 0;
+    let mut missing_or_extra = 0;
+    for (source, output) in preview
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(exported.rgba.as_chunks::<4>().0)
+    {
+        visible += usize::from(source[1] > 128);
+        missing_or_extra +=
+            usize::from((source[1] > 160 && output[1] < 96) || (output[1] > 160 && source[1] < 96));
+    }
+    assert!(
+        visible > 0 && missing_or_extra * 10 < visible,
+        "{missing_or_extra} mismatched pixels for {visible} bright title pixels"
     );
     let differences = preview
         .rgba

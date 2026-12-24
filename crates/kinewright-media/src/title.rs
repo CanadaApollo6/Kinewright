@@ -70,11 +70,18 @@ impl TitleRasterizer {
             );
         }
 
-        for (line_index, line) in layout.lines.iter().enumerate() {
+        let mut hidden_after = title.revealed_characters().unwrap_or(usize::MAX);
+        'lines: for (line_index, line) in layout.lines.iter().enumerate() {
             let mut cursor_x = (width as f32 - line_widths[line_index]) * 0.5;
             let baseline = block_top + line_index as f32 * line_height + scaled.ascent();
             let mut previous = None;
             for character in line.chars() {
+                if !character.is_whitespace() {
+                    let Some(left) = hidden_after.checked_sub(1) else {
+                        break 'lines;
+                    };
+                    hidden_after = left;
+                }
                 let id = self.font.glyph_id(character);
                 if let Some(previous) = previous {
                     cursor_x += scaled.kern(previous, id);
@@ -259,5 +266,89 @@ mod tests {
 
         assert!(layout.lines.len() > 1);
         assert!(layout.safe_bounds.contains(rendered));
+    }
+
+    fn ink(frame: &FrameTexture) -> usize {
+        let pixels = frame.rgba.as_chunks::<4>().0;
+        pixels.iter().filter(|pixel| pixel[3] > 0).count()
+    }
+
+    #[test]
+    fn words_appear_in_place_without_moving_the_rest() {
+        let rasterizer = TitleRasterizer::new();
+        let plain = Title {
+            text: "One two\nthree".to_owned(),
+            background_scrim: false,
+            ..Title::default()
+        };
+        let caption = CaptionPreset::Social.title("One caption that wraps over a few lines here");
+        for title in [plain, caption] {
+            let resolution = (360, 640);
+            let show = |words| {
+                let title = Title {
+                    words_revealed: Some(words),
+                    ..title.clone()
+                };
+                rasterizer.rasterize(&title, resolution).unwrap()
+            };
+            let full = rasterizer.rasterize(&title, resolution).unwrap();
+            let words = u16::try_from(title.word_count()).unwrap();
+            assert_eq!(show(words).rgba, full.rgba);
+            let mut before = 0;
+            for count in 1..=words {
+                let shown = show(count);
+                assert!(ink(&shown) > before, "word {count} adds ink");
+                before = ink(&shown);
+                let same = shown
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(full.rgba.as_chunks::<4>().0)
+                    .all(|(shown, full)| shown[3] == 0 || shown == full);
+                assert!(same, "word {count} of {:?} moved", title.text);
+            }
+        }
+    }
+
+    #[test]
+    fn a_title_with_no_words_showing_keeps_only_its_scrim() {
+        let rasterizer = TitleRasterizer::new();
+        let mut title = Title {
+            text: "One two".to_owned(),
+            words_revealed: Some(0),
+            background_scrim: false,
+            ..Title::default()
+        };
+        assert_eq!(ink(&rasterizer.rasterize(&title, (320, 180)).unwrap()), 0);
+        title.background_scrim = true;
+        let hidden = rasterizer.rasterize(&title, (320, 180)).unwrap();
+        title.words_revealed = None;
+        let full = rasterizer.rasterize(&title, (320, 180)).unwrap();
+        assert_eq!(ink(&hidden), ink(&full), "the scrim covers the full block");
+        assert_ne!(hidden.rgba, full.rgba);
+    }
+
+    #[test]
+    fn a_word_broken_over_lines_appears_whole() {
+        let rasterizer = TitleRasterizer::new();
+        let mut title =
+            CaptionPreset::Social.title("Donaudampfschifffahrtsgesellschaftskapitaen end");
+        title.words_revealed = Some(1);
+        let resolution = (180, 320);
+        let layout = title_layout(&title, resolution).unwrap();
+        let frame = rasterizer.rasterize(&title, resolution).unwrap();
+        let rows: Vec<usize> = frame
+            .rgba
+            .as_chunks::<{ 180 * 4 }>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0))
+            .map(|(index, _)| index)
+            .collect();
+        assert!(layout.lines.len() > 2, "{:?}", layout.lines);
+        let height = rows.last().unwrap() - rows[0];
+        assert!(height > usize::try_from(layout.line_height_pixels).unwrap());
     }
 }

@@ -120,6 +120,8 @@ fn s5_c6_clean_overlay_doc() -> Document {
         fade_in_frames: TimeCode(2),
         fade_out_frames: TimeCode(2),
         caption_preset: None,
+        words_revealed: None,
+        words_revealed_curve: None,
     };
     let transform = Effect {
         id: EffectId(1),
@@ -878,6 +880,8 @@ fn s5_c6_scripted_reviewer_stills_mcp_and_judgment_gates() {
         fade_in_frames: TimeCode::ZERO,
         fade_out_frames: TimeCode::ZERO,
         caption_preset: None,
+        words_revealed: None,
+        words_revealed_curve: None,
     };
     let doc = Document {
         fps: Rational::new(24, 1).unwrap(),

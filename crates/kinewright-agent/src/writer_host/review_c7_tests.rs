@@ -39,6 +39,8 @@ fn c7_title_doc(text: &str) -> Document {
         fade_in_frames: TimeCode::ZERO,
         fade_out_frames: TimeCode::ZERO,
         caption_preset: None,
+        words_revealed: None,
+        words_revealed_curve: None,
     };
     let doc = Document {
         fps: Rational::new(24, 1).unwrap(),

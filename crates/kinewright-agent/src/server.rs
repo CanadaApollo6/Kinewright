@@ -14688,6 +14688,8 @@ mod tests {
                     fade_in_frames: TimeCode(3),
                     fade_out_frames: TimeCode(4),
                     caption_preset: None,
+                    words_revealed: None,
+                    words_revealed_curve: None,
                 }),
                 timeline_start: TimeCode::ZERO,
                 effects: Vec::new(),
@@ -16467,7 +16469,7 @@ mod tests {
                 metrics.input_schema_bytes,
                 metrics.description_bytes
             ),
-            (3_072, 2_149, 765),
+            (3_124, 2_162, 804),
             "{metrics:?}"
         );
 
@@ -17526,15 +17528,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (480_592, 5_660),
+            (489_677, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 316_518,
+            registry_metrics.input_schema_bytes, 324_954,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 136_690,
+            registry_metrics.description_bytes, 137_168,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -23709,13 +23711,13 @@ mod tests {
     /// `set_solid_color`), registry-only the same way: counts `152 / 64 / 88`.
     /// MO2 Part B added `preview_solo`. IX1 adds two more inspectors for `155 / 64 / 91`.
     /// MO3 adds the seven composite shot operations and `get_composite_shot`,
-    /// registry-only.
+    /// registry-only. MO6 generates `set_title_reveal_curve`.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 167);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 168);
         assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 94);
-        assert_eq!(operation_tools().unwrap().len(), 71);
+        assert_eq!(operation_tools().unwrap().len(), 72);
         let generated = operation_tools().unwrap();
         for name in [
             "upsert_effect_keyframe",
@@ -23735,6 +23737,7 @@ mod tests {
             "make_composite",
             "break_composite",
             "in_composite",
+            "set_title_reveal_curve",
         ] {
             assert!(
                 generated.iter().any(|tool| tool.tool.name == name),

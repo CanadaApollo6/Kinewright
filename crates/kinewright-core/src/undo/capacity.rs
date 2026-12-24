@@ -467,7 +467,9 @@ fields!(Title {
     background_scrim,
     fade_in_frames,
     fade_out_frames,
-    caption_preset
+    caption_preset,
+    words_revealed,
+    words_revealed_curve
 });
 fields!(MotionTiming {
     protected,
@@ -829,6 +831,7 @@ impl Heap for Operation {
                 sum([clip.measured(layout), enabled.measured(layout)])
             }
             Self::SetClipEnabledCurve { clip, curve }
+            | Self::SetTitleRevealCurve { clip, curve }
             | Self::SetClipGainEnvelope { clip, curve } => {
                 sum([clip.measured(layout), curve.measured(layout)])
             }
