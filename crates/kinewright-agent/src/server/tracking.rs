@@ -2616,15 +2616,16 @@ pub(super) fn track_template(
     {
         refine(previous_center);
     }
-    let maximum_sad = best.4.saturating_mul(3 * u64::from(u8::MAX)).max(1);
-    let error_basis_points = best.0.saturating_mul(10_000) / maximum_sad;
     TrackingMatch {
         center: [best.3, best.2],
-        confidence_basis_points: u16::try_from(
-            10_000_u64.saturating_sub(error_basis_points.min(10_000)),
-        )
-        .unwrap_or_default(),
+        confidence_basis_points: match_confidence(best.0, best.4),
     }
+}
+
+pub(super) fn match_confidence(sad: u64, samples: u64) -> u16 {
+    let maximum_sad = samples.saturating_mul(3 * u64::from(u8::MAX)).max(1);
+    let error_basis_points = sad.saturating_mul(10_000) / maximum_sad;
+    u16::try_from(10_000_u64.saturating_sub(error_basis_points.min(10_000))).unwrap_or_default()
 }
 
 fn tracking_candidate(

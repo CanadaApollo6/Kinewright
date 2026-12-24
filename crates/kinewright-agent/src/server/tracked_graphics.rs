@@ -16,8 +16,8 @@ use super::{
     CallToolResult, KinewrightMcp, McpError, error_text, revision_conflict_text,
     success_structured,
     tracking::{
-        MAX_TRACKING_SAMPLES, Search, TrackingMatch, clamp_tracking_center, region_sad,
-        track_template, tracking_isolation,
+        MAX_TRACKING_SAMPLES, Search, TrackingMatch, clamp_tracking_center, match_confidence,
+        region_sad, track_template, tracking_isolation,
     },
 };
 use crate::motion::{motion_clip, new_motion_effect, resolve_motion_target};
@@ -397,7 +397,7 @@ struct Template {
     image: RgbaImage,
     origin: [u32; 2],
     half: [u32; 2],
-    threshold: u16,
+    contrast: u16,
     phase: [i64; 2],
 }
 
@@ -421,12 +421,11 @@ impl Template {
                 "Too little detail at frame {frame}. Include a distinct edge or texture in the box."
             ));
         }
-        let threshold = 10_000 - (contrast * 17).min(1_500);
         Ok(Self {
             image,
             origin,
             half,
-            threshold,
+            contrast,
             phase,
         })
     }
@@ -483,8 +482,21 @@ impl Template {
     }
 
     fn accepts(&self, image: &RgbaImage, found: TrackingMatch) -> bool {
-        found.confidence_basis_points >= self.threshold
-            && template_contrast(image, found.center, self.half) >= MIN_CONTRAST
+        let error = 10_000 - found.confidence_basis_points;
+        let budget = (self.contrast * 17).min(1_500);
+        if error > 2 * budget || template_contrast(image, found.center, self.half) < MIN_CONTRAST {
+            return false;
+        }
+        if error <= budget {
+            return true;
+        }
+
+        let inner = self.half.map(|half| half / 2);
+        let (sad, samples) = region_sad(&self.image, image, self.origin, found.center, inner, 1);
+        let inner_error = 10_000 - match_confidence(sad, samples);
+        error + inner_error <= 2 * budget
+            && template_contrast(&self.image, self.origin, inner) >= self.contrast
+            && template_contrast(image, found.center, inner) >= self.contrast
     }
 
     fn align_correction(&self, image: &RgbaImage, clicked: [u32; 2]) -> ([u32; 2], [i64; 2]) {

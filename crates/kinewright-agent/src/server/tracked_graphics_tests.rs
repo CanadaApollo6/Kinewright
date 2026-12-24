@@ -1012,6 +1012,172 @@ mod tracked_graphic {
         assert_eq!((x(&doc, 2), x(&doc, 3)), (3325, 750));
     }
 
+    fn speckle(at: [i32; 2]) -> [u8; 3] {
+        let [column, row] = at.map(|v| v.div_euclid(6).cast_unsigned());
+        let mut hash = column.wrapping_mul(0x9E37_79B1) ^ row.wrapping_mul(0x85EB_CA77);
+        for factor in [0x2C1B_3C6D, 0x297A_2D39] {
+            hash = (hash ^ (hash >> 15)).wrapping_mul(factor);
+        }
+        let [_, color @ ..] = hash.to_le_bytes();
+        color.map(|v| 40 + v / 8 * 5)
+    }
+
+    fn busy_subject(frame: i64) -> [u16; 2] {
+        let i = frame - 10;
+        [(72 + 6 * i, 384), (148 - 2 * i, 216)]
+            .map(|(pixel, extent)| u16::try_from((pixel * 10_000 + 5000) / extent).unwrap())
+    }
+
+    fn busy_scene(len: i64, box_size: [u16; 2]) -> (Document, NoopMedia, TrackGraphicArgs) {
+        let (mut doc, mut media, mut args) = scene();
+        doc.tracks[1].clips[0].source_range.end = TimeCode(len);
+        media.thumbnail_frames = (0..i32::try_from(len).unwrap())
+            .step_by(2)
+            .map(|i| {
+                let mut image = card(2 * i - 40, 0.0, 0.0);
+                let pillar_left = 264 - 14 * i;
+                for (at, pixel) in (0..).zip(image.pixels.as_chunks_mut::<4>().0) {
+                    let (x, y) = (at % 384, at / 384);
+                    if (pillar_left..pillar_left + 100).contains(&x) {
+                        pixel[..3].copy_from_slice(&speckle([x - pillar_left + 6000, y]));
+                    } else if pixel[..3] == [0; 3] {
+                        pixel[..3].copy_from_slice(&speckle([x + 4 * i, y - 3 * i]));
+                    }
+                }
+                (TimeCode(10 + i64::from(i)), image)
+            })
+            .collect();
+        args.center = busy_subject(10);
+        args.box_size = box_size;
+        (doc, media, args)
+    }
+
+    fn within_half_a_pixel(actual: [i64; 2], expected: [i64; 2]) -> bool {
+        actual[0].abs_diff(expected[0]) <= 13 && actual[1].abs_diff(expected[1]) <= 23
+    }
+
+    #[test]
+    fn busy_background_holds_through_occlusion_and_one_correction_moves_both_titles() {
+        use crate::tracked_graphics::shared::{self, Target};
+        let (mut doc, media, args) = busy_scene(25, [1500, 1600]);
+        second_title(&mut doc, 13, 20);
+        let mut doc = saved(doc, &media, &args);
+        let target = Target::Graphic {
+            motion: TrackMotion::Position,
+        };
+        let attach = shared::attach(&doc, "Runner", ClipId(3), target, false).unwrap();
+        apply_batch(&mut doc, &attach).unwrap();
+
+        let check = |doc: &Document, regained: i64| {
+            let shown = |frame| {
+                busy_subject(if (19..regained).contains(&frame) {
+                    18
+                } else {
+                    frame
+                })
+                .map(i64::from)
+            };
+            for sample in &doc.motion_tracks["Runner"].samples {
+                let frame = sample.frame.0;
+                assert_eq!(sample.held, (20..regained).contains(&frame), "{sample:?}");
+                assert!(
+                    within_half_a_pixel(sample.center.map(i64::from), shown(frame)),
+                    "{sample:?}"
+                );
+            }
+            for (clip, placement, frames) in [(2, [-50, 0], 10..35), (3, [0, 0], 13..33)] {
+                let effect = &doc.clip(ClipId(clip)).unwrap().effects[0];
+                let start = frames.start;
+                for frame in frames {
+                    let actual = ["x_basis_points", "y_basis_points"].map(|name| {
+                        effect
+                            .integer_parameter_at(name, TimeCode(frame - start))
+                            .unwrap()
+                    });
+                    let expected = [0, 1].map(|i| placement[i] + shown(frame)[i] - shown(start)[i]);
+                    assert!(
+                        within_half_a_pixel(actual, expected),
+                        "clip {clip} frame {frame}: {actual:?}, expected {expected:?}"
+                    );
+                }
+            }
+        };
+        check(&doc, i64::MAX);
+
+        let [x, y] = busy_subject(26);
+        let correction = Correction {
+            frame: TimeCode(26),
+            center: [x + 52, y - 46],
+        };
+        let progress = TrackingProgress::default();
+        let edit = shared::correct(&doc, &media, "Runner", &[correction], &progress).unwrap();
+        let core = super::Core::for_test(doc.clone()).unwrap();
+        let read = || {
+            let Event::QueryResult(QueryResult::Document(doc)) =
+                core.request(Command::Query(Query::Document)).unwrap()
+            else {
+                panic!("missing document")
+            };
+            doc
+        };
+        core.request(Command::DoBatchIfRevision {
+            expected: TimelineRevision(0),
+            operations: edit.operations,
+        })
+        .unwrap();
+        let corrected = read();
+        check(&corrected, 26);
+        assert_eq!(
+            corrected.motion_tracks["Runner"].samples[..8],
+            doc.motion_tracks["Runner"].samples[..8]
+        );
+        core.request(Command::Undo).unwrap();
+        assert_eq!(*read(), doc);
+        core.request(Command::Redo).unwrap();
+        assert_eq!(read(), corrected);
+    }
+
+    #[test]
+    fn disappearing_outline_does_not_lock_onto_the_background_inside_it() {
+        let (doc, mut media, args) = busy_scene(3, [1500, 1600]);
+        for (frame, i) in [(TimeCode(10), 0), (TimeCode(12), 2)] {
+            let image = media.thumbnail_frames.get_mut(&frame).unwrap();
+            for (at, pixel) in (0..).zip(image.pixels.as_chunks_mut::<4>().0) {
+                let (x, y) = (at % 384, at / 384);
+                let dx = (x - 72_i32).abs();
+                let dy = (y - 148_i32).abs();
+                if i == 0 && dx <= 23 && dy <= 13 && (dx > 20 || dy > 10) {
+                    pixel[..3].fill(240);
+                } else {
+                    let background = speckle([x + 4 * i, y - 3 * i]);
+                    pixel[..3].copy_from_slice(&background.map(|v| 64 + v / 2));
+                }
+            }
+        }
+        let plan = tracked(&doc, &media, &args);
+        assert!(plan.samples[1].held, "{:?}", plan.samples[1]);
+        assert_eq!(plan.samples[0].center, plan.samples[1].center);
+    }
+
+    #[test]
+    fn a_loose_box_on_a_busy_background_keeps_following_a_visible_subject() {
+        let (doc, mut media, args) = busy_scene(9, [1700, 1900]);
+        let brighter = media.thumbnail_frames.get_mut(&TimeCode(18)).unwrap();
+        for value in &mut brighter.pixels {
+            *value = value.saturating_add(8);
+        }
+        for sample in tracked(&doc, &media, &args).samples {
+            assert!(!sample.held, "{sample:?}");
+            assert!(
+                within_half_a_pixel(
+                    sample.center.map(i64::from),
+                    busy_subject(sample.frame.0).map(i64::from)
+                ),
+                "{sample:?}"
+            );
+        }
+    }
+
     #[test]
     fn verified_media_can_move_but_reframing_or_replacing_the_source_invalidates_reuse() {
         use crate::tracked_graphics::shared;
