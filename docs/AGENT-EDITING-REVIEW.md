@@ -162,8 +162,10 @@ that change framing above both layers so they move together.
    first-frame placement. Its offset from the subject scales and turns
    with the options you select.
 3. Drag a box around a distinctive feature, or click and adjust the box size.
-   For position alone, let the feature fill most of the box with a clear
-   edge. For scale or rotation, keep the box inside the moving subject.
+   For position alone, centre the box on a solid detail with a clear edge.
+   Fill most of the box. A hollow logo can leave the tracker following the
+   background through its centre. For scale or rotation, keep the box inside
+   the moving subject.
    Pick an asymmetric detail such as a printed letter. A plain circle
    gives no clue which way it turned. A detailed background can hold the
    box in place as the subject turns. Fine stripes and repeating patterns
