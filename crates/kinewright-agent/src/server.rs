@@ -14689,6 +14689,7 @@ mod tests {
                     fade_out_frames: TimeCode(4),
                     caption_preset: None,
                     words_revealed: kinewright_core::TITLE_MAX_WORDS,
+                    alignment: kinewright_core::TitleAlignment::Right,
                     words_revealed_curve: None,
                 }),
                 timeline_start: TimeCode::ZERO,
@@ -14815,6 +14816,7 @@ mod tests {
         assert_eq!(active_layers[1]["title"]["font_size_token"], 2);
         assert_eq!(active_layers[1]["title"]["color_token"], 1);
         assert_eq!(active_layers[1]["title"]["position"], "top");
+        assert_eq!(active_layers[1]["title"]["alignment"], "right");
         assert!(active_layers[1].get("asset_id").is_none());
         assert!(active_layers[1].get("source").is_none());
         assert!(active_layers[1].get("source_fingerprint").is_none());
@@ -17528,15 +17530,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (489_782, 5_660),
+            (491_304, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 325_059,
+            registry_metrics.input_schema_bytes, 326_175,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 137_168,
+            registry_metrics.description_bytes, 137_574,
             "registry={registry_metrics:?}"
         );
         assert_eq!(

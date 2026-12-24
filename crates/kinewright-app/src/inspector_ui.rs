@@ -13,7 +13,7 @@ use kinewright_core::{
     MARKER_COLOR_TOKEN_COUNT, MATTE_MIX_BASIS_POINTS_MAX, MATTE_WINDOW_LIMIT, MAX_KEY_FRAME_OFFSET,
     Marker, MarkerId, MatteParams, MatteQualifierParams, MatteWindowParams, MediaKind, Operation,
     ParamValue, ResolvedCurves, TITLE_COLORS, TITLE_FONT_SIZES, TITLE_MAX_WORDS,
-    TRANSITION_DESCRIPTORS, TimeCode, Title, TitlePosition, TrackKind, Transition,
+    TRANSITION_DESCRIPTORS, TimeCode, Title, TitleAlignment, TitlePosition, TrackKind, Transition,
     color_node_inactive_reason, effect_compatibility_stage, envelope_coalesce_key, is_audio_effect,
     is_legacy_display_effect, is_lut_color_node, is_matte_capable_color_node, is_matte_parameter,
 };
@@ -1660,6 +1660,8 @@ impl KinewrightApp {
                 ParamValue::Text(position.as_str().to_owned()),
             ));
         }
+
+        title_alignment(ui, clip.id, title.alignment, &mut pending);
 
         let mut scrim = title.background_scrim;
         if ui.checkbox(&mut scrim, "Background scrim").changed() {
@@ -5993,6 +5995,32 @@ fn title_param_operation(clip: ClipId, name: &str, value: ParamValue) -> Operati
         name: name.to_owned(),
         value,
     }
+}
+
+fn title_alignment(
+    ui: &mut egui::Ui,
+    clip: ClipId,
+    current: TitleAlignment,
+    pending: &mut InspectorEdits,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Align");
+        for (alignment, label, button) in [
+            (TitleAlignment::Left, "Left", "title_align_left"),
+            (TitleAlignment::Center, "Center", "title_align_center"),
+            (TitleAlignment::Right, "Right", "title_align_right"),
+        ] {
+            let response = ui.selectable_label(current == alignment, label);
+            crate::mixer_ui::record_strip_rect(button, response.rect);
+            if response.clicked() && current != alignment {
+                pending.push(title_param_operation(
+                    clip,
+                    "alignment",
+                    ParamValue::Text(alignment.as_str().to_owned()),
+                ));
+            }
+        }
+    });
 }
 
 /// The slider for a title whose word count is fixed.
@@ -13102,12 +13130,7 @@ mod tests {
         })
     }
 
-    /// Press one recorded word reveal control and return the frame's edits.
-    fn press_word_reveal_button(
-        title: &Title,
-        playhead_local: i64,
-        button: &str,
-    ) -> InspectorEdits {
+    fn press_title_button(title: &Title, playhead_local: i64, button: &str) -> InspectorEdits {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         press_recorded(button, |events, time| {
@@ -13124,6 +13147,7 @@ mod tests {
                 },
                 |ui| {
                     let _ = crate::mixer_ui::take_strip_rects();
+                    title_alignment(ui, ClipId(2), title.alignment, &mut pending);
                     word_reveal_section(
                         ui,
                         ClipId(2),
@@ -13136,6 +13160,34 @@ mod tests {
             );
             (crate::mixer_ui::take_strip_rects(), pending)
         })
+    }
+
+    #[test]
+    fn title_alignment_buttons_move_the_edge_without_changing_vertical_placement() {
+        let mut title = Title {
+            position: TitlePosition::LowerThird,
+            ..Title::default()
+        };
+        assert!(
+            press_title_button(&title, 0, "title_align_center")
+                .operations()
+                .is_empty()
+        );
+        for (button, alignment, name) in [
+            ("title_align_right", TitleAlignment::Right, "right"),
+            ("title_align_left", TitleAlignment::Left, "left"),
+            ("title_align_center", TitleAlignment::Center, "center"),
+        ] {
+            assert_eq!(
+                press_title_button(&title, 0, button).operations(),
+                [Operation::SetTitleParam {
+                    clip: ClipId(2),
+                    name: "alignment".into(),
+                    value: ParamValue::Text(name.into())
+                }]
+            );
+            title.alignment = alignment;
+        }
     }
 
     #[test]
@@ -13156,7 +13208,7 @@ mod tests {
         };
         // The first key holds what the title already shows: every word.
         assert_eq!(
-            press_word_reveal_button(&title, 9, "title_reveal_add_key").operations(),
+            press_title_button(&title, 9, "title_reveal_add_key").operations(),
             [reveal(&[(9, 4)])]
         );
         title.words_revealed_curve = Some(Box::new(AutomationCurve {
@@ -13164,11 +13216,11 @@ mod tests {
             keyframes: vec![sender_key(0, 0), sender_key(20, 4)],
         }));
         assert_eq!(
-            press_word_reveal_button(&title, 10, "title_reveal_add_key").operations(),
+            press_title_button(&title, 10, "title_reveal_add_key").operations(),
             [reveal(&[(0, 0), (10, 2), (20, 4)])]
         );
         assert_eq!(
-            press_word_reveal_button(&title, 10, "title_reveal_clear").operations(),
+            press_title_button(&title, 10, "title_reveal_clear").operations(),
             [reveal(&[])]
         );
     }
@@ -13563,7 +13615,7 @@ mod tests {
                 "SetTitleRevealCurve",
                 "title inspector + Key",
                 sender_variants(
-                    press_word_reveal_button(
+                    press_title_button(
                         &Title {
                             text: "One two".to_owned(),
                             ..Title::default()

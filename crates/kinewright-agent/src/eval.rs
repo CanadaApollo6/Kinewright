@@ -8807,6 +8807,7 @@ fn evaluate_title_card(
         && title.font_size_token == font_size_token
         && title.color_token == color_token
         && title.position == position
+        && title.alignment == kinewright_core::TitleAlignment::Center
         && title.background_scrim == background_scrim
         && title.fade_in_frames == fade_in_frames
         && title.fade_out_frames == fade_out_frames
@@ -8827,13 +8828,14 @@ fn evaluate_title_card(
         "title card",
         passed,
         format!(
-            "track {track_id} clip {} starts at {}, duration={observed_duration:?}, text={:?}, font_size_token={}, color_token={}, position={}, scrim={}, fades={}/{} frames, caption_preset={:?}, effects={}, transition={}, speed={}%; expected start {}, duration {}, text={text:?}, font_size_token={font_size_token}, color_token={color_token}, position={}, scrim={background_scrim}, fades={}/{} frames",
+            "track {track_id} clip {} starts at {}, duration={observed_duration:?}, text={:?}, font_size_token={}, color_token={}, position={}, alignment={}, scrim={}, fades={}/{} frames, caption_preset={:?}, effects={}, transition={}, speed={}%; expected start {}, duration {}, text={text:?}, font_size_token={font_size_token}, color_token={color_token}, position={}, alignment=center, scrim={background_scrim}, fades={}/{} frames",
             clip.id,
             clip.timeline_start.0,
             title.text,
             title.font_size_token,
             title.color_token,
             title.position.as_str(),
+            title.alignment.as_str(),
             title.background_scrim,
             title.fade_in_frames.0,
             title.fade_out_frames.0,
@@ -9856,25 +9858,37 @@ mod tests {
                 fade_out_frames: TimeCode(15),
                 caption_preset: None,
                 words_revealed: kinewright_core::TITLE_MAX_WORDS,
+                alignment: kinewright_core::TitleAlignment::Center,
                 words_revealed_curve: None,
             }),
         ));
         final_document.duration = TimeCode(122);
-        let outcome = outcome_for(final_document.clone(), FixtureContext::default());
-        let result = evaluate_title_card(
-            TrackId(1),
-            TimeCode(60),
-            TimeCode(62),
-            "TEARS OF STEEL",
-            2,
-            0,
-            TitlePosition::Center,
-            false,
-            TimeCode(5),
-            TimeCode(15),
-            &outcome,
-        );
+        let evaluate = |doc| {
+            let outcome = outcome_for(doc, FixtureContext::default());
+            evaluate_title_card(
+                TrackId(1),
+                TimeCode(60),
+                TimeCode(62),
+                "TEARS OF STEEL",
+                2,
+                0,
+                TitlePosition::Center,
+                false,
+                TimeCode(5),
+                TimeCode(15),
+                &outcome,
+            )
+        };
+        let result = evaluate(final_document.clone());
         assert!(result.passed, "{result:?}");
+
+        let mut misaligned = final_document.clone();
+        let ClipContent::Title(title) = &mut misaligned.tracks[0].clips.last_mut().unwrap().content
+        else {
+            unreachable!()
+        };
+        title.alignment = kinewright_core::TitleAlignment::Left;
+        assert!(!evaluate(misaligned).passed);
 
         final_document.tracks[0].clips.push(clip_fixture(
             3,
@@ -9886,20 +9900,7 @@ mod tests {
                 source_frame: TimeCode::ZERO,
             }),
         ));
-        let outcome = outcome_for(final_document, FixtureContext::default());
-        let result = evaluate_title_card(
-            TrackId(1),
-            TimeCode(60),
-            TimeCode(62),
-            "TEARS OF STEEL",
-            2,
-            0,
-            TitlePosition::Center,
-            false,
-            TimeCode(5),
-            TimeCode(15),
-            &outcome,
-        );
+        let result = evaluate(final_document);
         assert!(!result.passed);
         assert!(result.detail.contains("freeze clips"));
     }

@@ -739,6 +739,21 @@ fn title_export_pixels_match_preview_after_h264_redecode() {
 }
 
 #[test]
+fn aligned_title_export_matches_preview_after_h264_redecode() {
+    for alignment in [
+        kinewright_core::TitleAlignment::Left,
+        kinewright_core::TitleAlignment::Right,
+    ] {
+        title_export_matches_preview(Title {
+            text: "Alex Morgan\n27 goals in 61 games".to_owned(),
+            position: kinewright_core::TitlePosition::LowerThird,
+            alignment,
+            ..Title::default()
+        });
+    }
+}
+
+#[test]
 fn typewriter_title_export_matches_preview_after_h264_redecode() {
     let title = Title {
         text: "Reveal Reveal Reveal".to_owned(),

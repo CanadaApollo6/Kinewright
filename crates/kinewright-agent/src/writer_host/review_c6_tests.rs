@@ -121,6 +121,7 @@ fn s5_c6_clean_overlay_doc() -> Document {
         fade_out_frames: TimeCode(2),
         caption_preset: None,
         words_revealed: kinewright_core::TITLE_MAX_WORDS,
+        alignment: kinewright_core::TitleAlignment::Center,
         words_revealed_curve: None,
     };
     let transform = Effect {
@@ -881,6 +882,7 @@ fn s5_c6_scripted_reviewer_stills_mcp_and_judgment_gates() {
         fade_out_frames: TimeCode::ZERO,
         caption_preset: None,
         words_revealed: kinewright_core::TITLE_MAX_WORDS,
+        alignment: kinewright_core::TitleAlignment::Center,
         words_revealed_curve: None,
     };
     let doc = Document {

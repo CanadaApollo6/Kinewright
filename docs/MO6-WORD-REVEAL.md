@@ -4,6 +4,23 @@ This is the typewriter slice of [MO0 §6](MO0-MOTION-PROGRAMME.md#6-titles-and-g
 A title clip can show its words one after another, on ordinary keys that a person or an agent edits.
 Templates, more fonts and per-character animation are separate work.
 
+## Keep a name in place
+
+Select a title in the Inspector. For a lower third, set the position to
+**lower third** and choose **Left** or **Right** under **Align**. The padded
+block stays against that side of the title-safe area as you change the name.
+Each line shares the chosen edge. A word reveal uses the layout of the full
+text, so the words already on screen stay put.
+
+Titles default to **Center**. Applying a caption preset restores centered
+alignment. Choosing a different alignment clears the preset and its automatic
+wrapping. Add line breaks where you want them.
+
+Agents can use `set_title_param` with `alignment` set to `left`, `center` or
+`right`. The separate `position` parameter controls vertical placement.
+Projects omit centered alignment when saved. Older versions cannot read
+a project that uses left or right alignment.
+
 ## Contract
 
 - **Data.** `Title.words_revealed` sets a fixed count. Zero hides every word and the default of 256

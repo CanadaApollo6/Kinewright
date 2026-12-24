@@ -612,7 +612,7 @@ fn operation_tool(
             }
             description.push_str(parameter.name);
         }
-        description.push('.');
+        description.push_str(". Use alignment (left, center or right) for each line's horizontal anchor and position for vertical placement. words_revealed counts whole words (256 shows all). Reveal keys override the count.");
     }
     if matches!(variant.as_str(), "AddTransition" | "RemoveTransition") {
         write!(description, " {}", transition_documentation())

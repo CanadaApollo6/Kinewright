@@ -583,12 +583,16 @@ pub fn render_clip_info(document: &Document, clip_id: ClipId) -> Result<String, 
 }
 
 fn render_title(title: &Title) -> String {
+    let alignment = match title.alignment {
+        kinewright_core::TitleAlignment::Center => String::new(),
+        other => format!(" alignment={}", other.as_str()),
+    };
     let words = match title.words_revealed {
         kinewright_core::TITLE_MAX_WORDS => String::new(),
         count => format!(" words_revealed={count}"),
     };
     format!(
-        "text={:?} font_size_token={} color_token={} position={} scrim={} fade_in_frames={} fade_out_frames={}{words}{}",
+        "text={:?} font_size_token={} color_token={} position={}{alignment} scrim={} fade_in_frames={} fade_out_frames={}{words}{}",
         title.text,
         title.font_size_token,
         title.color_token,
@@ -2603,6 +2607,21 @@ assets:
         .unwrap();
         let info = render_clip_info(&document, ClipId(12)).unwrap();
         let keys = "fade_out_frames=9 words_revealed_curve=[0:0:Linear,14:2:Linear]";
+        assert!(info.contains(keys), "{info}");
+        kinewright_core::apply_batch(
+            &mut document,
+            &[kinewright_core::Operation::SetTitleParam {
+                clip: ClipId(12),
+                name: "alignment".into(),
+                value: kinewright_core::ParamValue::Text("left".into()),
+            }],
+        )
+        .unwrap();
+        let info = render_clip_info(&document, ClipId(12)).unwrap();
+        assert!(
+            info.contains("position=lower_third alignment=left"),
+            "{info}"
+        );
         assert!(info.contains(keys), "{info}");
     }
 
