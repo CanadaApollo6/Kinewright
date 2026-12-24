@@ -276,6 +276,16 @@ impl Effect {
         }
     }
 
+    /// Whether the window occupies a stored slot, independent of animated visibility.
+    #[must_use]
+    pub fn has_stored_matte_window(&self, window: u8) -> bool {
+        usize::from(window) < crate::MATTE_WINDOW_LIMIT
+            && crate::is_matte_capable_color_node(&self.name)
+            && self
+                .static_integer_parameter("matte_window_count")
+                .is_some_and(|count| i64::from(window) < count)
+    }
+
     /// Produce an ephemeral static effect for one rendered frame.
     #[must_use]
     pub fn evaluated_at(&self, at: TimeCode) -> Self {
@@ -1570,6 +1580,10 @@ pub struct Document {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(default)]
     pub composites: Vec<crate::CompositeShot>,
+    /// Named reusable subject paths, scoped to their owning timelines.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(default)]
+    pub motion_tracks: BTreeMap<String, crate::MotionTrack>,
     /// The shot this document is open at, whose timeline is then `tracks` and
     /// the fields beside it. Never stored.
     #[serde(skip)]
@@ -1593,6 +1607,7 @@ impl Default for Document {
             investigator: None,
             imported_from: Vec::new(),
             composites: Vec::new(),
+            motion_tracks: BTreeMap::new(),
             opened: None,
             fps: Rational::default(),
             resolution: (1_920, 1_080),

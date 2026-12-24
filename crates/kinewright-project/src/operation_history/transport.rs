@@ -376,7 +376,8 @@ mod operation_cases {
             "../../../kinewright-core/tests/support/history_operation_cases.json"
         ))
         .unwrap();
-        assert_eq!(cases.len(), 75);
+        let schema = serde_json::to_value(schemars::schema_for!(Operation)).unwrap();
+        assert_eq!(cases.len(), schema["oneOf"].as_array().unwrap().len());
         for (name, mut case) in cases {
             let source_pool = HistoryPool::new(PoolLimits::default());
             let target_pool = HistoryPool::new(PoolLimits::default());

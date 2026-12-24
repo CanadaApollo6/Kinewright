@@ -44,6 +44,7 @@ macro_rules! operation_names {
         pub fn operation_name(operation: &Operation) -> &'static str {
             match operation {
                 Operation::OverwriteMove { .. } => "overwrite_move",
+                Operation::SetMotionTrack { .. } => "set_motion_track",
                 $(Operation::$variant { .. } => $name),+
             }
         }
@@ -616,6 +617,9 @@ impl TaskPolicy {
                 for effect in effects {
                     self.effect_value(effect)?;
                 }
+            }
+            Operation::SetMotionTrack { .. } => {
+                return Err("Shared motion tracks require project-wide editing access.".into());
             }
             Operation::OverwriteMove { .. } => {
                 return Err("overwrite drops require the timeline editor".into());
@@ -1655,7 +1659,7 @@ fn put(objects: &mut Objects, key: String, value: Map<String, Value>) -> Result<
         // Compare import provenance, but never offer it as a writable field.
         let read_only = matches!(
             (kind, field.as_str()),
-            ("document", "imported_from") | ("asset", "remote_locator")
+            ("document", "imported_from" | "motion_tracks") | ("asset", "remote_locator")
         );
         if !read_only && !known_field(&format!("{kind}.{field}")) {
             return Err(format!("unclassified model field: {kind}.{field}"));
@@ -2302,6 +2306,40 @@ mod tests {
                 "{operation:?}"
             );
         }
+    }
+
+    #[test]
+    fn director_scope_allows_unrelated_edits_but_protects_saved_motion_tracks() {
+        let mut document = fixture();
+        let cases: Value = serde_json::from_str(include_str!(
+            "../../../kinewright-core/tests/support/history_operation_cases.json"
+        ))
+        .unwrap();
+        let save =
+            serde_json::from_value::<Operation>(cases["SetMotionTrack"]["operation"].clone())
+                .unwrap();
+        save.apply(&mut document).unwrap();
+        let editor = TaskPolicy {
+            role: Role::Editor,
+            scope: director_scope(&document, base()).unwrap(),
+        };
+        let mut altered = document.clone();
+        altered.motion_tracks.clear();
+        assert!(editor.validate_history_change(&document, &altered).is_err());
+        editor
+            .validate_batch(
+                &document,
+                &[Operation::SplitClip {
+                    clip: ClipId(2),
+                    at: TimeCode(10),
+                }],
+            )
+            .unwrap();
+        assert!(
+            editor
+                .validate_batch(&document, &[Operation::DeleteClip { clip: ClipId(1) }])
+                .is_err()
+        );
     }
 
     #[test]

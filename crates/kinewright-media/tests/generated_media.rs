@@ -508,6 +508,7 @@ fn export_fixture(engine: &dyn Analysis) -> Document {
     let document = Document {
         investigator: None,
         imported_from: Vec::new(),
+        motion_tracks: std::collections::BTreeMap::new(),
         composites: Vec::new(),
         opened: None,
         catalog: kinewright_core::MediaCatalog::default(),
@@ -734,6 +735,7 @@ fn title_export_pixels_match_preview_after_h264_redecode() {
     let document = Document {
         investigator: None,
         imported_from: Vec::new(),
+        motion_tracks: std::collections::BTreeMap::new(),
         composites: Vec::new(),
         opened: None,
         catalog: kinewright_core::MediaCatalog::default(),
@@ -838,6 +840,7 @@ fn freeze_export_pixels_match_preview_after_h264_redecode() {
     let document = Document {
         investigator: None,
         imported_from: Vec::new(),
+        motion_tracks: std::collections::BTreeMap::new(),
         composites: Vec::new(),
         opened: None,
         catalog: kinewright_core::MediaCatalog::default(),
@@ -1192,6 +1195,7 @@ fn timeline_decode_selects_two_clips_and_renders_the_gap_black() {
     let document = Document {
         investigator: None,
         imported_from: Vec::new(),
+        motion_tracks: std::collections::BTreeMap::new(),
         composites: Vec::new(),
         opened: None,
         catalog: kinewright_core::MediaCatalog::default(),
@@ -1340,6 +1344,7 @@ fn multi_track_audio_device_play_pause_and_seek_smoke_test() {
     let document = Document {
         investigator: None,
         imported_from: Vec::new(),
+        motion_tracks: std::collections::BTreeMap::new(),
         composites: Vec::new(),
         opened: None,
         catalog: kinewright_core::MediaCatalog::default(),
@@ -1437,6 +1442,7 @@ fn timeline_audio_crosses_a_clip_boundary_and_gap_smoke_test() {
     let document = Document {
         investigator: None,
         imported_from: Vec::new(),
+        motion_tracks: std::collections::BTreeMap::new(),
         composites: Vec::new(),
         opened: None,
         catalog: kinewright_core::MediaCatalog::default(),
@@ -1519,6 +1525,7 @@ fn full_timeline(asset: MediaAsset) -> Document {
     let document = Document {
         investigator: None,
         imported_from: Vec::new(),
+        motion_tracks: std::collections::BTreeMap::new(),
         composites: Vec::new(),
         opened: None,
         catalog: kinewright_core::MediaCatalog::default(),

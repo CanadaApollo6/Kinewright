@@ -29,6 +29,11 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub enum Operation {
+    /// Save or remove a named reusable subject path on the current timeline.
+    SetMotionTrack {
+        name: String,
+        track: Option<Box<crate::MotionTrack>>,
+    },
     AddAsset {
         asset: MediaAsset,
     },
@@ -834,6 +839,14 @@ impl ApplyOp for Operation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum OpError {
+    #[error("invalid motion track: {0}")]
+    InvalidMotionTrack(&'static str),
+    #[error("motion track {0} does not exist")]
+    MissingMotionTrack(String),
+    #[error("motion track {0} still has linked followers")]
+    MotionTrackInUse(String),
+    #[error("Detach the linked colour windows on this effect before removing a window.")]
+    LinkedColourWindows,
     #[error("asset {0} already exists")]
     DuplicateAsset(AssetId),
     #[error("bin {0} occurs more than once")]
@@ -1488,9 +1501,18 @@ pub enum BatchError {
     },
 }
 
-#[allow(clippy::too_many_lines)]
 fn apply_unchecked(operation: &Operation, doc: &mut Document) -> Result<(), OpError> {
+    apply_edit(operation, doc)?;
+    crate::motion_track::drop_dangling_links(doc);
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<(), OpError> {
     match operation {
+        Operation::SetMotionTrack { name, track } => {
+            crate::motion_track::set(doc, name, track.as_deref())
+        }
         Operation::AddAsset { asset } => add_asset(doc, asset.clone()),
         Operation::RelinkAsset {
             asset,
@@ -3185,6 +3207,7 @@ pub(crate) fn clear_track_range(
     for clip in remove {
         delete_clip(doc, clip)?;
     }
+    crate::motion_track::drop_dangling_links(doc);
     Ok(())
 }
 
@@ -4284,6 +4307,23 @@ fn remove_effect(doc: &mut Document, clip_id: ClipId, effect_id: EffectId) -> Re
     Ok(())
 }
 
+fn check_window_count(
+    doc: &Document,
+    clip: ClipId,
+    effect: &Effect,
+    count: i64,
+) -> Result<(), OpError> {
+    if count
+        < effect
+            .static_integer_parameter("matte_window_count")
+            .unwrap_or_default()
+        && doc.has_linked_colour_windows(clip, effect.id)
+    {
+        return Err(OpError::LinkedColourWindows);
+    }
+    Ok(())
+}
+
 fn set_effect_param(
     doc: &mut Document,
     clip_id: ClipId,
@@ -4303,6 +4343,11 @@ fn set_effect_param(
         })?;
     let effect = &clip.effects[effect_index];
     validate_effect_parameter(&effect.name, name, &value)?;
+    if name == "matte_window_count"
+        && let ParamValue::Integer(count) = value
+    {
+        check_window_count(doc, clip_id, effect, count)?;
+    }
     if crate::classify_color_node(effect) == Some(crate::ColorNodeKind::Curves) {
         let mut prospective = effect.clone();
         prospective
@@ -4519,18 +4564,14 @@ fn remove_effect_keyframe(
     };
     let removed = curve.keyframes.remove(position);
     if curve.keyframes.is_empty() {
-        validate_effect_parameter(&effect.name, name, &ParamValue::Integer(removed.value))?;
-        if crate::classify_color_node(effect) == Some(crate::ColorNodeKind::Curves) {
-            let mut prospective = effect.clone();
-            prospective
-                .parameters
-                .insert(name.to_owned(), ParamValue::Integer(removed.value));
-            validate_color_curve_points(&prospective)?;
-        }
-        effect
-            .parameters
-            .insert(name.to_owned(), ParamValue::Integer(removed.value));
-        effect.keyframes.remove(name);
+        set_effect_param(
+            doc,
+            clip_id,
+            effect_id,
+            name,
+            ParamValue::Integer(removed.value),
+        )?;
+        clear_effect_keyframes(doc, clip_id, effect_id, name)?;
     } else {
         curve.reanchor_motion(clip_duration);
         effect.keyframes.insert(name.to_owned(), curve);
@@ -4633,6 +4674,14 @@ fn copy_clip_attributes(
         *occurrence += 1;
         if let Some(index) = slot {
             let id = result[index].id;
+            check_window_count(
+                doc,
+                to_id,
+                &result[index],
+                effect
+                    .static_integer_parameter("matte_window_count")
+                    .unwrap_or_default(),
+            )?;
             let keyframes = if include_keyframes {
                 effect.keyframes.clone()
             } else {
@@ -5615,6 +5664,7 @@ pub(crate) fn validate_document(doc: &Document) -> Result<(), OpError> {
             }
         }
     }
+    crate::motion_track::validate(doc)?;
     Ok(())
 }
 
@@ -6337,7 +6387,8 @@ impl OpError {
             | Self::CompositeTooManyLayers { .. }
             | Self::CompositeTooManyClips { .. }
             | Self::CompositeTooDeep { .. } => IncidentFamily::Bounds,
-            Self::EmptyBinName { .. }
+            Self::InvalidMotionTrack { .. }
+            | Self::EmptyBinName { .. }
             | Self::InvalidStringOut { .. }
             | Self::InvalidSyncGroup { .. }
             | Self::EmptySyncAngle { .. }
@@ -6411,7 +6462,8 @@ impl OpError {
             | Self::FreezeClipHasNoAudio { .. }
             | Self::SpeedOnNonMediaClip { .. }
             | Self::NotACompositeClip { .. } => IncidentFamily::Placement,
-            Self::MissingBin { .. }
+            Self::MissingMotionTrack { .. }
+            | Self::MissingBin { .. }
             | Self::MissingStringOut { .. }
             | Self::MissingSyncGroup { .. }
             | Self::MissingAudioBus { .. }
@@ -6425,7 +6477,9 @@ impl OpError {
             | Self::UnknownLutAsset { .. }
             | Self::MissingTransition { .. }
             | Self::MissingComposite { .. } => IncidentFamily::Missing,
-            Self::BinSelfParent { .. }
+            Self::MotionTrackInUse { .. }
+            | Self::LinkedColourWindows { .. }
+            | Self::BinSelfParent { .. }
             | Self::BinCycle { .. }
             | Self::BinHasChildren { .. }
             | Self::ClipOverlap { .. }
@@ -6603,7 +6657,8 @@ impl Operation {
             Self::RemoveAudioBus { bus } => IncidentSubject::Chain(AudioChain::Bus(*bus)),
             Self::SetAudioMaster { .. } => IncidentSubject::Chain(AudioChain::Master),
             // Project: a document-wide edit with no narrower subject.
-            Self::SetColorContext { .. }
+            Self::SetMotionTrack { .. }
+            | Self::SetColorContext { .. }
             | Self::UpsertBin { .. }
             | Self::RemoveBin { .. }
             | Self::UpsertStringOut { .. }
@@ -6746,14 +6801,18 @@ mod tests {
         grouped
     }
 
-    /// Appendix A, normative, **per variant**: all 181 `OpError` variant names
+    /// Appendix A and motion-track rejections, **per variant**: all `OpError` variant names
     /// with the family the contract assigns each one.
     ///
     /// Written out rather than counted, so a variant moved from one family to
     /// another fails here instead of cancelling out against another move
     /// (review-2 S4, review-1 N2). It is transcribed from
     /// `docs/IN1B-ERROR-MIGRATION.md`'s Appendix A, not from the accessor.
-    const APPENDIX_A: [(&str, &str); 181] = [
+    const APPENDIX_A: [(&str, &str); 185] = [
+        ("InvalidMotionTrack", "Malformed"),
+        ("MissingMotionTrack", "Missing"),
+        ("MotionTrackInUse", "Structure"),
+        ("LinkedColourWindows", "Structure"),
         ("AudioBusLookaheadExceeded", "Bounds"),
         ("AudioBusKeyframeOutsideProject", "Bounds"),
         ("AudioBusGainOutOfRange", "Bounds"),
@@ -6938,13 +6997,14 @@ mod tests {
         ("CompositeIdExhausted", "Internal"),
     ];
 
-    /// §3.3 rule 20's precedence applied **per variant**: all 75 `Operation`
+    /// §3.3 rule 20's precedence applied **per variant**: all `Operation`
     /// variant names with the subject kind the rule assigns each one.
     ///
     /// Read off `Operation`'s own declaration — which id fields the variant
     /// carries — rather than off the accessor, so a variant that answers with
     /// the wrong kind fails here (review-2 S4).
-    const OPERATION_SUBJECTS: [(&str, &str); 75] = [
+    const OPERATION_SUBJECTS: [(&str, &str); 76] = [
+        ("SetMotionTrack", "Project"),
         ("AddAsset", "Asset"),
         ("RelinkAsset", "Asset"),
         ("SetAssetColorDescription", "Asset"),
@@ -7022,7 +7082,7 @@ mod tests {
         ("InComposite", "Inner"),
     ];
 
-    /// `IN1b` §9 clause 1: the match is exhaustive over all **181** `OpError`
+    /// `IN1b` §9 clause 1: the match is exhaustive over all `OpError`
     /// variants with no wildcard, every family is non-empty, and **every
     /// variant** is in the family Appendix A gives it.
     #[test]
@@ -7048,10 +7108,10 @@ mod tests {
             .collect();
         assert_eq!(
             declared.len(),
-            181,
-            "Appendix A names 181 distinct variants"
+            185,
+            "Appendix A names 185 distinct variants"
         );
-        assert_eq!(implemented.len(), 181, "the accessor names 181 variants");
+        assert_eq!(implemented.len(), 185, "the accessor names 185 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),
@@ -7252,7 +7312,7 @@ mod tests {
         }
     }
 
-    /// `IN1b` §9 clause 8 through §3.3 rule 20: the accessor covers all **75**
+    /// `IN1b` §9 clause 8 through §3.3 rule 20: the accessor covers all
     /// `Operation` variants with no wildcard and answers by the declared
     /// precedence `Clip` -> `Asset` -> `Track` -> `Chain` -> `Project`.
     #[test]
@@ -7279,8 +7339,8 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 75, "`Operation` has 75 distinct variants");
-        assert_eq!(implemented.len(), 75, "the accessor covers every variant");
+        assert_eq!(declared.len(), 76, "`Operation` has 76 distinct variants");
+        assert_eq!(implemented.len(), 76, "the accessor covers every variant");
         for (variant, kind) in &declared {
             assert_eq!(
                 implemented.get(variant),

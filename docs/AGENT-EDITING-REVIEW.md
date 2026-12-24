@@ -225,8 +225,8 @@ would exceed a transform limit, the whole plan stops at that frame. For
 example, the rotation curve must stay between −360° and +360°. Shorten
 the graphic or change its starting angle and track again.
 
-The project saves the keys. If the underlying shot changes, run tracking
-again. The box, corrections and analysis last until you leave the Track tab.
+By default, the project saves only the keys. To reuse the path and
+corrections, [save a motion track](#share-a-motion-track) before applying.
 The 120 samples include the first and last frames and up to 16 corrections.
 
 #### Track a graphic as an agent
@@ -262,6 +262,110 @@ Those samples have `pose_carried: true`. Review motion across the gap with
 `prepared_edit_plan.plan_id`. Commit the reviewed plan at the same revision.
 Set `replace` to `true` only if you intend to replace the fine X/Y curves and
 any selected fine scale and rotation curves.
+
+### Share a motion track
+
+Track a subject once to keep a title, a mask and a colour window together.
+Each linked target keeps its own editable keys. Saving the project also
+saves the path, starting box and corrections.
+
+1. [Track a graphic](#track-a-graphic). Before you apply the path, choose
+   **Save as project track** and give it a unique name. Apply the result.
+   The graphic becomes the first linked target.
+2. Select another clip in the same timeline. Open **Inspector → Motion →
+   Plan move… → Track → Saved tracks**. Pick the path. The clip needs at least
+   two frames in common with the path.
+3. Choose a target and select **Attach**. To overwrite existing animation,
+   first choose **Replace all keys, including outside the overlap**.
+   This replaces the entire curves for the selected channels.
+4. To fix drift, choose **Edit corrections** and click the subject on a
+   later frame. Select **Re-track** and review the path, held frames and any
+   warnings. **Apply correction** updates the path and all linked targets.
+   One undo restores them together. Before switching tracks or attaching
+   another target, apply the correction or choose **Restore saved** to
+   discard the draft.
+
+Place each graphic before you attach it. Kinewright keeps its placement on
+the first shared frame. Choose position alone or include scale and rotation
+if the track measured them. Keys start and end at the overlap. The graphic
+keeps the nearest key value outside that range. Scrub through turns and
+zooms to check the framing. A graphic placed far from the subject can
+swing out of view.
+
+For a mask or colour window, add the effect first. Choose the last enabled
+mask or an active colour window. Create the window in the Inspector first.
+Animating the window count alone cannot create a slot for a link.
+Use the effect ID to tell windows on
+different colour nodes apart. **W0** is the first window on each node.
+The centre follows the subject directly.
+Keep the clip and effect enabled and the layer transform fixed across the
+overlap. Avoid spatial transitions during that interval. Kinewright accounts
+for scale, rotation, anchor and position when it maps the centre into the
+layer. A mask or window on the tracked source stays out of the analysis
+while linked.
+
+Choose **Detach** to keep a target's keys and stop future updates. Your
+draft corrections stay open. If you change a target's timing, transform or
+linked keys, detach it before correcting the others. Editing a title's text
+keeps the link intact.
+
+For masks and colour windows, changes to clip or effect activation, spatial
+transitions, bypass or matte settings can also block corrections. Check
+whether another mask on the clip has taken over, or whether the matte's
+enable switch, window count or mix changed. Animating the count can hide
+a window without deleting its keys. Detach all linked windows on a colour
+node before resetting the node or removing a window. Removing one
+renumbers the windows that follow it.
+
+Moving, trimming or removing the source stops reuse, even if the trim falls
+outside the tracked range. Changing the source's speed, framing, enabled
+state or incoming transition also stops reuse. For a nested source shot,
+even renaming the shot, adding a marker or changing its audio mix counts
+as an edit. Undo the change or track the subject again. You can relink
+verified media to the same file contents at a different path.
+
+To delete a track, detach all its targets first.
+
+A project can hold 64 named tracks with 32 targets each. Names are
+case-sensitive and can use up to 80 UTF-8 bytes. Older versions cannot
+open a project that contains saved tracks.
+
+#### Share a motion track as an agent
+
+Invoke `motion_track` with `{"action":"list"}`. Use
+`{"action":"inspect","name":"Runner"}` to read the samples, corrections
+and linked targets. Check `source_current` and each target's `current` flag.
+
+To save the first graphic, set `action` to `save`, `name` to `Runner` and
+`tracking` to the [graphic tracking request](#track-a-graphic-as-an-agent).
+Every edit returns a prepared plan. Review it and commit at the same
+revision before preparing the next edit. For an agent branch that changes a
+saved track, use **Merge all** while the project is still at the branch's
+starting revision. This keeps the track and its keyframes together.
+You can still cherry-pick unrelated edits. Kinewright refuses a selection
+that would change a saved path, remove a link or overwrite linked keys on
+the live timeline.
+
+To attach clip 3 without a new analysis, use the revision after the save.
+
+```json
+{
+  "action": "attach",
+  "name": "Runner",
+  "expected_revision": 13,
+  "clip": 3,
+  "target": {"kind": "graphic", "motion": "position"}
+}
+```
+
+For a mask, use `{"kind":"mask","effect":5}`. For the first colour window,
+use `{"kind":"matte_window","effect":6,"window":0}`. Window indices start at
+zero. Choose the actual effect ID on the selected clip.
+
+Use `correct` with the complete replacement `corrections` list. Check
+`held_frames` and `carried_pose_frames` before committing. Use `detach` with
+`clip`, `effect` and, for a colour window, `window`. Use `remove` for an
+unused track. Each of these actions also takes `name` and `expected_revision`.
 
 ### Reuse animation
 
@@ -648,9 +752,9 @@ should determine the next development work.
 - **Resolve-style finishing.** Make matching adjacent shots, isolating a
   voice, listening to the full mix and verifying the encoded delivery part
   of one revision-aware review. Let me return to the exact range that failed.
-- **HitFilm-style compositing.** Keep the graphic live in the edit. Build
-  reusable motion and attach layers to existing tracking results. A tracked
-  callout that stays editable through a revision is the first useful test.
+- **HitFilm-style compositing.** Try a [shared motion track](#share-a-motion-track)
+  on camera footage with a busy background. Check that a callout and a mask
+  follow the same subject through an obstruction and a later correction.
 
 I would judge each addition by the edit it lets us finish. The first
 milestone is a practice cut Riel would keep, with every creative decision

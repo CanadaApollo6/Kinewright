@@ -226,6 +226,7 @@ fn fixture_document(asset: MediaAsset, effects: Vec<Effect>) -> Arc<Document> {
     let document = Document {
         investigator: None,
         imported_from: Vec::new(),
+        motion_tracks: std::collections::BTreeMap::new(),
         composites: Vec::new(),
         opened: None,
         catalog: kinewright_core::MediaCatalog::default(),

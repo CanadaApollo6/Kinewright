@@ -1811,6 +1811,22 @@ pub(crate) struct LookInspectorContext<'a> {
 }
 
 impl LookInspectorContext<'_> {
+    fn reset_button(
+        &self,
+        ui: &mut egui::Ui,
+        clip: ClipId,
+        effect: EffectId,
+        label: &str,
+    ) -> egui::Response {
+        ui.add_enabled(
+            !self.document.has_linked_colour_windows(clip, effect),
+            egui::Button::new(label).small(),
+        )
+        .on_disabled_hover_text(
+            "Detach the colour windows on this effect in Saved tracks before resetting it.",
+        )
+    }
+
     /// Whether imports, restores, and conversions are available.
     fn has_store(&self) -> bool {
         self.store_unavailable.is_none()
@@ -2144,8 +2160,8 @@ fn lut_node_section(
                     i64::from(bypass),
                 ));
             }
-            if ui
-                .small_button("Reset look controls")
+            if looks
+                .reset_button(ui, clip.id, effect.id, "Reset look controls")
                 .on_hover_text(
                     "Return the mix, encoding, and bypass to their neutrals. The binding is kept: \
                      unbinding a node is rejected (CC4 §6).",
@@ -2245,7 +2261,7 @@ fn lut_node_section(
             .collect();
         color_node_keyframe_rows(ui, clip.id, effect, &names, pending);
         if kind == ColorNodeKind::CreativeLook {
-            matte_section(ui, clip, effect, pending);
+            matte_section(ui, looks.document, clip, effect, pending);
         }
     });
 }
@@ -2598,7 +2614,10 @@ fn primary_correction_section(
                 color::TEXT_MUTED,
                 "Exposure · white balance · tone · saturation",
             );
-            if ui.small_button("Reset Primary").clicked() {
+            if looks
+                .reset_button(ui, clip.id, effect.id, "Reset Primary")
+                .clicked()
+            {
                 pending.extend(color_node_reset_operations(clip.id, effect, descriptor));
             }
         });
@@ -2669,7 +2688,7 @@ fn primary_correction_section(
             });
         }
         color_node_clipping_line(ui, clip, effect, looks);
-        matte_section(ui, clip, effect, pending);
+        matte_section(ui, looks.document, clip, effect, pending);
     });
 }
 
@@ -3124,7 +3143,13 @@ pub(crate) fn matte_window_drag_operations(
 /// The section reports its own expansion through [`InspectorEdits`]; the viewer
 /// reads that report on the following frame to decide whether it takes pointer
 /// input at all (CC5 §6, §12).
-fn matte_section(ui: &mut egui::Ui, clip: &Clip, effect: &Effect, pending: &mut InspectorEdits) {
+fn matte_section(
+    ui: &mut egui::Ui,
+    document: &Document,
+    clip: &Clip,
+    effect: &Effect,
+    pending: &mut InspectorEdits,
+) {
     let params = MatteParams::from_effect(effect);
     let id = matte_section_id(clip.id, effect.id);
     egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
@@ -3133,7 +3158,14 @@ fn matte_section(ui: &mut egui::Ui, clip: &Clip, effect: &Effect, pending: &mut 
             ui.colored_label(color::TEXT_MUTED, "Secondary");
         })
         .body(|ui| {
-            matte_section_body(ui, clip, effect, &params, pending);
+            matte_section_body(
+                ui,
+                clip,
+                effect,
+                &params,
+                document.has_linked_colour_windows(clip.id, effect.id),
+                pending,
+            );
         });
     if matte_section_is_open(ui, id) {
         pending.record_matte_expanded(MatteTarget::new(clip.id, effect.id));
@@ -3165,6 +3197,7 @@ fn matte_section_body(
     clip: &Clip,
     effect: &Effect,
     params: &MatteParams,
+    linked_windows: bool,
     pending: &mut InspectorEdits,
 ) {
     ui.colored_label(
@@ -3237,15 +3270,7 @@ fn matte_section_body(
     });
 
     for index in 0..params.window_count {
-        matte_window_row(
-            ui,
-            clip,
-            effect,
-            index,
-            params.window_count,
-            &params.windows[index],
-            pending,
-        );
+        matte_window_row(ui, clip, effect, index, params, linked_windows, pending);
     }
     if params.window_count == 0 {
         ui.colored_label(
@@ -3328,10 +3353,11 @@ fn matte_window_row(
     clip: &Clip,
     effect: &Effect,
     index: usize,
-    window_count: usize,
-    window: &MatteWindowParams,
+    params: &MatteParams,
+    linked_windows: bool,
     pending: &mut InspectorEdits,
 ) {
+    let window = &params.windows[index];
     let Some(names) = kinewright_core::matte_window_parameter_names(index) else {
         return;
     };
@@ -3353,9 +3379,11 @@ fn matte_window_row(
                 .on_hover_text("Draw this window's handles on the Program viewer.")
                 .clicked()
             {
-                pending.record_matte_window_selection(index, window_count);
+                pending.record_matte_window_selection(index, params.window_count);
             }
-            if ui.small_button("Remove").clicked() {
+            if ui.add_enabled(!linked_windows, egui::Button::new("Remove").small())
+                .on_disabled_hover_text("Detach the colour windows on this effect in Saved tracks before removing a window.")
+                .clicked() {
                 pending.extend(matte_remove_window_operations(clip.id, effect, index));
             }
         });
@@ -3634,7 +3662,7 @@ fn color_wheels_section(
             .filter(|name| !is_matte_parameter(name))
             .collect();
         color_node_keyframe_rows(ui, clip.id, effect, &names, pending);
-        matte_section(ui, clip, effect, pending);
+        matte_section(ui, looks.document, clip, effect, pending);
     });
 }
 
@@ -3796,7 +3824,7 @@ fn color_curves_section(
         );
 
         color_curve_keyframe_rows(ui, clip.id, effect, pending);
-        matte_section(ui, clip, effect, pending);
+        matte_section(ui, looks.document, clip, effect, pending);
     });
 }
 
@@ -4198,8 +4226,8 @@ fn color_node_header(
                 i64::from(bypass),
             ));
         }
-        if ui
-            .small_button("Reset")
+        if looks
+            .reset_button(ui, clip.id, effect.id, "Reset")
             .on_hover_text("Return every control to its neutral and clear its automation.")
             .clicked()
         {
@@ -10246,7 +10274,7 @@ mod tests {
         let mut edits = InspectorEdits::default();
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
             header_id = Some(matte_section_id(clip.id, effect.id));
-            matte_section(ui, &clip, &effect, &mut edits);
+            matte_section(ui, &Document::default(), &clip, &effect, &mut edits);
         });
         assert_eq!(
             edits.matte_expanded(),
@@ -10271,7 +10299,7 @@ mod tests {
         for _ in 0..20 {
             let mut edits = InspectorEdits::default();
             let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-                matte_section(ui, &clip, &effect, &mut edits);
+                matte_section(ui, &Document::default(), &clip, &effect, &mut edits);
             });
             if let Some(target) = edits.matte_expanded() {
                 assert!(
@@ -10765,7 +10793,7 @@ mod tests {
         let params = MatteParams::from_effect(effect);
         let mut edits = InspectorEdits::default();
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            matte_section_body(ui, clip, effect, &params, &mut edits);
+            matte_section_body(ui, clip, effect, &params, false, &mut edits);
         });
         assert!(
             edits.operations().is_empty(),
@@ -11232,9 +11260,12 @@ mod tests {
             let ctx = egui::Context::default();
             crate::theme::install(&ctx);
             let mut edits = InspectorEdits::default();
-            let window = MatteWindowParams::NEUTRAL;
+            let params = MatteParams {
+                window_count: 1,
+                ..MatteParams::NEUTRAL
+            };
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                matte_window_row(ui, &clip, &effect, 0, 1, &window, &mut edits);
+                matte_window_row(ui, &clip, &effect, 0, &params, false, &mut edits);
             });
             assert!(
                 edits.operations().is_empty(),

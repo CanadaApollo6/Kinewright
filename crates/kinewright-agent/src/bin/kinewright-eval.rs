@@ -2450,6 +2450,7 @@ fn cc7_timeline_document(assets: Vec<MediaAsset>) -> Result<Document, EvalError>
     Ok(Document {
         investigator: None,
         imported_from: Vec::new(),
+        motion_tracks: std::collections::BTreeMap::new(),
         composites: Vec::new(),
         opened: None,
         catalog: MediaCatalog::default(),
@@ -3896,6 +3897,7 @@ fn fixture_real_event_multicam() -> Result<PreparedFixture, EvalError> {
     let document = Document {
         investigator: None,
         imported_from: Vec::new(),
+        motion_tracks: std::collections::BTreeMap::new(),
         composites: Vec::new(),
         opened: None,
         catalog: MediaCatalog {
@@ -4299,6 +4301,7 @@ fn fixture_real_music_montage() -> Result<PreparedFixture, EvalError> {
     let document = Document {
         investigator: None,
         imported_from: Vec::new(),
+        motion_tracks: std::collections::BTreeMap::new(),
         composites: Vec::new(),
         opened: None,
         catalog: MediaCatalog::default(),
@@ -4882,6 +4885,7 @@ fn empty_timeline_document(assets: Vec<MediaAsset>) -> Document {
     Document {
         investigator: None,
         imported_from: Vec::new(),
+        motion_tracks: std::collections::BTreeMap::new(),
         composites: Vec::new(),
         opened: None,
         catalog: kinewright_core::MediaCatalog::default(),
@@ -4942,6 +4946,7 @@ fn timeline_document(
     Ok(Document {
         investigator: None,
         imported_from: Vec::new(),
+        motion_tracks: std::collections::BTreeMap::new(),
         composites: Vec::new(),
         opened: None,
         catalog: kinewright_core::MediaCatalog::default(),

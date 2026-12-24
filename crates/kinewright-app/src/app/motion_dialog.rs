@@ -52,6 +52,7 @@ pub(super) enum Action {
     Cancel,
     Saved(String),
     Apply,
+    Detach,
 }
 
 impl MotionPlanDialog {

@@ -290,3 +290,182 @@ async fn zoom_and_turn_orbit_the_rendered_graphic_around_the_selected_feature() 
     assert_eq!(&query_document(&core), after.as_ref());
     client.cancel().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reusable_track_edits_only_commit_reviewed_plans_and_never_accept_raw_records() {
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let mut before = moving_subject();
+    let mut layer = before.tracks[1].clone();
+    layer.id = TrackId(3);
+    layer.clips[0].id = ClipId(3);
+    layer.clips[0].effects.clear();
+    before.tracks.push(layer);
+    let core = Core::for_test(before.clone()).unwrap();
+    let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+    let save = json!({"action":"save","name":"Marker","tracking":{
+        "expected_revision":0,"source_clip":1,"graphic_clip":2,"center":[3500,5250],"box_size":[1800,1800],"step_frames":1
+    }});
+    let attach = json!({"action":"attach","name":"Marker","expected_revision":1,"clip":3,"target":{"kind":"graphic","motion":"position"}});
+    let correct = json!({"action":"correct","name":"Marker","expected_revision":2,"corrections":[{"frame":4,"center":[4900,5200]}]});
+    let stale = correct.clone();
+    for (revision, args) in [save, attach, correct].into_iter().enumerate() {
+        let original = query_document(&core);
+        let result = invoke_capability(&client, "motion_track", args).await;
+        assert_eq!(result.is_error, Some(false), "{result:?}");
+        assert_eq!(query_document(&core), original);
+        let body = result.structured_content.unwrap();
+        assert_eq!(
+            body["followers"].as_array().unwrap().len(),
+            (revision + 1).min(2)
+        );
+        let request =
+            json!({"expected_revision":revision,"plan_id":body["prepared_edit_plan"]["plan_id"]});
+        let commit = client
+            .call_tool(
+                CallToolRequestParams::new("commit_edit_plan")
+                    .with_arguments(request.as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(commit.is_error, Some(false), "{commit:?}");
+    }
+    let edited = query_document(&core);
+    let list = invoke_capability(&client, "motion_track", json!({"action":"list"}))
+        .await
+        .structured_content
+        .unwrap();
+    assert_eq!(list["tracks"][0]["name"], "Marker");
+    let inspect = invoke_capability(
+        &client,
+        "motion_track",
+        json!({"action":"inspect","name":"Marker"}),
+    )
+    .await
+    .structured_content
+    .unwrap();
+    assert_eq!(inspect["followers"][1]["current"], true);
+    assert_eq!(inspect["corrections"][0]["frame"], 4);
+    assert_eq!(
+        invoke_capability(&client, "motion_track", stale)
+            .await
+            .is_error,
+        Some(true)
+    );
+    for raw in [
+        json!({"op":"set_motion_track","name":"Marker","track":null}),
+        json!({"InComposite":{"composite":1,"operation":{"SetMotionTrack":{"name":"Marker","track":null}}}}),
+    ] {
+        let refused = super::prepare_plan(&client, 3, json!([raw])).await;
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        assert!(
+            refused.content[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("motion_track"),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(query_document(&core), edited);
+    core.request(Command::Undo).unwrap();
+    let undone = query_document(&core);
+    assert!(undone.motion_tracks["Marker"].corrections.is_empty());
+    for id in [2, 3] {
+        assert_ne!(
+            undone.clip(ClipId(id)).unwrap().effects,
+            edited.clip(ClipId(id)).unwrap().effects
+        );
+    }
+    client.cancel().await.unwrap();
+}
+
+#[test]
+fn saved_path_centres_the_rendered_mask_and_colour_window_on_a_transformed_layer() {
+    use kinewright_agent::tracked_graphics::{
+        self, TrackGraphicArgs,
+        shared::{self, Target},
+    };
+    use kinewright_core::{EffectId, TimelineRevision};
+    let media = FfmpegMediaEngine::legacy_fixture().unwrap();
+    let mut doc = moving_subject();
+    let args: TrackGraphicArgs = serde_json::from_value(json!({
+        "expected_revision":0,"source_clip":1,"graphic_clip":2,
+        "center":[3500,5250],"box_size":[1800,1800],"step_frames":1
+    }))
+    .unwrap();
+    let plan = tracked_graphics::plan(
+        &doc,
+        TimelineRevision(0),
+        &media,
+        &args,
+        &tracked_graphics::TrackingProgress::default(),
+    )
+    .unwrap();
+    let save = shared::save(&doc, TimelineRevision(0), "Marker", &args, &plan).unwrap();
+    apply_batch(&mut doc, &save).unwrap();
+    let mut layer = doc.tracks[0].clone();
+    layer.id = TrackId(3);
+    let over = &mut layer.clips[0];
+    over.id = ClipId(3);
+    over.content = ClipContent::Solid(SolidColor { r: 100, g: 0, b: 0 });
+    over.effects = vec![serde_json::from_value(json!({
+        "id":5, "name":"transform","parameters":{"x_basis_points":500,"scale_percent":80,"rotation_centidegrees":1500}
+    })).unwrap()];
+    doc.tracks.push(layer);
+    for (target, node, threshold) in [
+        (
+            Target::Mask {
+                effect: EffectId(6),
+            },
+            json!({"id":6,"name":"mask","parameters":{"width_percent":12,"height_percent":12}}),
+            60,
+        ),
+        (
+            Target::MatteWindow {
+                effect: EffectId(6),
+                window: 0,
+            },
+            json!({"id":6,"name":"primary_correction","parameters":{
+                "matte_enabled":1,"matte_window_count":1,"matte_window0_half_width_basis_points":600,
+                "matte_window0_half_height_basis_points":600,"exposure_milli_stops":3000
+            }}),
+            160,
+        ),
+    ] {
+        let mut candidate = doc.clone();
+        Operation::AddEffect {
+            clip: ClipId(3),
+            effect: serde_json::from_value(node).unwrap(),
+        }
+        .apply(&mut candidate)
+        .unwrap();
+        let ops = shared::attach(&candidate, "Marker", ClipId(3), target, false).unwrap();
+        apply_batch(&mut candidate, &ops).unwrap();
+        let document = Arc::new(candidate);
+        for at in [1, 4, 7] {
+            let frame = media
+                .thumbnail_for_document(Arc::clone(&document), TimeCode(at), 320)
+                .unwrap();
+            let mut count = 0_i64;
+            let mut sum = [0_i64; 2];
+            for (index, pixel) in frame.pixels.as_chunks::<4>().0.iter().enumerate() {
+                if pixel[0] > threshold && pixel[1] < 50 && pixel[2] < 50 {
+                    let i = i64::try_from(index).unwrap();
+                    count += 1;
+                    sum[0] += i % i64::from(frame.width);
+                    sum[1] += i / i64::from(frame.width);
+                }
+            }
+            assert!(count > 40, "{target:?} missing on frame {at}");
+            let centre = sum.map(|v| v / count);
+            assert!(
+                centre[0].abs_diff(96 + at * 16) <= 3 && centre[1].abs_diff(90 + at * 9 / 2) <= 3,
+                "{target:?} frame {at}: {centre:?}, {count} pixels"
+            );
+        }
+    }
+}

@@ -13,7 +13,7 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-pub const INSPECTOR_TOOL_NAMES: [&str; 93] = [
+pub const INSPECTOR_TOOL_NAMES: [&str; 94] = [
     "get_timeline_state",
     // IN1 §6.1 rule 1: two internal capabilities, reached only through
     // `invoke_capability` and never added to `COMPACT_TOOL_NAMES`.
@@ -67,6 +67,7 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 93] = [
     "track_mask_region",
     "track_reframe_subject",
     "track_graphic",
+    "motion_track",
     "get_timeline_storyboard",
     "get_transcript",
     "get_transcripts",
@@ -135,11 +136,13 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 93] = [
 ///   `ConvertLegacyLook` operation stays legal in `prepare_edit_plan` for a
 ///   node whose asset is already registered; nothing new is blocked.
 /// - `OverwriteMove` is the timeline drag gesture. Agents use explicit edits.
-pub const UNGENERATED_OPERATION_VARIANTS: [&str; 4] = [
+/// - `SetMotionTrack` records samples and link ownership through `motion_track`.
+pub const UNGENERATED_OPERATION_VARIANTS: [&str; 5] = [
     "RelinkAsset",
     "AddLutAsset",
     "ConvertLegacyLook",
     "OverwriteMove",
+    "SetMotionTrack",
 ];
 
 /// The shared serde default for a flag whose absence means `true`.
@@ -300,6 +303,7 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::TrimClip { .. } => "trim_clip",
         Operation::MoveClip { .. } => "move_clip",
         Operation::OverwriteMove { .. } => "overwrite_move",
+        Operation::SetMotionTrack { .. } => "set_motion_track",
         Operation::ThreePointEdit { .. } => "three_point_edit",
         Operation::PatchedThreePointEdit { .. } => "patched_three_point_edit",
         Operation::SlipClip { .. } => "slip_clip",
@@ -383,7 +387,10 @@ fn describe_shot_edit(input: &mut Value) {
 /// Raw plans cannot establish media or LUT provenance, or trigger an
 /// interactive timeline drop. The checked import tools handle provenance.
 pub(crate) fn allowed_in_plan(name: &str) -> bool {
-    !matches!(name, "RelinkAsset" | "AddLutAsset" | "OverwriteMove")
+    !matches!(
+        name,
+        "RelinkAsset" | "AddLutAsset" | "OverwriteMove" | "SetMotionTrack"
+    )
 }
 
 /// The operations that can be applied inside a shot, as spelled on the wire.
@@ -435,7 +442,7 @@ pub(crate) fn describe_task_shot_operation(name: &str, variant: &mut Value) {
 
 /// The definitions a schema refers to, directly or through one another. The
 /// whole set is some 25 KB, most of it for other operations.
-fn used_definitions(schema: &Value, definitions: &Value) -> Value {
+pub(crate) fn used_definitions(schema: &Value, definitions: &Value) -> Value {
     fn names<'a>(value: &'a Value, found: &mut Vec<&'a str>) {
         match value {
             Value::Object(fields) => {
@@ -522,11 +529,7 @@ fn operation_tool(
         ),
     ]);
     if let Some(definitions) = definitions {
-        let definitions = if variant.contains("Composite") {
-            used_definitions(&revisioned_input["allOf"], definitions)
-        } else {
-            definitions.clone()
-        };
+        let definitions = used_definitions(&revisioned_input["allOf"], definitions);
         revisioned_input.insert("$defs".to_owned(), definitions);
     }
     let input = revisioned_input;
@@ -1193,7 +1196,7 @@ mod tests {
     /// The edit a shot holds is itself an operation, so the plain schema would
     /// refer back to a root that is not there once this tool stands alone.
     #[test]
-    fn in_composite_schema_stands_alone_and_names_what_it_takes() {
+    fn generated_schemas_stand_alone_and_composite_tools_stay_compact() {
         fn references<'a>(value: &'a serde_json::Value, found: &mut Vec<&'a str>) {
             match value {
                 serde_json::Value::Object(fields) => {
@@ -1211,20 +1214,13 @@ mod tests {
             }
         }
         let tools = operation_tools().unwrap();
-        for name in [
-            "add_composite",
-            "rename_composite",
-            "remove_composite",
-            "add_composite_clip",
-            "make_composite",
-            "break_composite",
-            "in_composite",
-        ] {
-            let tool = &tools
-                .iter()
-                .find(|definition| definition.tool.name == name)
-                .unwrap()
-                .tool;
+        let task = crate::server::task_prepare_edit_plan_tool();
+        let registry = crate::server::capability_registry_tools();
+        let plans = registry
+            .iter()
+            .filter(|tool| matches!(tool.name.as_ref(), "apply_edit_plan" | "motion_track"));
+        for tool in tools.iter().map(|d| &d.tool).chain([&task]).chain(plans) {
+            let name = tool.name.as_ref();
             let schema = serde_json::to_value(&*tool.input_schema).unwrap();
             let mut found = Vec::new();
             references(&schema, &mut found);
@@ -1233,11 +1229,13 @@ mod tests {
                 assert!(!pointer.is_empty(), "{name} refers to a missing root");
                 assert!(schema.pointer(pointer).is_some(), "{name}: {reference}");
             }
-            assert!(
-                schema.to_string().len() < 6 * 1024,
-                "{name} is {} B",
-                schema.to_string().len()
-            );
+            if name.contains("composite") {
+                assert!(
+                    schema.to_string().len() < 6 * 1024,
+                    "{name} is {} B",
+                    schema.to_string().len()
+                );
+            }
         }
         let tool = &tools
             .iter()

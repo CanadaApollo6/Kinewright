@@ -52,6 +52,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut document = Document {
         investigator: None,
         imported_from: Vec::new(),
+        motion_tracks: std::collections::BTreeMap::new(),
         composites: Vec::new(),
         opened: None,
         catalog: kinewright_core::MediaCatalog::default(),

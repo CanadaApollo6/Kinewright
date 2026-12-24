@@ -180,6 +180,35 @@ impl AutomationCurve {
         value_at_keys(&self.keyframes, at.0)
     }
 
+    /// Check every frame of an inclusive interval on a validated curve.
+    /// A segment whose two keys are in range stays within those bounds.
+    #[must_use]
+    pub fn values_stay_in(
+        &self,
+        first: TimeCode,
+        last: TimeCode,
+        allowed: impl std::ops::RangeBounds<i64>,
+    ) -> bool {
+        let accepts = |v| allowed.contains(&v);
+        if first > last
+            || !self.value_at(first).is_some_and(accepts)
+            || !self.value_at(last).is_some_and(accepts)
+        {
+            return false;
+        }
+        self.keyframes.windows(2).all(|pair| {
+            let start = first.max(pair[0].at);
+            let end = last.min(pair[1].at);
+            if start > end || (accepts(pair[0].value) && accepts(pair[1].value)) {
+                return true;
+            }
+            if start == pair[0].at && end == pair[1].at {
+                return false;
+            }
+            (start.0..=end.0).all(|frame| value_at_keys(pair, frame).is_some_and(accepts))
+        })
+    }
+
     /// AU4 §3.1: whether the value is flat from `at` to `at + 1` — outside the
     /// keyed interval, or inside a `Hold` segment.
     ///
@@ -544,6 +573,19 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn interval_bounds_use_only_the_part_of_each_segment_that_plays() {
+        let mut path = curve(KeyframeInterpolation::Linear);
+        assert!(path.values_stay_in(TimeCode(13), TimeCode(17), -40..=40));
+        assert!(!path.values_stay_in(TimeCode(13), TimeCode(18), -40..=40));
+        path.keyframes[0].interpolation = KeyframeInterpolation::Hold;
+        assert!(path.values_stay_in(TimeCode(0), TimeCode(19), ..0));
+        let mut end = path.keyframes[0];
+        end.at = TimeCode(21);
+        path.keyframes.push(end);
+        assert!(!path.values_stay_in(TimeCode(0), TimeCode(30), ..0));
     }
 
     #[test]

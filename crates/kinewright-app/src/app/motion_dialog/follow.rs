@@ -10,12 +10,15 @@ use std::{
 
 use eframe::egui::{self, emath::Numeric};
 use kinewright_agent::tracked_graphics::{
-    self, Correction, GraphicPlan, SubjectPose, TrackGraphicArgs, TrackMotion, TrackingProgress,
+    self, Correction, GraphicPlan, Sample, SubjectPose, TrackGraphicArgs, TrackMotion,
+    TrackingProgress, shared,
 };
 use kinewright_core::{Analysis, ClipId, Document, Operation, TimeCode, TimelineRevision};
 
 use super::Action;
 use crate::theme::{self, color};
+
+mod saved;
 
 static WORKER_RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -47,6 +50,7 @@ struct PreviewKey {
 enum Request {
     Preview(PreviewKey),
     Track(TrackGraphicArgs),
+    Correct(Box<saved::CorrectKey>),
 }
 
 #[derive(Debug)]
@@ -77,8 +81,21 @@ struct Picture {
     texture: egui::TextureHandle,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Mode {
+    #[default]
+    New,
+    Saved,
+}
+
+struct Staged {
+    revision: TimelineRevision,
+    operations: Vec<Operation>,
+}
+
 pub(super) struct Controls {
     revision: Option<TimelineRevision>,
+    mode: Mode,
     sources: Vec<ClipId>,
     source: Option<ClipId>,
     first: TimeCode,
@@ -90,7 +107,11 @@ pub(super) struct Controls {
     step: u16,
     corrections: Vec<Correction>,
     replace: bool,
+    save: bool,
+    save_name: String,
     tracked: Option<Tracked>,
+    saved: saved::Saved,
+    staged: Option<Staged>,
     picture: Option<Picture>,
     preview_error: Option<(PreviewKey, String)>,
     error: Option<String>,
@@ -101,6 +122,7 @@ impl Default for Controls {
     fn default() -> Self {
         Self {
             revision: None,
+            mode: Mode::New,
             sources: Vec::new(),
             source: None,
             first: TimeCode::ZERO,
@@ -112,7 +134,11 @@ impl Default for Controls {
             step: 1,
             corrections: Vec::new(),
             replace: false,
+            save: false,
+            save_name: String::new(),
             tracked: None,
+            saved: saved::Saved::default(),
+            staged: None,
             picture: None,
             preview_error: None,
             error: None,
@@ -130,63 +156,54 @@ impl Controls {
         analysis: &Arc<dyn Analysis>,
         graphic: ClipId,
     ) -> Action {
+        let opening = self.revision.is_none();
         if !self.sync(document, revision, graphic) {
             return Action::Cancel;
         }
         self.poll(ui.ctx(), graphic);
         let before = self.args(graphic);
-        let height = (ui.ctx().content_rect().height() - 230.0).clamp(120.0, 610.0);
-        egui::ScrollArea::vertical()
+        let previous = self.mode;
+        self.mode_picker(ui);
+        let height = (ui.ctx().content_rect().height() - 282.0).clamp(120.0, 578.0);
+        let mut scroll = egui::ScrollArea::vertical()
             .id_salt("motion-track-controls")
-            .max_height(height)
-            .show(ui, |ui| {
-                self.source_picker(ui, document);
-                if self.source.is_none() {
-                    ui.label("Place a video clip beneath this graphic covering its entire span.");
-                    return;
+            .max_height(height);
+        if opening || self.mode != previous {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        let intent = scroll
+            .show(ui, |ui| match self.mode {
+                Mode::New => {
+                    self.new_panel(ui, document, height);
+                    None
                 }
-                ui.set_min_height(height);
-                self.motion_controls(ui);
-                self.scrubber(ui);
-                self.picture(ui);
-                self.box_controls(ui);
-                self.correction_controls(ui);
-                self.path_details(ui);
-                ui.horizontal(|ui| {
-                    ui.label("Frame step");
-                    let step = ui.add(
-                        egui::DragValue::new(&mut self.step)
-                            .range(1..=120)
-                            .suffix(" f"),
-                    );
-                    crate::mixer_ui::record_strip_rect("motion_track_step", step.rect);
-                    ui.weak(format!("{} samples", self.sample_count()));
-                });
-                if self.sample_count() > 120 {
-                    ui.colored_label(
-                        color::STATUS_WARNING,
-                        "Use a larger frame step or a shorter graphic to stay within 120 samples.",
-                    );
-                }
-                let replace = ui.checkbox(
-                    &mut self.replace,
-                    format!("Replace existing {} keys", motion_channels(self.motion)),
-                );
-                crate::mixer_ui::record_strip_rect("motion_track_replace", replace.rect);
-                replace.on_hover_text(
-                    "Replace fine position keys and any selected fine scale and rotation keys, including their automatic timing.",
-                );
-                ui.weak(if self.motion == TrackMotion::Position {
-                    "The graphic keeps its starting placement and follows the subject's movement."
-                } else {
-                    "Choose an asymmetric feature. The graphic and its offset follow changes from the first frame."
-                });
-            });
+                Mode::Saved => self.saved_panel(ui, document, graphic, height),
+            })
+            .inner;
         if before != self.args(graphic) {
             self.error = None;
         }
         self.cancel_stale(graphic);
-        let action = self.footer(ui, document, analysis, graphic);
+        let mut action = self.footer(ui, document, analysis, graphic);
+        if let Some(intent) = intent {
+            match self.resolve(document, graphic, &intent) {
+                Ok(operations) => {
+                    self.staged = Some(Staged {
+                        revision,
+                        operations,
+                    });
+                    action = if matches!(intent, saved::Intent::Detach(_)) {
+                        Action::Detach
+                    } else {
+                        Action::Apply
+                    };
+                }
+                Err(error) => {
+                    self.error = Some(error);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
         if matches!(action, Action::Stay) {
             self.ensure_preview(ui.ctx(), document, analysis);
         }
@@ -230,12 +247,26 @@ impl Controls {
         self.picture = None;
         self.preview_error = None;
         self.tracked = None;
+        self.staged = None;
+        let correcting = self.has_correction() || self.correcting();
         if let Some(worker) = &self.worker {
             worker.progress.cancel();
         }
-        self.error = self
-            .revision
-            .map(|_| "Project changed. Track again before applying.".into());
+        self.refresh_saved(document, graphic);
+        let opened = self.revision.is_none();
+        if opened && self.sources.is_empty() && !self.saved.timeline_tracks.is_empty() {
+            self.mode = Mode::Saved;
+        }
+        self.error = if opened {
+            None
+        } else {
+            match self.mode {
+                Mode::New => Some("Project changed. Track again before applying.".into()),
+                Mode::Saved => correcting.then(|| {
+                    "Project changed. Re-track before applying the correction.".to_owned()
+                }),
+            }
+        };
         self.revision = Some(revision);
         true
     }
@@ -269,17 +300,23 @@ impl Controls {
     }
 
     fn preview_key(&self) -> Option<PreviewKey> {
-        Some(PreviewKey {
-            revision: self.revision?,
-            source: self.source?,
-            frame: self.frame,
-        })
+        match self.mode {
+            Mode::New => Some(PreviewKey {
+                revision: self.revision?,
+                source: self.source?,
+                frame: self.frame,
+            }),
+            Mode::Saved => self.saved_preview_key(),
+        }
     }
 
     fn request_current(&self, request: &Request, graphic: ClipId) -> bool {
         match request {
             Request::Preview(key) => self.preview_key().as_ref() == Some(key),
-            Request::Track(args) => self.args(graphic).as_ref() == Some(args),
+            Request::Track(args) => {
+                self.mode == Mode::New && self.args(graphic).as_ref() == Some(args)
+            }
+            Request::Correct(key) => self.mode == Mode::Saved && self.correct_current(key),
         }
     }
 
@@ -323,6 +360,13 @@ impl Controls {
                         args: args.clone(),
                         plan,
                     });
+                    self.error = None;
+                }
+                Err(error) => self.error = Some(error),
+            },
+            (Request::Correct(key), Some(Reply::Track(result))) => match result {
+                Ok(plan) => {
+                    self.saved.set_corrected((**key).clone(), plan);
                     self.error = None;
                 }
                 Err(error) => self.error = Some(error),
@@ -379,6 +423,13 @@ impl Controls {
                             &args,
                             &tracking,
                         )),
+                        Request::Correct(key) => Reply::Track(shared::correct(
+                            &document,
+                            analysis.as_ref(),
+                            &key.name,
+                            &key.corrections,
+                            &tracking,
+                        )),
                     };
                     if !tracking.is_cancelled() {
                         let _ = send.send(reply);
@@ -397,7 +448,7 @@ impl Controls {
                 let error = format!("Could not start tracking worker: {error}");
                 match request {
                     Request::Preview(key) => self.preview_error = Some((key, error)),
-                    Request::Track(_) => self.error = Some(error),
+                    Request::Track(_) | Request::Correct(_) => self.error = Some(error),
                 }
             }
         }
@@ -426,9 +477,115 @@ impl Controls {
         self.launch(Request::Preview(key), document, analysis, ctx);
     }
 
+    fn mode_picker(&mut self, ui: &mut egui::Ui) {
+        let previous = self.mode;
+        let saved = format!("Saved tracks · {}", self.saved.timeline_tracks.len());
+        ui.horizontal(|ui| {
+            let new = ui.selectable_value(&mut self.mode, Mode::New, "New track");
+            crate::mixer_ui::record_strip_rect("motion_track_mode_new", new.rect);
+            let saved = ui.selectable_value(&mut self.mode, Mode::Saved, saved);
+            crate::mixer_ui::record_strip_rect("motion_track_mode_saved", saved.rect);
+            saved.on_hover_text(
+                "Named paths in this timeline. Attach one to this clip without tracking again.",
+            );
+        });
+        if self.mode != previous {
+            self.error = None;
+            self.staged = None;
+        }
+    }
+
+    fn new_panel(&mut self, ui: &mut egui::Ui, document: &Document, height: f32) {
+        self.source_picker(ui, document);
+        if self.source.is_none() {
+            ui.label("Place a video clip beneath this graphic covering its entire span.");
+            if !self.saved.timeline_tracks.is_empty() {
+                ui.weak("Or open Saved tracks to attach a path tracked earlier.");
+            }
+            return;
+        }
+        ui.set_min_height(height);
+        self.motion_controls(ui);
+        self.scrubber(ui);
+        self.picture(ui);
+        self.box_controls(ui);
+        self.correction_controls(ui);
+        self.path_details(ui);
+        ui.horizontal(|ui| {
+            ui.label("Frame step");
+            let step = ui.add(
+                egui::DragValue::new(&mut self.step)
+                    .range(1..=120)
+                    .suffix(" f"),
+            );
+            crate::mixer_ui::record_strip_rect("motion_track_step", step.rect);
+            ui.weak(format!("{} samples", self.sample_count()));
+        });
+        if self.sample_count() > 120 {
+            ui.colored_label(
+                color::STATUS_WARNING,
+                "Use a larger frame step or a shorter graphic to stay within 120 samples.",
+            );
+        }
+        let replace = ui.checkbox(
+            &mut self.replace,
+            format!("Replace existing {} keys", motion_channels(self.motion)),
+        );
+        crate::mixer_ui::record_strip_rect("motion_track_replace", replace.rect);
+        replace.on_hover_text(
+            "Replace fine position keys and any selected fine scale and rotation keys, including their automatic timing.",
+        );
+        self.save_controls(ui, document);
+        ui.weak(if self.motion == TrackMotion::Position {
+            "The graphic keeps its starting placement and follows the subject's movement."
+        } else {
+            "Choose an asymmetric feature. The graphic and its offset follow changes from the first frame."
+        });
+    }
+
+    fn save_controls(&mut self, ui: &mut egui::Ui, document: &Document) {
+        ui.horizontal(|ui| {
+            let save = ui.checkbox(&mut self.save, "Save as project track");
+            crate::mixer_ui::record_strip_rect("motion_track_save", save.rect);
+            if save.changed() {
+                self.error = None;
+                if self.save && self.save_name.trim().is_empty() {
+                    self.save_name = saved::default_name(document);
+                }
+            }
+            save.on_hover_text(
+                "Keep this path in the project. Other clips, masks and colour windows can follow it later without tracking again.",
+            );
+            if self.save {
+                let name = ui.add(
+                    egui::TextEdit::singleline(&mut self.save_name)
+                        .hint_text("Track name")
+                        .desired_width(ui.available_width().max(80.0)),
+                );
+                if name.changed() {
+                    self.error = None;
+                }
+                crate::mixer_ui::record_strip_rect("motion_track_save_name", name.rect);
+            }
+        });
+    }
+
+    fn checked_save_name(
+        &self,
+        document: &Document,
+        graphic: ClipId,
+    ) -> Result<Option<&str>, String> {
+        if !self.save {
+            return Ok(None);
+        }
+        let name = self.save_name.trim();
+        shared::check_save(document, name, graphic, self.motion)?;
+        Ok(Some(name))
+    }
+
     fn source_picker(&mut self, ui: &mut egui::Ui, document: &Document) {
         let previous = self.source;
-        let label = |source| source_label(document, source);
+        let label = |source| clip_label(document, source);
         ui.horizontal(|ui| {
             ui.label("Follow in");
             let picker = egui::ComboBox::from_id_salt("motion_track_source")
@@ -526,6 +683,30 @@ impl Controls {
     }
 
     fn picture(&mut self, ui: &mut egui::Ui) {
+        let Some((image, response)) = self.picture_well(ui) else {
+            return;
+        };
+        if let Some(pointer) = response.interact_pointer_pos()
+            && (response.clicked() || response.dragged())
+        {
+            let origin = ui
+                .input(|input| input.pointer.press_origin())
+                .unwrap_or(pointer);
+            if image.contains(origin) {
+                let drag = (pointer - origin).abs();
+                if self.frame == self.first && response.dragged() && drag.min_elem() >= 4.0 {
+                    let (center, size) = selection_box(image, origin, pointer);
+                    self.box_size = size;
+                    self.set_center(center);
+                } else {
+                    self.set_center(normalized(image, pointer));
+                }
+            }
+        }
+        self.paint_overlay(ui, image);
+    }
+
+    fn picture_well(&mut self, ui: &mut egui::Ui) -> Option<(egui::Rect, egui::Response)> {
         let key = self.preview_key();
         let height = (ui.ctx().content_rect().height() * 0.28).clamp(110.0, 230.0);
         let Some(picture) = self
@@ -563,7 +744,7 @@ impl Controls {
                     self.preview_error = None;
                 }
             }
-            return;
+            return None;
         };
         let texture = picture.texture.id();
         let size = picture.texture.size_vec2();
@@ -581,82 +762,19 @@ impl Controls {
             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
             egui::Color32::WHITE,
         );
-        if let Some(pointer) = response.interact_pointer_pos()
-            && (response.clicked() || response.dragged())
-        {
-            let origin = ui
-                .input(|input| input.pointer.press_origin())
-                .unwrap_or(pointer);
-            if image.contains(origin) {
-                let drag = (pointer - origin).abs();
-                if self.frame == self.first && response.dragged() && drag.min_elem() >= 4.0 {
-                    let (center, size) = selection_box(image, origin, pointer);
-                    self.box_size = size;
-                    self.set_center(center);
-                } else {
-                    self.set_center(normalized(image, pointer));
-                }
-            }
-        }
-        self.paint_overlay(ui, image);
+        Some((image, response))
     }
 
     fn paint_overlay(&self, ui: &egui::Ui, rect: egui::Rect) {
         let painter = ui.painter().with_clip_rect(rect);
         if let Some(tracked) = self.review_track() {
-            for samples in tracked.plan.samples.windows(2) {
-                let tint = if samples[1].held {
-                    color::STATUS_WARNING
-                } else {
-                    color::ACCENT
-                };
-                painter.line_segment(
-                    [
-                        point(rect, samples[0].center),
-                        point(rect, samples[1].center),
-                    ],
-                    egui::Stroke::new(1.5, tint),
-                );
-            }
-            for sample in &tracked.plan.samples {
-                let tint = if sample.held {
-                    color::STATUS_WARNING
-                } else {
-                    color::ACCENT
-                };
-                painter.circle_filled(point(rect, sample.center), 2.5, tint);
-            }
+            paint_path(&painter, rect, &tracked.plan.samples);
         }
-        for correction in &self.corrections {
-            painter.circle_stroke(
-                point(rect, correction.center),
-                5.0,
-                egui::Stroke::new(2.0, color::STATUS_SUCCESS),
-            );
-        }
+        paint_corrections(&painter, rect, &self.corrections);
         if let Some(pose) = self.box_at() {
-            let center = point(rect, pose.center);
-            let size = egui::vec2(
-                rect.width() * f32::from(self.box_size[0]) / 10_000.0,
-                rect.height() * f32::from(self.box_size[1]) / 10_000.0,
-            ) * (f32::from_f64(f64::from(pose.scale_basis_points)) / 10_000.0);
-            let rotation = egui::emath::Rot2::from_angle(
-                (f32::from_f64(f64::from(pose.rotation_centidegrees)) / 100.0).to_radians(),
-            );
-            let corners = [
-                egui::vec2(-0.5, -0.5),
-                egui::vec2(0.5, -0.5),
-                egui::vec2(0.5, 0.5),
-                egui::vec2(-0.5, 0.5),
-            ]
-            .map(|corner| center + rotation * (size * corner));
-            let stroke = egui::Stroke::new(2.0, color::STATUS_SUCCESS);
-            painter.add(egui::Shape::closed_line(corners.to_vec(), stroke));
-            if self.motion.rotation() && (self.frame == self.first || self.review_track().is_some())
-            {
-                painter.arrow(center, rotation * egui::vec2(0.0, -size.y * 0.5), stroke);
-            }
-            painter.circle_filled(center, 3.0, color::STATUS_SUCCESS);
+            let arrow = self.motion.rotation()
+                && (self.frame == self.first || self.review_track().is_some());
+            paint_box(&painter, rect, pose, self.box_size, arrow);
         }
     }
 
@@ -696,25 +814,12 @@ impl Controls {
     fn set_center(&mut self, center: [u16; 2]) {
         if self.frame == self.first {
             self.center = Some(center);
-        } else if self.center.is_some() && self.first < self.frame && self.frame <= self.last {
-            match self
-                .corrections
-                .binary_search_by_key(&self.frame, |correction| correction.frame)
-            {
-                Ok(index) => self.corrections[index].center = center,
-                Err(index) if self.corrections.len() < 16 => self.corrections.insert(
-                    index,
-                    Correction {
-                        frame: self.frame,
-                        center,
-                    },
-                ),
-                Err(_) => {
-                    self.error = Some(
-                        "Up to 16 corrections. Delete a correction before adding another.".into(),
-                    );
-                }
-            }
+        } else if self.center.is_some()
+            && self.first < self.frame
+            && self.frame <= self.last
+            && let Err(error) = insert_correction(&mut self.corrections, self.frame, center)
+        {
+            self.error = Some(error);
         }
     }
 
@@ -744,44 +849,12 @@ impl Controls {
     }
 
     fn correction_controls(&mut self, ui: &mut egui::Ui) {
-        if self.corrections.is_empty() {
-            return;
-        }
-        ui.weak(format!(
-            "Corrections ({}/16) · select a frame to inspect",
-            self.corrections.len()
-        ));
-        let mut remove = None;
-        egui::ScrollArea::vertical()
-            .id_salt("motion-track-corrections")
-            .max_height(72.0)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (index, correction) in self.corrections.iter().enumerate() {
-                        ui.push_id(correction.frame.0, |ui| {
-                            if ui
-                                .selectable_label(
-                                    self.frame == correction.frame,
-                                    format!("Frame {}", correction.frame.0),
-                                )
-                                .clicked()
-                            {
-                                self.frame = correction.frame;
-                            }
-                            if ui
-                                .small_button("×")
-                                .on_hover_text("Delete correction")
-                                .clicked()
-                            {
-                                remove = Some(index);
-                            }
-                        });
-                    }
-                });
-            });
-        if let Some(index) = remove {
-            self.corrections.remove(index);
-        }
+        correction_chips(
+            ui,
+            &mut self.corrections,
+            &mut self.frame,
+            "motion-track-corrections",
+        );
     }
 
     fn path_details(&mut self, ui: &mut egui::Ui) {
@@ -828,56 +901,15 @@ impl Controls {
         if held > 0 {
             ui.colored_label(color::STATUS_WARNING, "Yellow samples hold the last trusted motion. Select one and click the subject to correct it.");
         }
-        let mut frame = self.frame;
-        ui.collapsing("Inspect samples", |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("motion-track-samples")
-                .max_height(100.0)
-                .show(ui, |ui| {
-                    for sample in &tracked.plan.samples {
-                        let status = if sample.held {
-                            "held".into()
-                        } else if sample.frame == self.first {
-                            "starting box".into()
-                        } else if sample.pose_carried {
-                            format!(
-                                "correction · carried over · {:.0}% match",
-                                f64::from(sample.confidence) / 100.0
-                            )
-                        } else if tracked
-                            .args
-                            .corrections
-                            .iter()
-                            .any(|c| c.frame == sample.frame)
-                        {
-                            if tracked.args.motion == TrackMotion::Position {
-                                "correction".into()
-                            } else {
-                                format!(
-                                    "correction · {:.0}% match",
-                                    f64::from(sample.confidence) / 100.0
-                                )
-                            }
-                        } else {
-                            format!("confidence {:.0}%", f64::from(sample.confidence) / 100.0)
-                        };
-                        if ui
-                            .selectable_label(
-                                self.frame == sample.frame,
-                                format!(
-                                    "Frame {} · {} · {status}",
-                                    sample.frame.0,
-                                    motion_details(tracked.args.motion, sample.into()),
-                                ),
-                            )
-                            .clicked()
-                        {
-                            frame = sample.frame;
-                        }
-                    }
-                });
-        });
-        self.frame = frame;
+        self.frame = sample_list(
+            ui,
+            "motion-track-samples",
+            &tracked.plan.samples,
+            &tracked.args.corrections,
+            tracked.args.motion,
+            self.first,
+            self.frame,
+        );
     }
 
     fn sample_count(&self) -> usize {
@@ -898,16 +930,46 @@ impl Controls {
         graphic: ClipId,
     ) -> Action {
         ui.separator();
-        if let Some(error) = &self.error {
-            egui::ScrollArea::vertical()
-                .id_salt("motion-track-error")
-                .max_height(54.0)
-                .show(ui, |ui| {
-                    ui.colored_label(color::STATUS_DANGER, error);
-                });
+        ui.scope(|ui| {
+            ui.set_min_height(ui.text_style_height(&egui::TextStyle::Body) * 2.0);
+            if let Some(error) = &self.error {
+                egui::ScrollArea::vertical()
+                    .id_salt("motion-track-error")
+                    .max_height(54.0)
+                    .show(ui, |ui| {
+                        ui.colored_label(color::STATUS_DANGER, error);
+                    });
+            } else if self.worker.is_none() {
+                match self.mode {
+                    Mode::New => self.new_status(ui, document, graphic),
+                    Mode::Saved => self.saved_status(ui),
+                }
+            }
+            self.progress(ui);
+        });
+        let mut action = Action::Stay;
+        ui.horizontal(|ui| {
+            let available = self.worker.is_none() && !WORKER_RUNNING.load(Ordering::Acquire);
+            let apply = match self.mode {
+                Mode::New => self.new_buttons(ui, document, analysis, graphic, available),
+                Mode::Saved => self.saved_buttons(ui, document, analysis, available),
+            };
+            if apply {
+                action = Action::Apply;
+            }
+            if ui.button("Cancel").clicked() {
+                action = Action::Cancel;
+            }
+        });
+        action
+    }
+
+    fn new_status(&self, ui: &mut egui::Ui, document: &Document, graphic: ClipId) {
+        let save_name = self.checked_save_name(document, graphic);
+        if let Err(error) = save_name {
+            ui.colored_label(color::STATUS_WARNING, error);
         } else if let Some(tracked) = &self.tracked
             && self.ready(graphic)
-            && self.worker.is_none()
         {
             if tracked
                 .plan
@@ -919,81 +981,301 @@ impl Controls {
                     color::STATUS_WARNING,
                     "Review the flagged corrections before applying.",
                 );
+            } else if let Ok(Some(name)) = save_name {
+                ui.colored_label(
+                    color::STATUS_SUCCESS,
+                    format!(
+                        "Ready to apply and save “{}” · one undo step",
+                        saved::display_name(name)
+                    ),
+                );
             } else {
                 ui.colored_label(color::STATUS_SUCCESS, "Ready to apply · one undo step");
             }
-        } else if self.worker.is_none() && !WORKER_RUNNING.load(Ordering::Acquire) {
+        } else if !WORKER_RUNNING.load(Ordering::Acquire) {
             ui.weak("Review the track before applying editable motion keys.");
         }
-        if let Some(worker) = &self.worker {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                let cancelled = worker.progress.is_cancelled();
-                if cancelled {
-                    ui.label("Cancelling…");
-                } else if matches!(worker.request, Request::Track(_)) {
-                    ui.label(format!(
-                        "Tracking subject · {} of {} samples",
-                        worker.progress.completed(),
-                        self.sample_count()
-                    ));
-                    if ui.small_button("Stop tracking").clicked() {
-                        worker.progress.cancel();
-                    }
-                } else {
-                    ui.label("Loading source frame…");
-                }
-            });
-        } else if WORKER_RUNNING.load(Ordering::Acquire) {
-            ui.weak("Waiting for the previous worker to finish cancelling…");
-        }
-        let mut action = Action::Stay;
+    }
+
+    fn progress(&self, ui: &mut egui::Ui) {
+        let Some(worker) = &self.worker else {
+            if WORKER_RUNNING.load(Ordering::Acquire) {
+                ui.weak("Waiting for the previous worker to finish cancelling…");
+            }
+            return;
+        };
         ui.horizontal(|ui| {
-            let available = self.worker.is_none() && !WORKER_RUNNING.load(Ordering::Acquire);
-            let start = ui.add_enabled(
-                available && self.args(graphic).is_some() && self.sample_count() <= 120,
-                egui::Button::new(if self.tracked.is_some() {
-                    "Track again"
-                } else {
-                    "Track subject"
-                }),
-            );
-            crate::mixer_ui::record_strip_rect("motion_track_start", start.rect);
-            if start.clicked() {
-                self.error = None;
-                if let Some(args) = self.args(graphic) {
-                    self.launch(Request::Track(args), document, analysis, ui.ctx());
+            ui.spinner();
+            let (label, total) = match &worker.request {
+                _ if worker.progress.is_cancelled() => {
+                    ui.label("Cancelling…");
+                    return;
                 }
-            }
-            let apply = ui.add_enabled(
-                self.ready(graphic) && self.worker.is_none(),
-                egui::Button::new("Apply"),
-            );
-            crate::mixer_ui::record_strip_rect("motion_plan_apply", apply.rect);
-            if apply.clicked() {
-                action = Action::Apply;
-            }
-            if ui.button("Cancel").clicked() {
-                action = Action::Cancel;
+                Request::Preview(_) => {
+                    ui.label("Loading source frame…");
+                    return;
+                }
+                Request::Track(_) => ("Tracking subject", self.sample_count()),
+                Request::Correct(key) => ("Re-tracking saved path", saved::correct_samples(key)),
+            };
+            ui.label(format!(
+                "{label} · {} of {total} samples",
+                worker.progress.completed()
+            ));
+            if ui.small_button("Stop tracking").clicked() {
+                worker.progress.cancel();
             }
         });
-        action
+    }
+
+    fn new_buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        document: &Arc<Document>,
+        analysis: &Arc<dyn Analysis>,
+        graphic: ClipId,
+        available: bool,
+    ) -> bool {
+        let save_error = self.checked_save_name(document, graphic).err();
+        let can_save = save_error.is_none();
+        let start = ui.add_enabled(
+            available && can_save && self.args(graphic).is_some() && self.sample_count() <= 120,
+            egui::Button::new(if self.tracked.is_some() {
+                "Track again"
+            } else {
+                "Track subject"
+            }),
+        );
+        crate::mixer_ui::record_strip_rect("motion_track_start", start.rect);
+        if let Some(reason) = save_error {
+            start.on_disabled_hover_text(reason);
+        } else if start.clicked() {
+            self.error = None;
+            if let Some(args) = self.args(graphic) {
+                self.launch(Request::Track(args), document, analysis, ui.ctx());
+            }
+        }
+        let apply = ui.add_enabled(
+            self.ready(graphic) && self.worker.is_none() && can_save,
+            egui::Button::new("Apply"),
+        );
+        crate::mixer_ui::record_strip_rect("motion_plan_apply", apply.rect);
+        if !apply.clicked() {
+            return false;
+        }
+        match self.stage_new(document, graphic) {
+            Ok(staged) => {
+                self.staged = Some(staged);
+                true
+            }
+            Err(error) => {
+                self.error = Some(error);
+                false
+            }
+        }
+    }
+
+    fn stage_new(&self, document: &Document, graphic: ClipId) -> Result<Staged, String> {
+        let tracked = self
+            .tracked
+            .as_ref()
+            .filter(|_| self.ready(graphic) && self.worker.is_none())
+            .ok_or("Track again before applying.")?;
+        let operations = match self.checked_save_name(document, graphic)? {
+            None => tracked.plan.operations.clone(),
+            Some(name) => shared::save(
+                document,
+                tracked.args.expected_revision,
+                name,
+                &tracked.args,
+                &tracked.plan,
+            )?,
+        };
+        Ok(Staged {
+            revision: tracked.args.expected_revision,
+            operations,
+        })
     }
 
     pub(super) fn take_apply(
         &mut self,
         revision: TimelineRevision,
     ) -> Option<(TimelineRevision, Vec<Operation>)> {
-        let tracked = self.tracked.as_ref()?;
-        if self.revision != Some(revision)
-            || self.worker.is_some()
-            || !self.ready(tracked.args.graphic_clip)
-        {
-            return None;
-        }
-        let tracked = self.tracked.take()?;
-        Some((tracked.args.expected_revision, tracked.plan.operations))
+        let staged = self.staged.take()?;
+        (self.revision == Some(revision) && staged.revision == revision)
+            .then_some((staged.revision, staged.operations))
     }
+}
+
+fn insert_correction(
+    corrections: &mut Vec<Correction>,
+    frame: TimeCode,
+    center: [u16; 2],
+) -> Result<(), String> {
+    match corrections.binary_search_by_key(&frame, |correction| correction.frame) {
+        Ok(index) => corrections[index].center = center,
+        Err(index) if corrections.len() < 16 => {
+            corrections.insert(index, Correction { frame, center });
+        }
+        Err(_) => {
+            return Err("Up to 16 corrections. Delete a correction before adding another.".into());
+        }
+    }
+    Ok(())
+}
+
+fn correction_chips(
+    ui: &mut egui::Ui,
+    corrections: &mut Vec<Correction>,
+    frame: &mut TimeCode,
+    salt: &str,
+) {
+    if corrections.is_empty() {
+        return;
+    }
+    ui.weak(format!(
+        "Corrections ({}/16) · select a frame to inspect",
+        corrections.len()
+    ));
+    let mut remove = None;
+    egui::ScrollArea::vertical()
+        .id_salt(salt)
+        .max_height(72.0)
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (index, correction) in corrections.iter().enumerate() {
+                    ui.push_id(correction.frame.0, |ui| {
+                        if ui
+                            .selectable_label(
+                                *frame == correction.frame,
+                                format!("Frame {}", correction.frame.0),
+                            )
+                            .clicked()
+                        {
+                            *frame = correction.frame;
+                        }
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Delete correction")
+                            .clicked()
+                        {
+                            remove = Some(index);
+                        }
+                    });
+                }
+            });
+        });
+    if let Some(index) = remove {
+        corrections.remove(index);
+    }
+}
+
+fn sample_list(
+    ui: &mut egui::Ui,
+    salt: &str,
+    samples: &[Sample],
+    corrections: &[Correction],
+    motion: TrackMotion,
+    first: TimeCode,
+    mut frame: TimeCode,
+) -> TimeCode {
+    ui.collapsing("Inspect samples", |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(salt)
+            .max_height(100.0)
+            .show(ui, |ui| {
+                for sample in samples {
+                    let confidence = f64::from(sample.confidence) / 100.0;
+                    let corrected = corrections.iter().any(|c| c.frame == sample.frame);
+                    let status = if sample.held {
+                        "held".into()
+                    } else if sample.frame == first {
+                        "starting box".into()
+                    } else if sample.pose_carried {
+                        format!("correction · carried over · {confidence:.0}% match")
+                    } else if corrected && motion == TrackMotion::Position {
+                        "correction".into()
+                    } else if corrected {
+                        format!("correction · {confidence:.0}% match")
+                    } else {
+                        format!("confidence {confidence:.0}%")
+                    };
+                    if ui
+                        .selectable_label(
+                            frame == sample.frame,
+                            format!(
+                                "Frame {} · {} · {status}",
+                                sample.frame.0,
+                                motion_details(motion, sample.into()),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        frame = sample.frame;
+                    }
+                }
+            });
+    });
+    frame
+}
+
+fn paint_path(painter: &egui::Painter, rect: egui::Rect, samples: &[Sample]) {
+    let tint = |sample: &Sample| {
+        if sample.held {
+            color::STATUS_WARNING
+        } else {
+            color::ACCENT
+        }
+    };
+    for pair in samples.windows(2) {
+        painter.line_segment(
+            [point(rect, pair[0].center), point(rect, pair[1].center)],
+            egui::Stroke::new(1.5, tint(&pair[1])),
+        );
+    }
+    for sample in samples {
+        painter.circle_filled(point(rect, sample.center), 2.5, tint(sample));
+    }
+}
+
+fn paint_corrections(painter: &egui::Painter, rect: egui::Rect, corrections: &[Correction]) {
+    for correction in corrections {
+        painter.circle_stroke(
+            point(rect, correction.center),
+            5.0,
+            egui::Stroke::new(2.0, color::STATUS_SUCCESS),
+        );
+    }
+}
+
+fn paint_box(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    pose: SubjectPose,
+    box_size: [u16; 2],
+    arrow: bool,
+) {
+    let center = point(rect, pose.center);
+    let size = egui::vec2(
+        rect.width() * f32::from(box_size[0]) / 10_000.0,
+        rect.height() * f32::from(box_size[1]) / 10_000.0,
+    ) * (f32::from_f64(f64::from(pose.scale_basis_points)) / 10_000.0);
+    let rotation = egui::emath::Rot2::from_angle(
+        (f32::from_f64(f64::from(pose.rotation_centidegrees)) / 100.0).to_radians(),
+    );
+    let corners = [
+        egui::vec2(-0.5, -0.5),
+        egui::vec2(0.5, -0.5),
+        egui::vec2(0.5, 0.5),
+        egui::vec2(-0.5, 0.5),
+    ]
+    .map(|corner| center + rotation * (size * corner));
+    let stroke = egui::Stroke::new(2.0, color::STATUS_SUCCESS);
+    painter.add(egui::Shape::closed_line(corners.to_vec(), stroke));
+    if arrow {
+        painter.arrow(center, rotation * egui::vec2(0.0, -size.y * 0.5), stroke);
+    }
+    painter.circle_filled(center, 3.0, color::STATUS_SUCCESS);
 }
 
 fn motion_channels(motion: TrackMotion) -> &'static str {
@@ -1029,15 +1311,15 @@ fn default_step(duration: i64) -> u16 {
     u16::try_from((duration.saturating_sub(2) / 100 + 1).clamp(1, 120)).expect("bounded step")
 }
 
-fn source_label(document: &Document, source: ClipId) -> String {
+fn clip_label(document: &Document, clip: ClipId) -> String {
     document
-        .clip(source)
+        .clip(clip)
         .and_then(|clip| document.asset(clip.asset))
         .map_or_else(
-            || format!("Clip {source}"),
+            || format!("Clip {clip}"),
             |asset| {
                 format!(
-                    "{} · clip {source}",
+                    "{} · clip {clip}",
                     crate::display_text::display_text(&[&asset.name], 44)
                 )
             },
@@ -1085,10 +1367,10 @@ fn selection_box(
 mod tests {
     use super::*;
     use kinewright_agent::tracked_graphics::Sample;
-    use kinewright_core::TrackId;
+    use kinewright_core::{CompositeId, MotionFollower, MotionTrack, TrackId};
 
-    const GRAPHIC: ClipId = ClipId(1);
-    const REVISION: TimelineRevision = TimelineRevision(9);
+    pub(super) const GRAPHIC: ClipId = ClipId(1);
+    pub(super) const REVISION: TimelineRevision = TimelineRevision(9);
 
     #[test]
     fn dragging_to_an_edge_keeps_the_rounded_box_inside_the_picture() {
@@ -1099,7 +1381,7 @@ mod tests {
         }
     }
 
-    fn controls() -> Controls {
+    pub(super) fn controls() -> Controls {
         Controls {
             revision: Some(REVISION),
             source: Some(ClipId(2)),
@@ -1111,7 +1393,38 @@ mod tests {
         }
     }
 
-    fn plan() -> GraphicPlan {
+    pub(super) fn sample(frame: i64, held: bool, pose_carried: bool) -> Sample {
+        Sample {
+            frame: TimeCode(frame),
+            center: [3000, 4000],
+            scale_basis_points: 10_000,
+            rotation_centidegrees: 0,
+            confidence: 9000,
+            held,
+            pose_carried,
+        }
+    }
+
+    pub(super) fn track_with_hold_and_carry(followers: Vec<MotionFollower>) -> MotionTrack {
+        MotionTrack {
+            timeline: CompositeId(0),
+            source_clip: Some(ClipId(2)),
+            source_signature: "0".repeat(64),
+            center: [3000, 4000],
+            box_size: [1500; 2],
+            step_frames: 50,
+            corrections: Vec::new(),
+            motion: TrackMotion::PositionScale,
+            samples: vec![
+                sample(50, false, false),
+                sample(100, true, false),
+                sample(150, false, true),
+            ],
+            followers,
+        }
+    }
+
+    pub(super) fn plan() -> GraphicPlan {
         GraphicPlan {
             samples: vec![Sample {
                 frame: TimeCode(50),
@@ -1144,7 +1457,7 @@ mod tests {
         plan
     }
 
-    fn pending(controls: &mut Controls, request: Request) -> mpsc::SyncSender<Reply> {
+    pub(super) fn pending(controls: &mut Controls, request: Request) -> mpsc::SyncSender<Reply> {
         let (send, receive) = mpsc::sync_channel(1);
         controls.worker = Some(Worker {
             request,
@@ -1152,6 +1465,16 @@ mod tests {
             receive,
         });
         send
+    }
+
+    fn apply(
+        controls: &mut Controls,
+        revision: TimelineRevision,
+    ) -> Option<(TimelineRevision, Vec<Operation>)> {
+        if let Ok(staged) = controls.stage_new(&Document::default(), GRAPHIC) {
+            controls.staged = Some(staged);
+        }
+        controls.take_apply(revision)
     }
 
     #[test]
@@ -1221,24 +1544,24 @@ mod tests {
         send.send(Reply::Track(Ok(plan()))).unwrap();
         controls.poll(&egui::Context::default(), GRAPHIC);
         assert!(controls.ready(GRAPHIC));
-        assert!(controls.take_apply(TimelineRevision(10)).is_none());
+        assert!(apply(&mut controls, TimelineRevision(10)).is_none());
         controls.replace = true;
         assert!(controls.review_track().is_some());
-        assert!(controls.take_apply(REVISION).is_none());
+        assert!(apply(&mut controls, REVISION).is_none());
         controls.replace = false;
         controls.step += 1;
         assert!(controls.review_track().is_some());
-        assert!(controls.take_apply(REVISION).is_none());
+        assert!(apply(&mut controls, REVISION).is_none());
         controls.step -= 1;
         controls.frame = TimeCode(75);
         controls.set_center([6000, 7000]);
-        assert!(controls.take_apply(REVISION).is_none());
+        assert!(apply(&mut controls, REVISION).is_none());
         controls.tracked = Some(Tracked {
             args: controls.args(GRAPHIC).unwrap(),
             plan: plan(),
         });
         assert_eq!(
-            controls.take_apply(REVISION),
+            apply(&mut controls, REVISION),
             Some((REVISION, plan().operations))
         );
         assert!(controls.take_apply(REVISION).is_none());
@@ -1260,7 +1583,7 @@ mod tests {
         controls.poll(&ctx, GRAPHIC);
         assert!(controls.worker.is_none());
         assert!(controls.tracked.is_none());
-        assert!(controls.take_apply(REVISION).is_none());
+        assert!(apply(&mut controls, REVISION).is_none());
     }
 
     #[test]
@@ -1282,7 +1605,7 @@ mod tests {
         assert!(progress.is_cancelled());
         send.send(Reply::Track(Ok(posed_plan()))).unwrap();
         controls.poll(&ctx, GRAPHIC);
-        assert!(controls.take_apply(REVISION).is_none());
+        assert!(apply(&mut controls, REVISION).is_none());
     }
 
     #[test]
@@ -1311,7 +1634,7 @@ mod tests {
                 rotation_centidegrees: 4500
             })
         );
-        assert!(controls.take_apply(REVISION).is_none());
+        assert!(apply(&mut controls, REVISION).is_none());
         controls.frame = TimeCode(125);
         assert_eq!(controls.box_at(), posed_plan().pose_at(controls.frame));
         controls.set_center([5800, 6800]);
@@ -1349,7 +1672,7 @@ mod tests {
         assert!(send.send(Reply::Track(Ok(plan()))).is_err());
     }
 
-    fn paint_ui(
+    pub(super) fn paint_ui(
         ctx: &egui::Context,
         events: Vec<egui::Event>,
         mut paint: impl FnMut(&mut egui::Ui),
@@ -1384,7 +1707,7 @@ mod tests {
             .1
     }
 
-    fn pointer(position: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+    pub(super) fn pointer(position: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
         vec![
             egui::Event::PointerMoved(position),
             egui::Event::PointerButton {
@@ -1464,7 +1787,7 @@ mod tests {
             let _ = paint_ui(&ctx, pointer(next, pressed), |ui| controls.scrubber(ui));
         }
         assert_eq!(controls.frame, controls.last);
-        assert!(controls.take_apply(REVISION).is_none());
+        assert!(apply(&mut controls, REVISION).is_none());
     }
 
     #[test]
@@ -1592,5 +1915,139 @@ mod tests {
             }]
         );
         assert_eq!(controls.center, Some([5000, 5000]));
+    }
+
+    pub(super) fn click(
+        ctx: &egui::Context,
+        name: &str,
+        mut paint: impl FnMut(&mut egui::Ui),
+    ) -> bool {
+        let _ = crate::mixer_ui::take_strip_rects();
+        let _ = paint_ui(ctx, Vec::new(), &mut paint);
+        let Some((_, rect)) = crate::mixer_ui::take_strip_rects()
+            .into_iter()
+            .find(|(id, _)| id == name)
+        else {
+            return false;
+        };
+        for pressed in [true, false] {
+            let _ = paint_ui(ctx, pointer(rect.center(), pressed), &mut paint);
+        }
+        true
+    }
+
+    pub(super) fn painted(output: &egui::FullOutput, wanted: impl Fn(&str) -> bool) -> bool {
+        output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if wanted(&text.galley.job.text))
+        })
+    }
+
+    #[test]
+    fn saved_tracks_stay_reachable_without_an_eligible_source() {
+        let ctx = egui::Context::default();
+        let mut controls = controls();
+        controls.source = None;
+        controls.saved.timeline_tracks =
+            vec![("Face".into(), track_with_hold_and_carry(Vec::new()))];
+        let output = paint_ui(&ctx, Vec::new(), |ui| {
+            controls.mode_picker(ui);
+            controls.new_panel(ui, &Document::default(), 120.0);
+        });
+        assert!(painted(&output, |text| text == "Saved tracks · 1"));
+        assert!(painted(&output, |text| text.starts_with("Or open Saved tracks")));
+        controls.error = Some("old".into());
+        assert!(click(&ctx, "motion_track_mode_saved", |ui| controls
+            .mode_picker(ui)));
+        assert_eq!(controls.mode, Mode::Saved);
+        assert!(controls.error.is_none());
+    }
+
+    #[test]
+    fn mode_switches_stop_the_other_modes_track_request() {
+        let mut controls = controls();
+        let args = controls.args(GRAPHIC).unwrap();
+        let _send = pending(&mut controls, Request::Track(args));
+        let progress = Arc::clone(&controls.worker.as_ref().unwrap().progress);
+        controls.cancel_stale(GRAPHIC);
+        assert!(!progress.is_cancelled());
+        controls.mode = Mode::Saved;
+        controls.cancel_stale(GRAPHIC);
+        assert!(progress.is_cancelled());
+    }
+
+    #[test]
+    fn save_reports_an_existing_link_or_full_project_before_tracking() {
+        let ctx = egui::Context::default();
+        let mut controls = controls();
+        controls.save = true;
+        controls.save_name = "New track".into();
+        let mut document = Document::default();
+        let link = MotionFollower {
+            clip: GRAPHIC,
+            effect: kinewright_core::EffectId(1),
+            target: kinewright_core::MotionTarget::Graphic {
+                motion: TrackMotion::Position,
+            },
+            signature: "1".repeat(64),
+        };
+        document
+            .motion_tracks
+            .insert("Face".into(), track_with_hold_and_carry(vec![link]));
+        let status =
+            |doc: &Document| paint_ui(&ctx, Vec::new(), |ui| controls.new_status(ui, doc, GRAPHIC));
+        assert!(painted(&status(&document), |text| text.contains("already follows")));
+        document.motion_tracks = (0..MotionTrack::PROJECT_LIMIT)
+            .map(|i| (format!("Track {i}"), track_with_hold_and_carry(Vec::new())))
+            .collect();
+        assert!(painted(&status(&document), |text| text.contains("project is full")));
+        controls.save = false;
+        assert_eq!(controls.checked_save_name(&document, GRAPHIC), Ok(None));
+    }
+
+    #[test]
+    fn saving_needs_a_valid_new_name_and_keeps_the_reviewed_path() {
+        let ctx = egui::Context::default();
+        let mut controls = controls();
+        let mut document = Document::default();
+        document
+            .motion_tracks
+            .insert("Track 1".into(), track_with_hold_and_carry(Vec::new()));
+        controls.error = Some("old".into());
+        controls.tracked = Some(Tracked {
+            args: controls.args(GRAPHIC).unwrap(),
+            plan: plan(),
+        });
+        assert!(click(&ctx, "motion_track_save", |ui| controls
+            .save_controls(ui, &document)));
+        assert!(controls.save);
+        assert!(controls.error.is_none());
+        assert_eq!(controls.save_name, "Track 2");
+        assert!(controls.ready(GRAPHIC));
+        for (name, error) in [
+            ("   ", "Name the saved track."),
+            (
+                " Track 1 ",
+                "A motion track named ‘Track 1’ already exists.",
+            ),
+            (
+                "bad\tname",
+                "Remove control characters from the track name.",
+            ),
+        ] {
+            controls.save_name = name.into();
+            assert_eq!(
+                controls.stage_new(&document, GRAPHIC).err(),
+                Some(error.into())
+            );
+            let output = paint_ui(&ctx, Vec::new(), |ui| {
+                controls.new_status(ui, &document, GRAPHIC);
+            });
+            assert!(painted(&output, |text| text == error));
+        }
+        controls.save = false;
+        assert_eq!(
+            apply(&mut controls, REVISION),
+            Some((REVISION, plan().operations))
+        );
     }
 }
