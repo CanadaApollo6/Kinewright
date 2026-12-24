@@ -7,6 +7,7 @@ mod interchange;
 mod media_analysis;
 mod review_range;
 mod schemas;
+mod sound_cues;
 mod storyboards;
 pub mod tracked_graphics;
 mod tracking;
@@ -2415,6 +2416,7 @@ impl KinewrightMcp {
                     },
                 )
             }
+            "plan_sound_cue" => self.plan_sound_cue(&decode_args("plan_sound_cue", arguments)?),
             "plan_room_tone_fill" => {
                 let args: RoomToneFillPlanArgs = decode_args("plan_room_tone_fill", arguments)?;
                 self.plan_room_tone_fill(&args)
@@ -12338,7 +12340,7 @@ mod tests {
         }
         // IN1 §6.6: get_incidents and resolve_incident join the registry;
         // IN2 §4.1 rule 2 adds propose_fix beside them.
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 94);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 95);
 
         for name in [
             "plan_primary_correction",
@@ -12363,6 +12365,7 @@ mod tests {
             "plan_dialogue_repair",
             "capture_room_tone",
             "plan_room_tone_fill",
+            "plan_sound_cue",
             // MO1 R20: the motion planner joins the same budget.
             "plan_motion",
         ] {
@@ -12795,6 +12798,77 @@ mod tests {
         let core = Core::for_test(document).unwrap();
         let playback: Arc<dyn Playback> = Arc::new(NoopMedia::default());
         KinewrightMcp::new(core, playback, analysis, ConfirmationBroker::default())
+    }
+
+    #[test]
+    fn sound_cue_uses_the_named_frame_and_commits_once_on_the_reviewed_revision() {
+        let mut document = au5b_fill_document();
+        document.markers.push(Marker {
+            id: MarkerId(7),
+            position: TimeCode(65),
+            label: "Lock".into(),
+            color_token: 0,
+        });
+        let service = au5b_service(document.clone(), Arc::new(NoopMedia::default()));
+        let plan = |target: serde_json::Value| {
+            let request = json!({
+                "name": "plan_sound_cue",
+                "arguments": {
+                    "expected_revision": 0,
+                    "asset_id": 2,
+                    "target": target,
+                    "impact_sample": 2304,
+                },
+            });
+            service.call_blocking(
+                CallToolRequestParams::new("invoke_capability")
+                    .with_arguments(request.as_object().unwrap().clone()),
+            )
+        };
+        for target in [
+            json!({"frame":65,"marker_id":7}),
+            json!({"marker_id":8}),
+            json!({"clip_id":2,"clip_local_frame":30}),
+        ] {
+            assert!(!plan(target).is_ok_and(|r| r.is_error != Some(true)));
+        }
+        let mut prepared = Vec::new();
+        for target in [
+            json!({"frame":65}),
+            json!({"marker_id":7}),
+            json!({"clip_id":2,"clip_local_frame":5}),
+        ] {
+            let reply = plan(target).unwrap();
+            let body = reply
+                .structured_content
+                .as_ref()
+                .unwrap_or_else(|| panic!("{reply:?}"));
+            assert_eq!(body["target_frame"], 65);
+            assert_eq!(body["placement"]["at"], 64);
+            assert_eq!(body["alignment_error_samples"], 704);
+            prepared.push(body["prepared_edit_plan"]["plan_id"].as_u64().unwrap());
+        }
+        assert_eq!(*service.snapshot().unwrap().1, document);
+        let commit = |plan_id| {
+            service
+                .call_blocking(
+                    CallToolRequestParams::new("commit_edit_plan").with_arguments(
+                        json!({"expected_revision":0,"plan_id":plan_id})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    ),
+                )
+                .unwrap()
+        };
+        assert_eq!(commit(prepared[0]).is_error, Some(false));
+        let updated = service.snapshot().unwrap().1;
+        let sound = updated.clip(ClipId(3)).unwrap();
+        assert_eq!(sound.timeline_start, TimeCode(64));
+        assert_eq!(sound.audio_gain_tenth_db, -140);
+        assert_eq!(commit(prepared[1]).is_error, Some(true));
+        assert_eq!(plan(json!({"frame":80})).unwrap().is_error, Some(true));
+        assert_eq!(service.snapshot().unwrap().1, updated);
     }
 
     /// AU5 §5.5 / B7: `plan_room_tone_fill`'s per-gap contract.
@@ -16342,7 +16416,7 @@ mod tests {
             }
         }
 
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 94);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 95);
         // IN1 §6.1 rule 3: nothing the dispatcher accepted before is now
         // refused, and no generated operation tool became invocable.
         let stranded = crate::schema::INSPECTOR_TOOL_NAMES
@@ -17530,15 +17604,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (491_304, 5_660),
+            (493_725, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 326_175,
+            registry_metrics.input_schema_bytes, 328_016,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 137_574,
+            registry_metrics.description_bytes, 137_993,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -23717,8 +23791,8 @@ mod tests {
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 168);
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 94);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 169);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 95);
         assert_eq!(operation_tools().unwrap().len(), 72);
         let generated = operation_tools().unwrap();
         for name in [

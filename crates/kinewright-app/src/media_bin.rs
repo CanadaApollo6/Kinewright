@@ -34,11 +34,22 @@ pub(crate) fn dropped_paths(ctx: &egui::Context) -> Vec<std::path::PathBuf> {
     })
 }
 
+const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "flac", "ogg", "m4a", "aac"];
+
 impl KinewrightApp {
+    pub(crate) fn choose_sound_for_bin(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Audio", AUDIO_EXTENSIONS)
+            .pick_file()
+        {
+            self.probe_media_path(path, crate::app::ImportSource::SoundForBin);
+        }
+    }
+
     pub(crate) fn choose_media(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Video", &["mp4", "mov", "mkv", "webm", "avi"])
-            .add_filter("Audio", &["wav", "mp3", "flac", "ogg", "m4a", "aac"])
+            .add_filter("Audio", AUDIO_EXTENSIONS)
             .add_filter("Stills", &["png", "jpg", "jpeg", "webp", "bmp", "tiff"])
             .pick_file()
         else {
@@ -62,13 +73,17 @@ impl KinewrightApp {
             self.start_ja1(crate::ja1_attachment::Action::ImportMedia(path));
             return;
         }
+        self.probe_media_path(path, crate::app::ImportSource::External);
+    }
+
+    fn probe_media_path(&mut self, path: std::path::PathBuf, source: crate::app::ImportSource) {
         self.status = format!("Probing {}…", path.display());
         let session_id = self.focused().id;
         let media = Arc::clone(&self.focused().analysis());
         let result_tx = self.probe_tx.clone();
         self.spawn_media_worker("kinewright-probe", move || {
             let result = media.probe(&path);
-            let _ = result_tx.send((session_id, path, result, crate::app::ImportSource::External));
+            let _ = result_tx.send((session_id, path, result, source));
         })
         .expect("failed to spawn media probe worker");
     }
@@ -458,6 +473,9 @@ impl KinewrightApp {
                 },
                 source_state.description(),
             );
+            if crate::sound_cue_ui::sound_cue_button(ui, &asset) {
+                self.open_sound_cue_dialog(asset.id);
+            }
             if let Some(display) = source_color_display(&asset) {
                 source_color_label(ui, display);
                 if ui

@@ -2853,7 +2853,7 @@ fn edge_handle_width(clip_width: f32) -> f32 {
     EDGE_HANDLE_WIDTH.min(clip_width / 4.0)
 }
 
-fn lane_caption(track: &kinewright_core::Track, index: usize) -> (String, Icon) {
+pub(crate) fn lane_caption(track: &kinewright_core::Track, index: usize) -> (String, Icon) {
     let (label, icon) = track_caption_and_icon(track.kind, index);
     (track.name.clone().unwrap_or(label), icon)
 }

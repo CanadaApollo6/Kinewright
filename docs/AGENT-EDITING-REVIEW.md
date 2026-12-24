@@ -107,6 +107,32 @@ end of the sequence do not. At a shared edge, select the clip you want
 the loop to follow before you start. Each side fits within the timeline
 and holds up to 120 whole frames. Playback requires an audio output.
 
+## Place a sound effect on a cut
+
+In an ordinary project, choose **File → Import sound to bin…** to add an
+audio file without appending a clip. Select it in the bin, park the playhead
+on the cut and choose **Place sound at playhead…** in the Source panel.
+Set **Impact in file** to the time of the hit in milliseconds. Leave it at
+zero for a sound that starts on the hit. Adjust gain and fade out, then
+choose **Place sound**. Undo removes the placement and any new SFX track.
+
+The whole file plays, including any lead-in and tail. Leave enough room
+before the cut for the lead-in. The tail can lengthen the timeline. Clips
+start on whole frames, so the dialog shows how early or late the hit will
+land. Audition the cut to check the level and timing.
+
+In the editor you can also place a sound inside an open shot. The agent
+plans on the main timeline with `plan_sound_cue` through `invoke_capability`. Supply
+`expected_revision`, `asset_id` and one `target`. Use `{"frame":60}`,
+`{"marker_id":7}` or `{"clip_id":2,"clip_local_frame":0}` for the start
+of clip 2. A hit 100 ms into the file has `impact_sample: 4800` on the
+48 kHz mix clock. At 30 fps the clip starts three frames before the target.
+Positive `alignment_error_samples` means late. Gain defaults to −14 dB.
+An optional `track_id` must identify an audible audio track with room for
+the whole file. Otherwise the planner reuses a free, audible SFX track or
+adds one. Audition the prepared plan with `get_review_range` before
+`commit_edit_plan`.
+
 ## Animate a clip
 
 Select a clip on a video track. Choose **Inspector** above the monitors to keep

@@ -100,6 +100,7 @@ mod session;
 mod shots;
 mod silence;
 mod solo;
+pub mod sound_cue;
 /// Authenticated project writer and UI-free session owner.
 pub mod writer_host;
 

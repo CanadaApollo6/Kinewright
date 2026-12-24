@@ -222,6 +222,56 @@ async fn fractional_review_keeps_the_earliest_words_across_tracks() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn audition_places_an_imported_hit_on_the_picture_change_before_commit() {
+    let input = fixture();
+    let file = GeneratedMedia::ffmpeg(
+        "review-hit",
+        &[
+            "-i",
+            input.path().to_str().unwrap(),
+            "-vn",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "wav",
+    );
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let mut picture = media.probe(input.path()).unwrap();
+    picture.id = AssetId(42);
+    let mut doc = single_clip_document(picture);
+    doc.tracks[0].clips[0].picture_only = true;
+    let mut sound = media.probe(file.path()).unwrap();
+    sound.id = AssetId(43);
+    doc.media_pool.push(sound);
+    let core = Core::for_test(doc.clone()).unwrap();
+    let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+    let plan = invoke_capability(
+        &client,
+        "plan_sound_cue",
+        json!({"expected_revision":0, "asset_id":43, "target":{"frame":36},
+               "impact_sample":60_000, "gain_tenth_db":0}),
+    )
+    .await;
+    assert_success(&plan);
+    let result = plan.structured_content.unwrap();
+    assert_eq!(result["alignment_error_samples"], 0);
+    assert_eq!(result["placement"]["at"], 6);
+    let mut args = request();
+    args["plan_id"] = result["prepared_edit_plan"]["plan_id"].clone();
+    let audition = invoke_capability(&client, "get_review_range", args).await;
+    let (flash, hit) = cues(&audition);
+    assert_eq!(flash, 24);
+    assert!(hit.abs_diff(flash * 2_000) < 128, "hit at sample {hit}");
+    assert_eq!(query_document(&core), doc);
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn audition_moves_sound_across_a_picture_cue_without_touching_the_cut() {
     let input = fixture();
     let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
