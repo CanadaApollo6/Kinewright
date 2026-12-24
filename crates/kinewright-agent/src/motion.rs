@@ -1014,6 +1014,7 @@ mod tests {
         Document {
             investigator: None,
             imported_from: Vec::new(),
+            motion_tracks: std::collections::BTreeMap::new(),
             composites: Vec::new(),
             opened: None,
             catalog: MediaCatalog::default(),

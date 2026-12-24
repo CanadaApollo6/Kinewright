@@ -516,6 +516,7 @@ impl KinewrightMcp {
         for track in &mut range_document.tracks {
             track.clips.clear();
         }
+        range_document.motion_tracks.clear();
         range_document.duration = TimeCode::ZERO;
         if let Err(error) = operation.apply(&mut range_document) {
             return Ok(error_structured(

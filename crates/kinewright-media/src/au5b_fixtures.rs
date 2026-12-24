@@ -144,6 +144,7 @@ fn seam_document(fps: Rational, assets: &[MediaAsset], pieces: Vec<Piece>) -> Do
     let document = Document {
         investigator: None,
         imported_from: Vec::new(),
+        motion_tracks: std::collections::BTreeMap::new(),
         composites: Vec::new(),
         opened: None,
         catalog: MediaCatalog::default(),

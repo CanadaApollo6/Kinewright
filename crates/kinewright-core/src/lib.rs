@@ -39,6 +39,7 @@ mod journal;
 mod media;
 mod model;
 mod motion_timing;
+mod motion_track;
 mod multicam;
 mod operation;
 pub mod output_review;
@@ -221,6 +222,9 @@ pub use incident::{
     rec709_compatible, recovery_description, should_flush, truncate_to_serialized_bytes,
 };
 pub use journal::JournalCommand;
+pub use motion_track::{
+    MotionCorrection, MotionFollower, MotionSample, MotionTarget, MotionTrack, TrackMotion,
+};
 pub use operation_identity::OperationIdentityEffect;
 mod media_access;
 #[cfg(feature = "test-util")]

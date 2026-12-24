@@ -7,10 +7,10 @@ use crate::{
     Effect, EffectId, Fidelity, FreezeFrame, ImportRecord, InterchangeFormat,
     InvestigatorPreferences, Keyframe, LinkId, LossBound, LossCode, LossRow, LossSite, LutAsset,
     LutAssetId, LutAssetKind, LutAssetSource, Marker, MarkerId, MediaAsset, MediaBin, MediaCatalog,
-    MediaCounts, MediaKind, MediaSourceFingerprint, OpenComposite, Operation, PanLaw, ParamValue,
-    Rational, RelinkCandidate, RemoteLocator, SolidColor, SourceSelect, StringOut, StringOutId,
-    SyncGroup, SyncGroupId, SyncGroupMember, TimeCode, Title, Track, TrackId, TrackKind, TrackMix,
-    Transition,
+    MediaCounts, MediaKind, MediaSourceFingerprint, MotionFollower, MotionTrack, OpenComposite,
+    Operation, PanLaw, ParamValue, Rational, RelinkCandidate, RemoteLocator, SolidColor,
+    SourceSelect, StringOut, StringOutId, SyncGroup, SyncGroupId, SyncGroupMember, TimeCode, Title,
+    Track, TrackId, TrackKind, TrackMix, Transition,
 };
 use std::{collections::BTreeMap, mem::size_of, path::PathBuf};
 /// Source capacity and canonical wire replay capacity are both admitted.
@@ -68,6 +68,7 @@ inline!(
     crate::ClipMove,
     bool,
     u8,
+    u16,
     u32,
     u64,
     i32,
@@ -104,7 +105,11 @@ inline!(
     crate::title::TitlePosition,
     crate::CaptionPreset,
     crate::automation::KeyframeInterpolation,
-    crate::editorial::ThreePointMode
+    crate::editorial::ThreePointMode,
+    crate::TrackMotion,
+    crate::MotionTarget,
+    crate::MotionCorrection,
+    crate::MotionSample
 );
 impl<T: Heap> Heap for Option<T> {
     fn measured(&self, layout: Allocation) -> Result<u64, Error> {
@@ -402,6 +407,7 @@ fields!(Document {
     investigator,
     imported_from,
     composites,
+    motion_tracks,
     opened,
     fps,
     resolution,
@@ -467,6 +473,24 @@ fields!(MotionTiming {
     protected,
     reference_frames,
     reference_positions
+});
+fields!(MotionFollower {
+    clip,
+    effect,
+    target,
+    signature
+});
+fields!(MotionTrack {
+    timeline,
+    source_clip,
+    source_signature,
+    center,
+    box_size,
+    step_frames,
+    corrections,
+    motion,
+    samples,
+    followers
 });
 impl<T: Heap> Heap for Box<T> {
     fn measured(&self, layout: Allocation) -> Result<u64, Error> {
@@ -558,6 +582,9 @@ impl Heap for Operation {
     )]
     fn measured(&self, layout: Allocation) -> Result<u64, Error> {
         match self {
+            Self::SetMotionTrack { name, track } => {
+                sum([name.measured(layout), track.measured(layout)])
+            }
             Self::AddAsset { asset } => sum([asset.measured(layout)]),
             Self::RelinkAsset {
                 asset,

@@ -1,6 +1,4 @@
-use super::{
-    MIN_CONTRAST, Ordering, RgbaImage, Sample, TimeCode, TrackGraphicArgs, TrackingProgress,
-};
+use super::{MIN_CONTRAST, Ordering, RgbaImage, Sample, TimeCode, TrackingInput, TrackingProgress};
 
 #[expect(
     clippy::cast_possible_truncation,
@@ -292,7 +290,7 @@ impl Search<'_> {
 
 pub(super) fn track(
     initial: &RgbaImage,
-    args: &TrackGraphicArgs,
+    args: &TrackingInput<'_>,
     frames: &[TimeCode],
     progress: &TrackingProgress,
     image_at: impl Fn(TimeCode) -> Result<RgbaImage, String>,

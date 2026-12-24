@@ -356,7 +356,8 @@ pub(crate) fn operation_workspace_bytes(
         | Operation::SetAssetColorDescription { .. } => {
             document_bound.checked_mul(4).ok_or(BudgetError::Capacity)
         }
-        Operation::AddAsset { .. }
+        Operation::SetMotionTrack { .. }
+        | Operation::AddAsset { .. }
         | Operation::SetColorContext { .. }
         | Operation::UpsertBin { .. }
         | Operation::RemoveBin { .. }

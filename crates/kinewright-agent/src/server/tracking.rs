@@ -2482,6 +2482,7 @@ pub(super) fn tracking_isolation(
     excluded: Option<EffectId>,
 ) -> Document {
     let mut isolated = document.clone();
+    isolated.motion_tracks.clear();
     for candidate in isolated
         .tracks
         .iter_mut()

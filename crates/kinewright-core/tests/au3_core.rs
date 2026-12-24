@@ -69,6 +69,7 @@ fn empty_timeline(fps: Rational) -> Document {
     Document {
         investigator: None,
         imported_from: Vec::new(),
+        motion_tracks: std::collections::BTreeMap::new(),
         composites: Vec::new(),
         opened: None,
         catalog: MediaCatalog::default(),

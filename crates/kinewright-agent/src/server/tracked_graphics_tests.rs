@@ -925,4 +925,666 @@ mod tracked_graphic {
             "{error}"
         );
     }
+
+    fn saved(mut doc: Document, media: &NoopMedia, args: &TrackGraphicArgs) -> Document {
+        use crate::tracked_graphics::shared;
+        let result = tracked(&doc, media, args);
+        let ops = shared::save(&doc, args.expected_revision, "Runner", args, &result).unwrap();
+        apply_batch(&mut doc, &ops).unwrap();
+        doc
+    }
+
+    fn second_title(doc: &mut Document, first: i64, len: i64) {
+        let mut layer = doc.tracks[1].clone();
+        layer.id = TrackId(3);
+        let title = &mut layer.clips[0];
+        title.id = ClipId(3);
+        title.effects.clear();
+        title.timeline_start = TimeCode(first);
+        title.source_range = TimeCode(0)..TimeCode(len);
+        doc.tracks.push(layer);
+    }
+
+    #[test]
+    fn shared_motion_reopens_corrects_two_offsets_once_and_detaches_without_clearing_keys() {
+        use crate::tracked_graphics::shared::{self, Target};
+        use kinewright_project::project::{ProjectFile, serialize_project_document};
+        let (mut doc, media, args) = scene();
+        second_title(&mut doc, 10, 9);
+        let saved = saved(doc, &media, &args);
+        let bytes = serialize_project_document(&saved).unwrap();
+        let mut doc = serde_json::from_str::<ProjectFile>(&bytes)
+            .unwrap()
+            .document;
+        assert_eq!(doc, saved);
+        let target = Target::Graphic {
+            motion: TrackMotion::Position,
+        };
+        let ops = shared::attach(&doc, "Runner", ClipId(3), target, false).unwrap();
+        apply_batch(&mut doc, &ops).unwrap();
+        let x = |doc: &Document, id: u64| {
+            doc.clip(ClipId(id)).unwrap().effects[0]
+                .integer_parameter_at("x_basis_points", TimeCode(8))
+                .unwrap()
+        };
+        assert_eq!((x(&doc, 2), x(&doc, 3)), (700, 750));
+        assert!(shared::attach(&doc, "Runner", ClipId(3), target, true).is_err());
+        assert!(shared::remove(&doc, "Runner").is_err());
+        let ClipContent::Title(title) = &mut doc.tracks[1].clips[0].content else {
+            unreachable!()
+        };
+        title.text = "New label".into();
+        let progress = TrackingProgress::default();
+        let correction = Correction {
+            frame: TimeCode(17),
+            center: [6250, 5000],
+        };
+        let edit = shared::correct(&doc, &media, "Runner", &[correction], &progress).unwrap();
+        assert_eq!(progress.completed(), 6);
+        let before = doc.clone();
+        apply_batch(&mut doc, &edit.operations).unwrap();
+        assert_eq!((x(&doc, 2), x(&doc, 3)), (3325, 3375));
+        let core = kinewright_project::operation_actor::Core::for_test(before.clone()).unwrap();
+        let read = || {
+            let Event::QueryResult(QueryResult::Document(d)) =
+                core.request(Command::Query(Query::Document)).unwrap()
+            else {
+                panic!("missing document")
+            };
+            d
+        };
+        core.request(Command::DoBatchIfRevision {
+            expected: TimelineRevision(0),
+            operations: edit.operations,
+        })
+        .unwrap();
+        assert_eq!(*read(), doc);
+        core.request(Command::Undo).unwrap();
+        assert_eq!(*read(), before);
+        core.request(Command::Redo).unwrap();
+        assert_eq!(*read(), doc);
+        let link = &doc.motion_tracks["Runner"].followers[0];
+        let detach = shared::detach(&doc, "Runner", link).unwrap();
+        apply_batch(&mut doc, &detach).unwrap();
+        assert_eq!(x(&doc, 2), 3325);
+        let reset = shared::correct(&doc, &media, "Runner", &[], &progress).unwrap();
+        apply_batch(&mut doc, &reset.operations).unwrap();
+        assert_eq!((x(&doc, 2), x(&doc, 3)), (3325, 750));
+    }
+
+    #[test]
+    fn verified_media_can_move_but_reframing_or_replacing_the_source_invalidates_reuse() {
+        use crate::tracked_graphics::shared;
+        let (mut doc, media, args) = scene();
+        doc.media_pool[0].source_fingerprint = kinewright_core::MediaSourceFingerprint {
+            content_sha256: Some("a".repeat(64)),
+            byte_len: Some(512),
+        };
+        let mut doc = saved(doc, &media, &args);
+        doc.media_pool[0].path = "moved.mp4".into();
+        let path = &doc.motion_tracks["Runner"];
+        assert!(shared::source_current(&doc, path));
+        let reframe = crate::motion::new_motion_effect(
+            kinewright_core::effect_descriptor("reframe").unwrap(),
+            kinewright_core::EffectId(88),
+        );
+        doc.tracks[0].clips[0].effects.push(reframe);
+        assert!(!shared::source_current(&doc, path));
+        doc.tracks[0].clips[0].effects.pop();
+        doc.media_pool[0].source_fingerprint.byte_len = Some(513);
+        assert!(!shared::source_current(&doc, path));
+    }
+
+    #[test]
+    fn source_program_edits_can_add_footage_after_a_saved_track() {
+        let (doc, media, args) = scene();
+        let doc = saved(doc, &media, &args);
+        let service = super::KinewrightMcp::new(
+            super::Core::for_test(doc.clone()).unwrap(),
+            fixture().1,
+            super::verified_source_analysis(),
+            super::ConfirmationBroker::default(),
+        );
+        let result = service
+            .source_program_edit_plan(&super::SourceProgramEditArgs {
+                expected_revision: TimelineRevision(0),
+                asset: AssetId(1),
+                source_in: Some(TimeCode(0)),
+                source_out: Some(TimeCode(10)),
+                timeline_in: Some(TimeCode(30)),
+                timeline_out: None,
+                mode: super::ThreePointMode::Insert,
+                video_track: Some(TrackId(2)),
+                audio_track: None,
+            })
+            .unwrap();
+        let body = result.structured_content.unwrap();
+        assert_eq!(
+            body["timeline_range"],
+            super::json!({"start":30, "end":40}),
+            "{body}"
+        );
+        assert!(body["prepared_edit_plan"]["plan_id"].is_number());
+        assert_eq!(*service.snapshot().unwrap().1, doc);
+    }
+
+    #[test]
+    fn track_changes_merge_atomically_and_refuse_cherry_picks_after_live_edits() {
+        use crate::{BranchApplyOutcome, BranchError, TimelineBranch};
+        use kinewright_project::operation_actor::Core;
+        let (doc, media, args) = scene();
+        let result = tracked(&doc, &media, &args);
+        let ops = crate::tracked_graphics::shared::save(
+            &doc,
+            args.expected_revision,
+            "Runner",
+            &args,
+            &result,
+        )
+        .unwrap();
+        let live = Core::for_test(doc).unwrap();
+        let branch = TimelineBranch::fork("Tracking", &live, false).unwrap();
+        branch
+            .core()
+            .request(Command::DoBatch(ops.clone()))
+            .unwrap();
+        assert!(branch.compare().unwrap().requires_full_merge());
+        assert_eq!(
+            branch.cherry_pick_into(&live, TimelineRevision(0), &[1]),
+            Err(BranchError::MotionTrackRequiresMerge)
+        );
+        let stale = TimelineBranch::fork("Also tracking", &live, false).unwrap();
+        stale.core().request(Command::DoBatch(ops)).unwrap();
+        let BranchApplyOutcome::Applied { revision, .. } = branch.merge_into(&live).unwrap() else {
+            panic!("merge failed")
+        };
+        assert_eq!(
+            stale.cherry_pick_into(&live, revision, &[1]),
+            Err(BranchError::MotionTrackRequiresMerge)
+        );
+        assert!(matches!(
+            stale.merge_into(&live).unwrap(),
+            BranchApplyOutcome::Conflict { .. }
+        ));
+    }
+
+    #[test]
+    fn deleting_a_saved_track_requires_confirmation() {
+        use crate::tracked_graphics::shared;
+        let (doc, media, args) = scene();
+        let mut doc = saved(doc, &media, &args);
+        let follower = &doc.motion_tracks["Runner"].followers[0];
+        let detach = shared::detach(&doc, "Runner", follower).unwrap();
+        apply_batch(&mut doc, &detach).unwrap();
+        let remove = shared::remove(&doc, "Runner").unwrap();
+        assert!(crate::runtime::is_destructive_operation(&remove[0]));
+        assert!(
+            crate::server::KinewrightMcp::confirmation_description(&doc, &remove[0])
+                .unwrap()
+                .contains("Runner")
+        );
+        assert!(
+            crate::server::plan_confirmation_description(&doc, &remove)
+                .unwrap()
+                .contains("1 saved motion track")
+        );
+        let composite = kinewright_core::CompositeId(1);
+        kinewright_core::Operation::AddComposite {
+            composite,
+            name: "Shot".into(),
+        }
+        .apply(&mut doc)
+        .unwrap();
+        let path = doc.motion_tracks.get_mut("Runner").unwrap();
+        path.timeline = composite;
+        path.source_clip = None;
+        doc.validate().unwrap();
+        let shot = kinewright_core::Operation::RemoveComposite { composite };
+        assert!(
+            crate::server::KinewrightMcp::confirmation_description(&doc, &shot)
+                .unwrap()
+                .contains("saved motion track")
+        );
+        assert!(
+            crate::server::plan_confirmation_description(&doc, std::slice::from_ref(&shot))
+                .unwrap()
+                .contains("1 saved motion track")
+        );
+        let live = kinewright_project::operation_actor::Core::for_test(doc).unwrap();
+        let branch = crate::TimelineBranch::fork("Remove shot", &live, false).unwrap();
+        branch.core().request(Command::Do(shot)).unwrap();
+        assert_eq!(
+            branch.cherry_pick_into(&live, TimelineRevision(0), &[1]),
+            Err(crate::BranchError::MotionTrackRequiresMerge)
+        );
+    }
+
+    #[test]
+    fn stale_selection_cannot_overwrite_newly_linked_keys_but_can_edit_other_channels() {
+        use crate::{BranchApplyOutcome, BranchError, TimelineBranch, tracked_graphics::shared};
+        use kinewright_core::Operation;
+        let (doc, media, args) = scene();
+        let plan = tracked(&doc, &media, &args);
+        let save = shared::save(&doc, args.expected_revision, "Runner", &args, &plan).unwrap();
+        let effect = &doc.tracks[1].clips[0].effects[0];
+        let mut curve = saved(doc.clone(), &media, &args).tracks[1].clips[0]
+            .effects[0].keyframes["x_basis_points"].clone();
+        curve.keyframes[0].value += 10;
+        let write = |name: &str| Operation::SetEffectKeyframes {
+            clip: args.graphic_clip,
+            effect: effect.id,
+            name: name.into(),
+            curve: curve.clone(),
+        };
+        let edits = vec![write("rotation_centidegrees"), write("x_basis_points")];
+        let live = kinewright_project::operation_actor::Core::for_test(doc).unwrap();
+        let branch = TimelineBranch::fork("Title animation", &live, false).unwrap();
+        assert!(matches!(
+            branch.core().request(Command::DoBatch(edits)).unwrap(),
+            Event::DocumentChanged { .. }
+        ));
+        let Event::DocumentChanged { revision, doc, .. } =
+            live.request(Command::DoBatch(save)).unwrap()
+        else {
+            panic!("save failed");
+        };
+        assert_eq!(
+            branch.cherry_pick_into(&live, revision, &[1, 2]),
+            Err(BranchError::MotionTrackRequiresMerge)
+        );
+        let BranchApplyOutcome::Applied { document, .. } =
+            branch.cherry_pick_into(&live, revision, &[1]).unwrap()
+        else {
+            panic!("unlinked rotation should still apply");
+        };
+        let keys = &document.tracks[1].clips[0].effects[0].keyframes;
+        assert_eq!(keys["rotation_centidegrees"], curve);
+        assert_eq!(
+            keys["x_basis_points"],
+            doc.tracks[1].clips[0].effects[0].keyframes["x_basis_points"]
+        );
+    }
+
+    #[test]
+    fn cherry_pick_cannot_remove_a_path_created_on_live_after_fork() {
+        use crate::{BranchApplyOutcome, BranchError, TimelineBranch};
+        use kinewright_core::{CompositeId, Operation};
+        let (doc, media, args) = scene();
+        let mut doc = saved(doc, &media, &args);
+        let mut path = doc.motion_tracks.remove("Runner").unwrap();
+        let composite = CompositeId(1);
+        Operation::AddComposite {
+            composite,
+            name: "Shot".into(),
+        }
+        .apply(&mut doc)
+        .unwrap();
+        let live = kinewright_project::operation_actor::Core::for_test(doc).unwrap();
+        let branch = TimelineBranch::fork("Remove unused shot", &live, false).unwrap();
+        branch
+            .core()
+            .request(Command::DoBatch(vec![
+                Operation::AddComposite {
+                    composite: CompositeId(2),
+                    name: "Other".into(),
+                },
+                Operation::RemoveComposite { composite },
+            ]))
+            .unwrap();
+        path.timeline = composite;
+        path.source_clip = None;
+        path.followers.clear();
+        let saved = Operation::SetMotionTrack {
+            name: "Runner".into(),
+            track: Some(Box::new(path)),
+        }
+        .inside(composite);
+        let Event::DocumentChanged { revision, doc, .. } =
+            live.request(Command::Do(saved)).unwrap()
+        else {
+            panic!("save failed");
+        };
+        assert_eq!(
+            branch.cherry_pick_into(&live, revision, &[1, 2]),
+            Err(BranchError::MotionTrackRequiresMerge)
+        );
+        let BranchApplyOutcome::Applied { document, .. } =
+            branch.cherry_pick_into(&live, revision, &[1]).unwrap()
+        else {
+            panic!("unrelated edit should still apply");
+        };
+        assert_eq!(document.motion_tracks, doc.motion_tracks);
+    }
+
+    #[test]
+    fn edited_follower_or_changed_source_blocks_shared_writes_before_render() {
+        use crate::tracked_graphics::shared::{self, Target};
+        let (mut doc, media, args) = scene();
+        second_title(&mut doc, 11, 5);
+        let mut doc = saved(doc, &media, &args);
+        let progress = TrackingProgress::default();
+        doc.tracks[1].clips[0].effects[0]
+            .keyframes
+            .get_mut("x_basis_points")
+            .unwrap()
+            .keyframes[1]
+            .value += 1;
+        assert!(
+            shared::correct(&doc, &media, "Runner", &[], &progress)
+                .unwrap_err()
+                .contains("Detach")
+        );
+        assert_eq!(progress.completed(), 0);
+        let link = &doc.motion_tracks["Runner"].followers[0];
+        let detach = shared::detach(&doc, "Runner", link).unwrap();
+        apply_batch(&mut doc, &detach).unwrap();
+        doc.tracks[0].clips[0].timeline_start.0 += 1;
+        doc.duration.0 += 1;
+        assert!(
+            shared::correct(&doc, &media, "Runner", &[], &progress)
+                .unwrap_err()
+                .contains("source")
+        );
+        assert!(
+            shared::attach(
+                &doc,
+                "Runner",
+                ClipId(3),
+                Target::Graphic {
+                    motion: args.motion
+                },
+                true
+            )
+            .is_err()
+        );
+        let remove = shared::remove(&doc, "Runner").unwrap();
+        apply_batch(&mut doc, &remove).unwrap();
+        assert!(doc.motion_tracks.is_empty());
+    }
+
+    #[test]
+    fn reuse_preserves_the_first_overlapping_placement_when_replacing_longer_animation() {
+        use crate::tracked_graphics::shared::{self, Target};
+        let (mut doc, media, args) = scene();
+        second_title(&mut doc, 0, 30);
+        let mut doc = saved(doc, &media, &args);
+        let mut transform = doc.tracks[1].clips[0].effects[0].clone();
+        transform.id = kinewright_core::EffectId(7);
+        let x = transform.keyframes.get_mut("x_basis_points").unwrap();
+        for key in &mut x.keyframes {
+            key.at.0 += 8;
+        }
+        let at_overlap = x.value_at(TimeCode(10)).unwrap();
+        assert_ne!(x.value_at(TimeCode(0)), Some(at_overlap));
+        doc.tracks[2].clips[0].effects.push(transform);
+        let target = Target::Graphic {
+            motion: TrackMotion::Position,
+        };
+        assert!(shared::attach(&doc, "Runner", ClipId(3), target, false).is_err());
+        let ops = shared::attach(&doc, "Runner", ClipId(3), target, true).unwrap();
+        apply_batch(&mut doc, &ops).unwrap();
+        let keys = &doc.tracks[2].clips[0].effects[0].keyframes["x_basis_points"].keyframes;
+        assert_eq!((keys[0].at, keys[0].value), (TimeCode(10), at_overlap));
+        assert_eq!(keys.last().unwrap().at, TimeCode(18));
+    }
+
+    #[test]
+    fn source_mask_and_colour_window_follow_together_without_masking_the_next_analysis() {
+        use crate::tracked_graphics::{
+            shared::{self, Target},
+            tracking_document,
+        };
+        use kinewright_core::{EffectId, effect_descriptor};
+        let (doc, media, args) = scene();
+        let mut doc = saved(doc, &media, &args);
+        let effect = |id, name| {
+            crate::motion::new_motion_effect(effect_descriptor(name).unwrap(), EffectId(id))
+        };
+        let mut grade = effect(82, "primary_correction");
+        for name in ["matte_enabled", "matte_window_count"] {
+            grade.parameters.insert(name.into(), ParamValue::Integer(1));
+        }
+        doc.tracks[0].clips[0]
+            .effects
+            .extend([effect(81, "mask"), grade]);
+        for target in [
+            Target::Mask {
+                effect: EffectId(81),
+            },
+            Target::MatteWindow {
+                effect: EffectId(82),
+                window: 0,
+            },
+        ] {
+            assert!(
+                shared::targets(&doc, &doc.motion_tracks["Runner"], ClipId(1)).contains(&target)
+            );
+            let ops = shared::attach(&doc, "Runner", ClipId(1), target, false).unwrap();
+            apply_batch(&mut doc, &ops).unwrap();
+        }
+        let without_grade =
+            crate::server::tracking::tracking_isolation(&doc, ClipId(1), Some(EffectId(82)));
+        without_grade.validate().unwrap();
+        let isolated = tracking_document(&doc, ClipId(1));
+        assert!(
+            isolated.tracks[0].clips[0]
+                .effects
+                .iter()
+                .all(|e| !e.enabled)
+        );
+        let path = &doc.motion_tracks["Runner"];
+        assert!(shared::source_current(&doc, path));
+        assert!(
+            path.followers
+                .iter()
+                .all(|link| shared::follower_current(&doc, link))
+        );
+        let correction = Correction {
+            frame: TimeCode(17),
+            center: [6250, 5000],
+        };
+        let progress = TrackingProgress::default();
+        let edit = shared::correct(&doc, &media, "Runner", &[correction], &progress).unwrap();
+        apply_batch(&mut doc, &edit.operations).unwrap();
+        assert_eq!(progress.completed(), 6);
+        for effect in &doc.tracks[0].clips[0].effects {
+            assert!(effect.enabled);
+            assert_eq!(effect.keyframes.len(), 2);
+            let x = effect
+                .keyframes
+                .iter()
+                .find(|(name, _)| name.contains("center_x"))
+                .unwrap()
+                .1;
+            assert_eq!(
+                x.value_at(TimeCode(18)),
+                Some(if effect.name == "mask" { 65 } else { 6516 })
+            );
+        }
+        doc.tracks[0].clips[0].enabled = false;
+        let followers = &doc.motion_tracks["Runner"].followers;
+        assert!(shared::follower_current(&doc, &followers[0]));
+        assert!(
+            followers[1..]
+                .iter()
+                .all(|link| !shared::follower_current(&doc, link))
+        );
+    }
+
+    #[test]
+    fn window_slot_reuse_cannot_transfer_a_link_to_a_detached_window() {
+        use crate::tracked_graphics::shared::{self, Target};
+        use kinewright_core::{EffectId, Operation, effect_descriptor};
+        let (doc, media, args) = scene();
+        let mut doc = saved(doc, &media, &args);
+        let effect = EffectId(82);
+        let clip = ClipId(1);
+        let mut grade = crate::motion::new_motion_effect(
+            effect_descriptor("primary_correction").unwrap(),
+            effect,
+        );
+        grade
+            .parameters
+            .insert("matte_enabled".into(), ParamValue::Integer(1));
+        grade
+            .parameters
+            .insert("matte_window_count".into(), ParamValue::Integer(2));
+        doc.tracks[0].clips[0].effects.push(grade);
+        for window in 0..2 {
+            let ops = shared::attach(
+                &doc,
+                "Runner",
+                clip,
+                Target::MatteWindow { effect, window },
+                false,
+            )
+            .unwrap();
+            apply_batch(&mut doc, &ops).unwrap();
+        }
+        let unlink = |doc: &Document| {
+            shared::detach(
+                doc,
+                "Runner",
+                doc.motion_tracks["Runner"].followers.last().unwrap(),
+            )
+            .unwrap()
+        };
+        let detach = unlink(&doc);
+        apply_batch(&mut doc, &detach).unwrap();
+        let count = |n| Operation::SetEffectParam {
+            clip,
+            effect,
+            name: "matte_window_count".into(),
+            value: ParamValue::Integer(n),
+        };
+        let before = doc.clone();
+        let hide = Operation::SetEffectKeyframes {
+            clip,
+            effect,
+            name: "matte_window_count".into(),
+            curve: kinewright_core::AutomationCurve {
+                keyframes: vec![kinewright_core::Keyframe {
+                    at: TimeCode::ZERO,
+                    value: 0,
+                    interpolation: kinewright_core::KeyframeInterpolation::Hold,
+                    tangent_in: 0,
+                    tangent_out: 0,
+                }],
+                motion: None,
+            },
+        };
+        hide.apply(&mut doc).unwrap();
+        assert_eq!(doc.motion_tracks, before.motion_tracks);
+        assert!(!shared::follower_current(
+            &doc,
+            &doc.motion_tracks["Runner"].followers[1]
+        ));
+        Operation::ClearEffectKeyframes {
+            clip,
+            effect,
+            name: "matte_window_count".into(),
+        }
+        .apply(&mut doc)
+        .unwrap();
+        assert_eq!(doc, before);
+        let error = apply_batch(&mut doc, &[count(1), count(2)]).unwrap_err();
+        assert!(error.to_string().contains("Detach"), "{error}");
+        assert_eq!(doc, before);
+        let detach = unlink(&doc);
+        apply_batch(&mut doc, &detach).unwrap();
+        apply_batch(&mut doc, &[count(1), count(2)]).unwrap();
+        assert_eq!(doc.tracks, before.tracks);
+    }
+
+    #[test]
+    fn two_frame_follower_interpolates_both_endpoints_from_the_original_samples() {
+        use crate::tracked_graphics::shared::{self, Target};
+        let (mut doc, media, mut args) = scene();
+        second_title(&mut doc, 11, 2);
+        args.step_frames = 8;
+        let mut doc = saved(doc, &media, &args);
+        let path = doc.motion_tracks.get_mut("Runner").unwrap();
+        path.samples[1].center[0] = path.samples[0].center[0] + 2;
+        path.samples[1].held = false;
+        let attach = shared::attach(
+            &doc,
+            "Runner",
+            ClipId(3),
+            Target::Graphic {
+                motion: args.motion,
+            },
+            false,
+        )
+        .unwrap();
+        apply_batch(&mut doc, &attach).unwrap();
+        let x = &doc.tracks[2].clips[0].effects[0].keyframes["x_basis_points"];
+        assert_eq!(x.value_at(TimeCode(0)), Some(0));
+        assert_eq!(x.value_at(TimeCode(1)), Some(1));
+    }
+
+    #[test]
+    fn overlapping_follower_uses_interpolated_start_and_holds_through_loss() {
+        use crate::tracked_graphics::shared::{self, Target};
+        let (mut doc, media, args) = scene();
+        second_title(&mut doc, 11, 5);
+        let mut doc = saved(doc, &media, &args);
+        let attach = shared::attach(
+            &doc,
+            "Runner",
+            ClipId(3),
+            Target::Graphic {
+                motion: args.motion,
+            },
+            false,
+        )
+        .unwrap();
+        apply_batch(&mut doc, &attach).unwrap();
+        let x = &doc.tracks[2].clips[0].effects[0].keyframes["x_basis_points"];
+        assert_eq!(
+            x.keyframes
+                .iter()
+                .map(|k| (k.at.0, k.value))
+                .collect::<Vec<_>>(),
+            [(0, 0), (1, 125), (3, 125), (4, 125)]
+        );
+        assert_eq!(
+            x.keyframes[2].interpolation,
+            kinewright_core::KeyframeInterpolation::Hold
+        );
+    }
+
+    #[test]
+    fn partial_followers_start_at_neutral_pose_and_use_only_the_requested_channels() {
+        use crate::tracked_graphics::shared::{self, Target};
+        let (mut doc, media, args) = turning_scene(4.0, 0.04);
+        second_title(&mut doc, 12, 7);
+        let doc = saved(doc, &media, &args);
+        for motion in [
+            TrackMotion::Position,
+            TrackMotion::PositionRotation,
+            TrackMotion::PositionScale,
+            TrackMotion::PositionScaleRotation,
+        ] {
+            let mut doc = doc.clone();
+            let attach =
+                shared::attach(&doc, "Runner", ClipId(3), Target::Graphic { motion }, false)
+                    .unwrap();
+            apply_batch(&mut doc, &attach).unwrap();
+            let curves = &doc.tracks[2].clips[0].effects[0].keyframes;
+            assert_eq!(
+                curves.len(),
+                2 + usize::from(motion.rotation()) + usize::from(motion.scale())
+            );
+            if motion.rotation() {
+                let curve = &curves["rotation_centidegrees"];
+                assert_eq!(curve.value_at(TimeCode(0)), Some(0));
+                assert!(curve.value_at(TimeCode(6)).unwrap().abs_diff(2400) < 160);
+            }
+            if motion.scale() {
+                let curve = &curves["scale_fine_hundredths"];
+                assert_eq!(curve.value_at(TimeCode(0)), Some(10_000));
+                assert!(curve.value_at(TimeCode(6)).unwrap().abs_diff(12_222) < 350);
+            }
+        }
+    }
 }

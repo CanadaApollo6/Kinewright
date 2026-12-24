@@ -172,7 +172,8 @@ pub(super) fn reservation(
     let copied = copied.saturating_add(fan_live);
     let copied_encoded = copied_encoded.saturating_add(fan_encoded);
     let growth = match operation {
-        O::SetEffectParam { .. }
+        O::SetMotionTrack { .. }
+        | O::SetEffectParam { .. }
         | O::SetEffectKeyframes { .. }
         | O::SetClipEnabledCurve { .. }
         | O::SetClipGainEnvelope { .. }

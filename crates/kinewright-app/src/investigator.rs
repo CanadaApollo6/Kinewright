@@ -31,8 +31,8 @@ use kinewright_agent::{
     INVESTIGATOR_CAPABILITY_DENYLIST, INVESTIGATOR_CONFIRMATION_REFUSAL, INVESTIGATOR_TOOL_NAMES,
     INVESTIGATOR_WORKER_THREADS, IncidentLogHandle, InvestigatorSessionContext, McpServer,
     ScriptedDriver, SessionCost, SessionCounters, SessionFlow, SessionLimits, SessionObserver,
-    SessionStop, SharedCounters, StopReason, TimelineBranch, apply_to_live, harness_driver,
-    mirror_agent_cost, operation_tool_name,
+    SessionStop, SharedCounters, StopReason, TimelineBranch, apply_rebased_to_live, apply_to_live,
+    harness_driver, mirror_agent_cost, operation_tool_name,
 };
 use kinewright_core::{
     AgentDriver, AgentEvent, AuthenticationStatus, Command, Event, INVESTIGATOR_ALLOWLIST,
@@ -1990,7 +1990,7 @@ impl KinewrightApp {
         project_index: usize,
         id: IncidentId,
     ) -> bool {
-        let (operations, subject) = {
+        let (operations, subject, base) = {
             let log = self.projects[project_index]
                 .incidents
                 .read()
@@ -2010,14 +2010,23 @@ impl KinewrightApp {
             if proposal.stale {
                 return false;
             }
-            (proposal.operations.clone(), incident.subject)
+            (
+                proposal.operations.clone(),
+                incident.subject,
+                proposal.base_revision,
+            )
         };
         // First attempt at the tracked live revision; one retry at the
         // freshly re-read live revision; then terminal (§4.4 rule 18).
         let mut expected = self.projects[project_index].revision;
         let mut first = true;
         let outcome = loop {
-            let attempt = apply_to_live(
+            let apply = if expected == base {
+                apply_to_live
+            } else {
+                apply_rebased_to_live
+            };
+            let attempt = apply(
                 &self.projects[project_index].core,
                 expected,
                 operations.clone(),

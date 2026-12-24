@@ -2857,9 +2857,12 @@ impl KinewrightApp {
             motion_dialog::Action::Saved(name) => {
                 self.status = format!("Saved motion preset “{name}”.");
             }
-            motion_dialog::Action::Apply => {
+            motion_dialog::Action::Apply | motion_dialog::Action::Detach => {
                 if let Some((planned_revision, operations)) = dialog.take_apply(revision) {
                     self.submit_motion(project, dialog.clip, planned_revision, operations);
+                }
+                if matches!(action, motion_dialog::Action::Detach) {
+                    self.motion_plan_dialog = Some(dialog);
                 }
             }
         }
@@ -2872,6 +2875,12 @@ impl KinewrightApp {
         revision: TimelineRevision,
         operations: Vec<Operation>,
     ) {
+        let status = match operations.last().map(Operation::edit) {
+            Some(Operation::SetMotionTrack { name, .. }) => {
+                format!("Updating motion track ‘{name}’…")
+            }
+            _ => format!("Applying motion to clip {clip}…"),
+        };
         let command = motion_plan_apply_command(revision, operations);
         if let Err(error) = self.projects[project].send_manual_command(command) {
             self.note_manual_send_error(
@@ -2880,7 +2889,7 @@ impl KinewrightApp {
                 "Core actor stopped while applying motion",
             );
         } else {
-            self.status = format!("Applying motion to clip {clip}…");
+            self.status = status;
         }
     }
 
@@ -4004,8 +4013,12 @@ impl KinewrightApp {
                         } else {
                             match journal_command {
                                 Some(JournalCommand::DoBatch(operations)) => {
-                                    self.status =
-                                        format!("Applied {} linked edits", operations.len());
+                                    self.status = match operations.last().map(Operation::edit) {
+                                        Some(track @ Operation::SetMotionTrack { .. }) => {
+                                            operation_status(track)
+                                        }
+                                        _ => format!("Applied {} linked edits", operations.len()),
+                                    };
                                 }
                                 Some(JournalCommand::DoBatchCoalesced { operations, .. }) => {
                                     self.status = format!(
@@ -5012,6 +5025,11 @@ pub(crate) fn operation_variant_name(operation: &Operation) -> String {
 #[allow(clippy::too_many_lines)]
 pub(crate) fn operation_status(operation: &Operation) -> String {
     match operation {
+        Operation::SetMotionTrack {
+            name,
+            track: Some(_),
+        } => format!("Updated motion track ‘{name}’"),
+        Operation::SetMotionTrack { name, track: None } => format!("Removed motion track ‘{name}’"),
         Operation::AddComposite { name, .. } => format!("Added composite shot {name}"),
         Operation::RenameComposite { name, .. } => format!("Renamed composite shot to {name}"),
         Operation::RemoveComposite { composite } => format!("Removed composite shot {composite}"),

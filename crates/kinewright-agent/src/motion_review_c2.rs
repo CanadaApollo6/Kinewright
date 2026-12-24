@@ -12,6 +12,7 @@ fn doc(duration: i64, effects: Vec<Effect>) -> Document {
     Document {
         investigator: None,
         imported_from: Vec::new(),
+        motion_tracks: std::collections::BTreeMap::new(),
         composites: Vec::new(),
         opened: None,
         catalog: MediaCatalog::default(),

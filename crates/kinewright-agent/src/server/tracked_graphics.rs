@@ -10,7 +10,7 @@ use kinewright_core::{
 };
 use kinewright_media::{review_layer_can_reshape_below, review_layer_reshapes_below_at};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::{
     CallToolResult, KinewrightMcp, McpError, error_text, revision_conflict_text,
@@ -22,6 +22,7 @@ use super::{
 };
 use crate::motion::{motion_clip, new_motion_effect, resolve_motion_target};
 
+pub mod shared;
 mod similarity;
 
 const X: &str = "x_basis_points";
@@ -31,43 +32,14 @@ const ROTATION: &str = "rotation_centidegrees";
 const PROXY_WIDTH: u32 = 384;
 const MIN_CONTRAST: u16 = 4;
 
-/// Centre on the same feature at an absolute project frame after the first. Only after a held sample can the centre snap to a match within 1% of the frame for position alone or six preview pixels for scale or rotation.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Correction {
-    pub frame: TimeCode,
-    pub center: [u16; 2],
-}
+pub use kinewright_core::{MotionCorrection as Correction, MotionSample as Sample, TrackMotion};
 
-/// Choose the editable transform channels to drive from the subject.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum TrackMotion {
-    #[default]
-    Position,
-    PositionScale,
-    PositionRotation,
-    PositionScaleRotation,
-}
-
-impl TrackMotion {
-    #[must_use]
-    pub fn scale(self) -> bool {
-        matches!(self, Self::PositionScale | Self::PositionScaleRotation)
-    }
-
-    #[must_use]
-    pub fn rotation(self) -> bool {
-        matches!(self, Self::PositionRotation | Self::PositionScaleRotation)
-    }
-
-    fn channels(self) -> &'static [&'static str] {
-        match self {
-            Self::Position => &[X, Y],
-            Self::PositionScale => &[X, Y, SCALE],
-            Self::PositionRotation => &[X, Y, ROTATION],
-            Self::PositionScaleRotation => &[X, Y, SCALE, ROTATION],
-        }
+fn channels(motion: TrackMotion) -> &'static [&'static str] {
+    match motion {
+        TrackMotion::Position => &[X, Y],
+        TrackMotion::PositionScale => &[X, Y, SCALE],
+        TrackMotion::PositionRotation => &[X, Y, ROTATION],
+        TrackMotion::PositionScaleRotation => &[X, Y, SCALE, ROTATION],
     }
 }
 
@@ -97,21 +69,26 @@ pub struct TrackGraphicArgs {
     pub replace: bool,
 }
 
-/// Subject motion at a project frame. Held samples repeat all last trusted values.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Sample {
-    pub frame: TimeCode,
-    pub center: [u16; 2],
-    /// Uniform scale relative to the starting box. 10000 means unchanged.
-    pub scale_basis_points: u32,
-    /// Clockwise angle relative to the starting box, in hundredths of a degree.
-    pub rotation_centidegrees: i32,
-    /// RGB template similarity out of 10000, before the contrast check.
-    pub confidence: u16,
-    pub held: bool,
-    /// A correction set the centre but its unmatched scale and angle came from the last trusted sample.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub pose_carried: bool,
+struct TrackingInput<'a> {
+    source_clip: ClipId,
+    center: [u16; 2],
+    box_size: [u16; 2],
+    step_frames: u16,
+    corrections: &'a [Correction],
+    motion: TrackMotion,
+}
+
+impl<'a> From<&'a TrackGraphicArgs> for TrackingInput<'a> {
+    fn from(args: &'a TrackGraphicArgs) -> Self {
+        Self {
+            source_clip: args.source_clip,
+            center: args.center,
+            box_size: args.box_size,
+            step_frames: args.step_frames,
+            corrections: &args.corrections,
+            motion: args.motion,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,7 +209,8 @@ pub fn sources(document: &Document, graphic_clip: ClipId) -> Vec<ClipId> {
 
 fn check_framing(
     document: &Document,
-    args: &TrackGraphicArgs,
+    source: ClipId,
+    graphic: ClipId,
     first: TimeCode,
     last: TimeCode,
 ) -> Result<(), String> {
@@ -245,7 +223,7 @@ fn check_framing(
         let endpoint = track
             .clips
             .iter()
-            .any(|c| c.id == args.source_clip || c.id == args.graphic_clip);
+            .any(|c| c.id == source || c.id == graphic);
         if between {
             for clip in &track.clips {
                 if clip.timeline_start > last || !review_layer_can_reshape_below(clip) {
@@ -294,6 +272,32 @@ fn render(
     Ok(image)
 }
 
+pub(super) fn tracking_document(document: &Document, source_clip: ClipId) -> Document {
+    let mut isolated = tracking_isolation(document, source_clip, None);
+    let excluded: Vec<_> = shared::tracks(document)
+        .flat_map(|(_, path)| &path.followers)
+        .filter(|link| {
+            link.clip == source_clip
+                && !matches!(link.target, kinewright_core::MotionTarget::Graphic { .. })
+        })
+        .map(|link| link.effect)
+        .collect();
+    if let Some(clip) = isolated
+        .tracks
+        .iter_mut()
+        .flat_map(|t| &mut t.clips)
+        .find(|c| c.id == source_clip)
+    {
+        for effect in &mut clip.effects {
+            if excluded.contains(&effect.id) {
+                effect.enabled = false;
+                effect.enabled_curve = None;
+            }
+        }
+    }
+    isolated
+}
+
 /// Render the isolated source for picking a subject on an absolute project frame.
 ///
 /// # Errors
@@ -311,7 +315,7 @@ pub fn preview(
         ));
     }
     render(
-        &Arc::new(tracking_isolation(document, source_clip, None)),
+        &Arc::new(tracking_document(document, source_clip)),
         analysis,
         frame,
     )
@@ -339,7 +343,7 @@ pub fn sample_count(
         .saturating_add(1 + extra)
 }
 
-impl TrackGraphicArgs {
+impl TrackingInput<'_> {
     fn frames(&self, start: TimeCode, duration: TimeCode) -> Result<Vec<TimeCode>, String> {
         let valid_point =
             |point: [u16; 2]| point.into_iter().all(|coordinate| coordinate <= 10_000);
@@ -362,7 +366,7 @@ impl TrackGraphicArgs {
             return Err("Use at most 16 corrections.".into());
         }
         let mut previous = start;
-        for correction in &self.corrections {
+        for correction in self.corrections {
             if correction.frame <= previous
                 || correction.frame >= end
                 || !valid_point(correction.center)
@@ -372,7 +376,7 @@ impl TrackGraphicArgs {
             previous = correction.frame;
         }
         let last = TimeCode(end.0 - 1);
-        if sample_count(start, last, self.step_frames, &self.corrections) > MAX_TRACKING_SAMPLES {
+        if sample_count(start, last, self.step_frames, self.corrections) > MAX_TRACKING_SAMPLES {
             return Err(
                 "Increase the frame step or shorten the graphic to fit 120 samples including corrections.".into(),
             );
@@ -543,11 +547,11 @@ fn smooth_for_matching(mut image: RgbaImage) -> RgbaImage {
 fn track(
     document: &Document,
     analysis: &dyn Analysis,
-    args: &TrackGraphicArgs,
+    args: &TrackingInput<'_>,
     frames: &[TimeCode],
     progress: &TrackingProgress,
 ) -> Result<Vec<Sample>, String> {
-    let isolated = Arc::new(tracking_isolation(document, args.source_clip, None));
+    let isolated = Arc::new(tracking_document(document, args.source_clip));
     let image_at = |frame| {
         progress.check_cancelled()?;
         render(&isolated, analysis, frame).map(smooth_for_matching)
@@ -558,7 +562,7 @@ fn track(
         return similarity::track(&initial, args, frames, progress, image_at);
     }
     let mut template = Template::new(initial, first, args.center, args.box_size, None)?;
-    for correction in &args.corrections {
+    for correction in args.corrections {
         Template::box_center(
             &template.image,
             correction.frame,
@@ -626,22 +630,19 @@ fn track(
     Ok(samples)
 }
 
-impl Sample {
-    fn key(&self, value: i64) -> Keyframe {
-        Keyframe {
-            at: self.frame,
-            value,
-            interpolation: if self.held {
-                KeyframeInterpolation::Hold
-            } else {
-                KeyframeInterpolation::Linear
-            },
-            tangent_in: 0,
-            tangent_out: 0,
-        }
+fn sample_key(sample: &Sample, value: i64) -> Keyframe {
+    Keyframe {
+        at: sample.frame,
+        value,
+        interpolation: if sample.held {
+            KeyframeInterpolation::Hold
+        } else {
+            KeyframeInterpolation::Linear
+        },
+        tangent_in: 0,
+        tangent_out: 0,
     }
 }
-
 impl GraphicPlan {
     fn at(&self, frame: TimeCode, value: impl Fn(&Sample) -> i64) -> Option<i64> {
         let index = self.samples.partition_point(|sample| sample.frame < frame);
@@ -650,7 +651,10 @@ impl GraphicPlan {
             return Some(value(next));
         }
         let previous = self.samples.get(index.checked_sub(1)?)?;
-        let pair = [previous.key(value(previous)), next.key(value(next))];
+        let pair = [
+            sample_key(previous, value(previous)),
+            sample_key(next, value(next)),
+        ];
         kinewright_core::value_at_keys(&pair, frame.0)
     }
 
@@ -712,25 +716,26 @@ struct Placement {
 }
 
 impl Placement {
-    fn new(graphic: &Clip, target: kinewright_core::EffectId, resolution: (u32, u32)) -> Self {
+    fn new(
+        graphic: &Clip,
+        target: kinewright_core::EffectId,
+        resolution: (u32, u32),
+        start: TimeCode,
+    ) -> Self {
         let mut placement = Self {
             fine: [0; 2],
             scale: 10_000,
             angle: 0,
-            pivot: anchor_at(graphic, TimeCode::ZERO),
+            pivot: anchor_at(graphic, start),
             resolution,
         };
         let mut offset = [0; 2];
         for effect in graphic
             .effects
             .iter()
-            .filter(|e| e.name == "transform" && e.is_enabled_at(TimeCode::ZERO))
+            .filter(|e| e.name == "transform" && e.is_enabled_at(start))
         {
-            let read = |name, neutral| {
-                effect
-                    .integer_parameter_at(name, TimeCode::ZERO)
-                    .unwrap_or(neutral)
-            };
+            let read = |name, neutral| effect.integer_parameter_at(name, start).unwrap_or(neutral);
             let fine = [read(X, 0), read(Y, 0)];
             offset[0] += fine[0] + read("x_percent", 0) * 100;
             offset[1] += fine[1] + read("y_percent", 0) * 100;
@@ -777,7 +782,7 @@ impl Placement {
     ) -> Result<Vec<(&'static str, AutomationCurve)>, String> {
         let descriptor = effect_descriptor("transform").ok_or("Missing transform descriptor.")?;
         let samples = &plan.samples;
-        let selected = motion.channels();
+        let selected = channels(motion);
         let mut curves: Vec<_> = selected
             .iter()
             .map(|&name| {
@@ -825,7 +830,7 @@ impl Placement {
                 }
                 let key = Keyframe {
                     at: TimeCode(sample.frame.0 - samples[0].frame.0),
-                    ..sample.key(value)
+                    ..sample_key(sample, value)
                 };
                 if !arc.is_empty() && matches!(*name, X | Y) {
                     let axis = usize::from(*name == Y);
@@ -852,6 +857,68 @@ impl Placement {
     }
 }
 
+fn graphic_target(
+    document: &Document,
+    graphic: &Clip,
+    motion: TrackMotion,
+    replace: bool,
+    range: std::ops::Range<i64>,
+) -> Result<crate::motion::MotionTarget, String> {
+    let target = resolve_motion_target(document, graphic, "transform", channels(motion), replace)
+        .map_err(|error| error.to_string())?;
+    let existing = graphic
+        .effects
+        .iter()
+        .find(|effect| effect.id == target.effect_id);
+    if existing.is_some_and(|effect| effect.enabled_curve.is_some()) {
+        return Err("Choose a graphic with a continuously enabled transform.".into());
+    }
+    if motion != TrackMotion::Position {
+        let first = anchor_at(graphic, TimeCode(range.start));
+        if range
+            .into_iter()
+            .skip(1)
+            .any(|frame| anchor_at(graphic, TimeCode(frame)) != first)
+        {
+            return Err("Scale and rotation tracking need a fixed transform anchor. Make the anchor constant or track position alone.".into());
+        }
+    }
+    Ok(target)
+}
+
+fn graphic_keys(
+    document: &Document,
+    graphic: &Clip,
+    target: &crate::motion::MotionTarget,
+    motion: TrackMotion,
+    plan: &GraphicPlan,
+) -> Result<Vec<Operation>, String> {
+    let mut operations = Vec::new();
+    if target.created {
+        operations.push(Operation::AddEffect {
+            clip: graphic.id,
+            effect: new_motion_effect(
+                effect_descriptor("transform").ok_or("Missing transform descriptor.")?,
+                target.effect_id,
+            ),
+        });
+    }
+    let start = TimeCode(plan.samples[0].frame.0 - graphic.timeline_start.0);
+    let placement = Placement::new(graphic, target.effect_id, document.resolution, start);
+    for (name, mut curve) in placement.curves(plan, motion)? {
+        for key in &mut curve.keyframes {
+            key.at.0 += start.0;
+        }
+        operations.push(Operation::SetEffectKeyframes {
+            clip: graphic.id,
+            effect: target.effect_id,
+            name: name.into(),
+            curve,
+        });
+    }
+    Ok(operations)
+}
+
 /// Prepare editable motion around the subject relative to the first-frame placement.
 /// Submit the operations together at the requested revision.
 ///
@@ -876,58 +943,23 @@ pub fn plan(
     let duration = document
         .clip_duration(graphic)
         .map_err(|error| error.to_string())?;
-    let frames = args.frames(graphic.timeline_start, duration)?;
+    let input = TrackingInput::from(args);
+    let frames = input.frames(graphic.timeline_start, duration)?;
     check_framing(
         document,
-        args,
+        args.source_clip,
+        graphic.id,
         graphic.timeline_start,
         frames[frames.len() - 1],
     )?;
-    let target = resolve_motion_target(
-        document,
-        graphic,
-        "transform",
-        args.motion.channels(),
-        args.replace,
-    )
-    .map_err(|error| error.to_string())?;
-    let existing = graphic
-        .effects
-        .iter()
-        .find(|effect| effect.id == target.effect_id);
-    if existing.is_some_and(|effect| effect.enabled_curve.is_some()) {
-        return Err("Choose a graphic with a continuously enabled transform.".into());
-    }
-    if args.motion != TrackMotion::Position {
-        let first = anchor_at(graphic, TimeCode::ZERO);
-        if (1..duration.0).any(|frame| anchor_at(graphic, TimeCode(frame)) != first) {
-            return Err("Scale and rotation tracking need a fixed transform anchor. Make the anchor constant or track position alone.".into());
-        }
-    }
-    let samples = track(document, analysis, args, &frames, progress)?;
+    let target = graphic_target(document, graphic, args.motion, args.replace, 0..duration.0)?;
+    let samples = track(document, analysis, &input, &frames, progress)?;
     progress.check_cancelled()?;
     let mut result = GraphicPlan {
         samples,
         operations: Vec::new(),
     };
-    if target.created {
-        result.operations.push(Operation::AddEffect {
-            clip: graphic.id,
-            effect: new_motion_effect(
-                effect_descriptor("transform").ok_or("Missing transform descriptor.")?,
-                target.effect_id,
-            ),
-        });
-    }
-    let placement = Placement::new(graphic, target.effect_id, document.resolution);
-    for (name, curve) in placement.curves(&result, args.motion)? {
-        result.operations.push(Operation::SetEffectKeyframes {
-            clip: graphic.id,
-            effect: target.effect_id,
-            name: name.into(),
-            curve,
-        });
-    }
+    result.operations = graphic_keys(document, graphic, &target, args.motion, &result)?;
     apply_batch(&mut document.clone(), &result.operations).map_err(|error| error.to_string())?;
     progress.check_cancelled()?;
     Ok(result)

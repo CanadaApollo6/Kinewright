@@ -2291,6 +2291,10 @@ impl KinewrightMcp {
                 let args: TrackMaskArgs = decode_args("track_mask_region", arguments)?;
                 self.track_mask_region(&args)
             }
+            "motion_track" => {
+                let args = decode_args("motion_track", arguments)?;
+                self.motion_track(&args)
+            }
             "track_graphic" => {
                 let args = decode_args("track_graphic", arguments)?;
                 self.track_graphic(&args)
@@ -2483,6 +2487,12 @@ impl KinewrightMcp {
                     .into_iter()
                     .map(|operation| operation.0)
                     .collect::<Vec<_>>();
+                if operations
+                    .iter()
+                    .any(|op| matches!(op.edit(), Operation::SetMotionTrack { .. }))
+                {
+                    return Ok(error_text("Manage saved tracks through motion_track."));
+                }
                 self.apply_edit_plan(args.expected_revision, &operations)
             }
             "import_media" => {
@@ -2505,6 +2515,9 @@ impl KinewrightMcp {
                 // Wrapping an operation in `in_composite` must not get past
                 // the refusals above.
                 match revisioned.operation.edit() {
+                    Operation::SetMotionTrack { .. } => {
+                        return Ok(error_text("Manage saved tracks through motion_track."));
+                    }
                     Operation::OverwriteMove { .. } => {
                         return Ok(error_text("OverwriteMove requires a timeline drop"));
                     }
@@ -2566,12 +2579,19 @@ impl KinewrightMcp {
                     0 => String::new(),
                     buses => format!(" and {buses} audio bus(es)"),
                 };
+                let paths = match contents.motion_tracks {
+                    0 => String::new(),
+                    count => format!(" and {count} saved motion track(s)"),
+                };
                 Some(format!(
-                    "The agent wants to remove composite shot {} and its {} clip(s){buses}. This edit can be undone.",
+                    "The agent wants to remove composite shot {} and its {} clip(s){buses}{paths}. This edit can be undone.",
                     crate::shots::label(document, *composite),
                     contents.clips
                 ))
             }
+            Operation::SetMotionTrack { name, track: None } => Some(format!(
+                "The agent wants to delete the saved motion track ‘{name}’. This edit can be undone."
+            )),
             Operation::DeleteClip { clip } | Operation::RippleDeleteClip { clip } => Some(format!(
                 "The agent wants to delete clip {clip}. This edit can be undone."
             )),
@@ -2847,8 +2867,8 @@ impl KinewrightMcp {
                 "an investigator session may not propose a destructive operation",
                 "operations",
                 operation_tool_name(destructive.edit()),
-                "an operation outside the eight destructive variants",
-                "Undo the destructive branch edit and propose a fix that does not remove a clip, track, bin, string-out, sync group, audio bus or composite shot.",
+                "a non-destructive operation",
+                "Undo the destructive branch edit. Keep clips, tracks, bins, string-outs, sync groups, audio buses, composite shots and saved motion tracks in the proposed fix.",
             ));
         }
 
@@ -6134,6 +6154,7 @@ fn percentage_to_basis_points(value: f64, field: &str) -> Result<u16, String> {
 /// What goes with a shot when it is removed. Tracks count when they hold a
 /// clip, as they do on the main timeline.
 struct ShotContents {
+    motion_tracks: usize,
     clips: usize,
     tracks: usize,
     buses: usize,
@@ -6142,6 +6163,11 @@ struct ShotContents {
 fn shot_contents(document: &Document, id: CompositeId) -> Option<ShotContents> {
     let shot = document.composite_timeline(id)?;
     let contents = ShotContents {
+        motion_tracks: document
+            .motion_tracks
+            .values()
+            .filter(|track| track.timeline == id)
+            .count(),
         clips: shot.tracks.iter().map(|track| track.clips.len()).sum(),
         tracks: shot
             .tracks
@@ -6150,7 +6176,7 @@ fn shot_contents(document: &Document, id: CompositeId) -> Option<ShotContents> {
             .count(),
         buses: shot.audio_mix.buses.len(),
     };
-    (contents.clips > 0 || contents.buses > 0).then_some(contents)
+    (contents.clips > 0 || contents.buses > 0 || contents.motion_tracks > 0).then_some(contents)
 }
 
 /// The plan-level twin of [`KinewrightMcp::confirmation_description`], widened
@@ -6195,7 +6221,7 @@ fn plan_confirmation_description(document: &Document, operations: &[Operation]) 
 
 /// One removable kind's count and its singular and plural nouns, for the kinds
 /// removed beside clips and tracks.
-type PlanRemovalExtras = [(usize, &'static str, &'static str); 5];
+type PlanRemovalExtras = [(usize, &'static str, &'static str); 6];
 
 /// What `operations` would remove from `document`, replayed operation by
 /// operation so each count is taken against the document as it stands at that
@@ -6215,6 +6241,7 @@ fn plan_removal_counts(
     let mut removed_sync_groups = 0_usize;
     let mut removed_buses = 0_usize;
     let mut removed_shots = 0_usize;
+    let mut removed_motion_tracks = 0_usize;
     for operation in operations {
         // An edit inside a shot is counted on that shot's own timeline.
         let shot = match operation {
@@ -6223,9 +6250,7 @@ fn plan_removal_counts(
         };
         let timeline = shot.as_ref().unwrap_or(&candidate);
         match operation.edit() {
-            Operation::DeleteClip { clip } | Operation::RippleDeleteClip { clip }
-                if timeline.clip(*clip).is_some() =>
-            {
+            Operation::DeleteClip { .. } | Operation::RippleDeleteClip { .. } => {
                 removed_clips = removed_clips.saturating_add(1);
             }
             Operation::RemoveTrack { track } => {
@@ -6238,63 +6263,33 @@ fn plan_removal_counts(
                     removed_clips = removed_clips.saturating_add(existing.clips.len());
                 }
             }
-            Operation::RemoveBin { bin }
-                if candidate.catalog.bins.iter().any(|entry| entry.id == *bin) =>
-            {
+            Operation::RemoveBin { .. } => {
                 removed_bins = removed_bins.saturating_add(1);
             }
-            Operation::RemoveStringOut { string_out }
-                if candidate
-                    .catalog
-                    .string_outs
-                    .iter()
-                    .any(|entry| entry.id == *string_out) =>
-            {
+            Operation::RemoveStringOut { .. } => {
                 removed_string_outs = removed_string_outs.saturating_add(1);
             }
-            Operation::RemoveSyncGroup { sync_group }
-                if candidate
-                    .catalog
-                    .sync_groups
-                    .iter()
-                    .any(|entry| entry.id == *sync_group) =>
-            {
+            Operation::RemoveSyncGroup { .. } => {
                 removed_sync_groups = removed_sync_groups.saturating_add(1);
             }
-            Operation::RemoveAudioBus { bus }
-                if timeline
-                    .audio_mix
-                    .buses
-                    .iter()
-                    .any(|entry| entry.id == *bus) =>
-            {
+            Operation::RemoveAudioBus { .. } => {
                 removed_buses = removed_buses.saturating_add(1);
+            }
+            Operation::SetMotionTrack { track: None, .. } => {
+                removed_motion_tracks = removed_motion_tracks.saturating_add(1);
             }
             Operation::RemoveComposite { composite } => {
                 if let Some(contents) = shot_contents(&candidate, *composite) {
+                    removed_motion_tracks =
+                        removed_motion_tracks.saturating_add(contents.motion_tracks);
                     removed_shots = removed_shots.saturating_add(1);
                     removed_clips = removed_clips.saturating_add(contents.clips);
                     removed_tracks = removed_tracks.saturating_add(contents.tracks);
                     removed_buses = removed_buses.saturating_add(contents.buses);
                 }
             }
-            // The same guard the per-operation gate carries (IN2 §6 rule 3).
-            // Every arm above is guarded on the subject still existing, so a
-            // destructive operation whose subject is already gone falls
-            // through legitimately and is not counted; what this asserts is
-            // that no destructive **variant** is unknown to this match.
             other => debug_assert!(
-                !crate::runtime::is_destructive_operation(other)
-                    || matches!(
-                        other,
-                        Operation::DeleteClip { .. }
-                            | Operation::RippleDeleteClip { .. }
-                            | Operation::RemoveTrack { .. }
-                            | Operation::RemoveBin { .. }
-                            | Operation::RemoveStringOut { .. }
-                            | Operation::RemoveSyncGroup { .. }
-                            | Operation::RemoveAudioBus { .. }
-                    ),
+                !crate::runtime::is_destructive_operation(other),
                 "{other:?} is destructive but this plan gate does not count it (IN2 §6 rule 3)"
             ),
         }
@@ -6311,6 +6306,11 @@ fn plan_removal_counts(
             (removed_sync_groups, "sync group", "sync groups"),
             (removed_buses, "audio bus", "audio buses"),
             (removed_shots, "composite shot", "composite shots"),
+            (
+                removed_motion_tracks,
+                "saved motion track",
+                "saved motion tracks",
+            ),
         ],
     ))
 }
@@ -7025,6 +7025,7 @@ mod tests {
         let document = Document {
             investigator: None,
             imported_from: Vec::new(),
+            motion_tracks: std::collections::BTreeMap::new(),
             composites: Vec::new(),
             opened: None,
             catalog: kinewright_core::MediaCatalog::default(),
@@ -11581,6 +11582,7 @@ mod tests {
         let document = Document {
             investigator: None,
             imported_from: Vec::new(),
+            motion_tracks: std::collections::BTreeMap::new(),
             composites: Vec::new(),
             opened: None,
             catalog: kinewright_core::MediaCatalog::default(),
@@ -12336,7 +12338,7 @@ mod tests {
         }
         // IN1 §6.6: get_incidents and resolve_incident join the registry;
         // IN2 §4.1 rule 2 adds propose_fix beside them.
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 93);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 94);
 
         for name in [
             "plan_primary_correction",
@@ -12350,6 +12352,7 @@ mod tests {
             "track_mask_region",
             "track_reframe_subject",
             "track_graphic",
+            "motion_track",
             "get_color_qc",
             "get_audio_qc",
             "get_audio_repair",
@@ -14340,6 +14343,7 @@ mod tests {
             "plan_speaker_multicam",
             "track_reframe_subject",
             "track_graphic",
+            "motion_track",
             "get_color_context",
             "render_color_proof",
             "get_delivery_profiles",
@@ -16167,7 +16171,12 @@ mod tests {
         for allowed in ["AddTrack", "DeleteClip", "ConvertLegacyLook"] {
             assert!(offers(allowed), "{allowed} must be available");
         }
-        for blocked in ["OverwriteMove", "AddLutAsset", "RelinkAsset"] {
+        for blocked in [
+            "OverwriteMove",
+            "AddLutAsset",
+            "RelinkAsset",
+            "SetMotionTrack",
+        ] {
             assert!(!offers(blocked), "{blocked} cannot be planned");
         }
     }
@@ -16329,7 +16338,7 @@ mod tests {
             }
         }
 
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 93);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 94);
         // IN1 §6.1 rule 3: nothing the dispatcher accepted before is now
         // refused, and no generated operation tool became invocable.
         let stranded = crate::schema::INSPECTOR_TOOL_NAMES
@@ -17517,15 +17526,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (2_138_709, 5_660),
+            (480_592, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 1_975_217,
+            registry_metrics.input_schema_bytes, 316_518,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 136_267,
+            registry_metrics.description_bytes, 136_690,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -21173,6 +21182,7 @@ mod tests {
         Document {
             investigator: None,
             imported_from: Vec::new(),
+            motion_tracks: std::collections::BTreeMap::new(),
             composites: Vec::new(),
             opened: None,
             catalog: kinewright_core::MediaCatalog::default(),
@@ -22472,6 +22482,7 @@ mod tests {
         Document {
             investigator: None,
             imported_from: Vec::new(),
+            motion_tracks: std::collections::BTreeMap::new(),
             composites: Vec::new(),
             opened: None,
             catalog: kinewright_core::MediaCatalog::default(),
@@ -23698,12 +23709,12 @@ mod tests {
     /// `set_solid_color`), registry-only the same way: counts `152 / 64 / 88`.
     /// MO2 Part B added `preview_solo`. IX1 adds two more inspectors for `155 / 64 / 91`.
     /// MO3 adds the seven composite shot operations and `get_composite_shot`,
-    /// registry-only. Range review and `track_graphic` bring it to `166 / 71 / 93`.
+    /// registry-only.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 166);
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 93);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 167);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 94);
         assert_eq!(operation_tools().unwrap().len(), 71);
         let generated = operation_tools().unwrap();
         for name in [
@@ -24554,15 +24565,17 @@ fn task_role_tools_uncached(names: &[&'static str]) -> Result<Vec<Tool>, String>
         .collect()
 }
 
-fn task_prepare_edit_plan_tool() -> Tool {
+pub(crate) fn task_prepare_edit_plan_tool() -> Tool {
     let mut tool = compact_prepare_edit_plan_tool();
     let mut schema = serde_json::to_value(&tool.input_schema).unwrap();
     let operations = operation_tools().expect("compiled operation schemas");
     let mut variants = Vec::new();
     for definition in operations {
         let input = serde_json::to_value(&definition.tool.input_schema).unwrap();
-        if schema.get("$defs").is_none() {
-            schema["$defs"] = input["$defs"].clone();
+        if let Some(definitions) = input["$defs"].as_object() {
+            for (name, definition) in definitions {
+                schema["$defs"][name] = definition.clone();
+            }
         }
         let mut variant = input["allOf"][0].clone();
         variant["properties"]["op"] = serde_json::json!({"const":definition.tool.name});

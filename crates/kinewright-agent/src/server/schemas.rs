@@ -1374,9 +1374,8 @@ pub(super) struct EditPlanArgs {
 /// operations the raw plan path can accept, including inside a shot.
 fn edit_plan_schema() -> std::sync::Arc<rmcp::model::JsonObject> {
     let mut schema = schema_object::<EditPlanArgs>();
-    let definitions = std::sync::Arc::make_mut(&mut schema)
-        .get_mut("$defs")
-        .expect("edit plan schema definitions");
+    let root = std::sync::Arc::make_mut(&mut schema);
+    let mut definitions = root.remove("$defs").expect("edit plan schema definitions");
     let variants = definitions["Operation"]["oneOf"]
         .as_array_mut()
         .expect("Operation variants");
@@ -1387,6 +1386,9 @@ fn edit_plan_schema() -> std::sync::Arc<rmcp::model::JsonObject> {
             .keys()
             .all(|name| crate::schema::allowed_in_plan(name))
     });
+    let used =
+        crate::schema::used_definitions(&serde_json::Value::Object(root.clone()), &definitions);
+    root.insert("$defs".into(), used);
     schema
 }
 
@@ -2183,6 +2185,12 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
             "track_reframe_subject",
             "Follow an explicitly seeded subject region through a clip using deterministic sequential template matching, then build an offline-lookahead camera path that contains every tracked box within explicit face-safe focus and maximum-step bounds. Returns an explicit error when full containment is infeasible plus confidence observations and a revision-gated plan; this is not a learned person detector and never silently mutates the timeline.",
             schema_object::<TrackReframeArgs>(),
+        )
+        .with_annotations(read_only()),
+        Tool::new(
+            "motion_track",
+            "List or inspect named subject tracks. Save a track_graphic pass with its first follower. Attach a graphic using recorded channels or centre an existing mask or active zero-based matte window without decoding. Correct replaces the correction list and retracks all followers together. Detach keeps keys. Remove only unused tracks. Edits return prepared_edit_plan. Review held_frames and carried_pose_frames before committing.",
+            schema_object::<super::tracked_graphics::shared::tools::Request>(),
         )
         .with_annotations(read_only()),
         Tool::new(

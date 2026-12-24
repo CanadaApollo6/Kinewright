@@ -140,6 +140,7 @@ fn document_with_one_clip() -> Document {
     let mut doc = Document {
         investigator: None,
         imported_from: Vec::new(),
+        motion_tracks: std::collections::BTreeMap::new(),
         composites: Vec::new(),
         opened: None,
         catalog: MediaCatalog::default(),
@@ -1255,6 +1256,7 @@ fn gap_corpus() -> Document {
     Document {
         investigator: None,
         imported_from: Vec::new(),
+        motion_tracks: std::collections::BTreeMap::new(),
         composites: Vec::new(),
         opened: None,
         catalog: MediaCatalog::default(),
@@ -1717,6 +1719,7 @@ fn au5_a_fill_built_from_the_inverse_has_the_gaps_exact_duration() {
     let mut doc = Document {
         investigator: None,
         imported_from: Vec::new(),
+        motion_tracks: std::collections::BTreeMap::new(),
         composites: Vec::new(),
         opened: None,
         catalog: MediaCatalog::default(),

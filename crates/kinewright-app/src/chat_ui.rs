@@ -2054,13 +2054,25 @@ impl KinewrightApp {
                         .color(color::TEXT_MUTED),
                     );
                 });
-                if comparison.base_revision != live_revision {
+                let full_merge = comparison.requires_full_merge();
+                let on_base = comparison.base_revision == live_revision;
+                if full_merge {
+                    let message = if on_base {
+                        "Use Merge all to keep motion tracks and their keys together."
+                    } else {
+                        "Live edits have changed. Recreate the motion track edits on the latest revision."
+                    };
+                    ui.colored_label(color::STATUS_WARNING, message);
+                } else if !on_base {
                     ui.colored_label(
                         color::STATUS_WARNING,
                         format!(
                             "Live moved to r{live_revision}. Merge-all will remain blocked by revision safety; select compatible edits to cherry-pick."
                         ),
                     );
+                }
+                if !on_base && !full_merge && !self.projects[project_index].document.motion_tracks.is_empty() {
+                    ui.weak("Cherry-picks that remove a live saved track or one of its links will be refused.");
                 }
                 ui.label(
                     egui::RichText::new(format!(
@@ -2097,7 +2109,7 @@ impl KinewrightApp {
                                     .selected_operations
                                     .contains(&index);
                                 if ui
-                                    .checkbox(&mut selected, format!("{index}. {summary}"))
+                                    .add_enabled(!full_merge, egui::Checkbox::new(&mut selected, format!("{index}. {summary}")))
                                     .changed()
                                 {
                                     if selected {
@@ -2131,7 +2143,7 @@ impl KinewrightApp {
                     }
                     if ui
                         .add_enabled(
-                            !running && !comparison.operations.is_empty(),
+                            !running && !comparison.operations.is_empty() && (!full_merge || on_base),
                             egui::Button::new("Merge all"),
                         )
                         .clicked()
@@ -2143,7 +2155,7 @@ impl KinewrightApp {
                         .len();
                     if ui
                         .add_enabled(
-                            !running && selected_count > 0,
+                            !running && !full_merge && selected_count > 0,
                             egui::Button::new(format!("Cherry-pick {selected_count}")),
                         )
                         .clicked()

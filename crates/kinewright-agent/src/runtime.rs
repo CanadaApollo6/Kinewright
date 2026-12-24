@@ -187,6 +187,7 @@ const CAPABILITY_KIND_OVERRIDES: &[(&str, CapabilityKind)] = &[
     // CC4 §8: `list_look_assets` is read-only LUT-asset evidence.
     ("list_look_assets", CapabilityKind::Inspector),
     ("inspect_grade_matte", CapabilityKind::Inspector),
+    ("motion_track", CapabilityKind::Inspector),
     ("inspect_interchange", CapabilityKind::Inspector),
     ("preview_solo", CapabilityKind::Inspector),
 ];
@@ -223,7 +224,7 @@ pub(crate) fn first_sentence(description: &str) -> String {
     description[..end].to_owned()
 }
 
-/// The **eight** destructive `Operation` variants, in one place.
+/// The destructive `Operation` variants, in one place.
 ///
 /// Three readers, one list (IN2 §6 rule 3): [`EditPlanPreview`]'s reporting
 /// filter, `propose_fix`'s check (ii) over a branch's applied operations, and
@@ -246,6 +247,7 @@ pub fn is_destructive_operation(operation: &Operation) -> bool {
             | Operation::RemoveSyncGroup { .. }
             | Operation::RemoveAudioBus { .. }
             | Operation::RemoveComposite { .. }
+            | Operation::SetMotionTrack { track: None, .. }
     )
 }
 
@@ -525,10 +527,17 @@ pub(crate) fn decode_plan_operations(
         .into_iter()
         .enumerate()
         .map(|(index, value)| {
-            decode_plan_operation_value(value).map_err(|error| PreparePlanError::InvalidOperation {
-                op_number: index + 1,
-                error,
-            })
+            decode_plan_operation_value(value)
+                .and_then(|operation| {
+                    if matches!(operation.edit(), Operation::SetMotionTrack { .. }) {
+                        return Err("Manage saved tracks through motion_track.".into());
+                    }
+                    Ok(operation)
+                })
+                .map_err(|error| PreparePlanError::InvalidOperation {
+                    op_number: index + 1,
+                    error,
+                })
         })
         .collect()
 }

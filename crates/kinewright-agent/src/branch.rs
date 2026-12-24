@@ -27,6 +27,17 @@ pub struct BranchComparison {
     pub operations: Arc<kinewright_project::operation_history::OwnerOperations>,
 }
 
+impl BranchComparison {
+    #[must_use]
+    pub fn requires_full_merge(&self) -> bool {
+        self.base_document.motion_tracks != self.document.motion_tracks
+            || self
+                .operations
+                .iter()
+                .any(|operation| matches!(operation.edit(), Operation::SetMotionTrack { .. }))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchApplyOutcome {
     NoChanges,
@@ -62,6 +73,10 @@ pub enum BranchError {
     #[error("cherry-pick operation index {0} occurs more than once")]
     DuplicateOperationIndex(usize),
     #[error(
+        "Saved motion tracks and their keys must stay together. Merge all on the original revision or redo the edits on the latest project."
+    )]
+    MotionTrackRequiresMerge,
+    #[error(
         "This edit exceeds the project's history capacity. Try a smaller edit or start a new project."
     )]
     HistoryCapacity,
@@ -77,9 +92,7 @@ impl BranchError {
     /// `InvalidBase(OpError)` **delegates** to [`OpError::incident_code`]: a
     /// rejected base document is a rejected operation, and telling the person
     /// *"start a new agent thread"* for a duplicate clip id would be false.
-    /// The other four are the branch's own refusal — a stopped branch actor, a
-    /// reply the branch did not expect, and the two cherry-pick index
-    /// refusals — and take `agent_branch_rejected`.
+    /// The branch's own refusals take `agent_branch_rejected`.
     #[must_use]
     pub const fn incident_code(&self) -> IncidentCode {
         match self {
@@ -90,6 +103,7 @@ impl BranchError {
             | Self::Refused(_)
             | Self::InvalidOperationIndex { .. }
             | Self::HistoryCapacity
+            | Self::MotionTrackRequiresMerge
             | Self::DuplicateOperationIndex(_) => {
                 IncidentCode::Rejection(RejectionIncident::AgentBranch)
             }
@@ -100,10 +114,10 @@ impl BranchError {
     ///
     /// **Evidence follows the code** (`IN1b` §3.4 rule 24): the delegating arm
     /// supplies [`IncidentEvidence::OpError`] with the inner family and
-    /// **never** a `reason` string, and the other four supply
+    /// **never** a `reason` string, and branch refusals supply
     /// [`IncidentEvidence::Branch`].
     ///
-    /// The subject is the caller's because the error does not know it: the four
+    /// The subject is the caller's because the error does not know it: the
     /// branch refusals are the chat panel's own, `IncidentSubject::Agent`
     /// (Appendix B rows 41 and 45), while `InvalidBase` carries the rejected
     /// operation's subject, which only the caller holding that operation can
@@ -126,6 +140,7 @@ impl BranchError {
             | Self::Refused(_)
             | Self::InvalidOperationIndex { .. }
             | Self::HistoryCapacity
+            | Self::MotionTrackRequiresMerge
             | Self::DuplicateOperationIndex(_) => IncidentEvidence::Branch {
                 reason: self.to_string(),
             },
@@ -326,14 +341,18 @@ impl TimelineBranch {
     ///
     /// # Errors
     ///
-    /// Rejects duplicate or out-of-range indices before touching the live project.
+    /// Rejects invalid indices and branches that must merge saved paths and keys together.
     pub fn cherry_pick_into(
         &self,
         live: &Core,
         expected_live_revision: TimelineRevision,
         one_based_indices: &[usize],
     ) -> Result<BranchApplyOutcome, BranchError> {
-        let available = self.compare()?.operations;
+        let comparison = self.compare()?;
+        if !one_based_indices.is_empty() && comparison.requires_full_merge() {
+            return Err(BranchError::MotionTrackRequiresMerge);
+        }
+        let available = comparison.operations;
         let mut unique = BTreeSet::new();
         for &index in one_based_indices {
             if index == 0 || index > available.len() {
@@ -353,8 +372,52 @@ impl TimelineBranch {
             .into_iter()
             .map(|index| available[index - 1].clone())
             .collect();
-        apply_to_live(live, expected_live_revision, operations)
+        apply_rebased_to_live(live, expected_live_revision, operations)
     }
+}
+
+/// Replay a selection or a stale proposal without changing live motion tracks or linked keys.
+///
+/// # Errors
+///
+/// Refuses saved track changes and propagates live actor errors.
+pub fn apply_rebased_to_live(
+    live: &Core,
+    expected: TimelineRevision,
+    operations: Vec<Operation>,
+) -> Result<BranchApplyOutcome, BranchError> {
+    if operations
+        .iter()
+        .any(|op| matches!(op.edit(), Operation::SetMotionTrack { .. }))
+    {
+        return Err(BranchError::MotionTrackRequiresMerge);
+    }
+    let Event::QueryResult(QueryResult::Snapshot { revision, document }) =
+        live.request(Command::Query(Query::Snapshot))?
+    else {
+        return Err(BranchError::UnexpectedResponse);
+    };
+    if expected != revision {
+        return Ok(BranchApplyOutcome::Conflict {
+            expected,
+            actual: revision,
+        });
+    }
+    if !document.motion_tracks.is_empty() {
+        let mut candidate = (*document).clone();
+        for operation in &operations {
+            if operation.apply_to_unpublished(&mut candidate).is_err() {
+                return apply_to_live(live, expected, operations);
+            }
+            if candidate.motion_tracks != document.motion_tracks {
+                return Err(BranchError::MotionTrackRequiresMerge);
+            }
+        }
+        if crate::tracked_graphics::shared::linked_keys_changed(&document, &candidate) {
+            return Err(BranchError::MotionTrackRequiresMerge);
+        }
+    }
+    apply_to_live(live, expected, operations)
 }
 
 /// Apply `operations` to `live` as one optimistic, revision-gated transaction.

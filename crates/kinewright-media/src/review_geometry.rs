@@ -13,6 +13,41 @@ pub enum OverlayGeometry {
     Unresolved,
 }
 
+/// Invert the compositor transform at a project frame. Both the input picture
+/// point and the returned layer point use normalised top-left coordinates.
+/// A zero raster or a non-invertible scale has no mapping.
+pub fn layer_coordinates_at(
+    clip: &Clip,
+    at: TimeCode,
+    raster: (u32, u32),
+) -> Option<impl Fn([f64; 2]) -> [f64; 2] + use<>> {
+    let local = at.checked_sub(clip.timeline_start)?;
+    let params = params_for_at(
+        &clip.effects,
+        transition_render_params(clip, at),
+        Some(local),
+    );
+    let [width, height] = [raster.0, raster.1].map(f64::from);
+    let [sx, sy] = [params.scale_x, params.scale_y].map(f64::from);
+    if ![width, height, sx, sy]
+        .iter()
+        .all(|v| v.is_finite() && *v > 0.0)
+    {
+        return None;
+    }
+    let [ax, ay] = [params.anchor_x, params.anchor_y].map(f64::from);
+    let [ox, oy] = [params.offset_x, params.offset_y].map(|v| f64::from(v) * 0.5);
+    let (sin, cos) = f64::from(params.rotation).sin_cos();
+    Some(move |[x, y]: [f64; 2]| {
+        let dx = (x - ax - ox) * width;
+        let dy = (y - ay - oy) * height;
+        [
+            ax + (dx * cos + dy * sin) / (sx * width),
+            ay + (dy * cos - dx * sin) / (sy * height),
+        ]
+    })
+}
+
 /// Project the title layout or the still's full quad at an active project frame.
 /// Pixel-dependent or unsupported geometry is marked unresolved.
 ///
