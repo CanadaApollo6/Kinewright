@@ -36,7 +36,10 @@ def collect(directory, tier, seconds):
     plan = cs.load(directory / f"metadata-ubuntu-24.04-{tier}" / "ci-plan.json")
     for index, units in enumerate(plan["shards"]):
         results = directory / f"results-ubuntu-24.04-{tier}-{index}"
-        for unit, run in zip(units, cs.load(results / f"shard-{index}.json")["runs"], strict=True):
+        shard = cs.load(results / f"shard-{index}.json")
+        if not shard["completed"] or any(run["code"] for run in shard["runs"]):
+            raise ValueError(f"{results.name} of {directory.name} did not pass")
+        for unit, run in zip(units, shard["runs"], strict=True):
             suite, tests = plan["suites"][unit["suite"]], unit["tests"]
             if set(tests) <= set(suite["ignored"]):
                 continue
@@ -48,34 +51,45 @@ def collect(directory, tier, seconds):
                 seconds["unit"][tier, suite["label"], tests[0]].append(run["seconds"])
             else:
                 seconds["batch"][tier, batch_key(suite["label"], tests)].append(run["seconds"])
-            # A cache hit prepares nothing and leaves no log. Plan for the miss.
             log = results / "display-prepare.log"
             if unit.get("display", False) and log.is_file():
-                took = re.search(r"finished in ([\d.]+)s", log.read_text(encoding="utf-8", errors="replace"))
-                seconds["preparation"][tests[0]].append(float(took[1]))
+                took = re.findall(r"^test result: ok\..*; finished in ([\d.]+)s", log.read_text(encoding="utf-8", errors="replace"), re.M)
+                seconds["preparation"][tests[0]].append(float(took[-1]))
 
 
-def main(runs):
+def refresh(table, directories):
+    """Replace this host's entries in the table with medians over the downloaded runs."""
     seconds = {"unit": defaultdict(list), "batch": defaultdict(list), "preparation": defaultdict(list)}
-    with tempfile.TemporaryDirectory(prefix="kinewright-timings-") as temp:
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            list(pool.map(lambda run: subprocess.run(
-                ["gh", "run", "download", run, "--dir", str(Path(temp) / run),
-                 "--pattern", "metadata-*", "--pattern", "results-*"], cwd=st.ROOT, check=True), runs))
-        for run in runs:
-            for tier in ("fast", "slow"):
-                if (Path(temp) / run / f"metadata-ubuntu-24.04-{tier}").is_dir():
-                    collect(Path(temp) / run, tier, seconds)
-    path = st.ROOT / "ci" / "test-timings.json"
-    table = cs.load(path)
+    for directory in directories:
+        for tier in ("fast", "slow"):
+            if (directory / f"metadata-ubuntu-24.04-{tier}").is_dir():
+                collect(directory, tier, seconds)
     units, batches = {"fast": {}, "slow": {}}, {"fast": {}, "slow": {}}
     for (tier, label, test), values in sorted(seconds["unit"].items()):
         units[tier].setdefault(label, {})[test] = round(median(values), 3)
     for (tier, label), values in sorted(seconds["batch"].items()):
         batches[tier][label] = round(median(values), 3)
+    # An empty part would erase good entries, so stop before the table changes.
+    if not (batches["fast"] and batches["slow"]):
+        raise ValueError("pass at least one run that includes the slow tier")
+    if not any(test.startswith(cs.FOUR_THREAD_PREFIX) for tests in units["slow"].values() for test in tests):
+        raise ValueError("pass at least one run whose plan gave the long session tests a whole runner")
     table["unit_seconds"]["linux"], table["batch_seconds"]["linux"] = units, batches
-    table["preparation_seconds"] = {"linux": {test: round(median(values), 3)
-                                              for test, values in sorted(seconds["preparation"].items())}}
+    # A cache hit prepares nothing and leaves no log, so keep the last time a miss took.
+    table["preparation_seconds"]["linux"].update(
+        {test: round(median(values), 3) for test, values in seconds["preparation"].items()})
+
+
+def main(runs):
+    path = st.ROOT / "ci" / "test-timings.json"
+    table = cs.load(path)
+    with tempfile.TemporaryDirectory(prefix="kinewright-timings-") as temp:
+        directories = [Path(temp) / run for run in runs]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda directory: subprocess.run(
+                ["gh", "run", "download", directory.name, "--dir", str(directory),
+                 "--pattern", "metadata-*", "--pattern", "results-*"], cwd=st.ROOT, check=True), directories))
+        refresh(table, directories)
     table["source_run_ids"] = [int(run) for run in runs]
     path.write_text(json.dumps(table, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 

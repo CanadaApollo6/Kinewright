@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_shards as cs
 import ci_archive as ca
 import ci_display_inputs as di
+import ci_timings as ct
 import slow_tests as st
 
 
@@ -539,6 +540,58 @@ class Sharding(unittest.TestCase):
             self.assertFalse(result["completed"])
             self.assertEqual(result["runs"][0]["code"], 124)
             self.assertEqual(result["runs"][1]["code"], 0)
+
+
+class Timings(unittest.TestCase):
+    LONG = cs.FOUR_THREAD_PREFIX + "seeds_01_04"
+    SHOW = "display::tests::i5_production_workload_a"
+
+    def run_directory(self, temp, name, tiers, code=0):
+        """Write the artifacts of one run: {tier: [(label, tests, seconds, unit fields)]}, one shard each tier."""
+        for tier, units in tiers.items():
+            suites = [{"label": label, "tests": tests, "ignored": []} for label, tests, _, _ in units]
+            plan = {"suites": suites, "shards": [[{"suite": i, "tests": unit[1], "isolated": False, **unit[3]}
+                                                 for i, unit in enumerate(units)]]}
+            runs = [{"code": code, "seconds": seconds} for _, _, seconds, _ in units]
+            for path, data in ((f"metadata-ubuntu-24.04-{tier}/ci-plan.json", plan),
+                               (f"results-ubuntu-24.04-{tier}-0/shard-0.json", {"completed": True, "runs": runs})):
+                (temp / name / path).parent.mkdir(parents=True)
+                cs.save(temp / name / path, data)
+        return temp / name
+
+    def table(self):
+        return {"unit_seconds": {"linux": {}, "windows": "kept"}, "batch_seconds": {"linux": {}},
+                "preparation_seconds": {"linux": {self.SHOW: 200.0}}}
+
+    def test_refresh_takes_medians_and_keeps_preparation_times_that_no_run_measured(self):
+        with tempfile.TemporaryDirectory(prefix="kinewright-timings-") as temp:
+            fast = [("kinewright_media", [self.SHOW], 7, {"display": True}), ("mcp_server", ["a", "b"], 30, {})]
+            slow = lambda seconds, **unit: [("kinewright_project", [self.LONG], seconds, unit), ("mcp_server", ["c", "d"], 9, {})]
+            runs = [self.run_directory(Path(temp), "1", {"fast": fast, "slow": slow(100)}),
+                    self.run_directory(Path(temp), "2", {"fast": fast}),
+                    self.run_directory(Path(temp), "3", {"slow": slow(400, isolated=True)})]
+            table = self.table()
+            ct.refresh(table, runs)
+            self.assertEqual(table["unit_seconds"]["linux"]["slow"], {"kinewright_project": {self.LONG: 100}},
+                             "SHARED_RUNNER_SAMPLES_ARE_SKIPPED")
+            self.assertEqual(table["unit_seconds"]["windows"], "kept")
+            self.assertEqual(table["batch_seconds"]["linux"], {"fast": {"mcp_server": 30}, "slow": {"mcp_server": 9}})
+            self.assertEqual(table["preparation_seconds"]["linux"], {self.SHOW: 200.0})
+            (runs[1] / "results-ubuntu-24.04-fast-0" / "display-prepare.log").write_text(
+                "copy finished in 3s\ntest result: ok. 1 passed; 0 failed; finished in 150.25s\n")
+            ct.refresh(table, runs)
+            self.assertEqual(table["preparation_seconds"]["linux"], {self.SHOW: 150.25})
+
+    def test_refresh_refuses_runs_that_would_erase_entries_or_that_failed(self):
+        fast, slow = [("mcp_server", ["a"], 30, {})], [("kinewright_project", [self.LONG], 100, {}), ("mcp_server", ["c"], 9, {})]
+        shared = [("kinewright_project", [self.LONG], 400, {"isolated": True}), ("mcp_server", ["c"], 9, {})]
+        for tiers, code, message in (({"fast": fast}, 0, "slow tier"), ({"fast": fast, "slow": shared}, 0, "whole runner"),
+                                     ({"fast": fast, "slow": slow}, 101, "did not pass")):
+            with self.subTest(message), tempfile.TemporaryDirectory(prefix="kinewright-timings-") as temp:
+                table = self.table()
+                with self.assertRaisesRegex(ValueError, message):
+                    ct.refresh(table, [self.run_directory(Path(temp), "1", tiers, code)])
+                self.assertEqual(table, self.table())
 
 
 class ArchiveEnvironment(unittest.TestCase):
