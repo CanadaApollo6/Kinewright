@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use ab_glyph::{Font, FontArc, OutlinedGlyph, PxScale, PxScaleFont, ScaleFont, point};
 use kinewright_core::{
-    FrameTexture, MediaError, Title, title_color, title_font_bytes, title_layout,
+    FrameTexture, MediaError, Title, TitleAlignment, title_color, title_font_bytes, title_layout,
 };
 
 const SCRIM_COLOR: [u8; 4] = [0x05, 0x07, 0x0A, 184];
@@ -72,7 +72,12 @@ impl TitleRasterizer {
 
         let mut hidden_after = title.revealed_characters().unwrap_or(usize::MAX);
         'lines: for (line_index, line) in layout.lines.iter().enumerate() {
-            let mut cursor_x = (width as f32 - line_widths[line_index]) * 0.5;
+            let line_width = line_widths[line_index];
+            let mut cursor_x = match title.alignment {
+                TitleAlignment::Left => layout.text_bounds.left as f32,
+                TitleAlignment::Center => (width as f32 - line_width) * 0.5,
+                TitleAlignment::Right => layout.text_bounds.right as f32 - line_width,
+            };
             let baseline = block_top + line_index as f32 * line_height + scaled.ascent();
             let mut previous = None;
             for character in line.chars() {
@@ -268,6 +273,92 @@ mod tests {
         assert!(layout.safe_bounds.contains(rendered));
     }
 
+    const EDGES: [TitleAlignment; 2] = [TitleAlignment::Left, TitleAlignment::Right];
+
+    /// The first and one-past-last inked columns in a band of rows.
+    fn ink_columns(frame: &FrameTexture, rows: std::ops::Range<i32>) -> (i32, i32) {
+        let width = usize::try_from(frame.width).unwrap();
+        let columns = |row: &[u8]| -> Vec<i32> {
+            let pixels = row.as_chunks::<4>().0.iter().enumerate();
+            pixels
+                .filter(|(_, pixel)| pixel[3] > 0)
+                .map(|(x, _)| i32::try_from(x).unwrap())
+                .collect()
+        };
+        let inked: Vec<i32> = frame
+            .rgba
+            .chunks_exact(width * 4)
+            .skip(usize::try_from(rows.start).unwrap())
+            .take(rows.len())
+            .flat_map(columns)
+            .collect();
+        (
+            *inked.iter().min().unwrap(),
+            inked.iter().max().unwrap() + 1,
+        )
+    }
+
+    /// Every line begins and ends with the same upright letter, so its ink
+    /// sits equally far from the edge of the line.
+    #[test]
+    fn aligned_lines_draw_at_the_margin_whatever_the_text() {
+        let rasterizer = TitleRasterizer::new();
+        let resolution = (1_920, 1_080);
+        for (alignment, scrim) in EDGES
+            .into_iter()
+            .flat_map(|edge| [(edge, false), (edge, true)])
+        {
+            let mut drawn = Vec::new();
+            for text in [
+                "HIH",
+                "HARRISON SMITH",
+                "HANNAH\nH 27 GOALS IN 61 GAMES H\nHIGH",
+            ] {
+                let title = Title {
+                    text: text.to_owned(),
+                    position: kinewright_core::TitlePosition::LowerThird,
+                    alignment,
+                    background_scrim: scrim,
+                    ..Title::default()
+                };
+                let layout = title_layout(&title, resolution).unwrap();
+                let mut frame = rasterizer.rasterize(&title, resolution).unwrap();
+                let visual = layout.visual_bounds;
+                if scrim {
+                    assert_eq!(
+                        ink_columns(&frame, visual.top..visual.bottom),
+                        (visual.left, visual.right),
+                        "the scrim fills the block"
+                    );
+                    // Only the letters are as bright as the title color.
+                    let mut rgba = frame.rgba.to_vec();
+                    for pixel in rgba.as_chunks_mut::<4>().0 {
+                        pixel[3] = if pixel[1] > 0x40 { 255 } else { 0 };
+                    }
+                    frame.rgba = Arc::new(rgba);
+                }
+                let height = i32::try_from(layout.line_height_pixels).unwrap();
+                for line in 0..i32::try_from(layout.lines.len()).unwrap() {
+                    let top = layout.text_bounds.top + line * height;
+                    let (left, right) = ink_columns(&frame, top..top + height);
+                    assert!(layout.text_bounds.left <= left && right <= layout.text_bounds.right);
+                    drawn.push(match alignment {
+                        TitleAlignment::Right => right,
+                        _ => left,
+                    });
+                }
+                let (edge, margin) = match alignment {
+                    TitleAlignment::Right => (visual.right, layout.safe_bounds.right),
+                    _ => (visual.left, layout.safe_bounds.left),
+                };
+                assert_eq!(edge, margin, "{alignment:?} {text:?}");
+            }
+            let (low, high) = (drawn.iter().min().unwrap(), drawn.iter().max().unwrap());
+            // A right-hand line starts at a fraction of a pixel.
+            assert!(high - low <= 1, "{alignment:?} scrim={scrim}: {drawn:?}");
+        }
+    }
+
     fn ink(frame: &FrameTexture) -> usize {
         let pixels = frame.rgba.as_chunks::<4>().0;
         pixels.iter().filter(|pixel| pixel[3] > 0).count()
@@ -282,7 +373,11 @@ mod tests {
             ..Title::default()
         };
         let caption = CaptionPreset::Social.title("One caption that wraps over a few lines here");
-        for title in [plain, caption] {
+        let [left, right] = EDGES.map(|alignment| Title {
+            alignment,
+            ..plain.clone()
+        });
+        for title in [plain, left, right, caption] {
             let resolution = (360, 640);
             let show = |words| {
                 let title = Title {

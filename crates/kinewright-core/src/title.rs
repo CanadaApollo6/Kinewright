@@ -71,6 +71,7 @@ pub enum TitleParameterKind {
     Integer { min: i64, max: i64 },
     Boolean,
     Position,
+    Alignment,
     CaptionPreset,
 }
 
@@ -134,6 +135,10 @@ pub const TITLE_PARAMETER_DESCRIPTORS: &[TitleParameterDescriptor] = &[
     TitleParameterDescriptor {
         name: "position",
         kind: TitleParameterKind::Position,
+    },
+    TitleParameterDescriptor {
+        name: "alignment",
+        kind: TitleParameterKind::Alignment,
     },
     TitleParameterDescriptor {
         name: "caption_preset",
@@ -202,6 +207,49 @@ impl std::str::FromStr for TitlePosition {
     }
 }
 
+/// Where a title's lines sit across the frame. Left and right hold the block,
+/// scrim included, against that title-safe margin whatever the text says.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub enum TitleAlignment {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+impl TitleAlignment {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+        }
+    }
+
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    const fn is_center(&self) -> bool {
+        matches!(self, Self::Center)
+    }
+}
+
+impl std::str::FromStr for TitleAlignment {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "left" => Ok(Self::Left),
+            "center" => Ok(Self::Center),
+            "right" => Ok(Self::Right),
+            _ => Err(()),
+        }
+    }
+}
+
 /// Stable, renderer-independent caption compositions. A preset resolves to
 /// ordinary title fields, so preview and export share exactly the same result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
@@ -237,6 +285,7 @@ impl CaptionPreset {
             font_size_token,
             color_token,
             position,
+            alignment: TitleAlignment::Center,
             background_scrim,
             fade_in_frames: TimeCode::ZERO,
             fade_out_frames: TimeCode::ZERO,
@@ -280,6 +329,11 @@ pub struct Title {
     pub font_size_token: u8,
     pub color_token: u8,
     pub position: TitlePosition,
+    /// Which side the lines line up on. Left and right sit at the title-safe
+    /// margin.
+    #[serde(default, skip_serializing_if = "TitleAlignment::is_center")]
+    #[schemars(default)]
+    pub alignment: TitleAlignment,
     pub background_scrim: bool,
     pub fade_in_frames: TimeCode,
     pub fade_out_frames: TimeCode,
@@ -385,6 +439,7 @@ impl Default for Title {
             font_size_token: 1,
             color_token: 0,
             position: TitlePosition::Center,
+            alignment: TitleAlignment::Center,
             background_scrim: true,
             fade_in_frames: TimeCode::ZERO,
             fade_out_frames: TimeCode::ZERO,
@@ -511,7 +566,7 @@ pub fn title_layout(title: &Title, resolution: (u32, u32)) -> Option<TitleLayout
         let text_top = (desired_center_y - block_height as f32 * 0.5)
             .round()
             .clamp(minimum_top as f32, maximum_top as f32) as i32;
-        let text_left = ((width as f32 - block_width) * 0.5).floor() as i32;
+        let text_left = text_left(title, width, block_width, layout_bounds, horizontal_padding);
         let text_bounds = TitlePixelBounds {
             left: text_left,
             top: text_top,
@@ -536,6 +591,26 @@ pub fn title_layout(title: &Title, resolution: (u32, u32)) -> Option<TitleLayout
         }
     }
     None
+}
+
+/// Where a title's text starts. An aligned title's padded block touches that
+/// side of `bounds`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn text_left(
+    title: &Title,
+    width: u32,
+    block_width: f32,
+    bounds: TitlePixelBounds,
+    padding: i32,
+) -> i32 {
+    match title.alignment {
+        TitleAlignment::Left => bounds.left.saturating_add(padding),
+        TitleAlignment::Center => ((width as f32 - block_width) * 0.5).floor() as i32,
+        TitleAlignment::Right => bounds
+            .right
+            .saturating_sub(padding)
+            .saturating_sub(block_width.ceil() as i32),
+    }
 }
 
 fn inter_font() -> &'static FontArc {
@@ -668,6 +743,7 @@ pub fn title_parameter_value(title: &Title, name: &str) -> Option<ParamValue> {
         "font_size_token" => Some(ParamValue::Integer(i64::from(title.font_size_token))),
         "color_token" => Some(ParamValue::Integer(i64::from(title.color_token))),
         "position" => Some(ParamValue::Text(title.position.as_str().to_owned())),
+        "alignment" => Some(ParamValue::Text(title.alignment.as_str().to_owned())),
         "caption_preset" => Some(ParamValue::Text(
             title
                 .caption_preset

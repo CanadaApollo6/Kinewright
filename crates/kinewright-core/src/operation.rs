@@ -20,9 +20,9 @@ use crate::{
     MediaSourceFingerprint, PanLaw, ParamValue, RelinkCandidate, SolidColor, StringOut,
     StringOutId, SyncGroup, SyncGroupId, TRACK_AUTOMATION_PARAMETERS, TRACK_MIX_GAIN_MAX,
     TRACK_MIX_GAIN_MIN, TRACK_MIX_PAN_MAX, TRACK_MIX_PAN_MIN, ThreePointMode, TimeCode,
-    TimeMappingError, Title, TitleParameterKind, TitlePosition, Track, TrackId, TrackKind,
-    TrackMix, Transition, is_audio_effect, map_frames_with_rounding, map_source_range_to_project,
-    title_parameter_descriptor,
+    TimeMappingError, Title, TitleAlignment, TitleParameterKind, TitlePosition, Track, TrackId,
+    TrackKind, TrackMix, Transition, is_audio_effect, map_frames_with_rounding,
+    map_source_range_to_project, title_parameter_descriptor,
 };
 
 #[allow(clippy::large_enum_variant)]
@@ -4778,6 +4778,12 @@ fn set_title_param(
             })?;
             title.caption_preset = None;
         }
+        ("alignment", ParamValue::Text(value)) => {
+            title.alignment = value.parse().map_err(|()| OpError::InvalidTitleParamType {
+                name: name.to_owned(),
+            })?;
+            title.caption_preset = None;
+        }
         ("caption_preset", ParamValue::Text(value)) => {
             if value == "none" {
                 title.caption_preset = None;
@@ -4791,6 +4797,7 @@ fn set_title_param(
                 title.font_size_token = resolved.font_size_token;
                 title.color_token = resolved.color_token;
                 title.position = resolved.position;
+                title.alignment = resolved.alignment;
                 title.background_scrim = resolved.background_scrim;
                 title.caption_preset = Some(preset);
             }
@@ -5532,6 +5539,13 @@ fn validate_title_parameter(name: &str, value: &ParamValue) -> Result<(), OpErro
                 });
             }
         }
+        (TitleParameterKind::Alignment, ParamValue::Text(alignment)) => {
+            if alignment.parse::<TitleAlignment>().is_err() {
+                return Err(OpError::InvalidTitleParamType {
+                    name: name.to_owned(),
+                });
+            }
+        }
         (TitleParameterKind::CaptionPreset, ParamValue::Text(preset)) => {
             if preset != "none" && preset.parse::<CaptionPreset>().is_err() {
                 return Err(OpError::InvalidTitleParamType {
@@ -5580,6 +5594,7 @@ fn validate_title(clip: ClipId, title: &Title, duration: TimeCode) -> Result<(),
         if title.font_size_token != resolved.font_size_token
             || title.color_token != resolved.color_token
             || title.position != resolved.position
+            || title.alignment != resolved.alignment
             || title.background_scrim != resolved.background_scrim
         {
             return Err(OpError::CaptionPresetMismatch { clip, preset });

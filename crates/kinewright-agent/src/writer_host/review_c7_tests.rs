@@ -40,6 +40,7 @@ fn c7_title_doc(text: &str) -> Document {
         fade_out_frames: TimeCode::ZERO,
         caption_preset: None,
         words_revealed: kinewright_core::TITLE_MAX_WORDS,
+        alignment: kinewright_core::TitleAlignment::Center,
         words_revealed_curve: None,
     };
     let doc = Document {

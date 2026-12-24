@@ -7,7 +7,8 @@
 
 use kinewright_core::{
     BlendMode, Clip, ClipContent, ClipId, CompositeId, DeliveryAspect, DeliveryVariant, Document,
-    LinearRgbaImage, MediaError, Operation, TimeCode, document_for_delivery_variant,
+    LinearRgbaImage, MediaError, Operation, TimeCode, TitleAlignment,
+    document_for_delivery_variant,
 };
 
 use crate::{
@@ -274,6 +275,40 @@ fn mo3_a_see_through_shot_covers_as_its_layers_did() {
     );
     println!("MO3_SEE_THROUGH worst={worst:e}");
     assert!(worst <= 2.0 * ONE_STEP, "{worst}");
+}
+
+/// A lower third keeps its edge inside a shot, at the margin of the frame.
+#[test]
+fn mo3_an_aligned_title_keeps_its_edge_inside_a_shot() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let mut renderer = renderer(gpu);
+    for alignment in [TitleAlignment::Left, TitleAlignment::Right] {
+        let mut lower_third = title_clip(1, kinewright_core::TitlePosition::LowerThird, vec![]);
+        let ClipContent::Title(title) = &mut lower_third.content else {
+            unreachable!("a title clip");
+        };
+        title.alignment = alignment;
+        let flat = document(vec![lower_third]);
+        let shot = grouped(&flat, 1, &[1]);
+        let frame = working(&mut renderer, &shot, 4);
+        let worst = difference(&frame, &working(&mut renderer, &flat, 4));
+        assert!(worst <= ONE_STEP, "{alignment:?}: {worst}");
+        // Nothing of so short a title reaches the middle of the frame.
+        let lit: Vec<u32> = (0..frame.height)
+            .flat_map(|y| (0..frame.width).map(move |x| (x, y)))
+            .filter(|(x, y)| pixel(&frame, *x, *y)[1] > 0.05)
+            .map(|(x, _)| x)
+            .collect();
+        let middle = frame.width / 2;
+        assert!(!lit.is_empty(), "{alignment:?} draws");
+        assert!(
+            lit.iter()
+                .all(|x| (*x < middle) == (alignment == TitleAlignment::Left)),
+            "{alignment:?} drew at {lit:?}"
+        );
+    }
 }
 
 /// Inside a shot a blend mode acts only where there is something below it, in
