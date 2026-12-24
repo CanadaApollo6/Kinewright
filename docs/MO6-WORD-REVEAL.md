@@ -6,9 +6,9 @@ Templates, more fonts and per-character animation are separate work.
 
 ## Contract
 
-- **Data.** `Title` gains `words_revealed` (a fixed number of words) and `words_revealed_curve` (an
-  `AutomationCurve` in clip-local frames). While the curve is set, it decides. With neither, every word
-  shows. Both are left out of the file when unset, so an old project loads, draws and saves as before.
+- **Data.** `Title.words_revealed` sets a fixed count. Zero hides every word and the default of 256
+  shows them all. An optional `words_revealed_curve` overrides the count in clip-local frames.
+  Saved files omit the default count and any absent curve, so old projects load, draw and save as before.
 - **Words** are the runs of text between whitespace. Key values count words from 0 to 256, which covers
   the longest title. A value past the last word shows the whole title.
 - **Drawing.** Layout always uses the full text. Words appear in place and nothing reflows. The

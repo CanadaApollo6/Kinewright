@@ -99,7 +99,7 @@ fn words_by_frame(document: &Document, frames: i64) -> Vec<Option<usize>> {
                     .then(|| {
                         let shown = title.evaluated_at(TimeCode(local));
                         assert_eq!(shown.words_revealed_curve, None);
-                        shown.words_revealed.map_or(title.word_count(), usize::from)
+                        usize::from(shown.words_revealed).min(title.word_count())
                     })
             })
         })
@@ -136,7 +136,7 @@ fn words_appear_whole_and_in_order() {
     let finished = title.evaluated_at(TimeCode(39));
     assert_eq!(
         (finished.words_revealed, &finished.text),
-        (None, &title.text)
+        (TITLE_MAX_WORDS, &title.text)
     );
 }
 
@@ -185,6 +185,32 @@ fn an_old_title_loads_draws_and_saves_unchanged() {
 }
 
 #[test]
+fn only_the_default_count_is_left_out_of_a_saved_title() {
+    let mut saved = serde_json::to_value(Title::default()).unwrap();
+    assert!(saved.get("words_revealed").is_none());
+    for words in [0, 1, TITLE_MAX_WORDS - 1, TITLE_MAX_WORDS] {
+        saved["words_revealed"] = words.into();
+        let title: Title = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(title.words_revealed, words);
+        let encoded = serde_json::to_value(&title).unwrap();
+        if words == TITLE_MAX_WORDS {
+            assert!(encoded.get("words_revealed").is_none());
+        } else {
+            assert_eq!(encoded["words_revealed"], words);
+        }
+    }
+
+    let schema = serde_json::to_value(schemars::schema_for!(Title)).unwrap();
+    let field = &schema["properties"]["words_revealed"];
+    assert_eq!(
+        (&field["default"], &field["minimum"], &field["maximum"]),
+        (&256.into(), &0.into(), &256.into())
+    );
+    let required = schema["required"].as_array().unwrap();
+    assert!(!required.contains(&"words_revealed".into()));
+}
+
+#[test]
 fn bad_reveals_are_refused_without_an_edit() {
     let document = fixture("One two");
     let refuse = |operation: &Operation| {
@@ -211,6 +237,19 @@ fn bad_reveals_are_refused_without_an_edit() {
             OpError::TitleParamOutOfRange { .. }
         ));
     }
+    assert!(matches!(
+        refuse(&Operation::AddTitle {
+            track: TrackId(1),
+            at: TimeCode(60),
+            duration: TimeCode(10),
+            title: Title {
+                text: "One two".into(),
+                words_revealed: TITLE_MAX_WORDS + 1,
+                ..Title::default()
+            },
+        }),
+        OpError::TitleParamOutOfRange { .. }
+    ));
     for keys in [&[][..], &[(5, 0), (5, 1)], &[(5, 0), (4, 1)]] {
         assert!(matches!(
             refuse(&reveal(TITLE, keys)),

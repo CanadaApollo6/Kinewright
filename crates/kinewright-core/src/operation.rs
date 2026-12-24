@@ -4806,9 +4806,13 @@ fn set_title_param(
             title.fade_out_frames = TimeCode(value);
         }
         ("words_revealed", ParamValue::Integer(value)) => {
-            title.words_revealed = u16::try_from(value)
-                .ok()
-                .filter(|words| *words < crate::TITLE_MAX_WORDS);
+            title.words_revealed =
+                u16::try_from(value).map_err(|_| OpError::TitleParamOutOfRange {
+                    name: name.to_owned(),
+                    min: 0,
+                    max: i64::from(crate::TITLE_MAX_WORDS),
+                    actual: value,
+                })?;
         }
         _ => {
             return Err(OpError::InvalidTitleParamType {

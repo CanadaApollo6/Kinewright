@@ -286,7 +286,7 @@ mod tests {
             let resolution = (360, 640);
             let show = |words| {
                 let title = Title {
-                    words_revealed: Some(words),
+                    words_revealed: words,
                     ..title.clone()
                 };
                 rasterizer.rasterize(&title, resolution).unwrap()
@@ -316,14 +316,14 @@ mod tests {
         let rasterizer = TitleRasterizer::new();
         let mut title = Title {
             text: "One two".to_owned(),
-            words_revealed: Some(0),
+            words_revealed: 0,
             background_scrim: false,
             ..Title::default()
         };
         assert_eq!(ink(&rasterizer.rasterize(&title, (320, 180)).unwrap()), 0);
         title.background_scrim = true;
         let hidden = rasterizer.rasterize(&title, (320, 180)).unwrap();
-        title.words_revealed = None;
+        title.words_revealed = kinewright_core::TITLE_MAX_WORDS;
         let full = rasterizer.rasterize(&title, (320, 180)).unwrap();
         assert_eq!(ink(&hidden), ink(&full), "the scrim covers the full block");
         assert_ne!(hidden.rgba, full.rgba);
@@ -334,7 +334,7 @@ mod tests {
         let rasterizer = TitleRasterizer::new();
         let mut title =
             CaptionPreset::Social.title("Donaudampfschifffahrtsgesellschaftskapitaen end");
-        title.words_revealed = Some(1);
+        title.words_revealed = 1;
         let resolution = (180, 320);
         let layout = title_layout(&title, resolution).unwrap();
         let frame = rasterizer.rasterize(&title, resolution).unwrap();

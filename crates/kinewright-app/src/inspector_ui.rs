@@ -6047,10 +6047,7 @@ fn word_reveal_section(
     }
     let every_word = i64::from(TITLE_MAX_WORDS);
     let at = TimeCode(playhead_local.clamp(-MAX_KEY_FRAME_OFFSET, MAX_KEY_FRAME_OFFSET));
-    let shown = title
-        .evaluated_at(at)
-        .words_revealed
-        .map_or(total, i64::from);
+    let shown = i64::from(title.evaluated_at(at).words_revealed).min(total);
     let live_key = format!("title_reveal:{}", clip.0);
     let mut next: Option<CurveWrite> = None;
     let mut live = false;

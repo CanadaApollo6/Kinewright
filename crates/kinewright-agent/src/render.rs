@@ -583,9 +583,10 @@ pub fn render_clip_info(document: &Document, clip_id: ClipId) -> Result<String, 
 }
 
 fn render_title(title: &Title) -> String {
-    let words = title
-        .words_revealed
-        .map_or_else(String::new, |words| format!(" words_revealed={words}"));
+    let words = match title.words_revealed {
+        kinewright_core::TITLE_MAX_WORDS => String::new(),
+        count => format!(" words_revealed={count}"),
+    };
     format!(
         "text={:?} font_size_token={} color_token={} position={} scrim={} fade_in_frames={} fade_out_frames={}{words}{}",
         title.text,

@@ -241,7 +241,7 @@ impl CaptionPreset {
             fade_in_frames: TimeCode::ZERO,
             fade_out_frames: TimeCode::ZERO,
             caption_preset: Some(self),
-            words_revealed: None,
+            words_revealed: TITLE_MAX_WORDS,
             words_revealed_curve: None,
         }
     }
@@ -286,15 +286,24 @@ pub struct Title {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(default)]
     pub caption_preset: Option<CaptionPreset>,
-    /// How many words show, from the first. `None` shows every word. Ignored
-    /// while `words_revealed_curve` is set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(default)]
-    pub words_revealed: Option<u16>,
+    /// How many words show, from the first. 0 hides them all and 256, the
+    /// default, shows every word. Ignored while `words_revealed_curve` is set.
+    #[serde(default = "all_words", skip_serializing_if = "is_all_words")]
+    #[schemars(range(max = TITLE_MAX_WORDS), extend("default" = TITLE_MAX_WORDS))]
+    pub words_revealed: u16,
     /// How many words show at each clip-local frame, 0..=256.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(default)]
     pub words_revealed_curve: Option<Box<AutomationCurve>>,
+}
+
+const fn all_words() -> u16 {
+    TITLE_MAX_WORDS
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_all_words(words: &u16) -> bool {
+    *words == TITLE_MAX_WORDS
 }
 
 impl Title {
@@ -306,18 +315,28 @@ impl Title {
 
     /// The title as it shows at one clip-local frame.
     ///
-    /// The curve becomes a fixed count, or nothing once every word shows, so
-    /// frames that look the same compare equal.
+    /// The curve becomes a fixed count, or [`TITLE_MAX_WORDS`] once every word
+    /// shows, so frames that look the same compare equal.
     #[must_use]
     pub fn evaluated_at(&self, at: TimeCode) -> Self {
-        let mut shown = self.clone();
-        let curve = shown.words_revealed_curve.take();
-        let words = curve
+        let words = self
+            .words_revealed_curve
+            .as_deref()
             .and_then(|curve| curve.value_at(at))
-            .map(|value| u16::try_from(value.max(0)).unwrap_or(TITLE_MAX_WORDS))
-            .or(self.words_revealed);
-        shown.words_revealed = words.filter(|words| usize::from(*words) < self.word_count());
-        shown
+            .map_or(self.words_revealed, |value| {
+                u16::try_from(value.max(0)).unwrap_or(TITLE_MAX_WORDS)
+            });
+        let words_revealed = if words < TITLE_MAX_WORDS && usize::from(words) < self.word_count() {
+            words
+        } else {
+            TITLE_MAX_WORDS
+        };
+        Self {
+            text: self.text.clone(),
+            words_revealed,
+            words_revealed_curve: None,
+            ..*self
+        }
     }
 
     /// How many characters show, whitespace not counted, or `None` for all of
@@ -327,14 +346,13 @@ impl Title {
     /// the lines of a [`TitleLayout`].
     #[must_use]
     pub fn revealed_characters(&self) -> Option<usize> {
-        let words = usize::from(self.words_revealed?);
-        Some(
+        (self.words_revealed < TITLE_MAX_WORDS).then(|| {
             self.text
                 .split_whitespace()
-                .take(words)
+                .take(usize::from(self.words_revealed))
                 .map(|word| word.chars().count())
-                .sum(),
-        )
+                .sum()
+        })
     }
 
     /// Replace the text. A reveal that finished before still finishes when the
@@ -371,7 +389,7 @@ impl Default for Title {
             fade_in_frames: TimeCode::ZERO,
             fade_out_frames: TimeCode::ZERO,
             caption_preset: None,
-            words_revealed: None,
+            words_revealed: TITLE_MAX_WORDS,
             words_revealed_curve: None,
         }
     }
@@ -659,9 +677,7 @@ pub fn title_parameter_value(title: &Title, name: &str) -> Option<ParamValue> {
         "background_scrim" => Some(ParamValue::Boolean(title.background_scrim)),
         "fade_in_frames" => Some(ParamValue::Integer(title.fade_in_frames.0)),
         "fade_out_frames" => Some(ParamValue::Integer(title.fade_out_frames.0)),
-        "words_revealed" => Some(ParamValue::Integer(i64::from(
-            title.words_revealed.unwrap_or(TITLE_MAX_WORDS),
-        ))),
+        "words_revealed" => Some(ParamValue::Integer(i64::from(title.words_revealed))),
         _ => None,
     }
 }

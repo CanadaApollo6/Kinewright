@@ -764,7 +764,7 @@ fn title_alpha_on(
         .clip_duration(clip)
         .map_err(|error| MediaError::Backend(error.to_string()))?;
     let offset = project_at.0.saturating_sub(clip.timeline_start.0);
-    if !title.background_scrim && title.evaluated_at(TimeCode(offset)).words_revealed == Some(0) {
+    if !title.background_scrim && title.evaluated_at(TimeCode(offset)).words_revealed == 0 {
         return Ok(0.0);
     }
     let remaining = duration.0.saturating_sub(offset).saturating_sub(1);
@@ -1159,24 +1159,23 @@ mod tests {
             )
         };
         // Clip-local frames 0, 1, 3 and 4. Linear counts round to the nearest word.
-        assert_eq!(shown(&document, 2), (Some(0), false), "nothing to draw");
-        assert_eq!(shown(&document, 3), (Some(1), true));
+        assert_eq!(shown(&document, 2), (0, false), "nothing to draw");
+        assert_eq!(shown(&document, 3), (1, true));
         assert_eq!(
             shown(&document, 5),
-            (None, true),
+            (kinewright_core::TITLE_MAX_WORDS, true),
             "1.5 rounds up to every word"
         );
-        assert_eq!(shown(&document, 9), (None, true));
+        assert_eq!(
+            shown(&document, 9),
+            (kinewright_core::TITLE_MAX_WORDS, true)
+        );
 
         let ClipContent::Title(title) = &mut document.tracks[0].clips[0].content else {
             unreachable!("the clip is the title set above");
         };
         title.background_scrim = true;
-        assert_eq!(
-            shown(&document, 2),
-            (Some(0), true),
-            "the scrim still draws"
-        );
+        assert_eq!(shown(&document, 2), (0, true), "the scrim still draws");
     }
 
     #[test]

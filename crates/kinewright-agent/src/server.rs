@@ -14688,7 +14688,7 @@ mod tests {
                     fade_in_frames: TimeCode(3),
                     fade_out_frames: TimeCode(4),
                     caption_preset: None,
-                    words_revealed: None,
+                    words_revealed: kinewright_core::TITLE_MAX_WORDS,
                     words_revealed_curve: None,
                 }),
                 timeline_start: TimeCode::ZERO,
@@ -17528,11 +17528,11 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (489_677, 5_660),
+            (489_782, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 324_954,
+            registry_metrics.input_schema_bytes, 325_059,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
