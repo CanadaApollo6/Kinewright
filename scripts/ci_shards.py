@@ -3,16 +3,19 @@
 
 Nextest archives avoid compilation on test runners. Run libtest batches directly
 because mcp_server has crashed with per-test filtering and the app has order-sensitive
-fixtures. Media and agent library tests, plus slow Project tests, get separate
-processes, at most four per runner. A test that starts four threads runs alone.
+fixtures. The app's fast tests run as a few batches, each a contiguous slice of that
+order. Media and agent library tests, plus slow Project tests, get separate processes,
+at most four per runner. A test that starts four threads runs alone.
 All result logs retain the existing slow_tests.py ignored-reason proof.
 """
 from __future__ import annotations
 
 import argparse
+from bisect import bisect
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import Counter
 import hashlib
+from itertools import groupby
 import json
 import math
 import os
@@ -32,6 +35,9 @@ COMPILER_PROBE = "writer_host::hooks_tests::tests::s4b_c5_fix2_public_writes_can
 # Each of these tests starts four threads of its own, enough to fill a runner.
 FOUR_THREAD_PREFIX = "operation_history::stored::session_model::long_generated_sessions_"
 CONTROL_PREFIX = "writer_host::hooks_tests::tests::te14_fix1_"
+# The sorted App tests are cut before each of these names, so related tests stay together
+# in libtest's order. Move a cut when a refreshed table shows one part far above the rest.
+APP_CUTS = ("ja1_attachment::tests", "retirement", "studio_voice")
 
 
 def load(path):
@@ -106,6 +112,11 @@ def predicted_seconds(units):
     return exclusive + max(lanes)
 
 
+def app_part(name):
+    """Name the App batch that holds this test, as the timing table keys it."""
+    return "kinewright_app::" + ("start", *APP_CUTS)[bisect(APP_CUTS, name)]
+
+
 def ms2_client(suite):
     return Path(suite["cwd"]).name == "kinewright-media-client"
 
@@ -120,7 +131,12 @@ def plan(listing, tier, count):
         controls = [p for p in suite["tests"] if tier == "fast" and suite["label"] == "kinewright_agent" and p.startswith(CONTROL_PREFIX)]
         display_names = [p for p in suite["tests"] if tier == "fast" and suite["label"] == "kinewright_media" and p.startswith("display::tests::") and not p.startswith(DISPLAY_PARITY_PREFIX)]
         rest = [p for p in suite["tests"] if p not in controls and p not in display_names]
-        groups = [[p] for p in rest if p not in suite["ignored"]] if split else [rest]
+        # Windows cannot pass this many test names to one process, so the batch stays whole there.
+        app_parts = tier == "fast" and st.host_os() == "linux" and suite["label"] == "kinewright_app"
+        if app_parts:
+            groups = [list(names) for _, names in groupby(rest, app_part)]
+        else:
+            groups = [[p] for p in rest if p not in suite["ignored"]] if split else [rest]
         if split and any(p in suite["ignored"] for p in rest):
             groups.append([p for p in rest if p in suite["ignored"]])
         if controls:
@@ -136,12 +152,12 @@ def plan(listing, tier, count):
             isolated = split and not control_batch and not display_batch and not whole_runner
             cost = sum(estimates.get((suite["label"], p), 60 if p.startswith("pf1_s2c_witness::") else 2) for p in names if p not in suite["ignored"])
             if not split:
-                cost = {"kinewright_app": 342 if tier == "fast" else 28, "mcp_server": 182,
+                cost = {"kinewright_app": 90 if tier == "fast" else 28, "mcp_server": 182,
                         "ja_s1_storage": 188, "kinewright_project": 86,
                         "lpac_native": 16}.get(suite["label"], max(1, len(names) * 0.02))
                 if len(names) == 1:
                     cost = estimates.get((suite["label"], names[0]), cost)
-                cost = measured_batches.get(suite["label"], cost)
+                cost = measured_batches.get(app_part(names[0]) if app_parts else suite["label"], cost)
             display = suite["label"] == "kinewright_media" and any(p.startswith(DISPLAY_PARITY_PREFIX) for p in names)
             if control_batch:
                 cost = measured_batches.get("kinewright_agent::te14_fix1", cost)
@@ -150,7 +166,7 @@ def plan(listing, tier, count):
             compiler = suite["label"] == "kinewright_agent" and COMPILER_PROBE in names
             if display:
                 cost = estimates.get((suite["label"], names[0]), 150 if st.host_os() == "windows" else 80)
-            units.append({"suite": suite_index, "tests": names, "full": not split and tier == "fast",
+            units.append({"suite": suite_index, "tests": names, "full": not split and not app_parts and tier == "fast",
                           "isolated": isolated, "estimate": cost, "compiler_inputs": compiler, "display": display,
                           "preserved": control_batch or compiler,
                           "dedicated": display or control_batch or compiler or (not isolated and cost > 180 and suite["label"] != "kinewright_app"),
@@ -181,12 +197,13 @@ def plan(listing, tier, count):
     for unit in ordered:
         if unit in long_tests:
             continue
-        if suites[unit["suite"]]["label"] == "kinewright_app":
+        label = suites[unit["suite"]]["label"]
+        if tier == "slow" and label == "kinewright_app":
             slot = 0
         else:
-            # The App batch completes before isolated processes start. Slow
-            # Project cases may use its otherwise lightly loaded runner.
-            eligible = [0, *available] if tier == "slow" and suites[unit["suite"]]["label"] == "kinewright_project" else available
+            # Batches complete before isolated processes start. Slow Project
+            # cases may use the App batch's otherwise lightly loaded runner.
+            eligible = sorted({0, *available}) if tier == "fast" or label == "kinewright_project" else available
             slot = min(eligible, key=lambda i: (predicted_seconds([*shards[i], unit]),
                                                  sum(u["estimate"] for u in shards[i]), i))
         shards[slot].append(unit)
