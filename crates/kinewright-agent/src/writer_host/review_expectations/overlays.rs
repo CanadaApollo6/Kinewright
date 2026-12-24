@@ -3,19 +3,22 @@ use super::{
     output_frames, parse_digest, pin_for, times,
 };
 use kinewright_core::output_review::{
-    AbsenceProof, MAX_REVIEW_BOUNDS_RUNS, OffOutputAnnotation, OverlayBoundsRun,
-    OverlayExpectations, OverlayKind, OverlayPixels, OverlayText, OverlayUnknown,
+    AbsenceProof, MAX_REVIEW_BOUNDS_RUNS, MAX_REVIEW_ELEMENTS, OffOutputAnnotation,
+    OverlayBoundsRun, OverlayExpectations, OverlayKind, OverlayPixels, OverlayText, OverlayUnknown,
     ReviewAnnotations, ReviewOverlay,
 };
 use kinewright_core::{
-    Clip, ClipContent, Document, FrameRounding, MediaKind, TimeCode, TitlePixelBounds, TrackKind,
-    map_frames_with_rounding, title_layout,
+    Clip, ClipContent, ClipId, Document, FrameRounding, MediaKind, TimeCode, TitlePixelBounds,
+    TrackKind, map_frames_with_rounding, title_layout,
 };
 use kinewright_media::{
-    OverlayGeometry, review_layer_can_reshape_below, review_layer_reshapes_below_at,
-    review_overlay_geometry,
+    OverlayGeometry, ShotPictureRun, review_layer_can_reshape_below,
+    review_layer_reshapes_below_at, review_overlay_geometry,
 };
-use std::{collections::BTreeSet, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 pub(super) fn element_kind(document: &Document, clip: &Clip) -> Option<OverlayKind> {
     match &clip.content {
@@ -35,6 +38,7 @@ pub(super) fn element_kind(document: &Document, clip: &Clip) -> Option<OverlayKi
 pub(super) fn derive(
     input: &ReviewExpectationInput<'_>,
     annotations: &ReviewAnnotations,
+    shots: &[ShotPictureRun],
     work: &mut DerivationWork,
 ) -> Result<OverlayExpectations, ReviewExpectationError> {
     let document = input.document;
@@ -51,19 +55,7 @@ pub(super) fn derive(
             let Some(kind) = element_kind(document, clip) else {
                 continue;
             };
-            let annotation = OffOutputAnnotation {
-                element: clip.id,
-                sourced: unmatched.remove(&clip.id),
-                text_card: text_cards.remove(&clip.id),
-            };
-            let kind = if annotation.text_card {
-                if kind != OverlayKind::Title {
-                    return Err(ReviewExpectationError::AnnotationTextCard(clip.id));
-                }
-                OverlayKind::Card
-            } else {
-                kind
-            };
+            let (kind, annotation) = annotated(kind, clip, &mut unmatched, &mut text_cards)?;
             let project = clip.timeline_start..clip_end(document, clip)?;
             let frames = output_frames(project.clone(), document.fps, input.settings.fps)?;
             if frames.is_empty() || !clip.enabled && clip.enabled_curve.is_none() {
@@ -99,6 +91,15 @@ pub(super) fn derive(
             });
         }
     }
+    let inside = shot_overlays(
+        input,
+        shots,
+        &mut unmatched,
+        &mut text_cards,
+        &mut annotated_off_output,
+        work,
+    )?;
+    bound("elements", plans.len() + inside.len(), MAX_REVIEW_ELEMENTS)?;
     if let Some(&id) = unmatched.first().or_else(|| text_cards.first()) {
         return Err(ReviewExpectationError::AnnotationElement(id));
     }
@@ -106,7 +107,14 @@ pub(super) fn derive(
     let mut captions = Vec::new();
     let mut titles = Vec::new();
     let mut cards = Vec::new();
-    let mut bounds_runs = 0;
+    let mut bounds_runs = inside.iter().map(|overlay| overlay.visible.len()).sum();
+    bound("overlay_bounds_runs", bounds_runs, MAX_REVIEW_BOUNDS_RUNS)?;
+    let mut place = |overlay: ReviewOverlay| match overlay.kind {
+        OverlayKind::Caption => captions.push(overlay),
+        OverlayKind::Title => titles.push(overlay),
+        OverlayKind::Card => cards.push(overlay),
+    };
+    inside.into_iter().for_each(&mut place);
     for plan in plans {
         let expectation = overlay(input, &plan, &mut bounds_runs)?;
         if expectation.as_ref().is_none_or(|overlay| {
@@ -118,11 +126,7 @@ pub(super) fn derive(
             retain_off_output(plan.annotation, &mut annotated_off_output);
         }
         if let Some(overlay) = expectation {
-            match plan.kind {
-                OverlayKind::Caption => captions.push(overlay),
-                OverlayKind::Title => titles.push(overlay),
-                OverlayKind::Card => cards.push(overlay),
-            }
+            place(overlay);
         }
     }
     let ordered = |mut elements: Vec<ReviewOverlay>| {
@@ -136,6 +140,100 @@ pub(super) fn derive(
         titles: ordered(titles),
         cards: ordered(cards),
     })
+}
+
+/// Take what the author declared about `clip`, and the kind that makes it.
+fn annotated(
+    kind: OverlayKind,
+    clip: &Clip,
+    sourced: &mut BTreeSet<ClipId>,
+    text_cards: &mut BTreeSet<ClipId>,
+) -> Result<(OverlayKind, OffOutputAnnotation), ReviewExpectationError> {
+    let annotation = OffOutputAnnotation {
+        element: clip.id,
+        sourced: sourced.remove(&clip.id),
+        text_card: text_cards.remove(&clip.id),
+    };
+    if !annotation.text_card {
+        return Ok((kind, annotation));
+    }
+    if kind != OverlayKind::Title {
+        return Err(ReviewExpectationError::AnnotationTextCard(clip.id));
+    }
+    Ok((OverlayKind::Card, annotation))
+}
+
+/// The captions, titles and cards drawn inside composite shots, once for each
+/// place one is drawn. Their text counts towards delivery like any other, but
+/// where they land on the output is not followed, so their pixels stay
+/// unchecked and the overlay row cannot pass.
+fn shot_overlays(
+    input: &ReviewExpectationInput<'_>,
+    shots: &[ShotPictureRun],
+    sourced: &mut BTreeSet<ClipId>,
+    text_cards: &mut BTreeSet<ClipId>,
+    annotated_off_output: &mut Vec<OffOutputAnnotation>,
+    work: &mut DerivationWork,
+) -> Result<Vec<ReviewOverlay>, ReviewExpectationError> {
+    let document = input.document;
+    let mut elements = BTreeMap::new();
+    for track in (document.reachable_tracks().into_iter()).skip(document.tracks.len()) {
+        if track.kind != TrackKind::Video {
+            continue;
+        }
+        for clip in &track.clips {
+            if let Some(kind) = element_kind(document, clip) {
+                let (kind, annotation) = annotated(kind, clip, sourced, text_cards)?;
+                elements.insert(clip.id, (clip, kind, annotation));
+            }
+        }
+    }
+    let mut places: BTreeMap<&[ClipId], Vec<&ShotPictureRun>> = BTreeMap::new();
+    for run in shots {
+        if (run.clip_path.last()).is_some_and(|id| elements.contains_key(id)) {
+            places.entry(&run.clip_path).or_default().push(run);
+        }
+    }
+    work.charge(shots.len() + elements.len())?;
+    let mut overlays = Vec::new();
+    let mut on_output = BTreeSet::new();
+    for (path, runs) in places {
+        let Some((clip, kind, annotation)) = path.last().and_then(|id| elements.get(id)) else {
+            continue;
+        };
+        let mut visible = Vec::new();
+        for run in &runs {
+            let output = output_frames(run.project.clone(), document.fps, input.settings.fps)?;
+            if !output.is_empty() {
+                visible.push(OverlayBoundsRun {
+                    output: times(output, input.settings.fps)?,
+                    bounds: Err(OverlayUnknown::InsideShot),
+                });
+            }
+        }
+        let (Some(first), Some(last), false) = (runs.first(), runs.last(), visible.is_empty())
+        else {
+            continue;
+        };
+        bound("elements", overlays.len() + 1, MAX_REVIEW_ELEMENTS)?;
+        on_output.insert(clip.id);
+        let (text, pixels, _) = base(input, clip);
+        overlays.push(ReviewOverlay {
+            element: clip.id,
+            kind: *kind,
+            cue: times(first.project.start..last.project.end, document.fps)?,
+            visible,
+            text,
+            pixels,
+            sourced: annotation.sourced,
+        });
+    }
+    for (id, (_, _, annotation)) in elements {
+        if !on_output.contains(&id) {
+            retain_off_output(annotation, annotated_off_output);
+        }
+    }
+    Ok(overlays)
 }
 
 fn retain_off_output(annotation: OffOutputAnnotation, output: &mut Vec<OffOutputAnnotation>) {

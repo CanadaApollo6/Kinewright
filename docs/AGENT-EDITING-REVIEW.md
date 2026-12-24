@@ -21,7 +21,7 @@ the surrounding silence and the picture together.
 | --- | --- |
 | The ordinary agent can [audition a range](#audition-a-range) of source, program or proposed edit with sound. | The installed Codex CLI carries ordered pictures and a separate WAV. For every frame, request up to 48 frames or 24 per cut in a comparison. |
 | Studio keeps evidence tied to a revision, and its reviewer can request decoded stills from an output. | The Studio [source evidence reader](../crates/kinewright-agent/src/writer_host/task_context.rs) returns at most 2,048 bytes per frame or audio sample. For common YUV footage this is a prefix of the first plane. At 48 kHz stereo float it is about 5 ms of audio. These are useful decode checks. They cannot convey a performance. |
-| Range review follows picture, sound and cached words through nested shots. | [Studio version review](../crates/kinewright-agent/src/writer_host/review_expectations.rs) still refuses a visible composite. Open the shot to [edit its transcript or inspect its beats](MO3-COMPOSITE-SHOTS.md). |
+| Range review follows picture, sound and cached words through nested shots. | [Studio version review](../crates/kinewright-agent/src/writer_host/review_expectations.rs) follows shots too, but [does not compare their picture with its sources](MO3-COMPOSITE-SHOTS.md#in-a-studio-version-review). Open the shot to [edit its transcript or inspect its beats](MO3-COMPOSITE-SHOTS.md). |
 | A prepared plan can be checked against a project revision and applied as one undo step. The editor can [loop a branch against the live edit](#compare-two-cuts-in-the-desktop-editor) before merging. | The desktop player needs a branch or two retained Studio versions. A plan that exists only as a preview is available through the agent’s range review. |
 
 ### What I verified locally
@@ -723,8 +723,9 @@ audio falls silent. Use the full-resolution monitor for finishing decisions.
 ## Next steps for the same cut
 
 - Check the exported file against the reviewed ranges and identify any unchecked
-  intervals. Keep Studio's existing composite review refusal until the
-  evidence accounts for what played.
+  intervals. Studio's version review already names the frames it skipped because
+  a composite shot draws on them. Compare those frames too, and check titles
+  [inside a shot](MO3-COMPOSITE-SHOTS.md#in-a-studio-version-review).
 
 ## A practical acceptance edit
 

@@ -498,6 +498,7 @@ fn segment_id(clip: u64, lane: ReviewLane, at: u64) -> ReviewSegmentId {
         clip: ClipId(clip),
         lane,
         project_start: TimeCode(i64::try_from(at).unwrap()),
+        nested: 0,
     }
 }
 
@@ -522,6 +523,7 @@ fn segments_of(
         segments.push(ReviewSegment {
             id: segment_id(clip, ReviewLane::Video, at),
             track,
+            inside: Vec::new(),
             asset,
             source: source_span.clone(),
             project: as_tc(at)..as_tc(at + length),
@@ -538,6 +540,7 @@ fn segments_of(
     segments.push(ReviewSegment {
         id: segment_id(clip, ReviewLane::Audio, at),
         track,
+        inside: Vec::new(),
         asset,
         source: source_span,
         project: as_tc(at)..as_tc(at + length),
@@ -1268,6 +1271,116 @@ fn ja1_s5a_edit_defects_come_from_the_document() {
         none,
     );
     assert_pass("muted", &report.structure);
+}
+
+/// Move the second kept range into a composite shot, 6 dB down inside it and
+/// 6 dB up outside, so the cut sounds the same. `inside` edits the shot.
+fn into_shot(
+    document: &mut Document,
+    expectations: &mut ReviewExpectations,
+    inside: impl FnOnce(&mut Clip),
+) {
+    let leaf = ClipId(2);
+    kinewright_core::apply_batch(
+        document,
+        &[kinewright_core::Operation::MakeComposite {
+            composite: kinewright_core::CompositeId(1),
+            name: "Shot".into(),
+            clips: vec![leaf],
+        }],
+    )
+    .unwrap();
+    let clip = (document.composites[0].tracks.iter_mut())
+        .flat_map(|track| &mut track.clips)
+        .find(|clip| clip.id == leaf)
+        .unwrap();
+    clip.audio_gain_tenth_db = -60;
+    inside(clip);
+    let (track, shown) = (document.tracks.iter_mut())
+        .find_map(|track| {
+            let id = track.id;
+            (track.clips.iter_mut())
+                .find(|clip| clip.content.composite().is_some())
+                .map(|clip| (id, clip))
+        })
+        .unwrap();
+    shown.audio_gain_tenth_db = 60;
+    let shown = shown.id;
+    let moved = |id: &mut ReviewSegmentId| {
+        if id.clip == leaf {
+            (id.clip, id.nested) = (shown, 1);
+        }
+    };
+    for segment in &mut expectations.segments {
+        if segment.id.clip == leaf {
+            segment.track = track;
+            segment.inside = vec![leaf];
+            if segment.id.lane == ReviewLane::Video {
+                segment.sampling = SegmentSampling::InsideShot { source_fps: fps() };
+            }
+        }
+        moved(&mut segment.id);
+    }
+    let ReviewInventory::Present { first, rest } = &mut expectations.kept_words else {
+        panic!("the cut has kept words");
+    };
+    for word in std::iter::once(first).chain(rest) {
+        moved(&mut word.segment);
+    }
+}
+
+/// A composite shot's sound is compared through its levels, its picture is
+/// named as skipped, and a frame it leaves empty is a hole.
+#[test]
+fn mo3_a_shot_is_heard_and_its_skipped_picture_is_named() {
+    let sources = Sources::new("mo3-review-shot", Look::default());
+    let cut = standard_cut();
+    let check = |encoded: &Encoded, inside: fn(&mut Clip)| {
+        check_doc(
+            &sources,
+            &cut,
+            encoded,
+            &TechnicalScanConfig::default(),
+            &RetainedSpeechConfig::default(),
+            |document, expectations| into_shot(document, expectations, inside),
+            |_| {},
+        )
+        .report
+    };
+    let clean = encode_review(&sources, "shot", &cut, Seed::Clean, PLAIN);
+    let report = check(&clean, |_| {});
+    assert_pass("shot", &report.speech);
+    assert_pass("shot", &report.defects);
+    assert_eq!(
+        report.excluded,
+        [ExcludedSpan {
+            reason: ExclusionReason::CompositeShot,
+            output_us: [frame_us(60), frame_us(120)],
+        }]
+    );
+
+    // A word lost inside the shot is found against its source.
+    let missing = encode_review(&sources, "shot-word", &cut, Seed::MissingWord, PLAIN);
+    let report = check(&missing, |_| {});
+    assert_eq!(report.speech.result, ReviewRowResult::Failed);
+    assert!(
+        (report.speech).has(|kind| matches!(kind, FindingKind::WordMissing { word_index: 6, .. }))
+    );
+
+    // A fade inside is not modelled, so the sound is undecided, not passed.
+    let report = check(&clean, |clip| clip.audio_fade_in_frames = TimeCode(10));
+    assert_eq!(report.speech.result, ReviewRowResult::Unknown);
+    assert!((report.defects).has(
+        |kind| matches!(kind, FindingKind::SoundNotCompared { reason }
+        if reason == "fades inside a composite shot")
+    ));
+
+    // The clip showing the shot runs ten frames past what is inside it.
+    let report = check(&clean, |clip| clip.source_range.end.0 -= 10);
+    let hole = (report.defects.findings.iter())
+        .find(|finding| finding.kind == FindingKind::TimelineHole)
+        .expect("the empty end of the shot is a hole");
+    assert_eq!(hole.output_us, [frame_us(110), frame_us(120)]);
 }
 
 /// Encode-level sound defects, per channel, against the mapped source.

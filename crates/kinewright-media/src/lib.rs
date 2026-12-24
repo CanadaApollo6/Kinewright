@@ -53,6 +53,7 @@ mod transcript;
 // JA-1 S3 C5
 mod review_output;
 pub mod review_scan;
+mod review_shots;
 // JA-1 S5a C6
 mod review_overlays;
 mod review_stills;
@@ -63,6 +64,7 @@ pub use review_overlays::{
     OverlayElementStatus, OverlayElementSummary, OverlayFinding, OverlayFindingKind,
     OverlayVerificationConfig, OverlayVerificationReport, ReviewReadSeek, verify_review_overlays,
 };
+pub use review_shots::{ShotPicture, ShotPictureRun, shot_picture_runs};
 pub use review_stills::{
     DecodedReviewStill, DecodedReviewStillsPage, DroppedReviewStill, MAX_DROPPED_SAMPLES_RECORDED,
     MAX_REVIEW_STILLS, MAX_STILL_LONG_EDGE, MAX_STILL_PAGES_PER_ATTEMPT, MAX_STILL_PNG_BYTES,
@@ -212,7 +214,7 @@ use kinewright_core::MediaError;
 pub use analysis::{MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_FILES, MAX_WAVEFORM_PEAKS};
 pub use audio::{
     REVIEW_AUDIO_RATE, ReviewAudioSpan, decode_audio_range, hum_removal_magnitude_db,
-    parametric_eq_magnitude_db, review_audio_spans,
+    parametric_eq_magnitude_db, review_audio_spans, review_shot_audio_spans,
 };
 pub use builtin_looks::{
     BUILTIN_IDENTITY_SIZE, BUILTIN_LOOK_DOMAIN_MAX, BUILTIN_LOOK_DOMAIN_MIN, BUILTIN_LOOK_SHA256,

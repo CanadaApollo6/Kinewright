@@ -5,10 +5,10 @@
 use std::fs::File;
 
 use kinewright_core::{
-    AudioLoudness, Document, ExactMicros, ExportCancellation, MediaError, TrackId,
+    AudioLoudness, AudioMix, ExactMicros, ExportCancellation, MediaError, TrackId,
 };
 
-use super::plan::{Plan, samples_at};
+use super::plan::{AudioPart, Plan, samples_at};
 use super::reader::{AudioReader, Placement, open_input};
 use super::{MAX_SOURCE_HOP_ENTRIES, MAX_TIMING_EVENTS, ReviewScanInputs, TechnicalScanConfig};
 use crate::audio::{AudioDecoder, ClipAudioShaping};
@@ -342,11 +342,10 @@ fn scan_output(
 
 /// Static gain in dB the mix applies to `track` per output channel: its
 /// fader, its buses' faders, the master fader and the track's pan under the
-/// document's pan law (R11). Automation is not static (see
+/// mix's pan law (R11). Automation is not static (see
 /// `plan::uncomparable`). A channel the pan sends nothing to is at the dB
 /// floor.
-fn static_db(document: &Document, track: TrackId, channels: u16) -> [f64; 2] {
-    let mix = &document.audio_mix;
+fn static_db(mix: &AudioMix, track: TrackId, channels: u16) -> [f64; 2] {
     let track_gain = mix
         .tracks
         .iter()
@@ -376,6 +375,20 @@ fn static_db(document: &Document, track: TrackId, channels: u16) -> [f64; 2] {
     })
 }
 
+/// [`static_db`] of the main timeline and of every level inside a composite
+/// shot, where the clips' own constant gains count too.
+fn part_static_db(main: &AudioMix, part: &AudioPart<'_>, channels: u16) -> [f64; 2] {
+    let mut total = static_db(main, part.segment.track, channels);
+    for level in &part.levels {
+        let clip = f64::from(level.clip.audio_gain_tenth_db) / 10.0;
+        let mix = static_db(level.mix, level.track.id, channels);
+        for (total, mix) in total.iter_mut().zip(mix) {
+            *total += mix + clip;
+        }
+    }
+    total
+}
+
 fn scan_sources(
     inputs: &ReviewScanInputs<'_>,
     plan: &Plan<'_>,
@@ -387,7 +400,7 @@ fn scan_sources(
         static_db: plan
             .audio
             .iter()
-            .map(|part| static_db(plan.document(), part.segment.track, output.channels))
+            .map(|part| part_static_db(&plan.document().audio_mix, part, output.channels))
             .collect(),
         ..SourceSound::default()
     };
@@ -452,6 +465,13 @@ fn decode_part(
     let project_start = ExactMicros::frames(segment.project.start, plan.project_fps)
         .map(|at| samples_at(at, rate))
         .map_err(|error| MediaError::Backend(super::reason(&error)))?;
+    // Sound inside a shot can start between two project frames. The mix shares
+    // the project's clock, so its output position is its project position.
+    let project_start = if segment.inside.is_empty() {
+        project_start
+    } else {
+        output_start
+    };
     let shaping = ClipAudioShaping::new(clip, plan.clip_duration(clip), rate, plan.project_fps);
     let mut decoder = AudioDecoder::open_with_source(
         &asset.path,

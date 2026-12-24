@@ -833,7 +833,7 @@ fn render_overlay_reference_still(
         if !seen_clips.contains(&planned_clip) {
             omitted_overlays.push(OmittedReferenceOverlay {
                 element: planned_clip,
-                reason: "planned overlay clip missing from frozen document".into(),
+                reason: unseen_overlay_reason(expectations, planned_clip).into(),
             });
         }
     }
@@ -856,6 +856,21 @@ fn render_overlay_reference_still(
         rgba8,
         omitted_overlays,
     })
+}
+
+/// Why a planned overlay is not on the main timeline.
+fn unseen_overlay_reason(expectations: &ReviewExpectations, element: ClipId) -> &'static str {
+    let inside_shot = (expectations.overlays.captions.known())
+        .chain(expectations.overlays.titles.known())
+        .chain(expectations.overlays.cards.known())
+        .any(|overlay| {
+            overlay.element == element && crate::review_overlays::is_inside_shot(overlay)
+        });
+    if inside_shot {
+        crate::review_overlays::INSIDE_SHOT
+    } else {
+        "planned overlay clip missing from frozen document"
+    }
 }
 
 #[allow(

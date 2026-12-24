@@ -19,7 +19,8 @@ use kinewright_core::{
     FrameRounding, MediaError, Rational, TimeCode, TitlePixelBounds, TrackKind,
     map_frames_with_rounding,
     output_review::{
-        OverlayKind, OverlayPixels, OverlayText, ReviewExpectations, ReviewOverlay, ReviewRowResult,
+        OverlayKind, OverlayPixels, OverlayText, OverlayUnknown, ReviewExpectations, ReviewOverlay,
+        ReviewRowResult,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -1412,6 +1413,14 @@ impl OverlayRunState {
     }
 }
 
+/// Why nothing measures an overlay drawn inside a composite shot.
+pub(crate) const INSIDE_SHOT: &str =
+    "drawn inside a composite shot, where version review cannot check its pixels";
+
+pub(crate) fn is_inside_shot(overlay: &ReviewOverlay) -> bool {
+    (overlay.visible.iter()).any(|run| run.bounds == Err(OverlayUnknown::InsideShot))
+}
+
 fn find_clip(document: &Document, id: ClipId) -> Option<&Clip> {
     document
         .tracks
@@ -1430,6 +1439,9 @@ fn build_overlay_schedule(
 ) -> Result<OverlaySchedule, String> {
     if overlay.visible.is_empty() {
         return Err("overlay has no visible runs".into());
+    }
+    if is_inside_shot(overlay) {
+        return Err(INSIDE_SHOT.into());
     }
 
     let Some(clip) = find_clip(frozen_document, overlay.element) else {

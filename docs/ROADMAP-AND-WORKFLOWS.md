@@ -723,8 +723,9 @@ scale, rotation and anchor; seven blend modes, adjustment and solid clips, still
 push, slide and wipe transitions; a GPU compositor on one shared preview/export path with
 CPU-reference twins; and an agent tracker that prepares keyframe operations.
 
-MO3 added composite shots: layers can be grouped into one clip, reused, nested and opened
-on their own.
+MO3 added composite shots. Layers can be grouped into one clip, reused, nested and opened
+on their own. [Studio review](MO3-COMPOSITE-SHOTS.md) follows repeated and nested shots.
+Picture inside a shot still needs visual review.
 
 Masks, colour windows, reframing and graphic layers can follow motion.
 Graphic tracking handles position, uniform scale and rotation. The editor

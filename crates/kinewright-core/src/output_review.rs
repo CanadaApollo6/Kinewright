@@ -67,6 +67,18 @@ pub struct ReviewSegmentId {
     pub lane: ReviewLane,
     /// Project start of the enabled run. A clip may contribute several runs.
     pub project_start: TimeCode,
+    /// 0 for a clip on the main timeline. Otherwise `clip` shows a composite
+    /// shot, and this numbers the stretches found inside shots, from 1.
+    #[serde(default, skip_serializing_if = "on_main_timeline")]
+    pub nested: u32,
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes a reference"
+)]
+const fn on_main_timeline(nested: &u32) -> bool {
+    *nested == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,12 +101,20 @@ pub enum SegmentSampling {
         frame: TimeCode,
         source_fps: Rational,
     },
+    /// The frames are drawn inside a composite shot, so an output frame is not
+    /// a copy of one source frame. Source below covers every frame drawn.
+    InsideShot { source_fps: Rational },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewSegment {
     pub id: ReviewSegmentId,
+    /// The main-timeline track holding `id.clip`.
     pub track: TrackId,
+    /// The clips followed inside the shot `id.clip` shows, ending with the one
+    /// that plays `asset`. Empty on the main timeline.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inside: Vec<ClipId>,
     pub asset: AssetId,
     pub source: ReviewSpan,
     pub project: Range<TimeCode>,
@@ -178,6 +198,8 @@ pub enum OverlayUnknown {
     GeometryUnavailable,
     UpperLayerGeometry,
     NotVisible,
+    /// Drawn inside a composite shot, where output bounds are not followed.
+    InsideShot,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +227,7 @@ pub struct ReviewOverlay {
     pub element: ClipId,
     pub kind: OverlayKind,
     /// Half-open authored cue, before visibility trims. Caption agreement uses this range.
+    /// Inside a composite shot it runs from the first frame shown to the last.
     pub cue: ReviewSpan,
     /// Expected visible intervals with constant output-pixel bounds.
     /// An unresolved geometry run retains its interval and the refusal reason.
