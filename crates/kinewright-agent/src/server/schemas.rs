@@ -2090,6 +2090,12 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         )
         .with_annotations(read_only()),
         Tool::new(
+            "plan_graphic_copy",
+            "Use a title shot as a template for an independent lower third or graphic. Use get_composite_shot to find the original clip ids. Include only the text and solid colors to change. The shot may contain titles, solids and adjustment layers. Places a full-length copy at a main timeline frame, using the top video track if free or adding one. Review the prepared_edit_plan before commit_edit_plan. The original and other copies stay unchanged.",
+            schema_object::<super::graphic_copies::Request>(),
+        )
+        .with_annotations(read_only()),
+        Tool::new(
             "get_source_info",
             "Inspect one asset as source media with optional exact source-frame in/out marks. Returns the evidence snapshot's timeline_revision, typed compatible video/audio destinations with track ids and sync-lock state, technical metadata, cached transcript words, speaker labels, scene boundaries, beats, and analysis lifecycle for that range.",
             schema_object::<SourceInfoArgs>(),

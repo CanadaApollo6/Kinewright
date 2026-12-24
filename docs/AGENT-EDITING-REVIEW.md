@@ -395,6 +395,53 @@ Use `correct` with the complete replacement `corrections` list. Check
 `clip`, `effect` and, for a colour window, `window`. Use `remove` for an
 unused track. Each of these actions also takes `name` and `expected_revision`.
 
+### Reuse a lower third with a new name
+
+Group the name, role and colour bar into a [composite shot](MO3-COMPOSITE-SHOTS.md).
+Keep that shot for the first guest. To add the next guest, move the playhead
+on the main timeline and choose **Use as template…** on the shot's card in
+the media bin. Name the copy, change the titles and solid colours, and
+check the start, length and track. Choose **Place copy**.
+
+Double-click the new clip to edit its layers. Each copy has its own text,
+colours, effects and keyframes. One Undo removes the placement and the
+new shot together. For another use that should change whenever the
+original changes, choose **Add to timeline** instead.
+
+The shot must match the project's frame size and rate. Use at least one
+title, with optional solids and adjustment layers. Leave footage, audio,
+nested shots and linked motion outside the template. The limit is 128
+tracks, layers, effects and markers combined. Copies keep the visible
+length of each trimmed layer and start its source range at zero. Empty
+audio tracks, mix settings and unused motion paths stay with the original.
+
+#### Make a copy as an agent
+
+Find the shot in `get_timeline_state`, then read its layer IDs with
+`get_composite_shot`. Call `plan_graphic_copy` through `invoke_capability`.
+For example, if shot 1 has a title on clip 2 and a solid on clip 1, these
+arguments prepare a new guest at frame 150.
+
+```json
+{
+  "expected_revision": 7,
+  "composite": 1,
+  "name": "Guest two",
+  "at": 150,
+  "fields": [
+    {"clip": 2, "text": "Robin Wu"},
+    {"clip": 1, "color": {"r": 12, "g": 23, "b": 34}}
+  ]
+}
+```
+
+Omit any field to keep its original value. The full shot goes on the
+top video track if it fits, or on a new track above it. Supply `track_id`
+to require a particular free video track. Review the returned placement
+and `prepared_edit_plan`, then pass its `plan_id` and `expected_revision`
+to `commit_edit_plan`. After committing, use the new shot ID in
+`placement.composite` to inspect the copy.
+
 ### Reuse animation
 
 Open **Plan move…** on the clip with the finished animation. Select

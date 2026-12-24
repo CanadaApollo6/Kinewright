@@ -1,7 +1,7 @@
 //! The person's latest desired value survives a temporarily full manual door.
 use crate::joined_thread::JoinedThread;
 use kinewright_core::{Command, CoreDisconnected, CoreMutationRefusal, Event, TimelineRevision};
-use kinewright_project::operation_actor::{ManualPermit, Refusal};
+use kinewright_project::operation_actor::{ManualPermit, Notification, Refusal};
 use std::collections::VecDeque;
 
 pub(crate) const PENDING_ACTIONS: usize = 16;
@@ -33,6 +33,22 @@ impl From<kinewright_project::operation_actor::Error> for ManualSendError {
         Self::Disconnected
     }
 }
+
+pub(crate) fn is_backpressure(reply: &Notification) -> bool {
+    matches!(
+        reply,
+        Ok(Event::MutationRefused {
+            reason: CoreMutationRefusal::ManualBackpressure,
+            ..
+        }) | Err(Refusal {
+            error: kinewright_project::operation_actor::Error::Protocol(
+                kinewright_project::operation_protocol::Conflict::Backpressure,
+            ),
+            ..
+        })
+    )
+}
+
 struct PendingAction {
     // The identity stays here while Core owns a copy of the command.
     gesture: Option<String>,
@@ -330,19 +346,7 @@ impl ManualEdits {
             }
             let action = self.actions.front_mut().expect("in-flight action retained");
             match result {
-                Ok(
-                    Ok(Event::MutationRefused {
-                        reason: CoreMutationRefusal::ManualBackpressure,
-                        ..
-                    })
-                    | Err(Refusal {
-                        error:
-                            kinewright_project::operation_actor::Error::Protocol(
-                                kinewright_project::operation_protocol::Conflict::Backpressure,
-                            ),
-                        ..
-                    }),
-                ) => {
+                Ok(reply) if is_backpressure(&reply) => {
                     // Only acknowledgement can cure this refusal. A newer gesture value wins.
                     #[cfg(all(test, target_os = "linux"))]
                     {

@@ -1052,10 +1052,18 @@ impl KinewrightApp {
             });
         });
         let document = Arc::clone(&self.focused().document);
-        for shot in &document.composites {
-            self.shot_card(ui, &document, shot);
-            ui.add_space(space::ONE);
-        }
+        // Every copy of a template is a shot, so the list scrolls and leaves
+        // room for the media under it.
+        egui::ScrollArea::vertical()
+            .id_salt("shot-list")
+            .max_height((ui.available_height() * 0.5).max(120.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for shot in &document.composites {
+                    self.shot_card(ui, &document, shot);
+                    ui.add_space(space::ONE);
+                }
+            });
         ui.add_space(space::ONE);
         ui.separator();
         ui.add_space(space::ONE);
@@ -1108,7 +1116,9 @@ impl KinewrightApp {
                 }
                 let add = ui
                     .add_enabled(!inside_itself, egui::Button::new("Add to timeline").small())
-                    .on_hover_text("Show this shot at the playhead")
+                    .on_hover_text(
+                        "Show this shot at the playhead. Edits to it show everywhere it is used",
+                    )
                     .on_disabled_hover_text("A shot cannot be placed inside itself");
                 crate::mixer_ui::record_keyed_rect("shot_add", shot.id.0, add.rect);
                 if add.clicked() {
@@ -1131,6 +1141,7 @@ impl KinewrightApp {
                     });
                 });
             });
+            self.graphic_copy_button(ui, shot);
         });
     }
 

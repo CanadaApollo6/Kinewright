@@ -87,6 +87,7 @@ mod provider_stderr;
 #[cfg(feature = "eval-harness")]
 #[doc(hidden)]
 pub use provider_stderr::witness as adapter_stderr_witness;
+pub mod graphic_copy;
 mod render;
 mod runtime;
 mod schema;

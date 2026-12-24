@@ -1,0 +1,499 @@
+//! Placing an independent copy of a lower third, with its own words and colours.
+
+use std::collections::BTreeMap;
+
+use kinewright_core::{
+    COMPOSITE_NAME_MAX_BYTES, Clip, ClipContent, ClipId, CompositeId, CompositeShot, Document,
+    MAIN_TIMELINE, OpError, Operation, ParamValue, SolidColor, TimeCode, TitleParameterKind, Track,
+    TrackId, TrackKind, title_parameter_descriptor,
+};
+
+/// The most tracks, layers, effects and markers one shot can have together.
+/// Core checks the whole project after each step, so this bounds the wait.
+const MAX_PARTS: usize = 128;
+
+/// One value a copy can change, named by the layer in the original shot.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Field {
+    Text {
+        clip: ClipId,
+        #[serde(rename = "text")]
+        value: String,
+    },
+    Color {
+        clip: ClipId,
+        #[serde(rename = "color")]
+        value: SolidColor,
+    },
+}
+
+impl Field {
+    const fn clip(&self) -> ClipId {
+        match self {
+            Self::Text { clip, .. } | Self::Color { clip, .. } => *clip,
+        }
+    }
+}
+
+/// One atomic edit that adds the copy and shows it on the main timeline.
+#[derive(Debug)]
+pub struct Plan {
+    pub operations: Vec<Operation>,
+    /// The new shot.
+    pub composite: CompositeId,
+    /// The clip that shows the new shot on the main timeline.
+    pub clip: ClipId,
+    /// The main timeline track that clip is on.
+    pub track: TrackId,
+    pub creates_track: bool,
+    pub duration: TimeCode,
+}
+
+/// Every title and solid colour in the shot, from the bottom track up and then
+/// in time order.
+///
+/// # Errors
+///
+/// Returns why the shot cannot be copied.
+pub fn fields(document: &Document, source: CompositeId) -> Result<Vec<Field>, String> {
+    Ok(layers(template(document, source)?)
+        .filter_map(|clip| match &clip.content {
+            ClipContent::Title(title) => Some(Field::Text {
+                clip: clip.id,
+                value: title.text.clone(),
+            }),
+            ClipContent::Solid(color) => Some(Field::Color {
+                clip: clip.id,
+                value: *color,
+            }),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Plan a copy of `source` called `name`, starting at frame `at` of the main
+/// timeline. The editor submits the batch to Core, and the agent validates it
+/// when preparing an edit plan. Building a draft never applies the batch.
+///
+/// `changes` replace the text and colours of the layers they name, and every
+/// other layer stays as it is. With no `track`, the copy goes on the topmost
+/// video track, or on a new one above it when that track is not free.
+///
+/// # Errors
+///
+/// Returns why the shot cannot be copied, or which name, change or position
+/// was refused.
+pub fn plan(
+    document: &Document,
+    source: CompositeId,
+    name: &str,
+    at: TimeCode,
+    track: Option<TrackId>,
+    changes: &[Field],
+) -> Result<Plan, String> {
+    let shot = template(document, source)?;
+    let name = new_name(document, name)?;
+    let changes = changes_by_layer(shot, changes)?;
+    let existing = destination(document, track, at, shot.duration)?;
+
+    let composite = document
+        .next_composite_id()
+        .map_err(|error| error.to_string())?;
+    let mut clip_ids = document
+        .next_clip_id()
+        .map_err(|error| error.to_string())?
+        .0..=u64::MAX;
+    let mut track_ids = document
+        .next_track_id()
+        .map_err(|error| error.to_string())?
+        .0..=u64::MAX;
+    let mut next_clip = || clip_ids.next().map(ClipId).ok_or("No clip ids are left.");
+    let mut next_track = || {
+        track_ids
+            .next()
+            .map(TrackId)
+            .ok_or("No track ids are left.")
+    };
+
+    let mut operations = vec![Operation::AddComposite {
+        composite,
+        name: name.to_owned(),
+    }];
+    for original in video_tracks(shot) {
+        let Track {
+            id: _,
+            kind: _,
+            name,
+            sync_lock,
+            clips,
+        } = original;
+        let id = next_track()?;
+        let mut inside = vec![add_video_track(id, name.clone(), *sync_lock)];
+        for clip in clips {
+            copy_layer(
+                clip,
+                next_clip()?,
+                id,
+                changes.get(&clip.id).copied(),
+                &mut inside,
+            )?;
+        }
+        operations.extend(inside.into_iter().map(|step| step.inside(composite)));
+    }
+    operations.extend(shot.markers.iter().map(|marker| {
+        Operation::AddMarker {
+            marker: marker.clone(),
+        }
+        .inside(composite)
+    }));
+
+    let clip = next_clip()?;
+    let track = if let Some(track) = existing {
+        track
+    } else {
+        let id = next_track()?;
+        operations.push(add_video_track(id, None, true));
+        id
+    };
+    operations.push(Operation::AddCompositeClip {
+        track,
+        composite,
+        at,
+        source: TimeCode::ZERO..shot.duration,
+    });
+
+    Ok(Plan {
+        operations,
+        composite,
+        clip,
+        track,
+        creates_track: existing.is_none(),
+        duration: shot.duration,
+    })
+}
+
+fn add_video_track(id: TrackId, name: Option<String>, sync_lock: bool) -> Operation {
+    Operation::AddTrack {
+        track: Track {
+            id,
+            kind: TrackKind::Video,
+            name,
+            sync_lock,
+            clips: Vec::new(),
+        },
+    }
+}
+
+fn video_tracks(shot: &CompositeShot) -> impl Iterator<Item = &Track> {
+    shot.tracks
+        .iter()
+        .filter(|track| track.kind == TrackKind::Video)
+}
+
+fn layers(shot: &CompositeShot) -> impl Iterator<Item = &Clip> {
+    video_tracks(shot).flat_map(|track| &track.clips)
+}
+
+fn template(document: &Document, source: CompositeId) -> Result<&CompositeShot, String> {
+    if document.timeline_id() != MAIN_TIMELINE {
+        return Err("Go back to the main timeline to add a copy of a shot.".into());
+    }
+    let shot = document
+        .composite(source)
+        .ok_or("This shot is no longer in the project.")?;
+    // Named in full so a new field cannot be left out of copies unnoticed. The
+    // mix is left out on purpose, because nothing in the shot makes a sound.
+    let CompositeShot {
+        id: _,
+        name: _,
+        tracks,
+        markers,
+        audio_mix: _,
+        fps,
+        resolution,
+        duration: _,
+    } = shot;
+    if *fps != document.fps || *resolution != document.resolution {
+        return Err(
+            "This shot has a different frame size or frame rate from the main timeline.".into(),
+        );
+    }
+    if tracks
+        .iter()
+        .any(|track| track.kind == TrackKind::Audio && !track.clips.is_empty())
+    {
+        return Err("This shot has sound. Only shots made of graphics can be copied.".into());
+    }
+    let parts = layers(shot).fold(tracks.len() + markers.len(), |parts, clip| {
+        parts + 1 + clip.effects.len()
+    });
+    if parts > MAX_PARTS {
+        return Err(format!(
+            "This shot has {parts} tracks, layers, effects and markers. The limit for a copy is {MAX_PARTS}."
+        ));
+    }
+    for clip in layers(shot) {
+        check_layer(clip)?;
+    }
+    if !layers(shot).any(|clip| clip.content.title().is_some()) {
+        return Err("This shot has no title to change.".into());
+    }
+    if document.motion_tracks.values().any(|track| {
+        track.timeline == source && (track.source_clip.is_some() || !track.followers.is_empty())
+    }) {
+        return Err(
+            "A layer in this shot is linked to a motion track, and a copy would lose the link."
+                .into(),
+        );
+    }
+    Ok(shot)
+}
+
+fn check_layer(clip: &Clip) -> Result<(), String> {
+    match clip.content {
+        ClipContent::Title(_) | ClipContent::Solid(_) | ClipContent::Adjustment => {}
+        ClipContent::Media | ClipContent::Freeze(_) => {
+            return Err(format!(
+                "Layer {} shows a media file. Only titles, solids and adjustment layers can be copied.",
+                clip.id
+            ));
+        }
+        ClipContent::Composite(_) => {
+            return Err(format!(
+                "Layer {} shows another shot. Only titles, solids and adjustment layers can be copied.",
+                clip.id
+            ));
+        }
+    }
+    if clip.link.is_some() {
+        return Err(format!(
+            "Layer {} is linked to another clip. Unlink it before copying the shot.",
+            clip.id
+        ));
+    }
+    // Everything `copy_layer` carries over. Any other setting shows up here as
+    // a difference. Core ignores the asset of a layer that shows no media.
+    let kept = Clip {
+        asset: clip.asset,
+        effects: clip.effects.clone(),
+        transition_in: clip.transition_in.clone(),
+        enabled: clip.enabled,
+        enabled_curve: clip.enabled_curve.clone(),
+        blend_mode: clip.blend_mode,
+        ..Clip::showing(
+            clip.id,
+            clip.content.clone(),
+            clip.source_range.clone(),
+            clip.timeline_start,
+        )
+    };
+    if kept != *clip {
+        return Err(format!(
+            "Layer {} has a setting that a copy cannot keep.",
+            clip.id
+        ));
+    }
+    Ok(())
+}
+
+/// Recreate one layer as clip `id` on `track`, inside the new shot.
+///
+/// A layer trimmed at its start gets a range that starts at 0. Its position,
+/// length and keys do not depend on where the range starts.
+fn copy_layer(
+    clip: &Clip,
+    id: ClipId,
+    track: TrackId,
+    change: Option<&Field>,
+    operations: &mut Vec<Operation>,
+) -> Result<(), String> {
+    let at = clip.timeline_start;
+    let duration = clip
+        .source_range
+        .end
+        .checked_sub(clip.source_range.start)
+        .ok_or_else(|| format!("Layer {} has no valid length.", clip.id))?;
+    match &clip.content {
+        ClipContent::Title(title) => {
+            operations.push(Operation::AddTitle {
+                track,
+                at,
+                duration,
+                title: title.clone(),
+            });
+            // Core refits a word reveal when text changes on an existing title.
+            if let Some(Field::Text { value, .. }) = change
+                && *value != title.text
+            {
+                operations.push(Operation::SetTitleParam {
+                    clip: id,
+                    name: "text".to_owned(),
+                    value: ParamValue::Text(value.clone()),
+                });
+            }
+        }
+        ClipContent::Solid(color) => operations.push(Operation::AddSolidClip {
+            track,
+            timeline_start: at,
+            duration,
+            color: match change {
+                Some(Field::Color { value, .. }) => *value,
+                _ => *color,
+            },
+        }),
+        ClipContent::Adjustment => operations.push(Operation::AddAdjustmentClip {
+            track,
+            timeline_start: at,
+            duration,
+            effects: clip.effects.clone(),
+        }),
+        ClipContent::Media | ClipContent::Freeze(_) | ClipContent::Composite(_) => {
+            return check_layer(clip);
+        }
+    }
+    if clip.content != ClipContent::Adjustment {
+        operations.extend(clip.effects.iter().map(|effect| Operation::AddEffect {
+            clip: id,
+            effect: effect.clone(),
+        }));
+    }
+    if let Some(transition) = &clip.transition_in {
+        operations.push(Operation::AddTransition {
+            clip: id,
+            transition: transition.clone(),
+        });
+    }
+    if !clip.enabled {
+        operations.push(Operation::SetClipEnabled {
+            clip: id,
+            enabled: false,
+        });
+    }
+    if clip.enabled_curve.is_some() {
+        operations.push(Operation::SetClipEnabledCurve {
+            clip: id,
+            curve: clip.enabled_curve.clone(),
+        });
+    }
+    if !clip.blend_mode.is_normal() {
+        operations.push(Operation::SetClipBlendMode {
+            clip: id,
+            blend_mode: clip.blend_mode,
+        });
+    }
+    Ok(())
+}
+
+fn new_name<'a>(document: &Document, name: &'a str) -> Result<&'a str, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Name the new shot.".into());
+    }
+    if name.len() > COMPOSITE_NAME_MAX_BYTES {
+        return Err(format!(
+            "Use a shot name of at most {COMPOSITE_NAME_MAX_BYTES} bytes."
+        ));
+    }
+    if document
+        .composites
+        .iter()
+        .any(|shot| shot.name.trim() == name)
+    {
+        return Err(format!("There is already a shot called “{name}”."));
+    }
+    Ok(name)
+}
+
+fn changes_by_layer<'a>(
+    shot: &CompositeShot,
+    changes: &'a [Field],
+) -> Result<BTreeMap<ClipId, &'a Field>, String> {
+    let mut by_layer = BTreeMap::new();
+    for change in changes {
+        let id = change.clip();
+        let layer = layers(shot)
+            .find(|clip| clip.id == id)
+            .ok_or_else(|| format!("Layer {id} is not in this shot. Start the copy again."))?;
+        match (change, &layer.content) {
+            (Field::Text { value, .. }, ClipContent::Title(_)) => {
+                let TitleParameterKind::Text { maximum_characters } =
+                    title_parameter_descriptor("text")
+                        .expect("title text descriptor")
+                        .kind
+                else {
+                    unreachable!("title text takes a string")
+                };
+                if value.chars().count() > maximum_characters {
+                    return Err(OpError::TitleTextTooLong {
+                        maximum: maximum_characters,
+                    }
+                    .to_string());
+                }
+            }
+            (Field::Color { .. }, ClipContent::Solid(_)) => {}
+            (Field::Text { .. }, _) => {
+                return Err(format!("Layer {id} is not a title. Start the copy again."));
+            }
+            (Field::Color { .. }, _) => {
+                return Err(format!(
+                    "Layer {id} is not a solid colour. Start the copy again."
+                ));
+            }
+        }
+        if by_layer.insert(id, change).is_some() {
+            return Err(format!("Layer {id} is changed more than once."));
+        }
+    }
+    Ok(by_layer)
+}
+
+fn destination(
+    document: &Document,
+    requested: Option<TrackId>,
+    at: TimeCode,
+    duration: TimeCode,
+) -> Result<Option<TrackId>, String> {
+    if at < TimeCode::ZERO {
+        return Err("The copy cannot start before frame 0.".into());
+    }
+    let end = at
+        .checked_add(duration)
+        .ok_or("The copy would run past the last timeline frame.")?;
+    let is_free = |track: &Track| {
+        track.clips.iter().all(|clip| {
+            clip.timeline_start >= end
+                || document
+                    .clip_duration(clip)
+                    .ok()
+                    .and_then(|duration| clip.timeline_start.checked_add(duration))
+                    .is_some_and(|clip_end| clip_end <= at)
+        })
+    };
+    let Some(id) = requested else {
+        return Ok(document
+            .tracks
+            .iter()
+            .rev()
+            .find(|track| track.kind == TrackKind::Video)
+            .filter(|track| is_free(track))
+            .map(|track| track.id));
+    };
+    let track = document
+        .tracks
+        .iter()
+        .find(|track| track.id == id)
+        .ok_or_else(|| format!("Track {id} is not on the main timeline."))?;
+    if track.kind != TrackKind::Video {
+        return Err(format!("Track {id} is not a video track."));
+    }
+    if !is_free(track) {
+        return Err(format!(
+            "Track {id} already has a clip between frames {at} and {end}."
+        ));
+    }
+    Ok(Some(id))
+}
+
+#[cfg(test)]
+mod tests;
