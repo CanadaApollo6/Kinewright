@@ -218,6 +218,7 @@ fn class_name(name: &str) -> Option<&'static str> {
         | "set_track_automation"
         | "add_composite"
         | "rename_composite"
+        | "set_template_fields"
         | "add_composite_clip"
         | "make_composite" => Some("timeline_edit"),
         _ => None,

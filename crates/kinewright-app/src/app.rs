@@ -20,7 +20,8 @@ use kinewright_core::{
     LiveAudioChange, MAIN_TIMELINE, MediaAsset, MediaError, MediaEvent, MixNoiseProfileRequest,
     MixSpectrumPoint, NOISE_PROFILE_BAND_COUNT, NOISE_PROFILE_PARAMETER_NAMES, Observed, Operation,
     ParamValue, Playback, PlaybackState, PolicyClass, PreviewFrame, Rational, RecoveryKind,
-    SilenceStatus, TimeCode, TimelineRevision, Track, TrackId, TrackKind, recovery_description,
+    SilenceStatus, TemplateFields, TimeCode, TimelineRevision, Track, TrackId, TrackKind,
+    recovery_description,
 };
 use kinewright_media::{FfmpegMediaEngine, GpuContext, compositor_required_limits};
 use kinewright_project::{
@@ -435,6 +436,7 @@ pub(crate) struct KinewrightApp {
     pub(crate) motion_plan_dialog: Option<MotionPlanDialog>,
     pub(crate) sound_cue_dialog: Option<crate::sound_cue_ui::SoundCueDialog>,
     pub(crate) graphic_copy_dialog: Option<crate::graphic_copy_ui::GraphicCopyDialog>,
+    pub(crate) template_fields_dialog: Option<crate::template_fields_ui::TemplateFieldsDialog>,
     /// MO2 R26: the open solo-strip dialog, if any.
     pub(crate) solo_dialog: Option<crate::solo_ui::SoloDialog>,
     /// IN1 §5.2: playback observations waiting for the next `route_incidents`
@@ -760,6 +762,7 @@ impl KinewrightApp {
             motion_plan_dialog: None,
             sound_cue_dialog: None,
             graphic_copy_dialog: None,
+            template_fields_dialog: None,
             solo_dialog: None,
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),
@@ -3939,6 +3942,9 @@ impl KinewrightApp {
             if let Some(dialog) = &mut self.graphic_copy_dialog {
                 dialog.observe_reply(self.projects[project_index].id, &notification);
             }
+            if let Some(dialog) = &mut self.template_fields_dialog {
+                dialog.observe_reply(self.projects[project_index].id, &notification);
+            }
             let event = match notification {
                 Ok(event) => event,
                 Err(kinewright_project::operation_actor::Refusal {
@@ -4713,7 +4719,7 @@ impl eframe::App for KinewrightApp {
         self.show_ja1(ui.ctx());
         self.show_motion_plan_dialog(ui.ctx());
         self.show_sound_cue_dialog(ui.ctx());
-        self.show_graphic_copy_dialog(ui.ctx());
+        self.show_template_dialogs(ui.ctx());
         self.show_solo_dialog(ui.ctx());
         self.finish_edit_loop_frame(ui.ctx());
         if let Some(code) = self.screenshot_exit_code(ui.ctx()) {
@@ -5158,6 +5164,18 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
         Operation::SetMotionTrack { name, track: None } => format!("Removed motion track ‘{name}’"),
         Operation::AddComposite { name, .. } => format!("Added composite shot {name}"),
         Operation::RenameComposite { name, .. } => format!("Renamed composite shot to {name}"),
+        Operation::SetTemplateFields {
+            composite,
+            fields: TemplateFields::All,
+        } => format!("Reset the template fields of composite shot {composite}"),
+        Operation::SetTemplateFields {
+            composite,
+            fields: TemplateFields::Selected(fields),
+        } => format!(
+            "Chose {} template field{} for composite shot {composite}",
+            fields.len(),
+            plural_s(fields.len())
+        ),
         Operation::RemoveComposite { composite } => format!("Removed composite shot {composite}"),
         Operation::AddCompositeClip {
             track, composite, ..
@@ -7508,6 +7526,7 @@ pub(crate) mod in1_tests {
             motion_plan_dialog: None,
             sound_cue_dialog: None,
             graphic_copy_dialog: None,
+            template_fields_dialog: None,
             solo_dialog: None,
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),
@@ -12893,6 +12912,7 @@ mod in2b_tests {
             motion_plan_dialog: None,
             sound_cue_dialog: None,
             graphic_copy_dialog: None,
+            template_fields_dialog: None,
             solo_dialog: None,
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),

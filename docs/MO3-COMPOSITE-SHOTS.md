@@ -95,6 +95,7 @@ histories are checked by applying their edits again, so an edit's result cannot 
 | Start an empty one | **New shot** in the media bin |
 | Open one | double-click its clip or its card in the bin |
 | Reuse the same shot | **Add to timeline** on its card |
+| Name the words and colours that can change in a copy | [**Template fields…** on the shot's card](AGENT-EDITING-REVIEW.md#choose-what-changes-for-each-guest) |
 | Give another guest an independent lower third | [**Use as template…** on a title shot](AGENT-EDITING-REVIEW.md#reuse-a-lower-third-with-a-new-name) |
 | Step back out | Ctrl+Up, or the path above the timeline |
 | Break one apart | right-click it, or use the Inspector |
@@ -111,8 +112,10 @@ any other. A tool that only reads the main timeline says so when a shot is on it
 asked about a clip inside a shot names the shot. Removing something inside a shot asks
 first, as it does outside.
 
-An agent held to some clips and tracks needs every clip that shows a shot, and its track,
-to edit inside it: the edit shows in all of those places.
+An edit to a layer affects every use of the shot, so the agent needs permission
+for each clip that shows it and for each of those tracks. Changing the list
+of editable fields leaves every picture and sound intact. That edit requires
+permission for the shot and its `composite.template_fields` field.
 
 Studio's editing agents have these operations too, and read a shot's contents in their
 timeline evidence. The default Studio scope reserves IDs for up to 8 new shots, 16 tracks

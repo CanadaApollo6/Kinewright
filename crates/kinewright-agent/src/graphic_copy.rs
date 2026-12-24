@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use kinewright_core::{
     COMPOSITE_NAME_MAX_BYTES, Clip, ClipContent, ClipId, CompositeId, CompositeShot, Document,
-    MAIN_TIMELINE, OpError, Operation, ParamValue, SolidColor, TimeCode, TitleParameterKind, Track,
-    TrackId, TrackKind, title_parameter_descriptor,
+    MAIN_TIMELINE, OpError, Operation, ParamValue, SolidColor, TemplateField, TemplateFields,
+    TimeCode, TitleParameterKind, Track, TrackId, TrackKind, title_parameter_descriptor,
 };
 
 /// The most tracks, layers, effects and markers one shot can have together.
@@ -50,26 +50,48 @@ pub struct Plan {
     pub duration: TimeCode,
 }
 
-/// Every title and solid colour in the shot, from the bottom track up and then
-/// in time order.
+/// The values a copy of the shot can change: the fields its author chose, in
+/// their order, or every field when the author has not chosen.
 ///
 /// # Errors
 ///
 /// Returns why the shot cannot be copied.
 pub fn fields(document: &Document, source: CompositeId) -> Result<Vec<Field>, String> {
+    let shot = template(document, source)?;
+    Ok(match &shot.template_fields {
+        TemplateFields::All => layers(shot).filter_map(layer_field).collect(),
+        TemplateFields::Selected(selected) => selected
+            .iter()
+            .filter_map(|chosen| layers(shot).find(|clip| clip.id == chosen.clip))
+            .filter_map(layer_field)
+            .collect(),
+    })
+}
+
+/// Every title and solid colour in the shot, including those its author keeps
+/// fixed, from the bottom track up and then in time order.
+///
+/// # Errors
+///
+/// Returns why the shot cannot be copied.
+pub fn all_fields(document: &Document, source: CompositeId) -> Result<Vec<Field>, String> {
     Ok(layers(template(document, source)?)
-        .filter_map(|clip| match &clip.content {
-            ClipContent::Title(title) => Some(Field::Text {
-                clip: clip.id,
-                value: title.text.clone(),
-            }),
-            ClipContent::Solid(color) => Some(Field::Color {
-                clip: clip.id,
-                value: *color,
-            }),
-            _ => None,
-        })
+        .filter_map(layer_field)
         .collect())
+}
+
+fn layer_field(clip: &Clip) -> Option<Field> {
+    match &clip.content {
+        ClipContent::Title(title) => Some(Field::Text {
+            clip: clip.id,
+            value: title.text.clone(),
+        }),
+        ClipContent::Solid(color) => Some(Field::Color {
+            clip: clip.id,
+            value: *color,
+        }),
+        _ => None,
+    }
 }
 
 /// Plan a copy of `source` called `name`, starting at frame `at` of the main
@@ -77,8 +99,10 @@ pub fn fields(document: &Document, source: CompositeId) -> Result<Vec<Field>, St
 /// when preparing an edit plan. Building a draft never applies the batch.
 ///
 /// `changes` replace the text and colours of the layers they name, and every
-/// other layer stays as it is. With no `track`, the copy goes on the topmost
-/// video track, or on a new one above it when that track is not free.
+/// other layer stays as it is. A layer the author kept fixed cannot be changed,
+/// and the copy offers the same fields as `source`. With no `track`, the copy
+/// goes on the topmost video track, or on a new one above it when that track is
+/// not free.
 ///
 /// # Errors
 ///
@@ -120,6 +144,7 @@ pub fn plan(
         composite,
         name: name.to_owned(),
     }];
+    let mut copied = BTreeMap::new();
     for original in video_tracks(shot) {
         let Track {
             id: _,
@@ -131,13 +156,9 @@ pub fn plan(
         let id = next_track()?;
         let mut inside = vec![add_video_track(id, name.clone(), *sync_lock)];
         for clip in clips {
-            copy_layer(
-                clip,
-                next_clip()?,
-                id,
-                changes.get(&clip.id).copied(),
-                &mut inside,
-            )?;
+            let copy = next_clip()?;
+            copied.insert(clip.id, copy);
+            copy_layer(clip, copy, id, changes.get(&clip.id).copied(), &mut inside)?;
         }
         operations.extend(inside.into_iter().map(|step| step.inside(composite)));
     }
@@ -147,6 +168,12 @@ pub fn plan(
         }
         .inside(composite)
     }));
+    if let TemplateFields::Selected(selected) = &shot.template_fields {
+        operations.push(Operation::SetTemplateFields {
+            composite,
+            fields: copied_fields(selected, &copied),
+        });
+    }
 
     let clip = next_clip()?;
     let track = if let Some(track) = existing {
@@ -171,6 +198,20 @@ pub fn plan(
         creates_track: existing.is_none(),
         duration: shot.duration,
     })
+}
+
+fn copied_fields(selected: &[TemplateField], copied: &BTreeMap<ClipId, ClipId>) -> TemplateFields {
+    TemplateFields::Selected(
+        selected
+            .iter()
+            .filter_map(|field| {
+                Some(TemplateField {
+                    clip: *copied.get(&field.clip)?,
+                    name: field.name.clone(),
+                })
+            })
+            .collect(),
+    )
 }
 
 fn add_video_track(id: TrackId, name: Option<String>, sync_lock: bool) -> Operation {
@@ -213,6 +254,7 @@ fn template(document: &Document, source: CompositeId) -> Result<&CompositeShot, 
         fps,
         resolution,
         duration: _,
+        template_fields: _,
     } = shot;
     if *fps != document.fps || *resolution != document.resolution {
         return Err(
@@ -440,6 +482,11 @@ fn changes_by_layer<'a>(
                     "Layer {id} is not a solid colour. Start the copy again."
                 ));
             }
+        }
+        if let TemplateFields::Selected(selected) = &shot.template_fields
+            && !selected.iter().any(|field| field.clip == id)
+        {
+            return Err(format!("Layer {id} is fixed in this template."));
         }
         if by_layer.insert(id, change).is_some() {
             return Err(format!("Layer {id} is changed more than once."));

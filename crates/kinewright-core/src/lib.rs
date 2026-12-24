@@ -235,7 +235,8 @@ pub use refused_media::RefusedMedia;
 
 pub use composite::{
     COMPOSITE_CLIPS_MAX, COMPOSITE_DEPTH_MAX, COMPOSITE_LAYERS_MAX, COMPOSITE_NAME_MAX_BYTES,
-    ClipSource, CompositeShot, MAIN_TIMELINE, OpenComposite, Timeline,
+    ClipSource, CompositeShot, MAIN_TIMELINE, OpenComposite, TEMPLATE_FIELD_NAME_MAX_BYTES,
+    TEMPLATE_FIELDS_MAX, TemplateField, TemplateFields, Timeline,
 };
 pub use media::{
     AgentCancel, Analysis, AnalysisJobStatus, AnalysisKind, AnalysisPhase, AssetBeats,

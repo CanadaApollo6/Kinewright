@@ -351,6 +351,7 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::SetSolidColor { .. } => "set_solid_color",
         Operation::AddComposite { .. } => "add_composite",
         Operation::RenameComposite { .. } => "rename_composite",
+        Operation::SetTemplateFields { .. } => "set_template_fields",
         Operation::RemoveComposite { .. } => "remove_composite",
         Operation::AddCompositeClip { .. } => "add_composite_clip",
         Operation::MakeComposite { .. } => "make_composite",
@@ -414,6 +415,9 @@ pub(crate) fn describe_task_shot_operation(name: &str, variant: &mut Value) {
             "Add an empty composite shot, a timeline that can be used as a clip. Fill it with in_composite and show it with add_composite_clip."
         }
         "rename_composite" => "Rename a composite shot.",
+        "set_template_fields" => {
+            "Choose and name the title texts and solid colors people can change in copies of a composite shot, in form order. Use the clip ids listed for that shot in the timeline evidence. \"all\" goes back to every title and solid."
+        }
         "remove_composite" => "Remove a composite shot that no clip shows.",
         "add_composite_clip" => {
             "Show a composite shot on a video track, or play its sound on an audio track. It can be placed any number of times; an edit inside it shows everywhere."
@@ -585,6 +589,7 @@ fn operation_tool(
         // The first sentence is what search shows, so it says what a composite
         // shot is.
         "AddComposite" => ", creating an empty composite shot: a named nested timeline that clips can show, like a compound clip".to_owned(),
+        "SetTemplateFields" => ", choosing and naming the title texts and solid colors people can change in copies of a composite shot".to_owned(),
         "RemoveComposite" => ", deleting a composite shot and everything inside it".to_owned(),
         "AddCompositeClip" => ", placing a composite shot on a track as one clip".to_owned(),
         "MakeComposite" => ", grouping clips into a new composite shot and showing the shot in their place".to_owned(),
@@ -746,6 +751,9 @@ fn operation_tool(
             " composite is an unused id, 1 or higher; get_timeline_state lists the ones in use. The shot takes this timeline's frame rate and size. Fill it with in_composite and show it with add_composite_clip, all in one plan if you like.",
         ),
         "RenameComposite" => description.push_str(" Names are shown to the person; give the shot one they would recognise."),
+        "SetTemplateFields" => description.push_str(
+            " fields is \"all\", the default, for every title and solid, or {\"selected\":[{\"clip\":3,\"name\":\"Speaker\"}]} for a complete replacement list in form order. An empty list allows no changes. Clip ids are those get_composite_shot reports. Names are shown to the person and must differ. The layers themselves do not change and stay editable; plan_graphic_copy refuses the ones left out, and copies keep the list.",
+        ),
         "RemoveComposite" => description.push_str(
             " Refused while any clip shows the shot, on the main timeline or in another shot; delete those clips first.",
         ),
@@ -1181,6 +1189,7 @@ mod tests {
                 // MO3, composite shots.
                 "add_composite",
                 "rename_composite",
+                "set_template_fields",
                 "remove_composite",
                 "add_composite_clip",
                 "make_composite",
@@ -1257,6 +1266,53 @@ mod tests {
             !schema.contains("\"InComposite\"") && !schema.contains("RelinkAsset"),
             "what the operation refuses is not offered"
         );
+    }
+
+    #[test]
+    fn template_fields_are_required_and_never_reset_by_omission() {
+        let tools = operation_tools().unwrap();
+        let schema = &tools
+            .iter()
+            .find(|definition| definition.tool.name == "set_template_fields")
+            .unwrap()
+            .tool
+            .input_schema;
+        assert_eq!(
+            schema["allOf"][0]["required"],
+            serde_json::json!(["composite", "fields"])
+        );
+        let decode = |mut value: serde_json::Value| {
+            value["op"] = "set_template_fields".into();
+            crate::runtime::decode_plan_operation_value(value)
+        };
+        let all = decode(serde_json::json!({"composite": 1, "fields": "all"})).unwrap();
+        assert!(matches!(
+            all,
+            Operation::SetTemplateFields {
+                fields: kinewright_core::TemplateFields::All,
+                ..
+            }
+        ));
+        let named = serde_json::json!({
+            "composite": 1, "fields": {"selected": [{"clip": 3, "name": "Speaker"}]}
+        });
+        let Operation::SetTemplateFields {
+            fields: kinewright_core::TemplateFields::Selected(fields),
+            ..
+        } = decode(named).unwrap()
+        else {
+            panic!("expected named fields");
+        };
+        assert_eq!(
+            (fields[0].clip, fields[0].name.as_str()),
+            (ClipId(3), "Speaker")
+        );
+        for refused in [
+            serde_json::json!({"composite": 1}),
+            serde_json::json!({"composite": 1, "fields": null}),
+        ] {
+            assert!(decode(refused.clone()).is_err(), "{refused}");
+        }
     }
 
     #[test]

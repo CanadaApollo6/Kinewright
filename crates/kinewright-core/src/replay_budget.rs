@@ -415,6 +415,7 @@ pub(crate) fn operation_workspace_bytes(
         | Operation::SetSolidColor { .. }
         | Operation::AddComposite { .. }
         | Operation::RenameComposite { .. }
+        | Operation::SetTemplateFields { .. }
         | Operation::RemoveComposite { .. }
         | Operation::AddCompositeClip { .. } => Ok(0),
     }

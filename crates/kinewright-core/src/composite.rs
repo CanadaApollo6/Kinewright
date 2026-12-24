@@ -42,6 +42,99 @@ pub const COMPOSITE_LAYERS_MAX: usize = 1024;
 /// otherwise come to a hundred million, and playback has to prepare each one.
 pub const COMPOSITE_CLIPS_MAX: usize = 100_000;
 
+/// The most template fields one shot may expose.
+pub const TEMPLATE_FIELDS_MAX: usize = 128;
+
+/// The longest accepted template field name, in bytes.
+pub const TEMPLATE_FIELD_NAME_MAX_BYTES: usize = 128;
+
+/// A title's text or a solid's colour that a shot's author offers for editing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateField {
+    /// A title or solid on a video track of the shot.
+    pub clip: ClipId,
+    /// The label shown for the field, unique in the shot ignoring ASCII case.
+    pub name: String,
+}
+
+/// Which titles and solids of a shot can be changed when it is copied as a
+/// template.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TemplateFields {
+    /// Every title and solid.
+    #[default]
+    All,
+    /// Only these, in this order. An empty list offers nothing.
+    Selected(Vec<TemplateField>),
+}
+
+impl TemplateFields {
+    const fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    /// Check these fields against the tracks of the shot they belong to.
+    ///
+    /// # Errors
+    /// Returns [`OpError::InvalidTemplateFields`] when there are too many
+    /// fields, a name is malformed or repeated, or a clip is repeated or is not
+    /// a title or solid on a video track.
+    pub fn validate(&self, composite: CompositeId, tracks: &[Track]) -> Result<(), OpError> {
+        let Self::Selected(fields) = self else {
+            return Ok(());
+        };
+        let refuse = |reason| Err(OpError::InvalidTemplateFields { composite, reason });
+        if fields.len() > TEMPLATE_FIELDS_MAX {
+            return refuse(format!("at most {TEMPLATE_FIELDS_MAX} fields are allowed"));
+        }
+        let layers = template_layers(tracks);
+        let mut clips = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        for TemplateField { clip, name } in fields {
+            if name.is_empty() {
+                return refuse(format!("layer {clip} needs a name"));
+            }
+            if name.trim() != name {
+                return refuse(format!("the name for layer {clip} has spaces around it"));
+            }
+            if name.len() > TEMPLATE_FIELD_NAME_MAX_BYTES {
+                return refuse(format!(
+                    "the name for layer {clip} is longer than {TEMPLATE_FIELD_NAME_MAX_BYTES} bytes"
+                ));
+            }
+            if name.chars().any(char::is_control) {
+                return refuse(format!(
+                    "the name for layer {clip} contains a control character"
+                ));
+            }
+            if !clips.insert(*clip) {
+                return refuse(format!("layer {clip} is listed twice"));
+            }
+            if !names.insert(name.to_ascii_lowercase()) {
+                return refuse(format!("the name for layer {clip} is already used"));
+            }
+            if !layers.contains(clip) {
+                return refuse(format!(
+                    "layer {clip} is not a title or solid on a video track of the shot"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn template_layers(tracks: &[Track]) -> BTreeSet<ClipId> {
+    tracks
+        .iter()
+        .filter(|track| track.kind == TrackKind::Video)
+        .flat_map(|track| &track.clips)
+        .filter(|clip| matches!(clip.content, ClipContent::Title(_) | ClipContent::Solid(_)))
+        .map(|clip| clip.id)
+        .collect()
+}
+
 /// A composite shot: a named timeline that clips can show.
 ///
 /// `duration` is where the contents end. A clip showing the shot keeps its own
@@ -62,6 +155,10 @@ pub struct CompositeShot {
     pub fps: Rational,
     pub resolution: (u32, u32),
     pub duration: TimeCode,
+    /// What a copy of this shot can change.
+    #[serde(default, skip_serializing_if = "TemplateFields::is_all")]
+    #[schemars(default)]
+    pub template_fields: TemplateFields,
 }
 
 /// Which shot a document is open at. Never stored: a saved project is always
@@ -70,6 +167,7 @@ pub struct CompositeShot {
 pub struct OpenComposite {
     pub id: CompositeId,
     pub name: String,
+    pub template_fields: TemplateFields,
 }
 
 /// One timeline of the project, borrowed, with the project it belongs to.
@@ -159,6 +257,15 @@ impl Document {
         match &self.opened {
             Some(open) if open.id == id => Some(&open.name),
             _ => self.composite(id).map(|shot| shot.name.as_str()),
+        }
+    }
+
+    /// The fields offered when copying a shot, whether or not the shot is open.
+    #[must_use]
+    pub fn composite_template_fields(&self, id: CompositeId) -> Option<&TemplateFields> {
+        match &self.opened {
+            Some(open) if open.id == id => Some(&open.template_fields),
+            _ => self.composite(id).map(|shot| &shot.template_fields),
         }
     }
 
@@ -397,6 +504,7 @@ impl Document {
             self.swap_timeline(index);
             self.composites[index].id = open.id;
             self.composites[index].name = open.name;
+            self.composites[index].template_fields = open.template_fields;
         }
         if id != MAIN_TIMELINE {
             let index = self
@@ -410,6 +518,7 @@ impl Document {
             self.opened = Some(OpenComposite {
                 id,
                 name: std::mem::take(&mut shot.name),
+                template_fields: std::mem::take(&mut shot.template_fields),
             });
         }
         Ok(previous)
@@ -501,6 +610,12 @@ pub(crate) fn validate_composites(doc: &Document) -> Result<(), OpError> {
     // The main timeline is parked in the list exactly while a shot is open.
     if ids.remove(&MAIN_TIMELINE) != doc.opened.is_some() {
         return Err(OpError::MissingComposite(MAIN_TIMELINE));
+    }
+    for shot in &doc.composites {
+        shot.template_fields.validate(shot.id, &shot.tracks)?;
+    }
+    if let Some(open) = &doc.opened {
+        open.template_fields.validate(open.id, &doc.tracks)?;
     }
     let mut nested = BTreeMap::new();
     for timeline in doc.timelines() {
@@ -634,6 +749,7 @@ pub(crate) fn add_composite(
         fps: doc.fps,
         resolution: doc.resolution,
         duration: TimeCode::ZERO,
+        template_fields: TemplateFields::All,
     });
     Ok(())
 }
@@ -655,6 +771,44 @@ pub(crate) fn rename_composite(
     };
     name.clone_into(slot);
     Ok(())
+}
+
+pub(crate) fn set_template_fields(
+    doc: &mut Document,
+    id: CompositeId,
+    fields: &TemplateFields,
+) -> Result<(), OpError> {
+    let (slot, tracks) = match &mut doc.opened {
+        Some(open) if open.id == id => (&mut open.template_fields, &doc.tracks),
+        _ => doc
+            .composites
+            .iter_mut()
+            .find(|shot| shot.id == id && id != MAIN_TIMELINE)
+            .map(|shot| (&mut shot.template_fields, &shot.tracks))
+            .ok_or(OpError::MissingComposite(id))?,
+    };
+    fields.validate(id, tracks)?;
+    fields.clone_into(slot);
+    Ok(())
+}
+
+/// Forget fields whose layer is gone, before its clip id can be used again. A
+/// shot left with none still offers nothing, so no hidden layer reappears.
+pub(crate) fn drop_missing_template_fields(doc: &mut Document) {
+    let prune = |fields: &mut TemplateFields, tracks: &[Track]| {
+        if let TemplateFields::Selected(fields) = fields
+            && !fields.is_empty()
+        {
+            let layers = template_layers(tracks);
+            fields.retain(|field| layers.contains(&field.clip));
+        }
+    };
+    if let Some(open) = &mut doc.opened {
+        prune(&mut open.template_fields, &doc.tracks);
+    }
+    for shot in &mut doc.composites {
+        prune(&mut shot.template_fields, &shot.tracks);
+    }
 }
 
 /// Remove a shot that no clip shows.

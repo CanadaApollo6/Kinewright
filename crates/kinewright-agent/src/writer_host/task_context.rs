@@ -231,7 +231,13 @@ fn clip_rows(
         rows[0]["composites"] = document
             .composites
             .iter()
-            .map(|shot| json!({"id":shot.id,"name":shot.name}))
+            .map(|shot| {
+                let mut row = json!({"id":shot.id,"name":shot.name});
+                if shot.template_fields != kinewright_core::TemplateFields::All {
+                    row["template_fields"] = json!(shot.template_fields);
+                }
+                row
+            })
             .collect();
     }
     let mut described = document.timeline_id();
@@ -1575,8 +1581,31 @@ mod tests {
         )
         .unwrap();
         let shown = document.tracks[0].clips[0].id;
+        let unconfigured = super::clip_rows(&document, &[shown], None).unwrap();
+        assert!(
+            unconfigured[0]["composites"][0]
+                .get("template_fields")
+                .is_none()
+        );
+        kinewright_core::apply_batch(
+            &mut document,
+            &[Operation::SetTemplateFields {
+                composite: CompositeId(1),
+                fields: kinewright_core::TemplateFields::Selected(vec![
+                    kinewright_core::TemplateField {
+                        clip: inner,
+                        name: "Accent".into(),
+                    },
+                ]),
+            }],
+        )
+        .unwrap();
         for seed in [inner, shown] {
             let rows = super::clip_rows(&document, &[seed], None).unwrap();
+            assert_eq!(
+                rows[0]["composites"][0]["template_fields"],
+                serde_json::json!({"selected":[{"clip":inner,"name":"Accent"}]})
+            );
             // Main timeline, the clip showing the shot, the shot, its clip.
             assert_eq!(rows.len(), 4, "{rows:?}");
             assert_eq!(rows[0]["composites"][0]["name"], "sky");

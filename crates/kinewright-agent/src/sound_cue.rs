@@ -387,6 +387,7 @@ mod tests {
         document.composites = vec![CompositeShot {
             id: CompositeId(1),
             name: "Card".to_owned(),
+            template_fields: kinewright_core::TemplateFields::All,
             tracks: inside.tracks,
             markers: Vec::new(),
             audio_mix: inside.audio_mix,

@@ -9,8 +9,8 @@ use crate::{
     LutAssetId, LutAssetKind, LutAssetSource, Marker, MarkerId, MediaAsset, MediaBin, MediaCatalog,
     MediaCounts, MediaKind, MediaSourceFingerprint, MotionFollower, MotionTrack, OpenComposite,
     Operation, PanLaw, ParamValue, Rational, RelinkCandidate, RemoteLocator, SolidColor,
-    SourceSelect, StringOut, StringOutId, SyncGroup, SyncGroupId, SyncGroupMember, TimeCode, Title,
-    Track, TrackId, TrackKind, TrackMix, Transition,
+    SourceSelect, StringOut, StringOutId, SyncGroup, SyncGroupId, SyncGroupMember, TemplateField,
+    TemplateFields, TimeCode, Title, Track, TrackId, TrackKind, TrackMix, Transition,
 };
 use std::{collections::BTreeMap, mem::size_of, path::PathBuf};
 /// Source capacity and canonical wire replay capacity are both admitted.
@@ -422,9 +422,31 @@ fields!(CompositeShot {
     audio_mix,
     fps,
     resolution,
-    duration
+    duration,
+    template_fields
 });
-fields!(OpenComposite { id, name });
+fields!(OpenComposite {
+    id,
+    name,
+    template_fields
+});
+fields!(TemplateField { clip, name });
+impl Heap for TemplateFields {
+    fn measured(&self, layout: Allocation) -> Result<u64, Error> {
+        match self {
+            Self::All => Ok(0),
+            Self::Selected(fields) => fields.measured(layout),
+        }
+    }
+}
+impl Preserve for TemplateFields {
+    fn copied(&self, layout: Allocation) -> Self {
+        match self {
+            Self::All => Self::All,
+            Self::Selected(fields) => Self::Selected(fields.copied(layout)),
+        }
+    }
+}
 fields!(ImportRecord {
     format,
     format_version,
@@ -936,6 +958,9 @@ impl Heap for Operation {
             }
             Self::AddComposite { composite, name } | Self::RenameComposite { composite, name } => {
                 sum([composite.measured(layout), name.measured(layout)])
+            }
+            Self::SetTemplateFields { composite, fields } => {
+                sum([composite.measured(layout), fields.measured(layout)])
             }
             Self::RemoveComposite { composite } => sum([composite.measured(layout)]),
             Self::AddCompositeClip {

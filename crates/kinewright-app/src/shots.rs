@@ -1141,7 +1141,7 @@ impl KinewrightApp {
                     });
                 });
             });
-            self.graphic_copy_button(ui, shot);
+            self.template_buttons(ui, shot);
         });
     }
 

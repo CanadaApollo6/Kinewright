@@ -20,7 +20,13 @@ of Hill's mouth. The two copies retained their own text, colour and animation
 through undo, redo and reopening. The check compared 18 preview frames with
 the decoded H.264 export on software Vulkan.
 
-**Next** · Let template authors name and expose selected fields.
+[Template fields](AGENT-EDITING-REVIEW.md#choose-what-changes-for-each-guest)
+let authors offer the guest's name and role while keeping the artwork fixed.
+Editors and agents can still open the copied shot to adjust any layer.
+
+**Next** · Try a comparison graphic with two names, statistics and a shared
+colour scheme. Check whether long names fit and the labels stay readable
+when the second graphic has less screen time.
 [Composite shots](#1-composite-shots-mo3) still need a real edit on Riel's desktop.
 
 ## Development priorities
@@ -212,12 +218,12 @@ This table says what exists and what each track could do next. The
 | Track | Working today | Next, when it is needed |
 | --- | --- | --- |
 | Editorial and long-form | Three-point edits, slip/roll/slide, replace, fit-to-fill, bins, string-outs, sync groups, transcript editing, independent Source and Program viewers with track patching, selecting several clips at once | Copy and paste of clips, project resolution and frame-rate settings |
-| Motion, compositing, and retiming | GPU compositor, keyframe editing, full transform, blend modes, adjustment and solid clips, composite shots, stills, transitions, masks, chroma key, tracked graphics, shared motion tracks, constant-speed controls | Title templates, 3D, particles, speed ramps, track mattes |
+| Motion, compositing, and retiming | GPU compositor, keyframe editing, full transform, blend modes, adjustment and solid clips, composite shots, stills, transitions, masks, chroma key, tracked graphics, shared motion tracks, constant-speed controls, reusable title shots | Built-in templates, 3D, particles, speed ramps, track mattes |
 | Colour | Managed SDR Rec.709 from import to delivery, primaries, wheels, curves, project-owned LUTs, windows and qualifiers, scopes, shot matching, QC, 8- and 10-bit H.264 | HDR (CC8, CC9) in the background lane |
 | Audio | Track, bus and master mixing, parametric EQ, dynamics, loudness metering and delivery, clip envelopes and automation, noise, hum and click repair, room tone | Riel's listening sessions, outdoor audio repair for job A |
 | Media and interchange | Verified source identity, relink, scoped cache clearing, hostile-media policy, sandboxed decoding, OTIO and FCPXML import | Proxies and hardware decoding. More formats are parked |
 | Delivery and performance | Shared preview/export path, H.264/AAC export queue and profiles, decoded checks of the written file | Talk-playback holds (PF1-H item H-T), other codecs when a video needs one |
-| Creator workflows | Captions, titles, transcript operations, reframing | Titles and templates built on composite shots, styled cards, publish kit |
+| Creator workflows | Captions, titles, named template fields, transcript operations, reframing | Styled cards, publish kit |
 | Agent and Studio | Compact seven-tool runtime, plans bound to a revision, agent branches, typed incidents and investigator sessions, Studio with versions, pointing and sealed review (Linux) | Person separation (JA-2), take choice (JA-4), code clips (AW2), task-scoped capability packs |
 | Multicam | Sync groups and angle-planning primitives | Cut between synced angles |
 
@@ -755,8 +761,8 @@ for the whole clip and [editable word reveals](MO6-WORD-REVEAL.md) that keep tex
 place. [Left and right alignment](MO6-WORD-REVEAL.md#keep-a-name-in-place)
 keep a lower third against the same safe margin when you change the name.
 A title shot can serve as a template for independent copies with new text
-and solid colours. Named fields and per-character animation are still
-planned. Everything is flat, with no depth or camera.
+and solid colours. Its author can name the fields that change with each use.
+Per-character animation, depth and cameras are still planned.
 
 ### Motion architecture principles
 
@@ -797,7 +803,7 @@ planned. Everything is flat, with no depth or camera.
 | **MO3 — Composite shots (built)**, designed as “compound clips” | `CompositeShot` table with unique IDs and cycle validation; opening a shot swaps its timeline into the document; nested frame mapping; audio mixdown; make/break with step in/out; multi-select on the timeline | No golden byte changes; a nest renders as its flat equivalent (both lanes); mixdown nulls; plays on the main timeline as smoothly as the flat equivalent, without a proxy; served quad unchanged |
 | MO4 — Speed ramps and time remap | `ClipTimeMap`; `Clip.time_remap` with keep-outside survival; Nearest/Blend sampling; rubber-band retime editor; budgeted `plan_speed_ramp` | Ramps hold endpoints across trims; reverse mirrors the source walk; Hold-vs-Hide differ at the boundary; pinned blend-vs-nearest diff; served quad unchanged |
 | MO5 — Mattes and keys | Multi-window `mask`, track-nominated mattes, `chroma_key` polish, tracker-driven mask planner with decimation and refusal | Matte containment on both lanes; track mattes match references; tracked mask holds with pinned occlusion behaviour; served quad unchanged |
-| MO6 — Behaviors, titles and templates | Built so far are behaviours, motion and effect presets, entrances and exits that survive trims, Bézier handles, a whole-word typewriter move, title alignment and independent copies of title shots. Remaining work includes named field bindings, a built-in set and transparent export. | Animated lower thirds render on both lanes. Templates preserve field bindings. Presets keep key values and fit timing on trims. Behaviours match their keyframed versions. Built-ins match pinned renders. The served tool list stays unchanged. |
+| MO6 — Behaviors, titles and templates | Built so far are behaviours, motion and effect presets, entrances and exits that survive trims, Bézier handles, a whole-word typewriter move, title alignment and independent copies of title shots with named fields. Remaining work includes a built-in set and transparent export. | Animated lower thirds render on both lanes. Templates preserve field bindings. Presets keep key values and fit timing on trims. Behaviours match their keyframed versions. Built-ins match pinned renders. The served tool list stays unchanged. |
 | MO7 — Workflow evaluation | Scenario authority with synthetic sources, technical gates as ordinary tests on both CI operating systems, scripted agent and person paths, a motion-workflow eval suite with blinded review, the IN3 post-render cut-boundary self-check over every scenario output, and an adversarial critic pass with timecoded evidence | All gates green on both OSes with lanes named; every workflow completable by agent and by hand; budgets green; human reviewer left only creative questions |
 | MO8 — Attach to a track | Editable position, scale, rotation and path corrections. Named tracks link graphics, masks and colour windows. | A rendered callout follows its subject through a zoom and turn. A correction updates all linked targets after reopening. Detached targets keep their keys. One undo restores the shot. |
 | MO9 — Particles | Emitters placed in the scene, with a few presets | Set by its design |

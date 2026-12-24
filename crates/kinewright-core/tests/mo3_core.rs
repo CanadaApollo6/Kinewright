@@ -476,6 +476,7 @@ fn projects_nothing_could_draw_are_refused() {
                 fps: document.fps,
                 resolution: document.resolution,
                 duration: TimeCode(0),
+                template_fields: TemplateFields::All,
             });
         }
         for id in 1..count {
