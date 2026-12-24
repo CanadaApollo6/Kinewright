@@ -34,18 +34,41 @@ struct Sent {
     name: String,
 }
 
+/// Spreadsheet rows to check before they fill the fields.
+#[derive(Default)]
+struct PastedRows {
+    text: String,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct SpreadsheetPaste {
+    /// Open rows replace the fields and Place, so nobody places the old values
+    /// while they still check the new ones.
+    rows: Option<PastedRows>,
+    /// How many fields the last pasted rows filled.
+    filled: Option<usize>,
+    /// Send the keyboard to the rows as they open, and back to the button that
+    /// opened them as they close.
+    move_focus: bool,
+}
+
 pub(crate) struct GraphicCopyDialog {
     session: u64,
     template: CompositeShot,
     name: String,
     /// The length as typed, in frames. The planner decides whether it fits.
     length: String,
+    /// Place the copy after the last frame instead of over the playhead.
+    append: bool,
     /// The part of the shot that can change length, or why none can.
     hold: Result<Hold, HoldError>,
     fields: Result<Vec<Field>, String>,
+    paste: SpreadsheetPaste,
     planned: Option<Planned>,
     sent: Option<Sent>,
-    /// The room the overlap notice took last frame, which the fields give up.
+    /// The room the overlap notice or paste error took last frame, which the
+    /// fields or rows give up.
     notice_height: f32,
     /// Keep the field being typed in on screen when a new notice covers it.
     reveal_edit: bool,
@@ -116,9 +139,11 @@ impl KinewrightApp {
             session: session.id,
             name: copy_name(document, &template.name),
             length: template.duration.to_string(),
+            append: false,
             hold: graphic_copy::hold(template).map_err(HoldError::FixedLength),
             fields: graphic_copy::fields(document, shot),
             template: template.clone(),
+            paste: SpreadsheetPaste::default(),
             planned: None,
             sent: None,
             notice_height: 0.0,
@@ -135,9 +160,9 @@ impl KinewrightApp {
         } else if self.focused().open_timeline() != MAIN_TIMELINE {
             Some("Step out to the main timeline to place a copy there.".to_owned())
         } else if self.edit_loop.is_some() {
-            Some("Close Loop Cut to place a copy at the playhead.".to_owned())
+            Some("Close Loop Cut to place a copy.".to_owned())
         } else if self.playing {
-            Some("Pause playback to place a copy at the playhead.".to_owned())
+            Some("Pause playback to place a copy.".to_owned())
         } else {
             None
         }
@@ -322,10 +347,15 @@ impl GraphicCopyDialog {
     ) -> Action {
         let screen = ui.ctx().content_rect().size();
         ui.set_width((screen.x - space::EIGHT).clamp(180.0, 340.0));
-        let field_height = screen.y - FIXED_HEIGHT - self.notice_height;
+        let field_height =
+            (screen.y - FIXED_HEIGHT - self.notice_height).clamp(80.0, MAX_FIELD_HEIGHT);
+        if self.paste.rows.is_some() {
+            self.pasted_rows(ui, field_height);
+            return Action::Stay;
+        }
         let fields = egui::ScrollArea::vertical()
             .id_salt("graphic-copy-fields")
-            .max_height(field_height.clamp(80.0, MAX_FIELD_HEIGHT))
+            .max_height(field_height)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.add_enabled_ui(self.sent.is_none(), |ui| self.controls(ui))
@@ -347,9 +377,19 @@ impl GraphicCopyDialog {
             ui.label("Placing the copy…");
             false
         } else {
+            let at = ui
+                .horizontal_wrapped(|ui| {
+                    let append = ui
+                        .checkbox(&mut self.append, "Append to timeline")
+                        .on_hover_text("Start after the last frame. Clear to use the playhead.");
+                    record_strip_rect("graphic_copy_append", append.rect);
+                    let start = if self.append { document.duration } else { at };
+                    ui.label(moment(start, document));
+                    start
+                })
+                .inner;
             match self.plan(document, at) {
                 Ok(plan) => {
-                    ui.label(format!("Main timeline: {}", moment(at, document)));
                     ui.label(format!(
                         "Length {} · {} · {}",
                         format_timecode(plan.duration, document.fps),
@@ -365,11 +405,7 @@ impl GraphicCopyDialog {
                 }
             }
         };
-        if (notice_height - self.notice_height).abs() > 0.5 {
-            self.reveal_edit = changed && notice_height > self.notice_height;
-            self.notice_height = notice_height;
-            ui.ctx().request_repaint();
-        }
+        self.reserve_notice(ui, notice_height, changed);
         ui.separator();
         let mut action = Action::Stay;
         ui.horizontal(|ui| {
@@ -391,6 +427,93 @@ impl GraphicCopyDialog {
         action
     }
 
+    /// Take the height of a notice off the fields from the next frame.
+    fn reserve_notice(&mut self, ui: &egui::Ui, height: f32, typed: bool) {
+        if (height - self.notice_height).abs() > 0.5 {
+            self.reveal_edit = typed && height > self.notice_height;
+            self.notice_height = height;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// The paste box, shown in place of the fields and Place.
+    fn pasted_rows(&mut self, ui: &mut egui::Ui, height: f32) {
+        let Some(pasted) = &mut self.paste.rows else {
+            return;
+        };
+        let focus = std::mem::take(&mut self.paste.move_focus);
+        egui::ScrollArea::vertical()
+            .id_salt("graphic-copy-paste")
+            .max_height(height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let help = ui.label(
+                    "Copy two spreadsheet columns, field name then new value, without a header \
+                     row, and paste them here. Fields you leave out stay as they are. Write a \
+                     solid colour as #RRGGBB.",
+                );
+                ui.add_space(space::TWO);
+                theme::apply_input_visuals(ui);
+                let rows = ui
+                    .add(
+                        egui::TextEdit::multiline(&mut pasted.text)
+                            .id_salt("graphic-copy-rows")
+                            .desired_rows(6)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(rows_hint(&self.template)),
+                    )
+                    .labelled_by(help.id);
+                record_strip_rect("graphic_copy_rows", rows.rect);
+                if focus {
+                    rows.request_focus();
+                }
+                if rows.changed() {
+                    pasted.error = None;
+                }
+            });
+        ui.separator();
+        let mut error_height = 0.0;
+        if let Some(error) = &pasted.error {
+            let error = ui.colored_label(color::STATUS_DANGER, error.as_str());
+            record_strip_rect("graphic_copy_rows_error", error.rect);
+            error_height = error.rect.height() + ui.spacing().item_spacing.y;
+        }
+        let ready = !pasted.text.trim().is_empty();
+        ui.horizontal(|ui| {
+            let fill = ui.add_enabled(ready, egui::Button::new("Fill fields"));
+            record_strip_rect("graphic_copy_rows_fill", fill.rect);
+            if fill.clicked() {
+                self.fill_from_rows();
+            }
+            let cancel = ui.button("Cancel paste");
+            record_strip_rect("graphic_copy_rows_cancel", cancel.rect);
+            if cancel.clicked() {
+                self.close_rows();
+            }
+        });
+        self.reserve_notice(ui, error_height, false);
+    }
+
+    fn fill_from_rows(&mut self) {
+        let (Some(pasted), Ok(fields)) = (&mut self.paste.rows, &mut self.fields) else {
+            return;
+        };
+        match graphic_copy::fill_from_table(&self.template, fields, &pasted.text) {
+            Ok(filled) => {
+                self.hold = graphic_copy::hold_with_fields(&self.template, fields);
+                self.planned = None;
+                self.paste.filled = Some(filled);
+                self.close_rows();
+            }
+            Err(reason) => pasted.error = Some(reason),
+        }
+    }
+
+    fn close_rows(&mut self) {
+        self.paste.rows = None;
+        self.paste.move_focus = true;
+    }
+
     fn controls(&mut self, ui: &mut egui::Ui) -> bool {
         let reveal_edit = std::mem::take(&mut self.reveal_edit);
         let Ok(fields) = &mut self.fields else {
@@ -402,6 +525,28 @@ impl GraphicCopyDialog {
             self.template.name
         ));
         ui.add_space(space::TWO);
+        if let TemplateFields::Selected(selected) = &self.template.template_fields
+            && !selected.is_empty()
+        {
+            let paste = ui
+                .button("Paste from a spreadsheet…")
+                .on_hover_text("Fill the fields below from two copied columns");
+            record_strip_rect("graphic_copy_paste", paste.rect);
+            if std::mem::take(&mut self.paste.move_focus) {
+                paste.request_focus();
+            }
+            if paste.clicked() {
+                self.paste.rows = Some(PastedRows::default());
+                self.paste.move_focus = true;
+            }
+            if let Some(filled) = self.paste.filled {
+                ui.label(format!(
+                    "Filled {filled} of {} fields from the pasted rows.",
+                    fields.len()
+                ));
+            }
+            ui.add_space(space::TWO);
+        }
         theme::apply_input_visuals(ui);
         let name_label = ui.label("Name of the copy");
         let name = ui
@@ -469,6 +614,19 @@ impl GraphicCopyDialog {
         }
         changed
     }
+}
+
+/// Two of the template's own field names, laid out like the rows to paste.
+fn rows_hint(template: &CompositeShot) -> String {
+    let TemplateFields::Selected(selected) = &template.template_fields else {
+        return String::new();
+    };
+    let rows: Vec<_> = selected
+        .iter()
+        .take(2)
+        .map(|field| format!("{}\tnew value", field.name))
+        .collect();
+    rows.join("\n")
 }
 
 /// Warn that the new words may run into other text, and return the height used.

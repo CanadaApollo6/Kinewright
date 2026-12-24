@@ -1,4 +1,6 @@
-use kinewright_core::{CompositeId, TimeCode, TimelineRevision, TrackId};
+use kinewright_core::{
+    CompositeId, CompositeShot, SolidColor, TimeCode, TimelineRevision, TrackId,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,14 +28,48 @@ pub(super) struct Request {
     /// Optional destination video track. It must be free for the whole copy.
     track_id: Option<TrackId>,
     #[serde(default)]
-    fields: Vec<Field>,
+    fields: Vec<FieldInput>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+enum FieldInput {
+    Layer(Field),
+    Text { name: String, text: String },
+    Color { name: String, color: SolidColor },
+}
+
+impl FieldInput {
+    fn resolve(self, shot: &CompositeShot) -> Result<Field, String> {
+        Ok(match self {
+            Self::Layer(field) => field,
+            Self::Text { name, text } => Field::Text {
+                clip: graphic_copy::named_layer(shot, &name)?,
+                value: text,
+            },
+            Self::Color { name, color } => Field::Color {
+                clip: graphic_copy::named_layer(shot, &name)?,
+                value: color,
+            },
+        })
+    }
 }
 
 impl KinewrightMcp {
-    pub(super) fn plan_graphic_copy(&self, request: &Request) -> Result<CallToolResult, McpError> {
+    pub(super) fn plan_graphic_copy(&self, request: Request) -> Result<CallToolResult, McpError> {
         let (revision, document) = self.snapshot()?;
         if revision != request.expected_revision {
             return Ok(revision_conflict_text(request.expected_revision, revision));
+        }
+        let Some(shot) = document.composite(request.composite) else {
+            return Ok(error_text("This shot is no longer in the project."));
+        };
+        let mut fields = Vec::with_capacity(request.fields.len());
+        for (index, input) in request.fields.into_iter().enumerate() {
+            match input.resolve(shot) {
+                Ok(field) => fields.push(field),
+                Err(error) => return Ok(error_text(format!("fields[{index}]. {error}"))),
+            }
         }
         let plan = match graphic_copy::plan(
             &document,
@@ -41,7 +77,7 @@ impl KinewrightMcp {
             &request.name,
             request.at,
             request.track_id,
-            &request.fields,
+            &fields,
             request.duration,
         ) {
             Ok(plan) => plan,
@@ -51,10 +87,7 @@ impl KinewrightMcp {
             Ok(plan) => plan,
             Err(error) => return Ok(error_text(error)),
         };
-        let shot = document
-            .composite(request.composite)
-            .expect("planned source shot");
-        let hold = graphic_copy::hold_with_fields(shot, &request.fields);
+        let hold = graphic_copy::hold_with_fields(shot, &fields);
         let timing = hold.as_ref().map_or_else(
             ToString::to_string,
             |h| {

@@ -364,6 +364,41 @@ impl Bench {
         }
     }
 
+    /// Open the paste box and paste at once, without clicking in the box.
+    fn paste(&mut self, rows: &str) {
+        self.scroll_to("graphic_copy_paste");
+        self.press("graphic_copy_paste", DIALOG);
+        self.frame(Vec::new(), DIALOG);
+        self.frame(vec![egui::Event::Paste(rows.to_owned())], DIALOG);
+        self.frame(Vec::new(), DIALOG);
+        assert_eq!(self.dialog().paste.rows.as_ref().unwrap().text, rows);
+        assert!(
+            self.rect("graphic_copy_place").is_none(),
+            "the old values cannot be placed while the rows are open"
+        );
+    }
+
+    fn paste_and_fill(&mut self, rows: &str) {
+        self.paste(rows);
+        self.press("graphic_copy_rows_fill", DIALOG);
+        for _ in 0..4 {
+            self.frame(Vec::new(), DIALOG);
+        }
+    }
+
+    /// The error in the paste box, which stays open with the rows in it.
+    fn rows_error(&self) -> &str {
+        let pasted = self
+            .dialog()
+            .paste
+            .rows
+            .as_ref()
+            .expect("the rows stay open");
+        let error = pasted.error.as_deref().expect("the rows are rejected");
+        assert!(self.shows(error), "{:?}", self.texts);
+        error
+    }
+
     fn refusal(&mut self) -> String {
         self.frame(Vec::new(), DIALOG);
         let planned = self.dialog().planned.as_ref().expect("a plan was made");
@@ -1060,6 +1095,263 @@ fn a_warning_stays_above_the_buttons_and_leaves_the_edited_field_in_view() {
         assert!(fields.bottom() <= notice.top(), "{screen}: {notice:?}");
         assert!(notice.bottom() <= place.top(), "{screen}: {notice:?}");
         for rect in [notice, place] {
+            assert!(area.contains_rect(rect), "{screen}: {rect:?}");
+        }
+    }
+}
+
+/// New statistics as a spreadsheet copies them, for eight of the twelve fields.
+const STATISTICS: &str = "\
+Winner surname\tFeatherstonehaugh-Adeyemi
+winner SETS\t2
+Winner aces\t11
+Winner winners\t34
+Opponent surname\tLindqvist
+Opponent sets\t1
+Opponent aces\t6
+Opponent winners\t27
+";
+
+#[test]
+fn pasted_statistics_fill_one_copy_and_one_undo_takes_it_back() {
+    let mut bench = Bench::open_on(card());
+    let before = bench.document();
+    let revision = bench.app.focused().revision;
+    // End seeks to the last visible frame. Appending must start one frame later.
+    bench.app.focused_mut().position = TimeCode(before.duration.0 - 1);
+    bench.press("graphic_copy_append", DIALOG);
+    bench.fill("graphic_copy_text:101", "Semi-final");
+    bench.fill("graphic_copy_length", "90");
+    bench.paste(STATISTICS);
+
+    // A double click must not go through to Place when the fields come back.
+    let fill = bench.rect("graphic_copy_rows_fill").unwrap().center();
+    bench.press_at(fill, DIALOG);
+    bench.press_at(fill, DIALOG);
+    bench.settle();
+    bench.frame(Vec::new(), DIALOG);
+    assert!(bench.dialog().paste.rows.is_none());
+    assert!(bench.dialog().sent.is_none());
+    assert_eq!(bench.app.focused().revision, revision);
+    assert_eq!(bench.document(), before, "filling the draft edits nothing");
+    assert!(
+        bench.shows("Filled 8 of 12 fields"),
+        "the editor can see that some fields had no row: {:?}",
+        bench.texts
+    );
+    assert_eq!(bench.dialog().length, "90");
+    assert!(bench.notice().is_some(), "the surname reaches the score");
+
+    bench.place();
+    assert!(
+        bench.app.graphic_copy_dialog.is_none(),
+        "{}",
+        bench.app.status
+    );
+    let after = bench.document();
+    assert_eq!(after.composites[..3], before.composites[..]);
+    let copy = &after.composites[3];
+    assert_eq!(copy.duration, TimeCode(90));
+    let placed = after.tracks.last().unwrap().clips.last().unwrap();
+    assert_eq!(placed.content.composite(), Some(copy.id));
+    assert_eq!(placed.timeline_start, before.duration);
+    assert_eq!(after.tracks.len(), before.tracks.len());
+    assert_eq!(after.duration.0, before.duration.0 + 90);
+    let words: Vec<_> = contents(copy)
+        .iter()
+        .map(|content| content.title().unwrap().text.clone())
+        .collect();
+    assert_eq!(
+        words,
+        [
+            "Semi-final",
+            "Ana",
+            TOO_WIDE,
+            "2",
+            "11",
+            "34",
+            "Eva",
+            "Lindqvist",
+            "1",
+            "6",
+            "27",
+            "0–0"
+        ]
+    );
+
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(bench.document().tracks, before.tracks);
+    assert_eq!(bench.document().composites, before.composites);
+}
+
+#[test]
+fn a_pasted_name_and_colour_check_the_length_again() {
+    let mut document = project();
+    let shot = &mut document.composites[0];
+    let ClipContent::Title(guest) = &mut shot.tracks[1].clips[0].content else {
+        unreachable!()
+    };
+    guest.words_revealed = 2;
+    let named = |clip, name: &str| TemplateField {
+        clip,
+        name: name.to_owned(),
+    };
+    shot.template_fields =
+        TemplateFields::Selected(vec![named(PERSON, "Guest"), named(BAR, "Bar")]);
+    let mut bench = Bench::open_on(document);
+    bench.write("graphic_copy_length", "100");
+
+    // A third word would still be waiting to appear, so nothing holds still.
+    bench.paste_and_fill("Guest\tSam Lee Jr\nBar\t#FA14C8");
+    assert!(bench.dialog().hold.is_err());
+    let reason = bench.refusal();
+    assert!(bench.shows(&reason), "{:?}", bench.texts);
+
+    bench.paste_and_fill("Guest\tSam Lee");
+    assert!(bench.dialog().hold.is_ok());
+    bench.place();
+    let document = bench.document();
+    assert_eq!(document.composites.len(), 4, "{}", bench.app.status);
+    let copy = contents(&document.composites[3]);
+    assert_eq!(document.composites[3].duration, TimeCode(100));
+    assert_eq!(copy[0], ClipContent::Solid(SolidColor { r: 250, ..BLUE }));
+    assert_eq!(copy[1].title().unwrap().text, "Sam Lee");
+}
+
+#[test]
+fn rejected_rows_change_nothing_and_stay_open_to_be_corrected() {
+    let mut bench = Bench::open_on(card());
+    bench.fill(WINNER, FITS);
+    bench.fill("graphic_copy_length", "90");
+    let draft = bench.dialog().fields.clone();
+    let revision = bench.app.focused().revision;
+    let rows = "Winner sets\t2\nNo such field\t1";
+    bench.paste_and_fill(rows);
+    assert!(!bench.rows_error().is_empty());
+    assert_eq!(bench.dialog().paste.rows.as_ref().unwrap().text, rows);
+    assert_eq!(bench.dialog().fields, draft, "the good row waits too");
+    assert_eq!(bench.dialog().length, "90");
+    assert!(bench.rect("graphic_copy_place").is_none());
+
+    bench.write("graphic_copy_rows", "Winner sets\t2");
+    assert!(bench.rect("graphic_copy_rows_error").is_none());
+    bench.press("graphic_copy_rows_fill", DIALOG);
+    let mut expected = draft.unwrap();
+    expected[3] = Field::Text {
+        clip: ClipId(104),
+        value: "2".to_owned(),
+    };
+    assert_eq!(bench.dialog().fields, Ok(expected));
+    assert_eq!(bench.app.focused().revision, revision);
+}
+
+#[test]
+fn rows_can_be_cancelled_pasted_and_filled_from_the_keyboard() {
+    let tap = |key| {
+        [true, false]
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .to_vec()
+    };
+    let mut bench = Bench::open_on(card());
+    bench.fill(WINNER, FITS);
+    bench.fill("graphic_copy_length", "90");
+    let draft = bench.dialog().fields.clone();
+    bench.paste("Winner sets\t2");
+    bench.press("graphic_copy_rows_cancel", DIALOG);
+    bench.frame(Vec::new(), DIALOG);
+    assert!(bench.dialog().paste.rows.is_none());
+    assert_eq!(bench.dialog().fields, draft);
+    assert_eq!(bench.dialog().length, "90");
+    assert!(bench.rect("graphic_copy_place").is_some());
+
+    // The keyboard is back on the button that opened the rows.
+    bench.frame(tap(egui::Key::Enter), DIALOG);
+    bench.frame(Vec::new(), DIALOG);
+    let pasted = bench.dialog().paste.rows.as_ref().expect("the rows open");
+    assert_eq!(pasted.text, "", "cancelled rows do not come back");
+    bench.frame(
+        vec![egui::Event::Paste("Winner sets\t2".to_owned())],
+        DIALOG,
+    );
+    bench.frame(Vec::new(), DIALOG);
+    bench.frame(tap(egui::Key::Tab), DIALOG);
+    bench.frame(tap(egui::Key::Enter), DIALOG);
+    bench.frame(Vec::new(), DIALOG);
+    assert!(bench.dialog().paste.rows.is_none());
+    assert_eq!(bench.dialog().paste.filled, Some(1));
+    assert!(bench.dialog().planned.as_ref().unwrap().plan.is_ok());
+}
+
+#[test]
+fn rows_filled_after_the_template_changed_cannot_be_placed() {
+    let mut bench = Bench::open_on(card());
+    bench.paste("Winner sets\t2");
+    bench.app.send_operation(
+        Operation::SetTitleParam {
+            clip: ClipId(101),
+            name: "text".to_owned(),
+            value: ParamValue::Text("Semi-final".to_owned()),
+        }
+        .inside(TEMPLATE),
+    );
+    bench.settle();
+    bench.press("graphic_copy_rows_fill", DIALOG);
+    let reason = bench.refusal();
+    assert!(reason.contains("changed after you opened this"), "{reason}");
+    bench.place();
+    assert_eq!(bench.document().composites.len(), 3);
+}
+
+#[test]
+fn only_named_fields_offer_the_paste_and_a_queued_copy_locks_it() {
+    let mut fixed = card();
+    fixed.composites[0].template_fields = TemplateFields::Selected(Vec::new());
+    for document in [project(), fixed] {
+        let mut bench = Bench::open_on(document);
+        bench.frame(Vec::new(), DIALOG);
+        assert!(bench.rect("graphic_copy_name").is_some());
+        assert!(bench.rect("graphic_copy_paste").is_none());
+    }
+
+    let mut bench = Bench::open_on(card());
+    bench.press("graphic_copy_paste", DIALOG);
+    bench.press("graphic_copy_rows_fill", DIALOG);
+    let pasted = bench
+        .dialog()
+        .paste
+        .rows
+        .as_ref()
+        .expect("the rows stay open");
+    assert_eq!(pasted.error, None, "an empty box has nothing to fill");
+    bench.press("graphic_copy_rows_cancel", DIALOG);
+    bench.press("graphic_copy_place", DIALOG);
+    assert!(bench.dialog().sent.is_some());
+    bench.press("graphic_copy_paste", DIALOG);
+    assert!(bench.dialog().paste.rows.is_none());
+}
+
+#[test]
+fn on_a_small_screen_rejected_rows_keep_their_error_and_buttons_in_view() {
+    for screen in [egui::vec2(640.0, 360.0), egui::vec2(240.0, 700.0)] {
+        let mut bench = Bench::open_on(card());
+        bench.screen = screen;
+        bench.paste_and_fill(&format!("{STATISTICS}No such field\t1"));
+        assert!(!bench.rows_error().is_empty());
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, screen);
+        let error = bench.rect("graphic_copy_rows_error").unwrap();
+        let fill = bench.rect("graphic_copy_rows_fill").unwrap();
+        let cancel = bench.rect("graphic_copy_rows_cancel").unwrap();
+        let rows = bench.rect("graphic_copy_rows").unwrap();
+        assert!(rows.top() < error.top(), "{screen}: {rows:?} {error:?}");
+        assert!(error.bottom() <= fill.top(), "{screen}: {error:?} {fill:?}");
+        for rect in [error, fill, cancel] {
             assert!(area.contains_rect(rect), "{screen}: {rect:?}");
         }
     }

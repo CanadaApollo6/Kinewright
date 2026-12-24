@@ -9,9 +9,12 @@ use kinewright_core::{
 };
 
 mod overlap;
+mod table;
 mod timing;
 
 pub use overlap::TextOverlap;
+pub use table::fill_from_table;
+pub(crate) use table::named_layer;
 pub use timing::{Hold, HoldError, hold, hold_with_fields};
 
 /// The most tracks, layers, effects and markers one shot can have together.
