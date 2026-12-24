@@ -621,6 +621,11 @@ measured but never targeted, displayed, or verified on the delivered file. There
 is no repair, room tone, or clip-envelope workflow. The competitive audit scored
 audio depth at one star for exactly these reasons.
 
+For a short effect, [place the hit on a cut](AGENT-EDITING-REVIEW.md#place-a-sound-effect-on-a-cut).
+Import the sound into the bin, set the impact time in the file and use the
+playhead to pick the target frame. The editor and agent both show the timing
+difference when the closest clip start puts the hit between frames.
+
 ### Audio architecture principles
 
 - **One mix graph, one evaluator.** Playback, proof, and export run the same

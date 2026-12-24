@@ -1928,6 +1928,12 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         )
         .with_annotations(read_only()),
         Tool::new(
+            "plan_sound_cue",
+            "On the main timeline, place an imported audio-only effect so its hit lands as close as possible to a frame, marker or clip-local frame. Set impact_sample to the offset at 48 kHz (default 0). The signed error in samples is positive for a late hit. The whole file plays on a free SFX track or a new one unless track_id specifies a free audio lane. Audition the prepared plan with get_review_range before commit_edit_plan.",
+            schema_object::<super::sound_cues::Request>(),
+        )
+        .with_annotations(read_only()),
+        Tool::new(
             "get_analysis_status",
             "Return the uniform transcript, silence, scene, and beat job lifecycle for one asset without starting work.",
             schema_object::<AnalysisStatusArgs>(),

@@ -1,0 +1,356 @@
+//! Place a sound from the media bin so its impact lands on the playhead.
+
+use std::sync::Arc;
+
+use eframe::egui;
+use kinewright_agent::sound_cue::{self, Cue, DEFAULT_GAIN_TENTH_DB, Plan, SAMPLE_RATE};
+use kinewright_core::{
+    AssetId, CLIP_GAIN_MAX, CLIP_GAIN_MIN, Command, CompositeId, Document, FrameRounding,
+    IncidentSubject, MediaAsset, MediaKind, TimeCode, map_frames_with_rounding,
+};
+
+use crate::{
+    app::KinewrightApp,
+    mixer_ui::record_strip_rect,
+    studio::Mode,
+    theme::{self, color, space},
+    timeline_ui::{format_timecode, lane_caption},
+};
+
+const SAMPLES_PER_MILLISECOND: f64 = SAMPLE_RATE as f64 / 1_000.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Settings {
+    impact_sample: u64,
+    gain_tenth_db: i32,
+    fade_out_frames: TimeCode,
+}
+
+/// A plan, and everything it was made from.
+struct Planned {
+    document: Arc<Document>,
+    target: TimeCode,
+    settings: Settings,
+    plan: Result<Plan, String>,
+}
+
+/// The open dialog. It belongs to one timeline of one project, and its target
+/// is that timeline's playhead.
+pub(crate) struct SoundCueDialog {
+    asset: AssetId,
+    session: u64,
+    timeline: CompositeId,
+    settings: Settings,
+    planned: Option<Planned>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Stay,
+    Cancel,
+    Place,
+}
+
+impl KinewrightApp {
+    pub(crate) fn open_sound_cue_dialog(&mut self, asset: AssetId) {
+        if self.refuse_ja1_manual_edit() {
+            return;
+        }
+        let session = self.focused();
+        self.sound_cue_dialog = Some(SoundCueDialog {
+            asset,
+            session: session.id,
+            timeline: session.open_timeline(),
+            settings: Settings {
+                impact_sample: 0,
+                gain_tenth_db: DEFAULT_GAIN_TENTH_DB,
+                fade_out_frames: TimeCode::ZERO,
+            },
+            planned: None,
+        });
+    }
+
+    /// Why nothing can be placed at the playhead now.
+    fn sound_cue_block(&self) -> Option<String> {
+        if let Some(reason) = self.manual_edit_refusal() {
+            Some(reason)
+        } else if self.edit_loop.is_some() {
+            Some("Close Loop Cut to place a sound at the playhead.".to_owned())
+        } else if self.playing {
+            Some("Pause playback to place the sound.".to_owned())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn show_sound_cue_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.sound_cue_dialog.take() else {
+            return;
+        };
+        let session = self.focused();
+        // Another project, timeline or Studio version has its own playhead.
+        if session.id != dialog.session
+            || session.open_timeline() != dialog.timeline
+            || session.studio.mode != Mode::Editor
+            || session.studio.selection.is_some()
+        {
+            return;
+        }
+        let document = Arc::clone(session.view());
+        let Some(asset) = document.asset(dialog.asset) else {
+            "The sound is no longer in the project.".clone_into(&mut self.status);
+            return;
+        };
+        let target = session.position;
+        let blocked = self.sound_cue_block();
+        let mut action = Action::Stay;
+        egui::Window::new("Place sound at playhead")
+            .collapsible(false)
+            .resizable(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .show(ctx, |ui| {
+                action = dialog.show(ui, &document, asset, target, blocked.as_deref());
+            });
+        match action {
+            Action::Stay => self.sound_cue_dialog = Some(dialog),
+            Action::Cancel => {}
+            Action::Place => self.place_sound_cue(dialog, &asset.name),
+        }
+    }
+
+    /// Send the plan on screen as one undo step. The revision gate refuses it
+    /// if another edit reached the project first.
+    fn place_sound_cue(&mut self, mut dialog: SoundCueDialog, name: &str) {
+        let Some(Planned {
+            target,
+            plan: Ok(plan),
+            ..
+        }) = dialog.planned.take()
+        else {
+            return;
+        };
+        let expected = self.focused().revision;
+        let command = Command::DoBatchIfRevision {
+            expected,
+            operations: plan.operations,
+        };
+        if let Err(error) = self.focused_mut().send_manual_command(command) {
+            self.note_manual_send_error(
+                error,
+                IncidentSubject::Asset(dialog.asset),
+                "Core actor stopped while placing a sound",
+            );
+            self.sound_cue_dialog = Some(dialog);
+        } else {
+            self.status = format!("Placing {name} at frame {target}…");
+        }
+    }
+}
+
+impl SoundCueDialog {
+    /// The plan for what is on screen, made again only when that changes.
+    fn plan(&mut self, document: &Arc<Document>, target: TimeCode) -> &Result<Plan, String> {
+        let settings = self.settings;
+        let held = self.planned.take().filter(|held| {
+            Arc::ptr_eq(&held.document, document)
+                && held.target == target
+                && held.settings == settings
+        });
+        let planned = held.unwrap_or_else(|| Planned {
+            document: Arc::clone(document),
+            target,
+            settings,
+            plan: sound_cue::plan(
+                document,
+                Cue {
+                    asset: self.asset,
+                    target,
+                    impact_sample: settings.impact_sample,
+                    gain_tenth_db: settings.gain_tenth_db,
+                    fade_out_frames: settings.fade_out_frames,
+                    track: None,
+                },
+            ),
+        });
+        &self.planned.insert(planned).plan
+    }
+
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        document: &Arc<Document>,
+        asset: &MediaAsset,
+        target: TimeCode,
+        blocked: Option<&str>,
+    ) -> Action {
+        ui.set_width((ui.ctx().content_rect().width() - space::EIGHT).clamp(180.0, 320.0));
+        ui.add(egui::Label::new(theme::caps_label(&asset.name, color::TEXT_MUTED)).truncate());
+        self.controls(ui, document, asset);
+        ui.separator();
+        let shot = document
+            .composite(document.timeline_id())
+            .map(|shot| format!(" in {}", shot.name))
+            .unwrap_or_default();
+        ui.label(format!("Hit: {}{shot}", moment(target, document)));
+        let ready = if let Some(reason) = blocked {
+            ui.colored_label(color::STATUS_WARNING, reason);
+            false
+        } else {
+            match self.plan(document, target) {
+                Ok(plan) => {
+                    ui.label(format!("Start: {}", moment(plan.at, document)));
+                    ui.label(format!("Track: {}", track_name(plan, document)));
+                    if let Some(text) = rounding_text(plan.alignment_error_samples) {
+                        ui.colored_label(color::STATUS_WARNING, text);
+                    }
+                    true
+                }
+                Err(reason) => {
+                    ui.colored_label(color::STATUS_DANGER, reason);
+                    false
+                }
+            }
+        };
+        ui.separator();
+        let mut action = Action::Stay;
+        ui.horizontal(|ui| {
+            let place = ui.add_enabled(ready, egui::Button::new("Place sound"));
+            record_strip_rect("sound_cue_place", place.rect);
+            if place.clicked() {
+                action = Action::Place;
+            }
+            if ui.button("Cancel").clicked() {
+                action = Action::Cancel;
+            }
+        });
+        action
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui, document: &Document, asset: &MediaAsset) {
+        let settings = &mut self.settings;
+        let last_sample = file_samples(asset).saturating_sub(1);
+        let longest_fade =
+            map_frames_with_rounding(asset.duration, asset.fps, document.fps, FrameRounding::Ceil)
+                .map_or(0, |frames| frames.0);
+        egui::Grid::new("sound-cue-settings")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("Impact in file");
+                ui.add(
+                    egui::DragValue::from_get_set(|next| {
+                        if let Some(next) = next {
+                            settings.impact_sample = sample_at(next).min(last_sample);
+                        }
+                        milliseconds(settings.impact_sample)
+                    })
+                    .range(0.0..=milliseconds(last_sample))
+                    .speed(1.0)
+                    .max_decimals(2)
+                    .suffix(" ms"),
+                )
+                .on_hover_text("Time from the start of the file to the hit");
+                ui.end_row();
+                ui.label("Gain");
+                ui.add(
+                    egui::DragValue::from_get_set(|next| {
+                        if let Some(next) = next {
+                            settings.gain_tenth_db = tenth_db(next);
+                        }
+                        f64::from(settings.gain_tenth_db) / 10.0
+                    })
+                    .range(f64::from(CLIP_GAIN_MIN) / 10.0..=f64::from(CLIP_GAIN_MAX) / 10.0)
+                    .speed(0.1)
+                    .fixed_decimals(1)
+                    .suffix(" dB"),
+                );
+                ui.end_row();
+                ui.label("Fade out");
+                ui.add(
+                    egui::DragValue::new(&mut settings.fade_out_frames.0)
+                        .range(0..=longest_fade)
+                        .suffix(" frames"),
+                );
+                ui.end_row();
+            });
+    }
+}
+
+/// The media bin's way in, for a file that is only sound.
+pub(crate) fn sound_cue_button(ui: &mut egui::Ui, asset: &MediaAsset) -> bool {
+    if asset.kind != MediaKind::Audio {
+        return false;
+    }
+    let button = ui
+        .button("Place sound at playhead…")
+        .on_hover_text("Line up a hit in this sound with the playhead");
+    record_strip_rect("media_place_sound", button.rect);
+    button.clicked()
+}
+
+fn moment(at: TimeCode, document: &Document) -> String {
+    format!("{} · frame {at}", format_timecode(at, document.fps))
+}
+
+fn track_name(plan: &Plan, document: &Document) -> String {
+    if plan.creates_track {
+        return "new SFX track".to_owned();
+    }
+    document
+        .tracks
+        .iter()
+        .enumerate()
+        .find(|(_, track)| track.id == plan.track)
+        .map_or_else(
+            || format!("track {}", plan.track),
+            |(index, track)| lane_caption(track, index).0,
+        )
+}
+
+/// How far the hit is from the playhead, when whole frames cannot meet it.
+fn rounding_text(error_samples: i64) -> Option<String> {
+    let direction = match error_samples {
+        0 => return None,
+        1.. => "late",
+        _ => "early",
+    };
+    let samples = error_samples.unsigned_abs();
+    let unit = if samples == 1 { "sample" } else { "samples" };
+    Some(format!(
+        "The hit is {:.2} ms {direction} ({samples} {unit}), because clips start on whole frames.",
+        milliseconds(samples)
+    ))
+}
+
+fn file_samples(asset: &MediaAsset) -> u64 {
+    kinewright_media::frame_to_samples(asset.duration, SAMPLE_RATE, asset.fps)
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "a sound file is far shorter than 2^53 samples"
+)]
+fn milliseconds(samples: u64) -> f64 {
+    samples as f64 / SAMPLES_PER_MILLISECOND
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is rounded and not negative, and the caller bounds it"
+)]
+fn sample_at(milliseconds: f64) -> u64 {
+    (milliseconds.max(0.0) * SAMPLES_PER_MILLISECOND).round() as u64
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "the control's range is far inside i32"
+)]
+fn tenth_db(decibels: f64) -> i32 {
+    ((decibels * 10.0).round() as i32).clamp(CLIP_GAIN_MIN, CLIP_GAIN_MAX)
+}
+
+#[cfg(test)]
+#[path = "sound_cue_ui_tests.rs"]
+mod tests;

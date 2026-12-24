@@ -354,6 +354,7 @@ fn premultiply_table() -> Box<[u8; 65536]> {
 }
 pub(crate) enum ImportSource {
     External,
+    SoundForBin,
     Recording(crate::recording::RecordingOwner),
 }
 
@@ -432,6 +433,7 @@ pub(crate) struct KinewrightApp {
     pub(crate) clip_attributes_clipboard: Option<ClipId>,
     /// MO1 R25: the open plan-a-move dialog, if any.
     pub(crate) motion_plan_dialog: Option<MotionPlanDialog>,
+    pub(crate) sound_cue_dialog: Option<crate::sound_cue_ui::SoundCueDialog>,
     /// MO2 R26: the open solo-strip dialog, if any.
     pub(crate) solo_dialog: Option<crate::solo_ui::SoloDialog>,
     /// IN1 §5.2: playback observations waiting for the next `route_incidents`
@@ -755,6 +757,7 @@ impl KinewrightApp {
             import_report_open: false,
             clip_attributes_clipboard: None,
             motion_plan_dialog: None,
+            sound_cue_dialog: None,
             solo_dialog: None,
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),
@@ -2979,19 +2982,26 @@ impl KinewrightApp {
         }
     }
 
+    /// Why the focused project takes no hand edits now.
+    pub(crate) fn manual_edit_refusal(&self) -> Option<String> {
+        let session = self.focused();
+        session.ja1_read_only().then(|| {
+            session
+                .ja1
+                .as_ref()
+                .map_or(
+                    "Editing is read-only while the save or recovery choice is resolved.",
+                    crate::ja1_attachment::Ja1Attachment::manual_refusal_reason,
+                )
+                .into()
+        })
+    }
+
     pub(crate) fn refuse_ja1_manual_edit(&mut self) -> bool {
-        if !self.focused().ja1_read_only() {
+        let Some(reason) = self.manual_edit_refusal() else {
             return false;
-        }
-        self.status = self
-            .focused()
-            .ja1
-            .as_ref()
-            .map_or(
-                "Editing is read-only while the save or recovery choice is resolved.",
-                crate::ja1_attachment::Ja1Attachment::manual_refusal_reason,
-            )
-            .into();
+        };
+        self.status = reason;
         true
     }
 
@@ -3874,9 +3884,16 @@ impl KinewrightApp {
                 Ok(asset) => {
                     let asset_id = asset.id;
                     self.status = format!("Importing {}…", path.display());
-                    self.projects[project_index]
-                        .pending_timeline_adds
-                        .push(asset_id);
+                    if matches!(source, ImportSource::SoundForBin) {
+                        if asset.kind != kinewright_core::MediaKind::Audio {
+                            self.status = "Choose an audio-only file to import a sound.".into();
+                            continue;
+                        }
+                    } else {
+                        self.projects[project_index]
+                            .pending_timeline_adds
+                            .push(asset_id);
+                    }
                     if let Err(error) = self.projects[project_index]
                         .send_manual_command(Command::Do(Operation::AddAsset { asset }))
                     {
@@ -4422,6 +4439,16 @@ impl KinewrightApp {
                 ui.close();
                 self.choose_project(ui.ctx());
             }
+            if self.focused().ja1.is_none()
+                && self.focused().ja1_job.is_none()
+                && ui
+                    .button("Import sound to bin…")
+                    .on_hover_text("Add an audio file without putting it on the timeline")
+                    .clicked()
+            {
+                ui.close();
+                self.choose_sound_for_bin();
+            }
             let studio_label = if self.focused().opens_as_studio_copy() {
                 "Open a copy in Studio"
             } else {
@@ -4680,6 +4707,7 @@ impl eframe::App for KinewrightApp {
         }
         self.show_ja1(ui.ctx());
         self.show_motion_plan_dialog(ui.ctx());
+        self.show_sound_cue_dialog(ui.ctx());
         self.show_solo_dialog(ui.ctx());
         self.finish_edit_loop_frame(ui.ctx());
         if let Some(code) = self.screenshot_exit_code(ui.ctx()) {
@@ -7472,6 +7500,7 @@ pub(crate) mod in1_tests {
             import_report_open: false,
             clip_attributes_clipboard: None,
             motion_plan_dialog: None,
+            sound_cue_dialog: None,
             solo_dialog: None,
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),
@@ -12855,6 +12884,7 @@ mod in2b_tests {
             import_report_open: false,
             clip_attributes_clipboard: None,
             motion_plan_dialog: None,
+            sound_cue_dialog: None,
             solo_dialog: None,
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),
