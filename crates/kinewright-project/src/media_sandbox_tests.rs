@@ -6,7 +6,10 @@ use crate::{
 use kinewright_core::{AssetId, MediaAsset, MediaKind};
 use kinewright_media::{
     owned_io::observe_stream_info_probes,
-    test_support::{TempDirectory, run_ffmpeg, workspace_target_dir},
+    test_support::{
+        CAMERA_WITH_EXTRA_TRACKS, SONG_WITH_COVER_ART, TempDirectory, run_ffmpeg,
+        workspace_target_dir,
+    },
 };
 use std::{
     path::Path,
@@ -178,6 +181,21 @@ fn ms2_admission_passes_video_still_and_audio_through_the_confined_helper() {
         admit_through_the_helper(case);
     }
 }
+
+#[test]
+fn confined_admission_agrees_with_playback_on_extra_tracks_and_cover_art() {
+    let directory = TempDirectory::new_in(&workspace_target_dir(), "ms2-extra-tracks");
+    let camera = generated(&directory, "camera.mov", &CAMERA_WITH_EXTRA_TRACKS);
+    let song = generated(&directory, "song.m4a", &SONG_WITH_COVER_ART);
+    admit_through_the_helper((
+        "camera.mov",
+        &camera,
+        MediaKind::AudioVideo,
+        Some((160, 90)),
+    ));
+    admit_through_the_helper(("song.m4a", &song, MediaKind::Audio, None));
+}
+
 type Case<'a> = (&'a str, &'a [u8], MediaKind, Option<(u32, u32)>);
 /// One admission case: confined, typed, and equal to the retired probe.
 fn admit_through_the_helper((name, bytes, kind, resolution): Case) {
@@ -203,10 +221,11 @@ fn admit_through_the_helper((name, bytes, kind, resolution): Case) {
     }
     for stream in &mut retired.streams {
         stream.duration = stream.duration.max(0);
-        if stream.kind == kinewright_media::owned_io::StreamKind::Audio
-            || stream.average_frame_rate.0 == 0
-        {
+        if retired.video_stream != Some(stream.index) || stream.average_frame_rate.0 == 0 {
             stream.average_frame_rate = (0, 1);
+        }
+        if stream.kind == kinewright_media::owned_io::StreamKind::Other {
+            (stream.time_base, stream.timestamp_origin, stream.duration) = ((1, 1), 0, 0);
         }
     }
     assert_eq!(

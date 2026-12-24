@@ -2,6 +2,7 @@
 #![allow(unsafe_code)]
 use ffmpeg_next::{self as ffmpeg, ffi};
 use kinewright_job_sys::media_boundary::MediaFile;
+use kinewright_media_input::codec_policy;
 use kinewright_media_ipc::MediaSandboxError as Error;
 use std::{
     io::SeekFrom,
@@ -25,12 +26,15 @@ pub struct Input {
     pub format: ffmpeg::format::context::Input,
     avio: Avio,
     pub header: Vec<u8>,
+    /// The host's explicit `[video, audio]` choice, when it made one.
+    selection: [Option<u32>; 2],
 }
 type Avio = kinewright_media_input::owned_io::Avio<Cursor>;
 impl Input {
     pub fn open(
         file: MediaFile,
         length: u64,
+        selection: [Option<u32>; 2],
         budget: u64,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, Error> {
@@ -88,12 +92,25 @@ impl Input {
                 format,
                 avio,
                 header,
+                selection,
             };
-            for stream in input.format.streams() {
+            for stream in input.format.streams().filter(|s| input.decodes(s)) {
                 allocation(&stream.parameters(), budget, Metadata::Initial)?;
             }
             Ok(input)
         }
+    }
+    /// Only a stream this probe may decode is charged to the budget. Timecode,
+    /// telemetry, cover art and unsupported extras ride along with their
+    /// decoders shut, as they do in the ordinary editor.
+    fn decodes(&self, stream: &ffmpeg::format::stream::Stream<'_>) -> bool {
+        if self.selection == [None, None] {
+            return codec_policy::selectable(stream);
+        }
+        self.selection
+            .iter()
+            .flatten()
+            .any(|index| usize::try_from(*index) == Ok(stream.index()))
     }
     pub fn find_stream_info(&mut self, budget: u64) -> Result<(), Error> {
         let mut options = vec![ptr::null_mut(); self.format.nb_streams() as usize];
@@ -101,10 +118,17 @@ impl Input {
         // FFmpeg cannot add streams beyond the frozen max_streams limit.
         unsafe {
             for (option, stream) in options.iter_mut().zip(self.format.streams()) {
-                let bound = allocation(&stream.parameters(), budget, Metadata::Initial)?;
+                // `Avio::open` whitelists codecs for the whole format. Cover art
+                // passes that list uncharged, so no picture may fit its limits.
+                let (pixels, samples) = if self.decodes(&stream) {
+                    let bound = allocation(&stream.parameters(), budget, Metadata::Initial)?;
+                    (bound.native_pixels, 65_536)
+                } else {
+                    (1, 1)
+                };
                 ffi::av_dict_set(option, c"threads".as_ptr(), c"1".as_ptr(), 0);
-                ffi::av_dict_set_int(option, c"max_pixels".as_ptr(), bound.native_pixels, 0);
-                ffi::av_dict_set_int(option, c"max_samples".as_ptr(), 65_536, 0);
+                ffi::av_dict_set_int(option, c"max_pixels".as_ptr(), pixels, 0);
+                ffi::av_dict_set_int(option, c"max_samples".as_ptr(), samples, 0);
             }
             let result =
                 ffi::avformat_find_stream_info(self.format.as_mut_ptr(), options.as_mut_ptr());
@@ -116,7 +140,7 @@ impl Input {
             }
         }
         self.avio.check()?;
-        for stream in self.format.streams() {
+        for stream in self.format.streams().filter(|s| self.decodes(s)) {
             allocation(&stream.parameters(), budget, Metadata::Resolved)?;
         }
         Ok(())
@@ -200,7 +224,7 @@ fn allocation(
     budget: u64,
     metadata: Metadata,
 ) -> Result<Bound, Error> {
-    if !kinewright_media_input::codec_policy::allows(parameters.id()) {
+    if !codec_policy::allows(parameters.id()) {
         return Err(Error::UnsupportedMedia);
     }
     // SAFETY: the parameters owner keeps this AVCodecParameters alive throughout inspection.

@@ -285,6 +285,7 @@ mod linux {
                         kind: match stream.kind {
                             kinewright_media_ipc::StreamKind::Video => StreamKind::Video,
                             kinewright_media_ipc::StreamKind::Audio => StreamKind::Audio,
+                            kinewright_media_ipc::StreamKind::Other => StreamKind::Other,
                         },
                         time_base: (stream.time_base[0], stream.time_base[1]),
                         timestamp_origin: stream.timestamp_origin,

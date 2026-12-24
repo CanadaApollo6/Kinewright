@@ -15,6 +15,69 @@ use kinewright_core::{
 
 use crate::FfmpegMediaEngine;
 
+/// A camera `.mov`: H.264, AC-3 this build cannot decode, AAC at 48 kHz, AAC at
+/// 44.1 kHz, then a timecode track.
+pub const CAMERA_WITH_EXTRA_TRACKS: [&str; 34] = [
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc2=size=160x90:rate=30:duration=1",
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=440:sample_rate=48000:duration=1",
+    "-map",
+    "0:v",
+    "-map",
+    "1:a",
+    "-map",
+    "1:a",
+    "-map",
+    "1:a",
+    "-c:v",
+    "libx264",
+    "-pix_fmt",
+    "yuv420p",
+    "-c:a:0",
+    "ac3",
+    "-b:a:0",
+    "192k",
+    "-c:a:1",
+    "aac",
+    "-c:a:2",
+    "aac",
+    "-ar:a:2",
+    "44100",
+    "-timecode",
+    "01:00:00:00",
+    "-threads",
+    "1",
+];
+
+/// An `.m4a` song whose second stream is one picture of cover art.
+pub const SONG_WITH_COVER_ART: [&str; 20] = [
+    "-f",
+    "lavfi",
+    "-i",
+    "color=size=640x320:rate=30:duration=0.5",
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=duration=0.5",
+    "-map",
+    "1:a",
+    "-map",
+    "0:v",
+    "-c:a",
+    "aac",
+    "-c:v",
+    "mjpeg",
+    "-frames:v",
+    "1",
+    "-disposition:v",
+    "attached_pic",
+];
+
 pub struct TempDirectory(PathBuf);
 
 /// Durable fixture root with no parent-traversal components on either desktop OS.

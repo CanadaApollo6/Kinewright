@@ -129,6 +129,13 @@ fn inspect_boundary(pid: u32) {
 }
 
 fn run(directory: &Directory, source: &Path) -> Result<ProbeResult, MediaSandboxError> {
+    run_selecting(directory, source, [None, None])
+}
+fn run_selecting(
+    directory: &Directory,
+    source: &Path,
+    [video, audio]: [Option<u32>; 2],
+) -> Result<ProbeResult, MediaSandboxError> {
     let root = directory.0.join("root");
     fs::create_dir(&root).unwrap();
     let source = File::open(source).unwrap();
@@ -194,20 +201,14 @@ fn run(directory: &Directory, source: &Path) -> Result<ProbeResult, MediaSandbox
     assert!(matches!(boundary.message, Message::Boundary { .. }));
     inspect_boundary(pid);
     send(&mut command, Message::ConfirmBoundary {});
-    let mut session = ProbeSession::new(1, 1, [None, None]);
+    let mut session = ProbeSession::new(1, 1, [video, audio]);
     assert!(
         session
             .accept(read_frame(&mut response).unwrap())
             .unwrap()
             .is_none()
     );
-    send(
-        &mut command,
-        Message::Probe {
-            video: None,
-            audio: None,
-        },
-    );
+    send(&mut command, Message::Probe { video, audio });
     let result = session.accept(read_frame(&mut response).unwrap());
     let result = match result {
         Ok(Some(metadata)) => {
@@ -232,6 +233,82 @@ fn confined_video_probe_decodes_a_first_frame_and_closes() {
     let result = run(&directory, &source).unwrap();
     assert_eq!(result.resolution, Some([64, 32]));
     assert_eq!(result.duration_frames, 30);
+}
+fn generate(output: &Path, arguments: &[&str]) {
+    let result = Command::new(FFMPEG_TESTGEN)
+        .args(["-v", "error"])
+        .args(arguments)
+        .arg(output)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+}
+const PICTURE: [&str; 4] = ["-f", "lavfi", "-i", "color=size=64x32:rate=30:duration=1"];
+const SOUND: [&str; 4] = ["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=1"];
+/// H.264, then one stream per entry of `codecs`, then a timecode track.
+fn camera(output: &Path, codecs: [&str; 3]) {
+    let mut arguments = [PICTURE, SOUND].concat();
+    arguments.extend(["-map", "0:v", "-map", "1:a", "-map", "1:a", "-map", "1:a"]);
+    arguments.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads", "1"]);
+    arguments.extend([
+        "-c:a:0", codecs[0], "-c:a:1", codecs[1], "-c:a:2", codecs[2],
+    ]);
+    arguments.extend(["-timecode", "01:00:00:00"]);
+    generate(output, &arguments);
+}
+#[test]
+fn confined_camera_probe_ignores_extra_streams_and_keeps_an_explicit_choice() {
+    use kinewright_media_ipc::StreamKind::{Audio, Other, Video};
+    let _deadline = deadline::test();
+    let probe = |codecs, selection| {
+        let directory = Directory::new();
+        let source = directory.0.join("camera.mov");
+        camera(&source, codecs);
+        run_selecting(&directory, &source, selection)
+    };
+    let tracks = ["ac3", "aac", "aac"];
+    let result = probe(tracks, [None, None]).unwrap();
+    assert_eq!(result.kind, kinewright_media_ipc::Kind::AudioVideo);
+    assert_eq!(result.duration_frames, 30);
+    let kinds: Vec<_> = result.streams.iter().map(|stream| stream.kind).collect();
+    assert_eq!(kinds, [Video, Audio, Audio, Audio, Other]);
+    assert_eq!(result.video_stream, Some(0));
+    let chosen = result.audio_stream.unwrap();
+    assert!([2, 3].contains(&chosen), "AC-3 is never chosen: {chosen}");
+
+    let other = 5 - chosen;
+    let result = probe(tracks, [Some(0), Some(other)]).unwrap();
+    assert_eq!(
+        (result.video_stream, result.audio_stream),
+        (Some(0), Some(other))
+    );
+    for refused in [
+        // AC-3, the timecode track, and an index the file does not have.
+        probe(tracks, [Some(0), Some(1)]),
+        probe(tracks, [Some(0), Some(4)]),
+        probe(tracks, [Some(0), Some(9)]),
+        // No supported sound at all: the ordinary editor refuses this too.
+        probe(["ac3", "ac3", "ac3"], [None, None]),
+    ] {
+        assert_eq!(refused.unwrap_err(), MediaSandboxError::UnsupportedMedia);
+    }
+}
+#[test]
+fn confined_cover_art_leaves_a_song_a_song() {
+    let _deadline = deadline::test();
+    let directory = Directory::new();
+    let source = directory.0.join("song.m4a");
+    let mut arguments = [PICTURE, SOUND].concat();
+    arguments.extend(["-map", "1:a", "-map", "0:v", "-c:a", "aac"]);
+    arguments.extend(["-c:v", "mjpeg", "-frames:v", "1"]);
+    arguments.extend(["-disposition:v", "attached_pic"]);
+    generate(&source, &arguments);
+    let result = run(&directory, &source).unwrap();
+    assert_eq!(result.streams.len(), 2);
+    assert_eq!(result.kind, kinewright_media_ipc::Kind::Audio);
+    assert_eq!(result.resolution, None);
+    assert_eq!((result.video_stream, result.audio_stream), (None, Some(0)));
 }
 /// `FFmpeg`'s `max_pixels` check counts the decoder's padded allocation, so
 /// SD (720 wide, off the stride alignment), tiny pictures and MPEG-4 Part 2

@@ -614,20 +614,14 @@ impl CertifiedSource {
         let duration_microseconds = input.format.duration();
         let video_index = self.1.map_or_else(
             || {
-                input
-                    .format
-                    .streams()
-                    .best(ffmpeg::media::Type::Video)
+                crate::codec_policy::best_stream(&input.format, ffmpeg::media::Type::Video)
                     .map(|stream| stream.index())
             },
             |selection| selection.video,
         );
         let audio_index = self.1.map_or_else(
             || {
-                input
-                    .format
-                    .streams()
-                    .best(ffmpeg::media::Type::Audio)
+                crate::codec_policy::best_stream(&input.format, ffmpeg::media::Type::Audio)
                     .map(|stream| stream.index())
             },
             |selection| selection.audio,
@@ -645,6 +639,8 @@ impl CertifiedSource {
                         "selected stream kind".into(),
                     ));
                 }
+                // The picture alone is decoded below when both are selected.
+                bridge::check_codec(stream.parameters().id())?;
             }
         }
         let kind = match (video_index, audio_index) {
@@ -1151,6 +1147,7 @@ impl CertifiedInput {
             return Err(OwnedIoError::Capacity("too many certified streams".into()));
         }
         // Every probe decoder needs a fixed stream table, a reservation and options.
+        // A stream nothing will decode gets none of them, and its decoder stays shut.
         let prepared = bridge::prepare_stream_table(&mut input.format);
         input.check()?;
         prepared?;
@@ -1158,10 +1155,11 @@ impl CertifiedInput {
         let mut stream_kinds = Vec::new();
         for stream in input.format.streams() {
             stream_kinds.push(stream.parameters().medium());
-            if matches!(
-                stream.parameters().medium(),
-                ffmpeg::media::Type::Video | ffmpeg::media::Type::Audio
-            ) {
+            let selected = source.1.map_or_else(
+                || crate::codec_policy::selectable(&stream),
+                |selection| [selection.video, selection.audio].contains(&Some(stream.index())),
+            );
+            if selected {
                 bridge::check_codec(stream.parameters().id())?;
                 let bound = bridge::decoder_bound(&stream.parameters())?;
                 input
@@ -1169,7 +1167,7 @@ impl CertifiedInput {
                     .push((source.0.reserve)(bound.bytes).map_err(OwnedIoError::Capacity)?);
                 bounds.push(Some(bound));
             } else {
-                return Err(decoder_error("non-audio/video stream kind unsupported"));
+                bounds.push(None);
             }
         }
         let probed = bridge::find_stream_info(&mut input.format, &bounds);
@@ -1178,8 +1176,13 @@ impl CertifiedInput {
             || input
                 .format
                 .streams()
-                .zip(stream_kinds)
-                .any(|(stream, kind)| stream.parameters().medium() != kind)
+                .zip(stream_kinds.iter().zip(&bounds))
+                .any(|(stream, (kind, bound))| {
+                    stream.parameters().medium() != *kind
+                        || (source.1.is_none()
+                            && bound.is_none()
+                            && crate::codec_policy::selectable(&stream))
+                })
         {
             return Err(decoder_error("changed stream table unsupported"));
         }
@@ -1865,22 +1868,13 @@ pub(crate) mod bridge {
         bounds: &[Option<DecoderBound>],
     ) -> Result<(), OwnedIoError> {
         prepare_stream_table(input)?;
-        // A certified source bounds every stream it holds and admits no other
-        // kind. An ordinary file only needs a picture or sound it can decode.
-        let certified = !bounds.is_empty();
         let admit = |input: &ffmpeg::format::context::Input| {
-            if certified {
-                input
-                    .streams()
-                    .try_for_each(|stream| check_codec(stream.parameters().id()))
-            } else {
-                crate::codec_policy::admit(input).map_err(|error| match error {
-                    kinewright_core::MediaError::UnsupportedCodec { codec } => {
-                        OwnedIoError::UnsupportedCodec(codec)
-                    }
-                    error => decoder_error(error),
-                })
-            }
+            crate::codec_policy::admit(input).map_err(|error| match error {
+                kinewright_core::MediaError::UnsupportedCodec { codec } => {
+                    OwnedIoError::UnsupportedCodec(codec)
+                }
+                error => decoder_error(error),
+            })
         };
         admit(input)?;
         let mut options = vec![ptr::null_mut(); input.nb_streams() as usize];
@@ -1892,27 +1886,25 @@ pub(crate) mod bridge {
             (*input.as_mut_ptr()).max_streams = i32::try_from(input.nb_streams())
                 .map_err(|_| decoder_error("stream count overflow"))?;
             for (index, option) in options.iter_mut().enumerate() {
-                let bound = bounds.get(index).and_then(Option::as_ref);
                 ffi::av_dict_set(
                     option,
                     c"codec_whitelist".as_ptr(),
                     crate::codec_policy::CODECS.as_ptr(),
                     0,
                 );
-                if let Some(bound) = bound {
+                // Certified sources pass one entry per stream; ordinary files none.
+                if let Some(bound) = bounds.get(index) {
+                    // Cover art has a whitelisted codec but no reservation, so
+                    // limits no picture or sound fits keep it undecoded.
+                    let (pixels, samples) = bound.map_or((1, 1), |bound| {
+                        (
+                            bound.allocation_pixels,
+                            i64::try_from(MAX_AUDIO_FRAME_SAMPLES).expect("bounded audio samples"),
+                        )
+                    });
                     ffi::av_dict_set(option, c"threads".as_ptr(), c"1".as_ptr(), 0);
-                    ffi::av_dict_set_int(
-                        option,
-                        c"max_pixels".as_ptr(),
-                        bound.allocation_pixels,
-                        0,
-                    );
-                    ffi::av_dict_set_int(
-                        option,
-                        c"max_samples".as_ptr(),
-                        i64::try_from(MAX_AUDIO_FRAME_SAMPLES).expect("bounded audio samples"),
-                        0,
-                    );
+                    ffi::av_dict_set_int(option, c"max_pixels".as_ptr(), pixels, 0);
+                    ffi::av_dict_set_int(option, c"max_samples".as_ptr(), samples, 0);
                 }
             }
             #[cfg(any(test, feature = "test-util"))]
@@ -2884,8 +2876,99 @@ mod tests {
         }
     }
 
+    /// Cameras write more than a picture and a sound. The extra streams reserve
+    /// nothing, and the choice is the ordinary editor's.
     #[test]
-    fn s3_certified_subtitle_refuses_unsupported_kind_before_probe() {
+    fn certified_camera_streams_match_the_ordinary_choice_and_reserve_nothing_extra() {
+        let directory = TempDirectory::new("kinewright-owned-camera");
+        let path = directory.path("camera.mov");
+        run_ffmpeg(&crate::test_support::CAMERA_WITH_EXTRA_TRACKS, &path);
+        let reservations = Arc::new(Mutex::new(Vec::new()));
+        let ledger = Arc::clone(&reservations);
+        let source = source_guarded(
+            &path,
+            Arc::new(()),
+            Arc::new(move |bytes| {
+                ledger.lock().unwrap().push(bytes);
+                Ok(Arc::new(()))
+            }),
+        );
+        drop(CertifiedInput::open(&source, Some(running())).unwrap());
+        assert_eq!(
+            reservations.lock().unwrap().len(),
+            4,
+            "one cursor, the picture and the two AAC tracks"
+        );
+
+        let probe = source.probe(running()).unwrap();
+        let kinds: Vec<_> = probe.streams.iter().map(|stream| stream.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                StreamKind::Video,
+                StreamKind::Audio,
+                StreamKind::Audio,
+                StreamKind::Audio,
+                StreamKind::Other,
+            ]
+        );
+        let ordinary = crate::decode::media_input(&path).unwrap();
+        for (medium, chosen) in [
+            (ffmpeg::media::Type::Video, probe.video_stream),
+            (ffmpeg::media::Type::Audio, probe.audio_stream),
+        ] {
+            assert_eq!(
+                crate::codec_policy::best_stream(&ordinary, medium).map(|stream| stream.index()),
+                chosen,
+                "{medium:?}"
+            );
+        }
+        assert_eq!(probe.kind, MediaKind::AudioVideo);
+
+        // An explicit choice of the other AAC track survives the probe and decode.
+        let other = if probe.audio_stream == Some(2) { 3 } else { 2 };
+        let chosen = source
+            .clone()
+            .with_selected_streams(probe.video_stream, Some(other))
+            .unwrap();
+        assert_eq!(chosen.probe(running()).unwrap().audio_stream, Some(other));
+        assert_eq!(chosen.audio_stream().unwrap() as usize, other);
+        let mut audio = chosen.open_audio(other, running()).unwrap();
+        assert!(audio.next_frame().unwrap().is_some());
+
+        // Choosing a track no decoder supports is refused by name.
+        let unsupported = source
+            .with_selected_streams(probe.video_stream, Some(1))
+            .unwrap();
+        assert!(matches!(
+            unsupported.probe(running()),
+            Err(OwnedIoError::UnsupportedCodec(ref codec)) if codec == "ac3"
+        ));
+    }
+
+    #[test]
+    fn certified_cover_art_is_neither_the_picture_nor_decoded() {
+        let directory = TempDirectory::new("kinewright-owned-cover");
+        let path = directory.path("song.m4a");
+        run_ffmpeg(&crate::test_support::SONG_WITH_COVER_ART, &path);
+        let source = source(&path);
+        {
+            // The parameters borrow the native format, so they drop before it.
+            let input = CertifiedInput::open(&source, Some(running())).unwrap();
+            let cover = input.format.stream(1).unwrap().parameters();
+            assert_eq!(cover.id(), ffmpeg::codec::Id::MJPEG);
+            assert!(
+                bridge::decoder_bound(&cover).is_err(),
+                "the ordinary probe learns the cover's size by decoding it; this one never does"
+            );
+        }
+        let probe = source.probe(running()).unwrap();
+        assert_eq!(probe.kind, MediaKind::Audio);
+        assert_eq!((probe.video_stream, probe.audio_stream), (None, Some(0)));
+    }
+
+    #[test]
+    fn certified_subtitle_rides_along_undecoded() {
         let directory = TempDirectory::new("kinewright-owned-subtitle");
         let subtitle = directory.path("caption.srt");
         fs::write(
@@ -2918,31 +3001,16 @@ mod tests {
             &path,
         );
         let source = source(&path);
-        let (format, avio) = bridge::open(source.cursor(running()).unwrap()).unwrap();
-        let header = CertifiedInput::from_parts(format, avio);
-        assert_eq!(
-            header.format.nb_streams(),
-            2,
-            "subtitle fixture has a complete header"
-        );
-        assert!(!bridge::dynamic_stream_table(&header.format));
-        assert_eq!(
-            header.format.stream(1).unwrap().parameters().medium(),
-            ffmpeg::media::Type::Subtitle
-        );
-        drop(header);
-        let (result, calls) = observe_stream_info_probes(|| source.probe(running()));
-        assert_eq!(calls, 0, "C0_NON_AV_PROBE_NOT_ENTERED");
-        assert!(
-            matches!(result, Err(OwnedIoError::Decoder(ref message))
-                if message == "non-audio/video stream kind unsupported"),
-            "C0_NON_AV_TABLE_REFUSED: {result:?}",
-        );
-        assert_eq!(source.accepted_output_bytes(), 0);
-        let wav = self::source(&wav_fixture(&directory));
-        let (control, calls) = observe_stream_info_probes(|| wav.probe(running()));
-        assert!(control.is_ok(), "supported WAV probe control: {control:?}");
-        assert_eq!(calls, 1, "probe observer sees a supported production probe");
+        let probe = source.probe(running()).unwrap();
+        assert_eq!(probe.kind, MediaKind::Audio);
+        assert_eq!(probe.audio_stream, Some(0));
+        assert_eq!(probe.streams[1].kind, StreamKind::Other);
+        assert!(matches!(
+            source.open_audio(1, running()),
+            Err(OwnedIoError::Decoder(_))
+        ));
+        let mut audio = source.open_audio(0, running()).unwrap();
+        assert!(audio.next_frame().unwrap().is_some());
     }
 
     #[test]
@@ -3090,6 +3158,62 @@ mod tests {
         fn drop(&mut self) {
             self.used.fetch_sub(self.bytes, Ordering::AcqRel);
         }
+    }
+
+    #[test]
+    fn selected_hd_picture_and_sound_fit_together_with_a_second_video_stream() {
+        let directory = TempDirectory::new("kinewright-two-pictures");
+        let path = directory.path("two-pictures.mov");
+        run_ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:size=1920x1080:rate=5:duration=0.4",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=mono:d=0.4",
+                "-map",
+                "0:v",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ],
+            &path,
+        );
+        let used = Arc::new(AtomicUsize::new(0));
+        let ledger = Arc::clone(&used);
+        let source = source_guarded(
+            &path,
+            Arc::new(()),
+            Arc::new(move |bytes| {
+                let bytes = usize::try_from(bytes).unwrap();
+                let used = ledger.fetch_add(bytes, Ordering::AcqRel);
+                let charge = Charge {
+                    used: Arc::clone(&ledger),
+                    bytes,
+                };
+                if used + bytes > 4 << 30 {
+                    return Err("decoder budget exhausted".into());
+                }
+                Ok(Arc::new(charge))
+            }),
+        );
+        let source = source.with_selected_streams(Some(1), Some(2)).unwrap();
+        let mut video = source.open_video(1, running()).unwrap();
+        let mut audio = source.open_audio(2, running()).unwrap();
+        assert_eq!(video.next_frame().unwrap().unwrap().width(), 1920);
+        assert!(audio.next_frame().unwrap().is_some());
+        drop((video, audio));
+        assert_eq!(used.load(Ordering::Acquire), 0);
     }
 
     #[test]
