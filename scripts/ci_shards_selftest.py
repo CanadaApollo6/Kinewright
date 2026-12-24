@@ -530,6 +530,17 @@ class Sharding(unittest.TestCase):
 
 
 class ArchiveEnvironment(unittest.TestCase):
+    def test_slow_archive_selects_every_manifest_binary_and_fast_keeps_the_workspace(self):
+        self.assertEqual(ca.selection("fast"), ["--workspace"])
+        chosen = ca.selection("slow")
+        value = lambda flag: {chosen[i + 1] for i, argument in enumerate(chosen) if argument == flag}
+        self.assertTrue({"--lib", "--bins"} <= set(chosen))
+        for binary, _, path, _ in st.read_manifest():
+            self.assertIn(st.crate_of(path), value("--package"))
+            self.assertTrue((st.ROOT / path).parts[-2] != "tests" or binary in value("--test"), (binary, path))
+        for name in value("--test"):
+            self.assertTrue(any(st.ROOT.glob(f"crates/*/tests/{name}*")), name)
+
     def test_compiler_inputs_survive_restore_and_target_tmp_exists(self):
         with tempfile.TemporaryDirectory(prefix="kinewright-ci-archive-") as directory:
             root = Path(directory)
