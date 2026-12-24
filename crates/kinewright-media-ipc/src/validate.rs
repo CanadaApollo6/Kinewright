@@ -39,10 +39,13 @@ impl ValidatedProbe {
                 return Err(bad);
             }
             let rate = stream.average_frame_rate;
-            let valid = match (stream.kind, result.kind, rate) {
-                (StreamKind::Audio, _, rate) => rate == [0, 1],
-                (StreamKind::Video, Kind::Image, [0, 1]) => true,
-                (StreamKind::Video, _, [n, d]) => {
+            let valid = match (stream.kind, rate) {
+                (StreamKind::Audio | StreamKind::Other, rate) => rate == [0, 1],
+                // Only a selected moving picture must have a rate.
+                (StreamKind::Video, [0, 1]) => {
+                    result.kind == Kind::Image || result.video_stream != Some(stream.index)
+                }
+                (StreamKind::Video, [n, d]) => {
                     n > 0 && d > 0 && valid_fps(n.unsigned_abs(), d.unsigned_abs())
                 }
             };

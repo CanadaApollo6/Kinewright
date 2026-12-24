@@ -1,7 +1,7 @@
 //! The MS1 profile is shared with the source builder. Refuse before probe decoding.
 use crate::ffmpeg;
 use kinewright_core::MediaError;
-pub(crate) use kinewright_media_input::codec_policy::{CODECS, FORMATS};
+pub(crate) use kinewright_media_input::codec_policy::{CODECS, FORMATS, best_stream, selectable};
 
 pub(crate) fn check(id: ffmpeg::codec::Id) -> Result<(), MediaError> {
     if kinewright_media_input::codec_policy::allows(id) {
@@ -13,53 +13,9 @@ pub(crate) fn check(id: ffmpeg::codec::Id) -> Result<(), MediaError> {
     }
 }
 
-/// Refuse a source whose picture or whose sound has no supported stream.
-///
-/// Cameras write more than one picture and one sound. Timecode, telemetry,
-/// subtitle and chapter tracks are never decoded here, and phones put spatial
-/// audio beside plain AAC. None of those may refuse the file they travel in.
-/// The codec whitelist still keeps their decoders shut while probing.
+/// The shared admission rule, with the refused codec named for the person.
 pub(crate) fn admit(input: &ffmpeg::format::context::Input) -> Result<(), MediaError> {
-    for medium in [ffmpeg::media::Type::Video, ffmpeg::media::Type::Audio] {
-        let mut refused = Ok(());
-        let mut supported = false;
-        for stream in input.streams().filter(|stream| carries(stream, medium)) {
-            match check(stream.parameters().id()) {
-                Ok(()) => supported = true,
-                Err(error) if refused.is_ok() => refused = Err(error),
-                Err(_) => {}
-            }
-        }
-        if !supported {
-            refused?;
-        }
-    }
-    Ok(())
-}
-
-/// The stream to decode for `medium`: `FFmpeg`'s own choice when it is one this
-/// build supports, else the first that is.
-pub(crate) fn best_stream(
-    input: &ffmpeg::format::context::Input,
-    medium: ffmpeg::media::Type,
-) -> Option<ffmpeg::format::stream::Stream<'_>> {
-    let usable = |stream: &ffmpeg::format::stream::Stream<'_>| {
-        carries(stream, medium) && check(stream.parameters().id()).is_ok()
-    };
-    input
-        .streams()
-        .best(medium)
-        .filter(usable)
-        .or_else(|| input.streams().find(usable))
-}
-
-/// Cover art is a picture stream of one frame. It is not the programme, and
-/// taking it for one turns a song into a one-frame video.
-fn carries(stream: &ffmpeg::format::stream::Stream<'_>, medium: ffmpeg::media::Type) -> bool {
-    stream.parameters().medium() == medium
-        && !stream
-            .disposition()
-            .contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC)
+    kinewright_media_input::codec_policy::admit(input).or_else(check)
 }
 
 #[cfg(test)]

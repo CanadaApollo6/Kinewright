@@ -38,6 +38,7 @@ impl KinewrightApp {
     pub(crate) fn choose_media(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Video", &["mp4", "mov", "mkv", "webm", "avi"])
+            .add_filter("Audio", &["wav", "mp3", "flac", "ogg", "m4a", "aac"])
             .add_filter("Stills", &["png", "jpg", "jpeg", "webp", "bmp", "tiff"])
             .pick_file()
         else {

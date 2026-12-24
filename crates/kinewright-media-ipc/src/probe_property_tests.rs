@@ -76,10 +76,11 @@ fn assert_table(result: &ProbeResult) {
         for ticks in [stream.timestamp_origin, stream.duration] {
             assert!(i128::from(ticks).abs() * n * 1_000_000 <= i128::from(MAX_US) * d);
         }
-        match (stream.kind, result.kind, stream.average_frame_rate) {
-            (StreamKind::Audio, _, rate) => assert_eq!(rate, [0, 1]),
-            (StreamKind::Video, Kind::Image, [0, 1]) => {}
-            (StreamKind::Video, _, rate) => {
+        match (stream.kind, stream.average_frame_rate) {
+            (StreamKind::Audio | StreamKind::Other, rate) => assert_eq!(rate, [0, 1]),
+            (StreamKind::Video, [0, 1])
+                if result.kind == Kind::Image || result.video_stream != Some(stream.index) => {}
+            (StreamKind::Video, rate) => {
                 assert_fps(rate.map(|component| u32::try_from(component).unwrap()));
             }
         }
@@ -143,6 +144,7 @@ proptest! {
                 }
             });
             check(&|p| p.streams[0].index = unsigned);
+            check(&|p| p.streams[0].kind = StreamKind::Other);
             check(&|p| p.audio_stream = Some(unsigned));
             check(&|p| p.video_stream = Some(unsigned));
             check(&|p| p.streams[0].timestamp_origin = signed);

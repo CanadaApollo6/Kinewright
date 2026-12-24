@@ -6,6 +6,7 @@ use crate::{avio::Input, metadata, still};
 use ffmpeg_next as ffmpeg;
 use kinewright_core::{ColorDescription, Rational};
 use kinewright_job_sys::media_boundary::MediaFile;
+use kinewright_media_input::codec_policy;
 use kinewright_media_ipc::{
     Color, Kind, MediaSandboxError as Error, ProbeResult, Stream, StreamKind,
 };
@@ -43,23 +44,16 @@ pub fn probe(
     cancel: Arc<AtomicBool>,
     mut decoder_checkpoint: impl FnMut(),
 ) -> Result<Probed, Error> {
-    let mut input = Input::open(file, length, budget, cancel)?;
+    let mut input = Input::open(file, length, selection, budget, cancel)?;
     let original: Vec<_> = input
         .format
         .streams()
         .map(|s| s.parameters().medium())
         .collect();
-    if original.is_empty()
-        || original.len() > 16
-        || original.iter().any(|kind| {
-            !matches!(
-                kind,
-                ffmpeg::media::Type::Video | ffmpeg::media::Type::Audio
-            )
-        })
-    {
+    if original.is_empty() || original.len() > 16 {
         return Err(Error::UnsupportedMedia);
     }
+    codec_policy::admit(&input.format).map_err(|_| Error::UnsupportedMedia)?;
     input.find_stream_info(budget)?;
     if input
         .format
@@ -69,6 +63,7 @@ pub fn probe(
     {
         return Err(Error::UnsupportedMedia);
     }
+    codec_policy::admit(&input.format).map_err(|_| Error::UnsupportedMedia)?;
     let choose = |requested: Option<u32>, kind| -> Result<Option<usize>, Error> {
         if selection != [None, None] {
             return requested
@@ -85,7 +80,7 @@ pub fn probe(
                 })
                 .transpose();
         }
-        Ok(input.format.streams().best(kind).map(|s| s.index()))
+        Ok(codec_policy::best_stream(&input.format, kind).map(|s| s.index()))
     };
     let video = choose(selection[0], ffmpeg::media::Type::Video)?;
     let audio = choose(selection[1], ffmpeg::media::Type::Audio)?;
@@ -99,13 +94,31 @@ pub fn probe(
         .format
         .streams()
         .map(|s| {
-            let (kind, rate) = if s.parameters().medium() == ffmpeg::media::Type::Video {
-                (StreamKind::Video, stream_fps(s.avg_frame_rate()))
+            let index = u32::try_from(s.index()).unwrap_or(u32::MAX);
+            let kind = match s.parameters().medium() {
+                ffmpeg::media::Type::Video => StreamKind::Video,
+                ffmpeg::media::Type::Audio => StreamKind::Audio,
+                // The host only needs to know it is there. Its clock is never
+                // read, so the file's own numbers for it cannot refuse the file.
+                _ => {
+                    return Stream {
+                        index,
+                        kind: StreamKind::Other,
+                        time_base: [1, 1],
+                        timestamp_origin: 0,
+                        duration: 0,
+                        average_frame_rate: [0, 1],
+                    };
+                }
+            };
+            // Cover art and preview pictures often have no rate.
+            let rate = if video == Some(s.index()) {
+                stream_fps(s.avg_frame_rate())
             } else {
-                (StreamKind::Audio, [0, 1])
+                [0, 1]
             };
             Stream {
-                index: u32::try_from(s.index()).unwrap_or(u32::MAX),
+                index,
                 kind,
                 time_base: [s.time_base().numerator(), s.time_base().denominator()],
                 timestamp_origin: if s.start_time() == i64::MIN {

@@ -23,6 +23,8 @@ use crate::{
 use std::path::{Path, PathBuf};
 mod durable;
 mod manual;
+mod ordinary_copy;
+pub use ordinary_copy::{OrdinaryCopy, OrdinaryCopyError};
 mod owned_media;
 mod release;
 pub use manual::{ManualAuthority, ManualHistoryCommit, ManualRecoveryEndpoint};
@@ -1071,7 +1073,6 @@ impl Ja1EditingSession {
 
     pub fn new(parent: &Path, core: &Core, limits: StorageLimits) -> Result<Self, BundleError> {
         let mut source = SessionStore::create(parent, limits)?;
-        let attachment = source.attach_core(core)?;
         let inputs = source
             .admit_inputs(&OwnedInputManifest {
                 project_id: None,
@@ -1081,13 +1082,24 @@ impl Ja1EditingSession {
             })?
             .reference
             .clone();
+        Self::from_source(source, core, inputs, vec![])
+    }
+    /// An unsaved session over an originating store. `inputs` is that store's
+    /// manifest for the document `core` already holds.
+    fn from_source(
+        source: SessionStore,
+        core: &Core,
+        inputs: ObjectRef,
+        input_leases: Vec<crate::owned_inputs::OwnedInputLease>,
+    ) -> Result<Self, BundleError> {
+        let attachment = source.attach_core(core)?;
         Ok(Self {
             core: core.clone(),
             attachment,
             source: Some(source),
             destination: None,
             inputs,
-            input_leases: vec![],
+            input_leases,
             association: None,
             rescue: RescueSessionState::default(),
             prepared: None,

@@ -320,5 +320,35 @@ fn explicit_stream_selection_cannot_be_replaced_or_widened() {
     }
 }
 
+#[test]
+fn extra_camera_streams_are_reported_and_never_selected() {
+    let with = |kind, average_frame_rate| {
+        let mut result = probe();
+        result.streams.push(Stream {
+            index: 1,
+            kind,
+            time_base: [1, 1],
+            timestamp_origin: 0,
+            duration: 0,
+            average_frame_rate,
+        });
+        result
+    };
+    assert!(ValidatedProbe::new(with(StreamKind::Other, [0, 1])).is_ok());
+    assert!(ValidatedProbe::new(with(StreamKind::Video, [0, 1])).is_ok());
+    assert!(ValidatedProbe::new(with(StreamKind::Other, [30, 1])).is_err());
+
+    let mut telemetry_as_picture = with(StreamKind::Other, [0, 1]);
+    telemetry_as_picture.video_stream = Some(1);
+    assert!(ValidatedProbe::new(telemetry_as_picture).is_err());
+    let mut telemetry_as_sound = with(StreamKind::Other, [0, 1]);
+    telemetry_as_sound.audio_stream = Some(1);
+    telemetry_as_sound.kind = Kind::AudioVideo;
+    assert!(ValidatedProbe::new(telemetry_as_sound).is_err());
+    let mut selected_without_a_rate = with(StreamKind::Video, [0, 1]);
+    selected_without_a_rate.video_stream = Some(1);
+    assert!(ValidatedProbe::new(selected_without_a_rate).is_err());
+}
+
 #[path = "probe_property_tests.rs"]
 mod probe_property;

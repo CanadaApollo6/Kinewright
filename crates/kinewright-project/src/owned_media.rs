@@ -420,18 +420,16 @@ impl CertifiedMediaInput {
         interpretation: MediaInterpretation,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Self, BundleError> {
-        let probe = crate::media_sandbox::probe(locator, &source, cancel)?;
-        if !interpretation.matches_probe(&probe)? {
+        // Probe the streams this media was admitted with. Choosing again could
+        // settle on another track of a camera file and refuse the project.
+        let admitted = Self::from_admitted_source(source, locator, interpretation)?;
+        let probe = crate::media_sandbox::probe(locator, &admitted.source, cancel)?;
+        if !admitted.interpretation.matches_probe(&probe)? {
             return Err(BundleError::Corrupt("probe/interpretation conflict".into()));
         }
-        let source = source
-            .with_selected_streams(probe.video_stream, probe.audio_stream)
-            .map_err(io_error)?;
         Ok(Self {
-            source,
-            probe_path: locator.to_path_buf(),
-            interpretation,
             cold_certification: true,
+            ..admitted
         })
     }
     /// Whether this certificate was issued by cold verification rather than
@@ -1068,6 +1066,118 @@ mod tests {
         drop(source);
         let restored = Ja1EditingSession::open(&path, &pool).unwrap();
         assert_eq!(restored.core().export_history().unwrap(), expected);
+    }
+
+    /// Import, save, close and re-open a camera file with extra tracks.
+    #[test]
+    fn studio_imports_and_reopens_a_camera_file_with_extra_tracks() {
+        use crate::editing_session::Ja1EditingSession;
+        use crate::operation_actor::Core;
+        use kinewright_media::test_support::{CAMERA_WITH_EXTRA_TRACKS, run_ffmpeg};
+
+        let root = TempDirectory::new_in(&workspace_target_dir(), "studio-camera-tracks");
+        let camera = root.path("camera.mov");
+        run_ffmpeg(&CAMERA_WITH_EXTRA_TRACKS, &camera);
+        let core = Core::for_test(kinewright_core::Document::default()).unwrap();
+        let mut owner =
+            Ja1EditingSession::new(root.root(), &core, StorageLimits::default()).unwrap();
+        let (asset, _) = owner.import_owned_media(&camera).unwrap();
+        assert_eq!(asset.kind, MediaKind::AudioVideo);
+        assert_eq!(asset.resolution, Some((160, 90)));
+        let path = root.path("camera.kinewright");
+        owner.first_save(&path, StorageLimits::default()).unwrap();
+        let pool = core.history_pool().clone();
+        drop(owner);
+        drop(core);
+        // Studio keeps its own copy; the camera card may be gone by now.
+        std::fs::remove_file(&camera).unwrap();
+
+        let restored = Ja1EditingSession::open(&path, &pool).unwrap();
+        let store = restored.store().unwrap();
+        let manifest_ref = restored.current_inputs_ref().clone();
+        let entry = store
+            .read_input_manifest(&manifest_ref)
+            .unwrap()
+            .entries
+            .iter()
+            .find(|entry| entry.matches_media_asset(&asset))
+            .unwrap()
+            .clone();
+        let source = store
+            .certify_media_input_until_deadline(&OwnedInputRef {
+                manifest_ref,
+                entry,
+            })
+            .unwrap();
+        let cancel = || Arc::new(AtomicBool::new(false));
+        let mut video = source.open_video(cancel()).unwrap();
+        assert!(video.next_frame().unwrap().is_some());
+        let mut audio = source.open_audio(cancel()).unwrap();
+        assert!(audio.next_frame().unwrap().is_some());
+    }
+
+    /// The stored choice is authority on re-open, not whichever track a new
+    /// probe would prefer. The two AAC tracks differ in sample rate.
+    #[test]
+    fn a_stored_choice_of_the_other_audio_track_survives_certification() {
+        use kinewright_media::test_support::{CAMERA_WITH_EXTRA_TRACKS, run_ffmpeg};
+
+        let (root, mut owner) = session("camera-stored-choice");
+        let camera = root.path("camera.mov");
+        run_ffmpeg(&CAMERA_WITH_EXTRA_TRACKS, &camera);
+        let bytes = std::fs::read(&camera).unwrap();
+        let (asset, entry, _pins) = owner
+            .store_mut()
+            .import_media(
+                &mut bytes.as_slice(),
+                bytes.len() as u64,
+                AssetId(1),
+                &camera,
+                None,
+            )
+            .unwrap();
+        let imported = entry.media_interpretation().unwrap();
+        let first = imported.audio.as_ref().unwrap().index;
+        assert!([2, 3].contains(&first), "a supported track was chosen");
+        let (other, rate) = if first == 2 { (3, 44_100) } else { (2, 48_000) };
+
+        let choose = |index, rate| {
+            let mut interpretation = imported.clone();
+            interpretation.audio = Some(StreamInterpretation {
+                index,
+                time_base: (1, rate),
+                timestamp_origin: 0,
+            });
+            let profile = interpretation.canonical().unwrap();
+            let mut chosen = entry.clone();
+            chosen.entry_id = media_entry_id(asset.id, &chosen.object, &profile);
+            chosen.profile = Some(profile);
+            chosen
+        };
+        let stored = choose(other, rate);
+        owner
+            .admit_inputs(&manifest(&owner, vec![stored.clone()]))
+            .unwrap();
+        let source = owner
+            .store()
+            .certify_media_entry_until_deadline(&stored, None)
+            .unwrap();
+        let cancel = || Arc::new(AtomicBool::new(false));
+        assert_eq!(
+            source.probe(cancel()).unwrap().audio_stream,
+            Some(other as usize)
+        );
+        let mut audio = source.open_audio(cancel()).unwrap();
+        let frame = audio.next_frame().unwrap().unwrap();
+        assert_eq!(i64::from(frame.rate()), rate);
+
+        // AC-3 has no decoder here, so a manifest cannot choose it.
+        assert!(
+            owner
+                .store()
+                .certify_media_entry_until_deadline(&choose(1, 48_000), None)
+                .is_err()
+        );
     }
 
     #[test]

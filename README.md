@@ -94,6 +94,20 @@ cargo build --workspace
 cargo run -p kinewright-app
 ```
 
+**Add a sound effect**
+
+In the media bin, choose **Import** and select the **Audio** filter to find a WAV or other audio file. To land a click on a cut or a title entrance, line up the first sharp peak in the waveform with that frame. Leave any quiet lead-in before it.
+
+**Open an ordinary project in Studio**
+
+Open the project, then choose **File → Open a copy in Studio**, or **Versions** in the Studio layout. Kinewright copies your current edit, including unsaved changes, into a new tab. Save that copy under a new file name before you edit it. The original project stays open and keeps its file, Undo history, incidents and crash recovery.
+
+- The copy starts with an empty Undo history and no incidents.
+- Studio keeps its own copy of the media, built-in looks and title font. Leave enough free space for two copies of the media during the first save. Kinewright waits for the copy to finish before closing.
+- If a media file is missing, has changed, has no fingerprint or would play differently in Studio, Kinewright names the file and stops. Relink or restore it in the original project, save, and try again.
+- Projects with imported colour looks still need the ordinary editor. Studio cannot yet export or recover those looks.
+- While the copy is open, asking for it again returns to the same tab. The copy cannot be saved over its original.
+
 ## How the agent works
 
 Kinewright runs a local MCP (Model Context Protocol) server inside the app and spawns your agent CLI as a subprocess pointed at it. Every session gets the same seven runtime tools, then discovers and loads exact capabilities on demand. The complete generated capability registry stays internal. It has two families:

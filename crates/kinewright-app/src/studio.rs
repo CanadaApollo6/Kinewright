@@ -786,6 +786,11 @@ impl KinewrightApp {
     /// The Versions button: list the versions and load the selected one's
     /// review.
     pub(crate) fn open_studio_versions(&mut self) {
+        // Versions belong to the Studio copy; this tab stays ordinary.
+        if self.focused().opens_as_studio_copy() {
+            self.enable_ja1();
+            return;
+        }
         self.focused_mut().studio.versions_open = true;
         self.focused_mut().studio.editorial = None;
         if self.focused().ja1.is_none() {

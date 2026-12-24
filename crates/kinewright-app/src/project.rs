@@ -138,6 +138,8 @@ pub(crate) struct ProjectSession {
     pub(crate) ja1_job: Option<std::thread::JoinHandle<crate::ja1_attachment::Ja1Attachment>>,
     /// The UI keeps this warning while the action thread owns its originating attachment.
     pub(crate) ja1_job_notice: Option<String>,
+    /// The ordinary project file this Studio session was copied from.
+    pub(crate) studio_copy_of: Option<PathBuf>,
     pub(crate) retired_agent_threads: BTreeSet<u64>,
     /// The project-relative LUT store, derived from `project_path` at runtime
     /// and never serialized (CC4 §2.2). `None` for a project that has never
@@ -481,6 +483,7 @@ impl ProjectSession {
             ja1_activation: None,
             ja1_job: None,
             ja1_job_notice: None,
+            studio_copy_of: None,
             retired_agent_threads: BTreeSet::new(),
             lut_store,
             lut_store_error,
@@ -958,6 +961,9 @@ impl ProjectSession {
         self.project_path = ja1.project_path();
         if !ja1.is_dirty() {
             self.saved_document = Some(Arc::clone(&self.document));
+            if self.project_path.is_some() {
+                self.recovery.retire_studio_copy();
+            }
         }
         self.reconcile_source_state();
         self.publish_project_path_to_agents();
@@ -1085,11 +1091,16 @@ impl ProjectSession {
             return false;
         }
         self.sidecar.authority = None;
-        prepared == ClosePreparation::Ready
+        let closed = prepared == ClosePreparation::Ready
             && self
                 .ja1
                 .as_ref()
-                .is_some_and(|attachment| attachment.retire_closed_history().is_ok())
+                .is_some_and(|attachment| attachment.retire_closed_history().is_ok());
+        // Only a confirmed Discard gives up an unsaved Studio copy.
+        if closed && discarded_revision == Some(self.revision) {
+            self.recovery.retire_studio_copy();
+        }
+        closed
     }
 
     /// Terminal phase only: persistence and every project's stop signal precede this.

@@ -200,7 +200,7 @@ Enforce limits before enqueueing, including small-message floods.
 
 | Boundary field or traffic class | Maximum / acceptance rule | Existing guard or MS2 decision |
 | --- | --- | --- |
-| Streams and selected index | 16 streams; index in validated table | `crates/kinewright-media/src/owned_io.rs:21` |
+| Streams and selected index | 16 streams; index in validated table. Only streams the build can decode are charged to the budget. Timecode, telemetry, subtitles, cover art and unsupported extra tracks ride along undecoded; a file whose only picture or only sound is unsupported is refused | `MAX_CERTIFIED_STREAMS` in `crates/kinewright-media/src/owned_io.rs`; choice shared with the ordinary editor in `crates/kinewright-media-input/src/codec_policy.rs` |
 | Source rate and channels | 1..384,000 Hz; 1..32 channels | `crates/kinewright-media/src/owned_io.rs:24`, `:1403`; no eight-channel regression |
 | Raster | 1..8,192 each axis, plus slot-byte cap | `MAX_DECODER_DIMENSION` at `crates/kinewright-media/src/owned_io.rs:22`; transport cap is stricter |
 | FPS | Positive reduced rational; value ≤4,096; components fit u32 | New wire cap; `crates/kinewright-core/src/time.rs:64` currently checks positivity only |

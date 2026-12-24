@@ -3,8 +3,8 @@ use crate::{
     bundle::BundleSaveReport,
     bundle_records::ObjectRef,
     operation_protocol::Lease as ManualLease,
-    owned_inputs::{OwnedInputManifest, PreparedOwnedMedia},
-    store::ProjectStore,
+    owned_inputs::{OwnedInputEntry, OwnedInputManifest, PreparedOwnedMedia},
+    store::{ProjectStore, SealedObject},
 };
 use kinewright_core::{AssetId, Command, Event, Operation};
 use std::path::Path;
@@ -337,7 +337,9 @@ impl Ja1EditingSession {
         }
         Ok((prepared.asset, report))
     }
-    fn current_document(&self) -> Result<std::sync::Arc<kinewright_core::Document>, BundleError> {
+    pub(super) fn current_document(
+        &self,
+    ) -> Result<std::sync::Arc<kinewright_core::Document>, BundleError> {
         match self
             .core
             .request(Command::Query(kinewright_core::Query::Document))
@@ -479,31 +481,7 @@ fn prepare(
     if (manifest.project_id.clone(), manifest.session_id.clone()) != store.input_owner() {
         return Err(BundleError::Identity("import manifest owner".into()));
     }
-    let mut file = open_import_source(path)?;
-    let metadata = file.metadata()?;
-    let identity = crate::namespace::FileIdentity::of_file(&file)?;
-    let modified = metadata.modified()?;
-    if !metadata.is_file() {
-        return Err(BundleError::Unsupported(
-            "media source is not a regular file".into(),
-        ));
-    }
-    let (asset, entry, mut pins) =
-        store.import_media(&mut file, metadata.len(), id, path, color)?;
-    let after = file.metadata()?;
-    let current = open_import_source(path)?;
-    let current_metadata = current.metadata()?;
-    if crate::namespace::FileIdentity::of_file(&file)? != identity
-        || crate::namespace::FileIdentity::of_file(&current)? != identity
-        || after.len() != metadata.len()
-        || current_metadata.len() != metadata.len()
-        || after.modified()? != modified
-        || current_metadata.modified()? != modified
-    {
-        return Err(BundleError::Corrupt(
-            "source identity, size or modification time changed during import".into(),
-        ));
-    }
+    let (asset, entry, mut pins) = admit_source(store, path, id, color)?;
     if !manifest.entries.contains(&entry) {
         manifest.entries.push(entry);
     }
@@ -518,6 +496,48 @@ fn prepare(
         _pins: pins,
         _charge: charge,
     })
+}
+
+/// Seal one external file in `store`. The file must keep its identity, size and
+/// modification time for the whole copy.
+pub(super) fn admit_source(
+    store: &mut ProjectStore,
+    path: &Path,
+    id: AssetId,
+    color: Option<kinewright_core::ColorDescription>,
+) -> Result<
+    (
+        kinewright_core::MediaAsset,
+        OwnedInputEntry,
+        Vec<SealedObject>,
+    ),
+    BundleError,
+> {
+    let mut file = open_import_source(path)?;
+    let metadata = file.metadata()?;
+    let identity = crate::namespace::FileIdentity::of_file(&file)?;
+    let modified = metadata.modified()?;
+    if !metadata.is_file() {
+        return Err(BundleError::Unsupported(
+            "media source is not a regular file".into(),
+        ));
+    }
+    let admitted = store.import_media(&mut file, metadata.len(), id, path, color)?;
+    let after = file.metadata()?;
+    let current = open_import_source(path)?;
+    let current_metadata = current.metadata()?;
+    if crate::namespace::FileIdentity::of_file(&file)? != identity
+        || crate::namespace::FileIdentity::of_file(&current)? != identity
+        || after.len() != metadata.len()
+        || current_metadata.len() != metadata.len()
+        || after.modified()? != modified
+        || current_metadata.modified()? != modified
+    {
+        return Err(BundleError::Corrupt(
+            "source identity, size or modification time changed during import".into(),
+        ));
+    }
+    Ok(admitted)
 }
 
 fn open_import_source(path: &Path) -> Result<std::fs::File, BundleError> {
