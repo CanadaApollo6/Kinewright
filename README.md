@@ -94,6 +94,10 @@ cargo build --workspace
 cargo run -p kinewright-app
 ```
 
+**Add a sound effect**
+
+In the media bin, choose **Import** and select the **Audio** filter to find a WAV or other audio file. To land a click on a cut or a title entrance, line up the first sharp peak in the waveform with that frame. Leave any quiet lead-in before it.
+
 **Open an ordinary project in Studio**
 
 Open the project, then choose **File → Open a copy in Studio**, or **Versions** in the Studio layout. Kinewright copies your current edit, including unsaved changes, into a new tab. Save that copy under a new file name before you edit it. The original project stays open and keeps its file, Undo history, incidents and crash recovery.
