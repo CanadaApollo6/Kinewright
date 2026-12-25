@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use ab_glyph::{Font, FontArc, PxScale, PxScaleFont, ScaleFont};
+use ab_glyph::{Font, FontArc, FontRef, PxScale, PxScaleFont, ScaleFont, VariableFont};
 use serde::{Deserialize, Serialize};
 
 use crate::{AutomationCurve, ParamValue, TimeCode};
@@ -55,6 +55,7 @@ pub struct TitleFontSizeDescriptor {
     pub token: u8,
     pub name: &'static str,
     pub pixels_at_1080p: u16,
+    pub bold: bool,
 }
 
 /// Stable title color tokens resolved from the Cut Room design system.
@@ -86,16 +87,43 @@ pub const TITLE_FONT_SIZES: &[TitleFontSizeDescriptor] = &[
         token: 0,
         name: "Small",
         pixels_at_1080p: 40,
+        bold: false,
     },
     TitleFontSizeDescriptor {
         token: 1,
         name: "Standard",
         pixels_at_1080p: 64,
+        bold: false,
     },
     TitleFontSizeDescriptor {
         token: 2,
         name: "Display",
         pixels_at_1080p: 96,
+        bold: false,
+    },
+    TitleFontSizeDescriptor {
+        token: 3,
+        name: "Bold",
+        pixels_at_1080p: 64,
+        bold: true,
+    },
+    TitleFontSizeDescriptor {
+        token: 4,
+        name: "Bold display",
+        pixels_at_1080p: 96,
+        bold: true,
+    },
+    TitleFontSizeDescriptor {
+        token: 5,
+        name: "Bold headline",
+        pixels_at_1080p: 144,
+        bold: true,
+    },
+    TitleFontSizeDescriptor {
+        token: 6,
+        name: "Bold statistic",
+        pixels_at_1080p: 280,
+        bold: true,
     },
 ];
 
@@ -126,7 +154,7 @@ pub const TITLE_PARAMETER_DESCRIPTORS: &[TitleParameterDescriptor] = &[
     },
     TitleParameterDescriptor {
         name: "font_size_token",
-        kind: TitleParameterKind::Integer { min: 0, max: 2 },
+        kind: TitleParameterKind::Integer { min: 0, max: 6 },
     },
     TitleParameterDescriptor {
         name: "color_token",
@@ -480,6 +508,32 @@ pub const fn title_font_bytes() -> &'static [u8] {
     INTER_BYTES
 }
 
+/// The embedded font every `Kinewright` title renderer draws with. Bold is the
+/// same font file at weight 700, in the wider optical size meant for large text.
+///
+/// # Panics
+/// If the embedded font is damaged.
+#[must_use]
+pub fn title_font(bold: bool) -> &'static FontArc {
+    static REGULAR: OnceLock<FontArc> = OnceLock::new();
+    static BOLD: OnceLock<FontArc> = OnceLock::new();
+    let font = || {
+        FontRef::try_from_slice(INTER_BYTES)
+            .expect("the embedded Inter font must remain a valid OpenType font")
+    };
+    if bold {
+        BOLD.get_or_init(|| {
+            let mut font = font();
+            for (axis, value) in [(b"wght", 700.0), (b"opsz", 32.0)] {
+                assert!(font.set_variation(axis, value), "Inter keeps its axes");
+            }
+            FontArc::from(font)
+        })
+    } else {
+        REGULAR.get_or_init(|| FontArc::from(font()))
+    }
+}
+
 /// Resolve wrapping, adaptive type size, and safe-area placement for a title.
 ///
 /// Caption layouts reserve enough room for `Kinewright`'s largest built-in pop and
@@ -509,14 +563,12 @@ pub fn title_layout(title: &Title, resolution: (u32, u32)) -> Option<TitleLayout
     } else {
         safe_bounds
     };
-    let font = inter_font();
+    let font = title_font(descriptor.bold);
 
     for font_pixels in (MINIMUM_FONT_PIXELS..=base_font_pixels).rev() {
         let scale = PxScale::from(font_pixels as f32);
         let scaled = font.as_scaled(scale);
-        let line_height = (scaled.ascent() - scaled.descent() + scaled.line_gap())
-            .ceil()
-            .max(1.0) as u32;
+        let line_height = title_line_height(&scaled);
         let horizontal_padding = if title.background_scrim {
             (font_pixels as f32 * 0.55).ceil() as i32
         } else {
@@ -611,14 +663,6 @@ fn text_left(
             .saturating_sub(padding)
             .saturating_sub(block_width.ceil() as i32),
     }
-}
-
-fn inter_font() -> &'static FontArc {
-    static FONT: OnceLock<FontArc> = OnceLock::new();
-    FONT.get_or_init(|| {
-        FontArc::try_from_slice(INTER_BYTES)
-            .expect("the embedded Inter font must remain a valid OpenType font")
-    })
 }
 
 fn safe_bounds(resolution: (u32, u32)) -> TitlePixelBounds {
@@ -722,7 +766,15 @@ fn wrap_long_word(font: &PxScaleFont<&FontArc>, word: &str, maximum_width: f32) 
     pieces
 }
 
-fn title_line_width(font: &PxScaleFont<&FontArc>, text: &str) -> f32 {
+/// How far apart the lines of a title are, in whole pixels.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub(crate) fn title_line_height(font: &PxScaleFont<&FontArc>) -> u32 {
+    (font.ascent() - font.descent() + font.line_gap())
+        .ceil()
+        .max(1.0) as u32
+}
+
+pub(crate) fn title_line_width(font: &PxScaleFont<&FontArc>, text: &str) -> f32 {
     let mut width = 0.0;
     let mut previous = None;
     for character in text.chars() {
@@ -761,6 +813,24 @@ pub fn title_parameter_value(title: &Title, name: &str) -> Option<ParamValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bold_sizes_set_wider_lines_and_each_token_is_its_place_in_the_list() {
+        for (place, size) in (0..).zip(TITLE_FONT_SIZES) {
+            assert_eq!(size.token, place);
+        }
+        let width = |font_size_token| {
+            let title = Title {
+                text: "Statistic".to_owned(),
+                font_size_token,
+                ..Title::default()
+            };
+            let bounds = title_layout(&title, (1_920, 1_080)).unwrap().visual_bounds;
+            bounds.right - bounds.left
+        };
+        assert!(width(3) > width(1));
+        assert!(width(4) > width(2));
+    }
 
     #[test]
     fn vertical_social_captions_keep_landscape_type_scale_and_wrap() {

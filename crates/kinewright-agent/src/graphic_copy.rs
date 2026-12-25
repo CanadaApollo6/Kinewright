@@ -8,10 +8,12 @@ use kinewright_core::{
     TimeCode, TitleParameterKind, Track, TrackId, TrackKind, title_parameter_descriptor,
 };
 
+mod built_in;
 mod overlap;
 mod table;
 mod timing;
 
+pub use built_in::{built_in_hold, built_in_name, built_in_template, plan_built_in};
 pub use overlap::TextOverlap;
 pub use table::fill_from_table;
 pub(crate) use table::named_layer;
@@ -64,6 +66,9 @@ pub struct Plan {
     /// No pairs does not mean that the text is clear. This compares text areas
     /// on the first still frame only, and leaves out what it cannot follow.
     pub text_overlaps: Vec<TextOverlap>,
+    /// Fields of a built-in graphic whose words had to be drawn smaller than
+    /// reads well. A copy of a shot never lists any.
+    pub tight_text: Vec<String>,
 }
 
 /// The values a copy of the shot can change: the fields its author chose, in
@@ -73,15 +78,20 @@ pub struct Plan {
 ///
 /// Returns why the shot cannot be copied.
 pub fn fields(document: &Document, source: CompositeId) -> Result<Vec<Field>, String> {
-    let shot = template(document, source)?;
-    Ok(match &shot.template_fields {
+    Ok(offered_fields(template(document, source)?))
+}
+
+/// The values the author of `shot` offers, in their order.
+#[must_use]
+pub fn offered_fields(shot: &CompositeShot) -> Vec<Field> {
+    match &shot.template_fields {
         TemplateFields::All => layers(shot).filter_map(layer_field).collect(),
         TemplateFields::Selected(selected) => selected
             .iter()
             .filter_map(|chosen| layers(shot).find(|clip| clip.id == chosen.clip))
             .filter_map(layer_field)
             .collect(),
-    })
+    }
 }
 
 /// Every title and solid colour in the shot, including those its author keeps
@@ -118,7 +128,7 @@ fn layer_field(clip: &Clip) -> Option<Field> {
 /// other layer stays as it is. A layer the author kept fixed cannot be changed,
 /// and the copy offers the same fields as `source`. With no `track`, the copy
 /// goes on the topmost video track, or on a new one above it when that track is
-/// not free for the whole length.
+/// not free for the whole length or shapes a clip that plays then.
 ///
 /// With no `duration`, or the length `source` already has, the copy keeps every
 /// frame. Any other length adds or removes frames at the end of the still part
@@ -139,11 +149,25 @@ pub fn plan(
     duration: Option<TimeCode>,
 ) -> Result<Plan, String> {
     let source_shot = template(document, source)?;
-    let name = new_name(document, name)?;
     let by_layer = changes_by_layer(source_shot, changes)?;
+    plan_shot(document, source_shot, name, at, track, &by_layer, duration)
+}
+
+/// Add `source_shot` to the project as a new shot and show it. It need not be
+/// in the project itself.
+fn plan_shot(
+    document: &Document,
+    source_shot: &CompositeShot,
+    name: &str,
+    at: TimeCode,
+    track: Option<TrackId>,
+    by_layer: &BTreeMap<ClipId, &Field>,
+    duration: Option<TimeCode>,
+) -> Result<Plan, String> {
+    let name = new_name(document, name)?;
     let retimed = duration
         .filter(|duration| *duration != source_shot.duration)
-        .map(|duration| timing::retimed(source_shot, duration, &by_layer))
+        .map(|duration| timing::retimed(source_shot, duration, by_layer))
         .transpose()?;
     let (shot, still_start) = match &retimed {
         Some((shot, start)) => (shot, Some(*start)),
@@ -239,7 +263,8 @@ pub fn plan(
         track,
         creates_track: existing.is_none(),
         duration: shot.duration,
-        text_overlaps: overlap::text_overlaps(document, shot, &by_layer, still_start),
+        text_overlaps: overlap::text_overlaps(document, shot, by_layer, still_start),
+        tight_text: Vec::new(),
     })
 }
 
@@ -551,23 +576,13 @@ fn destination(
     let end = at
         .checked_add(duration)
         .ok_or("The copy would run past the last timeline frame.")?;
-    let is_free = |track: &Track| {
-        track.clips.iter().all(|clip| {
-            clip.timeline_start >= end
-                || document
-                    .clip_duration(clip)
-                    .ok()
-                    .and_then(|duration| clip.timeline_start.checked_add(duration))
-                    .is_some_and(|clip_end| clip_end <= at)
-        })
-    };
     let Some(id) = requested else {
         return Ok(document
             .tracks
             .iter()
             .rev()
             .find(|track| track.kind == TrackKind::Video)
-            .filter(|track| is_free(track))
+            .filter(|track| (document.timeline()).has_room_for_a_layer(track, &(at..end)))
             .map(|track| track.id));
     };
     let track = document
@@ -578,7 +593,15 @@ fn destination(
     if track.kind != TrackKind::Video {
         return Err(format!("Track {id} is not a video track."));
     }
-    if !is_free(track) {
+    let is_free = track.clips.iter().all(|clip| {
+        clip.timeline_start >= end
+            || document
+                .clip_duration(clip)
+                .ok()
+                .and_then(|duration| clip.timeline_start.checked_add(duration))
+                .is_some_and(|clip_end| clip_end <= at)
+    });
+    if !is_free {
         return Err(format!(
             "Track {id} already has a clip between frames {at} and {end}."
         ));

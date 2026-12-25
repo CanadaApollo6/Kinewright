@@ -667,6 +667,42 @@ fn a_shot_from_the_bin_brings_its_sound_and_unused_shots_can_be_deleted() {
 }
 
 #[test]
+fn a_shot_is_not_put_on_a_track_that_shapes_a_clip_then() {
+    let mut document = project();
+    let (shape, shot) = (TrackId(30), CompositeId(1));
+    for operation in [
+        Operation::AddComposite {
+            composite: shot,
+            name: "Shot".to_owned(),
+        },
+        new_track(shape, TrackKind::Video),
+        Operation::SetClipTrackMatte {
+            clip: ClipId(1),
+            matte: Some(kinewright_core::TrackMatte {
+                track: shape,
+                channel: kinewright_core::MatteChannel::Alpha,
+                invert: true,
+            }),
+        },
+    ] {
+        operation.apply(&mut document).unwrap();
+    }
+    let track_at = |frame| {
+        let steps = place_operations(&document, shot, TimeCode(frame)).unwrap();
+        let added = matches!(steps[0], Operation::AddTrack { .. });
+        let track = steps.iter().find_map(|step| match step {
+            Operation::AddCompositeClip { track, .. } => Some(*track),
+            _ => None,
+        });
+        (track.unwrap(), added)
+    };
+    // The top track is empty, but it shapes clip 1 from frame 60 to 120.
+    let (track, added) = track_at(119);
+    assert!(added && track != shape, "{track:?}");
+    assert_eq!(track_at(120), (shape, false));
+}
+
+#[test]
 fn a_shot_cannot_be_placed_inside_itself() {
     let (mut bench, shot) = Bench::with_shot();
     bench.open(shot);

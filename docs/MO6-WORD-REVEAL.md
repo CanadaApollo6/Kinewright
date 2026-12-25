@@ -21,6 +21,15 @@ Agents can use `set_title_param` with `alignment` set to `left`, `center` or
 Projects omit centered alignment when saved. Older versions cannot read
 a project that uses left or right alignment.
 
+## Bold and larger text
+
+The size list in the Inspector has four bold steps after the regular ones:
+**Bold**, **Bold display**, **Bold headline** and **Bold statistic**. Agents
+set `font_size_token` from 3 to 6 with `set_title_param`. The
+[built-in graphics](AGENT-EDITING-REVIEW.md#add-a-ready-made-graphic) use them.
+Titles in the regular sizes are saved and drawn as before. Older versions
+cannot read a project that uses a bold size.
+
 ## Contract
 
 - **Data.** `Title.words_revealed` sets a fixed count. Zero hides every word and the default of 256

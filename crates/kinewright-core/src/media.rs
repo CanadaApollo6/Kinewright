@@ -2788,6 +2788,21 @@ pub trait Analysis: Send + Sync {
     ) -> Result<Vec<TimelineBeat>, MediaError> {
         Ok(Vec::new())
     }
+    /// Find where recordings of one event fall against `reference` by their
+    /// sound, in the order given. Blocks while it decodes every recording.
+    ///
+    /// # Errors
+    ///
+    /// Returns a media error when a recording cannot be decoded or the work was
+    /// cancelled. A recording that does not match is an answer, not an error.
+    fn match_sound(
+        &self,
+        _reference: &MediaAsset,
+        _others: &[MediaAsset],
+        _cancellation: &ExportCancellation,
+    ) -> Result<Vec<crate::SoundMatch>, MediaError> {
+        Err(MediaError::NotImplemented)
+    }
     /// Return a uniform lifecycle view over every analysis family.
     fn analysis_jobs(&self, asset: &MediaAsset) -> Vec<AnalysisJobStatus> {
         analysis_job_statuses(self, asset)

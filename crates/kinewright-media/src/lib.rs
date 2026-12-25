@@ -44,6 +44,7 @@ mod room_tone_store;
 mod s4_d13;
 mod sched;
 mod sha256;
+mod sound_match;
 pub mod sound_profile;
 mod spectrum;
 mod stats;
@@ -54,6 +55,7 @@ mod transcript;
 // JA-1 S3 C5
 mod review_output;
 pub mod review_scan;
+mod review_shot_bounds;
 mod review_shots;
 // JA-1 S5a C6
 mod review_overlays;
@@ -65,7 +67,7 @@ pub use review_overlays::{
     OverlayElementStatus, OverlayElementSummary, OverlayFinding, OverlayFindingKind,
     OverlayVerificationConfig, OverlayVerificationReport, ReviewReadSeek, verify_review_overlays,
 };
-pub use review_shots::{ShotPicture, ShotPictureRun, shot_picture_runs};
+pub use review_shots::{ShotOverlayRun, ShotPicture, ShotPictureRun, shot_picture_runs};
 pub use review_stills::{
     DecodedReviewStill, DecodedReviewStillsPage, DroppedReviewStill, MAX_DROPPED_SAMPLES_RECORDED,
     MAX_REVIEW_STILLS, MAX_STILL_LONG_EDGE, MAX_STILL_PAGES_PER_ATTEMPT, MAX_STILL_PNG_BYTES,
@@ -169,6 +171,9 @@ mod gpu_test_support;
 #[cfg(test)]
 mod mo1_fixtures;
 
+/// MO6: the built-in graphics in each frame shape.
+#[cfg(test)]
+mod built_in_graphics_fixtures;
 /// MO2 R28: the preview benchmark behind gate 10 (budgeted as production).
 #[cfg(test)]
 mod mo2_bench;
@@ -191,6 +196,12 @@ mod mo3_fixtures;
 mod mo3_sound_fixtures;
 #[cfg(test)]
 mod mo5_fixtures;
+/// Generated cameras at one event, and cutting between them from sync to
+/// rendered picture.
+#[cfg(test)]
+mod multicam_fixtures;
+#[cfg(test)]
+mod multicam_tests;
 #[cfg(test)]
 mod paste_fixtures;
 /// PF1 W-0/W-1: the shared performance workloads (MO2 R28's and PF1's).

@@ -5431,7 +5431,11 @@ impl OpenedStream {
             let cancel = options.cancel.clone().unwrap_or_default();
             crate::owned_io::DecodeInput::open(source, cancel)?
         } else {
-            crate::owned_io::DecodeInput::Legacy(media_input(path)?)
+            let input = match &options.cancel {
+                Some(cancel) => crate::decode::media_input_until(path, cancel),
+                None => media_input(path),
+            };
+            crate::owned_io::DecodeInput::Legacy(input?)
         };
         let index = if let Some(source) = options.source {
             source.audio_stream_index(&input)?
@@ -5610,17 +5614,17 @@ impl AudioDecoder {
         let range = target_sample..end_sample;
         Self::open_with(path, output_rate, output_channels, range, &options)
     }
-    /// A read of a certified source that `cancellation` can stop.
+    /// A read that `cancellation` can stop.
     pub(crate) fn open_cancellable(
         path: &Path,
         output_rate: u32,
         output_channels: u16,
         range: std::ops::Range<u64>,
-        source: &crate::owned_io::CertifiedSource,
+        source: Option<&crate::owned_io::CertifiedSource>,
         cancellation: &ExportCancellation,
     ) -> Result<Self, MediaError> {
         let options = ReadOptions {
-            source: Some(source),
+            source,
             cancel: Some(cancellation.shared_signal()),
             ..ReadOptions::default()
         };
