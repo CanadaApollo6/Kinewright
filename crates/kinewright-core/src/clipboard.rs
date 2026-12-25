@@ -66,6 +66,8 @@ struct CopiedTrack {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopiedClips {
     fps: Rational,
+    /// The timeline they were copied from.
+    timeline: CompositeId,
     /// Tracks with a copied clip, bottom to top.
     tracks: Vec<CopiedTrack>,
     /// Where the first clip started.
@@ -158,6 +160,7 @@ impl CopiedClips {
         }
         Ok(Self {
             fps: document.fps,
+            timeline: document.timeline_id(),
             tracks,
             start,
             duration: TimeCode(end.0 - start.0),
@@ -199,10 +202,15 @@ impl CopiedClips {
             !clip.content.references_asset()
                 && clip.content.composite().is_none()
                 && looks(clip).next().is_none()
-                && clip
-                    .track_matte
-                    .is_none_or(|matte| self.tracks.iter().any(|copied| copied.id == matte.track))
+                && self.matte_left_behind(clip).is_none()
         })
+    }
+
+    /// The track that shapes a copied clip, when nothing on it was copied.
+    fn matte_left_behind(&self, clip: &Clip) -> Option<TrackId> {
+        clip.track_matte
+            .map(|matte| matte.track)
+            .filter(|track| self.tracks.iter().all(|copied| copied.id != *track))
     }
 
     /// Whether everything the clips use is still in the project.
@@ -222,6 +230,11 @@ impl CopiedClips {
             }
             if looks(clip).any(|look| document.lut_asset(look).is_none()) {
                 return Err(PasteError::MissingLook);
+            }
+            if let Some(matte) = self.matte_left_behind(clip)
+                && !shows_pictures(document.every_track(), matte)
+            {
+                return Err(PasteError::MatteNotCopied);
             }
         }
         Ok(())
@@ -282,7 +295,7 @@ impl CopiedClips {
             for clip in &copied.clips {
                 let mut clip = clip.clone();
                 clip.id = ClipId(next_clip);
-                follow_matte(&mut clip, &landed, document)?;
+                self.follow_matte(&mut clip, &landed, document)?;
                 next_clip = next_clip.checked_add(1).ok_or(OpError::ClipIdExhausted)?;
                 if let Some(link) = &mut clip.link {
                     if let Some(fresh) = links.get(link) {
@@ -311,6 +324,27 @@ impl CopiedClips {
             new_tracks: new_tracks.into_iter().map(|(id, _)| id).collect(),
             duration: self.duration,
         })
+    }
+
+    /// Point a copy's matte at the track its shape went to. A shape that was
+    /// not copied is only there on the clip's own timeline.
+    fn follow_matte(
+        &self,
+        clip: &mut Clip,
+        landed: &BTreeMap<TrackId, TrackId>,
+        document: &Document,
+    ) -> Result<(), PasteError> {
+        let Some(matte) = &mut clip.track_matte else {
+            return Ok(());
+        };
+        if let Some(track) = landed.get(&matte.track) {
+            matte.track = *track;
+        } else if document.timeline_id() != self.timeline
+            || !shows_pictures(document.tracks.iter(), matte.track)
+        {
+            return Err(PasteError::MatteNotCopied);
+        }
+        Ok(())
     }
 
     /// A track for each copied one, and those that have to be made.
@@ -349,22 +383,9 @@ impl CopiedClips {
     }
 }
 
-/// Point a copy's matte at the track its shape went to. A shape that was not
-/// copied is still there when the clip stays on its own timeline.
-fn follow_matte(
-    clip: &mut Clip,
-    landed: &BTreeMap<TrackId, TrackId>,
-    document: &Document,
-) -> Result<(), PasteError> {
-    let Some(matte) = &mut clip.track_matte else {
-        return Ok(());
-    };
-    if let Some(track) = landed.get(&matte.track) {
-        matte.track = *track;
-    } else if !document.tracks.iter().any(|track| track.id == matte.track) {
-        return Err(PasteError::MatteNotCopied);
-    }
-    Ok(())
+/// Whether `id` is one of `tracks` and a video track.
+fn shows_pictures<'a>(mut tracks: impl Iterator<Item = &'a Track>, id: TrackId) -> bool {
+    tracks.any(|track| track.id == id && track.kind == TrackKind::Video)
 }
 
 /// The looks a clip's effects use, at any time.

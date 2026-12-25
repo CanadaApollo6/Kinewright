@@ -220,7 +220,7 @@ prop_compose! {
         clip.blend_mode = BlendMode::ALL[blend];
         clip.enabled = enabled;
         if blink {
-            clip.enabled_curve = Some(keys(&[(0, 1), (9, 0), (12, 1)]));
+            clip.enabled_curve = Some(Box::new(keys(&[(0, 1), (9, 0), (12, 1)])));
         }
         clip.transition_in = entrance.map(|frames| Transition {
             name: "crossfade".to_owned(),
@@ -551,6 +551,19 @@ fn a_matte_follows_the_track_that_shapes_the_copy() {
 
     // Another project can have a track with the same id and another picture.
     assert!(both.stands_alone() && !alone.stands_alone());
+
+    // So can this one, once the track is gone and its id is given out again.
+    document.tracks.remove(1);
+    assert_eq!(
+        alone.check_project(&document),
+        Err(PasteError::MatteNotCopied)
+    );
+    document.composites[0].tracks[0].id = V2;
+    let shot = document.opened_at(SHOT).unwrap();
+    assert_eq!(
+        alone.paste(&shot, TimeCode(300), ThreePointMode::Overwrite),
+        Err(PasteError::MatteNotCopied)
+    );
 }
 
 #[test]

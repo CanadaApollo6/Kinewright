@@ -648,6 +648,11 @@ fn a_shot_from_the_bin_brings_its_sound_and_unused_shots_can_be_deleted() {
     let refused = refusal(bench.real(), &OpError::CompositeInUse(shot));
     assert!(refused.contains("Composite shot 1"), "{refused}");
     assert!(refused.contains("still used"), "{refused}");
+    let looped = OpError::InvalidTrackMatte {
+        clip: ClipId(902),
+        reason: "a track cannot be the matte for its own clips",
+    };
+    assert!(!refusal(bench.real(), &looped).contains("902"));
 
     bench.app.new_empty_shot();
     bench.settle();

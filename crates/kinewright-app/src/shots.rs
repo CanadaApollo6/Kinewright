@@ -607,6 +607,9 @@ pub(crate) fn refusal(document: &Document, error: &OpError) -> String {
         OpError::NotACompositeClip(_) => {
             "Select one composite shot, with its sound if it has any.".to_owned()
         }
+        OpError::InvalidTrackMatte { reason, .. } => {
+            format!("That track matte cannot be used: {reason}.")
+        }
         other => other.to_string(),
     }
 }
