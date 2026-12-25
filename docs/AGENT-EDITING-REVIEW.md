@@ -285,8 +285,10 @@ Holding is safer than flying to the wrong thing, so the tracker keeps holding wh
 
 Click the subject in those cases. An identical object that arrives while the
 subject is hidden can still fool it, so check every recovery. If one is wrong,
-add a correction on that frame at the place where the graphic was holding. Add
+add a correction on that frame at the place where the graphic was holding, and
 another where the real subject returns. A correction always wins from its frame.
+Until the next one, the graphic follows whatever is under the box, so the first
+spot needs some detail and should not be something that moves.
 
 **Next recovery** visits only the places found by a search of the whole picture.
 A short hold that ends where the subject was is not a recovery.
@@ -304,9 +306,9 @@ elsewhere, the tracker was still holding at the end of this many clips:
 | 16:9, 3 frames | 3 of 32 | 11 of 32 |
 | 9:16, 1 frame | 3 of 16 | 4 of 16 |
 
-The angle was within 1.2° and the size within 4.2% on every clip where it found
-the subject at a step of 1 frame. At 3 frames the worst were 12° and 16%, both on
-a repeating brick background.
+The angle was within 1.3° and the size within 4.3% on every clip where it found
+the subject at a step of 1 frame. At 3 frames the worst were 12.3° and 16.1%, both
+on a repeating brick background.
 
 Two identical subjects that return together are a separate risk. In a test made
 to provoke this, the tracker followed one of them in 11 of 500 clips.
