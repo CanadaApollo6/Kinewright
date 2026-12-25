@@ -61,6 +61,27 @@ fn c7f2_generation(f: &Fixture) -> (u64, bool) {
         .review_fixture_driver_generation()
 }
 
+/// Take the host mutex while the reopen verification is held at `gate`. A
+/// request that waits for the hash still takes the mutex for a moment on each
+/// look, so one refused attempt proves nothing. A hash that held the mutex
+/// would refuse every attempt, because the gate stays shut throughout.
+#[cfg(target_os = "linux")]
+fn c7f2_host_free_during_hash(shared: &Mutex<HostCommandOwner>, gate: &C7f2Gate, marker: &str) {
+    let hang = std::time::Instant::now() + Duration::from_secs(45);
+    let mut free = shared.try_lock().is_ok();
+    while !free && std::time::Instant::now() < hang {
+        std::thread::sleep(Duration::from_millis(1));
+        free = shared.try_lock().is_ok();
+    }
+    let hashing = !gate.exited();
+    // A hash that holds the mutex must end before the fixture can close.
+    if !free {
+        gate.open();
+    }
+    assert!(free, "{marker}");
+    assert!(hashing, "{marker}_WHILE_HASHING");
+}
+
 /// Restart with the reopen verification held at `gate`.
 #[cfg(target_os = "linux")]
 fn c7f2_restart_held(
@@ -111,7 +132,7 @@ fn ja1_s5a_c7_fix2_reopen_hash_never_holds_the_host_and_seal_waits() {
     let (f, token, _, _, attempt) = c7f2_restart_held(c7f2_ready_job(), &gate);
     let shared = c7f2_owner(&f);
     // The artifact is hashed with the host mutex free.
-    assert!(shared.try_lock().is_ok(), "C7F2_HASH_OFF_LOCK");
+    c7f2_host_free_during_hash(&shared, &gate, "C7F2_HASH_OFF_LOCK");
     // A Seal during the hash waits for it, then seals.
     let editor = f.editor.clone();
     let seal = {
@@ -127,7 +148,7 @@ fn ja1_s5a_c7_fix2_reopen_hash_never_holds_the_host_and_seal_waits() {
     };
     std::thread::sleep(Duration::from_millis(100));
     assert!(!seal.is_finished(), "C7F2_SEAL_WAITS_FOR_THE_HASH");
-    assert!(shared.try_lock().is_ok(), "C7F2_STATUS_SERVED_DURING_HASH");
+    c7f2_host_free_during_hash(&shared, &gate, "C7F2_STATUS_SERVED_DURING_HASH");
     gate.open();
     let reply = seal.join().unwrap();
     assert!(
