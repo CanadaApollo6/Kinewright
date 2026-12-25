@@ -393,7 +393,7 @@ fn a_paste_planned_before_another_edit_is_refused_and_can_be_made_again() {
         bench.app.status,
         "The timeline moved between planning this edit and sending it, so nothing was applied."
     );
-    assert!(bench.app.clip_clipboard.pasting.is_none());
+    assert!(bench.app.focused().pasting.is_none());
     bench.press(paste());
     assert_eq!(bench.layout().len(), 6, "and the next one lands");
 }

@@ -4191,6 +4191,7 @@ impl KinewrightApp {
                 Event::RevisionConflict { .. } | Event::QueryResult(_) => {}
             }
         }
+        self.forget_dropped_pastes();
 
         if self.projects.iter().any(|project| {
             project.document.media_pool.iter().any(|asset| {

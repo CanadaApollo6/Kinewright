@@ -14,14 +14,13 @@ use kinewright_core::{
 use kinewright_project::operation_actor::Notification;
 
 use crate::{
-    app::KinewrightApp, graphic_copy_ui::refuses, ja1_attachment::Ja1Attachment, keys::KeyAction,
-    mixer_ui::record_strip_rect, project::ProjectSession, selection::Selection, shots::refusal,
+    app::KinewrightApp, graphic_copy_ui::refuses, keys::KeyAction, mixer_ui::record_strip_rect,
+    selection::Selection, shots::refusal,
 };
 
 #[derive(Default)]
 pub(crate) struct ClipClipboard {
     held: Option<Held>,
-    pasting: Option<Pasting>,
 }
 
 /// Copied clips, and the open project they came from.
@@ -51,8 +50,7 @@ impl Held {
 }
 
 /// A paste the project has not shown yet.
-struct Pasting {
-    session: u64,
+pub(crate) struct Pasting {
     timeline: CompositeId,
     /// The project the paste was planned on. It is refused on any other, where
     /// the ids it names may belong to something else.
@@ -62,12 +60,6 @@ struct Pasting {
     clips: Vec<ClipId>,
     /// Where the playhead was, and where it goes once the clips are there.
     playhead: Option<(TimeCode, TimeCode)>,
-}
-
-/// Whether a paste that was sent can still change the project. A host answers
-/// each edit it passes on, but can drop the ones that wait for their turn.
-fn may_arrive(session: &ProjectSession) -> bool {
-    (session.ja1.as_ref()).is_none_or(Ja1Attachment::manual_edits_pending)
 }
 
 /// Where a paste at the playhead starts. The playhead stops on the last frame,
@@ -187,15 +179,12 @@ impl KinewrightApp {
         let session = self.focused();
         // Clip ids are chosen from the project on screen, so a second paste
         // waits until it shows the first.
-        if let Some(pasting) = &self.clip_clipboard.pasting
-            && pasting.session == session.id
-            && may_arrive(session)
-        {
+        if session.pasting.is_some() {
             "Still pasting.".clone_into(&mut self.status);
             return;
         }
         let document = Arc::clone(session.view());
-        let (id, timeline, expected) = (session.id, session.open_timeline(), session.revision);
+        let (timeline, expected) = (session.open_timeline(), session.revision);
         let checked = plan.and_then(|plan| {
             pasted(&document, &plan)?;
             Ok(plan)
@@ -210,7 +199,6 @@ impl KinewrightApp {
                     operations: operations.clone(),
                 };
                 if let Err(error) = self.focused_mut().send_manual_command(command) {
-                    self.clip_clipboard.pasting = None;
                     self.note_manual_send_error(
                         error,
                         IncidentSubject::Project,
@@ -218,8 +206,7 @@ impl KinewrightApp {
                     );
                     return;
                 }
-                self.clip_clipboard.pasting = Some(Pasting {
-                    session: id,
+                self.focused_mut().pasting = Some(Pasting {
                     timeline,
                     expected,
                     operations,
@@ -241,16 +228,26 @@ impl KinewrightApp {
 
     /// Follow a paste the project turned down, so another can be made.
     pub(crate) fn observe_paste_reply(&mut self, project_index: usize, reply: &Notification) {
-        let session = self.projects[project_index].id;
-        self.clip_clipboard.pasting.take_if(|pasting| {
+        self.projects[project_index].pasting.take_if(|pasting| {
             let outdated = matches!(
                 reply,
                 Ok(Event::RevisionConflict { expected, token: None, .. })
                     if *expected == pasting.expected
             );
-            pasting.session == session
-                && (outdated || refuses(reply, |first| pasting.operations.first() == Some(first)))
+            outdated || refuses(reply, |first| pasting.operations.first() == Some(first))
         });
+    }
+
+    /// Let go of a paste that nothing will answer. A host answers each edit it
+    /// passes on, but can drop the ones that wait for their turn. Call this once
+    /// the answers that came are read.
+    pub(crate) fn forget_dropped_pastes(&mut self) {
+        for session in &mut self.projects {
+            let attachment = session.ja1.as_ref();
+            if attachment.is_some_and(|ja1| ja1.host_attached() && !ja1.manual_edits_pending()) {
+                session.pasting = None;
+            }
+        }
     }
 
     /// Select clips that were just pasted and put the playhead after them.
@@ -267,9 +264,8 @@ impl KinewrightApp {
         clipboard.held.take_if(|held| {
             held.session == session.id && !held.follow(previous, &session.document, applied)
         });
-        let Some(pasted) = clipboard.pasting.take_if(|pasting| {
-            pasting.session == session.id
-                && matches!(applied, Some(JournalCommand::DoBatch(done)) if *done == pasting.operations)
+        let Some(pasted) = session.pasting.take_if(|pasting| {
+            matches!(applied, Some(JournalCommand::DoBatch(done)) if *done == pasting.operations)
         }) else {
             return;
         };
