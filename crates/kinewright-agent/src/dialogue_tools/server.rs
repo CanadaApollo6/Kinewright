@@ -113,7 +113,7 @@ fn word_range_values(
     let clip = doc
         .clip(kinewright_core::ClipId(r.clip))
         .ok_or(Refusal::Clip { clip: r.clip })?;
-    if clip.speed_percent != 100 {
+    if !clip.plays_in_real_time() {
         return Err(Refusal::Retimed { clip: r.clip });
     }
     let span = played
@@ -142,7 +142,7 @@ fn retimed_transcript_clips(
                 && dialogue::clip_end(doc, clip).is_ok_and(|end| end > range.start)
                 && doc.track_audible(track.id)
                 && doc.clip_plays_media(clip)
-                && clip.speed_percent != 100
+                && !clip.plays_in_real_time()
             {
                 unavailable.push(
                     serde_json::json!({"clip":clip.id.0,"reason":Refusal::Retimed{clip:clip.id.0}}),

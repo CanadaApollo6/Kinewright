@@ -13,7 +13,7 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-pub const INSPECTOR_TOOL_NAMES: [&str; 101] = [
+pub const INSPECTOR_TOOL_NAMES: [&str; 102] = [
     "get_timeline_state",
     // IN1 §6.1 rule 1: two internal capabilities, reached only through
     // `invoke_capability` and never added to `COMPACT_TOOL_NAMES`.
@@ -57,6 +57,8 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 101] = [
     // MO6: registry-only, the graphics that come with the editor.
     "list_graphics",
     "plan_graphic",
+    // MO4: registry-only, slow motion around one moment.
+    "plan_speed_ramp",
     "get_source_info",
     "plan_source_program_edit",
     "get_review_range",
@@ -368,6 +370,8 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::SetClipTrackMatte { .. } => "set_clip_track_matte",
         Operation::PasteClips { .. } => "paste_clips",
         Operation::SetProjectFormat { .. } => "set_project_format",
+        Operation::SetClipTimeRemap { .. } => "set_clip_time_remap",
+        Operation::TrimRemappedClip { .. } => "trim_remapped_clip",
     }
 }
 
@@ -612,6 +616,8 @@ fn operation_tool(
         "InComposite" => ", editing inside a composite shot with one ordinary operation".to_owned(),
         "SetClipTrackMatte" => ", giving a clip the shape of another video track: a track matte, such as footage showing through title letters. A null matte is the only clear, and an omitted one is an error".to_owned(),
         "SetProjectFormat" => ", setting the project's picture size and frame rate".to_owned(),
+        "SetClipTimeRemap" => ", changing a clip's speed over time: a speed ramp, freeze or reverse inside one clip".to_owned(),
+        "TrimRemappedClip" => ", moving the ends of a clip that has a speed curve".to_owned(),
         _ => String::new(),
     };
     let mut description = format!(
@@ -792,6 +798,13 @@ fn operation_tool(
         ),
         "SetProjectFormat" => description.push_str(
             " get_timeline_state shows the current size and fps. Send both, repeating the one that stays. Sides are even, from 16 to 8192. Composite shots that had the old size follow; others keep theirs. Positions and scales stay the same share of the frame. Footage is stretched over a frame of another shape unless keep_shapes is true, which crops it. preview.size_change of the prepared plan lists the clips this stretches or crops, the layers that move, and what to check afterwards. The rate changes only while the project has no clips, markers, motion tracks or synced cameras. The person is asked before the format of a project with clips changes.",
+        ),
+        // MO4: what the numbers mean, then what else changes.
+        "SetClipTimeRemap" => description.push_str(
+            " plan_speed_ramp writes this for a slow-down around one moment. Each point's at is a frame of the clip, counted from its start, and its value is a place in the source in thousandths of a source frame. A steeper line plays faster, a flat one holds a frame and a falling one plays backwards. The clip lasts duration frames and must fit before the next clip. sampling blend mixes neighbouring frames of a recording. The sound is muted throughout. The curve replaces speed_percent; set_clip_speed takes it away again.",
+        ),
+        "TrimRemappedClip" => description.push_str(
+            " start and end are frames counted from the clip's present start, so a negative start shows more before it. Every frame that stays shows the same picture. trim_clip is for clips without a speed curve.",
         ),
         _ => {}
     }
@@ -1222,6 +1235,9 @@ mod tests {
                 // MO5, track mattes.
                 "set_clip_track_matte",
                 "set_project_format",
+                // MO4, speed ramps.
+                "set_clip_time_remap",
+                "trim_remapped_clip",
             ]
         );
         for definition in tools {

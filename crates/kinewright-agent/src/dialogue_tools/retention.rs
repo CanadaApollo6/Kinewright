@@ -103,7 +103,7 @@ impl Retention {
             .filter(|t| tracks.contains(&t.id))
             .flat_map(|t| &t.clips)
             .all(|c| {
-                if c.speed_percent != 100 || c.enabled_curve.is_some() {
+                if !c.plays_in_real_time() || c.enabled_curve.is_some() {
                     return false;
                 }
                 doc.asset(c.asset).is_some_and(|a| {

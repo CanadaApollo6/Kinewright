@@ -198,7 +198,7 @@ fn signature(
             }
         }
     }
-    let encoded = serde_json::to_vec(&(
+    let mut encoded = serde_json::to_vec(&(
         document.resolution,
         document.fps,
         id,
@@ -217,6 +217,10 @@ fn signature(
         (controls, curves),
     ))
     .map_err(|e| e.to_string())?;
+    // Added after the rest, so tracks made before a speed could change match.
+    if let Some(remap) = &clip.time_remap {
+        serde_json::to_writer(&mut encoded, remap).map_err(|e| e.to_string())?;
+    }
     Ok(kinewright_media::sha256_bytes(&encoded))
 }
 

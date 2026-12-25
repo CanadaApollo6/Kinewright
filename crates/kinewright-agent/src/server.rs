@@ -13,6 +13,7 @@ mod review_range;
 mod schemas;
 mod script_takes;
 mod sound_cues;
+mod speed_ramps;
 mod storyboards;
 pub mod tracked_graphics;
 mod tracking;
@@ -66,6 +67,7 @@ use self::schemas::{
     BeatMontageAnchorRepairArgs, BeatMontageSelectArgs, CaptionCorrection,
     decode_plan_operation_value,
 };
+pub(crate) use self::speed_ramps::describe as describe_speed;
 #[cfg(test)]
 use self::storyboards::{
     SHOT_BOARD_MAX_CANDIDATES, STORYBOARD_MAX_FRAMES, coverage_candidate_positions,
@@ -2239,6 +2241,7 @@ impl KinewrightMcp {
             "plan_paste_clips" => {
                 self.plan_paste_clips(&decode_args("plan_paste_clips", arguments)?)
             }
+            "plan_speed_ramp" => self.plan_speed_ramp(&decode_args("plan_speed_ramp", arguments)?),
             "list_graphics" => self.list_graphics(),
             "plan_graphic" => self.plan_graphic(decode_args("plan_graphic", arguments)?),
             "plan_source_program_edit" => {
@@ -6424,6 +6427,7 @@ mod tests {
     include!("dialogue_rehearsal_tests.rs");
     include!("server/tracked_graphics_tests.rs");
     include!("server/paste_clips_tests.rs");
+    include!("server/speed_ramps_tests.rs");
     use super::*;
     #[test]
     fn dq1_word_search_normalises_model_spelling() {
@@ -7098,6 +7102,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    time_remap: None,
                 }],
             }],
             media_pool: vec![asset],
@@ -7159,6 +7164,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    time_remap: None,
                 },
                 Clip {
                     enabled: true,
@@ -7179,6 +7185,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    time_remap: None,
                 },
             ],
         });
@@ -7369,6 +7376,7 @@ mod tests {
                         audio_gain_curve: None,
                         blend_mode: kinewright_core::BlendMode::Normal,
                         track_matte: None,
+                        time_remap: None,
                     }],
                 },
             ],
@@ -7432,6 +7440,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            time_remap: None,
         };
         let document = Document {
             tracks: vec![
@@ -11678,6 +11687,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    time_remap: None,
                 }],
             }],
             media_pool: vec![asset],
@@ -12388,7 +12398,7 @@ mod tests {
         }
         // IN1 §6.6: get_incidents and resolve_incident join the registry;
         // IN2 §4.1 rule 2 adds propose_fix beside them.
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 101);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 102);
 
         for name in [
             "plan_primary_correction",
@@ -12418,6 +12428,7 @@ mod tests {
             "plan_paste_clips",
             "list_graphics",
             "plan_graphic",
+            "plan_speed_ramp",
             // MO1 R20: the motion planner joins the same budget.
             "plan_motion",
             "plan_angle_cuts",
@@ -12831,6 +12842,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            time_remap: None,
         };
         Document {
             catalog: kinewright_core::MediaCatalog::default(),
@@ -13368,6 +13380,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            time_remap: None,
         }];
         document.duration = TimeCode(300);
         document
@@ -14834,6 +14847,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                time_remap: None,
             }],
         });
         document.validate().unwrap();
@@ -16563,7 +16577,7 @@ mod tests {
             }
         }
 
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 101);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 102);
         // IN1 §6.1 rule 3: nothing the dispatcher accepted before is now
         // refused, and no generated operation tool became invocable.
         let stranded = crate::schema::INSPECTOR_TOOL_NAMES
@@ -20872,6 +20886,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    time_remap: None,
                 }],
             });
         }
@@ -21405,6 +21420,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            time_remap: None,
         };
         Document {
             investigator: None,
@@ -22279,6 +22295,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                time_remap: None,
             }],
         });
         let analysis = NoopMedia {
@@ -22395,6 +22412,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            time_remap: None,
         };
         document.tracks[1].clips.push(short(3, 60, 6));
         document.tracks[1].clips.push(short(4, 66, 4));
@@ -22561,6 +22579,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            time_remap: None,
         });
         let calls = Arc::new(Mutex::new(Vec::new()));
         let analysis = NoopMedia {
@@ -22743,6 +22762,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    time_remap: None,
                 }],
             }],
             media_pool: vec![MediaAsset {
@@ -24005,12 +24025,14 @@ mod tests {
     /// `set_template_fields`, and adds `list_graphics` and `plan_graphic`.
     /// `plan_angle_cuts` adds one inspector planner. MO5
     /// generates `set_clip_track_matte`. M13 generates `set_project_format`.
+    /// MO4 generates `set_clip_time_remap` and `trim_remapped_clip`, and adds
+    /// `plan_speed_ramp`.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 178);
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 101);
-        assert_eq!(operation_tools().unwrap().len(), 75);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 181);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 102);
+        assert_eq!(operation_tools().unwrap().len(), 77);
         let generated = operation_tools().unwrap();
         for name in [
             "upsert_effect_keyframe",
