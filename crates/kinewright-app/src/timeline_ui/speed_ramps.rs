@@ -406,21 +406,21 @@ impl Lane<'_> {
 pub(super) fn show(
     ui: &egui::Ui,
     painter: &egui::Painter,
-    lane: &Lane<'_>,
+    row: &Lane<'_>,
     clip: &Clip,
     selected: bool,
     frame_at: impl Fn(f32) -> f64,
 ) -> Option<Result<Vec<Operation>, String>> {
-    if !has_speed(clip) || lane.rect.width() < MINIMUM_WIDTH {
+    if !has_speed(clip) || row.rect.width() < MINIMUM_WIDTH {
         return None;
     }
-    let mut line = SpeedLine::of(lane.document, clip).ok()?;
-    let scale = Scale::new(lane.rect, &line);
-    paint(painter, lane, &line, scale, selected);
-    if lane.busy {
+    let mut line = SpeedLine::of(row.document, clip).ok()?;
+    let scale = Scale::new(row.rect, &line);
+    paint(painter, row, &line, scale, selected);
+    if row.busy {
         return None;
     }
-    let points = dots(lane, &line, scale);
+    let points = dots(row, &line, scale);
     for (dot, point, side) in &points {
         let area = egui::Rect::from_center_size(*dot, egui::Vec2::splat(REACH * 2.0));
         let id = (
@@ -440,10 +440,10 @@ pub(super) fn show(
         if handle.secondary_clicked() {
             return line
                 .remove_point(point.index)
-                .then(|| operations(lane.document, clip.id, &line));
+                .then(|| operations(row.document, clip.id, &line));
         }
         if handle.drag_started_by(egui::PointerButton::Primary) {
-            take_hold(ui, lane, clip, scale, Hold::Point(*point, *side), &frame_at);
+            take_hold(ui, row, clip, scale, Hold::Point(*point, *side), &frame_at);
             return None;
         }
     }
@@ -456,11 +456,11 @@ pub(super) fn show(
         }
     })?;
     // The clip's edges are for trimming it.
-    let middle = (lane.rect).shrink2(egui::vec2(edge_handle_width(lane.rect.width()), 0.0));
+    let middle = (row.rect).shrink2(egui::vec2(edge_handle_width(row.rect.width()), 0.0));
     if !middle.contains(pointer) || !ui.clip_rect().contains(pointer) {
         return None;
     }
-    let at = TimeCode(lane.frame(pointer.x).clamp(0, line.duration().0 - 1));
+    let at = TimeCode(row.frame(pointer.x).clamp(0, line.duration().0 - 1));
     if (scale.y(line.speed_at(at)) - pointer.y).abs() > REACH
         || points
             .iter()
@@ -471,25 +471,25 @@ pub(super) fn show(
     let area = egui::Rect::from_center_size(pointer, egui::Vec2::splat(REACH * 2.0));
     let band = ui
         .interact(
-            area.intersect(lane.rect),
+            area.intersect(row.rect),
             ui.make_persistent_id(("speed-line", clip.id.0)),
             egui::Sense::click_and_drag(),
         )
         .on_hover_cursor(egui::CursorIcon::ResizeVertical);
     if band.drag_started_by(egui::PointerButton::Primary) {
-        take_hold(ui, lane, clip, scale, Hold::Line(at), &frame_at);
+        take_hold(ui, row, clip, scale, Hold::Line(at), &frame_at);
         return None;
     }
     if band.clicked() {
         line.add_point(at)?;
-        return Some(operations(lane.document, clip.id, &line));
+        return Some(operations(row.document, clip.id, &line));
     }
     None
 }
 
 fn take_hold(
     ui: &egui::Ui,
-    lane: &Lane<'_>,
+    row: &Lane<'_>,
     clip: &Clip,
     scale: Scale,
     hold: Hold,
@@ -498,10 +498,10 @@ fn take_hold(
     let pressed = ui.input(|input| input.pointer.press_origin());
     let grip = Grip {
         clip: clip.id,
-        revision: lane.revision,
+        revision: row.revision,
         hold,
         scale,
-        pressed: pressed.map_or(lane.rect.center().y, |origin| origin.y),
+        pressed: pressed.map_or(row.rect.center().y, |origin| origin.y),
     };
     drag::start(
         ui,
@@ -513,13 +513,13 @@ fn take_hold(
 
 /// The dots on screen: one for a point, two where the speed jumps.
 fn dots(
-    lane: &Lane<'_>,
+    row: &Lane<'_>,
     line: &SpeedLine,
     scale: Scale,
 ) -> Vec<(egui::Pos2, SpeedPoint, PointSide)> {
     let mut dots = Vec::new();
     for point in line.points() {
-        let at = |speed| egui::pos2(lane.x(point.at.0), scale.y(speed));
+        let at = |speed| egui::pos2(row.x(point.at.0), scale.y(speed));
         if point.before == point.after || point.at == TimeCode::ZERO {
             dots.push((at(point.after), point, PointSide::Both));
         } else {
@@ -530,8 +530,8 @@ fn dots(
     dots
 }
 
-fn paint(painter: &egui::Painter, lane: &Lane<'_>, line: &SpeedLine, scale: Scale, selected: bool) {
-    let view = painter.clip_rect().intersect(lane.rect);
+fn paint(painter: &egui::Painter, row: &Lane<'_>, line: &SpeedLine, scale: Scale, selected: bool) {
+    let view = painter.clip_rect().intersect(row.rect);
     if !view.is_positive() {
         return;
     }
@@ -547,7 +547,7 @@ fn paint(painter: &egui::Painter, lane: &Lane<'_>, line: &SpeedLine, scale: Scal
     let mut path: Vec<egui::Pos2> = Vec::new();
     for pair in ends.windows(2) {
         let ((from, _), (to, before)) = (pair[0], pair[1]);
-        let (left, right) = (lane.x(from), lane.x(to));
+        let (left, right) = (row.x(from), row.x(to));
         if to <= from || right < view.left() || left > view.right() {
             continue;
         }
@@ -556,18 +556,18 @@ fn paint(painter: &egui::Painter, lane: &Lane<'_>, line: &SpeedLine, scale: Scal
         // A straight change of speed is a curve on this scale.
         let mut x = left.max(view.left()) + 4.0;
         while x < right.min(view.right()) && opens != before {
-            let at = lane.frame(x).clamp(from, to - 1);
+            let at = row.frame(x).clamp(from, to - 1);
             path.push(egui::pos2(x, scale.y(line.speed_at(TimeCode(at)))));
             x += 4.0;
         }
         path.push(egui::pos2(right, scale.y(before)));
         if right.min(view.right()) - left.max(view.left()) > 40.0 && opens == before {
-            label(painter, lane, scale, (left.max(view.left()), right), opens);
+            label(painter, row, scale, (left.max(view.left()), right), opens);
         }
     }
     let painter = painter.with_clip_rect(view);
     painter.line(path, egui::Stroke::new(1.5, ink));
-    for (dot, ..) in dots(lane, line, scale) {
+    for (dot, ..) in dots(row, line, scale) {
         painter.circle(
             dot,
             POINT_RADIUS,
@@ -581,7 +581,7 @@ fn paint(painter: &egui::Painter, lane: &Lane<'_>, line: &SpeedLine, scale: Scal
 /// clip's name is.
 fn label(
     painter: &egui::Painter,
-    lane: &Lane<'_>,
+    row: &Lane<'_>,
     scale: Scale,
     (left, right): (f32, f32),
     speed: i64,
@@ -594,8 +594,7 @@ fn label(
     let y = scale.y(speed);
     let above = y - text.size().y - space::HALF;
     let below = y + space::HALF;
-    let top = if above >= lane.rect.top() + NAME_STRIP || below + text.size().y > lane.rect.bottom()
-    {
+    let top = if above >= row.rect.top() + NAME_STRIP || below + text.size().y > row.rect.bottom() {
         above
     } else {
         below

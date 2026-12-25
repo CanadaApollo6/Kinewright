@@ -27,7 +27,7 @@ mod speed_ramps {
         document
     }
 
-    fn request(change: serde_json::Value) -> super::super::speed_ramps::Request {
+    fn request(change: &serde_json::Value) -> super::super::speed_ramps::Request {
         let mut request = json!({
             "expected_revision": 0, "clip_id": 1, "moment": 30, "slow_percent": 25,
             "slow_frames": 40, "ramp_in_frames": 8, "ramp_out_frames": 8
@@ -52,7 +52,7 @@ mod speed_ramps {
     #[test]
     fn a_planned_ramp_slows_down_around_the_moment_with_its_sound_in_step() {
         let document = filmed();
-        let planned = super::super::speed_ramps::plan(&document, &request(json!({}))).unwrap();
+        let planned = super::super::speed_ramps::plan(&document, &request(&json!({}))).unwrap();
         let mut after = document.clone();
         apply_batch(&mut after, &planned.operations).unwrap();
 
@@ -75,7 +75,7 @@ mod speed_ramps {
         assert!(text.contains(":25%,"), "{text}");
         assert!(text.ends_with(" (audio muted)"), "{text}");
 
-        let blended = request(json!({"blend": true}));
+        let blended = request(&json!({"blend": true}));
         let planned = super::super::speed_ramps::plan(&document, &blended).unwrap();
         let mut after = document;
         apply_batch(&mut after, &planned.operations).unwrap();
@@ -97,14 +97,14 @@ mod speed_ramps {
             (json!({"slow_percent": 100}), "already plays at 100%"),
             (json!({"slow_frames": 0}), "at least 1"),
         ] {
-            let refused = super::super::speed_ramps::plan(&document, &request(change.clone()));
+            let refused = super::super::speed_ramps::plan(&document, &request(&change));
             let text = refused.err().unwrap_or_else(|| panic!("{change} was planned"));
             assert!(text.contains(wanted), "{change}: {text}");
         }
         let mut ramped = document;
-        let planned = super::super::speed_ramps::plan(&ramped, &request(json!({}))).unwrap();
+        let planned = super::super::speed_ramps::plan(&ramped, &request(&json!({}))).unwrap();
         apply_batch(&mut ramped, &planned.operations).unwrap();
-        let on_the_ramp = request(json!({"moment": planned.ramp.start.0 + 3}));
+        let on_the_ramp = request(&json!({"moment": planned.ramp.start.0 + 3}));
         let refused = super::super::speed_ramps::plan(&ramped, &on_the_ramp);
         assert!(refused.err().unwrap().contains("already changes speed"));
     }

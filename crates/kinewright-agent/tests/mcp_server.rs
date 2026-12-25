@@ -8837,26 +8837,12 @@ async fn au5_plan_room_tone_fill_commits_a_covering_tile_at_25_fps() {
     let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
     let asset = media.probe(generated.path()).unwrap();
     assert_eq!(asset.fps, Rational::new(30, 1).unwrap());
-    let clip = |id: u64, at: i64| Clip {
-        enabled: true,
-        enabled_curve: None,
-        id: ClipId(id),
-        asset: asset.id,
-        source_range: TimeCode::ZERO..TimeCode(30),
-        content: kinewright_core::ClipContent::Media,
-        timeline_start: TimeCode(at),
-        effects: Vec::new(),
-        transition_in: None,
-        link: None,
-        picture_only: false,
-        audio_gain_tenth_db: 0,
-        audio_fade_in_frames: TimeCode::ZERO,
-        audio_fade_out_frames: TimeCode::ZERO,
-        speed_percent: 100,
-        audio_gain_curve: None,
-        blend_mode: kinewright_core::BlendMode::Normal,
-        track_matte: None,
-        time_remap: None,
+    let clip = |id: u64, at: i64| {
+        let content = kinewright_core::ClipContent::Media;
+        let source = TimeCode::ZERO..TimeCode(30);
+        let mut clip = Clip::showing(ClipId(id), content, source, TimeCode(at));
+        clip.asset = asset.id;
+        clip
     };
     let document = Document {
         fps: Rational::new(25, 1).unwrap(),
@@ -10835,8 +10821,7 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
         "IN1 adds two capabilities, IN2 Part A adds propose_fix, MO1 A4a/b/c add six mutators, MO1 Part C adds plan_motion, MO2 Part A adds four mutators, MO2 Part B adds preview_solo; IX1 adds two inspectors; \
          MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range, track_graphic and motion_track; \
          MO6 adds set_title_reveal_curve, plan_graphic_copy, set_template_fields, list_graphics and plan_graphic; \
-         angle switching adds plan_angle_cuts; MO5 adds set_clip_track_matte; pasting adds plan_paste_clips; the project format adds set_project_format; JA-4 adds get_script_takes; \
-         MO4 adds set_clip_time_remap, trim_remapped_clip and plan_speed_ramp"
+         angle switching adds plan_angle_cuts; MO5 adds set_clip_track_matte; pasting adds plan_paste_clips; the project format adds set_project_format; JA-4 adds get_script_takes; MO4 adds set_clip_time_remap, trim_remapped_clip and plan_speed_ramp"
     );
     assert_eq!(
         operations.len(),

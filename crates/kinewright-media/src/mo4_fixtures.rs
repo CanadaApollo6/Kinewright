@@ -160,7 +160,7 @@ fn counted(image: &LinearRgbaImage) -> i64 {
     number(image.width, image.height, |at| image.pixels[at * 4] > 0.2)
 }
 
-/// Every frame of the finished file, read back by FFmpeg.
+/// Every frame of the finished file, read back by `FFmpeg`.
 fn exported(document: &Document, label: &str) -> Option<Vec<i64>> {
     let gpu = fixture_gpu_or_skip()?;
     let directory = crate::test_support::TempDirectory::new(label);
