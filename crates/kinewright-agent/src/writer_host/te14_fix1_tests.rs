@@ -315,91 +315,6 @@ fn te14_fix1_lost_page_reply_retries_without_a_write() {
     assert_ne!(digests[0], digests[1], "TE14_FIX1_AUDIT_BINDS_CURSOR");
 }
 
-/// Every other thread of this process: nanoseconds run, and whether it is asleep.
-/// A thread queued for a CPU is not asleep, nor is one held inside the kernel by
-/// the disk or by a memory limit. One waiting on a lock, a timer or a pipe is.
-fn te14_fix1_threads() -> std::collections::BTreeMap<std::ffi::OsString, (u64, bool)> {
-    let own = std::fs::read_link("/proc/thread-self").unwrap_or_default();
-    std::fs::read_dir("/proc/self/task")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|task| Some(task.file_name().as_os_str()) != own.file_name())
-        .filter_map(|task| {
-            let read = |name| std::fs::read_to_string(task.path().join(name)).ok();
-            let ran = read("schedstat")?.split_whitespace().next()?.parse().ok()?;
-            let asleep = read("stat")?.rsplit_once(") ")?.1.starts_with('S');
-            Some((task.file_name(), (ran, asleep)))
-        })
-        .collect()
-}
-/// How long the host has been stalled: every thread that does its work asleep at
-/// once. Elapsed time cannot tell a stall from an unoptimised build on a busy
-/// machine, which alone can take a healthy switch past two seconds.
-struct Te14Fix1Stall {
-    before: std::collections::BTreeMap<std::ffi::OsString, (u64, bool)>,
-    read_at: std::time::Instant,
-    total: std::time::Duration,
-}
-impl Te14Fix1Stall {
-    fn watch() -> Self {
-        Self {
-            before: te14_fix1_threads(),
-            read_at: std::time::Instant::now(),
-            total: std::time::Duration::ZERO,
-        }
-    }
-    /// Call every few milliseconds: the interval since the last call counts as
-    /// stalled when the working threads are asleep at the end of it.
-    fn read(&mut self) -> std::time::Duration {
-        let threads = te14_fix1_threads()
-            .into_iter()
-            .map(|(task, (ran, asleep))| {
-                let before = self.before.get(&task).map_or(0, |(ran, _)| *ran);
-                (ran.saturating_sub(before), asleep)
-            })
-            .collect::<Vec<_>>();
-        let now = std::time::Instant::now();
-        // Pollers hardly run, but on a busy machine they are always queued.
-        // Counting them as work would hide a real stall.
-        let busiest = threads.iter().map(|(ran, _)| *ran).max().unwrap_or(0);
-        if threads
-            .iter()
-            .filter(|(ran, _)| ran.saturating_mul(10) >= busiest)
-            .all(|(_, asleep)| *asleep)
-        {
-            self.total += now - self.read_at;
-        }
-        self.read_at = now;
-        self.total
-    }
-}
-/// Certify every current project input again, away from the host's lock.
-fn te14_fix1_recertify(
-    owner: &std::sync::Mutex<HostCommandOwner>,
-) -> Result<(), kinewright_project::bundle::BundleError> {
-    let requests = {
-        let host = owner.lock().unwrap();
-        let project = host.owner().unwrap();
-        let store = project.store()?;
-        let manifest_ref = project.current_inputs_ref();
-        store
-            .read_input_manifest(manifest_ref)?
-            .entries
-            .iter()
-            .map(|entry| {
-                store.input_lease_request(&kinewright_project::owned_inputs::OwnedInputRef {
-                    manifest_ref: manifest_ref.clone(),
-                    entry: entry.clone(),
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    for request in requests {
-        request.open()?;
-    }
-    Ok(())
-}
 // Never assert while a gate is held: mutants must release and join their
 // workers before failing their named behavioural assertion.
 fn te14_fix1_media_control(cold: bool, switch: bool, timeout: bool) {
@@ -444,16 +359,19 @@ fn te14_fix1_media_control(cold: bool, switch: bool, timeout: bool) {
         }
         host.hooks.context_media_gate = Some(gate.clone());
         entered.store(true, Ordering::Release);
-        if timeout {
-            host.hooks.context_media_wait = Some(Duration::from_millis(300));
-        }
+        // Only the timeout case may reach the read's own deadline. Elsewhere it
+        // lies far past the limit below, so it can never free a blocked control.
+        host.hooks.context_media_wait = Some(if timeout {
+            Duration::from_millis(300)
+        } else {
+            Duration::from_mins(10)
+        });
         host.hooks.context_media_outcome = Some(outcome.clone());
         (probe, endpoint, target)
     };
     let before = f.projection(&run).tasks[1].progress.decisions.len();
     let started = Instant::now();
-    let mut stall = Te14Fix1Stall::watch();
-    let mut recertified = Ok(());
+    let mut read_cold = false;
     let (control_done, read_done, reply, control, held_pins) = std::thread::scope(|scope| {
         let read = scope.spawn(|| {
             mcp.runtime.block_on(
@@ -483,18 +401,7 @@ fn te14_fix1_media_control(cold: bool, switch: bool, timeout: bool) {
             }
         }
         gate.0.wait();
-        assert!(
-            !unexpected_cold.load(Ordering::Acquire),
-            "TE14_FIX1_READ_REUSES_CERTIFICATE"
-        );
-        // Clearing the whole memo is this fixture's doing. A person's project
-        // keeps it, so certify the media again before watching the switch. The
-        // decode is still held, so this also proves certification needs none of it.
-        if cold && switch {
-            recertified = te14_fix1_recertify(&owner);
-        }
-        stall = Te14Fix1Stall::watch();
-        let watched = Instant::now();
+        read_cold = unexpected_cold.load(Ordering::Acquire);
         let control = scope.spawn(|| {
             if timeout {
                 return None;
@@ -566,38 +473,35 @@ fn te14_fix1_media_control(cold: bool, switch: bool, timeout: bool) {
                 ))
             }
         });
-        let limit = Duration::from_secs(if timeout { 7 } else { 2 });
-        // However busy the machine is, give up before the read's own 30-second
-        // deadline could release a control that was waiting for it.
-        let give_up = Duration::from_secs(20);
-        while (!read.is_finished() || !control.is_finished())
-            && stall.read() < limit
-            && watched.elapsed() < give_up
-        {
+        // The decode is held until this loop ends, so a control that waits for it
+        // cannot finish however long the limit is. The limit only has to outlast an
+        // unoptimised build on a crowded machine, and end before a host request
+        // gives up by itself after a minute.
+        let limit = Instant::now() + Duration::from_secs(if timeout { 7 } else { 45 });
+        while (!read.is_finished() || !control.is_finished()) && Instant::now() < limit {
             std::thread::sleep(Duration::from_millis(5));
         }
         let control_done = control.is_finished();
         let read_done = read.is_finished();
-        let held = probe.retention_probe_for_fixture().unwrap().1;
+        let held = probe.retention_probe_for_fixture();
         gate.1.wait();
         (
             control_done,
             read_done,
             read.join().unwrap(),
             control.join().unwrap(),
-            held,
+            held.unwrap().1,
         )
     });
+    assert!(!read_cold, "TE14_FIX1_READ_REUSES_CERTIFICATE");
     let wait = Instant::now() + Duration::from_secs(10);
     while endpoint.media_read_pending_for_fixture() && Instant::now() < wait {
         std::thread::sleep(Duration::from_millis(5));
     }
     let after_pins = probe.retention_probe_for_fixture().unwrap().1;
-    assert!(recertified.is_ok(), "TE14_FIX1_RECERTIFIED {recertified:?}");
     assert!(
         control_done,
-        "TE14_FIX1_MEDIA_CONTROL_NOT_BLOCKED cold={cold} switch={switch} stalled={:?}",
-        stall.total
+        "TE14_FIX1_MEDIA_CONTROL_NOT_BLOCKED cold={cold} switch={switch}"
     );
     assert!(
         read_done,
@@ -634,7 +538,7 @@ fn te14_fix1_media_control(cold: bool, switch: bool, timeout: bool) {
             .all(|(key, held)| *held >= after_pins.get(key).copied().unwrap_or(0)),
         "TE14_FIX1_RETAINED_SOURCE_PINS_DO_NOT_GROW"
     );
-    // The switch case certifies its inputs again on purpose, above.
+    // Switching can certify its newly installed inputs after the read was cancelled.
     if !switch {
         assert!(!unexpected_cold.load(Ordering::Acquire));
     }
@@ -644,8 +548,7 @@ fn te14_fix1_media_control(cold: bool, switch: bool, timeout: bool) {
         "TE14_FIX1_REFUSED_NO_AUDIT"
     );
     println!(
-        "TE14_FIX1_MEDIA_CONTROL cold={cold} switch={switch} timeout={timeout} stalled={:.3}s elapsed={:.3}s",
-        stall.total.as_secs_f64(),
+        "TE14_FIX1_MEDIA_CONTROL cold={cold} switch={switch} timeout={timeout} elapsed={:.3}s",
         started.elapsed().as_secs_f64()
     );
 }

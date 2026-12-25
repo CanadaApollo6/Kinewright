@@ -110,30 +110,23 @@ and the `g20-measure` test.
 
 ## Switching the working edit during a decode (2026-12-25)
 
-Switching Studio to another saved edit of the project does not wait for a frame that
-is still decoding. The tests
-`te14_fix1_decode_switch` and
-`te14_fix1_retained_certificate_switch_after_memo_eviction` hold the decode and
-switch at the same time. Until now they failed if the switch took more than two
-seconds, which measured the machine and not the app.
+Switching Studio to another saved edit of the project does not wait for a frame
+that is still decoding. These are four or five runs each on one laptop:
 
 | Switch while a frame decodes | Unoptimised test build | Host and project code optimised |
 |---|---|---|
-| Media already certified, as in normal use | 0.90 to 0.94 s | 0.40 to 0.44 s |
-| Whole certificate cache cleared by the test | 1.54 to 1.75 s | 1.08 to 1.13 s |
+| Media already certified | 0.90 to 0.94 s | 0.40 to 0.44 s |
+| Media certified during the switch | 1.54 to 1.75 s | 1.08 to 1.13 s |
 
-These are four or five runs each on one laptop. The optimised build also carried
-temporary timing marks, since removed. On one crowded core both tests
-failed every time, although nothing was stuck.
+The optimised build also carried temporary timing marks, since removed.
 
-The tests now count how long every working host thread is asleep at once, and fail
-at two seconds of that. The switch must also finish within 20 seconds, whatever
-the load. The second test certifies its media again before it starts watching,
-because only the test clears the whole cache.
-
-A switch that sleeps, waits for the decode or loops without end still fails. A
-switch that only becomes slower through more work no longer does, up to 20 seconds.
-Measure that with an optimised build.
+The tests `te14_fix1_decode_switch` and
+`te14_fix1_retained_certificate_switch_after_memo_eviction` used to fail if the
+switch took more than two seconds, so they failed every time on one crowded core
+although nothing was stuck. They now hold the decode until the switch is done, so
+a switch that waits for the decode cannot pass. They allow 45 seconds and do not
+measure speed: a switch that only got slower still passes. The two `stop` tests
+beside them work the same way.
 
 ## PF1 S4c qualified evidence (R91/R92/R93)
 
