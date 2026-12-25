@@ -397,6 +397,20 @@ fn layer_map(layers: &[TimelineVisualLayer], remaining: &mut usize) -> Result<Ve
                     "shot_frame": shot.at,
                     "layers": layer_map(&shot.layers, remaining)?,
                 }),
+                TimelineVisualLayer::Matted(matted) => {
+                    let mut one = |layer: &TimelineVisualLayer| {
+                        layer_map(std::slice::from_ref(layer), remaining)
+                            .map(|mut found| found.remove(0))
+                    };
+                    let mut entry = one(&matted.layer)?;
+                    entry["track_matte"] = json!({
+                        "track_id": matted.matte.track,
+                        "channel": matted.matte.channel,
+                        "invert": matted.matte.invert,
+                        "shows": matted.matte.source.as_deref().map(one).transpose()?,
+                    });
+                    entry
+                }
                 _ => json!({"clip_id": layer.clip()}),
             })
         })

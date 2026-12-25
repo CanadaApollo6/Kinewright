@@ -1064,7 +1064,7 @@ fn s5_owned_export_reserves_peak_generated_layers_before_rendering() {
         });
         if n >= 5 {
             let value = i64::from(n == 5);
-            clip.enabled_curve = Some(AutomationCurve {
+            clip.enabled_curve = Some(Box::new(AutomationCurve {
                 motion: None,
                 keyframes: vec![
                     Keyframe {
@@ -1082,7 +1082,7 @@ fn s5_owned_export_reserves_peak_generated_layers_before_rendering() {
                         tangent_out: 0,
                     },
                 ],
-            });
+            }));
         }
         document.tracks.push(Track {
             id: TrackId(id),

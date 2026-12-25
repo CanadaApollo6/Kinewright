@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -22,8 +23,12 @@ use super::{
 };
 use crate::motion::{motion_clip, new_motion_effect, resolve_motion_target};
 
+mod recovery;
 pub mod shared;
 mod similarity;
+
+use recovery::{Found, Place, Recovery, running};
+use similarity::Pose;
 
 const X: &str = "x_basis_points";
 const Y: &str = "y_basis_points";
@@ -343,6 +348,16 @@ pub fn sample_count(
         .saturating_add(1 + extra)
 }
 
+/// Frames where a search of the whole picture found the subject after it was lost.
+#[must_use]
+pub fn recovered_frames(samples: &[Sample]) -> Vec<TimeCode> {
+    samples
+        .iter()
+        .filter(|sample| sample.recovered)
+        .map(|sample| sample.frame)
+        .collect()
+}
+
 impl TrackingInput<'_> {
     fn frames(&self, start: TimeCode, duration: TimeCode) -> Result<Vec<TimeCode>, String> {
         let valid_point =
@@ -499,6 +514,105 @@ impl Template {
             && template_contrast(image, found.center, inner) >= self.contrast
     }
 
+    fn pose(center: [u32; 2]) -> Pose {
+        Pose {
+            center: center.map(f64::from),
+            scale: 1.0,
+            degrees: 0.0,
+        }
+    }
+
+    /// The mean difference from the patch, where one is no better than a flat colour. A detailed
+    /// middle counts as much as the whole box, as it does when following from sample to sample.
+    fn relative_error(&self, image: &RgbaImage, center: [u32; 2]) -> f64 {
+        let error = |half| {
+            let (sad, samples) = region_sad(&self.image, image, self.origin, center, half, 1);
+            f64::from(10_000 - match_confidence(sad, samples)) * 0.0255
+        };
+        let inner = self.half.map(|half| half / 2);
+        let detailed = |image, center| template_contrast(image, center, inner) >= self.contrast;
+        let whole = error(self.half);
+        let mean = if detailed(&self.image, self.origin) && detailed(image, center) {
+            whole.midpoint(error(inner))
+        } else {
+            whole
+        };
+        mean / f64::from(self.contrast)
+    }
+
+    fn settle(&self, image: &RgbaImage, rough: Pose, reach: u32) -> Place {
+        let near = rough
+            .center
+            .map(|v| u32::try_from(similarity::rounded(v)).unwrap_or_default());
+        let found = track_template(
+            &self.image,
+            image,
+            self.origin,
+            clamp_tracking_center(image, near, self.half),
+            self.half,
+            Search::Nearby(reach),
+        );
+        Place {
+            pose: Self::pose(found.center),
+            error: self.relative_error(image, found.center),
+        }
+    }
+
+    /// Look for the subject across one more picture.
+    fn search(
+        &self,
+        recovery: &mut Recovery<'_>,
+        image: &RgbaImage,
+        frame: TimeCode,
+    ) -> Found<[u32; 2]> {
+        let whole = |pose: Pose| {
+            pose.center
+                .map(|v| u32::try_from(similarity::rounded(v)).unwrap_or_default())
+        };
+        let settle = |image: &RgbaImage, rough, reach| self.settle(image, rough, reach);
+        let returned = recovery.observe(image, Self::pose(self.origin), settle, |pose| {
+            let center = whole(pose);
+            let (sad, count) = region_sad(&self.image, image, self.origin, center, self.half, 1);
+            let found = TrackingMatch {
+                center,
+                confidence_basis_points: match_confidence(sad, count),
+            };
+            self.accepts(image, found).then(|| Sample {
+                frame,
+                center: self.center(center, self.subpixel(image, center)),
+                scale_basis_points: 10_000,
+                rotation_centidegrees: 0,
+                confidence: found.confidence_basis_points,
+                pose_carried: false,
+                held: false,
+                recovered: false,
+            })
+        })?;
+        Ok(returned.map(|(pose, path)| (whole(pose), path)))
+    }
+
+    /// Start looking for the subject everywhere after it was last seen at `center`.
+    fn recovery<'a>(
+        &self,
+        last: Option<&RgbaImage>,
+        center: [u32; 2],
+        progress: &'a TrackingProgress,
+    ) -> Result<Option<Recovery<'a>>, String> {
+        let half = self.half.map(f64::from);
+        let origin = Self::pose(self.origin);
+        let motion = TrackMotion::Position;
+        let Some(mut recovery) = Recovery::new(&self.image, origin, 1.0, half, motion, progress)
+        else {
+            return Ok(None);
+        };
+        let settle = |image: &RgbaImage, rough, reach| self.settle(image, rough, reach);
+        recovery.compare(&self.image, origin, settle)?;
+        if let Some(image) = last {
+            recovery.compare(image, Self::pose(center), settle)?;
+        }
+        Ok(Some(recovery))
+    }
+
     fn align_correction(&self, image: &RgbaImage, clicked: [u32; 2]) -> ([u32; 2], [i64; 2]) {
         let found = track_template(
             &self.image,
@@ -571,9 +685,9 @@ fn track(
     let first = frames[0];
     let initial = image_at(first)?;
     if args.motion != TrackMotion::Position {
-        return similarity::track(&initial, args, frames, progress, image_at);
+        return similarity::track(initial, args, frames, progress, image_at);
     }
-    let mut template = Template::new(initial, first, args.center, args.box_size, None)?;
+    let template = Template::new(initial, first, args.center, args.box_size, None)?;
     for correction in args.corrections {
         Template::box_center(
             &template.image,
@@ -582,61 +696,98 @@ fn track(
             template.half,
         )?;
     }
-    let mut center = template.origin;
-    let mut fraction = [0; 2];
-    let mut samples = vec![Sample {
-        frame: first,
-        center: template.center(center, fraction),
+    follow(template, args, frames, progress, image_at)
+}
+
+fn follow(
+    mut template: Template,
+    args: &TrackingInput<'_>,
+    frames: &[TimeCode],
+    progress: &TrackingProgress,
+    image_at: impl Fn(TimeCode) -> Result<RgbaImage, String>,
+) -> Result<Vec<Sample>, String> {
+    let sample = |frame, center, confidence, held| Sample {
+        frame,
+        center,
         scale_basis_points: 10_000,
         rotation_centidegrees: 0,
-        confidence: 10_000,
+        confidence,
         pose_carried: false,
-        held: false,
-    }];
+        held,
+        recovered: false,
+    };
+    let mut center = template.origin;
+    let mut fraction = [0; 2];
+    let mut last_seen = None;
+    let mut recovery = None;
+    let mut samples = vec![sample(
+        frames[0],
+        template.center(center, fraction),
+        10_000,
+        false,
+    )];
     progress.completed.store(1, Ordering::Relaxed);
     for &frame in &frames[1..] {
         let image = image_at(frame)?;
         if image.width != template.image.width || image.height != template.image.height {
             return Err("Tracking image dimensions changed during the analysis.".into());
         }
-        let (confidence, held) =
-            if let Some(correction) = args.corrections.iter().find(|c| c.frame == frame) {
-                let lost = samples.last().is_some_and(|sample| sample.held);
-                template = Template::new(
-                    image,
-                    frame,
-                    correction.center,
-                    args.box_size,
-                    lost.then_some(&template),
-                )?;
-                center = template.origin;
-                fraction = [0; 2];
-                (10_000, false)
-            } else {
-                let found = track_template(
-                    &template.image,
-                    &image,
-                    template.origin,
-                    center,
-                    template.half,
-                    Search::Graphic,
-                );
-                let held = !template.accepts(&image, found);
-                if !held {
-                    center = found.center;
-                    fraction = template.subpixel(&image, center);
-                }
-                (found.confidence_basis_points, held)
-            };
-        samples.push(Sample {
-            frame,
-            center: template.center(center, fraction),
-            scale_basis_points: 10_000,
-            rotation_centidegrees: 0,
-            confidence,
-            pose_carried: false,
-            held,
-        });
+        let was_held = samples.last().is_some_and(|sample| sample.held);
+        if let Some(correction) = args.corrections.iter().find(|c| c.frame == frame) {
+            template = Template::new(
+                image,
+                frame,
+                correction.center,
+                args.box_size,
+                was_held.then_some(&template),
+            )?;
+            center = template.origin;
+            fraction = [0; 2];
+            last_seen = None;
+            recovery = None;
+            samples.push(sample(
+                frame,
+                template.center(center, fraction),
+                10_000,
+                false,
+            ));
+        } else {
+            let found = track_template(
+                &template.image,
+                &image,
+                template.origin,
+                center,
+                template.half,
+                Search::Graphic,
+            );
+            let mut held = !template.accepts(&image, found);
+            if !held {
+                center = found.center;
+                fraction = template.subpixel(&image, center);
+            }
+            samples.push(sample(
+                frame,
+                template.center(center, fraction),
+                found.confidence_basis_points,
+                held,
+            ));
+            let start = || template.recovery(last_seen.as_ref(), center, progress);
+            if held
+                && was_held
+                && let Some(search) = running(&mut recovery, start)?
+                && let Some((found, path)) = template.search(search, &image, frame)?
+            {
+                center = found;
+                fraction = template.subpixel(&image, center);
+                samples.truncate(samples.len() - path.len());
+                samples.extend(path);
+                held = false;
+            }
+            if !held {
+                last_seen = Some(image);
+                recovery = None;
+            }
+        }
         progress.completed.store(samples.len(), Ordering::Relaxed);
     }
     Ok(samples)
@@ -1014,19 +1165,30 @@ impl KinewrightMcp {
             .filter(|s| s.pose_carried)
             .map(|s| s.frame.0)
             .collect();
-        let warning = if carried.is_empty() {
-            String::new()
-        } else {
-            format!(
+        let recovered: Vec<_> = recovered_frames(&result.samples)
+            .into_iter()
+            .map(|frame| frame.0)
+            .collect();
+        let mut warning = String::new();
+        if !recovered.is_empty() {
+            let _ = write!(
+                warning,
+                " Found the subject again at frames {recovered:?}. Check that each one is the same subject."
+            );
+        }
+        if !carried.is_empty() {
+            let _ = write!(
+                warning,
                 " Check corrections at frames {carried:?}. Their size and angle came from the previous match."
-            )
-        };
+            );
+        }
         let body = serde_json::json!({
             "timeline_revision": revision,
             "graphic_clip": args.graphic_clip,
             "source_clip": args.source_clip,
             "motion": args.motion,
             "held_frames": held,
+            "recovered_frames": recovered,
             "carried_pose_frames": carried,
             "samples": result.samples,
             "prepared_edit_plan": {

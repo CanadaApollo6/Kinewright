@@ -226,6 +226,7 @@ fn fixture_document() -> Document {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 },
                 Clip {
                     enabled: true,
@@ -245,6 +246,7 @@ fn fixture_document() -> Document {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 },
             ],
         }],

@@ -225,6 +225,7 @@ fn classify_clip_delta(
     if old.effects != new.effects
         || old.transition_in != new.transition_in
         || old.blend_mode != new.blend_mode
+        || old.track_matte != new.track_matte
         || old.enabled != new.enabled
         || old.enabled_curve != new.enabled_curve
     {
@@ -661,6 +662,7 @@ fn clip_content_equal(left: &Clip, right: &Clip) -> bool {
         && left.audio_fade_out_frames == right.audio_fade_out_frames
         && left.audio_gain_curve == right.audio_gain_curve
         && left.blend_mode == right.blend_mode
+        && left.track_matte == right.track_matte
         && left.enabled == right.enabled
         && left.enabled_curve == right.enabled_curve
 }
@@ -836,6 +838,7 @@ mod tests {
                 speed_percent: 100,
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
+                track_matte: None,
             })
             .collect();
         Document {

@@ -30,7 +30,11 @@ fn renderer(gpu: GpuContext) -> FrameRenderer {
     FrameRenderer::legacy_fixture(gpu)
 }
 
-fn working(renderer: &mut FrameRenderer, document: &Document, at: i64) -> LinearRgbaImage {
+pub(crate) fn working(
+    renderer: &mut FrameRenderer,
+    document: &Document,
+    at: i64,
+) -> LinearRgbaImage {
     try_working(renderer, document, at).expect("the frame renders")
 }
 
@@ -49,7 +53,7 @@ fn try_working(
 }
 
 /// The document with `clips` made into a shot called `id`.
-fn grouped(document: &Document, id: u64, clips: &[u64]) -> Document {
+pub(crate) fn grouped(document: &Document, id: u64, clips: &[u64]) -> Document {
     let mut grouped = document.clone();
     Operation::MakeComposite {
         composite: CompositeId(id),
@@ -63,7 +67,7 @@ fn grouped(document: &Document, id: u64, clips: &[u64]) -> Document {
 }
 
 /// The clip showing shot `id` on the main timeline.
-fn shot_clip(document: &mut Document, id: u64) -> &mut Clip {
+pub(crate) fn shot_clip(document: &mut Document, id: u64) -> &mut Clip {
     document
         .tracks
         .iter_mut()
@@ -73,7 +77,7 @@ fn shot_clip(document: &mut Document, id: u64) -> &mut Clip {
 }
 
 /// The largest difference between two frames, in linear light.
-fn difference(actual: &LinearRgbaImage, expected: &LinearRgbaImage) -> f32 {
+pub(crate) fn difference(actual: &LinearRgbaImage, expected: &LinearRgbaImage) -> f32 {
     assert_eq!(
         (actual.width, actual.height),
         (expected.width, expected.height)
@@ -87,7 +91,7 @@ fn difference(actual: &LinearRgbaImage, expected: &LinearRgbaImage) -> f32 {
 }
 
 /// One storage step of the half-float working frame near 1.0.
-const ONE_STEP: f32 = 1.0 / 1024.0;
+pub(crate) const ONE_STEP: f32 = 1.0 / 1024.0;
 
 fn pixel(image: &LinearRgbaImage, x: u32, y: u32) -> [f32; 3] {
     let index = ((y * image.width + x) * 4) as usize;

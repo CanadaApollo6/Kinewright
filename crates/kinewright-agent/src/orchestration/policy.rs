@@ -90,7 +90,7 @@ operation_names! {
     SetTemplateFields => "set_template_fields",
     RemoveComposite => "remove_composite", AddCompositeClip => "add_composite_clip",
     MakeComposite => "make_composite", BreakComposite => "break_composite",
-    InComposite => "in_composite",
+    InComposite => "in_composite", SetClipTrackMatte => "set_clip_track_matte",
 }
 
 #[derive(Clone, Copy)]
@@ -905,6 +905,16 @@ impl TaskPolicy {
                 self.clip_selection(document, clips, tracks)?;
                 self.fields(&["track.clips"])?;
             }
+            // A matte also decides whether its track is drawn, so both the one
+            // taken up and the one given up are named.
+            Operation::SetClipTrackMatte { clip, matte } => {
+                self.allow(Domain::Motion)?;
+                let used = self.clip(document, *clip, tracks)?.track_matte;
+                for matte in used.iter().chain(matte) {
+                    self.track(document, matte.track, tracks)?;
+                }
+                self.fields(&["clip.track_matte"])?;
+            }
             // Judged as the edit it wraps, on the shot's own timeline. Naming
             // the shot is required on top, never instead.
             Operation::InComposite {
@@ -1552,6 +1562,7 @@ const FIELDS: &[(&str, &[&str])] = &[
             "enabled_curve",
             "blend_mode",
             "picture_only",
+            "track_matte",
         ],
     ),
     ("effect", &["id", "name", "enabled", "enabled_curve"]),
@@ -3469,5 +3480,56 @@ mod tests {
         let mut narrow = scoped;
         narrow.scope.fields.remove("effect.parameters.x_percent");
         assert!(narrow.validate_batch(&document, &[split]).is_err());
+    }
+
+    /// A matte starts or stops its track being drawn, so the clip, the track
+    /// taken up and the one given up all have to be in scope.
+    #[test]
+    fn a_track_matte_needs_the_clip_and_both_tracks() {
+        use kinewright_core::{MatteChannel, TrackMatte};
+
+        let mut document = fixture();
+        for id in [4, 5] {
+            let track = Track {
+                id: TrackId(id),
+                kind: TrackKind::Video,
+                name: None,
+                sync_lock: true,
+                clips: vec![],
+            };
+            Operation::AddTrack { track }.apply(&mut document).unwrap();
+        }
+        let set = |track: u64| Operation::SetClipTrackMatte {
+            clip: ClipId(1),
+            matte: Some(TrackMatte {
+                track: TrackId(track),
+                channel: MatteChannel::Alpha,
+                invert: false,
+            }),
+        };
+        set(4).apply(&mut document).unwrap();
+        let mut allowed = policy(&document, Role::Motion);
+        (allowed.scope.tracks).extend(["track:4", "track:5"].map(str::to_owned));
+        let clear = Operation::SetClipTrackMatte {
+            clip: ClipId(1),
+            matte: None,
+        };
+        for edit in [set(5), clear] {
+            let edit = std::slice::from_ref(&edit);
+            allowed.validate_batch(&document, edit).unwrap();
+            let mut without = allowed.clone();
+            without.scope.tracks.remove("track:4");
+            assert!(without.validate_batch(&document, edit).is_err());
+            let mut without = allowed.clone();
+            without.scope.objects.remove("clip:1");
+            assert!(without.validate_batch(&document, edit).is_err());
+            let mut without = allowed.clone();
+            without.scope.fields.remove("clip.track_matte");
+            assert!(without.validate_batch(&document, edit).is_err());
+            let editor = policy(&document, Role::Editor);
+            assert!(editor.validate_batch(&document, edit).is_err());
+        }
+        allowed.scope.tracks.remove("track:5");
+        assert!(allowed.validate_batch(&document, &[set(5)]).is_err());
     }
 }
