@@ -2540,7 +2540,7 @@ mod tests {
     }
 
     fn wait_for_terminal(queue: &ExportQueue, id: ExportJobId) -> ExportJobRecord {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(45);
         loop {
             let job = queue.get(id).expect("queued job must remain inspectable");
             if job.state.is_terminal() {

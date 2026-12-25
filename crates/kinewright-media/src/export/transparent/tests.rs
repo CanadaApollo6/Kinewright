@@ -770,13 +770,14 @@ fn an_encoder_stops_at_a_cancel_while_the_renderer_is_busy() {
     let directory = TempDirectory::new("transparent-encoder");
     let folder = directory.path("card");
     let cancel = ExportCancellation::default();
+    let a_hang = std::time::Duration::from_secs(45);
     let (drawing, busy) = crossbeam_channel::bounded::<()>(1);
     let (asked, asks) = crossbeam_channel::unbounded();
     let main = std::thread::current().id();
     let free = |_: &Path| {
         if std::thread::current().id() != main {
             if !cancel.is_cancelled() {
-                busy.recv().unwrap();
+                busy.recv_timeout(a_hang).unwrap();
                 cancel.cancel();
             }
             asked.send(()).unwrap();
@@ -788,7 +789,7 @@ fn an_encoder_stops_at_a_cancel_while_the_renderer_is_busy() {
         if at == TimeCode(2) {
             // One frame is being written and one waits.
             drawing.send(()).unwrap();
-            asks.recv().unwrap();
+            asks.recv_timeout(a_hang).unwrap();
             let next = asks.recv_timeout(std::time::Duration::from_millis(500));
             assert!(next.is_err(), "the waiting frame was encoded");
         }
