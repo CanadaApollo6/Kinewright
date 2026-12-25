@@ -174,6 +174,8 @@ mod mo1_fixtures;
 /// MO6: the built-in graphics in each frame shape.
 #[cfg(test)]
 mod built_in_graphics_fixtures;
+#[cfg(test)]
+mod mask_window_fixtures;
 /// MO2 R28: the preview benchmark behind gate 10 (budgeted as production).
 #[cfg(test)]
 mod mo2_bench;

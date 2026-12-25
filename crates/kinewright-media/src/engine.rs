@@ -2407,7 +2407,13 @@ impl Analysis for SessionMedia {
             }
             .into());
         }
-        let matte = MatteParams::from_effect(&target.evaluated_at(local_at));
+        let evaluated = target.evaluated_at(local_at);
+        let mut matte = kinewright_core::mask_windows(&evaluated)
+            .unwrap_or_else(|| MatteParams::from_effect(&evaluated));
+        // A key, and a mask of one shape, always have coverage to show.
+        if matches!(node_kind.as_str(), "mask" | "chroma_key") {
+            matte.enabled = 1;
+        }
 
         let scratch = matte_proof_scratch_document(&document, clip, effect)?;
         let mut renderer = self.renderer_for(&Arc::new(scratch.clone()))?;

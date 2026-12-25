@@ -67,7 +67,14 @@ struct LayerParams {
     coverage_edge: f32,
     coverage_axis: f32,
     coverage_on: f32,
+    // Word offset of the mask's window block in the grade buffer, 0 for none.
+    mask_block: f32,
 };
+
+// `header.w` values past any colour node's index: show the layer's key or its
+// mask alone (`clip_matte.rs`).
+const KEY_VIEW: u32 = 0x10000u;
+const MASK_VIEW: u32 = 0x10001u;
 
 // CC3 3.2: ONE read-only storage buffer carries the whole ordered managed
 // colour-node stack -- primary, wheels, and curves -- plus the curve payload
@@ -953,7 +960,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // stack, BEFORE the legacy stage, the key, the fade, the crop, and the
     // mask, so nothing downstream perturbs the coverage; alpha is forced to 1
     // so a CC2 measurement cannot discard it.
-    if grade_buffer.header.w > 0u {
+    if grade_buffer.header.w > 0u && grade_buffer.header.w < KEY_VIEW {
         let coverage = matte_debug_coverage;
         return vec4<f32>(coverage, coverage, coverage, 1.0);
     }
@@ -1035,6 +1042,9 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
             min(1.0, params.key_threshold + params.key_softness + 0.00001),
             distance,
         );
+        if grade_buffer.header.w == KEY_VIEW {
+            return vec4<f32>(vec3<f32>(key_alpha), 1.0);
+        }
         alpha *= key_alpha;
         // Spill suppression keeps its established DISPLAY-CODED strength:
         // moving the dominance to linear light would silently restrengthen
@@ -1085,6 +1095,21 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         }
         if params.mask_invert > 0.5 {
             mask_alpha = 1.0 - mask_alpha;
+        }
+        if grade_buffer.header.w == MASK_VIEW {
+            return vec4<f32>(vec3<f32>(mask_alpha), 1.0);
+        }
+        alpha *= mask_alpha;
+    } else if params.mask_block > 0.5 {
+        // The windows are evaluated exactly as a colour node's are; the block
+        // carries no qualifier, so the colour passed here is never read.
+        let mask_alpha = matte_coverage(
+            u32(round(params.mask_block)),
+            input.uv,
+            vec3<f32>(0.0),
+        );
+        if grade_buffer.header.w == MASK_VIEW {
+            return vec4<f32>(vec3<f32>(mask_alpha), 1.0);
         }
         alpha *= mask_alpha;
     }

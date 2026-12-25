@@ -24,7 +24,7 @@ use super::{
     MatteSource, blend_word, legacy_stage_active, params_for,
 };
 use crate::color_pipeline::{
-    apply_color_nodes_at, decode_bt709, encode_bt709, resolve_color_nodes_with,
+    Matte, apply_color_nodes_at, decode_bt709, encode_bt709, resolve_color_nodes_with,
 };
 use crate::lut::{CubeLut, parse_cube_lut};
 
@@ -276,6 +276,7 @@ fn shade(
     uv: [f32; 2],
     pixel: [usize; 2],
     extent: [f32; 2],
+    mask: Option<&Matte>,
 ) -> Rgba {
     let (mut rgb, mut alpha) = (rgb, (a * p.opacity).clamp(0.0, 1.0));
     if p.legacy_stage_active > 0.5 {
@@ -313,7 +314,9 @@ fn shade(
     {
         alpha = 0.0;
     }
-    if p.mask_shape > 0.5 {
+    if let Some(mask) = mask {
+        alpha *= mask.coverage(uv, extent[0] / extent[1], [0.0; 3]);
+    } else if p.mask_shape > 0.5 {
         let half = [
             (p.mask_width * 0.5).max(0.005),
             (p.mask_height * 0.5).max(0.005),
@@ -497,6 +500,11 @@ fn render_sampled<F: CompositorInput>(
         let filtering = !Compositor::is_pixel_exact_blit(layer, &p, resolution.0, resolution.1);
         let nodes = resolve_color_nodes_with(layer.effects, library.unwrap_or(&empty))
             .map_err(|error| MediaError::Backend(error.to_string()))?;
+        // The last enabled mask is the one a layer draws.
+        let mask = (layer.effects.iter())
+            .rfind(|effect| effect.enabled && effect.name == "mask")
+            .and_then(kinewright_core::mask_windows)
+            .and_then(|windows| Matte::from_params(&windows));
         let source = if adjustment {
             d0
         } else {
@@ -540,6 +548,7 @@ fn render_sampled<F: CompositorInput>(
                 uv,
                 [i % width, i / width],
                 [w, h],
+                mask.as_ref(),
             );
             let alpha = alpha * kept.as_ref().map_or(1.0, |kept| kept[i]);
             let below = *texel;

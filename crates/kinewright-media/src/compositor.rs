@@ -47,7 +47,7 @@ const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 // pre-MO1 word keeps its offset. (The constant used to read 48 with only 46
 // words on either side — two trailing zero words from the CC4 reclaim era;
 // the `as_bytes` length assert below pins the constant to the layout now.)
-const UNIFORM_FLOATS: usize = 56;
+const UNIFORM_FLOATS: usize = 57;
 const UNIFORM_SIZE: u64 = UNIFORM_FLOATS as u64 * 4;
 const UNIFORM_BYTES: usize = UNIFORM_FLOATS * 4;
 /// `vec4<u32>` header of the CC3 grade buffer: active node count, curve
@@ -606,8 +606,8 @@ fn shot_of<'a, F: CompositorInput>(
 struct MatteDebugSelection {
     /// Index into the composited layer slice.
     layer_index: usize,
-    /// Zero-based index of the target node among the layer's *active* nodes.
-    active_node: usize,
+    /// The colour node, key or mask to show.
+    view: clip_matte::CoverageView,
 }
 
 /// The colour node whose matte coverage [`Compositor::render_matte`] renders.
@@ -898,6 +898,8 @@ pub struct Compositor {
     upload_ring: Mutex<upload_ring::UploadRing>,
 }
 
+#[path = "clip_matte.rs"]
+mod clip_matte;
 #[path = "upload_ring.rs"]
 mod upload_ring;
 
@@ -1386,6 +1388,8 @@ pub(crate) struct LayerParams {
     pub(crate) coverage_edge: f32,
     pub(crate) coverage_axis: f32,
     pub(crate) coverage_on: f32,
+    /// Where the windows of a mask start in the grade buffer, 0 for none.
+    mask_block: f32,
 }
 
 impl Default for LayerParams {
@@ -1449,6 +1453,7 @@ impl Default for LayerParams {
             coverage_edge: 0.0,
             coverage_axis: 0.0,
             coverage_on: 0.0,
+            mask_block: 0.0,
         }
     }
 }
@@ -1916,7 +1921,7 @@ impl Compositor {
                 layers.len()
             ))
         })?;
-        let active_node = matte_debug_active_index(layer.effects, target.clip, target.effect)?;
+        let view = clip_matte::coverage_view(layer.effects, target.clip, target.effect)?;
         let (width, height) = resolution;
         // The coverage replaces the colour, so the target draws `Normal`. A
         // pixel layer is isolated; an adjustment's qualifier reads the
@@ -1943,7 +1948,7 @@ impl Compositor {
             library,
             Some(MatteDebugSelection {
                 layer_index: below.len(),
-                active_node,
+                view,
             }),
         )?;
         let readback = self.readback_matte(width, height, &output, encoder, &mut frame);
@@ -2293,15 +2298,15 @@ impl Compositor {
                 validity: (staging.flags, validity),
                 matte: matte.as_ref().map(|(view, word)| (view, *word)),
             };
-            let debug_node = matte_debug
+            let coverage_view = matte_debug
                 .filter(|selection| selection.layer_index == index)
-                .map(|selection| selection.active_node);
+                .map(|selection| selection.view);
             staging.layers.push(self.layer_resources(
                 layer,
                 width,
                 height,
                 library,
-                debug_node,
+                coverage_view,
                 &bindings,
                 staging.upload_batch,
             )?);
@@ -2573,7 +2578,7 @@ impl Compositor {
         width: u32,
         height: u32,
         library: Option<&LutLibrary>,
-        matte_debug_node: Option<usize>,
+        coverage_view: Option<clip_matte::CoverageView>,
         bindings: &LayerBindings<'_>,
         batch: &mut Option<upload_ring::UploadLease>,
     ) -> Result<LayerResources, MediaError> {
@@ -2623,8 +2628,19 @@ impl Compositor {
             }
         }
         params.blend_mode += bindings.matte.map_or(0.0, |(_, word)| word);
-        let grade_bytes =
-            grade_buffer_bytes_for(layer.effects, library, (width, height), matte_debug_node)?;
+        let mut grade_bytes = grade_buffer_bytes_for(
+            layer.effects,
+            library,
+            (width, height),
+            coverage_view.and_then(clip_matte::CoverageView::node),
+        )?;
+        clip_matte::finish_layer(
+            layer.effects,
+            (width, height),
+            coverage_view,
+            &mut params,
+            &mut grade_bytes,
+        );
         let sampler = if Self::is_pixel_exact_blit(layer, &params, width, height) {
             &self.point_sampler
         } else {
@@ -3751,6 +3767,7 @@ impl LayerParams {
             self.coverage_edge,
             self.coverage_axis,
             self.coverage_on,
+            self.mask_block,
         ];
         // Compile-forced: the word list and the uniform size agree, so a
         // field added to one side cannot silently desync the other.
@@ -4652,7 +4669,8 @@ pub(crate) fn params_for_at(
                 | EffectUniform::DeclickMaxClick
                 | EffectUniform::DeclickThreshold
                 | EffectUniform::DeclickLookahead
-                | EffectUniform::ColorNode => {}
+                | EffectUniform::ColorNode
+                | EffectUniform::MaskWindow => {}
                 EffectUniform::LutPreset => params.lut_preset = value,
                 EffectUniform::LutIntensity => params.lut_intensity = value / 100.0,
                 EffectUniform::ExternalLutIntensity => {
@@ -6138,8 +6156,8 @@ mod tests {
         }
     }
 
-    /// MO2 R14: exactly four words follow MO1's 52 (208 → 224 bytes), in
-    /// this order on both sides of the ABI.
+    /// MO2 R14: exactly four words follow MO1's 52, then the mask's window
+    /// block (208 → 224 → 228 bytes), in this order on both sides of the ABI.
     #[test]
     fn mo2_uniform_appends_blend_and_coverage_words_exactly() {
         let params = LayerParams {
@@ -6147,10 +6165,11 @@ mod tests {
             coverage_edge: 53.0,
             coverage_axis: 54.0,
             coverage_on: 55.0,
+            mask_block: 56.0,
             ..LayerParams::default()
         };
         let bytes = params.as_bytes();
-        assert_eq!((UNIFORM_BYTES, bytes.len()), (224, 224));
+        assert_eq!((UNIFORM_BYTES, bytes.len()), (228, 228));
         for (word, value) in bytes.as_chunks::<4>().0.iter().enumerate().skip(52) {
             assert_eq!(
                 f32::from_le_bytes(*value).to_bits(),
@@ -6163,12 +6182,13 @@ mod tests {
         let fields: Vec<_> = lines
             .filter_map(|line| line.trim().strip_suffix(": f32,"))
             .collect();
-        assert_eq!(fields.len(), 56);
+        assert_eq!(fields.len(), 57);
         let tail = [
             "blend_mode",
             "coverage_edge",
             "coverage_axis",
             "coverage_on",
+            "mask_block",
         ];
         assert_eq!(fields[52..], tail);
     }
@@ -8716,7 +8736,10 @@ mod tests {
         // CC5 2.5.5's exact-identity branch is normative, not an optimization.
         assert!(COMPOSITOR_SHADER_SOURCE.contains("if m == 0.0 {"));
         // The debug return happens right after the node stack.
-        assert!(COMPOSITOR_SHADER_SOURCE.contains("if grade_buffer.header.w > 0u {"));
+        assert!(
+            COMPOSITOR_SHADER_SOURCE
+                .contains("if grade_buffer.header.w > 0u && grade_buffer.header.w < KEY_VIEW {")
+        );
     }
 
     /// The legacy two-argument serializer refuses a matte-carrying stack
