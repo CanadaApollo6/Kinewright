@@ -293,14 +293,20 @@ pub fn preview_solo(
         Arc::new(derived)
     };
     let below = context == SoloContext::Below;
+    // A track that is only a shape in the whole project is not a layer here.
+    let under = |at: TimeCode| {
+        let shapes = shaping_tracks(document, at, &|_, _| true);
+        move |index: usize| index < track && !shapes.contains(&document.tracks[index].id)
+    };
     let mut provenance = None;
     let mut samples = Vec::with_capacity(offsets.len());
     for offset in offsets {
         let at = TimeCode(clip.timeline_start.0 + offset);
         let mut proofs = Vec::with_capacity(rows);
         if clip.is_enabled_at(TimeCode(offset)) {
-            let before = adjustment.then(|| hide(at, &|index, _| index < track));
-            let after = hide(at, &|index, id| id == clip_id || (below && index < track));
+            let under = under(at);
+            let before = adjustment.then(|| hide(at, &|index, _| under(index)));
+            let after = hide(at, &|index, id| id == clip_id || (below && under(index)));
             for derived in before.into_iter().chain([after]) {
                 let proof =
                     (analysis.monitor_proof_for_document(derived, at)).map_err(|e| failed(&e))?;

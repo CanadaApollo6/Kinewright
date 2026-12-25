@@ -2487,11 +2487,7 @@ assets:
             gain_curve: None,
             pan_curve: None,
         };
-        document.audio_mix.tracks = vec![
-            non_neutral(TrackId(7)),
-            non_neutral(TrackId(8)),
-            non_neutral(TrackId(9)),
-        ];
+        document.audio_mix.tracks = [7, 8, 9].map(|id| non_neutral(TrackId(id))).to_vec();
 
         // media, title and freeze branches all end with the same final line.
         for clip in [ClipId(10), ClipId(12), ClipId(13)] {

@@ -2,8 +2,8 @@
 use super::{
     Arc, BASE64, CallToolRequestParams, CallToolResult, Core, Document, FfmpegMediaEngine,
     McpServer, Rational, StreamableHttpClientTransport, TimeCode, TrackId, TrackKind,
-    invoke_capability, json, mo2_solo_solid, mo2_solo_stack, mo3_commit, prepare_plan,
-    query_document,
+    invoke_capability, json, mo2_solo_adjustment, mo2_solo_png, mo2_solo_solid, mo2_solo_stack,
+    mo2_solo_start, mo3_commit, prepare_plan, query_document,
 };
 use base64::Engine as _;
 use kinewright_core::{Command, MatteChannel, TrackMatte};
@@ -107,7 +107,7 @@ async fn mo5_an_agent_sets_reads_and_clears_a_track_matte() {
     assert!(corner[0] > 230 && corner[2] < 60, "{corner:?}");
     assert!(middle[0] > 120 && middle[0] < 200, "{middle:?}");
 
-    let range = json!({"expected_revision": 1, "range": {"start": 0, "end": 12}});
+    let range = json!({"expected_revision": 1, "range": {"start": 0, "end": 12}, "format": "frames_and_audio"});
     let review = invoke_capability(&client, "get_review_range", range).await;
     assert_eq!(review.is_error, Some(false), "{review:?}");
     let manifest = review.structured_content.unwrap();
@@ -133,4 +133,60 @@ async fn mo5_an_agent_sets_reads_and_clears_a_track_matte() {
 
     client.cancel().await.unwrap();
     server.shutdown();
+}
+
+/// A track that only shapes other clips stays off the picture when a clip above
+/// it is shown on its own, whether that clip uses it or another one does.
+#[tokio::test(flavor = "multi_thread")]
+async fn mo5_a_solo_does_not_uncover_a_matte_track() {
+    let mut circle = mo2_solo_solid(2, [255, 255, 255], 12);
+    circle.effects.push(
+        serde_json::from_value(json!({
+            "id": 1, "name": "transform", "parameters": {"scale_percent": 50}
+        }))
+        .unwrap(),
+    );
+    let shape = Some(TrackMatte {
+        track: TrackId(2),
+        channel: MatteChannel::Alpha,
+        invert: false,
+    });
+    let red = mo2_solo_solid(1, [160, 40, 40], 12);
+    let green = mo2_solo_solid(4, [20, 220, 20], 12);
+    for used_by_the_adjustment in [true, false] {
+        let mut lift = mo2_solo_adjustment(3, 12);
+        let mut above = green.clone();
+        let user = if used_by_the_adjustment {
+            &mut lift
+        } else {
+            &mut above
+        };
+        user.track_matte = shape;
+        let document = mo2_solo_stack(
+            Document {
+                fps: Rational::new(30, 1).unwrap(),
+                resolution: (160, 90),
+                duration: TimeCode(12),
+                ..Document::default()
+            },
+            vec![red.clone(), circle.clone(), lift, above],
+        );
+        let (server, client) = mo2_solo_start(document).await;
+        let solo = json!({"expected_revision": 0, "clip_id": 3, "full_res": true});
+        let solo = invoke_capability(&client, "preview_solo", solo).await;
+        assert_eq!(solo.is_error, Some(false), "{solo:?}");
+        let pair = mo2_solo_png(&solo);
+        let [middle, corner, lifted, outside] =
+            [(80, 45), (2, 2), (80, 135), (2, 92)].map(|(x, y)| pair.get_pixel(x, y).0);
+        assert_eq!(middle, corner, "nothing covers the red before");
+        assert!(lifted[0] > corner[0] + 30, "{lifted:?} over {corner:?}");
+        let expected = if used_by_the_adjustment {
+            corner
+        } else {
+            lifted
+        };
+        assert_eq!(outside, expected);
+        client.cancel().await.unwrap();
+        server.shutdown();
+    }
 }
