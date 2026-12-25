@@ -307,8 +307,11 @@ fn clip_layer(
             })
         }
         ClipContent::Title(title) => {
-            let title =
-                title.evaluated_at(TimeCode(project_at.0.saturating_sub(clip.timeline_start.0)));
+            let duration = timeline
+                .clip_duration(clip)
+                .map_err(|error| MediaError::Backend(error.to_string()))?;
+            let at = TimeCode(project_at.0.saturating_sub(clip.timeline_start.0));
+            let title = title.evaluated_at(at, duration);
             let mut transition = transition;
             transition.alpha *= title_alpha_on(timeline, clip, &title, project_at)?;
             TimelineVisualLayer::Title(TimelineTitleLayer {
@@ -756,7 +759,7 @@ fn title_alpha_on(
         .clip_duration(clip)
         .map_err(|error| MediaError::Backend(error.to_string()))?;
     let offset = project_at.0.saturating_sub(clip.timeline_start.0);
-    if !title.background_scrim && title.evaluated_at(TimeCode(offset)).words_revealed == 0 {
+    if !title.background_scrim && title.words_shown_at(TimeCode(offset)) == 0 {
         return Ok(0.0);
     }
     let remaining = duration.0.saturating_sub(offset).saturating_sub(1);

@@ -425,6 +425,7 @@ fn s5_c6_clean_captions_and_titles_pass_including_animated_extremes() {
             caption_preset: None,
             words_revealed: kinewright_core::TITLE_MAX_WORDS,
             words_revealed_curve: None,
+            lettering: None,
         },
     );
     animated_title.effects.push(Effect {
@@ -1485,6 +1486,7 @@ fn s5_c6_fix1_translucent_partial_opacity_and_tiny_unmeasurable_overlays() {
             caption_preset: None,
             words_revealed: kinewright_core::TITLE_MAX_WORDS,
             words_revealed_curve: None,
+            lettering: None,
         },
     );
     tiny_title.effects.push(Effect {
@@ -2252,6 +2254,7 @@ fn s5_c6_fix2_outside_cue_slide_fade_early_ghost_and_unmeasurable_probe() {
         caption_preset: None,
         words_revealed: kinewright_core::TITLE_MAX_WORDS,
         words_revealed_curve: None,
+        lettering: None,
     };
     let mut lower_clip = title_clip(2, 36, 28, lower_third);
     lower_clip.effects.push(slide_transform);
@@ -2474,6 +2477,7 @@ fn s5_c6_fix2_outside_cue_slide_fade_early_ghost_and_unmeasurable_probe() {
         caption_preset: None,
         words_revealed: kinewright_core::TITLE_MAX_WORDS,
         words_revealed_curve: None,
+        lettering: None,
     };
     let unmeas_probe_doc = document_with(
         vec![
@@ -2651,6 +2655,7 @@ fn s5_c6_fix2_delivery_bitrate_moving_grain_calibration() {
                 caption_preset: None,
                 words_revealed: kinewright_core::TITLE_MAX_WORDS,
                 words_revealed_curve: None,
+                lettering: None,
             },
         );
         c.effects.push(Effect {

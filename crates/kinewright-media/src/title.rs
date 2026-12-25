@@ -1,10 +1,14 @@
 use std::sync::Arc;
 
-use ab_glyph::{Font, FontArc, OutlinedGlyph, PxScale, PxScaleFont, ScaleFont, point};
+use ab_glyph::{Font, FontArc, OutlinedGlyph, PxScale, ScaleFont, point};
 use kinewright_core::{
-    FrameTexture, MediaError, Title, TitleAlignment, title_color, title_font, title_font_size,
-    title_layout,
+    FrameTexture, MediaError, TimeCode, Title, TitleAlignment, letter_spacing_pixels, title_color,
+    title_font, title_font_size, title_layout, title_line_width,
 };
+
+mod moving;
+#[cfg(test)]
+mod moving_tests;
 
 const SCRIM_COLOR: [u8; 4] = [0x05, 0x07, 0x0A, 184];
 const CAPTION_OUTLINE_COLOR: [u8; 4] = [0x05, 0x07, 0x0A, 224];
@@ -49,10 +53,12 @@ impl TitleRasterizer {
         let font = self.fonts[usize::from(bold)];
         let scaled = font.as_scaled(scale);
         let line_height = layout.line_height_pixels as f32;
+        let spacing =
+            letter_spacing_pixels(title.letter_spacing_at(TimeCode::ZERO), layout.font_pixels);
         let line_widths = layout
             .lines
             .iter()
-            .map(|line| line_width(&scaled, line.as_str()))
+            .map(|line| title_line_width(&scaled, line, spacing))
             .collect::<Vec<_>>();
         let block_top = layout.text_bounds.top as f32;
         let pixel_count = usize::try_from(width)
@@ -74,53 +80,54 @@ impl TitleRasterizer {
             );
         }
 
+        let outline = (title.caption_preset.is_some() && !title.background_scrim)
+            .then(|| i32::try_from((layout.font_pixels / 32).clamp(2, 4)).unwrap_or(2));
+        let pieces = title.text_pieces(&layout.lines).unwrap_or_default();
+        let mut canvas = Canvas {
+            rgba: &mut rgba,
+            left: 0,
+            top: 0,
+            width: width as i32,
+            height: height as i32,
+        };
         let mut hidden_after = title.revealed_characters().unwrap_or(usize::MAX);
         'lines: for (line_index, line) in layout.lines.iter().enumerate() {
             let line_width = line_widths[line_index];
-            let mut cursor_x = match title.alignment {
+            let left = match title.alignment {
                 TitleAlignment::Left => layout.text_bounds.left as f32,
                 TitleAlignment::Center => (width as f32 - line_width) * 0.5,
                 TitleAlignment::Right => layout.text_bounds.right as f32 - line_width,
             };
             let baseline = block_top + line_index as f32 * line_height + scaled.ascent();
-            let mut previous = None;
-            for character in line.chars() {
-                if !character.is_whitespace() {
+            let placed = moving::place_line(&scaled, line, left, spacing);
+            let placements = moving::placements(
+                &pieces,
+                line_index,
+                &placed,
+                baseline,
+                &scaled,
+                title.alignment,
+            );
+            for (letter, placement) in placed.iter().zip(placements) {
+                if !letter.character.is_whitespace() {
                     let Some(left) = hidden_after.checked_sub(1) else {
                         break 'lines;
                     };
                     hidden_after = left;
                 }
-                let id = font.glyph_id(character);
-                if let Some(previous) = previous {
-                    cursor_x += scaled.kern(previous, id);
+                let glyph = (letter.id).with_scale_and_position(scale, point(letter.x, baseline));
+                if let Some(placement) = placement {
+                    moving::draw_moving(
+                        &mut canvas,
+                        &scaled,
+                        &glyph,
+                        placement,
+                        color.rgba,
+                        outline,
+                    );
+                } else if let Some(outlined) = font.outline_glyph(glyph) {
+                    draw_letter(&mut canvas, &outlined, color.rgba, outline);
                 }
-                let glyph = id.with_scale_and_position(scale, point(cursor_x, baseline));
-                if let Some(outlined) = font.outline_glyph(glyph) {
-                    if title.caption_preset.is_some() && !title.background_scrim {
-                        let radius =
-                            i32::try_from((layout.font_pixels / 32).clamp(2, 4)).unwrap_or(2);
-                        draw_glyph(
-                            &mut rgba,
-                            resolution,
-                            &outlined,
-                            CAPTION_OUTLINE_COLOR,
-                            &[
-                                (-radius, -radius),
-                                (0, -radius),
-                                (radius, -radius),
-                                (-radius, 0),
-                                (radius, 0),
-                                (-radius, radius),
-                                (0, radius),
-                                (radius, radius),
-                            ],
-                        );
-                    }
-                    draw_glyph(&mut rgba, resolution, &outlined, color.rgba, &[(0, 0)]);
-                }
-                cursor_x += scaled.h_advance(id);
-                previous = Some(id);
             }
         }
 
@@ -132,15 +139,61 @@ impl TitleRasterizer {
     }
 }
 
+/// The part of a frame that something is drawn on, in the frame's pixels.
+struct Canvas<'a> {
+    rgba: &'a mut [u8],
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+}
+
+impl Canvas<'_> {
+    fn pixel(&mut self, x: i32, y: i32) -> Option<&mut [u8]> {
+        let (x, y) = (x - self.left, y - self.top);
+        if !(0..self.width).contains(&x) || !(0..self.height).contains(&y) {
+            return None;
+        }
+        let place = i64::from(y) * i64::from(self.width) + i64::from(x);
+        let offset = usize::try_from(place * 4).ok()?;
+        self.rgba.get_mut(offset..offset + 4)
+    }
+}
+
+/// Draw a letter, over its dark edge when it has one.
+fn draw_letter(
+    canvas: &mut Canvas<'_>,
+    letter: &OutlinedGlyph,
+    color: [u8; 4],
+    outline: Option<i32>,
+) {
+    if let Some(radius) = outline {
+        draw_glyph(
+            canvas,
+            letter,
+            CAPTION_OUTLINE_COLOR,
+            &[
+                (-radius, -radius),
+                (0, -radius),
+                (radius, -radius),
+                (-radius, 0),
+                (radius, 0),
+                (-radius, radius),
+                (0, radius),
+                (radius, radius),
+            ],
+        );
+    }
+    draw_glyph(canvas, letter, color, &[(0, 0)]);
+}
+
 #[allow(
-    clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss
 )]
 fn draw_glyph(
-    rgba: &mut [u8],
-    resolution: (u32, u32),
+    canvas: &mut Canvas<'_>,
     glyph: &OutlinedGlyph,
     color: [u8; 4],
     offsets: &[(i32, i32)],
@@ -150,37 +203,12 @@ fn draw_glyph(
         glyph.draw(|x, y, coverage| {
             let pixel_x = bounds.min.x.floor() as i32 + x as i32 + offset_x;
             let pixel_y = bounds.min.y.floor() as i32 + y as i32 + offset_y;
-            if pixel_x >= 0
-                && pixel_y >= 0
-                && pixel_x < resolution.0 as i32
-                && pixel_y < resolution.1 as i32
-            {
-                let offset = (usize::try_from(pixel_y).unwrap()
-                    * usize::try_from(resolution.0).unwrap()
-                    + usize::try_from(pixel_x).unwrap())
-                    * 4;
+            if let Some(pixel) = canvas.pixel(pixel_x, pixel_y) {
                 let alpha = (coverage * f32::from(color[3])).round() as u8;
-                blend_pixel(
-                    &mut rgba[offset..offset + 4],
-                    [color[0], color[1], color[2], alpha],
-                );
+                blend_pixel(pixel, [color[0], color[1], color[2], alpha]);
             }
         });
     }
-}
-
-fn line_width(font: &PxScaleFont<&FontArc>, text: &str) -> f32 {
-    let mut width = 0.0;
-    let mut previous = None;
-    for character in text.chars() {
-        let id = font.glyph_id(character);
-        if let Some(previous) = previous {
-            width += font.kern(previous, id);
-        }
-        width += font.h_advance(id);
-        previous = Some(id);
-    }
-    width
 }
 
 #[allow(clippy::cast_possible_wrap)]

@@ -2259,6 +2259,18 @@ impl FrameRenderer {
         if self.title_cache.remove(&key).is_some() {
             self.title_order.retain(|entry| *entry != key);
         }
+        // An animated title has a raster for each frame. Keep the latest one,
+        // so that they never push decoded footage out.
+        let animated = |generated: &Generated| match generated {
+            Generated::Title(title) => title.lettering.is_some(),
+            Generated::Solid(_) => false,
+        };
+        if self.used_titles.is_none() && animated(&key.2) {
+            let replaced =
+                |entry: &TitleCacheKey| (entry.0, entry.1) == (key.0, key.1) && animated(&entry.2);
+            self.title_cache.retain(|entry, _| !replaced(entry));
+            self.title_order.retain(|entry| !replaced(entry));
+        }
         self.reserve_cache_bytes(incoming);
         if self.total_cache_bytes().saturating_add(incoming) > self.cache_budget {
             return false;
