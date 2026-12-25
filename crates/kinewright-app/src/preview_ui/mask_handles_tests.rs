@@ -60,7 +60,10 @@ impl Bench {
             engine,
             time: 0.0,
         };
-        bench.app.matte_overlay.report_clip_tool(TARGET, false);
+        bench
+            .app
+            .matte_overlay
+            .report_clip_tool(TARGET, ToolKind::Handles);
         bench.frame(Vec::new());
         bench
     }

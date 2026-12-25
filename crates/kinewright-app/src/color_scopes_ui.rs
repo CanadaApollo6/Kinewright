@@ -625,7 +625,7 @@ impl ColorScopesState {
                                         matte.target.clip,
                                         matte.target.effect,
                                     )
-                                    .map(|proof| (matte.target, proof.coverage))
+                                    .map(|coverage| (matte.target, coverage))
                                     .map_err(WorkerError::from)
                             })
                             .transpose()?;

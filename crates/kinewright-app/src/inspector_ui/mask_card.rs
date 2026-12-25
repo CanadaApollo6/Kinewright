@@ -34,8 +34,8 @@ fn window_control(name: &str) -> Option<&str> {
     window.parse::<usize>().ok().map(|_| control)
 }
 
-/// What a card calls one parameter: a window's controls have names of their
-/// own, everything else keeps the one it is stored under.
+/// What a card calls one parameter: a window's and a key's controls have names
+/// of their own, everything else keeps the one it is stored under.
 pub(super) fn label(name: &str) -> &str {
     match window_control(name) {
         Some("center_x_basis_points") => "Centre X",
@@ -47,7 +47,7 @@ pub(super) fn label(name: &str) -> &str {
         Some("shape_token") => "Shape",
         Some("invert") => "Invert window",
         _ if name == MASK_COMBINE_PARAMETER => "Combine",
-        _ => name,
+        _ => super::key_card::label(name),
     }
 }
 
@@ -238,7 +238,7 @@ impl Card<'_> {
     }
 
     /// A switch between two or more named values, with its keys.
-    fn switch(
+    pub(super) fn switch(
         &self,
         ui: &mut egui::Ui,
         name: &str,

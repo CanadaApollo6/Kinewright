@@ -17,8 +17,9 @@ use crate::{
         motion_static_operation,
     },
     matte_overlay_ui::{
-        AnalysisMatteProofSource, LayerTransform, MatteDrag, MatteFrame, MatteTarget, MatteViewKey,
-        MatteViewStatus, coverage_color_image, matte_hit_test, paint_matte_overlay,
+        AnalysisMatteProofSource, LayerTransform, MatteDrag, MatteFrame, MatteProofSource,
+        MatteTarget, MatteViewKey, MatteViewStatus, coverage_color_image, matte_hit_test,
+        paint_matte_overlay,
     },
     media_workflow::{
         paint_source_status, should_display_source_texture, source_access_is_allowed,
@@ -865,6 +866,7 @@ fn matte_overlay_context_for(
             revision,
             frame: position,
             target,
+            picking: false,
         },
         mask,
     })
@@ -1045,7 +1047,11 @@ impl KinewrightApp {
                     &context.matte,
                     &self.matte_overlay,
                 );
-                self.handle_matte_pointer(&frame.response, image_rect, &context);
+                if context.key.picking {
+                    self.pick_key_colour(&frame.response, image_rect, &context);
+                } else {
+                    self.handle_matte_pointer(&frame.response, image_rect, &context);
+                }
             }
             if self.matte_overlay.colour_target().is_some() {
                 self.matte_viewer_controls(ui, &context);
@@ -1271,14 +1277,16 @@ impl KinewrightApp {
     fn matte_overlay_context(&self) -> Option<MatteOverlayContext> {
         let target = self.matte_overlay.expanded()?;
         let session = self.focused();
-        matte_overlay_context_for(
+        let mut context = matte_overlay_context_for(
             session.view(),
             session.selected_clip,
             session.position,
             target,
             session.id,
             session.revision.0,
-        )
+        )?;
+        context.key.picking = self.matte_overlay.picking();
+        Some(context)
     }
 
     /// Turn one frame of viewer pointer interaction into coalesced edits.
@@ -1440,13 +1448,21 @@ impl KinewrightApp {
                     self.matte_overlay.select_window(index, count);
                 }
             }
+            let (pending, missing) = if context.key.picking {
+                ("Rendering clip…", "No picture")
+            } else {
+                ("Rendering matte…", "No matte")
+            };
             match self.matte_overlay.view_status(context.key) {
+                MatteViewStatus::Ready if self.matte_overlay.pick_refused() => {
+                    ui.colored_label(color::STATUS_DANGER, "Too grey to key");
+                }
                 MatteViewStatus::Off | MatteViewStatus::Ready => {}
                 MatteViewStatus::Pending => {
-                    ui.colored_label(color::STATUS_WARNING, "Rendering matte…");
+                    ui.colored_label(color::STATUS_WARNING, pending);
                 }
                 MatteViewStatus::Unavailable(error) => {
-                    ui.colored_label(color::STATUS_DANGER, format!("No matte: {error}"));
+                    ui.colored_label(color::STATUS_DANGER, format!("{missing}: {error}"));
                 }
             }
         });
@@ -1469,9 +1485,12 @@ impl KinewrightApp {
             return None;
         }
         let key = context.key;
-        let source = Arc::new(AnalysisMatteProofSource(Arc::clone(
-            &self.focused().analysis(),
-        )));
+        let analysis = Arc::clone(&self.focused().analysis());
+        let source: Arc<dyn MatteProofSource> = if key.picking {
+            Arc::new(pick::UnkeyedPicture(analysis))
+        } else {
+            Arc::new(AnalysisMatteProofSource(analysis))
+        };
         let document = Arc::clone(self.focused().view());
         self.matte_overlay
             .request_view_if_needed(blocked, source, document, key);
@@ -1479,7 +1498,12 @@ impl KinewrightApp {
             return Some(texture.clone());
         }
         let image = coverage_color_image(self.matte_overlay.coverage_for(key)?);
-        let texture = ctx.load_texture("matte-coverage", image, egui::TextureOptions::NEAREST);
+        let options = if key.picking {
+            egui::TextureOptions::LINEAR
+        } else {
+            egui::TextureOptions::NEAREST
+        };
+        let texture = ctx.load_texture("matte-coverage", image, options);
         self.matte_overlay.set_texture(key, texture.clone());
         Some(texture)
     }
@@ -3407,3 +3431,4 @@ pub(crate) fn stale_caption(painter: &egui::Painter, image_rect: egui::Rect) -> 
 
 #[cfg(test)]
 mod mask_handles_tests;
+mod pick;

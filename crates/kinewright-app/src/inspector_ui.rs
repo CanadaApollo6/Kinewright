@@ -32,6 +32,7 @@ use crate::{
     viewer_tool::ViewerTool,
 };
 
+pub(crate) mod key_card;
 pub(crate) mod mask_card;
 mod motion_graph;
 pub(crate) use motion_graph::graph_has_focus;
@@ -174,7 +175,7 @@ impl InspectorEdits {
         self.operations.push(operation);
     }
 
-    fn extend(&mut self, operations: impl IntoIterator<Item = Operation>) {
+    pub(crate) fn extend(&mut self, operations: impl IntoIterator<Item = Operation>) {
         let before = self.operations.len();
         self.operations.extend(operations);
         if self.operations.len() != before {
@@ -5462,7 +5463,7 @@ fn motion_effect_card(
                 let operations = mask_card::reset(clip.id, effect).unwrap_or_else(|| {
                     motion_reset_operations(clip.id, effect.id, descriptor, keep_fit)
                 });
-                for operation in operations {
+                for operation in operations.into_iter().filter(|op| !key_card::keeps(op)) {
                     pending.push(operation);
                 }
             }
@@ -5488,8 +5489,14 @@ fn motion_effect_card(
         if effect.name == "mask" && mask_card::show(ui, card, pending) {
             return;
         }
+        let key = effect.name == "chroma_key";
+        if key {
+            key_card::show(ui, card, pending);
+        }
         for parameter in descriptor.parameters {
-            if !should_render_effect_parameter(descriptor, parameter.name) {
+            if !should_render_effect_parameter(descriptor, parameter.name)
+                || key && !key_card::shows(effect, parameter.name, at)
+            {
                 if let Some(curve) = effect.keyframes.get(parameter.name) {
                     hidden_motion_channel(ui, clip.id, effect, parameter.name, curve, pending);
                 }
@@ -6436,6 +6443,8 @@ fn add_effect_operation(clip: &Clip, descriptor: &kinewright_core::EffectDescrip
         // A new mask starts with a window instead of the old single shape.
         let count = kinewright_core::MASK_WINDOW_COUNT_PARAMETER.to_owned();
         parameters = [(count, ParamValue::Integer(1))].into();
+    } else if descriptor.name == "chroma_key" {
+        parameters = key_card::new_parameters();
     }
     let effect = Effect {
         enabled: true,

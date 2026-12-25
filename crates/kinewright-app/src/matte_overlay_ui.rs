@@ -42,13 +42,14 @@ use kinewright_core::{
     Analysis, ClipId, Document, EffectId, IncidentObservation, IncidentSubject,
     MATTE_WINDOW_CENTER_MAX_BASIS_POINTS, MATTE_WINDOW_CENTER_MIN_BASIS_POINTS,
     MATTE_WINDOW_HALF_EXTENT_MAX_BASIS_POINTS, MATTE_WINDOW_HALF_EXTENT_MIN_BASIS_POINTS,
-    MATTE_WINDOW_ROTATION_LIMIT_CENTIDEGREES, MatteParams, MatteProof, MatteWindowParams,
-    MediaError, RgbaImage, TimeCode, TimelineRevision,
+    MATTE_WINDOW_ROTATION_LIMIT_CENTIDEGREES, MatteParams, MatteWindowParams, MediaError,
+    RgbaImage, TimeCode, TimelineRevision,
 };
 
 use crate::{
     error_ui::{WorkerError, worker_error_observation},
     theme::color,
+    viewer_tool::ToolKind,
 };
 
 /// Pointer distance, in screen pixels, at which a handle is grabbed (CC5 §6).
@@ -107,7 +108,7 @@ pub(crate) trait MatteProofSource: Send + Sync + 'static {
         at: TimeCode,
         clip: ClipId,
         effect: EffectId,
-    ) -> Result<MatteProof, MediaError>;
+    ) -> Result<RgbaImage, MediaError>;
 }
 
 /// The production source: the live analysis backend's matte proof.
@@ -120,8 +121,11 @@ impl MatteProofSource for AnalysisMatteProofSource {
         at: TimeCode,
         clip: ClipId,
         effect: EffectId,
-    ) -> Result<MatteProof, MediaError> {
-        self.0.matte_proof_for_document(document, at, clip, effect)
+    ) -> Result<RgbaImage, MediaError> {
+        let proof = self
+            .0
+            .matte_proof_for_document(document, at, clip, effect)?;
+        Ok(proof.coverage)
     }
 }
 
@@ -759,6 +763,8 @@ pub(crate) struct MatteViewKey {
     pub(crate) revision: u64,
     pub(crate) frame: TimeCode,
     pub(crate) target: MatteTarget,
+    /// The clip's own picture to pick a key's colour from, not a matte.
+    pub(crate) picking: bool,
 }
 
 /// What the matte view can show, as a typed state rather than a bare option.
@@ -781,7 +787,7 @@ pub(crate) enum MatteViewStatus {
 struct MatteViewResponse {
     generation: u64,
     key: MatteViewKey,
-    result: Result<MatteProof, WorkerError>,
+    result: Result<RgbaImage, WorkerError>,
 }
 
 /// Site 4's note (`IN2B` §7 rule 1): the matte drain's `WorkerError`
@@ -834,6 +840,10 @@ pub(crate) struct MatteOverlayState {
     /// Whether `expanded` was opened from a mask or a key rather than from a
     /// colour correction's matte section.
     clip_tool: bool,
+    /// Whether the view is the clip's own picture, to pick a colour from.
+    picking: bool,
+    /// Whether the last pick was too grey to key by.
+    pick_refused: bool,
     drag: Option<MatteDrag>,
     coverage: Option<(MatteViewKey, RgbaImage)>,
     texture: Option<(MatteViewKey, egui::TextureHandle)>,
@@ -873,6 +883,8 @@ impl Default for MatteOverlayState {
             selected_window: 0,
             matte_view: false,
             clip_tool: false,
+            picking: false,
+            pick_refused: false,
             drag: None,
             coverage: None,
             texture: None,
@@ -901,17 +913,36 @@ impl MatteOverlayState {
         self.reported = true;
         self.set_expanded(Some(target));
         if std::mem::take(&mut self.clip_tool) {
+            self.picking = false;
             self.set_matte_view(false);
         }
     }
 
-    /// Record that a mask or key card showed its viewer tool this frame, and
-    /// whether that tool is the matte.
-    pub(crate) fn report_clip_tool(&mut self, target: MatteTarget, matte: bool) {
+    /// Record that a mask or key card showed its viewer tool this frame.
+    pub(crate) fn report_clip_tool(&mut self, target: MatteTarget, kind: ToolKind) {
         self.reported = true;
         self.set_expanded(Some(target));
         self.clip_tool = true;
-        self.set_matte_view(matte);
+        let picking = kind == ToolKind::Pick;
+        if std::mem::replace(&mut self.picking, picking) != picking {
+            self.invalidate_view();
+        }
+        self.set_matte_view(matches!(kind, ToolKind::Matte | ToolKind::Pick));
+    }
+
+    /// Whether a click in the viewer takes a key's colour from the picture.
+    #[must_use]
+    pub(crate) const fn picking(&self) -> bool {
+        self.picking
+    }
+
+    pub(crate) const fn refuse_pick(&mut self) {
+        self.pick_refused = true;
+    }
+
+    #[must_use]
+    pub(crate) const fn pick_refused(&self) -> bool {
+        self.pick_refused
     }
 
     /// The colour correction whose matte section is open, which scopes and
@@ -929,6 +960,7 @@ impl MatteOverlayState {
         self.expanded = target;
         if target.is_none() {
             self.clip_tool = false;
+            self.picking = false;
             self.matte_view = false;
             self.drag = None;
         }
@@ -1105,6 +1137,7 @@ impl MatteOverlayState {
         self.pending = Some((generation, key));
         self.last_key = Some(key);
         self.error = None;
+        self.pick_refused = false;
         let request = MatteViewRequest {
             generation,
             key,
@@ -1196,8 +1229,8 @@ impl MatteOverlayState {
             self.pending = None;
             let key = response.key;
             match response.result {
-                Ok(proof) => {
-                    self.coverage = Some((key, proof.coverage));
+                Ok(coverage) => {
+                    self.coverage = Some((key, coverage));
                     self.error = None;
                 }
                 Err(error) => {
@@ -1228,6 +1261,7 @@ impl MatteOverlayState {
         self.texture = None;
         self.error = None;
         self.last_key = None;
+        self.pick_refused = false;
     }
 }
 
@@ -1248,7 +1282,7 @@ pub(crate) fn coverage_color_image(coverage: &RgbaImage) -> egui::ColorImage {
 mod tests {
     use super::*;
     use eframe::egui::{pos2, vec2};
-    use kinewright_core::{MatteProofError, MatteProofMetadata};
+    use kinewright_core::MatteProofError;
 
     /// The CC5 §9.1 raster: 64 × 36, aspect 16/9.
     const RASTER_WIDTH: f32 = 64.0;
@@ -1819,7 +1853,7 @@ mod tests {
             _at: TimeCode,
             _clip: ClipId,
             _effect: EffectId,
-        ) -> Result<MatteProof, MediaError> {
+        ) -> Result<RgbaImage, MediaError> {
             Err(MediaError::MatteProof(MatteProofError::NoMatte))
         }
     }
@@ -1831,34 +1865,13 @@ mod tests {
             &self,
             _document: Arc<Document>,
             _at: TimeCode,
-            clip: ClipId,
-            effect: EffectId,
-        ) -> Result<MatteProof, MediaError> {
-            Ok(MatteProof {
-                coverage: RgbaImage {
-                    width: 1,
-                    height: 1,
-                    pixels: vec![255, 255, 255, 255],
-                },
-                metadata: MatteProofMetadata {
-                    render: kinewright_core::MonitorProofMetadata {
-                        render_kind: kinewright_core::MonitorProofRenderKind::TestDouble,
-                        backend: "test".to_owned(),
-                        adapter: "test".to_owned(),
-                        software_fallback: true,
-                        gpu_claim: false,
-                        full_resolution: true,
-                    },
-                    clip,
-                    effect,
-                    node_kind: "color_wheels".to_owned(),
-                    coverage_encoding: kinewright_core::MATTE_COVERAGE_ENCODING.to_owned(),
-                    coverage_scale: kinewright_core::MATTE_COVERAGE_SCALE,
-                    raster_aspect_millionths: 1_777_778,
-                    matte_enabled: true,
-                    window_count: 1,
-                    qualifier_enabled: false,
-                },
+            _clip: ClipId,
+            _effect: EffectId,
+        ) -> Result<RgbaImage, MediaError> {
+            Ok(RgbaImage {
+                width: 1,
+                height: 1,
+                pixels: vec![255, 255, 255, 255],
             })
         }
     }
@@ -1869,6 +1882,7 @@ mod tests {
             revision: 3,
             frame: TimeCode(7),
             target: MatteTarget::new(ClipId(4), EffectId(5)),
+            picking: false,
         }
     }
 

@@ -1059,10 +1059,10 @@ fn measure_on_worker(
     mut request: ColorQcRequest,
 ) -> Result<Box<ColorQcMeasurement>, WorkerError> {
     if let (Some(target), Some(matte_source)) = (key.matte, matte_source) {
-        let proof = matte_source
+        let coverage = matte_source
             .matte_proof(Arc::clone(&document), key.frame, target.clip, target.effect)
             .map_err(WorkerError::from)?;
-        let statistics = matte_coverage_statistics(&proof.coverage)
+        let statistics = matte_coverage_statistics(&coverage)
             .map_err(|error| WorkerError::Media(error.into()))?;
         request.matte_region = Some(MatteRegionScope {
             description: MatteRegionDescription::new(
@@ -1070,7 +1070,7 @@ fn measure_on_worker(
                 target.effect,
                 statistics.covered_pixel_count,
             ),
-            coverage: proof.coverage,
+            coverage,
         });
     }
     let proof_key = key.proof_key();

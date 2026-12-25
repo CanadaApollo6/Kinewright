@@ -15,6 +15,8 @@ pub(crate) enum ToolKind {
     Handles,
     /// See what a mask or key lets through, white for all of it.
     Matte,
+    /// Click the picture to take a key's colour from it.
+    Pick,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,8 +96,7 @@ impl KinewrightApp {
             self.focused_mut().viewer_tool = choice;
         }
         if let Some(tool) = edits.viewer_tool_report() {
-            self.matte_overlay
-                .report_clip_tool(tool.target, tool.kind == ToolKind::Matte);
+            self.matte_overlay.report_clip_tool(tool.target, tool.kind);
         }
     }
 }
