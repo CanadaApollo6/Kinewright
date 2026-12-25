@@ -373,6 +373,7 @@ fn tracked_layers_are_listed() {
         confidence: 9_000,
         held: false,
         pose_carried: false,
+        recovered: false,
     };
     let mut document = stack(vec![
         media(1, 1, vec![]),
