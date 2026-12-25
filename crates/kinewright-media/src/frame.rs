@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use half::f16;
+use half::{f16, slice::HalfFloatSliceExt as _};
 use kinewright_core::{
     ColorMatrix, ColorRange, ColorSourceProfileAssumption, Effect, FrameTexture, MediaError,
 };
@@ -168,6 +168,41 @@ impl WorkingFrame {
         Ok(())
     }
 
+    /// MO4: this frame with `next` mixed in by `part` thousandths, in
+    /// scene-linear light. A see-through pixel counts for as much as it covers.
+    pub(crate) fn mixed(&self, next: &Self, part: u16) -> Result<Self, MediaError> {
+        if (self.width, self.height) != (next.width, next.height)
+            || self.pixels.len() != next.pixels.len()
+        {
+            return Err(MediaError::Backend(
+                "two frames of one source have different sizes".to_owned(),
+            ));
+        }
+        let amount = f32::from(part.min(1_000)) / 1_000.0;
+        let mut pixels = take_working_buffer(self.pixels.len());
+        let workers = crate::decode::conversion_worker_count(pixels.len() / 4);
+        let band = pixels.len().div_ceil(4 * workers).max(1) * 4;
+        let parts = (pixels.chunks_mut(band))
+            .zip(self.pixels.chunks(band))
+            .zip(next.pixels.chunks(band));
+        if workers <= 1 {
+            for ((mixed, from), to) in parts {
+                mix_pixels(mixed, from, to, amount);
+            }
+        } else {
+            std::thread::scope(|scope| {
+                for ((mixed, from), to) in parts {
+                    scope.spawn(move || mix_pixels(mixed, from, to, amount));
+                }
+            });
+        }
+        Ok(Self {
+            width: self.width,
+            height: self.height,
+            pixels: Arc::new(pixels),
+        })
+    }
+
     pub(crate) fn upload_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(self.pixels.len().saturating_mul(2));
         for value in self.pixels.iter() {
@@ -178,6 +213,36 @@ impl WorkingFrame {
 
     pub(crate) fn byte_len(&self) -> usize {
         self.pixels.len().saturating_mul(2)
+    }
+}
+
+/// Mix one band of straight-alpha pixels, a block at a time.
+fn mix_pixels(mixed: &mut [f16], from: &[f16], to: &[f16], amount: f32) {
+    const BLOCK: usize = 1_024;
+    let (mut a, mut b) = ([0.0_f32; BLOCK], [0.0_f32; BLOCK]);
+    let blocks = (mixed.chunks_mut(BLOCK))
+        .zip(from.chunks(BLOCK))
+        .zip(to.chunks(BLOCK));
+    for ((mixed, from), to) in blocks {
+        let (a, b) = (&mut a[..from.len()], &mut b[..to.len()]);
+        from.convert_to_f32_slice(a);
+        to.convert_to_f32_slice(b);
+        let pixels = (a.as_chunks_mut::<4>().0.iter_mut()).zip(b.as_chunks::<4>().0);
+        for (a, b) in pixels {
+            let alpha = a[3] + (b[3] - a[3]) * amount;
+            // How much of the result's cover comes from the second frame. For
+            // two solid pixels this is `amount` itself.
+            let share = if a[3].to_bits() == b[3].to_bits() || alpha <= 0.0 {
+                amount
+            } else {
+                b[3] * amount / alpha
+            };
+            for (a, b) in a.iter_mut().zip(b).take(3) {
+                *a += (b - *a) * share;
+            }
+            a[3] = alpha;
+        }
+        mixed.convert_from_f32_slice(a);
     }
 }
 

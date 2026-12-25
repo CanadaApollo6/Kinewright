@@ -124,6 +124,7 @@ fn solid_clip(id: u64, duration: i64, color: SolidColor) -> Clip {
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        time_remap: None,
     }
 }
 
@@ -147,6 +148,7 @@ fn title_clip(id: u64, start: i64, duration: i64, title: Title) -> Clip {
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        time_remap: None,
     }
 }
 
@@ -814,6 +816,7 @@ fn s5_c6_unresolved_expectations_block_and_pinned_card_verifies_pixels() {
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        time_remap: None,
     };
 
     let doc_a = document_with(
@@ -970,6 +973,7 @@ fn s5_c6_fix1_bright_busy_backgrounds_grade_ten_bit_and_scaled_raster() {
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        time_remap: None,
     };
     let social = title_clip(2, 1, 5, CaptionPreset::Social.title("Bright white scene"));
     let minimal = title_clip(3, 6, 5, CaptionPreset::Minimal.title("Busy striped shirt"));
@@ -1005,6 +1009,7 @@ fn s5_c6_fix1_bright_busy_backgrounds_grade_ten_bit_and_scaled_raster() {
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        time_remap: None,
     };
     // Keep grade on upper track covering frames 0..12.
     grade_clip.enabled = true;
@@ -1286,6 +1291,7 @@ fn s5_c6_fix1_translucent_partial_opacity_and_tiny_unmeasurable_overlays() {
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        time_remap: None,
     };
     let doc_wm = document_with(
         vec![
@@ -2632,6 +2638,7 @@ fn s5_c6_fix2_delivery_bitrate_moving_grain_calibration() {
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        time_remap: None,
     };
 
     let make_lower_third = |start: i64, dur: i64| {
@@ -2710,6 +2717,7 @@ fn s5_c6_fix2_delivery_bitrate_moving_grain_calibration() {
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        time_remap: None,
     };
     let yt_doc = document_with_raster(
         (1920, 1080),
@@ -3049,6 +3057,7 @@ fn s5_c6_fix2_delivery_bitrate_moving_grain_calibration() {
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        time_remap: None,
     };
     let vs_doc = document_with_raster(
         (1080, 1920),

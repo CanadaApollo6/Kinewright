@@ -1790,7 +1790,7 @@ fn direct_yuv420_range(
     }
 }
 
-fn conversion_worker_count(pixel_count: usize) -> usize {
+pub(crate) fn conversion_worker_count(pixel_count: usize) -> usize {
     if pixel_count < 262_144 {
         return 1;
     }
@@ -3067,6 +3067,31 @@ impl VideoDecoder {
             }
         }
         result
+    }
+
+    /// MO4: decode `t` into `cache` for a clip playing backwards, and keep the
+    /// decoded frames of [start, t) for `convert_retained`. One seek and one
+    /// run through the frames then serve the whole window, where a seek for
+    /// each frame would decode everything since the last key frame every time.
+    pub(crate) fn decode_backward<T: DecoderFrame>(
+        &mut self,
+        (start, t): (TimeCode, TimeCode),
+        cache: &mut FrameCache<T>,
+    ) -> Result<(), MediaError> {
+        self.retained.clear();
+        (self.retaining, self.retain) = (Some((start.0, t.0)), (start.0..t.0).collect());
+        let result = self.decode_window(t, t, cache);
+        self.retaining = None;
+        self.retain.clear();
+        if result.is_err() {
+            self.retained.clear();
+        }
+        result
+    }
+
+    /// Whether `convert_retained` has the frame at `at`.
+    pub(crate) fn keeps(&self, at: TimeCode) -> bool {
+        self.retained.times().contains(&at.0)
     }
 
     /// Amendment R54 [S2c]: the first window time the last refill kept

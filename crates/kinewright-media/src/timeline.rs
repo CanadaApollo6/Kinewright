@@ -2,9 +2,9 @@ use std::ops::Range;
 
 use kinewright_core::{
     AssetId, BlendMode, COMPOSITE_DEPTH_MAX, Clip, ClipContent, ClipId, CompositeId, Document,
-    Effect, FrameRounding, MediaError, Rational, SolidColor, TimeCode, Timeline, Title, Track,
-    TrackId, TrackKind, TransitionAxis, TransitionShading, map_frames_with_rounding,
-    map_source_range_to_project, transition_descriptor,
+    Effect, FrameRounding, MediaError, Rational, SolidColor, SourceMoment, TimeCode, Timeline,
+    Title, Track, TrackId, TrackKind, TransitionAxis, TransitionShading, clip_time_map,
+    map_frames_with_rounding, map_source_range_to_project, transition_descriptor,
 };
 
 use crate::timeline_matte::shaped_layers;
@@ -17,6 +17,9 @@ pub struct TimelineSource {
     pub clip: ClipId,
     pub asset: AssetId,
     pub source_at: TimeCode,
+    /// MO4: how much of the source frame after `source_at` to mix in, in
+    /// thousandths. Zero unless the clip blends frames.
+    pub next: u16,
     pub source_end: TimeCode,
     pub timeline_end: TimeCode,
 }
@@ -338,6 +341,7 @@ fn clip_layer(
                     clip: clip.id,
                     asset: clip.asset,
                     source_at: freeze.source_frame,
+                    next: 0,
                     source_end,
                     timeline_end,
                 },
@@ -472,7 +476,7 @@ fn clip_sound(
         }
         _ => None,
     };
-    Ok(sound.filter(|_| clip.speed_percent == 100))
+    Ok(sound.filter(|_| clip.plays_in_real_time()))
 }
 
 pub(crate) fn sound_segments(
@@ -605,12 +609,13 @@ fn media_source_for_clip(
             clip.id, clip.asset
         ))
     })?;
-    let (source_at, timeline_end) = clip_source_at(timeline, clip, asset.fps, project_at)?;
+    let (moment, timeline_end) = clip_source_at(timeline, clip, asset.fps, project_at)?;
     Ok(TimelineSource {
         track,
         clip: clip.id,
         asset: clip.asset,
-        source_at,
+        source_at: moment.frame,
+        next: moment.next,
         source_end: clip.source_range.end,
         timeline_end,
     })
@@ -632,23 +637,21 @@ fn shot_at_clip<'a>(
                 clip.id
             ))
         })?;
-    let (at, _) = clip_source_at(timeline, clip, shot.fps, project_at)?;
-    Ok((shot, at))
+    let (moment, _) = clip_source_at(timeline, clip, shot.fps, project_at)?;
+    Ok((shot, moment.frame))
 }
 
-/// The source frame a clip shows at `project_at`, and where the clip ends.
+/// What a clip shows of its source at `project_at`, and where the clip ends.
 /// `source_fps` is the rate its source runs at before the clip's speed.
 fn clip_source_at(
     timeline: Timeline<'_>,
     clip: &Clip,
     source_fps: Rational,
     project_at: TimeCode,
-) -> Result<(TimeCode, TimeCode), MediaError> {
-    let effective_fps = kinewright_core::clip_effective_fps(source_fps, clip)
+) -> Result<(SourceMoment, TimeCode), MediaError> {
+    let duration = timeline
+        .clip_duration(clip)
         .map_err(|error| MediaError::Backend(error.to_string()))?;
-    let duration =
-        map_source_range_to_project(clip.source_range.clone(), effective_fps, timeline.fps)
-            .map_err(|error| MediaError::Backend(error.to_string()))?;
     let timeline_end = clip
         .timeline_start
         .checked_add(duration)
@@ -656,22 +659,10 @@ fn clip_source_at(
     let project_offset = project_at
         .checked_sub(clip.timeline_start)
         .ok_or_else(|| MediaError::Backend("timeline position underflowed".to_owned()))?;
-    let source_offset = map_frames_with_rounding(
-        project_offset,
-        timeline.fps,
-        effective_fps,
-        FrameRounding::Floor,
-    )
-    .map_err(|error| MediaError::Backend(error.to_string()))?;
-    let source_at = clip
-        .source_range
-        .start
-        .checked_add(source_offset)
-        .ok_or_else(|| MediaError::Backend("source position overflowed".to_owned()))?;
-    Ok((
-        TimeCode(source_at.0.min(clip.source_range.end.0.saturating_sub(1))),
-        timeline_end,
-    ))
+    let moment = clip_time_map(source_fps, clip)
+        .and_then(|map| map.moment(&clip.source_range, project_offset, timeline.fps))
+        .map_err(|error| MediaError::Backend(error.to_string()))?;
+    Ok((moment, timeline_end))
 }
 
 // GPU shading is f32; projecting integer frame offsets is the intended final conversion.
@@ -821,6 +812,7 @@ mod tests {
                         audio_gain_curve: None,
                         blend_mode: BlendMode::Normal,
                         track_matte: None,
+                        time_remap: None,
                     },
                     Clip {
                         enabled: true,
@@ -841,6 +833,7 @@ mod tests {
                         audio_gain_curve: None,
                         blend_mode: BlendMode::Normal,
                         track_matte: None,
+                        time_remap: None,
                     },
                 ],
             }],
@@ -995,6 +988,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: BlendMode::Normal,
                 track_matte: None,
+                time_remap: None,
             }],
         });
 
@@ -1093,6 +1087,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: BlendMode::Normal,
                 track_matte: None,
+                time_remap: None,
             }],
         });
         document.validate().unwrap();
@@ -1216,6 +1211,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: BlendMode::Normal,
                 track_matte: None,
+                time_remap: None,
             }],
         }];
         document.duration = TimeCode(10);
@@ -1269,6 +1265,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: BlendMode::Normal,
                 track_matte: None,
+                time_remap: None,
             }],
         }];
         document.duration = TimeCode(10);
@@ -1337,6 +1334,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: BlendMode::Normal,
                     track_matte: None,
+                    time_remap: None,
                 }],
             },
             Track {
@@ -1363,6 +1361,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: BlendMode::Normal,
                     track_matte: None,
+                    time_remap: None,
                 }],
             },
         ]);

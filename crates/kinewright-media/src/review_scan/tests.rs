@@ -592,6 +592,7 @@ fn clip(id: u64, asset: AssetId, source: Range<u64>, at: u64) -> Clip {
         audio_gain_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        time_remap: None,
     }
 }
 

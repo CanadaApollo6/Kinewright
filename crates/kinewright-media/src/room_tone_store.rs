@@ -77,8 +77,7 @@ pub const ROOM_TONE_ASSET_FRAMES_PER_SECOND: u32 = 30;
 /// Sample frames in one 30 fps asset frame at 48 kHz: `48_000 / 30`.
 ///
 /// **This is the number AU5 §5.3's arithmetic rests on.** A fill is written at
-/// `speed_percent = 100`, so `clip_effective_fps(asset.fps, fill) ==
-/// asset.fps` and a tile of source frames `0..k` occupies exactly
+/// `speed_percent = 100`, so it runs at `asset.fps` and a tile of source frames `0..k` occupies exactly
 /// `k * ROOM_TONE_SAMPLE_FRAMES_PER_ASSET_FRAME` sample frames of the store
 /// file. [`RoomToneStore::write_capture`] therefore writes a **whole number of
 /// asset frames**: a capture ending mid-frame would make `probe_path`'s

@@ -28,7 +28,7 @@ use crate::{
     derived_cache::CacheStats,
     frame::WorkingFrame,
     lut_store::LutLibrary,
-    timeline::TransitionRenderParams,
+    timeline::{TimelineSource, TransitionRenderParams},
     visual_layers_at,
 };
 
@@ -693,15 +693,16 @@ pub(crate) fn reader_demand_with_inputs(
                 }
                 demand.sources.insert(key.clone(), (spec, Vec::new()));
             }
-            let time = video.source.source_at.0;
-            if frame == at.0 {
-                let floor = in_points
-                    .get(&video.source.clip)
-                    .map_or(time, |start| start.0);
-                demand.in_points.insert(key.clone(), floor);
-                demand.required.push((key, time));
-            } else if !ahead.contains(&(key.clone(), time)) {
-                ahead.push((key, time));
+            for time in source_times(&video.source) {
+                if frame == at.0 {
+                    let floor = in_points
+                        .get(&video.source.clip)
+                        .map_or(time, |start| start.0);
+                    demand.in_points.insert(key.clone(), floor);
+                    demand.required.push((key.clone(), time));
+                } else if !ahead.contains(&(key.clone(), time)) {
+                    ahead.push((key.clone(), time));
+                }
             }
         }
     }
@@ -721,14 +722,52 @@ pub(crate) fn reader_demand_with_inputs(
             .iter()
             .filter(|(k, t)| k == key && !required.contains(t));
         lookahead.extend(own.map(|(_, t)| *t).take(room));
+        whole_backward_runs(&required, window, lookahead);
     }
     demand.generated = generated;
     Ok(demand)
 }
 
+/// MO4: the most decoded frames one run keeps for a clip playing backwards
+/// in an export. They are kept as the decoder made them, about a fifth of a
+/// working frame each.
+const BACKWARD_WINDOW_FRAMES: usize = 64;
+
+/// The source frames a layer needs: the one it shows, and the one after it
+/// when the clip mixes the two.
+fn source_times(source: &TimelineSource) -> impl Iterator<Item = i64> + use<> {
+    let next = (source.next > 0).then(|| source.source_at.0.saturating_add(1));
+    std::iter::once(source.source_at.0).chain(next)
+}
+
+/// MO4: the most frames a reader decodes in one run when a clip plays backwards.
+const BACKWARD_RUN: usize = 8;
+
+/// Playing backwards, a lookahead that grows by one frame at a time costs a
+/// seek and a run from the last key frame for each. Asking for whole runs
+/// costs that once for each run. Playing forwards changes nothing.
+fn whole_backward_runs(required: &[i64], window: usize, lookahead: &mut Vec<i64>) {
+    let (Some(shown), Some(last)) = (required.iter().min(), lookahead.last()) else {
+        return;
+    };
+    let backward = last < shown && lookahead.windows(2).all(|pair| pair[1] < pair[0]);
+    if !backward {
+        return;
+    }
+    // At least one whole run fits below the one being shown. The window stays
+    // the same from frame to frame, so the runs line up.
+    let run = i64::try_from((window / 2).clamp(1, BACKWARD_RUN)).unwrap_or(1);
+    let first_whole = (last + run - 1).div_euclid(run) * run;
+    if first_whole < *shown {
+        lookahead.retain(|time| *time >= first_whole);
+    }
+}
+
 struct VideoSource {
     decoder: VideoDecoder,
     cache: FrameCache<WorkingFrame>,
+    /// MO4: the source frame asked for last, to notice a clip playing backwards.
+    last_at: Option<TimeCode>,
     /// Counts this open decoder in its engine's gauge while it lives.
     _counted: Option<DecoderHold>,
 }
@@ -1705,7 +1744,8 @@ impl FrameRenderer {
                     slot_key.source == key
                         && !used.contains(&slot_key.slot)
                         && (source.cache.contains(layer.source.source_at)
-                            || source.decoder.is_continuation(layer.source.source_at))
+                            || source.decoder.is_continuation(layer.source.source_at)
+                            || source.decoder.keeps(layer.source.source_at))
                 })
                 .map(|(slot_key, _)| slot_key.slot)
                 .min();
@@ -1812,13 +1852,13 @@ impl FrameRenderer {
                     self.inputs.as_deref(),
                     self.legacy_media.as_ref(),
                 );
-                let frame = match video {
+                let mut frame_at = |at: TimeCode| match video {
                     Video::Decode(strategy) => self.decode_video_frame(
                         asset.id,
                         &asset.path,
                         asset.fps,
                         asset.resolution,
-                        layer.source.source_at,
+                        at,
                         layer.source.source_end,
                         scale,
                         strategy,
@@ -1826,20 +1866,24 @@ impl FrameRenderer {
                         &asset.color_description,
                         slot,
                         active_streams,
-                    )?,
-                    Video::Supplied(frames) => {
-                        let at = layer.source.source_at;
-                        frames
-                            .get(&(key.clone(), at.0))
-                            .cloned()
-                            .unwrap_or_else(|| Err(no_frame(asset.id, at)))?
-                    }
+                    ),
+                    Video::Supplied(frames) => (frames.get(&(key.clone(), at.0)))
+                        .cloned()
+                        .unwrap_or_else(|| Err(no_frame(asset.id, at))),
                 };
+                let mut frame = frame_at(layer.source.source_at)?;
+                let mut identity = Some((
+                    ResidentContent::Video(Arc::new(key.clone())),
+                    layer.source.source_at,
+                ));
+                if layer.source.next > 0 {
+                    let after = frame_at(TimeCode(layer.source.source_at.0.saturating_add(1)))?;
+                    frame = frame.mixed(&after, layer.source.next)?;
+                    // No one source frame has these pixels.
+                    identity = None;
+                }
                 Ok(DecodedLayer {
-                    identity: Some((
-                        ResidentContent::Video(Arc::new(key)),
-                        layer.source.source_at,
-                    )),
+                    identity,
                     clip: layer.source.clip,
                     frame,
                     effects: layer.effects,
@@ -2097,6 +2141,7 @@ impl FrameRenderer {
                     VideoSource {
                         decoder,
                         cache,
+                        last_at: None,
                         _counted: self.decoders.as_ref().map(DecoderGauge::hold),
                     },
                 );
@@ -2112,7 +2157,14 @@ impl FrameRenderer {
             .video_sources
             .get(&slot_key)
             .is_some_and(|source| source.cache.contains(source_at));
-        if cache_miss {
+        let sequential = matches!(strategy, DecodeStrategy::Sequential) && self.preview.is_none();
+        let served = cache_miss
+            && sequential
+            && self.decode_backward_frame(&slot_key, source_at, active_streams)?;
+        if let Some(source) = self.video_sources.get_mut(&slot_key) {
+            source.last_at = Some(source_at);
+        }
+        if cache_miss && !served {
             let frame_bytes = source_resolution
                 .map(|resolution| bounded_resolution(resolution, key.max_width))
                 .map_or(0, working_bytes);
@@ -2169,6 +2221,36 @@ impl FrameRenderer {
         Ok(frame)
     }
 
+    /// MO4: serve a frame of a clip playing backwards outside the preview.
+    /// Returns whether it did; a clip playing forwards is left alone.
+    fn decode_backward_frame(
+        &mut self,
+        slot_key: &DecoderSlotKey,
+        at: TimeCode,
+        active_streams: usize,
+    ) -> Result<bool, MediaError> {
+        let budget = self.cache_budget / 2 / active_streams.max(1);
+        let Some(source) = self.video_sources.get_mut(slot_key) else {
+            return Ok(false);
+        };
+        if let Some(frame) = source.decoder.convert_retained(at.0) {
+            source.cache.insert(at, frame?);
+            return Ok(true);
+        }
+        if source.last_at.is_none_or(|last| last <= at) || source.decoder.is_continuation(at) {
+            source.decoder.drop_retained();
+            return Ok(false);
+        }
+        let window =
+            (budget / source.decoder.decoded_frame_bytes().max(1)).clamp(1, BACKWARD_WINDOW_FRAMES);
+        let window = i64::try_from(window).unwrap_or(1);
+        let start = TimeCode(at.0.saturating_sub(window).max(0));
+        source
+            .decoder
+            .decode_backward((start, at), &mut source.cache)?;
+        Ok(true)
+    }
+
     /// PF1 K-6: the preview's demand for this frame (its active sources with
     /// their demand points, and its generated raster bytes), handed to the
     /// source caches as pins; outside the preview every cache pins nothing.
@@ -2195,7 +2277,7 @@ impl FrameRenderer {
                             self.legacy_media.as_ref(),
                         );
                         let points = demand.sources.entry(key).or_default();
-                        points.push(layer.source.source_at);
+                        points.extend(source_times(&layer.source).map(TimeCode));
                     }
                     TimelineVisualLayer::Title(_) | TimelineVisualLayer::Solid(_) => {
                         demand.generated += working_bytes(resolution);
@@ -2992,6 +3074,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    time_remap: None,
                 }],
             }],
             ..Document::default()
@@ -3881,6 +3964,7 @@ mod tests {
             enabled_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            time_remap: None,
         };
         let document = Document {
             resolution: (64, 36),

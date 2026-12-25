@@ -206,6 +206,7 @@ impl Cc7Scene {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                time_remap: None,
             });
             assets.push(asset);
             timeline_start += frames;
