@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use eframe::egui;
-use kinewright_agent::graphic_copy::{self, Field, Hold, HoldError, Plan, TextOverlap};
+use kinewright_agent::graphic_copy::{self, Field, Hold, HoldError, Part, Plan, TextOverlap};
 use kinewright_core::{
-    BuiltInGraphic, COMPOSITE_NAME_MAX_BYTES, ClipContent, ClipId, Command, CompositeId,
-    CompositeShot, Document, Event, IncidentSubject, MAIN_TIMELINE, Operation, TemplateFields,
-    TimeCode, TimelineRevision,
+    BuiltInGraphic, COMPOSITE_NAME_MAX_BYTES, ClipContent, Command, CompositeId, CompositeShot,
+    Document, Event, IncidentSubject, MAIN_TIMELINE, Operation, TemplateFields, TimeCode,
+    TimelineRevision,
 };
 
 use kinewright_project::operation_actor::Notification;
@@ -89,7 +89,7 @@ enum Action {
 
 impl KinewrightApp {
     pub(crate) fn template_buttons(&mut self, ui: &mut egui::Ui, shot: &CompositeShot) {
-        if !has_title(shot) {
+        if !has_title_or_shape(shot) {
             if shot.template_fields != TemplateFields::All {
                 self.template_fields_button(ui, shot);
             }
@@ -664,8 +664,8 @@ impl GraphicCopyDialog {
         let mut text_changed = false;
         for field in &mut *fields {
             ui.add_space(space::TWO);
-            let (Field::Text { clip, .. } | Field::Color { clip, .. }) = field;
-            let label = field_label(&self.template, *clip);
+            let part = field.part();
+            let label = field_label(&self.template, part);
             let label = ui.add(egui::Label::new(label).truncate());
             changed |= match field {
                 Field::Text { clip, value } => {
@@ -685,7 +685,9 @@ impl GraphicCopyDialog {
                     text_changed |= text.changed();
                     text.changed()
                 }
-                Field::Color { clip, value } => color_field(ui, *clip, value, label.id),
+                Field::Color { value, .. } | Field::Outline { value, .. } => {
+                    color_field(ui, part_key(part), value, label.id)
+                }
             };
         }
         if text_changed {
@@ -816,7 +818,7 @@ fn frame_count(frames: TimeCode) -> String {
 
 fn color_field(
     ui: &mut egui::Ui,
-    clip: ClipId,
+    key: u64,
     value: &mut kinewright_core::SolidColor,
     label: egui::Id,
 ) -> bool {
@@ -835,7 +837,7 @@ fn color_field(
                 .add(egui::DragValue::new(channel).range(0..=255).prefix(prefix))
                 .labelled_by(label)
                 .on_hover_text(format!("{name}, 0–255"));
-            record_keyed_rect(kind, clip.0, field.rect);
+            record_keyed_rect(kind, key, field.rect);
             changed |= field.changed();
         }
         [value.r, value.g, value.b] = rgb;
@@ -844,11 +846,20 @@ fn color_field(
     .inner
 }
 
-fn has_title(shot: &CompositeShot) -> bool {
+/// Tells the two colours of one shape apart.
+pub(crate) const fn part_key(part: Part) -> u64 {
+    if part.outline {
+        !part.clip.0
+    } else {
+        part.clip.0
+    }
+}
+
+fn has_title_or_shape(shot: &CompositeShot) -> bool {
     shot.tracks
         .iter()
         .flat_map(|track| &track.clips)
-        .any(|clip| matches!(clip.content, ClipContent::Title(_)))
+        .any(|clip| matches!(clip.content, ClipContent::Title(_) | ClipContent::Shape(_)))
 }
 
 /// Whether `reply` turns down a batch this window sent, and no later reply will
@@ -874,16 +885,19 @@ pub(crate) fn reply_lost(session: &ProjectSession) -> bool {
 }
 
 /// The name the shot's author gave a layer, or a description of the layer.
-fn field_label(template: &CompositeShot, clip: ClipId) -> String {
+fn field_label(template: &CompositeShot, part: Part) -> String {
     if let TemplateFields::Selected(selected) = &template.template_fields
-        && let Some(field) = selected.iter().find(|field| field.clip == clip)
+        && let Some(field) = selected
+            .iter()
+            .find(|field| (field.clip, field.outline) == (part.clip, part.outline))
     {
         return field.name.clone();
     }
-    layer_label(template, clip)
+    layer_label(template, part)
 }
 
-pub(crate) fn layer_label(template: &CompositeShot, clip: ClipId) -> String {
+pub(crate) fn layer_label(template: &CompositeShot, part: Part) -> String {
+    let clip = part.clip;
     template
         .tracks
         .iter()
@@ -895,6 +909,10 @@ pub(crate) fn layer_label(template: &CompositeShot, clip: ClipId) -> String {
                 ClipContent::Title(title) => {
                     let words: Vec<_> = title.text.split_whitespace().collect();
                     format!("title “{}”", words.join(" "))
+                }
+                ClipContent::Shape(kind) => {
+                    let outline = if part.outline { " outline" } else { "" };
+                    format!("{}{outline}", kind.label().to_lowercase())
                 }
                 _ => "solid colour".to_owned(),
             };

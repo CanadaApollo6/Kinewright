@@ -1472,6 +1472,7 @@ impl KinewrightApp {
                     self.freeze_frame_at_playhead();
                 }
                 self.generated_layer_menu(ui);
+                self.shape_menu(ui);
                 let ripple = ui
                     .add(
                         egui::Button::new("Ripple")
@@ -2379,7 +2380,12 @@ impl KinewrightApp {
                                         .map(|transition| transition.duration),
                                     pixels_per_frame,
                                 ),
-                                (ClipContent::Adjustment | ClipContent::Solid(_), _) => {
+                                (
+                                    ClipContent::Adjustment
+                                    | ClipContent::Solid(_)
+                                    | ClipContent::Shape(_),
+                                    _,
+                                ) => {
                                     paint_generated_clip(
                                         &painter,
                                         &clip.content,
@@ -3146,7 +3152,7 @@ fn add_track_items(ui: &mut egui::Ui, document: &Document) -> Option<Vec<Operati
     chosen
 }
 
-const fn empty_track(id: TrackId, kind: TrackKind) -> kinewright_core::Track {
+pub(crate) const fn empty_track(id: TrackId, kind: TrackKind) -> kinewright_core::Track {
     kinewright_core::Track {
         id,
         kind,
@@ -3602,7 +3608,7 @@ fn paint_title_clip(
     paint_clip_chrome(painter, rect, hovered, selected, dragging);
 }
 
-/// MO2 R26: an adjustment (labelled wash) or a solid (its own colour).
+/// MO2 R26: an adjustment or a shape (labelled wash) or a solid (its own colour).
 fn paint_generated_clip(
     painter: &egui::Painter,
     content: &ClipContent,
@@ -3613,8 +3619,14 @@ fn paint_generated_clip(
 ) {
     let (fill, label) = match content {
         ClipContent::Solid(color) => (egui::Color32::from_rgb(color.r, color.g, color.b), "Solid"),
-        _ if dragging || hovered => (color::SURFACE_ACTIVE, "Adjustment"),
-        _ => (color::SURFACE_RAISED, "Adjustment"),
+        _ => {
+            let label = match content {
+                ClipContent::Shape(kind) => kind.label(),
+                _ => "Adjustment",
+            };
+            let raised = [color::SURFACE_RAISED, color::SURFACE_ACTIVE];
+            (raised[usize::from(dragging || hovered)], label)
+        }
     };
     painter.rect_filled(rect, radius::SM, fill);
     let text_color = if fill.intensity() > 0.5 {

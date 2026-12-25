@@ -191,6 +191,7 @@ pub(crate) struct ProjectSession {
     /// Which composite shot is open. `document` above stays at the main
     /// timeline whatever this says; [`Self::view`] is what is on screen.
     pub(crate) shots: crate::shots::OpenShots,
+    pub(crate) shapes: crate::shapes_ui::Shapes,
     pub(crate) saved_document: Option<Arc<Document>>,
     /// Memoized [`ProjectSession::is_dirty`] verdict for the last compared
     /// `(current, saved)` pair. `is_dirty` takes `&self` and runs on hot UI
@@ -506,6 +507,7 @@ impl ProjectSession {
             lut_availability: statuses.into_iter().collect(),
             lut_library: Arc::new(library),
             shots: crate::shots::OpenShots::default(),
+            shapes: crate::shapes_ui::Shapes::default(),
             saved_document: None,
             dirty_cache: RefCell::new(None),
             recovery,

@@ -1,6 +1,6 @@
 use kinewright_core::{
-    Clip, Effect, EffectId, Marker, MarkerId, ParamValue, Rational, SolidColor, TemplateField,
-    Title, TitleAlignment, Track, TrackId, TrackKind,
+    Clip, ClipId, Effect, EffectId, Marker, MarkerId, ParamValue, Rational, SolidColor,
+    TemplateField, Title, TitleAlignment, Track, TrackId, TrackKind,
 };
 
 use super::*;
@@ -135,6 +135,7 @@ fn card() -> Document {
         fields.push(TemplateField {
             clip: ClipId(id),
             name: name.to_owned(),
+            outline: false,
         });
         let words = ClipContent::Title(Title {
             text: text.to_owned(),
@@ -1196,6 +1197,7 @@ fn a_pasted_name_and_colour_check_the_length_again() {
     let named = |clip, name: &str| TemplateField {
         clip,
         name: name.to_owned(),
+        outline: false,
     };
     shot.template_fields =
         TemplateFields::Selected(vec![named(PERSON, "Guest"), named(BAR, "Bar")]);
@@ -1428,10 +1430,14 @@ fn a_warning_that_comes_and_goes_does_not_scroll_the_fields() {
 fn layers_are_named_by_track_clip_and_words() {
     let document = project();
     let template = document.composite(TEMPLATE).unwrap();
-    let person = layer_label(template, PERSON);
+    let own = |clip| Part {
+        clip,
+        outline: false,
+    };
+    let person = layer_label(template, own(PERSON));
     assert!(person.contains("layer 11"), "{person}");
     assert!(person.contains("“Jane Doe”"), "{person}");
-    let bar = layer_label(template, BAR);
+    let bar = layer_label(template, own(BAR));
     assert!(bar.contains("layer 10 · solid colour"), "{bar}");
 }
 

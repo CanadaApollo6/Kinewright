@@ -1,0 +1,338 @@
+//! A shape clip's own controls: what it is, its size, colours and outline.
+
+use eframe::egui;
+use kinewright_core::{
+    Clip, Effect, LineEnd, Operation, POLYGON_SIDES, SHAPE_CORNER_RADIUS, SHAPE_DRAWN, SHAPE_FILL,
+    SHAPE_FILL_OPACITY, SHAPE_HEIGHT, SHAPE_OUTLINE, SHAPE_OUTLINE_WIDTH, SHAPE_WIDTH, ShapeKind,
+    ShapeLook, SolidColor, TimeCode, effect_descriptor, shape_effect,
+};
+
+use super::{
+    InspectorEdits, MAX_KEY_FRAME_OFFSET, MOTION_ADD_KEY, MOTION_CLEAR, effect_value_matches,
+    frame_in_clip, intent_drag_value, is_live_drag, motion_coalesce_key, motion_curve_list,
+    motion_plus_key, motion_static_operation, relative_value_changed,
+};
+use crate::{
+    mixer_ui::record_strip_rect,
+    theme::{self, color, space, type_size},
+};
+
+/// The clip and frame every row works on.
+struct Row<'a> {
+    clip: &'a Clip,
+    effect: &'a Effect,
+    at: TimeCode,
+    duration: TimeCode,
+}
+
+pub(super) fn shape_section(
+    ui: &mut egui::Ui,
+    clip: &Clip,
+    kind: ShapeKind,
+    playhead_local: i64,
+    duration: TimeCode,
+    pending: &mut InspectorEdits,
+) {
+    let Some(effect) = shape_effect(clip) else {
+        return;
+    };
+    let row = Row {
+        clip,
+        effect,
+        at: TimeCode(playhead_local.clamp(-MAX_KEY_FRAME_OFFSET, MAX_KEY_FRAME_OFFSET)),
+        duration,
+    };
+    ui.add_space(space::TWO);
+    ui.label(theme::caps_label("SHAPE", color::TEXT_MUTED));
+    kind_rows(ui, clip, kind, pending);
+    let line = kind.is_line();
+    row.value(
+        ui,
+        if line { "Length" } else { "Width" },
+        SHAPE_WIDTH,
+        pending,
+    );
+    if !line {
+        row.value(ui, "Height", SHAPE_HEIGHT, pending);
+    }
+    if kind.has_corners() {
+        row.value(ui, "Corner radius", SHAPE_CORNER_RADIUS, pending);
+    }
+    let look = ShapeLook::at(clip, row.at);
+    if !line {
+        row.color(ui, "Fill", SHAPE_FILL, look.fill, pending);
+        row.value(ui, "Fill opacity", SHAPE_FILL_OPACITY, pending);
+    }
+    let (stroke, width) = if line {
+        ("Colour", "Thickness")
+    } else {
+        ("Outline", "Outline width")
+    };
+    row.color(ui, stroke, SHAPE_OUTLINE, look.outline, pending);
+    row.value(ui, width, SHAPE_OUTLINE_WIDTH, pending);
+    let drawn = if line { "Drawn" } else { "Outline drawn" };
+    row.value(ui, drawn, SHAPE_DRAWN, pending);
+}
+
+fn kind_rows(ui: &mut egui::Ui, clip: &Clip, kind: ShapeKind, pending: &mut InspectorEdits) {
+    let mut chosen = kind;
+    let plain = [
+        ("Rectangle", ShapeKind::Rectangle),
+        ("Ellipse", ShapeKind::Ellipse),
+        ("Line", ShapeKind::ARROW),
+        ("Polygon", ShapeKind::Polygon { sides: 6 }),
+    ];
+    let same = |other: ShapeKind| std::mem::discriminant(&other) == std::mem::discriminant(&kind);
+    let name = (plain.iter()).find_map(|(name, other)| same(*other).then_some(*name));
+    choice(ui, "Shape", clip, name.unwrap_or_default(), |ui| {
+        for (name, other) in plain {
+            if ui.selectable_label(same(other), name).clicked() && !same(other) {
+                chosen = other;
+            }
+        }
+    });
+    match &mut chosen {
+        ShapeKind::Line { start, end } => {
+            for (label, line_end) in [("Start", start), ("End", end)] {
+                choice(ui, label, clip, end_name(*line_end), |ui| {
+                    for other in LineEnd::ALL {
+                        ui.selectable_value(line_end, other, end_name(other));
+                    }
+                });
+            }
+        }
+        ShapeKind::Polygon { sides } => {
+            ui.horizontal(|ui| {
+                ui.label("Sides");
+                let field = ui.add(intent_drag_value(sides, |field| {
+                    field.range(POLYGON_SIDES).speed(0.05)
+                }));
+                record_strip_rect("shape_sides", field.rect);
+            });
+        }
+        ShapeKind::Rectangle | ShapeKind::Ellipse => {}
+    }
+    if chosen != kind {
+        pending.push(Operation::SetShapeKind {
+            clip: clip.id,
+            shape: chosen,
+        });
+    }
+}
+
+const fn end_name(end: LineEnd) -> &'static str {
+    match end {
+        LineEnd::Flat => "Flat",
+        LineEnd::Round => "Round",
+        LineEnd::Arrow => "Arrow",
+    }
+}
+
+fn choice(
+    ui: &mut egui::Ui,
+    label: &'static str,
+    clip: &Clip,
+    selected: &str,
+    options: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let combo = egui::ComboBox::from_id_salt(("shape", label, clip.id.0))
+            .selected_text(selected)
+            .show_ui(ui, options);
+        record_strip_rect(label, combo.response.rect);
+    });
+}
+
+impl Row<'_> {
+    /// Keys go in only while the playhead is on the clip.
+    fn on_clip(&self) -> bool {
+        frame_in_clip(self.at, self.duration)
+    }
+
+    fn keyed(&self, name: &str) -> bool {
+        self.effect.keyframes.contains_key(name)
+    }
+
+    fn badge(&self, ui: &mut egui::Ui, name: &str) {
+        if self.keyed(name) {
+            ui.colored_label(
+                color::STATUS_WARNING,
+                egui::RichText::new("KEYFRAMED").size(type_size::CAPTION),
+            );
+        }
+    }
+
+    /// What one new value writes: a key at the playhead when it has keys.
+    fn write(&self, name: &str, value: i64) -> Operation {
+        motion_static_operation(
+            self.clip.id,
+            self.effect.id,
+            name,
+            value,
+            self.effect.keyframes.get(name),
+            self.at,
+            limits(name),
+        )
+    }
+
+    /// One stored share, shown as a percentage, with its keys.
+    fn value(
+        &self,
+        ui: &mut egui::Ui,
+        label: &'static str,
+        name: &'static str,
+        pending: &mut InspectorEdits,
+    ) {
+        let range = limits(name);
+        let neutral = effect_descriptor(&self.effect.name)
+            .and_then(|descriptor| descriptor.parameter(name))
+            .map_or(0, |parameter| parameter.neutral);
+        let mut value = (self.effect)
+            .integer_parameter_at(name, self.at)
+            .unwrap_or(neutral);
+        let field = ui.horizontal(|ui| {
+            ui.label(label);
+            let editable = self.on_clip() || !self.keyed(name);
+            let field = ui.add_enabled(
+                editable,
+                intent_drag_value(&mut value, |field| {
+                    field
+                        .range(range.clone())
+                        .speed(20.0)
+                        .custom_formatter(|value, _| percent(value))
+                        .custom_parser(parsed_percent)
+                }),
+            );
+            self.badge(ui, name);
+            field
+        });
+        let field = field.inner;
+        record_strip_rect(name, field.rect);
+        if field.drag_started() {
+            pending.begin_gesture();
+        }
+        if field.enabled() && relative_value_changed(&field) {
+            let operation = self.write(name, value);
+            let unchanged = effect_value_matches(self.effect, &operation, self.at);
+            if is_live_drag(&field) {
+                let key = motion_coalesce_key(self.clip.id, self.effect.id, name);
+                pending.push_live_value(operation, key, unchanged);
+            } else {
+                pending.push_value(operation, unchanged);
+            }
+        }
+        motion_curve_list(
+            ui,
+            self.clip.id,
+            self.effect,
+            name,
+            self.effect.keyframes.get(name),
+            range,
+            self.at,
+            self.duration,
+            value,
+            pending,
+        );
+    }
+
+    /// A colour and its keys, which its three channels take together.
+    fn color(
+        &self,
+        ui: &mut egui::Ui,
+        label: &'static str,
+        names: [&'static str; 3],
+        stored: SolidColor,
+        pending: &mut InspectorEdits,
+    ) {
+        let keyed = names.iter().any(|name| self.keyed(name));
+        let mut rgb = [stored.r, stored.g, stored.b];
+        ui.horizontal(|ui| {
+            ui.label(label);
+            let picker = ui.add_enabled_ui(self.on_clip() || !keyed, |ui| {
+                ui.color_edit_button_srgb(&mut rgb)
+            });
+            let picker = picker.inner;
+            record_strip_rect(label, picker.rect);
+            self.badge(ui, names[0]);
+            if picker.clicked() {
+                pending.begin_gesture();
+            }
+            if picker.changed() {
+                let operations: Vec<_> = (names.iter().zip(rgb))
+                    .map(|(name, channel)| self.write(name, i64::from(channel)))
+                    .collect();
+                let unchanged = (operations.iter())
+                    .all(|operation| effect_value_matches(self.effect, operation, self.at));
+                let key = motion_coalesce_key(self.clip.id, self.effect.id, names[0]);
+                pending.extend_live_value(operations, key, unchanged);
+            }
+        });
+        ui.horizontal(|ui| {
+            let add = egui::Button::new(MOTION_ADD_KEY).small();
+            let add = ui.add_enabled(self.on_clip(), add);
+            record_strip_rect(names[0], add.rect);
+            if add.clicked() {
+                pending.extend_operations(names.iter().zip(rgb).map(|(name, channel)| {
+                    Operation::UpsertEffectKeyframe {
+                        clip: self.clip.id,
+                        effect: self.effect.id,
+                        name: (*name).to_owned(),
+                        key: motion_plus_key(
+                            self.effect.keyframes.get(*name),
+                            self.at,
+                            i64::from(channel),
+                            limits(name),
+                        ),
+                    }
+                }));
+            }
+            let clear = ui.add_enabled(keyed, egui::Button::new(MOTION_CLEAR).small());
+            record_strip_rect(names[1], clear.rect);
+            if clear.clicked() {
+                let keyed = names.iter().filter(|name| self.keyed(name));
+                pending.extend_operations(keyed.map(|name| Operation::ClearEffectKeyframes {
+                    clip: self.clip.id,
+                    effect: self.effect.id,
+                    name: (*name).to_owned(),
+                }));
+            }
+        });
+    }
+}
+
+fn limits(name: &str) -> std::ops::RangeInclusive<i64> {
+    let parameter = effect_descriptor(kinewright_core::SHAPE_EFFECT)
+        .and_then(|descriptor| descriptor.parameter(name))
+        .expect("a shape parameter");
+    parameter.min..=parameter.max
+}
+
+fn percent(basis_points: f64) -> String {
+    let percent = basis_points / 100.0;
+    if (percent - percent.round()).abs() < 0.005 {
+        format!("{percent:.0} %")
+    } else {
+        format!("{percent:.2} %")
+    }
+}
+
+fn parsed_percent(text: &str) -> Option<f64> {
+    let percent: f64 = text.trim().trim_end_matches('%').trim().parse().ok()?;
+    Some((percent * 100.0).round())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shares_read_and_parse_as_percentages() {
+        assert_eq!(percent(4_000.0), "40 %");
+        assert_eq!(percent(125.0), "1.25 %");
+        for (text, stored) in [("40 %", 4_000.0), (" 1.25%", 125.0), ("7", 700.0)] {
+            assert_eq!(parsed_percent(text), Some(stored));
+        }
+        assert_eq!(parsed_percent("wide"), None);
+    }
+}

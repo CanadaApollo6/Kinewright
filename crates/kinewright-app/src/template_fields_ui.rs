@@ -1,16 +1,16 @@
 use std::sync::Arc;
 
 use eframe::egui;
-use kinewright_agent::graphic_copy::{self, Field};
+use kinewright_agent::graphic_copy::{self, Field, Part};
 use kinewright_core::{
-    ClipId, Command, CompositeId, CompositeShot, Document, IncidentSubject, MAIN_TIMELINE, OpError,
+    Command, CompositeId, CompositeShot, Document, IncidentSubject, MAIN_TIMELINE, OpError,
     Operation, TemplateField, TemplateFields, TimelineRevision,
 };
 use kinewright_project::operation_actor::Notification;
 
 use crate::{
     app::KinewrightApp,
-    graphic_copy_ui::{layer_label, refuses, reply_lost},
+    graphic_copy_ui::{layer_label, part_key, refuses, reply_lost},
     mixer_ui::{record_keyed_rect, record_strip_rect},
     studio::Mode,
     theme::{self, color, space},
@@ -19,7 +19,7 @@ use crate::{
 const FIXED_HEIGHT: f32 = 220.0;
 
 struct Row {
-    clip: ClipId,
+    part: Part,
     layer: String,
     offered: bool,
     name: String,
@@ -212,8 +212,9 @@ impl TemplateFieldsDialog {
             rows.iter()
                 .filter(|row| row.offered)
                 .map(|row| TemplateField {
-                    clip: row.clip,
+                    clip: row.part.clip,
                     name: row.name.trim().to_owned(),
+                    outline: row.part.outline,
                 })
                 .collect(),
         );
@@ -271,9 +272,7 @@ impl TemplateFieldsDialog {
                 && document.composite(self.template.id) == Some(&self.template);
             let reset = ui
                 .add_enabled(can_reset, egui::Button::new("Reset"))
-                .on_hover_text(
-                    "Let every title and solid colour change again. Save to keep the reset",
-                );
+                .on_hover_text("Let every title and colour change again. Save to keep the reset");
             record_strip_rect("template_fields_reset", reset.rect);
             if reset.clicked() {
                 self.reset(document);
@@ -305,13 +304,13 @@ impl TemplateFieldsDialog {
         let count = self.rows.as_ref().map_or(0, Vec::len);
         match fields {
             TemplateFields::All => {
-                "Every title and solid colour can change, labelled by its layer.".to_owned()
+                "Every title and colour can change, labelled by its layer.".to_owned()
             }
             TemplateFields::Selected(selected) if selected.is_empty() => {
                 "Every layer is fixed. A copy will look the same as this shot.".to_owned()
             }
             TemplateFields::Selected(selected) => {
-                format!("{} of {count} layers can change.", selected.len())
+                format!("{} of {count} fields can change.", selected.len())
             }
         }
     }
@@ -333,7 +332,8 @@ impl TemplateFieldsDialog {
                     ui.checkbox(&mut row.offered, row.layer.as_str())
                 })
                 .inner;
-            record_keyed_rect("template_field_offered", row.clip.0, offered.rect);
+            let key = part_key(row.part);
+            record_keyed_rect("template_field_offered", key, offered.rect);
             if offered.changed() {
                 self.all = false;
             }
@@ -341,12 +341,12 @@ impl TemplateFieldsDialog {
                 let name = ui
                     .add(
                         egui::TextEdit::singleline(&mut row.name)
-                            .id_salt(("template-field-name", row.clip.0))
+                            .id_salt(("template-field-name", key))
                             .desired_width(f32::INFINITY)
                             .hint_text("Field name"),
                     )
                     .labelled_by(offered.id);
-                record_keyed_rect("template_field_name", row.clip.0, name.rect);
+                record_keyed_rect("template_field_name", key, name.rect);
                 if name.changed() {
                     self.all = false;
                 }
@@ -358,18 +358,20 @@ impl TemplateFieldsDialog {
 /// One row for each layer a copy could change: the chosen fields in their
 /// author's order, then the fixed layers from the bottom track up.
 fn rows(template: &CompositeShot, layers: &[Field], fields: &TemplateFields) -> Vec<Row> {
-    let (mut texts, mut colours) = (0, 0);
+    let (mut texts, mut colours, mut outlines) = (0, 0, 0);
     let mut rows: Vec<_> = layers
         .iter()
         .map(|layer| {
-            let (clip, kind, number) = match layer {
-                Field::Text { clip, .. } => (*clip, "Text", &mut texts),
-                Field::Color { clip, .. } => (*clip, "Colour", &mut colours),
+            let (kind, number) = match layer {
+                Field::Text { .. } => ("Text", &mut texts),
+                Field::Color { .. } => ("Colour", &mut colours),
+                Field::Outline { .. } => ("Outline colour", &mut outlines),
             };
+            let part = layer.part();
             *number += 1;
             Row {
-                clip,
-                layer: layer_label(template, clip),
+                part,
+                layer: layer_label(template, part),
                 offered: true,
                 name: if *number == 1 {
                     kind.to_owned()
@@ -380,8 +382,11 @@ fn rows(template: &CompositeShot, layers: &[Field], fields: &TemplateFields) -> 
         })
         .collect();
     if let TemplateFields::Selected(selected) = fields {
+        let is = |field: &TemplateField, part: Part| {
+            (field.clip, field.outline) == (part.clip, part.outline)
+        };
         for row in &mut rows {
-            match selected.iter().find(|field| field.clip == row.clip) {
+            match selected.iter().find(|field| is(field, row.part)) {
                 Some(field) => row.name.clone_from(&field.name),
                 None => row.offered = false,
             }
@@ -389,7 +394,7 @@ fn rows(template: &CompositeShot, layers: &[Field], fields: &TemplateFields) -> 
         rows.sort_by_key(|row| {
             selected
                 .iter()
-                .position(|field| field.clip == row.clip)
+                .position(|field| is(field, row.part))
                 .unwrap_or(usize::MAX)
         });
     }

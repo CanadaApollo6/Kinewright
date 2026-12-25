@@ -1331,6 +1331,71 @@ agent builds both cuts via `plan_motion` + MO2 mutators + `preview_solo`,
 inside budgets; Riel answers creative questions only (MO0 §9): believable
 PiP, look holding across cuts, pushes landing on beats.
 
+## 16 Shapes
+
+A shape is a clip kind beside solids. The clip holds what the shape is, and
+one `shape` effect on the clip holds how it looks. Size, corner radius,
+outline width, fill colour and opacity, outline colour and how much of the
+outline is drawn are therefore ordinary effect parameters: every key
+operation, the key editor and the Inspector already work on them. Position,
+scale, rotation and opacity stay in `transform`.
+
+- **Kinds.** `rectangle`, `ellipse`, `line` with an end at each side (`flat`,
+  `round` or `arrow`), and `polygon` with 3 to 12 sides. A rounded rectangle
+  is a rectangle with a corner radius. An arrow is a line with an arrow end.
+- **One look, always.** A shape clip has exactly one `shape` effect. It cannot
+  be removed, switched off, repeated, or put on another kind of clip. The
+  operations refuse it and so does loading a file.
+- **Units.** Lengths are basis points of the frame's shorter side, so a circle
+  stays a circle when the frame changes shape. Colours are 0 to 255. Opacity
+  and the drawn part are 0 to 10,000.
+- **Outline.** On a closed shape it lies inside the edge, so the size is the
+  size a person sees. On a line, the outline width is the thickness and the
+  outline colour is the colour. A partly drawn outline runs clockwise from the
+  top, or from the top left corner of a rectangle. An arrow head travels with
+  the drawn tip and is smaller while there is no room for all of it.
+- **Operations.** `AddShapeClip` and `SetShapeKind`. The look is
+  changed with the effect operations, `SetEffectParam` and the key operations
+  among them. An add without a `shape` effect gets the plain look: 40% of the
+  shorter side, white.
+- **Copies.** Copy attributes leaves the look behind when the target is not a
+  shape. Saved moves hold motion only, so they carry the `transform` keys of a
+  shape and not its look. A template field can hold a shape's fill or its
+  outline colour.
+
+### Drawing
+
+`shape.wgsl` finds each pixel's distance to the shape in output pixels and
+turns it into coverage over one pixel, after the clip's transform. There is no
+picture to enlarge, so an edge is one pixel soft at 360p and at 4K. The shape's
+numbers go to the shader in one 496 byte buffer. Clips that are not shapes
+share one zeroed buffer, and their pixels are the same as before.
+
+`shape_reference.rs` is the same drawing on the processor. The tests hold the
+two together, and hold the reference to a third method that shares no code with
+it: counting which of 256 points in a pixel are inside the shape. These limits
+were set before the first run.
+
+| Compared | Limit |
+|---|---|
+| Shader and reference, linear light | 0.001 |
+| Shader and reference, monitor codes | 2 |
+| Reference and counted points, 99 of 100 edge pixels | 0.06 |
+| Reference and counted points, corners | 0.25 |
+| 360p preview and averaged 4K, mean | 0.02 |
+| 360p preview and averaged 4K, worst pixel | 0.1 |
+| Preview and exported H.264, mean | 2 codes |
+| Preview and exported H.264, 99 of 100 channels | 24 codes |
+
+### On the picture
+
+The Shape menu sits beside the Layer menu. Choosing an entry arms it: a drag on
+the picture draws the shape, a click places one at the default size, and Escape
+puts it away. Shift makes the sides equal, or turns a line in eighths of a
+circle. A selected shape has handles for its sides, its corners and its corner
+radius, and a line has one at each end. One drag is one undo step. A handle on
+a keyed parameter writes a key at the playhead.
+
 ## R Rule→gate trace
 
 - [core] R1–R8 (model/ops/format) → gates 1–7, 11 + Part-A contract tests.

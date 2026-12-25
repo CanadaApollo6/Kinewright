@@ -31,6 +31,7 @@ use crate::{
 };
 
 mod motion_graph;
+mod shape_section;
 pub(crate) use motion_graph::graph_has_focus;
 
 const INSPECTOR_MAX_HEIGHT: f32 = 360.0;
@@ -1188,7 +1189,7 @@ impl KinewrightApp {
                 ClipContent::Media => self.media_clip_inspector(ui, &clip),
                 ClipContent::Title(title) => self.title_inspector(ui, &clip, title),
                 ClipContent::Freeze(freeze) => self.freeze_clip_inspector(ui, &clip, freeze),
-                ClipContent::Adjustment | ClipContent::Solid(_) => {
+                ClipContent::Adjustment | ClipContent::Solid(_) | ClipContent::Shape(_) => {
                     self.generated_clip_inspector(ui, &clip);
                 }
                 ClipContent::Composite(shot) => self.shot_clip_inspector(ui, &clip, *shot),
@@ -1504,7 +1505,11 @@ impl KinewrightApp {
             ClipContent::Solid(color) => Some(color),
             _ => None,
         };
-        let kind = solid.map_or("Adjustment", |_| "Solid");
+        let kind = match &clip.content {
+            ClipContent::Solid(_) => "Solid",
+            ClipContent::Shape(shape) => shape.label(),
+            _ => "Adjustment",
+        };
         ui.label(egui::RichText::new(kind).font(theme::semibold(type_size::BODY)));
         let duration = document.clip_duration(clip).unwrap_or(TimeCode::ZERO);
         data_row(ui, "Duration", &frame_readout(duration, document.fps));
@@ -1518,6 +1523,9 @@ impl KinewrightApp {
                 .as_ref()
                 .and_then(|attachment| attachment.desired_solid_color(clip.id));
             solid_color_row(ui, clip.id, color, desired, &mut pending);
+        }
+        if let ClipContent::Shape(shape) = clip.content {
+            shape_section::shape_section(ui, clip, shape, playhead_local, duration, &mut pending);
         }
         let availability = &self.focused().lut_availability;
         let qc_clipping = self.color_qc.node_clipping();
@@ -1887,7 +1895,7 @@ fn effects_section(
         }
         // MO1 R22: motion effects live on MOTION cards, whose sliders
         // auto-key; the generic static slider would write shadowed statics.
-        if is_motion_effect(&effect.name) {
+        if is_motion_effect(&effect.name) || effect.name == kinewright_core::SHAPE_EFFECT {
             continue;
         }
 
@@ -5862,7 +5870,10 @@ pub(crate) fn is_effect_insertable(name: &str) -> bool {
     kinewright_core::effect_descriptor(name).is_some()
         && !is_audio_effect(name)
         && !is_legacy_display_effect(name)
-        && !matches!(name, "cube_lut" | "look_lut")
+        && !matches!(
+            name,
+            "cube_lut" | "look_lut" | kinewright_core::SHAPE_EFFECT
+        )
 }
 
 /// Keep internal, high-precision reframe storage out of the generic inspector
