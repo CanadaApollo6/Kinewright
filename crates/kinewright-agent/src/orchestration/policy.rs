@@ -93,6 +93,7 @@ operation_names! {
     MakeComposite => "make_composite", BreakComposite => "break_composite",
     InComposite => "in_composite", SetClipTrackMatte => "set_clip_track_matte",
     SetProjectFormat => "set_project_format",
+    SetClipParent => "set_clip_parent",
 }
 
 #[derive(Clone, Copy)]
@@ -923,6 +924,16 @@ impl TaskPolicy {
                 }
                 self.fields(&["clip.track_matte"])?;
             }
+            // The parent does not change, and a clip that was followed may be
+            // let go of by whoever may change the clip that follows it.
+            Operation::SetClipParent { clip, parent, .. } => {
+                self.allow(Domain::Motion)?;
+                self.clip(document, *clip, tracks)?;
+                if let Some(parent) = parent {
+                    self.clip(document, *parent, tracks)?;
+                }
+                self.fields(&["clip.parent"])?;
+            }
             // Judged as the edit it wraps, on the shot's own timeline. Naming
             // the shot is required on top, never instead.
             Operation::InComposite {
@@ -1571,6 +1582,7 @@ const FIELDS: &[(&str, &[&str])] = &[
             "blend_mode",
             "picture_only",
             "track_matte",
+            "parent",
         ],
     ),
     ("effect", &["id", "name", "enabled", "enabled_curve"]),
@@ -3539,5 +3551,53 @@ mod tests {
         }
         allowed.scope.tracks.remove("track:5");
         assert!(allowed.validate_batch(&document, &[set(5)]).is_err());
+    }
+
+    /// Following a clip needs both in scope. Letting go of it needs only the one
+    /// that followed.
+    #[test]
+    fn a_parent_needs_both_clips_and_clearing_it_only_the_child() {
+        let mut document = fixture();
+        let parent = document.next_clip_id().unwrap();
+        let track = Track {
+            id: TrackId(4),
+            kind: TrackKind::Video,
+            name: None,
+            sync_lock: true,
+            clips: vec![],
+        };
+        let solid = Operation::AddSolidClip {
+            track: TrackId(4),
+            timeline_start: TimeCode(0),
+            duration: TimeCode(10),
+            color: kinewright_core::SolidColor { r: 9, g: 9, b: 9 },
+        };
+        apply_batch(&mut document, &[Operation::AddTrack { track }, solid]).unwrap();
+        let link = |parent| Operation::SetClipParent {
+            clip: ClipId(1),
+            parent,
+            keep_at: None,
+            offset: None,
+        };
+        let (follow, clear) = ([link(Some(parent))], [link(None)]);
+        let name = format!("clip:{parent}");
+        let mut allowed = policy(&document, Role::Motion);
+        allowed.scope.tracks.insert("track:4".to_owned());
+        allowed.scope.objects.insert(name.clone());
+        allowed.validate_batch(&document, &follow).unwrap();
+        for scope in [&name, "clip:1"] {
+            let mut without = allowed.clone();
+            without.scope.objects.remove(scope);
+            assert!(without.validate_batch(&document, &follow).is_err());
+        }
+        let mut without = allowed.clone();
+        without.scope.fields.remove("clip.parent");
+        assert!(without.validate_batch(&document, &follow).is_err());
+
+        link(Some(parent)).apply(&mut document).unwrap();
+        allowed.scope.objects.remove(&name);
+        allowed.validate_batch(&document, &clear).unwrap();
+        allowed.scope.objects.remove("clip:1");
+        assert!(allowed.validate_batch(&document, &clear).is_err());
     }
 }

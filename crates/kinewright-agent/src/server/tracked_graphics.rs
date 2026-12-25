@@ -1027,6 +1027,7 @@ fn graphic_target(
     replace: bool,
     range: std::ops::Range<i64>,
 ) -> Result<crate::motion::MotionTarget, String> {
+    follows_none(graphic)?;
     let target = resolve_motion_target(document, graphic, "transform", channels(motion), replace)
         .map_err(|error| error.to_string())?;
     let existing = graphic
@@ -1047,6 +1048,17 @@ fn graphic_target(
         }
     }
     Ok(target)
+}
+
+/// Tracked keys say where the graphic is on screen, and a parent would move it
+/// from there.
+fn follows_none(graphic: &Clip) -> Result<(), String> {
+    match graphic.parent {
+        Some(_) => {
+            Err("This graphic follows another clip. Clear its parent before tracking.".into())
+        }
+        None => Ok(()),
+    }
 }
 
 fn graphic_keys(

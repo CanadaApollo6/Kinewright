@@ -7098,6 +7098,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             }],
             media_pool: vec![asset],
@@ -7159,6 +7160,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 },
                 Clip {
                     enabled: true,
@@ -7179,6 +7181,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 },
             ],
         });
@@ -7369,6 +7372,7 @@ mod tests {
                         audio_gain_curve: None,
                         blend_mode: kinewright_core::BlendMode::Normal,
                         track_matte: None,
+                        parent: None,
                     }],
                 },
             ],
@@ -7432,6 +7436,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
         let document = Document {
             tracks: vec![
@@ -11678,6 +11683,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             }],
             media_pool: vec![asset],
@@ -12831,6 +12837,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
         Document {
             catalog: kinewright_core::MediaCatalog::default(),
@@ -13368,6 +13375,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         }];
         document.duration = TimeCode(300);
         document
@@ -14834,6 +14842,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         });
         document.validate().unwrap();
@@ -17751,15 +17760,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (520_548, 5_660),
+            (526_577, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 346_904,
+            registry_metrics.input_schema_bytes, 351_702,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 144_445,
+            registry_metrics.description_bytes, 145_512,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -20872,6 +20881,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             });
         }
@@ -21405,6 +21415,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
         Document {
             investigator: None,
@@ -22279,6 +22290,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         });
         let analysis = NoopMedia {
@@ -22395,6 +22407,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
         document.tracks[1].clips.push(short(3, 60, 6));
         document.tracks[1].clips.push(short(4, 66, 4));
@@ -22561,6 +22574,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         });
         let calls = Arc::new(Mutex::new(Vec::new()));
         let analysis = NoopMedia {
@@ -22743,6 +22757,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             }],
             media_pool: vec![MediaAsset {
@@ -24005,12 +24020,13 @@ mod tests {
     /// `set_template_fields`, and adds `list_graphics` and `plan_graphic`.
     /// `plan_angle_cuts` adds one inspector planner. MO5
     /// generates `set_clip_track_matte`. M13 generates `set_project_format`.
+    /// Layer parenting generates `set_clip_parent`.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 178);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 179);
         assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 101);
-        assert_eq!(operation_tools().unwrap().len(), 75);
+        assert_eq!(operation_tools().unwrap().len(), 76);
         let generated = operation_tools().unwrap();
         for name in [
             "upsert_effect_keyframe",
@@ -24033,6 +24049,7 @@ mod tests {
             "set_title_reveal_curve",
             "set_template_fields",
             "set_clip_track_matte",
+            "set_clip_parent",
         ] {
             assert!(
                 generated.iter().any(|tool| tool.tool.name == name),
