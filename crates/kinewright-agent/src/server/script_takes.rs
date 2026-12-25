@@ -8,8 +8,8 @@ use std::{
 use kinewright_core::{
     AssetId, AssetTranscript, MediaAsset, TimeCode, TimelineRevision, TranscriptStatus,
     script_takes::{
-        LineTakes, NEAR_MISS_BUDGET, NearMiss, PassageAnswer, Recording, Script, ScriptCue,
-        ScriptFormat, SearchLimits, Take, TakeSearch, parse_script,
+        LineTakes, MAX_RECORDINGS, NEAR_MISS_BUDGET, NearMiss, PassageAnswer, Recording, Script,
+        ScriptCue, ScriptFormat, SearchLimits, Take, TakeSearch, TakeSearchError, parse_script,
     },
 };
 use schemars::JsonSchema;
@@ -144,6 +144,10 @@ fn reply(
     revision: TimelineRevision,
     sources: &[Source<'_>],
 ) -> Result<(String, Value), String> {
+    // Each asset takes room in the reply, with or without a transcript.
+    if sources.len() > MAX_RECORDINGS {
+        return Err(TakeSearchError::TooManyRecordings.to_string());
+    }
     let mut script = parse_script(&request.script, request.format, &request.passages)
         .map_err(|error| error.to_string())?;
     let written = script.lines.len();
@@ -241,6 +245,10 @@ fn snapshot(request: &Request, sources: &[Source<'_>]) -> String {
         .collect();
     let mut hash = DefaultHasher::new();
     transcript_snapshot(&statuses, None).hash(&mut hash);
+    // A recording without speech is searched. One without a transcript is not.
+    for source in sources {
+        source.transcript.is_some().hash(&mut hash);
+    }
     request.script.hash(&mut hash);
     format!("{:?}{:?}", request.format, request.passages).hash(&mut hash);
     request.lines.hash(&mut hash);

@@ -39,16 +39,16 @@ every complete take of every script line. It picks one take per line and passes 
 | Line state | Meaning |
 | --- | --- |
 | `takes_found` | At least one complete take. `more_takes_possible` appears if a recording was not searched. |
-| `number_uncertain` | The words match, but the number at the edge may belong to a longer number, as in "eighteen twelve". These are in `uncertain_takes`. |
+| `number_uncertain` | The words match, but the number at the edge may belong to a longer number, as in "eighteen twelve", or "first row" inside "one hundred first row". These are in `uncertain_takes`. |
 | `no_complete_take` | Every recording was searched to the end and no complete take exists. This does not prove that the line was never spoken, because recognition can be wrong. |
 | `search_incomplete` | A limit was reached or a recording has no transcript. The line is not missing. Search fewer `lines`, or transcribe the named asset. |
 | `needs_answer` | The line contains text that may be a cue or speech. |
 
 Each take has the exact frames of its words (`word_range`), the same range with up to 100 ms of room on each side
-(`source_range`), the words heard, its duration, the longest pause, added fillers, the neighbouring words, and how many
-later takes the same recording has. `check` lists reasons to look closer: `long_pause` (over two seconds),
-`word_times` (times that overlap or run backwards) and `speech_runs_on` ("not" beside the take, or a word right after a
-final number). No fact rates the performance.
+(`source_range`, always inside the recording), the words heard, its duration, the longest pause, added fillers, the
+neighbouring words, and how many later takes the same recording has. `check` lists reasons to look closer: `long_pause` (over two seconds),
+`word_times` (times that overlap, run backwards or lie outside the recording) and `speech_runs_on` ("not" beside the
+take, or a word right after a final number). No fact rates the performance.
 
 `near_misses_not_usable` explains up to three attempts for a line without a take, with the missing, added and different
 words. A changed number or negation is marked `critical`.
@@ -57,9 +57,13 @@ words. A changed number or negation is marked `critical`.
 
 - Case, punctuation and the style of apostrophe do not matter.
 - `18%` is "eighteen percent", `$5 million` is "five million dollars", `21st` is "twenty-first", and
-  `-3` is "minus three" or "negative three". `2.0` and `2` differ.
+  `-3` is "minus three" or "negative three". `2.0` and `2` differ. A sign or currency is never dropped, so `-.5` is
+  not `.5` and `2*3` is not "two three". A hyphen with a space on both sides is read as a dash, not as a minus.
+- A spoken number ends at a colon, semicolon, bracket, quotation mark or long dash. A comma can only join groups such as
+  "one thousand, two hundred", so "one thousand, five" stays two numbers.
 - "Don't" is "do not", and "we're" is "we are". "It's" and "I'd" have two readings, so they match only themselves.
-- "Touch down" is "touchdown". Joins that could change the meaning, such as "not able" and "notable", are refused.
+- "Touch down" is "touchdown". Joins that could change the meaning, such as "not able" and "notable", are refused, and so
+  are joins with half of a contraction: "I'm Erica" does not contain "America".
 - One "um" or "uh" between two script words is allowed. Two in a row are not, and an "um" in the script is required.
 - A number phrase with two readings, such as "one twenty", matches only the same phrase. Years are included: a script
   that says 2026 does not match "twenty twenty-six", and the line is explained as a near miss.
@@ -72,36 +76,40 @@ The number and contraction rules are English.
 Headings, comments, images, rules, `[pause]`, `[pause: 2s]` and brackets with a known name, such as
 `[chart: ...]`, `[card: ...]` or `[b-roll: ...]`, are cues. Inline code and brackets inside quotation marks are speech. Every
 other bracket, code block, table, tag and crossed-out passage waits for an answer. Bullets and list numbers are dropped,
-but only when the numbers count up from 1, so "18. Players" keeps its number.
+but only when the numbers count up from 1, so "18. Players" keeps its number. `*` and `_` are dropped only in pairs that
+Markdown reads as emphasis, and never between two digits.
 
 ### Limits and measurements
 
 | Limit | Value |
 | --- | --- |
 | Script | 1 MiB, 2,000 lines, 50,000 words |
-| Recordings | 32 recordings, 100,000 recognized words |
+| Recordings | 32 recordings, with or without a transcript, and 100,000 recognized words |
 | Search | 50 million comparisons and 100,000 takes, then `search_incomplete` |
 | Near misses | 100 million comparison steps for a page, lines of up to 512 words, three attempts |
 | Reply | 16 lines, under 64 KiB |
 
-Measured on 2026-12-24 with `cargo run --release -p kinewright-core --example script_takes_bench`, seven runs each, on a
+Measured on 2026-12-25 with `cargo run --release -p kinewright-core --example script_takes_bench`, seven runs each, on a
 shared 8-core desktop with other builds running. The work is single-threaded and limited by the processor. The input is
 synthetic: 1,000 lines against 18,006 recognized words, which is two hours at 150 words a minute, with false starts,
 repeats and 50 lines that were never spoken. The search found exactly the 1,324 takes the generator had put there.
 
 | Work | Median | Range |
 | --- | --- | --- |
-| Read the script | 6.2 ms | 6.2 to 6.4 ms |
-| Search every line, 286,360 comparisons | 21.1 ms | 20.8 to 22.6 ms |
-| Explain 16 lines without a take | 146 ms | 145 to 150 ms |
-| Slowest input, stopped by the limit at 67 of 1,000 lines | 1.33 s | 1.32 to 1.36 s |
+| Read the script | 6.7 ms | 6.7 to 6.9 ms |
+| Search every line, 286,360 comparisons | 21.7 ms | 21.6 to 23.0 ms |
+| Explain 16 lines without a take | 137 ms | 137 to 137 ms |
+| Slowest input, stopped by the limit at 67 of 1,000 lines | 1.44 s | 1.43 to 1.46 s |
+| One line of 10,000 "um" against the same, stopped by the limit | 564 ms | 563 to 564 ms |
 
 Peak memory was 9 MiB for the whole process with the realistic input, about 4 MiB above its start, and 16 MiB with the
 slowest input. The search limit is lower than the 200 million in §12 because every page repeats the search.
 
-Tests cover ten hand-labelled synthetic recordings, 6,000 random cases against a separate brute-force matcher, and 6,000
-random numbers in digits and in words. `chosen_script_takes_become_a_cut_in_script_order` goes from a script to a
-committed cut through the real MCP server.
+Tests cover ten hand-labelled synthetic recordings, 6,000 random cases against a separate brute-force matcher that also
+knows joined words and contractions, and 6,000 random numbers in digits and in words. Other random tests check that part
+of a spoken number, order or signed number is never a clean take, that a written amount keeps its sign and currency, and
+that every reported place is a real piece of the script. `chosen_script_takes_become_a_cut_in_script_order` goes from a
+script to a committed cut through the real MCP server.
 
 ### How this differs from the design
 

@@ -179,3 +179,26 @@ fn a_cursor_ends_when_the_words_change_and_a_line_range_keeps_its_numbers() {
     request.lines = Some(LineRange { first: 3, last: 41 });
     assert!(ask(&request, &[heard(1, "Row 1 is full.")]).is_err());
 }
+
+#[test]
+fn the_number_of_assets_is_limited_before_transcripts_are_counted() {
+    let many = vec![TranscriptStatus::NotRequested; 33];
+    let error = ask(&request("Water the seeds."), &many).unwrap_err();
+    assert!(error.contains("at most 32"), "{error}");
+    assert!(ask(&request("Water the seeds."), &many[..32]).is_ok());
+}
+
+#[test]
+fn a_cursor_ends_when_a_recording_becomes_searchable() {
+    let mut request = request(&"Row 1 is full.\n".repeat(20));
+    let ready = heard(1, "Row 1 is full.");
+    let states = [TranscriptStatus::NotRequested, TranscriptStatus::NoSpeech];
+    for (before, after) in [(0, 1), (1, 0)] {
+        request.cursor = None;
+        let (_, body) = ask(&request, &[ready.clone(), states[before].clone()]).unwrap();
+        request.cursor = body["next_cursor"].as_str().map(str::to_owned);
+        assert!(request.cursor.is_some());
+        assert!(ask(&request, &[ready.clone(), states[before].clone()]).is_ok());
+        assert!(ask(&request, &[ready.clone(), states[after].clone()]).is_err());
+    }
+}
