@@ -1,8 +1,9 @@
 # JA-4: script alignment and durable take choice
 
-Status: **design accepted 2026-10-20** (revision 2). Implementation has not started. Every runtime,
-transcription, sync, resource, native Windows, connector and human gate is NOT RUN. Numerical limits
-are proposed targets until measurements replace them.
+Status: **design accepted 2026-10-20** (revision 2). The text search of S1 and S2 is built and described
+in [What is built](#what-is-built). Stored choices, acoustic checks, sync, the Studio screens and every other
+stage have not started. Windows support was dropped on 2026-12-21, so the Windows gates no longer apply.
+Numerical limits are proposed targets until measurements replace them.
 
 Part of job A (talking head) in the [product brief](PRODUCT-BRIEF-2026-10.md#programme-mapping).
 Its records, receipts and occurrence lineage belong to the [JA-1 Studio host](JA1-STUDIO-ORCHESTRATION.md).
@@ -16,6 +17,102 @@ October product brief, JA-4 rev1 and critic, JA-3 §§2–3, E1 and §§10–13,
 `docs/JA1-STUDIO-ORCHESTRATION.md` is the persistence and lineage authority.** It supersedes JA-3's older JA-1 references and the draft's pre-promotion loudness
 row. Bare review filenames below are under `target/review/ja/`. Repository claims cite source locations or document sections. Missing behavior deduced from source
 is labelled inferred. All six critic findings and recommended answers Q1–Q5 are accepted.
+
+## What is built
+
+Built on 2026-12-24. The agent gives a script and transcribed recordings to `get_script_takes` and gets
+every complete take of every script line. It picks one take per line and passes the ranges, in script order, to
+`plan_dialogue_assembly`. Nothing is stored, applied or picked automatically. The code is in
+`crates/kinewright-core/src/script_takes/` and `crates/kinewright-agent/src/server/script_takes.rs`.
+
+### Use it
+
+1. Transcribe the recordings with `get_transcripts`.
+2. Call `get_script_takes` with `expected_revision`, `script`, `format` (`markdown` or `plain_text`) and
+   `asset_ids`. Continue with `next_cursor` until it is null.
+3. If a line has the state `needs_answer`, call again with
+   `passages: [{"text": "[walk to the shed]", "role": "cue"}]`. The role can also be `speech`.
+4. Give each chosen `asset_id` and `source_range`, in script order, to `plan_dialogue_assembly`. That planner removes
+   fillers and shortens silence. Set `remove_fillers` to false when the script itself says "um", and set
+   `retained_pause_source_frames` when a pause should stay.
+
+| Line state | Meaning |
+| --- | --- |
+| `takes_found` | At least one complete take. `more_takes_possible` appears if a recording was not searched. |
+| `number_uncertain` | The words match, but the number at the edge may belong to a longer number, as in "eighteen twelve". These are in `uncertain_takes`. |
+| `no_complete_take` | Every recording was searched to the end and no complete take exists. This does not prove that the line was never spoken, because recognition can be wrong. |
+| `search_incomplete` | A limit was reached or a recording has no transcript. The line is not missing. Search fewer `lines`, or transcribe the named asset. |
+| `needs_answer` | The line contains text that may be a cue or speech. |
+
+Each take has the exact frames of its words (`word_range`), the same range with up to 100 ms of room on each side
+(`source_range`), the words heard, its duration, the longest pause, added fillers, the neighbouring words, and how many
+later takes the same recording has. `check` lists reasons to look closer: `long_pause` (over two seconds),
+`word_times` (times that overlap or run backwards) and `speech_runs_on` ("not" beside the take, or a word right after a
+final number). No fact rates the performance.
+
+`near_misses_not_usable` explains up to three attempts for a line without a take, with the missing, added and different
+words. A changed number or negation is marked `critical`.
+
+### What counts as the same words
+
+- Case, punctuation and the style of apostrophe do not matter.
+- `18%` is "eighteen percent", `$5 million` is "five million dollars", `21st` is "twenty-first", and
+  `-3` is "minus three" or "negative three". `2.0` and `2` differ.
+- "Don't" is "do not", and "we're" is "we are". "It's" and "I'd" have two readings, so they match only themselves.
+- "Touch down" is "touchdown". Joins that could change the meaning, such as "not able" and "notable", are refused.
+- One "um" or "uh" between two script words is allowed. Two in a row are not, and an "um" in the script is required.
+- A number phrase with two readings, such as "one twenty", matches only the same phrase. Years are included: a script
+  that says 2026 does not match "twenty twenty-six", and the line is explained as a near miss.
+- Letter case is ignored, so "US" and "us" count as the same word.
+
+The number and contraction rules are English.
+
+### What counts as a cue
+
+Headings, comments, images, rules, `[pause]`, `[pause: 2s]` and brackets with a known name, such as
+`[chart: ...]`, `[card: ...]` or `[b-roll: ...]`, are cues. Inline code and brackets inside quotation marks are speech. Every
+other bracket, code block, table, tag and crossed-out passage waits for an answer. Bullets and list numbers are dropped,
+but only when the numbers count up from 1, so "18. Players" keeps its number.
+
+### Limits and measurements
+
+| Limit | Value |
+| --- | --- |
+| Script | 1 MiB, 2,000 lines, 50,000 words |
+| Recordings | 32 recordings, 100,000 recognized words |
+| Search | 50 million comparisons and 100,000 takes, then `search_incomplete` |
+| Near misses | 100 million comparison steps for a page, lines of up to 512 words, three attempts |
+| Reply | 16 lines, under 64 KiB |
+
+Measured on 2026-12-24 with `cargo run --release -p kinewright-core --example script_takes_bench`, seven runs each, on a
+shared 8-core desktop with other builds running. The work is single-threaded and limited by the processor. The input is
+synthetic: 1,000 lines against 18,006 recognized words, which is two hours at 150 words a minute, with false starts,
+repeats and 50 lines that were never spoken. The search found exactly the 1,324 takes the generator had put there.
+
+| Work | Median | Range |
+| --- | --- | --- |
+| Read the script | 6.2 ms | 6.2 to 6.4 ms |
+| Search every line, 286,360 comparisons | 21.1 ms | 20.8 to 22.6 ms |
+| Explain 16 lines without a take | 146 ms | 145 to 150 ms |
+| Slowest input, stopped by the limit at 67 of 1,000 lines | 1.33 s | 1.32 to 1.36 s |
+
+Peak memory was 9 MiB for the whole process with the realistic input, about 4 MiB above its start, and 16 MiB with the
+slowest input. The search limit is lower than the 200 million in §12 because every page repeats the search.
+
+Tests cover ten hand-labelled synthetic recordings, 6,000 random cases against a separate brute-force matcher, and 6,000
+random numbers in digits and in words. `chosen_script_takes_become_a_cut_in_script_order` goes from a script to a
+committed cut through the real MCP server.
+
+### How this differs from the design
+
+- The search runs from the start on each page and keeps nothing between calls. Stored progress, choices and pins belong
+  to S3.
+- Two readings that cover the same words, such as either of two "um"s, are one take.
+- Near misses compare the line with the whole recording, so the 256-word windows in §5.4 were not needed. They are only
+  worked out for the lines on the page. A wrong word costs 5 instead of 6, and 7 across a sentence end, so a wrong last
+  word is shown as wrong instead of missing.
+- A bracket needs an answer only when its name is unknown. The list of known names is longer than the three in §4.1.
+- Speech level, clipping and restarts are not measured. A long pause is reported and the take stays complete.
 
 ## 1. Outcome, scope and ownership
 
