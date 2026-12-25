@@ -50,7 +50,7 @@ impl ExportQueue {
     /// # Errors
     ///
     /// Returns an error for a clip without a picture of its own, a folder that
-    /// has files in it, missing media or looks of that clip, or a stopped or
+    /// has files in it or is where media of the project belongs, missing media or looks of that clip, or a stopped or
     /// full queue.
     pub fn enqueue_transparent(
         &self,
@@ -60,7 +60,8 @@ impl ExportQueue {
     ) -> Result<ExportJobRecord, ExportQueueError> {
         self.runtime.check_admission()?;
         let folder = canonical_output_path(folder)?;
-        check_transparent_export_folder(&folder).map_err(ExportQueueError::OutputFolder)?;
+        let folder = check_transparent_export_folder(&folder, document)
+            .map_err(ExportQueueError::OutputFolder)?;
         let isolated = isolate_clip(document, clip)?;
         let (media, verified_sources) =
             preflight_with_source_identities(&isolated.document, self.state.analysis.as_ref());
@@ -136,8 +137,9 @@ pub(super) fn run(state: &Arc<QueueState>, work: &TransparentWork) {
     }
 }
 
-/// The project's files may have changed while the job waited.
+/// The folder and the project's files may have changed while the job waited.
 fn check_again(state: &QueueState, work: &TransparentWork) -> Result<(), String> {
+    check_transparent_export_folder(&work.folder, &work.clip.document)?;
     let media = export_media_preflight(&work.clip.document, state.analysis.as_ref());
     if !media.export_ready() {
         return Err(media.summary());

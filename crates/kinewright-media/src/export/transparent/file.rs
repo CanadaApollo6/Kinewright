@@ -30,8 +30,9 @@ pub(super) struct Encoded {
 }
 
 /// Encode a frame of linear light multiplied by alpha. `None` is an empty one.
+/// The frame is let go before the file is made, to hold less at a time.
 pub(super) fn encode(
-    frame: Option<&LinearRgbaImage>,
+    frame: Option<LinearRgbaImage>,
     (width, height): (u32, u32),
 ) -> Result<Encoded, MediaError> {
     let count = width as usize * height as usize * 4;

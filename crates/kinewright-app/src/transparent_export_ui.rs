@@ -139,12 +139,15 @@ impl KinewrightApp {
         if self.export_job.is_some() {
             return;
         }
-        let folder = PathBuf::from(dialog.folder.trim());
-        if let Err(error) = check_transparent_export_folder(&folder) {
-            dialog.result = Some(Err(error));
-            return;
-        }
         let session = self.focused();
+        let folder = Path::new(dialog.folder.trim());
+        let folder = match check_transparent_export_folder(folder, &session.document) {
+            Ok(folder) => folder,
+            Err(error) => {
+                dialog.result = Some(Err(error));
+                return;
+            }
+        };
         let (clip, output) = (clip.clone(), folder.clone());
         let (exporter, analysis) = (session.media().exporter, session.analysis());
         let (store, store_error) = (session.lut_store.clone(), session.lut_store_error.clone());

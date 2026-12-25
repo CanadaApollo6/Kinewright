@@ -4,6 +4,9 @@ use kinewright_core::{ClipId, IsolatedClip, IsolationNote, ProgressSink, Transpa
 
 use super::*;
 
+/// Long enough for a busy machine. Only a real hang gets here.
+const A_HANG: Duration = Duration::from_secs(45);
+
 /// Runs `during` where a real export would draw, then writes one file.
 struct FolderExporter<F>(F);
 
@@ -130,7 +133,7 @@ fn both_kinds_of_export_wait_in_one_queue() {
     let queue = exporting(
         move |cancellation| {
             started.send(()).unwrap();
-            wait.recv().unwrap();
+            wait.recv_timeout(A_HANG).unwrap();
             if cancellation.is_cancelled() {
                 Err(MediaError::Cancelled)
             } else {
@@ -143,7 +146,7 @@ fn both_kinds_of_export_wait_in_one_queue() {
     let directory = test_directory("transparent-queue");
     let add = |name| queue.enqueue_transparent(&document, ClipId(1), &directory.join(name));
     let first = add("first").unwrap();
-    entered.recv_timeout(Duration::from_secs(3)).unwrap();
+    entered.recv_timeout(A_HANG).unwrap();
     assert!(matches!(
         add("first"),
         Err(ExportQueueError::OutputInUse(_))
@@ -181,7 +184,7 @@ fn a_cancel_that_comes_too_late_says_the_files_are_there() {
     let queue = exporting(
         move |_| {
             started.send(()).unwrap();
-            wait.recv().unwrap();
+            wait.recv_timeout(A_HANG).unwrap();
             Ok(())
         },
         Arc::new(AvailabilityAnalysis::default()),
@@ -191,10 +194,10 @@ fn a_cancel_that_comes_too_late_says_the_files_are_there() {
     let job = queue
         .enqueue_transparent(&renderable_document(30), ClipId(1), &folder)
         .unwrap();
-    entered.recv_timeout(Duration::from_secs(3)).unwrap();
+    entered.recv_timeout(A_HANG).unwrap();
     queue.cancel(job.id).unwrap();
     release.send(()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + A_HANG;
     let record = loop {
         let record = queue.get(job.id).unwrap();
         if (record.transparent.as_ref()).is_some_and(|job| job.report.is_some()) {
@@ -251,5 +254,47 @@ fn a_backend_without_it_fails_and_says_so() {
             .unwrap()
             .contains("cannot export with transparency")
     );
+    cleanup_directory(&directory);
+}
+
+/// The folder is refused when it is where media of the project belongs, and
+/// looked at again when its turn comes.
+#[test]
+fn a_folder_that_is_taken_is_refused_now_and_later() {
+    let (mut document, analysis) = two_layers();
+    let directory = test_directory("transparent-place");
+    document.media_pool[0].path = directory.join("footage.mp4");
+    let (started, entered) = crossbeam_channel::unbounded();
+    let (release, wait) = crossbeam_channel::unbounded::<()>();
+    let queue = exporting(
+        move |_| {
+            started.send(()).unwrap();
+            wait.recv_timeout(A_HANG).unwrap();
+            Ok(())
+        },
+        analysis,
+    );
+    let add = |name| queue.enqueue_transparent(&document, ClipId(2), &directory.join(name));
+    let refused = add("footage.mp4").unwrap_err();
+    assert!(matches!(refused, ExportQueueError::OutputFolder(_)));
+    assert!(refused.to_string().contains("which this project uses"));
+    assert!(queue.list().is_empty());
+
+    let first = add("first").unwrap();
+    entered.recv_timeout(A_HANG).unwrap();
+    let second = add("second").unwrap();
+    fs::create_dir(directory.join("second")).unwrap();
+    fs::write(directory.join("second/notes.txt"), "mine").unwrap();
+    release.send(()).unwrap();
+    assert_eq!(
+        wait_for_terminal(&queue, first.id).state,
+        ExportJobState::Completed
+    );
+    // Only the first one was let go, so the second never reached the exporter.
+    let second = wait_for_terminal(&queue, second.id);
+    assert_eq!(second.state, ExportJobState::Failed);
+    let error = second.error.unwrap();
+    assert!(error.contains("already has files in it"), "{error}");
+    assert!(entered.is_empty());
     cleanup_directory(&directory);
 }

@@ -326,3 +326,24 @@ fn each_window_shows_and_cancels_only_its_own_export() {
     assert!(!why_off(&mut bench, "export_movie_start", MOVIE));
     assert!(!why_off(&mut bench, "transparent_export_start", DIALOG));
 }
+
+#[test]
+fn a_folder_where_missing_footage_belongs_is_refused() {
+    let directory = TempDirectory::new("app-transparent-media");
+    let mut document = project(5);
+    document.media_pool.push(
+        serde_json::from_value(serde_json::json!({
+            "id": 1, "path": directory.path("footage.mp4"), "name": "footage.mp4",
+            "duration": 100, "fps": document.fps, "kind": "Video", "resolution": [64, 36],
+            "color_description": kinewright_core::ColorDescription::default(),
+        }))
+        .unwrap(),
+    );
+    let mut bench = open(document, 2);
+    type_folder(&mut bench, &directory.path("footage.mp4"));
+    bench.press("transparent_export_start", DIALOG);
+    assert!(bench.app.export_job.is_none());
+    bench.frame(Vec::new(), DIALOG);
+    assert!(bench.shows("is where footage.mp4 belongs"));
+    assert_eq!(std::fs::read_dir(directory.root()).unwrap().count(), 0);
+}

@@ -397,7 +397,7 @@ fn entries(folder: &Path) -> BTreeSet<PathBuf> {
         .collect()
 }
 
-const ROOMY: &(dyn Fn(&Path) -> Result<u64, MediaError> + Sync) = &|_| Ok(u64::MAX);
+const ROOMY: (usize, FreeSpace<'static>) = (4, &|_| Ok(u64::MAX));
 
 /// Nine frames of 160x88 without a renderer.
 fn plain() -> IsolatedClip {
@@ -421,9 +421,10 @@ fn a_stopped_export_leaves_nothing_behind() {
     let folder = directory.path("card");
     let cancel = ExportCancellation::default();
     let (progress, seen) = crossbeam_channel::unbounded();
-    let run = |cancel: &ExportCancellation, free, stop: &dyn Fn(i64) -> Drawn| {
-        export_frames(&plain(), &folder, cancel, &progress, free, |at| stop(at.0))
-    };
+    let run =
+        |cancel: &ExportCancellation, free: (usize, FreeSpace<'_>), stop: &dyn Fn(i64) -> Drawn| {
+            export_frames(&plain(), &folder, cancel, &progress, free, |at| stop(at.0))
+        };
     let picture = || flat([0.2, 0.2, 0.2, 0.5]);
     let empty = |label: &str| assert_eq!(entries(directory.root()).len(), 0, "{label}");
 
@@ -466,7 +467,9 @@ fn a_stopped_export_leaves_nothing_behind() {
         let full = left.fetch_sub(1, Ordering::SeqCst) <= 0;
         Ok(if full { SPACE_RESERVE } else { u64::MAX })
     };
-    let error = run(&go, &filling, &|_| picture()).unwrap_err().to_string();
+    let error = run(&go, (4, &filling), &|_| picture())
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("disk is almost full"), "{error}");
     empty("full");
 
@@ -525,7 +528,8 @@ fn a_folder_with_files_in_it_is_never_written_to() {
         .unwrap();
     assert_eq!(first, again);
 
-    let refused = |folder: &Path| check_transparent_export_folder(folder).unwrap_err();
+    let refused =
+        |folder: &Path| check_transparent_export_folder(folder, &Document::default()).unwrap_err();
     assert!(refused(&folder.join("card_00001.png")).contains("is not a folder"));
     assert!(refused(&directory.path("a/b")).contains("does not exist"));
     std::os::unix::fs::symlink(&folder, directory.path("link")).unwrap();
@@ -586,7 +590,7 @@ fn a_damaged_file_is_found() {
     let directory = TempDirectory::new("transparent-damage");
     let path = directory.path("frame.png");
     let size = plain().document.resolution;
-    let encode = |pixel| file::encode(flat(pixel).unwrap().as_ref(), size).unwrap();
+    let encode = |pixel| file::encode(flat(pixel).unwrap(), size).unwrap();
     let good = encode([0.2, 0.1, 0.0, 0.5]);
     fs::write(&path, &good.bytes).unwrap();
     assert_eq!(file::check(&path, size).unwrap(), good.bytes.len() as u64);
@@ -599,4 +603,279 @@ fn a_damaged_file_is_found() {
     untagged.drain(33..46);
     fs::write(&path, untagged).unwrap();
     assert!(file::check(&path, size).is_err());
+}
+
+/// Files, a link and a folder that is not there, spelled so that a call could
+/// take the link for what it points to.
+#[test]
+fn a_folder_is_the_same_however_its_end_is_written() {
+    let directory = TempDirectory::new("transparent-spelling");
+    let run = |folder: &Path, render: &dyn Fn() -> Drawn| {
+        let progress = crossbeam_channel::unbounded().0;
+        let cancel = ExportCancellation::default();
+        export_frames(&plain(), folder, &cancel, &progress, ROOMY, |_| render())
+    };
+    fs::create_dir(directory.path("empty")).unwrap();
+    std::os::unix::fs::symlink(directory.path("empty"), directory.path("link")).unwrap();
+    for end in ["link", "link/", "link/."] {
+        let error = run(&directory.root().join(end), &|| {
+            panic!("nothing is drawn for {end}")
+        });
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("link is not a folder"), "{error}");
+    }
+    for (end, name) in [("one/", "one"), ("two/.", "two"), ("empty/.", "empty")] {
+        run(&directory.root().join(end), &|| flat([0.1, 0.1, 0.1, 1.0])).expect(end);
+        assert_eq!(entries(&directory.path(name)).len(), 9);
+        assert!(
+            directory
+                .path(name)
+                .join(format!("{name}_00009.png"))
+                .exists()
+        );
+    }
+    for end in ["..", "one/..", "."] {
+        run(&directory.root().join(end), &|| panic!("nothing is drawn")).expect_err(end);
+    }
+}
+
+#[test]
+fn a_place_where_media_belongs_is_never_taken() {
+    let directory = TempDirectory::new("transparent-media");
+    fs::create_dir_all(directory.path("real/empty")).unwrap();
+    std::os::unix::fs::symlink(directory.path("real"), directory.path("linked")).unwrap();
+    let asset = |id, path: PathBuf| MediaAsset {
+        path,
+        remote_locator: None,
+        id: kinewright_core::AssetId(id),
+        name: format!("media {id}"),
+        duration: TimeCode(9),
+        fps: kinewright_core::Rational::default(),
+        kind: kinewright_core::MediaKind::Video,
+        resolution: None,
+        source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
+        color_description: kinewright_core::ColorDescription::default(),
+        assumed_from: None,
+    };
+    let mut clip = plain();
+    Arc::make_mut(&mut clip.document).media_pool = vec![
+        asset(1, PathBuf::new()),
+        // None of these are there. The last is a picture of an older export.
+        asset(2, directory.path("real/footage.mp4")),
+        asset(3, directory.path("linked/away/film.mp4")),
+        asset(4, directory.path("real/empty/card_00001.png")),
+    ];
+    let run = |folder: &str, render: &dyn Fn() -> Drawn| {
+        let folder = directory.path(folder);
+        let progress = crossbeam_channel::unbounded().0;
+        let cancel = ExportCancellation::default();
+        export_frames(&clip, &folder, &cancel, &progress, ROOMY, |_| render())
+    };
+    let before = entries(&directory.path("real"));
+    for folder in [
+        "real/footage.mp4",
+        "linked/footage.mp4",
+        "real/away",
+        "linked/away",
+        "real/empty",
+    ] {
+        let error = run(folder, &|| panic!("nothing is drawn for {folder}"));
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("which this project uses"), "{error}");
+    }
+    assert_eq!(entries(&directory.path("real")), before);
+    // A name that only starts the same is another place.
+    run("real/footage", &|| flat([0.1, 0.1, 0.1, 1.0])).expect("it is free");
+}
+
+/// What a stopped export removes is in the folder it made, whatever that
+/// folder's name leads to by then, and has a name it gave.
+#[test]
+fn only_the_exports_own_files_are_removed() {
+    let directory = TempDirectory::new("transparent-remove");
+    let (mine, folder) = (directory.path("mine"), directory.path("card"));
+    fs::create_dir(&mine).unwrap();
+    fs::write(mine.join("card_00001.png"), "mine").unwrap();
+    let hidden = || {
+        (entries(directory.root()).into_iter())
+            .find(|path| path.to_string_lossy().contains(".kinewright-export-"))
+            .expect("the hidden folder")
+    };
+    let run = |last: &dyn Fn()| {
+        let progress = crossbeam_channel::unbounded().0;
+        let cancel = ExportCancellation::default();
+        export_frames(&plain(), &folder, &cancel, &progress, ROOMY, |at| {
+            if at == TimeCode(8) {
+                last();
+                return Err(MediaError::Backend("no frame".to_owned()));
+            }
+            flat([0.1, 0.1, 0.1, 1.0])
+        })
+        .unwrap_err()
+    };
+    // The folder is moved, and its name now leads to the person's own files.
+    let moved = directory.path("moved");
+    run(&|| {
+        let path = hidden();
+        fs::rename(&path, &moved).unwrap();
+        std::os::unix::fs::symlink(&mine, &path).unwrap();
+    });
+    assert_eq!(fs::read(mine.join("card_00001.png")).unwrap(), b"mine");
+    assert!(entries(&moved).is_empty());
+    fs::remove_file(hidden()).unwrap();
+
+    // A link in the folder goes, what it points to stays, and so does a file
+    // the export did not write.
+    run(&|| {
+        std::os::unix::fs::symlink(mine.join("card_00001.png"), hidden().join("card_7.png"))
+            .unwrap();
+        fs::write(hidden().join("notes.txt"), "mine").unwrap();
+    });
+    assert_eq!(fs::read(mine.join("card_00001.png")).unwrap(), b"mine");
+    let left = hidden();
+    assert_eq!(entries(&left), BTreeSet::from([left.join("notes.txt")]));
+}
+
+/// The frames held at a time fit in the memory set aside for them, and the
+/// sizes most projects use keep every encoder.
+#[test]
+fn large_pictures_are_held_fewer_at_a_time() {
+    let pace = |size| {
+        let pace = Pace::new(size, 8);
+        (pace.encoders, pace.waiting)
+    };
+    for size in [(1920, 1080), (2560, 1440), (3840, 2160), (4096, 2160)] {
+        assert_eq!(pace(size), (4, 4), "{size:?}");
+    }
+    assert_eq!(pace((5120, 2880)), (2, 2));
+    assert_eq!(pace((7680, 4320)), (1, 1));
+    assert_eq!(pace((8192, 8192)), (1, 0));
+    for size in [
+        (16, 16),
+        (5120, 2880),
+        (6144, 3456),
+        (7680, 4320),
+        (8192, 4320),
+    ] {
+        let memory = Pace::new(size, 8).memory(size);
+        assert!(memory <= 2 << 30, "{size:?}: {memory}");
+    }
+    assert_eq!(Pace::new((1920, 1080), 1).encoders, 1);
+    assert_eq!(Pace::new((1920, 1080), 0).encoders, 1);
+}
+
+/// With one encoder: once it is cancelled, the frame that waits is not encoded.
+#[test]
+fn an_encoder_stops_at_a_cancel_while_the_renderer_is_busy() {
+    let directory = TempDirectory::new("transparent-encoder");
+    let folder = directory.path("card");
+    let cancel = ExportCancellation::default();
+    let (drawing, busy) = crossbeam_channel::bounded::<()>(1);
+    let (asked, asks) = crossbeam_channel::unbounded();
+    let main = std::thread::current().id();
+    let free = |_: &Path| {
+        if std::thread::current().id() != main {
+            if !cancel.is_cancelled() {
+                busy.recv().unwrap();
+                cancel.cancel();
+            }
+            asked.send(()).unwrap();
+        }
+        Ok(u64::MAX)
+    };
+    let progress = crossbeam_channel::unbounded().0;
+    let result = export_frames(&plain(), &folder, &cancel, &progress, (1, &free), |at| {
+        if at == TimeCode(2) {
+            // One frame is being written and one waits.
+            drawing.send(()).unwrap();
+            asks.recv().unwrap();
+            let next = asks.recv_timeout(std::time::Duration::from_millis(500));
+            assert!(next.is_err(), "the waiting frame was encoded");
+        }
+        flat([0.1, 0.1, 0.1, 1.0])
+    });
+    assert!(matches!(result, Err(MediaError::Cancelled)), "{result:?}");
+    assert!(entries(directory.root()).is_empty());
+}
+
+/// A shot at half the project's frame rate, as the clip that shows it and as a
+/// layer inside it.
+#[test]
+fn a_shot_with_its_own_frame_rate_matches_the_renderers_own_picture() {
+    if fixture_gpu_or_skip().is_none() {
+        return;
+    }
+    let key = |at, value| Keyframe {
+        at: TimeCode(at),
+        value,
+        interpolation: KeyframeInterpolation::Linear,
+        tangent_in: 0,
+        tangent_out: 0,
+    };
+    let mut fading = opacity(1, 100);
+    fading.keyframes = std::collections::BTreeMap::from([(
+        "percent".to_owned(),
+        AutomationCurve {
+            keyframes: vec![key(0, 10), key(8, 90)],
+            motion: None,
+        },
+    )]);
+    let layers = document(vec![
+        solid(1, GREY, BlendMode::Normal, vec![]),
+        solid(2, ORANGE, BlendMode::Normal, vec![fading]),
+    ]);
+    let mut project = grouped(&layers, 1, &[2]);
+    let slower =
+        kinewright_core::Rational::new(project.fps.numerator(), project.fps.denominator() * 2)
+            .unwrap();
+    project.composites[0].fps = slower;
+    let shown = shot_clip(&mut project, 1);
+    let id = shown.id.0;
+    clip_mut(&mut project, 1).source_range.end = TimeCode(18);
+    project.duration = TimeCode(18);
+    project.validate().expect("the shot plays at half the rate");
+    // Each frame of the shot shows for two of the project's.
+    compare(
+        "own rate",
+        &project,
+        id,
+        &[0, 1, 9, 17],
+        &Arc::new(LutLibrary::default()),
+    );
+    let directory = TempDirectory::new("transparent-rate");
+    let run = |clip, name: &str| {
+        export(&project, clip, &directory.path(name), LutLibrary::default()).expect("it exports")
+    };
+    let (whole, inside) = (run(id, "whole"), run(2, "inside"));
+    assert_eq!((whole.frames, whole.fps), (18, project.fps));
+    assert_eq!((inside.frames, inside.fps), (9, slower));
+    let alpha = |name: &str, frame: u32| {
+        let image = read(&directory.path(name).join(format!("{name}_{frame:05}.png")));
+        image.get_pixel(3, 3).0[3]
+    };
+    for frame in [1, 4, 9] {
+        for shown in [frame * 2 - 1, frame * 2] {
+            let (whole, inside) = (alpha("whole", shown), alpha("inside", frame));
+            assert!(whole.abs_diff(inside) <= 64, "{shown}: {whole} {inside}");
+        }
+    }
+    assert_ne!(alpha("inside", 1), alpha("inside", 9));
+}
+
+/// The engine shared by callers without a source grant, as every other export.
+#[test]
+fn media_without_a_grant_refuses_an_export_with_transparency() {
+    if fixture_gpu_or_skip().is_none() {
+        return;
+    }
+    let directory = TempDirectory::new("transparent-grant");
+    let session = crate::FfmpegMediaEngine::legacy_fixture().expect("the engine starts");
+    let engine: &crate::FfmpegMediaEngine = &session;
+    let progress = crossbeam_channel::unbounded().0;
+    let cancel = ExportCancellation::default();
+    let refused = engine.export_transparent(&plain(), &directory.path("card"), cancel, progress);
+    assert!(
+        matches!(refused, Err(MediaError::MediaAdmissionRequired)),
+        "{refused:?}"
+    );
 }
