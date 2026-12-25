@@ -1588,25 +1588,37 @@ fn mo3_a_shot_is_mapped_at_every_place_it_is_shown() {
     assert!(!record.av_landmarks.is_determined());
 }
 
-/// A title in a shot is judged for delivery like any other, but is never
-/// reported as checked on the output.
+/// A title in a shot is judged for delivery like any other, and is expected
+/// on the output at each place the shot is shown.
 #[test]
-fn mo3_text_inside_a_shot_is_listed_and_left_unresolved() {
-    let (document, _) = shot_document();
+fn mo3_text_inside_a_shot_is_expected_where_the_shot_puts_it() {
+    let (mut document, shown) = shot_document();
     let manifest = manifest(&document);
     let record = derive(&document, &manifest, &[], &annotations()).unwrap();
     let frames = |start, end| times(TimeCode(start)..TimeCode(end), document.fps).unwrap();
     let titles: Vec<_> = record.overlays.titles.known().collect();
     assert_eq!(titles.len(), 2);
-    for (title, output) in titles.iter().zip([frames(60, 90), frames(120, 140)]) {
+    let tracks = &document.composites[0].tracks;
+    let text = (tracks.iter().flat_map(|track| &track.clips))
+        .find_map(|clip| match &clip.content {
+            ClipContent::Title(title) => Some(title),
+            _ => None,
+        })
+        .unwrap();
+    let bounds = kinewright_core::title_layout(text, settings(&document).resolution)
+        .unwrap()
+        .visual_bounds;
+    let places = [frames(60, 90), frames(120, 140)].into_iter().zip(shown);
+    for (title, (output, through)) in titles.iter().zip(places) {
         assert_eq!(title.element, ClipId(3));
+        assert_eq!(title.through, [through]);
         assert_eq!(title.text, OverlayText::Expected("Take 2".into()));
         assert_eq!(title.cue, output);
         assert_eq!(title.visible.len(), 1);
         assert_eq!(title.visible[0].output, output);
-        assert_eq!(title.visible[0].bounds, Err(OverlayUnknown::InsideShot));
+        assert_eq!(title.visible[0].bounds, Ok(bounds));
     }
-    assert!(!record.overlays.is_resolved());
+    assert!(record.overlays.is_resolved());
     assert!(
         delivery_eligibility(&record).contains(&DeliveryException::Element {
             element: ClipId(3),
@@ -1619,6 +1631,179 @@ fn mo3_text_inside_a_shot_is_listed_and_left_unresolved() {
     let record = derive(&document, &manifest, &[], &declared).unwrap();
     assert!(record.overlays.titles.known().all(|title| title.sourced));
     assert!(record.overlays.annotated_off_output.is_empty());
+
+    // Under a blend mode its place is known but its pixels are not: only the
+    // use that has it is unresolved.
+    (document
+        .tracks
+        .iter_mut()
+        .flat_map(|track| &mut track.clips))
+    .find(|clip| clip.id == shown[1])
+    .unwrap()
+    .blend_mode = kinewright_core::BlendMode::Screen;
+    let record = derive(&document, &manifest, &[], &annotations()).unwrap();
+    let bounds: Vec<_> = (record.overlays.titles.known())
+        .map(|title| title.visible[0].bounds)
+        .collect();
+    assert!(bounds[0].is_ok());
+    assert_eq!(bounds[1], Err(OverlayUnknown::BlendMode));
+    assert!(!record.overlays.is_resolved());
+}
+
+/// A title is laid out for the raster its shot is drawn at, which may have
+/// room for a line the export has not, or the other way round.
+#[test]
+fn mo3_text_inside_a_shot_is_laid_out_at_the_size_of_the_shot() {
+    type Case<'a> = (&'a str, (u32, u32), &'a [(u32, u32)], (u32, u32), bool);
+    let long = &"Twelve signs".repeat(10);
+    let short = &"Twelve signs".repeat(5);
+    let (large, small) = ((1920, 1080), (320, 180));
+    let fits = |text: &str, size| {
+        let title = Title {
+            text: text.into(),
+            ..Title::default()
+        };
+        kinewright_core::title_layout(&title, size).is_some()
+    };
+    let tiny = (160, 90);
+    assert!(fits(long, large) && !fits(long, small) && fits(short, large) && !fits(short, tiny));
+
+    // The text, the project's size, those of the shots from the outside in,
+    // the export's size, and whether the line fits where it is drawn.
+    let cases: [Case<'_>; 7] = [
+        (long, small, &[large], small, true),
+        (short, large, &[tiny], large, false),
+        (long, small, &[(640, 360), large], small, true),
+        (short, large, &[large, tiny], large, false),
+        (short, tiny, &[tiny, large], tiny, true),
+        // A smaller export draws the shots smaller too.
+        (long, large, &[large], small, false),
+        (short, large, &[(960, 540), large], (960, 540), true),
+    ];
+    for (text, project, shots, export, fit) in cases {
+        let mut document = doc(Vec::new(), vec![track(1, vec![title(3, 0, text, false)])]);
+        for (index, size) in (1..).zip(shots.iter().rev()) {
+            let inside = document.tracks[0].clips[0].id;
+            let make = kinewright_core::Operation::MakeComposite {
+                composite: kinewright_core::CompositeId(index),
+                name: format!("Shot {index}"),
+                clips: vec![inside],
+            };
+            kinewright_core::apply_batch(&mut document, &[make]).unwrap();
+            document.composites.last_mut().unwrap().resolution = *size;
+        }
+        document.resolution = project;
+        document.validate().unwrap();
+        let mut settings = settings(&document);
+        settings.resolution = export;
+        let manifest = manifest(&document);
+        let input = ReviewExpectationInput {
+            document: &document,
+            snapshot: SNAPSHOT,
+            input_manifest: &manifest,
+            settings: &settings,
+            transcripts: &[],
+        };
+        let record = derive_review_expectations(&input, &annotations()).unwrap();
+        let titles: Vec<_> = record.overlays.titles.known().collect();
+        let case = format!(
+            "{} characters, {project:?} {shots:?} {export:?}",
+            text.len()
+        );
+        assert_eq!(titles.len(), 1, "{case}");
+        assert_eq!(titles[0].through.len(), shots.len(), "{case}");
+        let unavailable = OverlayUnknown::TextLayoutUnavailable;
+        let expected = if fit {
+            (
+                OverlayText::Expected(text.into()),
+                OverlayPixels::RenderedText,
+            )
+        } else {
+            (
+                OverlayText::Unknown(unavailable),
+                OverlayPixels::Unknown(unavailable),
+            )
+        };
+        assert_eq!(
+            (titles[0].text.clone(), titles[0].pixels),
+            expected,
+            "{case}"
+        );
+        let placed = &titles[0].visible[0].bounds;
+        assert_eq!(placed.is_ok(), fit, "{case}: {placed:?}");
+        assert_eq!(record.overlays.is_resolved(), fit, "{case}");
+    }
+}
+
+/// A title a track matte touches keeps its time and says why nobody can check
+/// it, on frames where the matte is empty too. The recording in the matte's
+/// place is expected only where it is drawn.
+#[test]
+fn mo5_a_title_in_a_shot_with_a_matte_is_expected_and_unresolved() {
+    let (document, shown) = shot_document();
+    let shaped = |document: &mut Document, clip: ClipId, track: u64| {
+        let shots = document
+            .composites
+            .iter_mut()
+            .flat_map(|shot| &mut shot.tracks);
+        (document.tracks.iter_mut().chain(shots))
+            .flat_map(|track| &mut track.clips)
+            .find(|it| it.id == clip)
+            .unwrap()
+            .track_matte = Some(kinewright_core::TrackMatte {
+            track: TrackId(track),
+            channel: kinewright_core::MatteChannel::Alpha,
+            invert: false,
+        });
+    };
+    let bounds = |document: &Document| {
+        let manifest = manifest(document);
+        let record = derive(document, &manifest, &[], &annotations()).unwrap();
+        assert_eq!(
+            record.overlays.is_resolved(),
+            record
+                .overlays
+                .titles
+                .known()
+                .all(|title| title.visible[0].bounds.is_ok())
+        );
+        let overlays = (record.overlays.titles.known())
+            .filter(|title| title.element == ClipId(3))
+            .map(|title| {
+                let first = title.visible.first().unwrap();
+                let whole = title.visible.len() == 1 && first.output == title.cue;
+                (title.through.clone(), whole, first.bounds.err())
+            })
+            .collect::<Vec<_>>();
+        (overlays, nested(&record, ReviewLane::Video).len())
+    };
+    let matte = Some(OverlayUnknown::TrackMatte);
+    let both = |first, second| {
+        vec![
+            (vec![shown[0]], true, first),
+            (vec![shown[1]], true, second),
+        ]
+    };
+    assert_eq!(bounds(&document), (both(None, None), 2));
+
+    // On the title, from a picture there for only part of its time.
+    let mut on_title = document.clone();
+    let shape = track(90, vec![title(91, 5, "O", false)]);
+    on_title.composites[0].tracks.push(shape.clone());
+    shaped(&mut on_title, ClipId(3), 90);
+    on_title.validate().unwrap();
+    let (seen, recordings) = bounds(&on_title);
+    assert_eq!(seen, both(matte, matte));
+    assert_eq!(recordings, 2);
+
+    // On one clip that shows the shot, from a track with nothing on it then.
+    let mut on_shot = document.clone();
+    on_shot.tracks.push(shape);
+    shaped(&mut on_shot, shown[1], 90);
+    on_shot.validate().unwrap();
+    let (seen, recordings) = bounds(&on_shot);
+    assert_eq!(seen, both(None, matte));
+    assert_eq!(recordings, 1, "the hidden recording is not on the output");
 }
 
 /// Nothing hidden or silent inside a shot is expected on the output.

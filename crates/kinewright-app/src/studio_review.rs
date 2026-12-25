@@ -9,6 +9,7 @@ use kinewright_project::{
 };
 
 use crate::ja1_attachment::Action;
+use crate::studio_review_ranges::{self, ReviewPlace};
 
 pub(crate) struct ReviewRefresh(pub(crate) Option<ReviewStatus>);
 
@@ -81,7 +82,20 @@ pub(crate) struct OutputReview {
     save_notice: Option<String>,
     /// The project the save line belongs to.
     save_project: Option<kinewright_project::bundle_records::ProjectId>,
+    /// Where the person asked to be taken, until the app goes there.
+    place: Option<ReviewPlace>,
+    /// Why the app could not go to the last one.
+    place_note: Option<PlaceNote>,
 }
+
+struct PlaceNote {
+    text: String,
+    /// The versions on show when it was written: it is about one of them.
+    versions: ShownVersions,
+}
+
+/// The selected version and the one whose review runs or waits.
+type ShownVersions = [Option<SnapshotKey>; 2];
 
 struct AnnotationDraft {
     version: SnapshotKey,
@@ -193,6 +207,7 @@ impl OutputReview {
             self.save_project = project.cloned();
             self.save_status = None;
             self.save_notice = None;
+            self.place_note = None;
         }
         if save_notice.is_some() {
             self.save_notice = save_notice;
@@ -206,6 +221,26 @@ impl OutputReview {
         }
     }
 
+    /// The place whose "Show" was clicked, once.
+    pub(crate) fn take_place(&mut self) -> Option<ReviewPlace> {
+        self.place.take()
+    }
+
+    /// Say why the app stayed, until another version or project is on show.
+    pub(crate) fn note_place(&mut self, text: String, selected: Option<&SnapshotKey>) {
+        let versions = self.shown_versions(selected);
+        self.place_note = Some(PlaceNote { text, versions });
+    }
+
+    pub(crate) fn clear_place_note(&mut self) {
+        self.place_note = None;
+    }
+
+    fn shown_versions(&self, selected: Option<&SnapshotKey>) -> ShownVersions {
+        let reviewed = self.status.as_ref().map(|it| it.token.snapshot.clone());
+        [selected.cloned(), reviewed]
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -216,6 +251,8 @@ impl OutputReview {
         if save_status.is_some() {
             self.save_status = save_status;
         }
+        let versions = self.shown_versions(selected);
+        self.place_note.take_if(|note| note.versions != versions);
         let version = selected;
         let view = ReviewView::new(details, selected);
         ui.separator();
@@ -248,9 +285,12 @@ impl OutputReview {
             {
                 ui.label(reason);
                 for finding in findings {
-                    ui.label(format!("· {}", finding.note));
+                    self.place =
+                        studio_review_ranges::show_finding(ui, finding).or(self.place.take());
                 }
             }
+            let ranges = studio_review_ranges::of_phase(&status.phase);
+            self.place = studio_review_ranges::show_ranges(ui, &ranges).or(self.place.take());
             ui.horizontal(|ui| {
                 if !status.stop_pending
                     && matches!(
@@ -267,7 +307,16 @@ impl OutputReview {
             });
         }
 
+        if let Some(note) = &self.place_note {
+            ui.label(&note.text);
+        }
         show_receipt(ui, view.receipt);
+        if let Some(receipt) = view.sealed {
+            ui.push_id("sealed ranges", |ui| {
+                let ranges = studio_review_ranges::of_receipt(receipt);
+                self.place = studio_review_ranges::show_ranges(ui, &ranges).or(self.place.take());
+            });
+        }
         if let Some(save) = self.show_save(ui, view.sealed) {
             control = Some(save);
         }

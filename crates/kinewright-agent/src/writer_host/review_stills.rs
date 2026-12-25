@@ -1971,6 +1971,7 @@ impl HostCommandOwner {
                 binding,
                 row: RequiredReviewRow::IndependentVisualReview,
                 result: validated.row_result,
+                ranges: Vec::new(),
             },
         )?;
         Ok((validated, status))
