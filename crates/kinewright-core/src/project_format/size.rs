@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::composite::Timeline;
 use crate::{
     Clip, ClipContent, ClipId, CompositeId, Document, Effect, EffectId, MAIN_TIMELINE, ParamValue,
-    TimeCode, Track, TrackKind, is_matte_capable_color_node, matte_window_parameter_names,
-    title_layout,
+    TimeCode, Track, TrackKind, is_matte_capable_color_node, mask_window_parameter_names,
+    matte_window_parameter_names, title_layout, window_count_parameter,
 };
 use mattes::{MattePair, matte_groups, matte_pairs};
 
@@ -397,11 +397,12 @@ impl Layer<'_> {
         if cannot_crop || (shifted && uses(&edges)) {
             checks.push(FormatCheck::Crop);
         }
-        if shifted && uses(&|effect| effect.name == "mask") {
+        // A turned window does not lean with a picture that is stretched.
+        if uses(&|effect| effect.name == "mask" && (shifted || has_window(effect, true))) {
             checks.push(FormatCheck::Mask);
         }
-        // A turned window does not lean with a picture that is stretched.
-        if uses(&|effect| has_window(effect, !shifted)) {
+        if uses(&|effect| is_matte_capable_color_node(&effect.name) && has_window(effect, !shifted))
+        {
             checks.push(FormatCheck::PowerWindow);
         }
         checks
@@ -608,17 +609,23 @@ fn has_window(effect: &Effect, turned: bool) -> bool {
             || (effect.static_integer_parameter(name)).is_some_and(|value| value != 0)
     };
     // Keys replace the stored count.
-    let count = "matte_window_count";
+    let count = window_count_parameter(&effect.name);
     let keys = effect.keyframes.get(count);
     let windows = keys
         .and_then(|curve| curve.keyframes.iter().map(|key| key.value).max())
         .or_else(|| effect.static_integer_parameter(count));
     let windows = windows.map_or(0, |count| usize::try_from(count).unwrap_or(0));
-    is_matte_capable_color_node(&effect.name)
-        && set("matte_enabled")
+    let names = |window| {
+        if effect.name == "mask" {
+            mask_window_parameter_names(window)
+        } else {
+            matte_window_parameter_names(window)
+        }
+    };
+    (effect.name == "mask" || set("matte_enabled"))
         && (0..windows.min(crate::MATTE_WINDOW_LIMIT)).any(|window| {
             !turned
-                || matte_window_parameter_names(window).is_some_and(|names| {
+                || names(window).is_some_and(|names| {
                     names
                         .iter()
                         .any(|n| n.ends_with("rotation_centidegrees") && set(n))

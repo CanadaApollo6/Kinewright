@@ -58,9 +58,17 @@ pub struct MotionSample {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum MotionTarget {
-    Graphic { motion: TrackMotion },
+    Graphic {
+        motion: TrackMotion,
+    },
     Mask,
-    MatteWindow { window: u8 },
+    MatteWindow {
+        window: u8,
+    },
+    /// One window of a mask that holds windows.
+    MaskWindow {
+        window: u8,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -88,14 +96,16 @@ pub struct MotionTrack {
 }
 
 impl Document {
+    /// Whether a motion track moves a window of this effect, or a mask's
+    /// single shape.
     #[must_use]
-    pub fn has_linked_colour_windows(&self, clip: ClipId, effect: EffectId) -> bool {
+    pub fn has_linked_windows(&self, clip: ClipId, effect: EffectId) -> bool {
         self.motion_tracks.values().any(|track| {
             track.timeline == self.timeline_id()
                 && track.followers.iter().any(|link| {
                     link.clip == clip
                         && link.effect == effect
-                        && matches!(link.target, MotionTarget::MatteWindow { .. })
+                        && !matches!(link.target, MotionTarget::Graphic { .. })
                 })
         })
     }
@@ -120,7 +130,10 @@ fn target_key(follower: &MotionFollower) -> (ClipId, EffectId, u8) {
     let kind = match follower.target {
         MotionTarget::Graphic { .. } => 0,
         MotionTarget::Mask => 1,
-        MotionTarget::MatteWindow { window } => 2 + window,
+        // One effect is a mask or a colour node, so their windows share numbers.
+        MotionTarget::MatteWindow { window } | MotionTarget::MaskWindow { window } => {
+            window.saturating_add(2)
+        }
     };
     (follower.clip, follower.effect, kind)
 }
@@ -136,8 +149,9 @@ fn valid_target(
                 && (!motion.scale() || motion_mode.scale())
                 && (!motion.rotation() || motion_mode.rotation())
         }
-        MotionTarget::Mask => effect.name == "mask",
+        MotionTarget::Mask => effect.name == "mask" && !effect.has_stored_mask_window(0),
         MotionTarget::MatteWindow { window } => effect.has_stored_matte_window(window),
+        MotionTarget::MaskWindow { window } => effect.has_stored_mask_window(window),
     }
 }
 

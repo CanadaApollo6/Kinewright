@@ -923,7 +923,7 @@ pub enum OpError {
     MissingMotionTrack(String),
     #[error("motion track {0} still has linked followers")]
     MotionTrackInUse(String),
-    #[error("Detach the linked colour windows on this effect before removing a window.")]
+    #[error("Detach the linked windows on this effect before removing a window.")]
     LinkedColourWindows,
     #[error("asset {0} already exists")]
     DuplicateAsset(AssetId),
@@ -4473,12 +4473,12 @@ fn check_window_count(
     effect: &Effect,
     count: i64,
 ) -> Result<(), OpError> {
-    if count
-        < effect
-            .static_integer_parameter("matte_window_count")
-            .unwrap_or_default()
-        && doc.has_linked_colour_windows(clip, effect.id)
-    {
+    let stored = effect
+        .static_integer_parameter(crate::window_count_parameter(&effect.name))
+        .unwrap_or_default();
+    // A mask that follows as a single shape has no window to hand the track to.
+    let from_single_shape = effect.name == "mask" && stored == 0 && count > 0;
+    if (count < stored || from_single_shape) && doc.has_linked_windows(clip, effect.id) {
         return Err(OpError::LinkedColourWindows);
     }
     Ok(())
@@ -4503,7 +4503,7 @@ fn set_effect_param(
         })?;
     let effect = &clip.effects[effect_index];
     validate_effect_parameter(&effect.name, name, &value)?;
-    if name == "matte_window_count"
+    if name == crate::window_count_parameter(&effect.name)
         && let ParamValue::Integer(count) = value
     {
         check_window_count(doc, clip_id, effect, count)?;
@@ -4839,7 +4839,7 @@ fn copy_clip_attributes(
                 to_id,
                 &result[index],
                 effect
-                    .static_integer_parameter("matte_window_count")
+                    .static_integer_parameter(crate::window_count_parameter(&effect.name))
                     .unwrap_or_default(),
             )?;
             let keyframes = if include_keyframes {
@@ -5413,6 +5413,9 @@ fn validate_curve(
 /// Every other matte control, including the mix, the window geometry, and
 /// every qualifier scalar, keeps every interpolation.
 ///
+/// A mask's `window_count` and `combine_token`, and each of its windows'
+/// `shape_token` and `invert`, follow the matte rule.
+///
 /// AU2 §2.2 adds an audio branch: on any [`is_audio_effect`] name, `bypass`,
 /// `detector`, and `true_peak` are hold-only and nothing else is — a frequency,
 /// a gain, a Q, and a time constant all keep every interpolation.
@@ -5425,6 +5428,9 @@ fn validate_curve(
 pub fn is_hold_only_parameter(effect_name: &str, name: &str) -> bool {
     if crate::is_audio_effect(effect_name) {
         return matches!(name, "bypass" | "detector" | "true_peak" | "harmonic_count");
+    }
+    if effect_name == "mask" {
+        return crate::mask_windows::is_hold_only_mask_parameter(name);
     }
     let Some(kind) = crate::ColorNodeKind::from_effect_name(effect_name) else {
         return false;

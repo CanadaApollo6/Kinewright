@@ -286,6 +286,16 @@ impl Effect {
                 .is_some_and(|count| i64::from(window) < count)
     }
 
+    /// Whether a mask stores this window, independent of animated visibility.
+    #[must_use]
+    pub fn has_stored_mask_window(&self, window: u8) -> bool {
+        self.name == "mask"
+            && usize::from(window) < crate::MATTE_WINDOW_LIMIT
+            && self
+                .static_integer_parameter(crate::MASK_WINDOW_COUNT_PARAMETER)
+                .is_some_and(|count| i64::from(window) < count)
+    }
+
     /// Produce an ephemeral static effect for one rendered frame.
     #[must_use]
     pub fn evaluated_at(&self, at: TimeCode) -> Self {

@@ -40,6 +40,7 @@ mod enabled_runs;
 mod import_record;
 mod incident;
 mod journal;
+mod mask_windows;
 mod media;
 mod model;
 mod motion_timing;
@@ -236,6 +237,10 @@ pub use incident::{
     rec709_compatible, recovery_description, should_flush, truncate_to_serialized_bytes,
 };
 pub use journal::JournalCommand;
+pub use mask_windows::{
+    MASK_COMBINE_PARAMETER, MASK_INVERT_PARAMETER, MASK_WINDOW_COUNT_PARAMETER,
+    mask_window_conversion, mask_window_parameter_names, mask_windows, window_count_parameter,
+};
 pub use motion_track::{
     MotionCorrection, MotionFollower, MotionSample, MotionTarget, MotionTrack, TrackMotion,
 };

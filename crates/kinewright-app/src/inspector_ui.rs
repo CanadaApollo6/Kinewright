@@ -1829,7 +1829,7 @@ impl LookInspectorContext<'_> {
         label: &str,
     ) -> egui::Response {
         ui.add_enabled(
-            !self.document.has_linked_colour_windows(clip, effect),
+            !self.document.has_linked_windows(clip, effect),
             egui::Button::new(label).small(),
         )
         .on_disabled_hover_text(
@@ -3173,7 +3173,7 @@ fn matte_section(
                 clip,
                 effect,
                 &params,
-                document.has_linked_colour_windows(clip.id, effect.id),
+                document.has_linked_windows(clip.id, effect.id),
                 pending,
             );
         });
