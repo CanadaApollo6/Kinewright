@@ -17622,15 +17622,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (508_072, 5_660),
+            (511_249, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 338_916,
+            registry_metrics.input_schema_bytes, 341_091,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 140_766,
+            registry_metrics.description_bytes, 141_602,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -23813,12 +23813,13 @@ mod tests {
     /// MO3 adds the seven composite shot operations and `get_composite_shot`,
     /// registry-only. MO6 generates `set_title_reveal_curve` and
     /// `set_template_fields`. MO5 generates `set_clip_track_matte`.
+    /// M13 generates `set_project_format`.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 173);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 174);
         assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 97);
-        assert_eq!(operation_tools().unwrap().len(), 74);
+        assert_eq!(operation_tools().unwrap().len(), 75);
         let generated = operation_tools().unwrap();
         for name in [
             "upsert_effect_keyframe",

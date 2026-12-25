@@ -293,6 +293,9 @@ pub struct EditPlanPreview {
     pub before_duration_frames: i64,
     pub after_duration_frames: i64,
     pub destructive_operations: Vec<String>,
+    /// What a new picture size does, for a plan that sets one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_change: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -431,6 +434,7 @@ fn plan_preview(
             .filter(|operation| is_destructive_operation(operation))
             .map(|operation| crate::schema::operation_tool_name(operation.edit()).to_owned())
             .collect(),
+        size_change: crate::project_format::preview(before, operations),
     }
 }
 

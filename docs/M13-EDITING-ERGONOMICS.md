@@ -120,6 +120,69 @@ media of copied clips out of the project, the copy is let go.
 once and undone once. It refuses IDs that are in use. An agent uses
 [`plan_paste_clips`](AGENT-EDITING-REVIEW.md#copy-and-paste-clips).
 
+## Picture size and frame rate
+
+**Project > Project settings...** in the editor changes the format of the whole project:
+landscape, portrait and square presets, or any size with even sides from 16 to 8192
+pixels. One undo brings the old format back. Before you apply a size, the dialog lists what
+it does to this project.
+
+### What a new size does
+
+- **Placed layers.** Places and scales are stored as a share of the frame, and those
+  numbers do not change. A layer 25% right of the centre stays 25% right of it, which is
+  480 pixels in a 1920 pixel wide frame and 270 in a 1080 pixel wide one. The dialog
+  lists each layer that does not fill the frame, with its distance from the middle and its
+  size in both frames. A layer with keys shows its first frame.
+- **Footage.** Footage fills the frame, so a frame of another shape would stretch it.
+  **Crop instead of stretching** is on to begin with. It crops footage about its middle
+  with an ordinary reframe effect, which you can then move onto the subject. A crop that
+  already has the shape of the frame takes the new shape and keeps its focus and its keys.
+  Footage you scaled unevenly keeps the shape it had.
+- **Stills** that have the fit they were imported with are fitted again and shown whole.
+- **Track mattes.** A clip and what shapes it stay in register. Because the crop enlarges
+  footage, a still that shapes it, or is shaped by it, is scaled by as much instead of
+  being fitted again. It can then be larger than the frame, like the footage.
+- **Titles and captions** are laid out again in the new frame.
+- **Composite shots** that have the project's old size take the new one at every depth,
+  saved graphics included. Shots of another size keep it, and a resized shot inside one of
+  them is cropped to the shape it had there.
+- **Preview, Studio and export** read the size from the project. The export dialog starts
+  from it. A delivery preset of the project's own shape now exports the picture as it
+  previews. Before, it replaced the crops of a project that already had that shape.
+
+A size of the same shape, such as 3840x2160 for 1920x1080, only changes the number of
+pixels.
+
+### To check
+
+Some things cannot follow by themselves. The dialog names each layer that has one under
+**To check**, and an agent gets the same list.
+
+| Listed as | When |
+|---|---|
+| Crop | cropped edges on footage that is cropped, a crop to a shape of its own or with a keyed shape, or a shape no crop can have (narrower than 1:10 or wider than 4:1) |
+| Mask | a mask on footage that is cropped, or on a title, colour, adjustment or resized shot |
+| Power window | the same for a colour window, and a turned window on anything that takes another shape |
+| Track matte | a clip and its matte that did not move as one: they have different places, crops or keys, or the matte is a title, a colour or a resized shot |
+| Motion track | every layer that follows a track, or the tracked clip if none does, at any new size. A track belongs to the size it was made at, so track the subject again |
+
+Colour keys work on the colour alone and need no check.
+
+### Frame rate
+
+The frame rate can change only while the project has no clips, markers, motion tracks or
+synchronized angles. All of those store frame numbers at the project's rate, and most would
+fall between two frames at another rate. The dialog names what is in the way. There is no
+conversion yet.
+
+### The operation
+
+`SetProjectFormat { resolution, fps, keep_shapes }` is one operation. It is always the
+project's, also when it is applied inside a shot. The limits are checked when the format
+changes, so a project that already has another size still opens and keeps it. An agent uses
+[`set_project_format`](AGENT-EDITING-REVIEW.md#picture-size-and-frame-rate).
+
 ## Markers
 
 Markers live on `Document` and contain an id, project-frame position, label,

@@ -996,6 +996,11 @@ impl Heap for Operation {
                 operation,
             } => sum([composite.measured(layout), operation.measured(layout)]),
             Self::PasteClips { mode: _, clips } => clips.measured(layout),
+            Self::SetProjectFormat {
+                resolution: _,
+                fps,
+                keep_shapes: _,
+            } => fps.measured(layout),
         }
     }
 }

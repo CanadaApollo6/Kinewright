@@ -103,6 +103,29 @@ The answer lists the new clip IDs, any tracks it adds, and the clips it replaces
 (`replaced_clips`) or cuts into (`shortened_clips`). Commit `prepared_edit_plan` with
 `commit_edit_plan`.
 
+## Picture size and frame rate
+
+`get_timeline_state` starts with the project's size and rate. `set_project_format` changes
+them, on its own or in a prepared plan:
+
+```json
+{
+  "op": "set_project_format",
+  "resolution": [1080, 1920],
+  "fps": {"numerator": 30, "denominator": 1},
+  "keep_shapes": true
+}
+```
+
+Send both values, and repeat the one that stays. Without `keep_shapes`, footage is stretched
+over a frame of another shape. The preview of the prepared plan has a `size_change` with the
+clips this crops or stretches, the layers that move with their place and size in pixels
+before and after, and what `to_check` afterwards. Each list has a `total` and at most 100
+entries. The rate is refused, with the reason, while the project has
+clips or anything else that counts frames. See
+[what a new size does](M13-EDITING-ERGONOMICS.md#picture-size-and-frame-rate). Studio tasks
+cannot change the format.
+
 ## Loop an edit point
 
 In the desktop editor, park the playhead near a cut and press

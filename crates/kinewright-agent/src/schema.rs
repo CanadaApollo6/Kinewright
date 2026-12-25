@@ -362,6 +362,7 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::InComposite { .. } => "in_composite",
         Operation::SetClipTrackMatte { .. } => "set_clip_track_matte",
         Operation::PasteClips { .. } => "paste_clips",
+        Operation::SetProjectFormat { .. } => "set_project_format",
     }
 }
 
@@ -580,6 +581,7 @@ fn operation_tool(
                 | "upsert_audio_bus"
                 | "set_audio_master"
                 | "set_pan_law"
+                | "set_project_format"
         ))
         .open_world(false);
     let opening_clause = match variant.as_str() {
@@ -603,6 +605,7 @@ fn operation_tool(
         "BreakComposite" => ", replacing a composite shot's clip with copies of its contents".to_owned(),
         "InComposite" => ", editing inside a composite shot with one ordinary operation".to_owned(),
         "SetClipTrackMatte" => ", giving a clip the shape of another video track: a track matte, such as footage showing through title letters. A null matte is the only clear, and an omitted one is an error".to_owned(),
+        "SetProjectFormat" => ", setting the project's picture size and frame rate".to_owned(),
         _ => String::new(),
     };
     let mut description = format!(
@@ -780,6 +783,9 @@ fn operation_tool(
         // MO5: what the shape is, then what else on the timeline changes.
         "SetClipTrackMatte" => description.push_str(
             " matte.track is another video track of the same timeline. At each frame the clip shows where that track's picture is opaque (channel alpha, the default) or bright (luma), or the opposite with invert. The track's own effects, transform, keys and mask count. Where the track is empty the clip is hidden, or whole when inverted. The track is not drawn on its own while a visible clip uses it; its sound still plays. A track cannot shape itself, directly or through other mattes, and cannot be removed while in use.",
+        ),
+        "SetProjectFormat" => description.push_str(
+            " get_timeline_state shows the current size and fps. Send both, repeating the one that stays. Sides are even, from 16 to 8192. Composite shots that had the old size follow; others keep theirs. Positions and scales stay the same share of the frame. Footage is stretched over a frame of another shape unless keep_shapes is true, which crops it. preview.size_change of the prepared plan lists the clips this stretches or crops, the layers that move, and what to check afterwards. The rate changes only while the project has no clips, markers, motion tracks or synchronized angles. Ask the person before changing the format of a project with clips.",
         ),
         _ => {}
     }
@@ -1209,6 +1215,7 @@ mod tests {
                 "in_composite",
                 // MO5, track mattes.
                 "set_clip_track_matte",
+                "set_project_format",
             ]
         );
         for definition in tools {

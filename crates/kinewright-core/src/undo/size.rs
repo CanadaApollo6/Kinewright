@@ -106,6 +106,18 @@ fn overwrite_fan_out(
     Ok((live, encoded))
 }
 
+/// A crop is one more effect on every clip that would be stretched.
+fn crop_fan_out(document: &Document, resolution: (u32, u32)) -> (u64, u64) {
+    let stretched = crate::size_change(document, resolution, true).stretched;
+    let clips: std::collections::HashSet<_> = stretched.into_iter().map(|(_, id)| id).collect();
+    let arrays: u64 = document
+        .every_clip()
+        .filter(|clip| clips.contains(&clip.id))
+        .map(|clip| array_growth(&clip.effects).saturating_add(1024))
+        .fold(0, u64::saturating_add);
+    (arrays, (clips.len() as u64).saturating_mul(512))
+}
+
 /// Breaking a shot apart gives every track it lands on the mix of the track
 /// that played it, automation and all.
 fn break_fan_out(
@@ -172,6 +184,11 @@ pub(super) fn reservation(
             mode: crate::ThreePointMode::Overwrite,
             clips,
         } => overwrite_fan_out(timeline, paste::coverage(timeline, clips))?,
+        O::SetProjectFormat {
+            resolution,
+            keep_shapes: true,
+            ..
+        } => crop_fan_out(document, *resolution),
         _ => (0, 0),
     };
     let copied = copied.saturating_add(fan_live);
@@ -271,6 +288,7 @@ pub(super) fn reservation(
         | O::MoveClip { .. }
         | O::OverwriteMove { .. }
         | O::PasteClips { .. }
+        | O::SetProjectFormat { .. }
         | O::ThreePointEdit { .. }
         | O::PatchedThreePointEdit { .. }
         | O::SlipClip { .. }

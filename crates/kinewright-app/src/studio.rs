@@ -2414,7 +2414,7 @@ fn clock(at: TimeCode, fps: kinewright_core::Rational) -> (String, String) {
     let time = time.strip_prefix("00:").unwrap_or(time);
     (time.to_owned(), frames.to_owned())
 }
-fn clip_label(document: &Document, clip: &kinewright_core::Clip) -> String {
+pub(crate) fn clip_label(document: &Document, clip: &kinewright_core::Clip) -> String {
     match &clip.content {
         kinewright_core::ClipContent::Media => document
             .media_pool

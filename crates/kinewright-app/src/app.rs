@@ -438,6 +438,7 @@ pub(crate) struct KinewrightApp {
     pub(crate) sound_cue_dialog: Option<crate::sound_cue_ui::SoundCueDialog>,
     pub(crate) graphic_copy_dialog: Option<crate::graphic_copy_ui::GraphicCopyDialog>,
     pub(crate) template_fields_dialog: Option<crate::template_fields_ui::TemplateFieldsDialog>,
+    pub(crate) project_settings: Option<crate::project_settings_ui::ProjectSettingsDialog>,
     /// MO2 R26: the open solo-strip dialog, if any.
     pub(crate) solo_dialog: Option<crate::solo_ui::SoloDialog>,
     /// IN1 §5.2: playback observations waiting for the next `route_incidents`
@@ -765,6 +766,7 @@ impl KinewrightApp {
             sound_cue_dialog: None,
             graphic_copy_dialog: None,
             template_fields_dialog: None,
+            project_settings: None,
             solo_dialog: None,
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),
@@ -3948,6 +3950,9 @@ impl KinewrightApp {
                 dialog.observe_reply(self.projects[project_index].id, &notification);
             }
             self.observe_paste_reply(project_index, &notification);
+            if let Some(dialog) = &mut self.project_settings {
+                dialog.observe_reply(self.projects[project_index].id, &notification);
+            }
             let event = match notification {
                 Ok(event) => event,
                 Err(kinewright_project::operation_actor::Refusal {
@@ -4135,7 +4140,8 @@ impl KinewrightApp {
                                     self.status = match operations.last().map(Operation::edit) {
                                         Some(
                                             edit @ (Operation::SetMotionTrack { .. }
-                                            | Operation::PasteClips { .. }),
+                                            | Operation::PasteClips { .. }
+                                            | Operation::SetProjectFormat { .. }),
                                         ) => operation_status(edit),
                                         _ => format!("Applied {} linked edits", operations.len()),
                                     };
@@ -4679,7 +4685,10 @@ impl eframe::App for KinewrightApp {
         }
         self.take_timeline_step(ui.ctx());
         self.update_edit_loop(ui.ctx());
-        if self.interchange_dialog.is_none() && !self.import_report_open {
+        if self.interchange_dialog.is_none()
+            && !self.import_report_open
+            && self.project_settings.is_none()
+        {
             self.keyboard_shortcuts(ui.ctx());
             self.import_dropped_files(ui.ctx());
         }
@@ -4725,6 +4734,7 @@ impl eframe::App for KinewrightApp {
         self.show_motion_plan_dialog(ui.ctx());
         self.show_sound_cue_dialog(ui.ctx());
         self.show_template_dialogs(ui.ctx());
+        self.show_project_settings(ui.ctx());
         self.show_solo_dialog(ui.ctx());
         self.finish_edit_loop_frame(ui.ctx());
         if let Some(code) = self.screenshot_exit_code(ui.ctx()) {
@@ -4767,7 +4777,7 @@ impl KinewrightApp {
                     }
                     self.file_menu(ui);
                     ui.menu_button("Edit", |ui| self.clipboard_menu(ui));
-                    ui.menu_button("Project", |ui| self.import_report_menu_item(ui));
+                    ui.menu_button("Project", |ui| self.project_menu(ui));
                     self.view_menu(ui);
                     self.look_menu(ui);
                     if ui
@@ -5285,6 +5295,12 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
         },
         Operation::PasteClips { clips, .. } => {
             format!("Pasted {} clip{}", clips.len(), plural_s(clips.len()))
+        }
+        Operation::SetProjectFormat { resolution, .. } => {
+            format!(
+                "The project is now {} \u{d7} {}",
+                resolution.0, resolution.1
+            )
         }
         Operation::MoveClip { clip, to, .. } => format!("Moved clip {clip} to frame {to}"),
         Operation::ThreePointEdit { mode, asset, .. } => {
@@ -7542,6 +7558,7 @@ pub(crate) mod in1_tests {
             sound_cue_dialog: None,
             graphic_copy_dialog: None,
             template_fields_dialog: None,
+            project_settings: None,
             solo_dialog: None,
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),
@@ -12929,6 +12946,7 @@ mod in2b_tests {
             sound_cue_dialog: None,
             graphic_copy_dialog: None,
             template_fields_dialog: None,
+            project_settings: None,
             solo_dialog: None,
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),

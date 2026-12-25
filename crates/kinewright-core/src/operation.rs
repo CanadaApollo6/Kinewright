@@ -577,6 +577,19 @@ pub enum Operation {
         mode: ThreePointMode,
         clips: Vec<PastedClip>,
     },
+    /// Set the picture size and frame rate of the whole project, also when it
+    /// is applied inside a shot. Shots that had the project's old size or rate
+    /// take the new one.
+    SetProjectFormat {
+        /// Width and height, each even and from 16 to 8192.
+        resolution: (u32, u32),
+        /// The rate can change only while nothing in the project counts frames.
+        fps: crate::Rational,
+        /// Crop footage about its middle, and fit stills again, so that they
+        /// keep their shape. Otherwise they are stretched over the new frame.
+        #[serde(default)]
+        keep_shapes: bool,
+    },
 }
 
 /// AU4 §2.5 rule 28: `curve` is required on the wire *and* nullable.
@@ -1232,6 +1245,18 @@ pub enum OpError {
     InvalidTrackMatte { clip: ClipId, reason: &'static str },
     #[error("track {track} is the matte for clip {clip}; clear that clip's track matte first")]
     TrackMatteInUse { track: TrackId, clip: ClipId },
+    #[error(
+        "{width}x{height} is not supported: each side must be an even number from {} to {}",
+        crate::PROJECT_SIDE_RANGE.start(), crate::PROJECT_SIDE_RANGE.end()
+    )]
+    UnsupportedProjectSize { width: u32, height: u32 },
+    #[error(
+        "the frame rate must be from 1 to {} frames per second",
+        crate::PROJECT_MAX_FPS
+    )]
+    UnsupportedProjectRate,
+    #[error("the frame rate cannot change while the project has {0}")]
+    ProjectRateInUse(&'static str),
     #[error("link id space is exhausted")]
     LinkIdExhausted,
     #[error("link operation requires at least {minimum} clip(s)")]
@@ -1903,6 +1928,11 @@ fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<(), OpError> 
             Ok(())
         }
         Operation::PasteClips { mode, clips } => paste::apply(doc, *mode, clips),
+        Operation::SetProjectFormat {
+            resolution,
+            fps,
+            keep_shapes,
+        } => crate::project_format::set(doc, *resolution, *fps, *keep_shapes),
     }
 }
 
@@ -6600,7 +6630,9 @@ impl OpError {
             | Self::TransitionUnsupportedOnAdjustment { .. }
             | Self::InvalidCompositeName { .. }
             | Self::InvalidTemplateFields { .. }
-            | Self::NestedInComposite { .. } => IncidentFamily::Malformed,
+            | Self::NestedInComposite { .. }
+            | Self::UnsupportedProjectSize { .. }
+            | Self::UnsupportedProjectRate { .. } => IncidentFamily::Malformed,
             Self::DuplicateAsset { .. }
             | Self::DuplicateBin { .. }
             | Self::DuplicateBinAsset { .. }
@@ -6678,7 +6710,8 @@ impl OpError {
             | Self::LinkAcrossTimelines { .. }
             | Self::CompositeNotBreakable { .. }
             | Self::InvalidTrackMatte { .. }
-            | Self::TrackMatteInUse { .. } => IncidentFamily::Structure,
+            | Self::TrackMatteInUse { .. }
+            | Self::ProjectRateInUse { .. } => IncidentFamily::Structure,
             Self::SourceFingerprintIncomplete { .. }
             | Self::InvalidSourceFingerprintHash { .. }
             | Self::InvalidSourceFingerprintByteLength { .. }
@@ -6859,7 +6892,8 @@ impl Operation {
             | Self::RemoveComposite { .. }
             | Self::MakeComposite { .. }
             | Self::BreakComposite { .. }
-            | Self::PasteClips { .. } => IncidentSubject::Project,
+            | Self::PasteClips { .. }
+            | Self::SetProjectFormat { .. } => IncidentSubject::Project,
             // Whatever the edit inside the shot is about.
             Self::InComposite { operation, .. } => operation.incident_subject(),
         }
@@ -6990,7 +7024,7 @@ mod tests {
     /// another fails here instead of cancelling out against another move
     /// (review-2 S4, review-1 N2). It is transcribed from
     /// `docs/IN1B-ERROR-MIGRATION.md`'s Appendix A, not from the accessor.
-    const APPENDIX_A: [(&str, &str); 188] = [
+    const APPENDIX_A: [(&str, &str); 191] = [
         ("InvalidMotionTrack", "Malformed"),
         ("MissingMotionTrack", "Missing"),
         ("MotionTrackInUse", "Structure"),
@@ -7168,6 +7202,8 @@ mod tests {
         ("InvalidCompositeName", "Malformed"),
         ("InvalidTemplateFields", "Malformed"),
         ("NestedInComposite", "Malformed"),
+        ("UnsupportedProjectSize", "Malformed"),
+        ("UnsupportedProjectRate", "Malformed"),
         ("DuplicateComposite", "Duplicate"),
         ("NotACompositeClip", "Placement"),
         ("MissingComposite", "Missing"),
@@ -7178,6 +7214,7 @@ mod tests {
         ("TrackMatteInUse", "Structure"),
         ("CompositeNotMakeable", "Structure"),
         ("LinkAcrossTimelines", "Structure"),
+        ("ProjectRateInUse", "Structure"),
         ("TrackIdExhausted", "Internal"),
         ("CompositeIdExhausted", "Internal"),
     ];
@@ -7188,7 +7225,7 @@ mod tests {
     /// Read off `Operation`'s own declaration — which id fields the variant
     /// carries — rather than off the accessor, so a variant that answers with
     /// the wrong kind fails here (review-2 S4).
-    const OPERATION_SUBJECTS: [(&str, &str); 80] = [
+    const OPERATION_SUBJECTS: [(&str, &str); 81] = [
         ("SetMotionTrack", "Project"),
         ("AddAsset", "Asset"),
         ("RelinkAsset", "Asset"),
@@ -7269,6 +7306,7 @@ mod tests {
         ("InComposite", "Inner"),
         ("SetClipTrackMatte", "Clip"),
         ("PasteClips", "Project"),
+        ("SetProjectFormat", "Project"),
     ];
 
     /// `IN1b` §9 clause 1: the match is exhaustive over all `OpError`
@@ -7297,10 +7335,10 @@ mod tests {
             .collect();
         assert_eq!(
             declared.len(),
-            188,
-            "Appendix A names 188 distinct variants"
+            191,
+            "Appendix A names 191 distinct variants"
         );
-        assert_eq!(implemented.len(), 188, "the accessor names 188 variants");
+        assert_eq!(implemented.len(), 191, "the accessor names 191 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),
@@ -7528,8 +7566,8 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 80, "`Operation` has 80 distinct variants");
-        assert_eq!(implemented.len(), 80, "the accessor covers every variant");
+        assert_eq!(declared.len(), 81, "`Operation` has 81 distinct variants");
+        assert_eq!(implemented.len(), 81, "the accessor covers every variant");
         for (variant, kind) in &declared {
             assert_eq!(
                 implemented.get(variant),

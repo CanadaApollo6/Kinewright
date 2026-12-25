@@ -92,6 +92,7 @@ operation_names! {
     RemoveComposite => "remove_composite", AddCompositeClip => "add_composite_clip",
     MakeComposite => "make_composite", BreakComposite => "break_composite",
     InComposite => "in_composite", SetClipTrackMatte => "set_clip_track_matte",
+    SetProjectFormat => "set_project_format",
 }
 
 #[derive(Clone, Copy)]
@@ -629,6 +630,9 @@ impl TaskPolicy {
             }
             Operation::PasteClips { .. } => {
                 return Err("Pasting whole clips requires project-wide editing access.".into());
+            }
+            Operation::SetProjectFormat { .. } => {
+                return Err("The project's format requires project-wide editing access.".into());
             }
             Operation::MoveClip { clip, to_track, .. } => {
                 self.allow(Domain::Editorial)?;

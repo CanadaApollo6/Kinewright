@@ -44,6 +44,7 @@ mod motion_track;
 mod multicam;
 mod operation;
 pub mod output_review;
+mod project_format;
 mod qa;
 mod replay_budget;
 mod scopes;
@@ -292,6 +293,10 @@ pub use multicam::{
 pub use operation::{
     ApplyOp, BatchError, ClipMove, IncidentFamily, OpError, Operation, PastedClip, apply_batch,
     is_hold_only_parameter,
+};
+pub use project_format::{
+    FormatCheck, PROJECT_MAX_FPS, PROJECT_SIDE_RANGE, PlacedLayer, SizeChange, frame_rate_use,
+    size_change,
 };
 pub use qa::{QaIssue, QaReport, QaSeverity, qa_document};
 pub use scopes::{
