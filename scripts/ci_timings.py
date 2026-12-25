@@ -22,12 +22,14 @@ import ci_shards as cs
 import slow_tests as st
 
 
-def batch_key(label, tests):
+def batch_key(tier, label, tests):
     """Name a batch as ci_shards.plan() looks it up."""
     if label == "kinewright_agent" and tests[0].startswith(cs.CONTROL_PREFIX):
         return "kinewright_agent::te14_fix1"
     if label == "kinewright_media" and tests[0].startswith("display::tests::"):
         return "kinewright_media::display"
+    if label == "kinewright_app" and tier == "fast":
+        return cs.app_part(tests[0])
     return label
 
 
@@ -43,6 +45,9 @@ def collect(directory, tier, seconds):
             suite, tests = plan["suites"][unit["suite"]], unit["tests"]
             if set(tests) <= set(suite["ignored"]):
                 continue
+            if tier == "fast" and suite["label"] == "kinewright_app" and tests != [
+                    test for test in suite["tests"] if cs.app_part(test) == cs.app_part(tests[0])]:
+                continue  # An older plan cut the App tests elsewhere, or not at all.
             four_threads = tests[0].startswith(cs.FOUR_THREAD_PREFIX)
             if four_threads and unit["isolated"]:
                 continue  # An older plan ran it beside three others, which takes four times as long.
@@ -50,7 +55,7 @@ def collect(directory, tier, seconds):
             if split and len(tests) == 1:
                 seconds["unit"][tier, suite["label"], tests[0]].append(run["seconds"])
             else:
-                seconds["batch"][tier, batch_key(suite["label"], tests)].append(run["seconds"])
+                seconds["batch"][tier, batch_key(tier, suite["label"], tests)].append(run["seconds"])
             log = results / "display-prepare.log"
             if unit.get("display", False) and log.is_file():
                 took = re.findall(r"^test result: ok\..*; finished in ([\d.]+)s", log.read_text(encoding="utf-8", errors="replace"), re.M)
@@ -72,6 +77,8 @@ def refresh(table, directories):
     # An empty part would erase good entries, so stop before the table changes.
     if not (batches["fast"] and batches["slow"]):
         raise ValueError("pass at least one run that includes the slow tier")
+    if len([key for key in batches["fast"] if key.startswith("kinewright_app::")]) <= len(cs.APP_CUTS):
+        raise ValueError("pass at least one run whose plan cut the App tests at APP_CUTS")
     if not any(test.startswith(cs.FOUR_THREAD_PREFIX) for tests in units["slow"].values() for test in tests):
         raise ValueError("pass at least one run whose plan gave the long session tests a whole runner")
     table["unit_seconds"]["linux"], table["batch_seconds"]["linux"] = units, batches
