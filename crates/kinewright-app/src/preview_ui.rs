@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use eframe::egui;
 use kinewright_core::{
-    Clip, EffectId, EffectUniform, IncidentObservation, IncidentSubject, LabelIncident,
-    MatteParams, MediaKind, Operation, ThreePointMode, TimeCode, TimelineRevision, TrackId,
-    TrackKind,
+    Clip, Effect, EffectId, EffectUniform, IncidentObservation, IncidentSubject, LabelIncident,
+    MatteParams, MatteWindowParams, MediaKind, Operation, ThreePointMode, TimeCode,
+    TimelineRevision, TrackId, TrackKind,
 };
 
 use crate::{
@@ -13,7 +13,7 @@ use crate::{
     error_ui::{WorkerError, worker_error_observation},
     icons::Icon,
     inspector_ui::{
-        InspectorEdits, matte_gesture_coalesce_key, matte_window_drag_operations,
+        InspectorEdits, mask_card, matte_gesture_coalesce_key, matte_window_drag_operations,
         motion_static_operation,
     },
     matte_overlay_ui::{
@@ -70,12 +70,38 @@ struct MatteOverlayContext {
     /// whole transform (CC5 §5.2).
     transform: LayerTransform,
     key: MatteViewKey,
+    /// The mask these windows belong to and its own time at the playhead.
+    /// `None` on a colour correction.
+    mask: Option<(Effect, TimeCode)>,
 }
 
 impl MatteOverlayContext {
     /// Where this node's matte lands inside a painted viewer rectangle.
     fn frame(&self, image_rect: egui::Rect) -> MatteFrame {
         MatteFrame::new(self.aspect, image_rect, self.transform)
+    }
+
+    /// What one frame of a drag writes, and whether the project already says
+    /// so.
+    fn drag_operations(
+        &self,
+        drag: &MatteDrag,
+        next: &MatteWindowParams,
+    ) -> (Vec<Operation>, bool) {
+        let MatteTarget { clip, effect } = self.target;
+        let Some((mask, at)) = &self.mask else {
+            return (
+                matte_window_drag_operations(clip, effect, drag.window, drag.hit, next),
+                *next == self.matte.windows[drag.window],
+            );
+        };
+        let windowed = mask_card::windowed(clip, mask).1;
+        let operations =
+            mask_card::drag_operations(clip, &windowed, drag.window, drag.hit, next, *at);
+        let unchanged = operations
+            .iter()
+            .all(|operation| crate::inspector_ui::effect_value_matches(mask, operation, *at));
+        (operations, unchanged)
     }
 }
 
@@ -88,7 +114,7 @@ impl MatteOverlayContext {
 /// with the picture instead of pinning it to the static value.
 fn resolved_layer_transform(clip: &Clip, local_at: TimeCode) -> LayerTransform {
     let mut transform = LayerTransform::IDENTITY;
-    for effect in &clip.effects {
+    for effect in (clip.effects.iter()).filter(|effect| effect.is_enabled_at(local_at)) {
         let Some(descriptor) = kinewright_core::effect_descriptor(&effect.name) else {
             continue;
         };
@@ -99,9 +125,23 @@ fn resolved_layer_transform(clip: &Clip, local_at: TimeCode) -> LayerTransform {
             #[allow(clippy::cast_precision_loss)]
             let value = value as f64;
             match parameter.uniform {
-                EffectUniform::Scale => transform.scale *= value / 100.0,
+                EffectUniform::Scale => {
+                    transform.scale_x *= value / 100.0;
+                    transform.scale_y *= value / 100.0;
+                }
+                EffectUniform::ScaleX => transform.scale_x *= value / 100.0,
+                EffectUniform::ScaleY => transform.scale_y *= value / 100.0,
+                EffectUniform::ScaleFine => {
+                    transform.scale_x *= value / 10_000.0;
+                    transform.scale_y *= value / 10_000.0;
+                }
                 EffectUniform::OffsetX => transform.offset_x += value / 50.0,
                 EffectUniform::OffsetY => transform.offset_y += value / 50.0,
+                EffectUniform::OffsetXBasisPoints => transform.offset_x += value / 5_000.0,
+                EffectUniform::OffsetYBasisPoints => transform.offset_y += value / 5_000.0,
+                EffectUniform::Rotation => transform.turn += (value / 100.0).to_radians(),
+                EffectUniform::AnchorX => transform.anchor_x = value / 10_000.0,
+                EffectUniform::AnchorY => transform.anchor_y = value / 10_000.0,
                 _ => {}
             }
         }
@@ -113,54 +153,23 @@ fn resolved_layer_transform(clip: &Clip, local_at: TimeCode) -> LayerTransform {
 /// (clockwise from top-left) and the anchor pivot. Mirrors `params_for` over
 /// the enabled effects (master, per-axis and fine scale; coarse and fine
 /// offsets; rotation; last anchor wins) and `compositor.wgsl`'s vertex stage.
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_possible_truncation)]
 fn transform_geometry(
     clip: &Clip,
     at: TimeCode,
     image: egui::Rect,
 ) -> ([egui::Pos2; 4], egui::Pos2) {
-    let (mut scale, mut offset, mut turn) = (egui::vec2(1.0, 1.0), egui::Vec2::ZERO, 0.0_f32);
-    let mut anchor = egui::vec2(0.5, 0.5);
-    for effect in clip
-        .effects
-        .iter()
-        .filter(|effect| effect.is_enabled_at(at))
-    {
-        let Some(descriptor) = kinewright_core::effect_descriptor(&effect.name) else {
-            continue;
-        };
-        for parameter in descriptor.parameters {
-            let value = effect.integer_parameter_at(parameter.name, at);
-            let value = value.unwrap_or(parameter.neutral) as f32;
-            match parameter.uniform {
-                EffectUniform::Scale => scale *= value / 100.0,
-                EffectUniform::ScaleX => scale.x *= value / 100.0,
-                EffectUniform::ScaleY => scale.y *= value / 100.0,
-                EffectUniform::ScaleFine => scale *= value / 10_000.0,
-                EffectUniform::OffsetX => offset.x += value / 50.0,
-                EffectUniform::OffsetY => offset.y += value / 50.0,
-                EffectUniform::OffsetXBasisPoints => offset.x += value / 5_000.0,
-                EffectUniform::OffsetYBasisPoints => offset.y += value / 5_000.0,
-                EffectUniform::Rotation => turn += (value / 100.0).to_radians(),
-                EffectUniform::AnchorX => anchor.x = value / 10_000.0,
-                EffectUniform::AnchorY => anchor.y = value / 10_000.0,
-                _ => {}
-            }
-        }
-    }
-    // Scale and a clockwise turn about the anchor, then the offset (NDC
-    // half-extents, y down on screen).
-    let pin = image.min + anchor * image.size();
-    let pivot = pin + offset * image.size() / 2.0;
-    let place =
-        |corner: egui::Pos2| pivot + egui::emath::Rot2::from_angle(turn) * ((corner - pin) * scale);
-    let corners = [
-        image.left_top(),
-        image.right_top(),
-        image.right_bottom(),
-        image.left_bottom(),
-    ];
-    (corners.map(place), pivot)
+    let placed = resolved_layer_transform(clip, at);
+    let aspect = f64::from(image.width()) / f64::from(image.height().max(1.0));
+    let place = |x: f64, y: f64| {
+        let (u, v) = placed.layer_to_composite((x, y), aspect);
+        image.min + egui::vec2(u as f32, v as f32) * image.size()
+    };
+    let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+    (
+        corners.map(|(x, y)| place(x, y)),
+        place(placed.anchor_x, placed.anchor_y),
+    )
 }
 
 /// MO2 R26: one transform drag's pointer geometry in viewer pixels.
@@ -839,7 +848,12 @@ fn matte_overlay_context_for(
     if local_at < TimeCode::ZERO || local_at >= duration {
         return None;
     }
-    let matte = MatteParams::from_effect(&effect.evaluated_at(local_at));
+    let mask = (effect.name == "mask").then(|| (effect.clone(), local_at));
+    let matte = if mask.is_some() {
+        mask_card::shown_windows(clip.id, effect, local_at)
+    } else {
+        MatteParams::from_effect(&effect.evaluated_at(local_at))
+    };
     let (width, height) = document.resolution;
     Some(MatteOverlayContext {
         target,
@@ -852,6 +866,7 @@ fn matte_overlay_context_for(
             frame: position,
             target,
         },
+        mask,
     })
 }
 
@@ -1032,7 +1047,11 @@ impl KinewrightApp {
                 );
                 self.handle_matte_pointer(&frame.response, image_rect, &context);
             }
-            self.matte_viewer_controls(ui, &context);
+            if self.matte_overlay.colour_target().is_some() {
+                self.matte_viewer_controls(ui, &context);
+            } else {
+                self.clip_tool_status(ui, &context);
+            }
         }
         self.qc_mask_controls(ui, qc_mask_conditions);
     }
@@ -1286,6 +1305,16 @@ impl KinewrightApp {
                 start: context.matte.windows[window],
                 start_pointer: pointer,
             });
+            if let Some((mask, _)) = &context.mask {
+                // The first drag of an old single shape turns it into a window,
+                // in the same undo step as the drag.
+                let target = context.target;
+                edits.extend_live_value(
+                    mask_card::windowed(target.clip, mask).0,
+                    matte_gesture_coalesce_key(hit, target.clip, target.effect, window),
+                    false,
+                );
+            }
         }
         if response.clicked()
             && let Some(pointer) = response.interact_pointer_pos()
@@ -1303,14 +1332,7 @@ impl KinewrightApp {
             let next =
                 crate::matte_overlay_ui::drag_to_params(&drag, pointer, context.frame(image_rect));
             {
-                let unchanged = next == context.matte.windows[drag.window];
-                let operations = matte_window_drag_operations(
-                    context.target.clip,
-                    context.target.effect,
-                    drag.window,
-                    drag.hit,
-                    &next,
-                );
+                let (operations, unchanged) = context.drag_operations(&drag, &next);
                 edits.extend_live_value(
                     operations,
                     matte_gesture_coalesce_key(
@@ -1403,6 +1425,29 @@ impl KinewrightApp {
              resolved transform, so a reframed clip's outline sits on its reframed \
              picture and a drag writes layer coordinates (CC5 §3.3, §5.2).",
         );
+    }
+
+    /// Which window the handles are on, and how the matte is coming along.
+    fn clip_tool_status(&mut self, ui: &mut egui::Ui, context: &MatteOverlayContext) {
+        ui.horizontal_wrapped(|ui| {
+            let count = context.matte.window_count;
+            let selected = self.matte_overlay.selected_window(count);
+            for index in 0..count {
+                let tab = ui.selectable_label(selected == Some(index), format!("W{index}"));
+                if tab.clicked() {
+                    self.matte_overlay.select_window(index, count);
+                }
+            }
+            match self.matte_overlay.view_status(context.key) {
+                MatteViewStatus::Off | MatteViewStatus::Ready => {}
+                MatteViewStatus::Pending => {
+                    ui.colored_label(color::STATUS_WARNING, "Rendering matte…");
+                }
+                MatteViewStatus::Unavailable(error) => {
+                    ui.colored_label(color::STATUS_DANGER, format!("No matte: {error}"));
+                }
+            }
+        });
     }
 
     /// Fetch, cache, and upload the coverage image behind the Matte view.
@@ -2062,7 +2107,7 @@ mod tests {
         );
         let context = context_at(&reframed, TimeCode(25)).expect("a context");
         assert!(
-            (context.transform.scale - 0.5).abs() < 1e-12
+            (context.transform.scale_x - 0.5).abs() < 1e-12
                 && (context.transform.offset_x - 0.5).abs() < 1e-12
                 && (context.transform.offset_y + 0.2).abs() < 1e-12,
             "resolved transform: {:?}",
@@ -2646,10 +2691,10 @@ pub(crate) mod mo2_tests {
     use super::*;
     use crate::app::in1_tests::{in1_drain_core, in1_harness, in1_shutdown};
 
-    const CLIP: ClipId = ClipId(10);
+    pub(super) const CLIP: ClipId = ClipId(10);
     const TRANSFORM: EffectId = EffectId(2);
 
-    fn transform_document(enabled: bool) -> Document {
+    pub(super) fn transform_document(enabled: bool) -> Document {
         let transform = Effect {
             enabled,
             enabled_curve: None,
@@ -2711,7 +2756,12 @@ pub(crate) mod mo2_tests {
         document
     }
 
-    fn select(app: &mut KinewrightApp, document: Document, clip: Option<ClipId>, at: i64) {
+    pub(super) fn select(
+        app: &mut KinewrightApp,
+        document: Document,
+        clip: Option<ClipId>,
+        at: i64,
+    ) {
         app.projects[0].document = Arc::new(document);
         app.projects[0].selected_clip = clip;
         app.projects[0].position = TimeCode(at);
@@ -2802,7 +2852,7 @@ pub(crate) mod mo2_tests {
     }
 
     /// Drain until the core has been quiet for a while.
-    fn settle(app: &mut KinewrightApp) {
+    pub(super) fn settle(app: &mut KinewrightApp) {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut last = app.focused().revision;
         let mut quiet = 0;
@@ -3352,3 +3402,6 @@ pub(crate) fn stale_caption(painter: &egui::Painter, image_rect: egui::Rect) -> 
     let rect = egui::Align2::LEFT_BOTTOM.anchor_size(pos, galley.size());
     egui::Shape::galley(rect.min, galley, color::STATUS_WARNING)
 }
+
+#[cfg(test)]
+mod mask_handles_tests;

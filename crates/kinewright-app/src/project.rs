@@ -257,6 +257,8 @@ pub(crate) struct ProjectSession {
     /// the mutes starting from the opened document's; session state lives
     /// here, never on the app struct.
     pub(crate) investigator: Option<InvestigatorSession>,
+    /// The tool a mask or key card holds open in the Program viewer.
+    pub(crate) viewer_tool: Option<crate::viewer_tool::ViewerTool>,
 }
 
 // AW1 S1: the session derefs to its sidecar half (cutover compatibility).
@@ -542,6 +544,7 @@ impl ProjectSession {
                     .map(|preferences| preferences.muted_codes.clone())
                     .unwrap_or_default(),
             )),
+            viewer_tool: None,
         };
         let ports = session.media();
         session.threads.push(AgentThread::new(

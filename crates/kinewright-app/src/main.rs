@@ -68,6 +68,7 @@ mod track_matte_ui;
 mod transcript_edit;
 mod transcript_ui;
 mod transport;
+mod viewer_tool;
 mod visual_cache;
 
 fn main() -> eframe::Result {

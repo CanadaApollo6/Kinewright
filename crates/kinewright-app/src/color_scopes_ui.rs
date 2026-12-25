@@ -946,7 +946,7 @@ impl KinewrightApp {
     /// `monitoring/post-composite` — and so is the ROI, which composes with it:
     /// the measured set is their intersection.
     fn scope_matte_controls(&mut self, ui: &mut egui::Ui) {
-        let target = self.matte_overlay.expanded();
+        let target = self.matte_overlay.colour_target();
         // What the *toggle* holds, not what it currently achieves
         let mut scoped = self.color_scopes.matte_scope_requested();
         ui.horizontal_wrapped(|ui| {

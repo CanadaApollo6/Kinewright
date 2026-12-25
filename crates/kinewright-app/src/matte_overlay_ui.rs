@@ -57,6 +57,10 @@ pub(crate) const MATTE_HANDLE_RADIUS_PX: f32 = 8.0;
 /// How far outside the top edge midpoint the rotation handle sits (CC5 §6).
 pub(crate) const MATTE_ROTATION_HANDLE_OFFSET_PX: f32 = 24.0;
 
+/// How far below the outer edge of the feather its handle sits, so a hard
+/// edge keeps it clear of the bottom resize handle.
+const FEATHER_HANDLE_OFFSET_PX: f32 = 18.0;
+
 /// Segments in an ellipse outline. A closed polyline is what the painter can
 /// stroke; 96 segments keeps the chord error below a tenth of a pixel on a
 /// full-frame ellipse in a 1080-tall viewer.
@@ -122,55 +126,75 @@ impl MatteProofSource for AnalysisMatteProofSource {
 }
 
 /// One layer's resolved geometric transform, exactly as the compositor
-/// accumulates it into `LayerParams` (CC5 §5.2).
-///
-/// `scale` is the product of every `transform.scale_percent / 100` on the
-/// layer; `offset_x` and `offset_y` are the sums of every `x_percent` and
-/// `y_percent` divided by 50 — `compositor.rs`'s
-/// `EffectUniform::Scale | OffsetX | OffsetY` accumulation, transcribed.
+/// accumulates it into `LayerParams` and its vertex stage places the quad: a
+/// scale and a clockwise turn about the anchor, then the offset (CC5 §5.2).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct LayerTransform {
-    pub(crate) scale: f64,
+    pub(crate) scale_x: f64,
+    pub(crate) scale_y: f64,
+    /// In half pictures: 1 moves the layer by half the picture.
     pub(crate) offset_x: f64,
     pub(crate) offset_y: f64,
+    /// Clockwise, in radians.
+    pub(crate) turn: f64,
+    pub(crate) anchor_x: f64,
+    pub(crate) anchor_y: f64,
 }
 
 impl LayerTransform {
     /// An unreframed layer: the layer's uv and the composite's uv agree.
     pub(crate) const IDENTITY: Self = Self {
-        scale: 1.0,
+        scale_x: 1.0,
+        scale_y: 1.0,
         offset_x: 0.0,
         offset_y: 0.0,
+        turn: 0.0,
+        anchor_x: 0.5,
+        anchor_y: 0.5,
     };
 
-    /// Layer uv → composited-frame uv (CC5 §5.2).
-    ///
-    /// `compositor.wgsl`'s vertex stage places the quad at NDC
-    /// `p = q·scale + (offset_x, −offset_y)` while mapping `v = (1 − ndc.y)/2`,
-    /// so the downward-positive `v` axis already absorbs the shader's negation
-    /// and **both** axes carry the same sign here. A positive `y_percent` moves
-    /// the picture down the viewer, which is what this says.
-    fn layer_to_composite(self, layer: (f64, f64)) -> (f64, f64) {
+    /// Where the anchor lands in the composited frame.
+    fn pivot(self) -> (f64, f64) {
         (
-            (layer.0 - 0.5).mul_add(self.scale, self.offset_x / 2.0) + 0.5,
-            (layer.1 - 0.5).mul_add(self.scale, self.offset_y / 2.0) + 0.5,
+            self.anchor_x + self.offset_x / 2.0,
+            self.anchor_y + self.offset_y / 2.0,
+        )
+    }
+
+    /// Layer uv → composited-frame uv (CC5 §5.2) on a raster of `aspect`.
+    ///
+    /// `compositor.wgsl` negates `offset_y` in NDC while mapping
+    /// `v = (1 − ndc.y)/2`, so the downward-positive `v` axis already absorbs
+    /// it and **both** axes carry the same sign here.
+    pub(crate) fn layer_to_composite(self, layer: (f64, f64), aspect: f64) -> (f64, f64) {
+        let x = (layer.0 - self.anchor_x) * self.scale_x * aspect;
+        let y = (layer.1 - self.anchor_y) * self.scale_y;
+        let (sin, cos) = self.turn.sin_cos();
+        let pivot = self.pivot();
+        (
+            pivot.0 + (x * cos - y * sin) / aspect,
+            pivot.1 + x * sin + y * cos,
         )
     }
 
     /// Composited-frame uv → layer uv: the exact inverse of
     /// [`Self::layer_to_composite`].
     ///
-    /// A non-positive scale has no inverse. The descriptor bounds
-    /// `scale_percent` at 1, so the compositor cannot produce one; returning
-    /// the composite unchanged keeps a hostile document out of `NaN`
-    /// arithmetic instead of poisoning every hit test.
-    fn composite_to_layer(self, composite: (f64, f64)) -> (f64, f64) {
-        if self.scale <= 0.0 {
+    /// A non-positive scale has no inverse. The descriptor bounds every scale
+    /// at 1, so the compositor cannot produce one; returning the composite
+    /// unchanged keeps a hostile document out of `NaN` arithmetic instead of
+    /// poisoning every hit test.
+    fn composite_to_layer(self, composite: (f64, f64), aspect: f64) -> (f64, f64) {
+        if self.scale_x <= 0.0 || self.scale_y <= 0.0 {
             return composite;
         }
+        let pivot = self.pivot();
+        let x = (composite.0 - pivot.0) * aspect;
+        let y = composite.1 - pivot.1;
+        let (sin, cos) = self.turn.sin_cos();
         (
-            (composite.0 - 0.5 - self.offset_x / 2.0) / self.scale + 0.5,
-            (composite.1 - 0.5 - self.offset_y / 2.0) / self.scale + 0.5,
+            self.anchor_x + (x * cos + y * sin) / (self.scale_x * aspect),
+            self.anchor_y + (y * cos - x * sin) / self.scale_y,
         )
     }
 }
@@ -271,7 +295,7 @@ impl WindowGeometry {
             q.0 * self.sin_theta + q.1 * self.cos_theta,
         );
         let layer = (self.centre_x + d.0 / self.aspect, self.centre_y + d.1);
-        let u = self.transform.layer_to_composite(layer);
+        let u = self.transform.layer_to_composite(layer, self.aspect);
         pos2(
             self.origin.x + (u.0 * self.width) as f32,
             self.origin.y + (u.1 * self.height) as f32,
@@ -285,7 +309,7 @@ impl WindowGeometry {
             f64::from(pointer.x - self.origin.x) / self.width,
             f64::from(pointer.y - self.origin.y) / self.height,
         );
-        self.transform.composite_to_layer(composite)
+        self.transform.composite_to_layer(composite, self.aspect)
     }
 
     /// The aspect-corrected offset `d` of a screen position from the window
@@ -386,6 +410,8 @@ pub(crate) enum MatteHit {
     Resize(MatteHandle),
     /// The rotation handle above the top edge midpoint.
     Rotate,
+    /// The feather handle below the outer edge of the feather.
+    Feather,
 }
 
 /// The closed outline of one window at its boundary, `D = 1`.
@@ -473,9 +499,25 @@ pub(crate) fn rotation_handle_point(window: &MatteWindowParams, frame: MatteFram
     top + up.normalized() * MATTE_ROTATION_HANDLE_OFFSET_PX
 }
 
+/// The feather handle: just below where the soft edge ends, along the window's
+/// own "down". Dragging it away from the window widens the soft edge.
+#[must_use]
+pub(crate) fn feather_handle_point(window: &MatteWindowParams, frame: MatteFrame) -> Pos2 {
+    #[allow(clippy::cast_precision_loss)]
+    let feather = window.feather_bp as f64 / BASIS_POINTS;
+    let geometry = WindowGeometry::new(window, frame);
+    let edge = geometry.point((0.0, 1.0 + feather));
+    edge + window_down(&geometry) * FEATHER_HANDLE_OFFSET_PX
+}
+
+/// The window's own "down" on screen.
+fn window_down(geometry: &WindowGeometry) -> egui::Vec2 {
+    (geometry.point((0.0, 1.0)) - geometry.point((0.0, 0.0))).normalized()
+}
+
 /// What a pointer at `pointer` would grab on this window (CC5 §6).
 ///
-/// Priority is rotation, then the eight resize handles, then move. The
+/// Priority is rotation and feather, then the eight resize handles, then move. The
 /// contract lists move first, but the edge handles sit exactly on the boundary
 /// of the "inside the window" region: testing move first would make every
 /// handle unreachable, so the more specific target wins and the broad
@@ -496,6 +538,9 @@ pub(crate) fn hit_test(
     if selected {
         if within_handle(pointer, rotation_handle_point(window, frame)) {
             return Some(MatteHit::Rotate);
+        }
+        if within_handle(pointer, feather_handle_point(window, frame)) {
+            return Some(MatteHit::Feather);
         }
         for (handle, point) in MatteHandle::ALL
             .into_iter()
@@ -624,6 +669,11 @@ pub(crate) fn drag_to_params(
                 next.rotation_cd = centidegrees;
             }
         }
+        MatteHit::Feather => {
+            let edge = pointer - window_down(&geometry) * FEATHER_HANDLE_OFFSET_PX;
+            let distance = geometry.field_offset(edge).1 / geometry.half_height;
+            next.feather_bp = to_basis_points(distance - 1.0, 0, 10_000);
+        }
     }
     next
 }
@@ -687,6 +737,14 @@ pub(crate) fn paint_matte_overlay(
         let top = window_geometry_top(window, frame);
         painter.line_segment([top, rotation], stroke);
         painter.circle_stroke(rotation, 4.0, stroke);
+        let feather = feather_handle_point(window, frame);
+        painter.add(egui::Shape::convex_polygon(
+            [(0.0, -5.0), (5.0, 0.0), (0.0, 5.0), (-5.0, 0.0)]
+                .map(|(x, y)| feather + vec2(x, y))
+                .to_vec(),
+            color::STATUS_WARNING,
+            egui::Stroke::NONE,
+        ));
     }
 }
 
@@ -773,6 +831,9 @@ pub(crate) struct MatteOverlayState {
     selected_window: usize,
     /// Whether the viewer shows coverage instead of the picture (CC5 §6).
     matte_view: bool,
+    /// Whether `expanded` was opened from a mask or a key rather than from a
+    /// colour correction's matte section.
+    clip_tool: bool,
     drag: Option<MatteDrag>,
     coverage: Option<(MatteViewKey, RgbaImage)>,
     texture: Option<(MatteViewKey, egui::TextureHandle)>,
@@ -811,6 +872,7 @@ impl Default for MatteOverlayState {
             reported: false,
             selected_window: 0,
             matte_view: false,
+            clip_tool: false,
             drag: None,
             coverage: None,
             texture: None,
@@ -838,6 +900,25 @@ impl MatteOverlayState {
     pub(crate) fn report_expanded(&mut self, target: MatteTarget) {
         self.reported = true;
         self.set_expanded(Some(target));
+        if std::mem::take(&mut self.clip_tool) {
+            self.set_matte_view(false);
+        }
+    }
+
+    /// Record that a mask or key card showed its viewer tool this frame, and
+    /// whether that tool is the matte.
+    pub(crate) fn report_clip_tool(&mut self, target: MatteTarget, matte: bool) {
+        self.reported = true;
+        self.set_expanded(Some(target));
+        self.clip_tool = true;
+        self.set_matte_view(matte);
+    }
+
+    /// The colour correction whose matte section is open, which scopes and
+    /// colour checks may measure within.
+    #[must_use]
+    pub(crate) const fn colour_target(&self) -> Option<MatteTarget> {
+        if self.clip_tool { None } else { self.expanded }
     }
 
     fn set_expanded(&mut self, target: Option<MatteTarget>) {
@@ -847,6 +928,7 @@ impl MatteOverlayState {
         }
         self.expanded = target;
         if target.is_none() {
+            self.clip_tool = false;
             self.matte_view = false;
             self.drag = None;
         }
@@ -1200,9 +1282,11 @@ mod tests {
     ) -> MatteFrame {
         #[allow(clippy::cast_precision_loss)]
         let transform = LayerTransform {
-            scale: scale_percent as f64 / 100.0,
+            scale_x: scale_percent as f64 / 100.0,
+            scale_y: scale_percent as f64 / 100.0,
             offset_x: x_percent as f64 / 50.0,
             offset_y: y_percent as f64 / 50.0,
+            ..LayerTransform::IDENTITY
         };
         MatteFrame::new(ASPECT, image_rect, transform)
     }
@@ -1510,11 +1594,10 @@ mod tests {
     #[test]
     fn the_layer_conversion_round_trips_and_moves_a_positive_y_offset_down() {
         let down = LayerTransform {
-            scale: 1.0,
-            offset_x: 0.0,
             offset_y: 1.0,
+            ..LayerTransform::IDENTITY
         };
-        let composited = down.layer_to_composite((0.5, 0.5));
+        let composited = down.layer_to_composite((0.5, 0.5), ASPECT);
         assert!(
             (composited.1 - 1.0).abs() < 1e-12,
             "y_percent = +50 puts the layer centre on the bottom edge: {composited:?}"
@@ -1523,13 +1606,18 @@ mod tests {
             LayerTransform::IDENTITY,
             down,
             LayerTransform {
-                scale: 0.5,
+                scale_x: 0.5,
+                scale_y: 1.5,
                 offset_x: 0.5,
                 offset_y: -0.2,
+                turn: 0.7,
+                anchor_x: 0.1,
+                anchor_y: 0.8,
             },
         ] {
             for layer in [(0.0, 0.0), (0.25, 0.75), (1.0, 1.0)] {
-                let back = transform.composite_to_layer(transform.layer_to_composite(layer));
+                let back = transform
+                    .composite_to_layer(transform.layer_to_composite(layer, ASPECT), ASPECT);
                 assert!(
                     (back.0 - layer.0).abs() < 1e-12 && (back.1 - layer.1).abs() < 1e-12,
                     "{transform:?} did not round-trip {layer:?}: {back:?}"

@@ -1204,7 +1204,7 @@ impl KinewrightApp {
     fn color_qc_region(&self) -> (Option<ScopeRoi>, Option<MatteTarget>) {
         let roi = self.color_scopes.roi;
         let roi = (roi != ScopeRoi::full_frame()).then_some(roi);
-        (roi, self.matte_overlay.expanded())
+        (roi, self.matte_overlay.colour_target())
     }
 
     /// CC6 §8.1: the read-only Colour QC window.
