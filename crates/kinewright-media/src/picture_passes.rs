@@ -3,22 +3,26 @@
 //! A layer with one of them is drawn in stages, in one order everywhere:
 //! reframe, colour and key make its picture, a blur softens that in the layer's
 //! own space, then crop, mask, transform and track matte give it its place and
-//! shape (a blur that fades at the edges takes the crop first). Glow and shadow come from that shape, in the space of the frame,
-//! and opacity, transition and blend mode apply to all of it. An adjustment has
+//! shape (a blur that fades at the edges takes the crop first). Glow and shadow
+//! come from that shape, in the space of the frame, a dip from a colour covers
+//! the finished picture, and opacity, the other transitions and the blend mode
+//! apply to all of it. An adjustment has
 //! no shape of its own: all three change the picture below it, and its shape
 //! says where that shows. `docs/BLUR-GLOW-SHADOW.md` says it for a person.
 //!
 //! A radius is reached by halving the picture until a short Gaussian is wide
 //! enough, so a large one costs no more than a small one.
-use std::sync::OnceLock;
+use std::{num::NonZeroU64, sync::OnceLock};
 
 use kinewright_core::{Blur, Glow, PictureEffect, Shadow};
 use wgpu::util::DeviceExt as _;
 
 use super::{
-    CompositorInput, CompositorLayer, Effect, FrameResources, LayerBindings, LayerMode,
+    Below, CompositorInput, CompositorLayer, Effect, FrameResources, LayerBindings, LayerMode,
     LayerParams, LayerRole, LutLibrary, MediaError, OUTPUT_FORMAT, PREMULTIPLIED_INPUT, Staging,
-    Step, TexturePoolKey, draw_word, params_for, pixel_coverage_edge,
+    Step, TRACK_MATTE_INVERT, TexturePoolKey, draw_step, draw_word, params_for,
+    picture_place::{Canvas, ratio, single},
+    pixel_coverage_edge,
 };
 use crate::color_pipeline::decode_bt709;
 
@@ -29,6 +33,8 @@ const SHADER_SOURCE: &str = include_str!("picture_passes.wgsl");
 pub(super) const LIT_INPUT: f32 = 512.0;
 /// Added to a draw's word when the picture of its track matte does.
 pub(super) const LIT_MATTE: f32 = 1024.0;
+/// Added to a draw's word when what lies below it in a shot does.
+pub(super) const LIT_BELOW: f32 = 2048.0;
 
 /// A Gaussian is this many deviations wide on each side, and reaches at most
 /// this many texels.
@@ -89,6 +95,11 @@ pub(super) fn has_picture_effects(effects: &[Effect]) -> bool {
     PictureEffects::of(effects).is_some()
 }
 
+/// Whether a layer leaves light around it at this frame.
+pub(super) fn has_glow(effects: &[Effect]) -> bool {
+    PictureEffects::of(effects).is_some_and(|found| !found.glows.is_empty())
+}
+
 /// How the layer's own draw changes when it is only a stage of the picture.
 pub(super) struct Part {
     params: LayerParams,
@@ -119,17 +130,6 @@ impl Part {
     }
 }
 
-/// A raster a stage draws into, and where the picture is in it.
-#[derive(Clone)]
-struct Canvas {
-    view: wgpu::TextureView,
-    size: (u32, u32),
-    /// Texels left of and above the picture.
-    margin: (u32, u32),
-    /// The picture's own size.
-    picture: (u32, u32),
-}
-
 /// Part of a texture on a grid of texels, as a filter reads it.
 #[derive(Clone)]
 struct Plane {
@@ -152,6 +152,8 @@ struct BlurSource<'a> {
     low: [f64; 2],
     high: [f64; 2],
     clear_outside: bool,
+    /// How far right and down the result will be read, in texels.
+    shift: [f64; 2],
 }
 
 /// What one filter pass reads, as `picture_passes.wgsl` has it.
@@ -168,7 +170,10 @@ struct Pass {
     clear_outside: bool,
     color: [f32; 4],
     threshold: f32,
+    /// How strong a glow is, or how much of a dip's colour is left.
     strength: f32,
+    /// Whether the source came with light that covers nothing.
+    lit: bool,
     weights: [f32; 16],
 }
 
@@ -189,6 +194,7 @@ impl Pass {
             color: [0.0; 4],
             threshold: 0.0,
             strength: 0.0,
+            lit: false,
             weights: gaussian(0.0).1,
         }
     }
@@ -210,6 +216,7 @@ impl Pass {
         floats[16..20].copy_from_slice(&self.color);
         floats[20] = self.threshold;
         floats[21] = self.strength;
+        floats[22] = f32::from(u8::from(self.lit));
         floats[24..].copy_from_slice(&self.weights);
         let mut bytes = [0; UNIFORM_FLOATS * 4];
         for (slot, float) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(floats) {
@@ -219,25 +226,24 @@ impl Pass {
     }
 }
 
-#[allow(clippy::cast_possible_truncation, reason = "positions in a texture")]
-fn single<const N: usize>(values: [f64; N]) -> [f32; N] {
-    values.map(|value| value as f32)
-}
-
 /// A display-coded colour in linear light.
 fn linear(color: [f64; 3]) -> [f32; 3] {
     single(color).map(decode_bt709)
 }
 
-/// A size's width for one of height.
-fn ratio((width, height): (u32, u32)) -> f64 {
-    f64::from(width) / f64::from(height)
+/// Whether a track matte's word asks for what lies outside it.
+fn inverts(word: f32) -> bool {
+    word % (2.0 * TRACK_MATTE_INVERT) >= TRACK_MATTE_INVERT
 }
 
 /// How far out a Gaussian of this many texels can be seen, with the filters
-/// around it.
+/// around it. One of nothing reaches nowhere.
 fn reach(deviation: f64) -> f64 {
-    4.0 * deviation + 2.0
+    if deviation > 0.0 {
+        4.0 * deviation + 2.0
+    } else {
+        0.0
+    }
 }
 
 /// How often an axis is halved for a deviation in texels, and the deviation the
@@ -301,64 +307,42 @@ enum Filter {
     Bright,
     Glow,
     Shadow,
+    Dip,
 }
 
 impl Filter {
-    const ALL: [(Self, &'static str); 6] = [
-        (Self::Shrink, "shrink"),
-        (Self::Gauss, "gauss"),
-        (Self::Spread, "spread"),
-        (Self::Bright, "bright"),
-        (Self::Glow, "glow"),
-        (Self::Shadow, "shadow"),
+    const ALL: [&'static str; 7] = [
+        "shrink", "gauss", "spread", "bright", "glow", "shadow", "dip",
     ];
-
-    /// A glow adds to the canvas and a shadow goes under what is on it.
-    const fn blend(self) -> Option<wgpu::BlendState> {
-        const fn blend(
-            src_factor: wgpu::BlendFactor,
-            dst_factor: wgpu::BlendFactor,
-        ) -> wgpu::BlendComponent {
-            wgpu::BlendComponent {
-                src_factor,
-                dst_factor,
-                operation: wgpu::BlendOperation::Add,
-            }
-        }
-        match self {
-            Self::Glow => Some(wgpu::BlendState {
-                color: blend(wgpu::BlendFactor::One, wgpu::BlendFactor::One),
-                alpha: blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::One),
-            }),
-            Self::Shadow => {
-                let under = blend(wgpu::BlendFactor::OneMinusDstAlpha, wgpu::BlendFactor::One);
-                Some(wgpu::BlendState {
-                    color: under,
-                    alpha: under,
-                })
-            }
-            _ => None,
-        }
-    }
 }
 
-/// Made for the first layer that needs them, so a project without these
+/// Each is made for the first layer that needs it, so a project without these
 /// effects never builds one.
 #[derive(Default)]
-pub(super) struct PicturePipelines(OnceLock<Pipelines>);
+pub(super) struct PicturePipelines {
+    parts: OnceLock<PipelineParts>,
+    filters: [OnceLock<wgpu::RenderPipeline>; Filter::ALL.len()],
+}
 
-struct Pipelines {
-    layout: wgpu::BindGroupLayout,
-    filters: [wgpu::RenderPipeline; 6],
+/// What every filter's pipeline is made of.
+struct PipelineParts {
+    bindings: wgpu::BindGroupLayout,
+    layout: wgpu::PipelineLayout,
+    shader: wgpu::ShaderModule,
 }
 
 impl PicturePipelines {
-    fn get(&self, device: &wgpu::Device) -> &Pipelines {
-        self.0.get_or_init(|| Pipelines::new(device))
+    fn parts(&self, device: &wgpu::Device) -> &PipelineParts {
+        self.parts.get_or_init(|| PipelineParts::new(device))
+    }
+
+    fn filter(&self, device: &wgpu::Device, filter: Filter) -> &wgpu::RenderPipeline {
+        let index = filter as usize;
+        self.filters[index].get_or_init(|| self.parts(device).pipeline(device, Filter::ALL[index]))
     }
 }
 
-impl Pipelines {
+impl PipelineParts {
     fn new(device: &wgpu::Device) -> Self {
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
@@ -366,68 +350,66 @@ impl Pipelines {
             ty,
             count: None,
         };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let texture = |filterable| wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
+        let buffer = |ty| wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let sampler = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
+        let flag = wgpu::BufferBindingType::Storage { read_only: false };
+        let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Kinewright picture effect layout"),
             entries: &[
-                entry(
-                    0,
-                    wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                ),
-                entry(
-                    1,
-                    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                ),
-                entry(
-                    2,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                ),
+                entry(0, texture(true)),
+                entry(1, sampler),
+                entry(2, buffer(wgpu::BufferBindingType::Uniform)),
+                entry(3, texture(false)),
+                entry(4, buffer(flag)),
             ],
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Kinewright picture effect pipeline layout"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&bindings)],
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Kinewright picture effect shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER_SOURCE.into()),
         });
-        let filters = Filter::ALL.map(|(filter, entry_point)| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(entry_point),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vertex_main"),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(entry_point),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: OUTPUT_FORMAT,
-                        blend: filter.blend(),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        });
-        Self { layout, filters }
+        Self {
+            bindings,
+            layout,
+            shader,
+        }
+    }
+
+    fn pipeline(&self, device: &wgpu::Device, entry_point: &str) -> wgpu::RenderPipeline {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(entry_point),
+            layout: Some(&self.layout),
+            vertex: wgpu::VertexState {
+                module: &self.shader,
+                entry_point: Some("vertex_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.shader,
+                entry_point: Some(entry_point),
+                targets: &[Some(OUTPUT_FORMAT.into())],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
     }
 }
 
@@ -466,16 +448,22 @@ pub(super) type Scratch = Vec<((Place, TexturePoolKey), wgpu::TextureView)>;
 pub(super) enum Place {
     /// The layer's own picture.
     Picture,
-    /// The layer as it lies in the frame.
+    /// The layer as it lies in the frame. Every halo is made from it.
     Shape,
+    /// Its track matte, with the same room around it.
+    Matte,
+    /// The plain colour that covers it at the start of a dip.
+    Veil,
     /// What of it glows.
     Light,
     /// A picture halved this many times.
     Level(u32),
     /// One blurred across, but not down.
     Across,
-    /// The finished blur of one effect.
-    Blurred(usize),
+    /// A finished blur.
+    Blurred,
+    /// The shape with some of its halos. Two take turns.
+    Result(bool),
 }
 
 impl super::Compositor {
@@ -503,6 +491,8 @@ impl super::Compositor {
             staging,
             passes: Vec::new(),
             lit: bindings.lit,
+            matte: bindings.matte.map(|(view, word)| (view.clone(), word)),
+            turn: false,
         };
         let last = if adjustment {
             stages.adjustment(layer, &whole, &effects)?
@@ -513,16 +503,10 @@ impl super::Compositor {
         self.bind_last(layer.mode, raster, bindings, staging, last, lit)?;
         staging.pictures.push(job);
         let index = staging.layers.len() - 1;
-        let draw = if bindings.transparent_below && layer.mode.is_special() {
-            Step::Replace(index)
-        } else if lit {
-            Step::Lit(index)
-        } else {
-            Step::Draw(index)
-        };
+        let reads = layer.mode.is_special() || lit;
         Ok(Some(Staged {
             job: Step::Picture(staging.pictures.len() - 1),
-            draw,
+            draw: draw_step(index, reads, bindings.below != Below::Opaque),
             lit,
         }))
     }
@@ -539,11 +523,7 @@ impl super::Compositor {
     ) -> Result<(), MediaError> {
         pixel_coverage_edge(&mut params, raster.0, raster.1);
         let matte = bindings.matte.filter(|_| matte);
-        params.blend_mode =
-            draw_word(mode, bindings.transparent_below) + matte.map_or(0.0, |it| it.1);
-        if lit {
-            params.blend_mode += LIT_INPUT;
-        }
+        params.blend_mode = draw_word(mode, bindings, lit) + matte.map_or(0.0, |it| it.1);
         // A canvas in the frame's own pixels is read texel for texel.
         let exact = canvas.picture == raster && params.sits_still();
         self.bind_canvas(&canvas, &params, exact, bindings, matte, staging)
@@ -587,34 +567,12 @@ impl super::Compositor {
         Ok(())
     }
 
-    pub(super) fn lit_pipeline(&self) -> &wgpu::RenderPipeline {
-        self.lit_pipeline.get_or_init(|| {
-            let over = wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            };
-            let (layout, shader) = &self.pipeline_parts;
-            super::layer_pipeline(
-                &self.gpu.device,
-                layout,
-                shader,
-                "Kinewright compositor lit pipeline",
-                Some(wgpu::BlendState {
-                    color: over,
-                    alpha: over,
-                }),
-            )
-        })
-    }
-
-    /// Whether the filters, and the pipeline for light, were ever made.
+    /// The filters that were ever made.
     #[cfg(test)]
-    pub(crate) fn picture_effect_pipelines(&self) -> (bool, bool) {
-        (
-            self.picture_pipelines.0.get().is_some(),
-            self.lit_pipeline.get().is_some(),
-        )
+    pub(crate) fn picture_effect_pipelines(&self) -> Vec<&'static str> {
+        (Filter::ALL.iter().zip(&self.picture_pipelines.filters))
+            .filter_map(|(name, pipeline)| pipeline.get().map(|_| *name))
+            .collect()
     }
 
     pub(super) fn encode_picture(
@@ -623,17 +581,8 @@ impl super::Compositor {
         frame: &FrameResources,
         job: usize,
     ) {
-        let pipelines = self.picture_pipelines.get(&self.gpu.device);
         for pass in &frame.pictures[job].0 {
-            let (target, adds) = match pass {
-                PicturePass::Layer { target, .. } => (target, false),
-                PicturePass::Filter { filter, target, .. } => (target, filter.blend().is_some()),
-            };
-            let load = if adds {
-                wgpu::LoadOp::Load
-            } else {
-                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-            };
+            let (PicturePass::Layer { target, .. } | PicturePass::Filter { target, .. }) = pass;
             let mut drawing = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Kinewright picture effect pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -641,7 +590,7 @@ impl super::Compositor {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load,
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -652,8 +601,9 @@ impl super::Compositor {
             });
             match pass {
                 PicturePass::Layer { index, lit, .. } => {
+                    // Light is multiplied in by the shader and stored as it is.
                     drawing.set_pipeline(if *lit {
-                        self.lit_pipeline()
+                        &self.replace_pipeline
                     } else {
                         &self.pipeline
                     });
@@ -663,7 +613,8 @@ impl super::Compositor {
                 PicturePass::Filter {
                     filter, bindings, ..
                 } => {
-                    drawing.set_pipeline(&pipelines.filters[*filter as usize]);
+                    let device = &self.gpu.device;
+                    drawing.set_pipeline(self.picture_pipelines.filter(device, *filter));
                     drawing.set_bind_group(0, bindings, &[]);
                     drawing.draw(0..3, 0..1);
                 }
@@ -685,6 +636,10 @@ struct Stages<'a, 'b, 'f> {
     passes: Vec<PicturePass>,
     /// Whether what was drawn last carries light that covers nothing.
     lit: bool,
+    /// The layer's track matte, on the texels of the shape it is drawn into.
+    matte: Option<(wgpu::TextureView, f32)>,
+    /// Which of the two places the result was put in last.
+    turn: bool,
 }
 
 impl Stages<'_, '_, '_> {
@@ -702,7 +657,7 @@ impl Stages<'_, '_, '_> {
             let whole = canvas.part([0.0; 4]);
             self.blur(&canvas, blur, ratio(self.raster), whole);
         }
-        self.halos(&canvas, effects);
+        let canvas = self.halos(&canvas, effects);
         Ok((canvas, whole.placed(false), true))
     }
 
@@ -712,10 +667,12 @@ impl Stages<'_, '_, '_> {
         whole: &LayerParams,
         effects: &PictureEffects,
     ) -> Result<LastDraw, MediaError> {
+        let bare = whole.undipped();
         let picture = (effects.blur.as_ref())
-            .map(|blur| self.blurred_picture(layer, whole, blur))
+            .map(|blur| self.blurred_picture(layer, &bare, blur))
             .transpose()?;
-        if !effects.has_halo() {
+        let dips = whole.fade_mix > 0.0;
+        if !effects.has_halo() && !dips {
             let (canvas, params) = picture.expect("a layer with neither has a blur");
             return Ok((canvas, params, true));
         }
@@ -726,32 +683,26 @@ impl Stages<'_, '_, '_> {
         };
         // A picture whose edges fade out is larger by its margins.
         let outline =
-            (picture.as_ref()).map_or(*whole, |(picture, params)| picture.expanded(*params));
+            (picture.as_ref()).map_or(bare, |(picture, params)| picture.expanded(*params));
         let margins = self.halo_margins(&outline, effects);
-        let canvas = self.canvas(Place::Shape, self.raster, margins);
+        let mut canvas = self.canvas(Place::Shape, self.raster, margins);
+        self.frame_matte(&canvas);
         if let Some((picture, params)) = picture {
             let exact = picture.picture == self.raster && params.sits_still();
-            let mut params = canvas.framed(shape(params));
-            params.blend_mode = self.stage_word(self.bindings.matte);
-            self.compositor.bind_canvas(
-                &picture,
-                &params,
-                exact,
-                self.bindings,
-                self.bindings.matte,
-                self.staging,
-            )?;
-            self.push_layer(&canvas);
+            self.draw_canvas(&picture, &canvas, shape(params), exact)?;
         } else {
-            self.draw_source(layer, &canvas, shape(*whole), true)?;
+            self.draw_source(layer, &canvas, shape(bare), true)?;
         }
-        self.halos(&canvas, effects);
+        canvas = self.halos(&canvas, effects);
+        if dips {
+            let veil = LayerParams {
+                fade_mix: 1.0,
+                ..shape(whole.placed(false))
+            };
+            canvas = self.dip(canvas, veil, whole.fade_mix)?;
+        }
         let last = LayerParams {
-            opacity: if whole.fade_mix > 0.0 {
-                1.0
-            } else {
-                whole.opacity
-            },
+            opacity: bare.opacity,
             coverage_edge: whole.coverage_edge,
             coverage_axis: whole.coverage_axis,
             coverage_on: whole.coverage_on,
@@ -759,6 +710,49 @@ impl Stages<'_, '_, '_> {
             ..LayerParams::default()
         };
         Ok((canvas, last, false))
+    }
+
+    /// Cover the finished layer with a plain colour where the layer itself
+    /// lies, `mix` of it.
+    fn dip(&mut self, canvas: Canvas, veil: LayerParams, mix: f32) -> Result<Canvas, MediaError> {
+        let plain = Canvas {
+            view: self.compositor.dummy_accumulator.0.clone(),
+            size: (1, 1),
+            margin: (0, 0),
+            picture: (1, 1),
+        };
+        let colour = Canvas {
+            view: self.texture(Place::Veil, canvas.size),
+            ..canvas.clone()
+        };
+        self.draw_canvas(&plain, &colour, veil, false)?;
+        let whole = Plane::of(&colour, &colour.view, colour.all(), true);
+        let mut pass = Pass::reading(&whole, [0.0; 2], [1.0; 2]);
+        pass.strength = mix;
+        Ok(self.onto(canvas, Filter::Dip, &colour.view, &pass))
+    }
+
+    /// Give the track matte the shape's own room. Outside the frame it has
+    /// nothing, which an inverted one keeps.
+    fn frame_matte(&mut self, canvas: &Canvas) {
+        let Some((view, word)) = self.matte.take_if(|_| canvas.size != canvas.picture) else {
+            return;
+        };
+        let size = view.texture().size();
+        let matte = Plane {
+            view: view.clone(),
+            origin: [0.0; 2],
+            low: [0.0; 2],
+            high: [f64::from(size.width), f64::from(size.height)],
+            clear_outside: true,
+            ratio: [1.0; 2],
+        };
+        let corner = [canvas.margin.0, canvas.margin.1].map(|margin| 0.0 - f64::from(margin));
+        let framed = self.texture(Place::Matte, canvas.size);
+        // A Gaussian of nothing is a copy.
+        let pass = Pass::reading(&matte, corner, [1.0; 2]);
+        self.filter(Filter::Gauss, &view, &framed, &pass);
+        self.matte = Some((framed, word));
     }
 
     /// The layer's own picture, blurred, and what is left to draw it with.
@@ -769,12 +763,12 @@ impl Stages<'_, '_, '_> {
         blur: &Blur,
     ) -> Result<(Canvas, LayerParams), MediaError> {
         let source = (layer.frame.width(), layer.frame.height());
-        let size = self.picture_size(source, whole);
         let shape = if whole.reframe_aspect > 0.0 {
             f64::from(whole.reframe_aspect)
         } else {
             ratio(source)
         };
+        let size = self.picture_size(source, whole, blur, shape);
         let mut margins = [0; 4];
         if blur.fades {
             let [across, down] = deviations(blur, size, shape).map(reach);
@@ -796,7 +790,13 @@ impl Stages<'_, '_, '_> {
     /// The size the layer's picture is blurred at: the frame's, or closer to
     /// the source's own when the transform enlarges it.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn picture_size(&self, source: (u32, u32), whole: &LayerParams) -> (u32, u32) {
+    fn picture_size(
+        &self,
+        source: (u32, u32),
+        whole: &LayerParams,
+        blur: &Blur,
+        shape: f64,
+    ) -> (u32, u32) {
         let scale = whole.scale_x.abs().max(whole.scale_y.abs());
         let larger = if scale <= 1.0 {
             1
@@ -806,14 +806,26 @@ impl Stages<'_, '_, '_> {
             4
         };
         let limit = self.largest_side();
-        let side = |frame: u32, source: u32| {
+        // An edge that fades and can be seen needs room outside the picture,
+        // which is worth more than the last bit of a size this large.
+        let room = blur.fades && !whole.sits_still();
+        let reaches = deviations(blur, (1, 1), shape).map(|share| 1.0 + 8.0 * share);
+        let side = |frame: u32, source: u32, reaches: f64| {
+            let most = if room {
+                (f64::from(limit - 2 * MARGIN_STEP - 4) / reaches) as u32
+            } else {
+                limit
+            };
             source
                 .min(frame.saturating_mul(larger))
                 .max(frame)
-                .min(limit)
+                .min(most)
         };
         let (width, height) = self.raster;
-        (side(width, source.0), side(height, source.1))
+        (
+            side(width, source.0, reaches[0]),
+            side(height, source.1, reaches[1]),
+        )
     }
 
     fn largest_side(&self) -> u32 {
@@ -833,9 +845,10 @@ impl Stages<'_, '_, '_> {
 
     /// How far outside the frame a layer still casts a halo into it: left,
     /// right, top and bottom. Only as far as the layer itself reaches. A track
-    /// matte shows nothing outside the frame.
+    /// matte has nothing outside the frame, so only an inverted one leaves the
+    /// layer there.
     fn halo_margins(&self, outline: &LayerParams, effects: &PictureEffects) -> [u32; 4] {
-        if self.bindings.matte.is_some() {
+        if (self.bindings.matte).is_some_and(|(_, word)| !inverts(word)) {
             return [0; 4];
         }
         let height = f64::from(self.raster.1);
@@ -892,9 +905,26 @@ impl Stages<'_, '_, '_> {
         }
     }
 
-    fn stage_word(&self, matte: Option<(&wgpu::TextureView, f32)>) -> f32 {
+    fn stage_word(&self, matte: Option<&(wgpu::TextureView, f32)>) -> f32 {
         let lit = if self.lit { LIT_INPUT } else { 0.0 };
-        lit + matte.map_or(0.0, |(_, word)| word)
+        lit + matte.map_or(0.0, |(_, word)| *word)
+    }
+
+    /// Draw a canvas into another one, shaped by the track matte.
+    fn draw_canvas(
+        &mut self,
+        canvas: &Canvas,
+        onto: &Canvas,
+        params: LayerParams,
+        exact: bool,
+    ) -> Result<(), MediaError> {
+        let mut params = onto.framed(params);
+        params.blend_mode = self.stage_word(self.matte.as_ref());
+        let matte = (self.matte.as_ref()).map(|(view, word)| (view, *word));
+        self.compositor
+            .bind_canvas(canvas, &params, exact, self.bindings, matte, self.staging)?;
+        self.push_layer(onto);
+        Ok(())
     }
 
     /// Draw the layer from its own source, with only these of its parameters.
@@ -905,14 +935,13 @@ impl Stages<'_, '_, '_> {
         params: LayerParams,
         in_frame: bool,
     ) -> Result<(), MediaError> {
-        // A matte has the frame's pixels.
-        let matte = self.bindings.matte.filter(|_| in_frame);
+        let matte = self.matte.clone().filter(|_| in_frame);
         let mut params = canvas.framed(params);
-        params.blend_mode = self.stage_word(matte);
+        params.blend_mode = self.stage_word(matte.as_ref());
         let bindings = LayerBindings {
-            matte,
+            matte: matte.as_ref().map(|(view, word)| (view, *word)),
             accumulator: &self.compositor.dummy_accumulator.0,
-            transparent_below: false,
+            below: Below::Opaque,
             part: Some(Part {
                 params,
                 raster: canvas.size,
@@ -945,25 +974,26 @@ impl Stages<'_, '_, '_> {
             low,
             high,
             clear_outside: blur.fades,
+            shift: [0.0; 2],
         };
-        let blurred = self.blurred(&source, deviation, 0);
+        let blurred = self.blurred(&source, deviation);
         let pass = blurred.onto_canvas(low);
         self.filter(Filter::Spread, &blurred.view, &canvas.view, &pass);
     }
 
     /// Add the glows and lay the shadows under. Each is made from the canvas as
-    /// it is now, so none of them sees another.
-    fn halos(&mut self, canvas: &Canvas, effects: &PictureEffects) {
+    /// it came, so none of them sees another.
+    fn halos(&mut self, canvas: &Canvas, effects: &PictureEffects) -> Canvas {
         let height = f64::from(self.raster.1);
         let [low, high] = canvas.all();
-        let mut drawn = Vec::new();
+        let whole = Plane::of(canvas, &canvas.view, [low, high], true);
+        let mut result = canvas.clone();
         for glow in &effects.glows {
             let light = self.texture(Place::Light, canvas.size);
-            let whole = Plane::of(canvas, &canvas.view, [low, high], true);
             let [red, green, blue] = linear(glow.tint);
             let mut pass = Pass::reading(&whole, [0.0; 2], [1.0; 2]);
-            [pass.threshold, pass.strength] = single([glow.threshold, glow.strength]);
-            pass.threshold = decode_bt709(pass.threshold);
+            pass.threshold = decode_bt709(single([glow.threshold])[0]);
+            pass.lit = self.bindings.lit;
             pass.color = [red, green, blue, single([glow.tint_amount])[0]];
             self.filter(Filter::Bright, &canvas.view, &light, &pass);
             let source = BlurSource {
@@ -972,37 +1002,56 @@ impl Stages<'_, '_, '_> {
                 low,
                 high,
                 clear_outside: true,
+                shift: [0.0; 2],
             };
-            let blurred = self.blurred(&source, [glow.deviation * height; 2], drawn.len());
-            let pass = blurred.onto_canvas(low);
-            drawn.push((Filter::Glow, blurred.view, pass));
+            let blurred = self.blurred(&source, [glow.deviation * height; 2]);
+            let mut pass = blurred.onto_canvas(low);
+            // Applied where the light arrives: what leaves may be more than a
+            // picture can hold.
+            [pass.strength] = single([glow.strength]);
+            result = self.onto(result, Filter::Glow, &blurred.view, &pass);
         }
         for shadow in &effects.shadows {
+            let shift = shadow.offset.map(|share| share * height);
             let source = BlurSource {
                 canvas,
                 view: &canvas.view,
                 low,
                 high,
                 clear_outside: true,
+                shift,
             };
-            let shift = shadow.offset.map(|share| share * height);
             let softness = shift.map(|shift| moved(shadow.deviation * height, shift));
-            let blurred = self.blurred(&source, softness, drawn.len());
+            let blurred = self.blurred(&source, softness);
             let mut pass = blurred.onto_canvas(low);
             pass.shift = single(shift);
             let [red, green, blue] = linear(shadow.color);
             pass.color = [red, green, blue, single([shadow.opacity])[0]];
-            drawn.push((Filter::Shadow, blurred.view, pass));
-        }
-        for (filter, view, pass) in drawn {
-            self.filter(filter, &view, &canvas.view, &pass);
+            result = self.onto(result, Filter::Shadow, &blurred.view, &pass);
         }
         self.lit |= !effects.glows.is_empty();
+        result
+    }
+
+    /// Put one more thing on the finished part of a layer, which goes from one
+    /// of two places to the other and leaves the shape as it is.
+    fn onto(
+        &mut self,
+        mut canvas: Canvas,
+        filter: Filter,
+        source: &wgpu::TextureView,
+        pass: &Pass,
+    ) -> Canvas {
+        self.turn = !self.turn;
+        let view = self.texture(Place::Result(self.turn), canvas.size);
+        self.filter_over(filter, source, &canvas.view, &view, pass);
+        canvas.view = view;
+        canvas
     }
 
     /// Blur a part of a canvas by a deviation in texels, at the size that
     /// takes few of them.
-    fn blurred(&mut self, source: &BlurSource<'_>, deviation: [f64; 2], slot: usize) -> Plane {
+    fn blurred(&mut self, source: &BlurSource<'_>, deviation: [f64; 2]) -> Plane {
         let part = [source.low, source.high];
         let mut plane = Plane::of(source.canvas, source.view, part, source.clear_outside);
         let mut length = [0, 1].map(|axis| source.high[axis] - source.low[axis]);
@@ -1014,8 +1063,7 @@ impl Stages<'_, '_, '_> {
             }
             let target = self.plane(
                 Place::Level(level),
-                length,
-                [f64::from(GUARD); 2],
+                (length, [f64::from(GUARD); 2], source.shift),
                 &plane,
                 ratio,
             );
@@ -1033,11 +1081,11 @@ impl Stages<'_, '_, '_> {
                 around[axis] += f64::from(MOST_TAPS);
             }
             let onto = if axis == last {
-                Place::Blurred(slot)
+                Place::Blurred
             } else {
                 Place::Across
             };
-            let target = self.plane(onto, length, around, &plane, [1.0; 2]);
+            let target = self.plane(onto, (length, around, source.shift), &plane, [1.0; 2]);
             let mut pass = Pass::reading(&plane, target.origin, [1.0; 2]);
             pass.axis[axis] = 1.0;
             (pass.taps, pass.weights) = gaussian(axes[axis].1);
@@ -1048,26 +1096,34 @@ impl Stages<'_, '_, '_> {
     }
 
     /// A place for `length` texels from grid texel 0 on, with some around them,
-    /// made from `source` by a pass with this `ratio`.
+    /// made from `source` by a pass with this `ratio`. Where that is more than
+    /// a texture holds, it is the part that is read `shift` texels away, in the
+    /// texels of the canvas.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn plane(
         &mut self,
         place: Place,
-        length: [f64; 2],
-        around: [f64; 2],
+        (length, around, shift): ([f64; 2], [f64; 2], [f64; 2]),
         source: &Plane,
         ratio: [f64; 2],
     ) -> Plane {
         let most = f64::from(self.largest_side());
-        let size = [0, 1].map(|axis| (length[axis] + 2.0 * around[axis]).min(most));
+        let ratio = [0, 1].map(|axis| source.ratio[axis] / ratio[axis]);
+        let wanted = [0, 1].map(|axis| length[axis] + 2.0 * around[axis]);
+        let size = wanted.map(|wanted| wanted.min(most));
+        let origin = [0, 1].map(|axis| {
+            let first = 0.0 - around[axis];
+            let read = (0.0 - shift[axis] * ratio[axis]).floor();
+            read.clamp(first, first + wanted[axis] - size[axis])
+        });
         Plane {
             view: self.texture(place, (size[0] as u32, size[1] as u32)),
-            origin: around.map(|texels| -texels),
+            origin,
             low: [0.0; 2],
             high: size,
             // Its outermost texels already hold what is outside.
             clear_outside: false,
-            ratio: [0, 1].map(|axis| source.ratio[axis] / ratio[axis]),
+            ratio,
         }
     }
 
@@ -1086,6 +1142,19 @@ impl Stages<'_, '_, '_> {
         target: &wgpu::TextureView,
         pass: &Pass,
     ) {
+        let nothing = self.compositor.dummy_accumulator.0.clone();
+        self.filter_over(filter, source, &nothing, target, pass);
+    }
+
+    /// A filter that puts what it makes on or under the picture `below`.
+    fn filter_over(
+        &mut self,
+        filter: Filter,
+        source: &wgpu::TextureView,
+        below: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+        pass: &Pass,
+    ) {
         let gpu = &self.compositor.gpu;
         let uniform = gpu
             .device
@@ -1094,24 +1163,27 @@ impl Stages<'_, '_, '_> {
                 contents: &pass.bytes(),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
-        let pipelines = self.compositor.picture_pipelines.get(&gpu.device);
+        let parts = self.compositor.picture_pipelines.parts(&gpu.device);
+        let (validity, offset) = self.bindings.validity;
+        let resources = [
+            wgpu::BindingResource::TextureView(source),
+            wgpu::BindingResource::Sampler(&self.compositor.sampler),
+            uniform.as_entire_binding(),
+            wgpu::BindingResource::TextureView(below),
+            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: validity,
+                offset,
+                size: NonZeroU64::new(4),
+            }),
+        ];
+        let entries: Vec<_> = (0..)
+            .zip(resources)
+            .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
+            .collect();
         let bindings = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Kinewright picture effect bindings"),
-            layout: &pipelines.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(source),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.compositor.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: uniform.as_entire_binding(),
-                },
-            ],
+            layout: &parts.bindings,
+            entries: &entries,
         });
         self.staging.buffers.push(gpu.charge_buffer(uniform));
         self.passes.push(PicturePass::Filter {
@@ -1152,236 +1224,4 @@ impl Plane {
 fn deviations(blur: &Blur, (width, height): (u32, u32), shape: f64) -> [f64; 2] {
     let [across, down] = blur.deviation;
     [across * f64::from(width) / shape, down * f64::from(height)]
-}
-
-impl Canvas {
-    fn all(&self) -> [[f64; 2]; 2] {
-        [[0.0; 2], [f64::from(self.size.0), f64::from(self.size.1)]]
-    }
-
-    /// The texels a crop leaves of the picture, as the shader tests it at their
-    /// centres. Never none.
-    fn part(&self, [left, right, top, bottom]: [f32; 4]) -> [[f64; 2]; 2] {
-        let side = |start: f32, end: f32, length: u32, margin: u32| {
-            let (length, margin) = (f64::from(length), f64::from(margin));
-            let low = (f64::from(start) * length - 0.5)
-                .ceil()
-                .clamp(0.0, length - 1.0);
-            let high = ((1.0 - f64::from(end)) * length + 0.5).floor();
-            (margin + low, margin + high.clamp(low + 1.0, length))
-        };
-        let across = side(left, right, self.picture.0, self.margin.0);
-        let down = side(top, bottom, self.picture.1, self.margin.1);
-        [[across.0, down.0], [across.1, down.1]]
-    }
-
-    /// The same draw into this canvas instead of one without margins.
-    fn framed(&self, params: LayerParams) -> LayerParams {
-        if self.size == self.picture {
-            return params;
-        }
-        let fit = |picture: u32, margin: u32, size: u32| {
-            let (picture, margin, size) = (f64::from(picture), f64::from(margin), f64::from(size));
-            (picture / size, (picture + 2.0 * margin) / size - 1.0)
-        };
-        let (across, right) = fit(self.picture.0, self.margin.0, self.size.0);
-        let (down, below) = fit(self.picture.1, self.margin.1, self.size.1);
-        let anchor = params.anchor();
-        // An anchor and an offset only move the draw together.
-        let moved = |anchor: f64, offset: f32, scale: f64, by: f64| {
-            (anchor + f64::from(offset)) * scale + by - anchor
-        };
-        let offset = [
-            moved(anchor[0], params.offset_x, across, right),
-            moved(anchor[1], params.offset_y, down, below),
-        ];
-        let [scale_x, scale_y, offset_x, offset_y, frame_aspect] = single([
-            f64::from(params.scale_x) * across,
-            f64::from(params.scale_y) * down,
-            offset[0],
-            offset[1],
-            ratio((self.size.1, self.size.0)),
-        ]);
-        LayerParams {
-            offset_x,
-            offset_y,
-            scale_x,
-            scale_y,
-            frame_aspect,
-            ..params
-        }
-    }
-
-    /// The draw of this canvas that puts its picture where `params` would put
-    /// a picture without margins.
-    fn expanded(&self, params: LayerParams) -> LayerParams {
-        if self.size == self.picture {
-            return params;
-        }
-        // The canvas's own corners, in the picture's -1 to 1.
-        let fit = |picture: u32, margin: u32, size: u32| {
-            let (picture, margin, size) = (f64::from(picture), f64::from(margin), f64::from(size));
-            (size / picture, (size - 2.0 * margin) / picture - 1.0)
-        };
-        let across = fit(self.picture.0, self.margin.0, self.size.0);
-        let down = fit(self.picture.1, self.margin.1, self.size.1);
-        let anchor = params.anchor();
-        let anchored = [
-            (anchor[0] - across.1) / across.0,
-            (anchor[1] - down.1) / down.0,
-        ];
-        let share = |center: f32, picture: u32, margin: u32, size: u32| {
-            (f64::from(center) * f64::from(picture) + f64::from(margin)) / f64::from(size)
-        };
-        let mask = [
-            share(
-                params.mask_center_x,
-                self.picture.0,
-                self.margin.0,
-                self.size.0,
-            ),
-            share(
-                params.mask_center_y,
-                self.picture.1,
-                self.margin.1,
-                self.size.1,
-            ),
-            f64::from(params.mask_width) / across.0,
-            f64::from(params.mask_height) / down.0,
-        ];
-        let [mask_center_x, mask_center_y, mask_width, mask_height] = single(mask);
-        let [scale_x, scale_y, anchor_x, anchor_y, offset_x, offset_y] = single([
-            f64::from(params.scale_x) * across.0,
-            f64::from(params.scale_y) * down.0,
-            f64::midpoint(anchored[0], 1.0),
-            f64::midpoint(anchored[1], 1.0),
-            f64::from(params.offset_x) + anchor[0] - anchored[0],
-            f64::from(params.offset_y) + anchor[1] - anchored[1],
-        ]);
-        LayerParams {
-            offset_x,
-            offset_y,
-            mask_center_x,
-            mask_center_y,
-            mask_width,
-            mask_height,
-            scale_x,
-            scale_y,
-            anchor_x,
-            anchor_y,
-            ..params
-        }
-    }
-}
-
-/// What a layer with a picture effect asks of its parameters.
-impl LayerParams {
-    /// The point a transform turns and scales around, from -1 to 1, right and
-    /// down.
-    fn anchor(&self) -> [f64; 2] {
-        [self.anchor_x, self.anchor_y].map(|share| 2.0 * f64::from(share) - 1.0)
-    }
-
-    /// Whether it lies over the frame texel for texel.
-    #[allow(clippy::float_cmp, reason = "any other value moves the picture")]
-    fn sits_still(&self) -> bool {
-        self.scale_x == 1.0
-            && self.scale_y == 1.0
-            && self.rotation == 0.0
-            && self.offset_x == 0.0
-            && self.offset_y == 0.0
-    }
-
-    /// The stage that makes the layer's own picture. One whose edges fade is
-    /// cut out first, so that they are the edges that are seen.
-    fn picture_only(&self, cut: bool) -> Self {
-        let mut picture = Self {
-            opacity: 1.0,
-            fade_mix: 0.0,
-            scale: 1.0,
-            offset_x: 0.0,
-            offset_y: 0.0,
-            scale_x: 1.0,
-            scale_y: 1.0,
-            rotation: 0.0,
-            mask_shape: 0.0,
-            coverage_on: 0.0,
-            ..*self
-        };
-        if cut {
-            picture.fade_mix = self.fade_mix;
-        } else {
-            picture.crop_left = 0.0;
-            picture.crop_right = 0.0;
-            picture.crop_top = 0.0;
-            picture.crop_bottom = 0.0;
-        }
-        picture
-    }
-
-    /// What is left to do with that picture. A key took effect there, and so
-    /// did a fade to a colour if the edges fade.
-    fn placed(&self, cut: bool) -> Self {
-        let mut placed = Self {
-            opacity: self.opacity,
-            fade_mix: self.fade_mix,
-            fade_white: self.fade_white,
-            crop_left: self.crop_left,
-            crop_right: self.crop_right,
-            crop_top: self.crop_top,
-            crop_bottom: self.crop_bottom,
-            mask_shape: self.mask_shape,
-            mask_center_x: self.mask_center_x,
-            mask_center_y: self.mask_center_y,
-            mask_width: self.mask_width,
-            mask_height: self.mask_height,
-            mask_feather: self.mask_feather,
-            mask_invert: self.mask_invert,
-            scale: self.scale,
-            offset_x: self.offset_x,
-            offset_y: self.offset_y,
-            scale_x: self.scale_x,
-            scale_y: self.scale_y,
-            rotation: self.rotation,
-            frame_aspect: self.frame_aspect,
-            anchor_x: self.anchor_x,
-            anchor_y: self.anchor_y,
-            coverage_edge: self.coverage_edge,
-            coverage_axis: self.coverage_axis,
-            coverage_on: self.coverage_on,
-            ..Self::default()
-        };
-        if cut {
-            if placed.fade_mix > 0.0 {
-                placed.opacity = 1.0;
-            }
-            placed.fade_mix = 0.0;
-            placed.crop_left = 0.0;
-            placed.crop_right = 0.0;
-            placed.crop_top = 0.0;
-            placed.crop_bottom = 0.0;
-        }
-        placed
-    }
-
-    /// How many pixels of the layer lie past each side of the frame: left,
-    /// right, top and bottom.
-    fn past_frame(&self, raster: (u32, u32)) -> [f64; 4] {
-        let aspect = f64::from(raster.1) / f64::from(raster.0);
-        let (sin, cos) = f64::from(self.rotation).sin_cos();
-        let anchor = self.anchor();
-        let mut past = [f64::NEG_INFINITY; 4];
-        for corner in [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]] {
-            let x = (corner[0] - anchor[0]) * f64::from(self.scale_x);
-            let y = (corner[1] - anchor[1]) * f64::from(self.scale_y) * aspect;
-            let x_there = x * cos - y * sin + anchor[0] + f64::from(self.offset_x);
-            let y_there = (x * sin + y * cos) / aspect + anchor[1] + f64::from(self.offset_y);
-            for (side, there) in past.iter_mut().zip([-x_there, x_there, -y_there, y_there]) {
-                *side = side.max(there - 1.0);
-            }
-        }
-        let (width, height) = (f64::from(raster.0), f64::from(raster.1));
-        let halves = [width, width, height, height].map(|side| side / 2.0);
-        std::array::from_fn(|side| past[side] * halves[side])
-    }
 }

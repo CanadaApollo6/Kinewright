@@ -4,9 +4,9 @@
 //! reading of a layer's stored parameters is shared with it.
 
 use half::f16;
-use kinewright_core::{Effect, LinearRgbaImage, PictureEffect};
+use kinewright_core::{BlendMode, Effect, LinearRgbaImage, PictureEffect};
 
-use super::{LayerParams, TransitionRenderParams, params_for};
+use super::{LayerParams, TransitionRenderParams, blend_word, params_for, twin};
 use crate::color_pipeline::decode_bt709;
 
 type Texel = [f64; 4];
@@ -97,7 +97,8 @@ impl Picture {
                 picture = picture.blurred(only(left.sqrt()), [0.0; 2], repeat);
                 deviation = 0.0;
             }
-            let reach = (7.0 * deviation + 1.0 + moved.abs()).ceil() as i64;
+            // What lies further out is less than a millionth of it.
+            let reach = (5.0 * deviation + 1.0 + moved.abs()).ceil() as i64;
             let weights: Vec<(i64, f64)> = (-reach..=reach)
                 .map(|offset| {
                     let distance = offset as f64 + moved;
@@ -174,7 +175,7 @@ impl Picture {
         }
     }
 
-    fn map(&self, change: impl Fn([i64; 2], Texel) -> Texel) -> Self {
+    pub(crate) fn map(&self, change: impl Fn([i64; 2], Texel) -> Texel) -> Self {
         Self::new(self.size, self.margin, |texel| {
             change(texel, self.at(texel))
         })
@@ -197,8 +198,54 @@ fn blurs(layer: &[Effect]) -> Vec<kinewright_core::Blur> {
     .collect()
 }
 
+/// What of a texel is a surface, and what is light on its own: how much of its
+/// colour each part is, and how bright that part looks.
+///
+/// Without light in the picture, all of it is the surface, whose colour is
+/// what is stored divided by its cover. With light in it, the surface is as
+/// much as its cover holds at white, and the rest is light, which is as bright
+/// as it is.
+fn parts([r, g, b, cover]: Texel, has_light: bool) -> Vec<(f64, f64)> {
+    let peak = r.max(g).max(b);
+    if peak <= 0.0 {
+        return Vec::new();
+    }
+    if cover <= 0.0 {
+        return vec![(1.0, peak)];
+    }
+    if !has_light || peak <= cover {
+        return vec![(1.0, peak / cover)];
+    }
+    let surface = cover / peak;
+    vec![(surface, peak.max(1.0)), (1.0 - surface, peak)]
+}
+
+/// How far out the halos of these effects can be seen, with their blurs, in
+/// texels of a picture of this height.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+pub(crate) fn reach(layer: &[Effect], height: usize) -> usize {
+    let far = |deviation: f64| 4.5 * deviation;
+    let (mut blur, mut halo) = (0.0, 0.0_f64);
+    for effect in layer {
+        match PictureEffect::of(effect, None) {
+            Some(PictureEffect::Blur(it)) => blur += far(it.deviation[0].max(it.deviation[1])),
+            Some(PictureEffect::Glow(it)) => halo = halo.max(far(it.deviation)),
+            Some(PictureEffect::Shadow(it)) => {
+                halo = halo.max(far(it.deviation) + it.offset[0].hypot(it.offset[1]));
+            }
+            None => {}
+        }
+    }
+    ((blur + halo) * height as f64).ceil() as usize + 3
+}
+
 /// Add every glow and lay every shadow under, each made from `shape`.
-fn halos(shape: &Picture, layer: &[Effect]) -> Picture {
+/// `has_light` says whether light without cover came with it.
+pub(crate) fn halos(shape: &Picture, layer: &[Effect], has_light: bool) -> Picture {
     #[allow(clippy::cast_precision_loss)]
     let height = shape.size[1] as f64;
     let linear = |color: [f64; 3]| {
@@ -209,14 +256,14 @@ fn halos(shape: &Picture, layer: &[Effect]) -> Picture {
     for effect in layer {
         if let Some(PictureEffect::Glow(glow)) = PictureEffect::of(effect, None) {
             let (tint, [threshold, ..]) = (linear(glow.tint), linear([glow.threshold; 3]));
-            let light = shape.map(|_, [r, g, b, a]| {
+            let light = shape.map(|_, texel| {
+                let [r, g, b, _] = texel.map(|value| value.max(0.0));
                 let peak = r.max(g).max(b);
-                if peak <= 0.0 {
-                    return [0.0; 4];
-                }
-                // How bright the surface is where it is there.
-                let bright = peak / a.max(peak.min(1.0));
-                let kept = (bright - threshold).max(0.0) / bright * glow.strength;
+                // Each part gives off what is brighter than the threshold.
+                let kept = (parts(texel, has_light).iter())
+                    .map(|(share, bright)| share * (bright - threshold).max(0.0) / bright)
+                    .sum::<f64>()
+                    * glow.strength;
                 let mix = |own: f64, tint: f64| {
                     own * (1.0 - glow.tint_amount) + tint * peak * glow.tint_amount
                 };
@@ -308,6 +355,14 @@ fn params(layer: &[Effect]) -> LayerParams {
 /// The layer in the space of the frame, before its opacity. `picture` has the
 /// frame's size.
 pub(crate) fn layer(picture: &Picture, stack: &[Effect]) -> Picture {
+    #[allow(clippy::cast_precision_loss)]
+    let aspect = picture.size[0] as f64 / picture.size[1] as f64;
+    layer_of(picture, aspect, stack)
+}
+
+/// The same for a source of another shape, which is stretched over the frame:
+/// `aspect` is its own width for one of height. A blur is round in the source.
+pub(crate) fn layer_of(picture: &Picture, aspect: f64, stack: &[Effect]) -> Picture {
     let params = params(stack);
     #[allow(clippy::cast_precision_loss)]
     let size = picture.size.map(|side| side as f64);
@@ -337,7 +392,8 @@ pub(crate) fn layer(picture: &Picture, stack: &[Effect]) -> Picture {
         [end(crop[1], size[0]), end(crop[3], size[1])],
     ];
     for blur in &blurs {
-        let deviation = blur.deviation.map(|share| share * size[1]);
+        let [across, down] = blur.deviation;
+        let deviation = [across * size[0] / aspect, down * size[1]];
         own = own.blurred(deviation, [0.0; 2], (!fades).then_some(part));
     }
     if blurs.is_empty() {
@@ -362,20 +418,132 @@ pub(crate) fn layer(picture: &Picture, stack: &[Effect]) -> Picture {
         let kept = kept(&params, there, fades);
         value.map(|value| value * kept)
     });
-    halos(&placed, stack)
+    halos(&placed, stack, false)
+}
+
+/// How far a texel is there, from its cover or its light, and its colour as far
+/// as it is.
+fn presence([r, g, b, cover]: Texel) -> (f64, [f64; 3]) {
+    let there = cover.max(r.max(g).max(b).min(1.0));
+    let colour = |value: f64| if there > 0.0 { value / there } else { 0.0 };
+    (there, [r, g, b].map(colour))
+}
+
+/// A blend mode's result for one channel, as MO2 defines it.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a small whole number"
+)]
+fn mixed(mode: BlendMode, source: f64, below: f64) -> f64 {
+    f64::from(twin::blend(
+        blend_word(mode) as u32,
+        source as f32,
+        below as f32,
+    ))
+}
+
+/// One texel, with its opacity taken in, over an opaque colour.
+fn placed_over(texel: Texel, opacity: f64, mode: BlendMode, below: [f64; 3]) -> Texel {
+    let mut out = [1.0; 4];
+    if mode == BlendMode::Normal {
+        // Cover hides what is below, and light adds to it.
+        for channel in 0..3 {
+            let seen = 1.0 - texel[3] * opacity;
+            out[channel] = texel[channel] * opacity + seen * below[channel];
+        }
+        return out;
+    }
+    let (there, colour) = presence(texel);
+    for channel in 0..3 {
+        let blended = mixed(mode, colour[channel], below[channel]);
+        out[channel] = below[channel] + there * opacity * (blended - below[channel]);
+    }
+    out
 }
 
 /// The frame: the layer with its opacity over an opaque colour.
 pub(crate) fn over(layer: &Picture, stack: &[Effect], below: [f64; 3]) -> LinearRgbaImage {
+    blended(layer, stack, BlendMode::Normal, below)
+}
+
+pub(crate) fn blended(
+    layer: &Picture,
+    stack: &[Effect],
+    mode: BlendMode,
+    below: [f64; 3],
+) -> LinearRgbaImage {
     let opacity = f64::from(params(stack).opacity);
     image(layer.size, |texel| {
-        let [r, g, b, a] = layer.at(texel).map(|value| value * opacity);
-        [
-            r + (1.0 - a) * below[0],
-            g + (1.0 - a) * below[1],
-            b + (1.0 - a) * below[2],
-            1.0,
-        ]
+        placed_over(layer.at(texel), opacity, mode, below)
+    })
+}
+
+/// The frame while a layer dips from `colour`, `mix` of it left. Where the
+/// layer itself lies, all of it is mixed with the colour and nothing shows
+/// through. What it casts outside itself comes in as the colour goes.
+pub(crate) fn dipped(
+    layer: &Picture,
+    stack: &[Effect],
+    (mix, colour): (f64, f64),
+    below: [f64; 3],
+) -> LinearRgbaImage {
+    let params = params(stack);
+    #[allow(clippy::cast_precision_loss)]
+    let size = layer.size.map(|side| side as f64);
+    image(layer.size, |[x, y]| {
+        #[allow(clippy::cast_precision_loss)]
+        let there = position_in_layer(&params, size, [x as f64 + 0.5, y as f64 + 0.5]);
+        let inside = there.iter().all(|share| (0.0..=1.0).contains(share));
+        let own = if inside {
+            kept(&params, there, false)
+        } else {
+            0.0
+        };
+        let texel = layer.at([x, y]).map(|value| value * (1.0 - mix));
+        let seen = (1.0 - own) * (1.0 - texel[3]);
+        std::array::from_fn(|channel| {
+            if channel == 3 {
+                1.0
+            } else {
+                texel[channel] + own * mix * colour + seen * below[channel]
+            }
+        })
+    })
+}
+
+/// One texel of a shot after a layer is put over what the shot already has.
+/// Over nothing a layer is simply there, whatever its mode, and over something
+/// half there it blends half. Light alone counts as something as far as it is
+/// bright. A mode that shows the layer as it is over black treats light as
+/// lying on black.
+pub(crate) fn over_in_shot(texel: Texel, mode: BlendMode, below: Texel) -> Texel {
+    let cover = texel[3] + (1.0 - texel[3]) * below[3];
+    if mode == BlendMode::Normal {
+        return std::array::from_fn(|channel| {
+            if channel == 3 {
+                cover
+            } else {
+                texel[channel] + (1.0 - texel[3]) * below[channel]
+            }
+        });
+    }
+    let (there, colour) = presence(texel);
+    let (under, under_colour) = presence(below);
+    std::array::from_fn(|channel| {
+        if channel == 3 {
+            return cover;
+        }
+        let source = colour[channel];
+        let partly = source + under * (mixed(mode, source, under_colour[channel]) - source);
+        let shown = if mode == BlendMode::Lighten && under > below[3] {
+            let covered = below[3] / under;
+            let on_black = source.max(below[channel]);
+            covered * partly + (1.0 - covered) * on_black
+        } else {
+            partly
+        };
+        there * shown + (1.0 - there) * below[channel]
     })
 }
 
@@ -392,7 +560,7 @@ pub(crate) fn adjustment(below: &Picture, stack: &[Effect]) -> LinearRgbaImage {
         let deviation = blur.deviation.map(|share| share * size[1]);
         changed = changed.blurred(deviation, [0.0; 2], (!blur.fades).then_some(whole));
     }
-    let changed = halos(&changed, stack);
+    let changed = halos(&changed, stack, false);
     image(below.size, |[x, y]| {
         #[allow(clippy::cast_precision_loss)]
         let there = [(x as f64 + 0.5) / size[0], (y as f64 + 0.5) / size[1]];

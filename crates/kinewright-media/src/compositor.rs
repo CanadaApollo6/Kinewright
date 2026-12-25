@@ -5,7 +5,7 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
@@ -561,7 +561,8 @@ const fn blend_word(blend: BlendMode) -> f32 {
 /// MO2 R13: the selector of the full-raster Push backdrop draw.
 const PUSH_BACKDROP_WORD: f32 = 7.0;
 
-/// MO2 R10: a `Normal` adjustment, validated against the accumulator.
+/// MO2 R10: a `Normal` layer blended and validated against the accumulator: an
+/// adjustment, or one with light around it that adds to what is below.
 const VALIDATED_NORMAL_WORD: f32 = 8.0;
 
 /// MO3: added to a draw's word when what lies below it may be transparent, as
@@ -583,21 +584,39 @@ const TRACK_MATTE_LUMA: f32 = 128.0;
 const TRACK_MATTE_INVERT: f32 = 256.0;
 
 /// The word that tells the shader how a layer meets what lies below it.
-fn draw_word(mode: LayerMode, transparent_below: bool) -> f32 {
+fn draw_word(mode: LayerMode, bindings: &LayerBindings<'_>, lit: bool) -> f32 {
     let adjustment = mode.role == LayerRole::Adjustment;
-    // MO2 R10: a `Normal` adjustment is validated against its snapshot.
-    let mut word = if adjustment && mode.blend.is_normal() {
+    // MO2 R10: a `Normal` adjustment is validated against its snapshot, and so
+    // is light, which adds to what is below.
+    let mut word = if (adjustment || lit) && mode.blend.is_normal() {
         VALIDATED_NORMAL_WORD
     } else {
         blend_word(mode.blend)
     };
-    if transparent_below {
+    if lit {
+        word += picture_passes::LIT_INPUT;
+    }
+    if bindings.below != Below::Opaque {
         word += TRANSPARENT_BELOW;
+        if bindings.below == Below::Lit {
+            word += picture_passes::LIT_BELOW;
+        }
         if adjustment {
             word += REPLACES_BELOW;
         }
     }
     word
+}
+
+/// The step that draws a layer. Inside a shot one that reads what lies below
+/// blends in the shader and is stored as it is; the frame's own opaque emission
+/// passes through the fixed-function blend unchanged.
+const fn draw_step(index: usize, reads: bool, inside_shot: bool) -> Step {
+    if reads && inside_shot {
+        Step::Replace(index)
+    } else {
+        Step::Draw(index)
+    }
 }
 
 /// Does this layer read what lies below it, so the pass must split for it?
@@ -885,10 +904,6 @@ pub struct Compositor {
     point_sampler: wgpu::Sampler,
     pipeline: wgpu::RenderPipeline,
     replace_pipeline: wgpu::RenderPipeline,
-    /// Draws a picture whose light reaches further than its coverage, made for
-    /// the first glow with what it is made from.
-    lit_pipeline: OnceLock<wgpu::RenderPipeline>,
-    pipeline_parts: (wgpu::PipelineLayout, wgpu::ShaderModule),
     picture_pipelines: picture_passes::PicturePipelines,
     lut_cache: Mutex<HashMap<PathBuf, CachedCubeLut>>,
     /// The `S = 2` identity lattice bound in the legacy slot when no layer
@@ -923,6 +938,9 @@ pub struct Compositor {
 
 #[path = "upload_ring.rs"]
 mod upload_ring;
+
+#[path = "picture_place.rs"]
+mod picture_place;
 
 #[path = "picture_passes.rs"]
 mod picture_passes;
@@ -1284,9 +1302,6 @@ enum Step {
     Replace(usize),
     /// End the pass and copy the accumulator into snapshot `index`.
     Snapshot(usize),
-    /// Draw `FrameResources::layers[index]`, whose light reaches further than
-    /// its coverage, over the accumulator.
-    Lit(usize),
     /// End the pass and run `FrameResources::pictures[index]`.
     Picture(usize),
 }
@@ -1322,6 +1337,17 @@ struct Raster {
     shot_slot: Option<u64>,
 }
 
+/// MO3: what the layers below a draw have left.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Below {
+    /// The frame, which is black where nothing was drawn.
+    Opaque,
+    /// A shot, which may be transparent.
+    Transparent,
+    /// A shot with light that covers nothing.
+    Lit,
+}
+
 /// What one draw reads besides its own uniforms.
 struct LayerBindings<'a> {
     /// MO2 R18: an adjustment's source, the snapshot of the layers below it;
@@ -1329,8 +1355,7 @@ struct LayerBindings<'a> {
     source: Option<&'a wgpu::TextureView>,
     /// MO3: `source` carries transparency, multiplied into its colour.
     premultiplied: bool,
-    /// MO3: what lies below may be transparent.
-    transparent_below: bool,
+    below: Below,
     /// The accumulator snapshot a special blend reads, else the placeholder.
     accumulator: &'a wgpu::TextureView,
     /// The validity slot and its byte offset.
@@ -1699,8 +1724,6 @@ impl Compositor {
             point_sampler,
             pipeline,
             replace_pipeline,
-            lit_pipeline: OnceLock::new(),
-            pipeline_parts: (pipeline_layout, shader),
             picture_pipelines: picture_passes::PicturePipelines::default(),
             lut_cache: Mutex::new(HashMap::new()),
             identity_lut: Arc::new(CubeLut::identity()),
@@ -2155,12 +2178,6 @@ impl Compositor {
                             pass.set_bind_group(0, &frame.layers[index].bind_group, &[]);
                             pass.draw(0..4, 0..1);
                         }
-                        Step::Lit(index) => {
-                            pass.set_pipeline(self.lit_pipeline());
-                            pass.set_bind_group(0, &frame.layers[index].bind_group, &[]);
-                            pass.draw(0..4, 0..1);
-                            pass.set_pipeline(&self.pipeline);
-                        }
                         Step::Snapshot(_) | Step::Picture(_) => {}
                     }
                 }
@@ -2280,12 +2297,9 @@ impl Compositor {
             format: OUTPUT_FORMAT,
             drawn: false,
         };
-        let first_snapshot = staging.snapshots.len();
         let mut views = Vec::with_capacity(snapshots);
         for _ in 0..snapshots {
-            let texture = self.acquire_layer_texture(key);
-            views.push(texture.create_view(&wgpu::TextureViewDescriptor::default()));
-            staging.snapshots.push((key, texture));
+            views.push(self.snapshot(key, staging));
         }
         // MO2 R12: an all-Normal frame stages today's storage only — one
         // exact layer-resource allocation, no schedule, snapshot or flags.
@@ -2310,19 +2324,7 @@ impl Compositor {
                 steps.push(step);
             }
         };
-        // Inside a shot a layer that reads what lies below blends in the
-        // shader and is stored as it is; the frame's own opaque emission
-        // passes through the fixed-function blend unchanged.
         let mut lit_below = false;
-        let draw = |index, special: bool, lit: bool| {
-            if special && inside_shot {
-                Step::Replace(index)
-            } else if lit {
-                Step::Lit(index)
-            } else {
-                Step::Draw(index)
-            }
-        };
         for (index, layer) in layers.iter().enumerate() {
             let validity = raster
                 .shot_slot
@@ -2335,29 +2337,37 @@ impl Compositor {
                     self.stage_matte(matte, raster, library, validity, &mut mattes, staging)
                 })
                 .transpose()?;
-            if reads_below(layer) {
-                schedule(Step::Snapshot(first_snapshot));
+            // Light adds to what is below, and the sum has to be checked.
+            let lit = !adjustment(layer)
+                && (shot.as_ref().is_some_and(|(_, lit)| *lit)
+                    || picture_passes::has_glow(layer.effects));
+            let special = layer.mode.is_special() || lit;
+            if lit && views.is_empty() {
+                views.push(self.snapshot(key, staging));
             }
-            let mut accumulator = if layer.mode.is_special() {
-                &views[0]
+            if special || reads_below(layer) {
+                schedule(Step::Snapshot(views[0].0));
+            }
+            let mut accumulator = if special {
+                &views[0].1
             } else {
                 &self.dummy_accumulator.0
             };
             if let Some(shift) = layer.transition.backdrop {
                 staging
                     .layers
-                    .push(self.backdrop_resources(&views[0], shift, raster)?);
-                schedule(draw(staging.layers.len() - 1, true, false));
+                    .push(self.backdrop_resources(&views[0].1, shift, raster)?);
+                schedule(draw_step(staging.layers.len() - 1, true, inside_shot));
                 // ME10: the opaque emission needs the true target below.
-                if layer.mode.is_special() {
-                    let target = usize::from(adjustment(layer));
-                    schedule(Step::Snapshot(first_snapshot + target));
-                    accumulator = &views[target];
+                if special {
+                    let target = &views[usize::from(adjustment(layer))];
+                    schedule(Step::Snapshot(target.0));
+                    accumulator = &target.1;
                 }
             }
             let bindings = LayerBindings {
                 source: if adjustment(layer) {
-                    Some(&views[0])
+                    Some(&views[0].1)
                 } else {
                     shot.as_ref().map(|(view, _)| view)
                 },
@@ -2368,7 +2378,11 @@ impl Compositor {
                 },
                 part: None,
                 premultiplied: shot.is_some() || (inside_shot && adjustment(layer)),
-                transparent_below: inside_shot,
+                below: match (inside_shot, lit_below) {
+                    (false, _) => Below::Opaque,
+                    (true, false) => Below::Transparent,
+                    (true, true) => Below::Lit,
+                },
                 accumulator,
                 validity: (staging.flags, validity),
                 matte: matte.as_ref().map(|(view, word)| (view, *word)),
@@ -2397,10 +2411,22 @@ impl Compositor {
                 &bindings,
                 staging.upload_batch,
             )?);
-            let special = layer.mode.is_special();
-            schedule(draw(staging.layers.len() - 1, special, bindings.lit));
+            let reads = layer.mode.is_special() || bindings.lit;
+            schedule(draw_step(staging.layers.len() - 1, reads, inside_shot));
         }
         Ok((steps, lit_below))
+    }
+
+    /// A place for a copy of the raster, and its index among the frame's.
+    fn snapshot(
+        &self,
+        key: TexturePoolKey,
+        staging: &mut Staging<'_>,
+    ) -> (usize, wgpu::TextureView) {
+        let texture = self.acquire_layer_texture(key);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        staging.snapshots.push((key, texture));
+        (staging.snapshots.len() - 1, view)
     }
 
     /// MO3: stage a composite shot's layers into a transparent raster of their
@@ -2523,7 +2549,11 @@ impl Compositor {
         let bindings = LayerBindings {
             source: Some(snapshot),
             premultiplied: transparent_below,
-            transparent_below,
+            below: if transparent_below {
+                Below::Transparent
+            } else {
+                Below::Opaque
+            },
             accumulator: snapshot,
             validity: (&*self.dummy_validity, 0),
             matte: None,
@@ -2707,11 +2737,8 @@ impl Compositor {
             params.frame_aspect = height as f32 / width as f32;
         }
         pixel_coverage_edge(&mut params, width, height);
-        params.blend_mode = draw_word(layer.mode, bindings.transparent_below)
+        params.blend_mode = draw_word(layer.mode, bindings, bindings.lit)
             + bindings.matte.map_or(0.0, |(_, word)| word);
-        if bindings.lit {
-            params.blend_mode += picture_passes::LIT_INPUT;
-        }
         let target =
             (bindings.part.as_ref()).map_or((width, height), |part| part.take(&mut params));
         let grade_bytes =

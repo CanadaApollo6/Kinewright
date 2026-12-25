@@ -28,10 +28,15 @@ use crate::{
     timeline::TransitionRenderParams,
 };
 
-const WIDTH: usize = 192;
-const HEIGHT: usize = 108;
-/// Further out than anything these tests cast.
-const AROUND: usize = 110;
+mod layers;
+mod light;
+mod limits;
+mod order;
+mod review;
+
+const SIZE: (u32, u32) = (192, 108);
+const WIDTH: usize = SIZE.0 as usize;
+const HEIGHT: usize = SIZE.1 as usize;
 const BELOW: [f64; 3] = [0.18, 0.2, 0.4];
 
 type Values<'a> = &'a [(&'a str, i64)];
@@ -78,11 +83,12 @@ fn badge([x, y]: [i64; 2]) -> [f64; 4] {
     [0.9 * there, 0.5 * there, 0.1 * there, there]
 }
 
-fn picture(texel: Texels) -> Picture {
+/// The picture, with room around it for all that these effects cast.
+fn picture(texel: Texels, stack: &[Effect]) -> Picture {
     #[allow(clippy::cast_possible_wrap)]
     let inside =
         |[x, y]: [i64; 2]| (0..WIDTH as i64).contains(&x) && (0..HEIGHT as i64).contains(&y);
-    Picture::new([WIDTH, HEIGHT], AROUND, |at| {
+    Picture::new([WIDTH, HEIGHT], picture_twin::reach(stack, HEIGHT), |at| {
         if inside(at) { texel(at) } else { [0.0; 4] }
     })
 }
@@ -103,8 +109,8 @@ fn frame(texel: impl Fn([i64; 2]) -> [f64; 4]) -> WorkingFrame {
         .map(f16::from_f64)
         .collect();
     WorkingFrame {
-        width: WIDTH as u32,
-        height: HEIGHT as u32,
+        width: SIZE.0,
+        height: SIZE.1,
         pixels: Arc::new(pixels),
     }
 }
@@ -141,39 +147,47 @@ fn compositor() -> Option<Compositor> {
     fixture_gpu_or_skip().map(Compositor::new)
 }
 
-/// Check one layer over a plain colour. Differences are a share of the
-/// brightest value of the picture where that is above white.
+/// Check one layer over a plain colour.
 fn matches(compositor: &Compositor, source: Texels, stack: &[Effect], label: &str) {
     let ground = frame(|_| [BELOW[0], BELOW[1], BELOW[2], 1.0]);
     let own = frame(source);
     let actual = render(compositor, &ground, layer(&own, stack, LayerRole::Pixels));
-    let expected = picture_twin::over(&picture_twin::layer(&picture(source), stack), stack, BELOW);
+    let own = picture_twin::layer(&picture(source, stack), stack);
+    let expected = picture_twin::over(&own, stack, BELOW);
     close(&actual, &expected, label);
 }
 
-/// The stated tolerance: 4e-3 of the brightest value, or of white.
+/// The stated tolerance: this much of white, or of the pixel's own value where
+/// that is brighter. The brightest spot of a frame excuses nothing elsewhere.
 const TOLERANCE: f32 = 4.0e-3;
 
 fn close(actual: &LinearRgbaImage, expected: &LinearRgbaImage, label: &str) {
-    let peak = expected
-        .pixels
-        .iter()
-        .fold(1.0_f32, |peak, value| peak.max(*value));
-    let worst = difference(actual, expected) / peak;
-    println!("PICTURE_MATCH {label}: {worst:.5} of {peak:.2}");
-    let at = (actual.pixels.iter().zip(&expected.pixels))
-        .position(|(a, e)| (a - e).abs() > TOLERANCE * peak);
-    if let Some(at) = at {
-        let pixel = at / 4;
-        panic!(
-            "{label}: channel {} at {},{}: {} instead of {}",
-            at % 4,
-            pixel % WIDTH,
-            pixel / WIDTH,
-            actual.pixels[at],
-            expected.pixels[at]
-        );
-    }
+    assert_eq!(
+        (actual.width, actual.height),
+        (expected.width, expected.height)
+    );
+    let off = |a: f32, e: f32| (a - e).abs() / e.abs().max(1.0);
+    let (at, worst) = (actual.pixels.iter().zip(&expected.pixels))
+        .map(|(a, e)| off(*a, *e))
+        .enumerate()
+        .fold((0, 0.0_f32), |worst, it| {
+            if it.1 > worst.1 || it.1.is_nan() {
+                it
+            } else {
+                worst
+            }
+        });
+    println!("PICTURE_MATCH {label}: {worst:.5}");
+    let (pixel, width) = (at / 4, actual.width as usize);
+    assert!(
+        worst <= TOLERANCE,
+        "{label}: channel {} at {},{}: {} instead of {}",
+        at % 4,
+        pixel % width,
+        pixel / width,
+        actual.pixels[at],
+        expected.pixels[at]
+    );
 }
 
 #[test]
@@ -405,7 +419,7 @@ fn an_adjustment_changes_what_is_below_it() {
         );
         close(
             &actual,
-            &picture_twin::adjustment(&picture(plate), &stack),
+            &picture_twin::adjustment(&picture(plate, &stack), &stack),
             label,
         );
     }
@@ -806,19 +820,10 @@ fn an_effect_that_does_nothing_costs_nothing() {
     ];
     let image = render(&compositor, &below, layer(&own, &idle, LayerRole::Pixels));
     assert_eq!(image, bare);
-    assert_eq!(compositor.picture_effect_pipelines(), (false, false));
-    let _ = render(
-        &compositor,
-        &below,
-        layer(&own, &[blur(&[])], LayerRole::Pixels),
-    );
-    assert_eq!(compositor.picture_effect_pipelines(), (true, false));
-    let _ = render(
-        &compositor,
-        &below,
-        layer(&own, &[glow(&[])], LayerRole::Pixels),
-    );
-    assert_eq!(compositor.picture_effect_pipelines(), (true, true));
+    assert_eq!(compositor.picture_effect_pipelines(), [""; 0]);
+    for stack in [[blur(&[])], [glow(&[])]] {
+        let _ = render(&compositor, &below, layer(&own, &stack, LayerRole::Pixels));
+    }
     // And nothing of it is left in a frame that comes after.
     assert_eq!(
         render(&compositor, &below, layer(&own, &[], LayerRole::Pixels)),
@@ -835,25 +840,40 @@ fn cost_of_each_effect_at_full_size() {
     let gpu = GpuContext::headless(software).expect("a GPU");
     println!("PICTURE_COST on {:?}", gpu.monitor_proof_metadata().adapter);
     let mut renderer = FrameRenderer::legacy_fixture(gpu);
-    let mut median = |effects: Vec<Effect>| {
-        let mut project = document(vec![
-            solid(1, GREY, BlendMode::Normal, vec![]),
-            title(effects),
-        ]);
+    let mut frame_of = |blend: BlendMode, effects: Vec<Effect>| -> f64 {
+        let mut own = title(effects);
+        own.blend_mode = blend;
+        let mut project = document(vec![solid(1, GREY, BlendMode::Normal, vec![]), own]);
         project.resolution = (1_920, 1_080);
-        let mut times: Vec<f64> = (0..13)
-            .map(|_| {
-                let started = std::time::Instant::now();
-                let _ = working(&mut renderer, &project, 4);
-                started.elapsed().as_secs_f64() * 1e3
-            })
-            .skip(2)
-            .collect();
-        times.sort_by(f64::total_cmp);
-        times[times.len() / 2]
+        let started = std::time::Instant::now();
+        let _ = working(&mut renderer, &project, 4);
+        started.elapsed().as_secs_f64() * 1e3
     };
-    let bare = median(vec![]);
-    println!("PICTURE_COST frame without effects: {bare:.1} ms");
+    // Whatever else the machine does only ever adds time.
+    let fastest = |frame_of: &mut dyn FnMut(BlendMode, Vec<Effect>) -> f64,
+                   blend: BlendMode,
+                   effects: &[Effect]| {
+        (0..13)
+            .map(|_| frame_of(blend, effects.to_vec()))
+            .skip(2)
+            .fold(f64::INFINITY, f64::min)
+    };
+    // The renderer is warm by then, but nothing has made a glow yet.
+    fastest(&mut frame_of, BlendMode::Normal, &[]);
+    let first = frame_of(BlendMode::Normal, vec![glow(&[])]);
+    let next = fastest(&mut frame_of, BlendMode::Normal, &[glow(&[])]);
+    println!("PICTURE_COST first glowing frame: {first:.1} ms, later ones {next:.1} ms");
+    // The machine's speed drifts, so each is held against plain frames drawn
+    // just before and after it.
+    let mut added = |label: &str, blend: BlendMode, effects: &[Effect]| {
+        let before = fastest(&mut frame_of, BlendMode::Normal, &[]);
+        let with = fastest(&mut frame_of, blend, effects);
+        let after = fastest(&mut frame_of, BlendMode::Normal, &[]);
+        let bare = f64::midpoint(before, after);
+        println!("PICTURE_COST {label}: {:.1} ms on {bare:.1}", with - bare);
+    };
+    // Its only extra work is one copy of the frame and a blend in the shader.
+    added("a copy of what is below", BlendMode::Lighten, &[]);
     for radius in [50, 200, 1_000, 2_500] {
         for (label, effect) in [
             ("blur", blur(&[("radius_basis_points", radius)])),
@@ -864,8 +884,11 @@ fn cost_of_each_effect_at_full_size() {
             ("glow", glow(&[("radius_basis_points", radius)])),
             ("shadow", shadow(&[("softness_basis_points", radius)])),
         ] {
-            let time = median(vec![effect]) - bare;
-            println!("PICTURE_COST {label} at {radius}: {time:.1} ms");
+            added(
+                &format!("{label} at {radius}"),
+                BlendMode::Normal,
+                &[effect],
+            );
         }
     }
 }

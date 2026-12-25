@@ -59,8 +59,8 @@ struct LayerParams {
     anchor_y: f32,
     // MO2 R14: 0 = `Normal` (fixed-function over only), 1..6 = Multiply,
     // Screen, Overlay, Darken, Lighten, Add against the accumulator
-    // snapshot, 7 = the R13 Push backdrop, 8 = a `Normal` adjustment,
-    // validated against the snapshot (under Push too: its covered pixels'
+    // snapshot, 7 = the R13 Push backdrop, 8 = a `Normal` layer that is an
+    // adjustment or has light around it, validated against the snapshot (under Push too: its covered pixels'
     // backdrop is the unshifted `D0(x)`, R21). Coverage keeps screen `< edge`
     // (on = 1) or `>= edge` (on = 2) along x (axis 0) or y (axis 1).
     blend_mode: f32,
@@ -824,11 +824,20 @@ fn push_backdrop(position: vec2<f32>, transparent: bool) -> vec4<f32> {
     return vec4<f32>(moved.rgb, select(1.0, moved.a, transparent));
 }
 
+// How far a premultiplied texel is there, from its cover or its light.
+fn presence(texel: vec4<f32>) -> f32 {
+    return max(texel.a, min(max(texel.r, max(texel.g, texel.b)), 1.0));
+}
+
 // MO3: a layer that reads what lies below it, inside a composite shot. A
 // layer with a picture of its own blends only as far as the backdrop is there;
 // an adjustment's picture is the backdrop, so it blends whole. The result is
 // premultiplied and stored as it is. Over an opaque backdrop this is the
 // ordinary composite below, to the bit.
+//
+// Light that covers nothing, as a glow leaves around a layer, is there as far
+// as it is bright. Where only light lies below, it is what the layer meets, as
+// it would be over black.
 fn blend_transparent(
     mode: u32,
     source: vec3<f32>,
@@ -836,29 +845,55 @@ fn blend_transparent(
     copy_alpha: f32,
     light: f32,
     replaces: bool,
+    lit_below: bool,
     backdrop: vec4<f32>,
 ) -> vec4<f32> {
+    var under = backdrop.a;
+    if lit_below {
+        under = presence(backdrop);
+    }
     var below = vec3<f32>(0.0);
-    if backdrop.a > 0.0 {
-        below = backdrop.rgb / backdrop.a;
+    if under > 0.0 {
+        below = backdrop.rgb / under;
     }
     var blended = vec3<f32>(
         blend_channel(mode, source.r, below.r),
         blend_channel(mode, source.g, below.g),
         blend_channel(mode, source.b, below.b),
     );
-    if backdrop.a < 1.0 && !replaces {
-        blended = mix(source, blended, backdrop.a);
+    if under < 1.0 && !replaces {
+        blended = mix(source, blended, under);
+    }
+    // How much of what lies below has cover, and is not light alone.
+    var covered = 1.0;
+    if under > backdrop.a {
+        covered = backdrop.a / under;
+    }
+    if mode == 5u && covered < 1.0 && !replaces {
+        blended = mix(max(source, backdrop.rgb), blended, covered);
     }
     var composite = alpha * blended + (1.0 - alpha) * backdrop.rgb;
     var coverage = alpha + (1.0 - alpha) * backdrop.a;
     if light > 0.0 {
         let covers = alpha * (1.0 - light);
-        composite = covers * blended + (1.0 - covers) * backdrop.rgb + alpha * light * source;
+        if mode == 8u {
+            composite = alpha * source + (1.0 - covers) * backdrop.rgb;
+        }
         coverage = covers + (1.0 - covers) * backdrop.a;
     }
     if replaces {
-        composite = alpha * (blended * copy_alpha) + (1.0 - alpha) * backdrop.rgb;
+        var copy = blended * copy_alpha;
+        let share = (1.0 - light) * covered;
+        if share < 1.0 {
+            let whole = source * copy_alpha;
+            let on_black = vec3<f32>(
+                blend_channel(mode, whole.r, backdrop.r),
+                blend_channel(mode, whole.g, backdrop.g),
+                blend_channel(mode, whole.b, backdrop.b),
+            );
+            copy = mix(on_black, copy, share);
+        }
+        composite = alpha * copy + (1.0 - alpha) * backdrop.rgb;
         coverage = alpha * copy_alpha * (1.0 - light) + (1.0 - alpha) * backdrop.a;
     }
     let stored = f16_rte(composite);
@@ -947,7 +982,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         // though both numbers were fine, so the colour is held in range.
         linear_rgb = vec3<f32>(0.0);
         if lit {
-            there = max(sampled.a, min(max(sampled.r, max(sampled.g, sampled.b)), 1.0));
+            there = presence(sampled);
         }
         if there > 0.0 && !non_finite(sampled.rgb) {
             linear_rgb = clamp(
@@ -1074,6 +1109,10 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
             output_linear.g = decode_bt709(suppressed);
         }
     }
+    if params.fade_mix > 0.0 && light > 0.0 {
+        // The fade fills the whole layer, so light counts as bright as it is.
+        output_linear *= mix(there, 1.0, 1.0 - light);
+    }
     output_linear = mix(output_linear, vec3<f32>(params.fade_white), params.fade_mix);
     if params.fade_mix > 0.0 {
         alpha = 1.0;
@@ -1155,6 +1194,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
             copy_alpha,
             light,
             replaces_below,
+            (word & 2048u) != 0u,
             backdrop,
         );
     }
@@ -1168,9 +1208,10 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // min/max can erase them); magnitude only on the value stored, which is
     // rounded to f16 here (ME12) so the α = 1 store below is exact.
     var composite = alpha * blended + (1.0 - alpha) * below;
-    if light > 0.0 {
-        let covers = alpha * (1.0 - light);
-        composite = covers * blended + (1.0 - covers) * below + alpha * light * output_linear;
+    if light > 0.0 && mode == 8u {
+        // Cover hides what is below and light adds to it. Any other mode takes
+        // the layer and its light as one picture.
+        composite = alpha * output_linear + (1.0 - alpha * (1.0 - light)) * below;
     }
     let stored = f16_rte(composite);
     if non_finite(output_linear) || non_finite(below)

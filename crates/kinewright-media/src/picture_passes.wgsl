@@ -23,8 +23,11 @@ struct Pass {
     // A glow's tint and how much of it, or a shadow's colour and opacity.
     color: vec4<f32>,
     threshold: f32,
+    // How strong a glow is, or how much of a dip's colour is left.
     strength: f32,
-    padding: vec2<f32>,
+    // Whether the picture came with light that covers nothing.
+    lit: f32,
+    padding: f32,
     // The Gaussian's weights from the middle out.
     weights: array<vec4<f32>, 4>,
 };
@@ -32,6 +35,10 @@ struct Pass {
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var source_sampler: sampler;
 @group(0) @binding(2) var<uniform> job: Pass;
+// The picture a glow, a shadow or a dip is put on.
+@group(0) @binding(3) var below: texture_2d<f32>;
+// Set when a frame cannot hold a value, as in `compositor.wgsl`.
+@group(0) @binding(4) var<storage, read_write> validity: atomic<u32>;
 
 @vertex
 fn vertex_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
@@ -63,18 +70,39 @@ fn load_at(texel: vec2<f32>) -> vec4<f32> {
     return textureLoad(source, vec2<i32>(inside), 0);
 }
 
+// The value rounded to the nearest a picture holds, so that the store, whose
+// rounding is the driver's choice, has none left to do: `f16_rte` in
+// `compositor.wgsl`. Several stages that each cut a value off would add up.
+fn rounded(value: vec4<f32>) -> vec4<f32> {
+    let biased = vec4<i32>((bitcast<vec4<u32>>(value) >> vec4<u32>(23u)) & vec4<u32>(0xffu));
+    let exponent = max(biased - vec4<i32>(127), vec4<i32>(-14));
+    let quantum = bitcast<vec4<f32>>(vec4<u32>(exponent + vec4<i32>(117)) << vec4<u32>(23u));
+    let inverse = bitcast<vec4<f32>>(vec4<u32>(vec4<i32>(137) - exponent) << vec4<u32>(23u));
+    return round(value * inverse) * quantum;
+}
+
+// The same for a finished picture, which reports what it cannot hold.
+fn stored(value: vec4<f32>) -> vec4<f32> {
+    let bits = bitcast<vec4<u32>>(value) & vec4<u32>(0x7f800000u);
+    let result = rounded(value);
+    if any(bits == vec4<u32>(0x7f800000u)) || any(abs(result) > vec4<f32>(65504.0)) {
+        atomicStore(&validity, 1u);
+    }
+    return result;
+}
+
 // Halve one or both axes with the weights 1 3 3 1.
 @fragment
 fn shrink(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let middle = (position.xy + job.target_origin) * job.ratio - job.source_origin;
     let step = 0.75 * (job.ratio - 1.0);
     if step.x == 0.0 || step.y == 0.0 {
-        return 0.5 * (sample_at(middle - step) + sample_at(middle + step));
+        return rounded(0.5 * (sample_at(middle - step) + sample_at(middle + step)));
     }
-    return 0.25 * (sample_at(middle - step)
+    return rounded(0.25 * (sample_at(middle - step)
         + sample_at(middle + vec2<f32>(step.x, -step.y))
         + sample_at(middle + vec2<f32>(-step.x, step.y))
-        + sample_at(middle + step));
+        + sample_at(middle + step)));
 }
 
 @fragment
@@ -87,7 +115,7 @@ fn gauss(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         let weight = job.weights[tap / 4][tap % 4];
         sum += (load_at(middle - reach) + load_at(middle + reach)) * weight;
     }
-    return sum;
+    return rounded(sum);
 }
 
 // A cubic B-spline along one axis as two bilinear taps: their positions, then
@@ -129,11 +157,21 @@ fn blurred(position: vec2<f32>) -> vec4<f32> {
 
 @fragment
 fn spread(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    return blurred(position.xy);
+    return rounded(blurred(position.xy));
+}
+
+// How much of a part this bright is above the threshold.
+fn kept(brightness: f32) -> f32 {
+    return max(brightness - job.threshold, 0.0) / brightness;
 }
 
 // The light a picture gives off: what is brighter than the threshold, in the
-// picture's own colour or the tint's. Colour without coverage is light too.
+// picture's own colour or the tint's.
+//
+// Where the picture covers something, its brightness is that of its colour.
+// Light that covers nothing is as bright as it is. A picture that came with
+// such light may have both at a pixel: as much as its cover can hold at white
+// is the surface, and the rest is light.
 @fragment
 fn bright(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let texel = textureLoad(source, vec2<i32>(position.xy), 0);
@@ -142,21 +180,43 @@ fn bright(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     if peak <= 0.0 {
         return vec4<f32>(0.0);
     }
-    let brightness = peak / max(texel.a, min(peak, 1.0));
-    let kept = max(brightness - job.threshold, 0.0) / brightness;
+    var glows = kept(peak);
+    if texel.a > 0.0 {
+        if job.lit < 0.5 || peak <= texel.a {
+            glows = kept(peak / texel.a);
+        } else {
+            glows = mix(glows, kept(max(peak, 1.0)), texel.a / peak);
+        }
+    }
     let tinted = mix(light, job.color.rgb * peak, job.color.a);
-    return vec4<f32>(min(tinted * kept * job.strength, vec3<f32>(65504.0)), 0.0);
+    return rounded(vec4<f32>(tinted * glows, 0.0));
 }
 
-// Added to the picture; the alpha it writes is ignored.
+// Added to the picture, which covers no more for it.
 @fragment
 fn glow(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    return vec4<f32>(blurred(position.xy).rgb, 0.0);
+    let picture = textureLoad(below, vec2<i32>(position.xy), 0);
+    let light = blurred(position.xy).rgb * job.strength;
+    return stored(vec4<f32>(picture.rgb + light, picture.a));
 }
 
-// Drawn under the picture.
+// Put under the picture.
 @fragment
 fn shadow(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let there = clamp(blurred(position.xy).a, 0.0, 1.0) * job.color.a;
-    return vec4<f32>(job.color.rgb * there, there);
+    let picture = textureLoad(below, vec2<i32>(position.xy), 0);
+    let there = clamp(blurred(position.xy).a, 0.0, 1.0) * job.color.a * (1.0 - picture.a);
+    return stored(picture + vec4<f32>(job.color.rgb * there, there));
+}
+
+// A plain colour laid over the finished picture, `strength` of it. Where the
+// colour lies nothing shows through, and what the picture casts outside it
+// comes in as the colour goes.
+@fragment
+fn dip(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let picture = textureLoad(below, vec2<i32>(position.xy), 0) * (1.0 - job.strength);
+    let plain = textureLoad(source, vec2<i32>(position.xy), 0);
+    return stored(vec4<f32>(
+        picture.rgb + plain.rgb * job.strength,
+        plain.a + (1.0 - plain.a) * picture.a,
+    ));
 }
