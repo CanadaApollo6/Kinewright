@@ -609,12 +609,12 @@ fn replace_shot(
         return Err(AngleError::PlaysItsOwnSound);
     }
     let span = here.space.clone();
+    let arrived = arrived(here, shot);
+    if change == AngleChange::CutHere && span.start < here.at && here.at < arrived {
+        return Err(AngleError::InsideTransition(here.at));
+    }
     let (range, source) = fit_shot(document, here, angle, shot, change)?;
-    let arriving = shot
-        .transition_in
-        .as_ref()
-        .map_or(0, |transition| transition.duration.0);
-    if range.start > span.start && range.start.0 - span.start.0 < arriving {
+    if span.start < range.start && range.start < arrived {
         return Err(AngleError::InsideTransition(range.start));
     }
 
@@ -655,6 +655,13 @@ fn replace_shot(
     Ok(edit.finish(here.at, angle, clip, range, source.start, notes))
 }
 
+/// Where the transition into `shot` has ended.
+fn arrived(here: &AnglesAt, shot: &Clip) -> TimeCode {
+    let arriving = shot.transition_in.as_ref();
+    let length = arriving.map_or(0, |transition| transition.duration.0);
+    TimeCode(here.space.start.0 + length)
+}
+
 /// The stretch of `shot` the camera takes over, as near the asked frame as
 /// both cameras' rates allow, and the source frames that fill it.
 fn fit_shot(
@@ -685,8 +692,15 @@ fn fit_shot(
     let starts = if change == AngleChange::WholeShot {
         vec![span.start]
     } else {
-        // The shot's own start needs no split.
-        let splits = |at: TimeCode| at == span.start || (span.start < at && can_split(at));
+        // The shot's own start needs no split, but a cut asked for after it must
+        // not turn into a change of the whole shot. Nor may one past the
+        // transition move back into it.
+        let first = if here.at == span.start {
+            span.start
+        } else {
+            arrived(here, shot).max(TimeCode(span.start.0 + 1))
+        };
+        let splits = |at: TimeCode| first <= at && (at == span.start || can_split(at));
         nearby(here.at, reach)
             .filter(|at| *at < span.end && angle.covers.contains(at) && splits(*at))
             .collect()

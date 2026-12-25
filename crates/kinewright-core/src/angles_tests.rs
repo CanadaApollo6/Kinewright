@@ -610,3 +610,79 @@ fn a_cut_at_the_start_of_a_shot_moves_when_the_rates_need_it() {
     );
     assert_in_sync(&document, 0, 1);
 }
+
+/// A 24 fps shot of a 60 fps project. It cannot be cut on every frame, and the
+/// nearest frame that needs no cut can be the shot's own start.
+fn film_shot() -> Document {
+    let cameras = [
+        (rate(24, 1), 720, 0),
+        (rate(30, 1), 900, 0),
+        (rate(60, 1), 1_800, 0),
+    ];
+    placed(synced(rate(60, 1), cameras), RECORDER)
+}
+
+/// The switch, or `None` where the two cameras share no frame close by. Only
+/// the 30 fps camera can lack one.
+fn cut_or_no_frame(document: &Document, at: i64, number: usize) -> Option<AngleSwitch> {
+    match plan_angle_switch(document, TimeCode(at), number, AngleChange::CutHere) {
+        Ok(made) => Some(made),
+        Err(error) => {
+            assert_eq!(error, AngleError::FrameRate("Close".into()), "at {at}");
+            None
+        }
+    }
+}
+
+#[test]
+fn a_cut_just_after_a_shots_start_never_takes_the_whole_shot() {
+    for number in [2, 3] {
+        let mut cuts = 0;
+        for at in 1..=12 {
+            let mut document = film_shot();
+            let Some(made) = cut_or_no_frame(&document, at, number) else {
+                continue;
+            };
+            apply_batch(&mut document, &made.operations).unwrap();
+            assert!(made.start.0 > 0, "camera {number} at {at}: {made:?}");
+            assert!(made.start.0.abs_diff(at) <= 3, "{made:?}");
+            assert_eq!(pictures(&document)[0].asset, WIDE);
+            assert_eq!(
+                made.notes.iter().any(|note| note.starts_with("Cut ")),
+                made.start.0 != at,
+                "{made:?}"
+            );
+            assert_in_sync(&document, 0, 1);
+            println!("camera {number} asked {at}, cut {}", made.start);
+            cuts += 1;
+        }
+        assert!(cuts > 0, "camera {number} can be cut to");
+    }
+}
+
+#[test]
+fn a_cut_inside_the_opening_transition_is_refused_at_every_frame() {
+    let mut document = film_shot();
+    let transition = Operation::AddTransition {
+        clip: pictures(&document)[0].id,
+        transition: Transition {
+            name: "crossfade".into(),
+            duration: TimeCode(20),
+        },
+    };
+    transition.apply(&mut document).unwrap();
+    for number in [2, 3] {
+        for at in 1..20 {
+            assert_eq!(
+                plan_angle_switch(&document, TimeCode(at), number, AngleChange::CutHere),
+                Err(AngleError::InsideTransition(TimeCode(at)))
+            );
+        }
+        // Past its end a cut may move, but not back into it.
+        for at in 20..26 {
+            if let Some(made) = cut_or_no_frame(&document, at, number) {
+                assert!(made.start >= TimeCode(20), "{made:?}");
+            }
+        }
+    }
+}
