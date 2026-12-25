@@ -1,11 +1,11 @@
 # BL1: 3D models and particles beside footage
 
-Status: Draft, 2026-12-24, waiting for a decision
+Status: Draft, 2026-12-25, waiting for a decision
 
 This page proposes how to put 3D models and particles in an edit, and what to build first. It replaces the parts of
-[BL0](BL0-BLENDER-PROGRAMME.md) listed at the end. Nothing here is built. Code references are to `31f1c99d`. Links
-were read, and tests run on Riel's laptop, on 2026-12-24. Anything inferred or not yet measured says so. New names are
-proposals.
+[BL0](BL0-BLENDER-PROGRAMME.md) listed at the end. Nothing here is built. Code references are to `9f3da28c`. Links
+were read, and tests run on Riel's laptop, on 2026-12-24 and 2026-12-25. Anything inferred or not yet measured
+says so. New names are proposals.
 
 ## Recommendation
 
@@ -110,7 +110,7 @@ works, and it is the first thing to prove.
   screen in step with the timeline. Turn on **Floor** to get a soft shadow under the model.
 - **The agent calls** `SetModelScreen` and the floor's effect parameters.
 - The shot is already a GPU texture, so this needs no second player. It must join frame reading (`render.rs:584`) and
-  the rule that a shot cannot contain itself (`operation.rs:1163`).
+  the rule that a shot cannot contain itself (`operation.rs:1155`).
 
 ### Slice 3: match a real shot
 
@@ -132,7 +132,7 @@ works, and it is the first thing to prove.
   right, press **Render**. The finished clip appears in the bin, and you place it.
 - **The agent calls** `inspect_blender_scene`, `render_blender_still` and `render_blender_clip`, all new. It can write
   a scene script when you have allowed scripts in that project.
-- Start with the 5.2 LTS line. [5.2.6](https://download.blender.org/release/Blender5.2/) came out on 2026-12-15. Arch
+- Start with the 5.2 LTS line. [5.2.6](https://download.blender.org/release/Blender5.2/) came out in mid-December 2026. Arch
   currently packages [5.3.1](https://archlinux.org/packages/extra/x86_64/blender/), so accept both and record which
   one made each render.
 
@@ -142,7 +142,8 @@ into one `.mov` without encoding them again. On the system FFmpeg 9.0.2, 30 such
 and sRGB tags. Kinewright's build has the PNG decoder and MOV writer (`scripts/ffmpeg-profile.json`), and its colour
 rules accept full-range sRGB (`crates/kinewright-core/src/color.rs:634`). I found an alpha test for stills
 (`decode.rs:5247`) and none for moving clips, so write that first. If PNG decodes too slowly at 1080p, add the FFV1
-encoder to the build. Use Blender's Standard view, not AgX, so that the picture is not toned twice.
+encoder to the build. Keep the view the scene was made with and record it. Blender bakes it into the PNG and
+Kinewright adds no tone map of its own, so AgX is not applied twice. Standard cuts off highlights brighter than white.
 
 ## Running Blender safely as an ordinary user
 
@@ -161,18 +162,36 @@ tiny decoder. It allows two processes of at most 2 GiB (`crates/kinewright-media
 ([MS2](MS2-MEDIA-SANDBOX.md#seccomp-syscall-table)). Blender cannot run inside that. The approach carries over.
 
 **The jail.** Start Blender with [bubblewrap](https://github.com/containers/bubblewrap), inside a systemd user scope.
-Both are installed on this machine. Blender would see system programs and hardware information (read only), the stored
-copy of the scene (read only), one empty output folder, and the GPU devices. It would not see your home folder, the
-project, the network, the desktop session or any login.
+Both are installed on this machine. Every call to Blender goes through it, including the version check and reading a
+scene's cameras, because a crafted file can attack Blender as soon as it is opened.
 
-I ran this as an ordinary user with Python in place of Blender. The home folder was absent and the network was
-unreachable. A 300 MiB limit stopped a program at about 290 MiB. The NVIDIA card was visible to `nvidia-smi` only when
-`/sys` was shown read only. Blender itself is not installed, so its behaviour in the jail is untested.
+| Part | Setting | Why |
+| --- | --- | --- |
+| Files | System programs, `/sys` and the stored scene, read only. Private `/tmp` and home folder. No project, no real home | Nothing of yours to read or change |
+| Output | One new, empty folder for each run | A script cannot touch frames from an earlier run |
+| Network and desktop | `--unshare-net` | Also cuts off X11 and D-Bus sockets without a file, and Kinewright's own local agent server |
+| Processes | `--unshare-pid`, `--unshare-ipc`, `--die-with-parent`, `--new-session` | A forked script dies with the job and cannot type into a terminal |
+| Environment | `--clearenv`, then only what Blender needs | No display, sound or login addresses leak in |
+| Devices | A minimal `/dev` and the GPU's render nodes. No sound, camera or display devices | Drawing only |
+| Limits | The scope sets `MemoryMax`, `MemorySwapMax=0`, `TasksMax`, `RuntimeMaxSec` and `OOMPolicy=kill` | A stuck or greedy render ends by itself |
+| Cancel | Stop the whole scope, then check that it is gone | Killing only the first process is not enough |
+
+**What comes out is hostile too.** A script can leave a link to one of your files where a frame should be. Kinewright
+opens each expected frame by name without following links, refuses anything that is not a regular file of a sensible
+size, and moves verified frames to its own store. Only then do they take the same import path as any downloaded
+picture. After a cancel, a retry gets a new empty folder and the number of the first missing frame.
+
+I ran these settings on 2026-12-25 as an ordinary user, with a Python script in place of Blender and no GPU devices.
+The script could not reach the home folder, the login's runtime folder, the internet, local ports, the X11 socket or
+sound, and could not change the scene. A process it left behind was gone when the job ended. It did manage to leave a
+link to `/etc/passwd` in the output folder, which is why the rule above exists. In an earlier run a 300 MiB limit
+stopped a program at about 290 MiB, and the NVIDIA card was visible to `nvidia-smi` only when `/sys` was shown read
+only. Blender is not installed, so its behaviour in the jail is untested. EEVEE without a window will also need a
+private runtime folder and a graphics backend that works without a display.
 
 The jail still trusts the Linux kernel and the graphics driver. A file that attacks those could escape. Rendering on
 the CPU without GPU devices narrows that risk, and is offered as **Render without the GPU**. That uses Cycles, because
-[EEVEE needs the GPU](https://docs.blender.org/manual/en/5.2/render/eevee/limitations/limitations.html). Frames that
-come out are untrusted and take the same import path as any downloaded picture.
+[EEVEE needs the GPU](https://docs.blender.org/manual/en/5.2/render/eevee/limitations/limitations.html).
 
 **What you confirm.**
 
@@ -183,16 +202,18 @@ come out are untrusted and take the same import path as any downloaded picture.
 | Any render | Nothing. It appears in the job list with progress and **Cancel** | Never |
 
 Answers live in Kinewright's own settings, not in the project file, so a downloaded project cannot grant itself
-anything. Scripts stay in the same jail when allowed. Kinewright starts Blender with `--factory-startup`,
-`--offline-mode` and `--disable-autoexec`. It reads [`autoexec_fail`](https://docs.blender.org/api/5.2/bpy.app.html)
-to learn that scripts were blocked, and says so, because a blocked driver can change the picture.
+anything. Scripts stay in the same jail when allowed. Kinewright always starts Blender with `--factory-startup` and
+`--offline-mode`. It adds `--disable-autoexec` for the version check, for reading a scene, and for every render where
+scripts are not allowed. Where they are, it uses `--enable-autoexec`. It reads
+[`autoexec_fail`](https://docs.blender.org/api/5.2/bpy.app.html) to learn that scripts were blocked, and says so,
+because a blocked driver can change the picture.
 
 **What is refused.** There is no fallback outside the jail. Kinewright refuses to render when bubblewrap or user
 namespaces are missing, when Blender predates the fixes in 4.5.15 and 5.2.3, or when a scene needs personal add-ons. A
 scene with unpacked files is refused with a list and the fix, which is Blender's [Pack
 Resources](https://docs.blender.org/manual/en/5.2/files/blend/packed_data.html).
 
-**Memory.** This machine has 15 GiB, and Kinewright has peaked between 0.9 and 2.5 GiB in tests ([PF1
+**Memory.** This machine has 15 GiB, and Kinewright has peaked between 0.9 and 3.0 GiB in tests ([PF1
 evidence](PF1-EVIDENCE.md), software Vulkan). Allow one render at a time, start at a 6 GiB limit with no swap, and
 read the scope's peak to tune it. The GPU has 6 GiB, and other programs held 3 GiB of it when checked. A render that
 runs out of memory fails with that reason.
@@ -229,7 +250,7 @@ removes anything.
 | Is the picture right? | A CPU reference for shading, depth, edges and shadow, and Khronos sample models | A tolerance set before the first run |
 | Are frames repeatable? | Projects without models, and new layers drawn in order, reversed and at random | Bit for bit the same on one GPU |
 | What does Blender cost? | Ten 1080p frames of a phone scene in the jail, with EEVEE, Cycles on the GPU and Cycles on the CPU | Record time and peak memory, then set the limits |
-| Does the jail hold? | A test scene whose script tries the home folder, network, project and a second process after exit | Every attempt fails |
+| Does the jail hold? | A test scene whose script tries the home folder, network, project, desktop and sound, leaves a process running, and leaves links and oversized files as frames | Every attempt fails, and no such frame is imported |
 
 ## What stays from BL0
 
