@@ -157,6 +157,7 @@ pub(super) fn nearest(
         }
         found.push((recording, range.clone()));
         let heard = &recordings[recording];
+        *budget = budget.checked_sub((range.len() as u64 + 1) * (length as u64 + 1) * 3)?;
         let moves = trace(line, heard, range.clone());
         if !close_enough(&moves, length) {
             continue;
@@ -434,5 +435,66 @@ fn critical(script: &[Token], heard: &[Token]) -> Option<CriticalWord> {
         Some(CriticalWord::Negation)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::script_takes::{search::Index, words::tokens};
+
+    const WORDS: [&str; 7] = ["red", "blue", "green", "um", "touch", "down", "touchdown"];
+
+    fn cost(heard: &Stream, moves: &[Move]) -> u32 {
+        let kind = |step: &Move| (step.same, step.script.is_empty(), step.heard.is_empty());
+        moves
+            .chunk_by(|left, right| kind(left) == kind(right))
+            .map(|run| {
+                let more = GAP_WORD * u32::try_from(run.len() - 1).unwrap();
+                match kind(&run[0]) {
+                    (true, ..) => 0,
+                    (_, true, _) if heard.tokens[run[0].heard.start].is_filler() => GAP_WORD + more,
+                    (_, true, _) | (.., true) => GAP + GAP_WORD + more,
+                    _ => DIFFERENT * u32::try_from(run.len()).unwrap(),
+                }
+            })
+            .sum()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2_000))]
+
+        /// An explained attempt covers its whole range and the whole line, and
+        /// costs what the search said. `trace` keeps a free start on each row
+        /// while it works that row out, so this shows that no path uses it.
+        #[test]
+        fn a_traced_attempt_is_the_one_that_was_scored(
+            line in prop::collection::vec(0..WORDS.len(), 1..7),
+            spoken in prop::collection::vec(0..WORDS.len(), 1..16),
+        ) {
+            let read = |words: &[usize]| tokens(words.iter().map(|&word| WORDS[word]));
+            let index = Index::new(vec![read(&line)], vec![read(&spoken)]);
+            let (line, heard) = (&index.lines[0], &index.recordings[0]);
+            let length = line.ids.len();
+            let mut rows = Vec::new();
+            for at in 0..=heard.ids.len() {
+                let row = next_row(line, heard, at, &rows[rows.len().saturating_sub(3)..]);
+                let cell = row.best(length);
+                rows.push(row);
+                if cell.cost >= GAP + GAP_WORD * u32::try_from(length).unwrap() {
+                    continue;
+                }
+                let moves = trace(line, heard, cell.start..at);
+                let (mut said, mut sound) = (0, cell.start);
+                for step in &moves {
+                    prop_assert_eq!((step.script.start, step.heard.start), (said, sound));
+                    (said, sound) = (step.script.end, step.heard.end);
+                }
+                prop_assert_eq!((said, sound), (length, at));
+                prop_assert_eq!(cost(heard, &moves), cell.cost, "{:?}", moves);
+            }
+        }
     }
 }

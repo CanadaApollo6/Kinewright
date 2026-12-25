@@ -166,7 +166,19 @@ impl Reader<'_> {
     /// or comment takes all of its lines at once.
     fn line(&mut self, range: Range<usize>) -> usize {
         let next = range.end + usize::from(range.end < self.source.len());
+        let before = &self.source[..range.start];
+        // Text after a comment on the same line has no indentation of its own.
+        let starts_line = before.is_empty() || before.ends_with(['\n', '\u{feff}']);
+        let line_start = range.start;
         let range = self.trim(range);
+        let indent: usize = if starts_line {
+            self.source[line_start..range.start]
+                .chars()
+                .map(|character| if character == '\t' { 4 } else { 1 })
+                .sum()
+        } else {
+            0
+        };
         let text = &self.source[range.clone()];
         if text.is_empty() {
             self.finish_paragraph();
@@ -187,17 +199,12 @@ impl Reader<'_> {
             self.finish_paragraph();
             return next;
         }
-        self.markdown_line(range, next)
+        self.markdown_line(range, indent, next)
     }
 
-    fn markdown_line(&mut self, range: Range<usize>, next: usize) -> usize {
+    fn markdown_line(&mut self, range: Range<usize>, indent: usize, next: usize) -> usize {
         let source = self.source;
         let text = &source[range.clone()];
-        let line_start = source[..range.start].rfind('\n').map_or(0, |at| at + 1);
-        let indent: usize = source[line_start..range.start]
-            .chars()
-            .map(|character| if character == '\t' { 4 } else { 1 })
-            .sum();
         if text.starts_with("<!--") {
             self.finish_paragraph();
             let body = range.start + 4;
@@ -211,10 +218,10 @@ impl Reader<'_> {
             }
             return whole.end;
         }
-        let fence = ["```", "~~~"]
-            .iter()
-            .find(|fence| text.starts_with(**fence));
-        if let Some(fence) = fence {
+        if let Some((fence, info)) = fence(text)
+            // "```a[0]``` is first" starts with inline code.
+            && !(fence.starts_with('`') && info.contains('`'))
+        {
             self.finish_paragraph();
             return self.fenced(next, fence);
         }
@@ -272,12 +279,14 @@ impl Reader<'_> {
     }
 
     /// Code can be quoted speech or material for a card, so it always waits.
-    fn fenced(&mut self, body: usize, fence: &str) -> usize {
+    fn fenced(&mut self, body: usize, opening: &str) -> usize {
         let mut at = body;
         while at < self.source.len() {
             let end = line_end(self.source, at);
             let next = end + usize::from(end < self.source.len());
-            if self.source[at..end].trim().starts_with(fence) {
+            let closes = fence(self.source[at..end].trim())
+                .is_some_and(|(marks, rest)| marks.starts_with(opening) && rest.is_empty());
+            if closes {
                 self.unclear_block(body..at);
                 return next;
             }
@@ -345,6 +354,9 @@ impl Reader<'_> {
     fn inline(&self, text: &[(usize, char)], speech: &mut Speech) {
         let markdown = self.format == ScriptFormat::Markdown;
         let quotes = Quotes::find(text);
+        let closing = Closing::find(text);
+        let mut markers = Vec::new();
+        let mut removed = Vec::new();
         let mut at = 0;
         while at < text.len() {
             let rest = &text[at..];
@@ -354,17 +366,28 @@ impl Reader<'_> {
                     speech.text.push(rest[1]);
                     2
                 }
-                '`' if markdown => code_span(rest, speech),
-                '<' if markdown => self.angle(rest, speech),
-                '~' if markdown && starts(rest, "~~") => match find(&rest[2..], "~~") {
-                    Some(end) => {
+                '`' if markdown => code_span(rest, speech, &mut removed),
+                '<' if markdown => self.angle(rest, &closing, at, speech),
+                '~' if markdown && starts(rest, "~~") => {
+                    if let Some(end) = find(&rest[2..], "~~") {
                         self.unclear(&rest[..end + 4], speech);
                         end + 4
+                    } else {
+                        speech.text.extend(&rest[..2]);
+                        2
                     }
-                    None => 2,
-                },
-                '*' | '_' if markdown && is_emphasis(text, at) => 1,
-                '!' if markdown && starts(rest, "![") => {
+                }
+                '*' | '_' if markdown => {
+                    let marker = Marker::read(text, at, speech.text.len());
+                    let length = marker.left;
+                    speech.text.extend(&rest[..length]);
+                    markers.push(marker);
+                    length
+                }
+                '!' if closing.link.is_some_and(|last| at < last)
+                    && markdown
+                    && starts(rest, "![") =>
+                {
                     if let Some((label, length)) = link(&rest[1..]) {
                         speech.cue(CueKind::Image, plain(&rest[2..=label]), &rest[..=length]);
                         length + 1
@@ -376,7 +399,8 @@ impl Reader<'_> {
                 '[' if !quotes.closed(at) => {
                     let sure = quotes.open.is_none_or(|open| open > at)
                         && (at == 0 || !text[at - 1].1.is_alphanumeric());
-                    self.bracket(rest, sure, speech)
+                    let closes = closing.link.is_some_and(|last| at < last);
+                    self.bracket(rest, sure, closes, speech, &mut removed)
                 }
                 ']' if !quotes.closed(at) => {
                     self.unclear(&rest[..1], speech);
@@ -388,11 +412,22 @@ impl Reader<'_> {
                 }
             };
         }
+        pair_markers(markers, &mut removed);
+        speech.remove(&mut removed);
     }
 
     /// Read a bracket and return its length. `sure` is false where the bracket
     /// may be literal, as in `a[0]` or after a quotation mark that never closes.
-    fn bracket(&self, rest: &[(usize, char)], sure: bool, speech: &mut Speech) -> usize {
+    /// `closes` is false when no link can end after it. `removed` gets the place
+    /// of a space that stands for a link's address.
+    fn bracket(
+        &self,
+        rest: &[(usize, char)],
+        sure: bool,
+        closes: bool,
+        speech: &mut Speech,
+        removed: &mut Vec<usize>,
+    ) -> usize {
         let (mut depth, mut nested, mut close) = (0, false, None);
         for (at, (_, character)) in rest.iter().enumerate() {
             match character {
@@ -416,9 +451,12 @@ impl Reader<'_> {
         let cue = cue_kind(&plain(inner));
         let after = rest.get(close + 1).map(|(_, character)| *character);
         if self.format == ScriptFormat::Markdown && sure && !nested && after == Some('(') {
-            let length = link(rest).map_or(close + 1, |(_, length)| length);
+            let link = closes.then(|| link(rest)).flatten();
+            let length = link.map_or(close + 1, |(_, length)| length);
             if cue.is_none() && length > close + 1 {
                 self.inline(inner, speech);
+                removed.push(speech.text.len());
+                speech.text.push((rest[length - 1].0, ' '));
             } else {
                 self.unclear(&rest[..length], speech);
             }
@@ -434,8 +472,15 @@ impl Reader<'_> {
     }
 
     /// Comments, web addresses and tags.
-    fn angle(&self, rest: &[(usize, char)], speech: &mut Speech) -> usize {
-        if starts(rest, "<!--")
+    fn angle(
+        &self,
+        rest: &[(usize, char)],
+        closing: &Closing,
+        at: usize,
+        speech: &mut Speech,
+    ) -> usize {
+        if closing.comment.is_some_and(|last| at < last)
+            && starts(rest, "<!--")
             && let Some(end) = find(&rest[4..], "-->")
         {
             speech.cue(CueKind::Comment, plain(&rest[4..4 + end]), &rest[..end + 7]);
@@ -444,7 +489,10 @@ impl Reader<'_> {
         let tag = rest
             .get(1)
             .is_some_and(|(_, c)| c.is_ascii_alphabetic() || matches!(c, '/' | '!'));
-        if tag && let Some(end) = find(rest, ">") {
+        if tag
+            && closing.tag.is_some_and(|last| at < last)
+            && let Some(end) = find(rest, ">")
+        {
             self.unclear(&rest[..=end], speech);
             return end + 1;
         }
@@ -480,10 +528,10 @@ impl Reader<'_> {
         let mut lines: Vec<Range<usize>> = Vec::new();
         for range in sentences(&speech.text) {
             let text = plain(&speech.text[range.clone()]);
-            let unclear: Vec<String> = speech
-                .unclear
+            let first = (speech.unclear).partition_point(|(at, _)| at.end <= range.start);
+            let unclear: Vec<String> = speech.unclear[first..]
                 .iter()
-                .filter(|(at, _)| at.start < range.end && range.start < at.end)
+                .take_while(|(at, _)| at.start < range.end)
                 .map(|(_, text)| text.clone())
                 .collect();
             let start = speech.text[range.start].0;
@@ -502,10 +550,8 @@ impl Reader<'_> {
             lines.push(range);
         }
         for (at, mut cue) in speech.cues {
-            let index = lines
-                .iter()
-                .position(|range| at < range.end)
-                .or_else(|| lines.len().checked_sub(1));
+            let index = lines.partition_point(|range| range.end <= at);
+            let index = lines.len().checked_sub(1).map(|last| index.min(last));
             cue.line = first_line + index.unwrap_or(0);
             cue.word = index.map_or(0, |index| {
                 let start = lines[index].start;
@@ -531,7 +577,11 @@ struct Speech {
 
 impl Speech {
     fn cue(&mut self, kind: CueKind, text: String, passage: &[(usize, char)]) {
-        let (Some(first), Some(last)) = (passage.first(), passage.last()) else {
+        // The space between two source lines is not a character of the source.
+        let solid = |(_, character): &&(usize, char)| !character.is_whitespace();
+        let (Some(first), Some(last)) =
+            (passage.iter().find(solid), passage.iter().rev().find(solid))
+        else {
             return;
         };
         self.cues.push((
@@ -546,6 +596,142 @@ impl Speech {
         ));
         // Removing a cue never glues the words around it together.
         self.text.push((last.0, ' '));
+    }
+
+    /// Take out markup at these places in the text, except where that would make
+    /// one number out of two, as in "2*3*4" or "[2](address)3".
+    fn remove(&mut self, places: &mut [usize]) {
+        places.sort_unstable();
+        let digit = |at: Option<usize>| {
+            at.and_then(|at| self.text.get(at))
+                .is_some_and(|(_, character)| character.is_numeric())
+        };
+        let removed: Vec<usize> = places
+            .chunk_by(|left, right| left + 1 == *right)
+            .filter(|run| !(digit(run[0].checked_sub(1)) && digit(Some(run[run.len() - 1] + 1))))
+            .flatten()
+            .copied()
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
+        let moved = |at: usize| at - removed.partition_point(|&place| place < at);
+        for (at, _) in &mut self.cues {
+            *at = moved(*at);
+        }
+        for (range, _) in &mut self.unclear {
+            *range = moved(range.start)..moved(range.end);
+        }
+        let mut at = 0;
+        self.text.retain(|_| {
+            at += 1;
+            removed.binary_search(&(at - 1)).is_err()
+        });
+    }
+}
+
+/// Where the last ends of comments, tags and links are. Markup that opens after
+/// them never closes, so it is not searched for again and again.
+struct Closing {
+    comment: Option<usize>,
+    tag: Option<usize>,
+    link: Option<usize>,
+}
+
+impl Closing {
+    fn find(text: &[(usize, char)]) -> Self {
+        let last =
+            |end: usize, pattern: &str| (0..end).rev().find(|&at| starts(&text[at..], pattern));
+        Self {
+            comment: last(text.len(), "-->"),
+            tag: last(text.len(), ">"),
+            link: last(text.len(), ")").and_then(|end| last(end, "](")),
+        }
+    }
+}
+
+/// A run of `*` or `_` that may start or end emphasis, by the `CommonMark` rules.
+#[derive(Clone, Copy)]
+struct Marker {
+    character: char,
+    /// The first unpaired character, as a place in the text of the speech.
+    at: usize,
+    /// How many characters are not paired yet.
+    left: usize,
+    /// The length of the whole run.
+    length: usize,
+    opens: bool,
+    closes: bool,
+}
+
+impl Marker {
+    fn read(text: &[(usize, char)], start: usize, at: usize) -> Self {
+        let character = text[start].1;
+        let run = text[start..].iter().take_while(|(_, c)| *c == character);
+        let length = run.count();
+        let neighbour = |index: Option<usize>| {
+            index
+                .and_then(|index| text.get(index))
+                .map_or(' ', |(_, character)| *character)
+        };
+        let before = neighbour(start.checked_sub(1));
+        let after = neighbour(Some(start + length));
+        let mark = |c: char| !c.is_alphanumeric() && !c.is_whitespace();
+        let left = !after.is_whitespace() && (!mark(after) || !before.is_alphanumeric());
+        let right = !before.is_whitespace() && (!mark(before) || !after.is_alphanumeric());
+        let word = character == '_';
+        Self {
+            character,
+            at,
+            left: length,
+            length,
+            opens: left && (!word || !right || mark(before)),
+            closes: right && (!word || !left || mark(after)),
+        }
+    }
+
+    /// "The rule of three": which runs may pair when one can open and close.
+    fn pairs_with(&self, closer: &Self) -> bool {
+        self.character == closer.character
+            && (!(self.closes || closer.opens)
+                || !(self.length + closer.length).is_multiple_of(3)
+                || (self.length.is_multiple_of(3) && closer.length.is_multiple_of(3)))
+    }
+}
+
+/// Pair the runs and collect the places of the paired characters.
+fn pair_markers(markers: Vec<Marker>, removed: &mut Vec<usize>) {
+    let mut open: Vec<Marker> = Vec::new();
+    // For each kind of closing run, how many open runs are known not to fit it.
+    let mut tried = [0; 12];
+    for mut marker in markers {
+        let kind = usize::from(marker.character == '_') * 6
+            + usize::from(marker.opens) * 3
+            + marker.length % 3;
+        while marker.closes && marker.left > 0 {
+            let from = tried[kind];
+            let Some(found) = open[from..].iter().rposition(|o| o.pairs_with(&marker)) else {
+                tried[kind] = open.len();
+                break;
+            };
+            open.truncate(from + found + 1);
+            let opener = &mut open[from + found];
+            let length = opener.left.min(marker.left).min(2);
+            opener.left -= length;
+            removed.extend((0..length).map(|n| opener.at + opener.left + n));
+            removed.extend((0..length).map(|n| marker.at + n));
+            marker.at += length;
+            marker.left -= length;
+            if opener.left == 0 {
+                open.pop();
+            }
+            for tried in &mut tried {
+                *tried = (*tried).min(open.len());
+            }
+        }
+        if marker.opens && marker.left > 0 {
+            open.push(marker);
+        }
     }
 }
 
@@ -572,7 +758,8 @@ impl Quotes {
     }
 
     fn closed(&self, at: usize) -> bool {
-        self.ranges.iter().any(|range| range.contains(&at))
+        let next = self.ranges.partition_point(|range| range.end <= at);
+        self.ranges.get(next).is_some_and(|range| range.start <= at)
     }
 }
 
@@ -602,34 +789,31 @@ fn find(text: &[(usize, char)], pattern: &str) -> Option<usize> {
     (0..text.len()).find(|&at| starts(&text[at..], pattern))
 }
 
-/// Code in a sentence is literal speech.
-fn code_span(rest: &[(usize, char)], speech: &mut Speech) -> usize {
+/// The marks that open or close a code block, and the text after them.
+fn fence(text: &str) -> Option<(&str, &str)> {
+    ['`', '~'].into_iter().find_map(|mark| {
+        let rest = text.trim_start_matches(mark);
+        let marks = text.len() - rest.len();
+        (marks >= 3).then(|| text.split_at(marks))
+    })
+}
+
+/// Code in a sentence is literal speech. `removed` gets the places of its marks.
+fn code_span(rest: &[(usize, char)], speech: &mut Speech, removed: &mut Vec<usize>) -> usize {
     let ticks = rest.iter().take_while(|(_, c)| *c == '`').count();
     let mut at = ticks;
     while at < rest.len() {
         let run = rest[at..].iter().take_while(|(_, c)| *c == '`').count();
         if run == ticks {
-            speech.text.extend(&rest[ticks..at]);
+            let start = speech.text.len();
+            speech.text.extend(&rest[..at + ticks]);
+            removed.extend((start..start + ticks).chain(start + at..start + at + ticks));
             return at + ticks;
         }
         at += run.max(1);
     }
     speech.text.extend(&rest[..ticks]);
     ticks
-}
-
-fn is_emphasis(text: &[(usize, char)], at: usize) -> bool {
-    let neighbour = |index: Option<usize>| {
-        index
-            .and_then(|index| text.get(index))
-            .map_or(' ', |(_, character)| *character)
-    };
-    let (before, after) = (neighbour(at.checked_sub(1)), neighbour(Some(at + 1)));
-    if text[at].1 == '_' {
-        !(before.is_alphanumeric() && after.is_alphanumeric())
-    } else {
-        !(before.is_whitespace() && after.is_whitespace())
-    }
 }
 
 /// For `[label](address)`: the index of `]` and the whole length.
@@ -710,9 +894,10 @@ fn sentences(text: &[(usize, char)]) -> Vec<Range<usize>> {
         let ellipsis =
             dots && at > marks + 1 && text.get(marks + 1).is_some_and(|(_, c)| *c == '.');
         // "18. Players" opens with its number.
-        let number_first = plain(&text[start..marks])
-            .bytes()
-            .all(|byte| byte.is_ascii_digit());
+        let mut before = text[start..marks]
+            .iter()
+            .filter(|(_, c)| !c.is_whitespace());
+        let number_first = before.all(|(_, c)| c.is_ascii_digit());
         if next.is_lowercase()
             || ellipsis
             || number_first

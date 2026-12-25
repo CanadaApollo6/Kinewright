@@ -175,8 +175,13 @@ impl<'a> TakeSearch<'a> {
         let end = said.iter().map(|word| word.source_end).max();
         let words = start.unwrap_or_default()..end.unwrap_or_default();
         let margin = silence_cut_margin_frames(recording.transcript.source_fps);
+        // Recognized times can lie outside the recording. The cut never does.
+        let inside =
+            |time: TimeCode| time.clamp(TimeCode::ZERO, recording.duration.max(TimeCode::ZERO));
         let floor = before.map_or(TimeCode::ZERO, |word| word.source_end);
         let ceiling = after.map_or(recording.duration, |word| word.source_start);
+        let start = floor.max(TimeCode(words.start.0.saturating_sub(margin.0)));
+        let end = ceiling.min(TimeCode(words.end.0.saturating_add(margin.0)));
         let in_order = |pair: &[TranscriptWord]| pair[0].source_start <= pair[1].source_start;
         let fillers = |tokens: &[words::Token]| tokens.iter().filter(|t| t.is_filler()).count();
         let heard = &self.index.recordings[take.recording].tokens;
@@ -196,12 +201,7 @@ impl<'a> TakeSearch<'a> {
             .filter(|(pause, _)| *pause > TimeCode::ZERO)
             .max_by_key(|(pause, at)| (*pause, std::cmp::Reverse(*at)));
         TakeFacts {
-            cut: words
-                .start
-                .min(floor.max(TimeCode(words.start.0.saturating_sub(margin.0))))
-                ..words
-                    .end
-                    .max(ceiling.min(TimeCode(words.end.0.saturating_add(margin.0)))),
+            cut: inside(start.min(words.start))..inside(end.max(words.end)),
             longest_pause,
             runs_on: (first > 0 && runs_on(&heard[first - 1], &heard[first], &heard[first - 1]))
                 || heard
@@ -213,7 +213,10 @@ impl<'a> TakeSearch<'a> {
                 || !said.windows(2).all(in_order)
                 || words.start < floor
                 || words.end > ceiling
-                || words.end > recording.duration,
+                || (before.into_iter().chain(said).chain(after)).any(|word| {
+                    word.source_start != inside(word.source_start)
+                        || word.source_end != inside(word.source_end)
+                }),
             words,
         }
     }

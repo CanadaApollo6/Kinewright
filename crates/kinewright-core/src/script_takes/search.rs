@@ -158,17 +158,18 @@ impl Index {
         if line.ids.is_empty() {
             return found;
         }
+        let mut seen = Seen::new(line.ids.len());
         for (recording, heard) in self.recordings.iter().enumerate() {
-            let mut starts: Vec<usize> = [line.ids[0], line.pairs[0], line.triples[0]]
-                .iter()
-                .filter_map(|id| self.starts[recording].get(id))
-                .flatten()
-                .copied()
-                .collect();
+            let first = [line.ids[0], line.pairs[0], line.triples[0]];
+            let starts = first.iter().filter_map(|id| self.starts[recording].get(id));
+            if budget.comparisons == 0 && starts.clone().next().is_some() {
+                return found;
+            }
+            let mut starts: Vec<usize> = starts.flatten().copied().collect();
             starts.sort_unstable();
             starts.dedup();
             for start in starts {
-                let Some(ends) = ends_from(line, heard, start, budget) else {
+                let Some(ends) = ends_from(line, heard, start, &mut seen, budget) else {
                     return found;
                 };
                 for end in ends {
@@ -187,6 +188,44 @@ impl Index {
         }
         found.complete = true;
         found
+    }
+}
+
+/// Which readings already wait at the next few tokens. Asking takes the same
+/// short time however many wait, so the comparison limit bounds the real work.
+struct Seen {
+    width: usize,
+    /// The last mark for each reading, for four tokens in turn.
+    marks: Vec<u64>,
+    /// Added to a token index, so marks from earlier starts never fit.
+    base: u64,
+    /// The highest mark so far.
+    highest: u64,
+}
+
+impl Seen {
+    fn new(line: usize) -> Self {
+        let width = 2 * (line + 1);
+        Self {
+            width,
+            marks: vec![0; width * 4],
+            base: 0,
+            highest: 0,
+        }
+    }
+
+    /// Forget every reading. The next start can be in another recording, so the
+    /// new marks begin above all old ones.
+    fn clear(&mut self) {
+        self.base = self.highest + 1;
+    }
+
+    /// Remember a reading that waits at token `at`. False when it was known.
+    fn insert(&mut self, at: usize, reading: Reading) -> bool {
+        let place = at % 4 * self.width + 2 * reading.said + usize::from(reading.skipped);
+        let mark = self.base + at as u64;
+        self.highest = self.highest.max(mark);
+        std::mem::replace(&mut self.marks[place], mark) != mark
     }
 }
 
@@ -209,8 +248,10 @@ fn ends_from(
     line: &Stream,
     heard: &Stream,
     start: usize,
+    seen: &mut Seen,
     budget: &mut Budget,
 ) -> Option<Vec<usize>> {
+    seen.clear();
     // Readings that have consumed everything before `at`, `at + 1` and so on.
     // A joined word looks at most three tokens ahead.
     let mut ahead: [Vec<Reading>; 4] = Default::default();
@@ -225,7 +266,7 @@ fn ends_from(
         for reading in readings {
             budget.comparisons = budget.comparisons.checked_sub(1)?;
             if reading.said == line.ids.len() {
-                if heard.tokens[at - 1].ends_word && !ends.contains(&at) {
+                if heard.tokens[at - 1].ends_word {
                     ends.push(at);
                 }
                 continue;
@@ -234,7 +275,7 @@ fn ends_from(
                 continue;
             }
             for (tokens, next) in steps(line, heard, at, reading).into_iter().flatten() {
-                if !ahead[tokens].contains(&next) {
+                if seen.insert(at + tokens, next) {
                     ahead[tokens].push(next);
                 }
             }

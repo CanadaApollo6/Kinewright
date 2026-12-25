@@ -49,7 +49,7 @@ const CASES: &[Case] = &[
         name: "a wrong number, then the right one spoken in words",
         script: "It grew 18% in one year.",
         recordings: &[
-            // 0..7 says eighty, 7..13 says eighteen, 13..20 has the wrong unit.
+            // 0..7 says eighty, 7..14 says eighteen, 14..21 has the wrong unit.
             "It grew eighty percent in one year. It grew eighteen percent in one year. \
              It grew eighteen points in one year.",
         ],

@@ -24,7 +24,7 @@ pub(super) struct Token {
     pub(super) open: Open,
 }
 
-/// Sides on which a neighbouring word could change the value of a number.
+/// Sides on which this token is inside a phrase that may be one longer number.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Open {
     pub(super) before: bool,
@@ -45,6 +45,8 @@ pub(super) enum Kind {
 pub(super) enum Stop {
     None,
     Comma,
+    /// Any other punctuation, such as a colon, bracket, quotation mark or long dash.
+    Break,
     Sentence,
 }
 
@@ -82,10 +84,13 @@ fn is_negation(key: &str) -> bool {
 
 /// The single word these neighbouring words spell when written together, as in
 /// "touch down" and "touchdown". Joins that could change the meaning, such as
-/// "not able" and "notable" or "in complete" and "incomplete", are refused.
+/// "not able" and "notable" or "in complete" and "incomplete", are refused. So
+/// is half of a contraction: "I'm Erica" does not contain "America".
 pub(super) fn joined(pieces: &[Token]) -> Option<String> {
     let (last, before) = pieces.split_last()?;
-    if before.iter().any(|piece| piece.stop != Stop::None)
+    if !pieces[0].starts_word
+        || !last.ends_word
+        || before.iter().any(|piece| piece.stop != Stop::None)
         || pieces.iter().any(|piece| {
             piece.kind != Kind::Word
                 || piece.is_filler()
@@ -157,8 +162,25 @@ const fn is_apostrophe(character: char) -> bool {
 const fn is_dash(character: char) -> bool {
     matches!(
         character,
-        '-' | '\u{2010}' | '\u{2011}' | '\u{2013}' | '\u{2212}'
+        '-' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | MINUS | '\u{fe63}' | '\u{ff0d}'
     )
+}
+
+const MINUS: char = '\u{2212}';
+
+/// Whether an amount such as "5", ".5" or "$5" starts here.
+fn starts_amount(characters: &[char], at: usize) -> bool {
+    let point = at.checked_sub(1).map(|before| characters[before]) != Some('.')
+        && characters.get(at) == Some(&'.')
+        && characters.get(at + 1).is_some_and(char::is_ascii_digit);
+    point
+        || characters
+            .get(at)
+            .is_some_and(|&c| c.is_numeric() || is_currency(c))
+}
+
+fn is_currency(character: char) -> bool {
+    get_general_category(character) == GeneralCategory::CurrencySymbol
 }
 
 const fn currency(character: char) -> Option<&'static str> {
@@ -173,6 +195,7 @@ const fn currency(character: char) -> Option<&'static str> {
 fn lex(word: &str, index: usize, out: &mut Vec<Lexeme>) {
     let characters: Vec<char> = word.chars().collect();
     let first = out.len();
+    let operator = characters.len() == 1 && ends_in_number(out);
     let mut at = 0;
     while let Some(&character) = characters.get(at) {
         let next = characters.get(at + 1).copied();
@@ -186,7 +209,9 @@ fn lex(word: &str, index: usize, out: &mut Vec<Lexeme>) {
                 stop: Stop::None,
             });
         };
-        let point = character == '.' && !after_word && next.is_some_and(|c| c.is_ascii_digit());
+        let amount_next = starts_amount(&characters, at + 1);
+        let after_digit = at > 0 && characters[at - 1].is_numeric();
+        let point = character == '.' && !after_word && starts_amount(&characters, at);
         if character.is_ascii_digit() || point {
             at = lex_figure(&characters, at, &mut push);
             continue;
@@ -197,17 +222,23 @@ fn lex(word: &str, index: usize, out: &mut Vec<Lexeme>) {
         }
         if let Some(unit) = currency(character) {
             push(Piece::Currency(unit));
-        } else if is_dash(character)
-            && !after_word
-            && next.is_some_and(|c| c.is_ascii_digit() || currency(c).is_some())
-        {
+        } else if character == MINUS || (is_dash(character) && !after_word && amount_next) {
             push(Piece::Word("minus".to_owned()));
+        } else if is_dash(character) && after_digit && amount_next {
+            push(Piece::Word("-".to_owned()));
+        } else if matches!(character, '*' | '^') && (operator || (after_digit && amount_next)) {
+            // "2*3" is not the two numbers side by side.
+            push(Piece::Word(character.to_string()));
         } else if let Some(name) = symbol_name(character, next, after_word) {
             push(Piece::Word(name));
         } else if character == '.' && after_word && next.is_some_and(char::is_lowercase) {
             push(Piece::Word("dot".to_owned()));
         } else if let Some(last) = out.last_mut() {
-            last.stop = last.stop.max(stop(character, characters.len() == 1));
+            // One hyphen on a word joins it. A lone or double one separates.
+            let hyphen = (after_word || next.is_some_and(is_word_character))
+                && !next.is_some_and(is_dash)
+                && !(at > 0 && is_dash(characters[at - 1]));
+            last.stop = last.stop.max(stop(character, hyphen));
         }
         at += 1;
     }
@@ -218,13 +249,38 @@ fn lex(word: &str, index: usize, out: &mut Vec<Lexeme>) {
     }
 }
 
-const fn stop(character: char, alone: bool) -> Stop {
+/// A number that ends the words read so far.
+fn ends_in_number(lexemes: &[Lexeme]) -> bool {
+    lexemes.last().is_some_and(|last| {
+        last.stop == Stop::None
+            && (scale_word(last.word()).is_some() || amount(lexemes, lexemes.len() - 1).is_some())
+    })
+}
+
+fn stop(character: char, hyphen: bool) -> Stop {
     match character {
         '.' | '!' | '?' | '\u{2026}' => Stop::Sentence,
-        ',' | ';' | ':' | '(' | ')' | '\u{2014}' => Stop::Comma,
-        _ if alone && is_dash(character) => Stop::Comma,
+        ',' => Stop::Comma,
+        '-' | '\u{2010}' | '\u{2011}' if hyphen => Stop::None,
+        '|' => Stop::Break,
+        _ if character == '*' || is_apostrophe(character) => Stop::None,
+        // "One thousand\u{2013}five" is a range, not 1005.
+        _ if is_punctuation(character) => Stop::Break,
         _ => Stop::None,
     }
+}
+
+/// Punctuation that can part two words. A low line joins them.
+fn is_punctuation(character: char) -> bool {
+    matches!(
+        get_general_category(character),
+        GeneralCategory::DashPunctuation
+            | GeneralCategory::OpenPunctuation
+            | GeneralCategory::ClosePunctuation
+            | GeneralCategory::InitialPunctuation
+            | GeneralCategory::FinalPunctuation
+            | GeneralCategory::OtherPunctuation
+    )
 }
 
 /// Symbols that carry meaning are never dropped as punctuation.
@@ -240,7 +296,11 @@ fn symbol_name(character: char, next: Option<char>, after_word: bool) -> Option<
             '#' if after_word => "sharp",
             '#' if next.is_some_and(|c| c.is_ascii_digit()) => "number",
             '~' | '|' => return None,
-            _ if get_general_category(character) == GeneralCategory::MathSymbol => {
+            // Per mille and the one-character degree units.
+            '\u{2030}' | '\u{2103}' | '\u{2109}' => return Some(character.to_string()),
+            _ if is_currency(character)
+                || get_general_category(character) == GeneralCategory::MathSymbol =>
+            {
                 return Some(character.to_string());
             }
             _ => return None,
@@ -409,17 +469,19 @@ fn read_numbers(lexemes: &[Lexeme]) -> Vec<Token> {
 }
 
 fn read_token(lexemes: &[Lexeme], at: usize) -> (String, Kind, usize) {
+    // The sign in "5$ 6 times" belongs to the 5.
+    let used = at > 0
+        && lexemes[at - 1].word == lexemes[at].word
+        && matches!(lexemes[at - 1].piece, Piece::Digits(_));
     let sign = match lexemes[at].piece {
-        Piece::Currency(unit) => Some(unit),
+        Piece::Currency(unit) if joins(lexemes, at) && !used => Some(unit),
         _ => None,
     };
     let start = at + usize::from(sign.is_some());
     if let Some((order, next)) = spoken_order(lexemes, at) {
         return (order_key(order), Kind::Figure, next);
     }
-    if start < lexemes.len()
-        && let Some((value, next)) = amount(lexemes, start)
-    {
+    if let Some((value, next)) = amount(lexemes, start) {
         let (unit, next) = match (sign, spoken_unit(lexemes, next)) {
             (Some(sign), Some((unit, after))) if unit == sign => (Some(sign), after),
             (None, Some((unit, after))) => (Some(unit), after),
@@ -602,7 +664,7 @@ fn whole(lexemes: &[Lexeme], at: usize) -> Option<(u64, usize, Option<u64>)> {
 }
 
 fn next_group(lexemes: &[Lexeme], at: usize, ceiling: u64) -> Option<(u64, usize, Option<u64>)> {
-    if at >= lexemes.len() || lexemes[at - 1].stop == Stop::Sentence {
+    if at >= lexemes.len() || lexemes[at - 1].stop > Stop::Comma {
         return None;
     }
     let and = lexemes[at].word() == "and" && joins(lexemes, at);
@@ -612,8 +674,10 @@ fn next_group(lexemes: &[Lexeme], at: usize, ceiling: u64) -> Option<(u64, usize
         return None;
     }
     let (value, next, limit) = whole(lexemes, start)?;
-    // "One thousand and two hundred" can be one number or two.
-    let one_reading = !and || (value < 100 && limit.is_none());
+    // "One thousand and two hundred" can be one number or two, and so can "one
+    // thousand, five".
+    let small = value < 100 && limit.is_none();
+    let one_reading = small == and || (!and && lexemes[at - 1].stop == Stop::None);
     (value > 0 && value < ceiling && one_reading).then_some((value, next, limit))
 }
 
@@ -727,42 +791,82 @@ fn written_scale(lexemes: &[Lexeme], value: String, at: usize) -> (String, usize
     (value, next)
 }
 
-/// Mark amounts that touch another amount, a sign or "point". A line that
-/// starts or ends inside such a phrase may be only part of a longer number.
+/// Mark every token inside a phrase that may be one longer number, such as
+/// "one hundred and first" or "minus five". A line that starts or ends between
+/// those tokens may have only part of the number.
 fn mark_open_numbers(tokens: &mut [Token]) {
-    for at in 0..tokens.len() {
-        if tokens[at].kind != Kind::Amount {
+    for end in 1..tokens.len() {
+        let Some(start) = number_link(tokens, end) else {
+            continue;
+        };
+        if tokens[start..end]
+            .iter()
+            .any(|token| token.stop == Stop::Sentence)
+        {
             continue;
         }
-        let near = |other: usize, past: Option<usize>| {
-            if tokens[other].is_filler() {
-                past
-            } else {
-                Some(other)
-            }
-        };
-        let before = at.checked_sub(1).and_then(|b| near(b, b.checked_sub(1)));
-        let after = (at + 1 < tokens.len())
-            .then(|| near(at + 1, Some(at + 2).filter(|&next| next < tokens.len())))
-            .flatten();
-        let linked = |from: usize, to: usize| {
-            tokens[from..to]
-                .iter()
-                .all(|token| token.stop != Stop::Sentence)
-        };
-        let before = before.is_some_and(|before| {
-            linked(before, at)
-                && (tokens[before].kind == Kind::Amount
-                    || matches!(tokens[before].key.as_str(), "minus" | "point"))
-        });
-        let after = after.is_some_and(|after| {
-            linked(at, after)
-                && (tokens[after].kind == Kind::Amount
-                    || matches!(
-                        tokens[after].key.as_str(),
-                        "point" | "hundred" | "thousand" | "million" | "billion" | "trillion"
-                    ))
-        });
-        tokens[at].open = Open { before, after };
+        for token in &mut tokens[start..end] {
+            token.open.after = true;
+        }
+        for token in &mut tokens[start + 1..=end] {
+            token.open.before = true;
+        }
     }
+}
+
+/// The token before `end` that `end` may continue as one number.
+fn number_link(tokens: &[Token], end: usize) -> Option<usize> {
+    let key = |at: usize| tokens[at].key.as_str();
+    let number = |at: usize| is_figure(key(at)) || scale_word(key(at)).is_some();
+    let order = is_order(key(end));
+    let part = is_part(key(end));
+    let continues = order || part || number(end) || key(end) == "point";
+    // Hesitations do not end a number.
+    let previous = |at: usize| (0..at).rev().find(|&at| !tokens[at].is_filler());
+    let near = previous(end).filter(|_| continues)?;
+    if number(near) || (matches!(key(near), "minus" | "negative" | "point" | "-") && !part) {
+        return Some(near);
+    }
+    let far = previous(near)?;
+    match key(near) {
+        "and" if part => number(far).then_some(far),
+        "and" if hundreds(key(far)) => Some(far),
+        "oh" if number(far) && number(end) => Some(far),
+        "a" if (part || order) && key(far) == "and" => previous(far).filter(|&at| number(at)),
+        _ => None,
+    }
+}
+
+/// "5", "5 dollar", "1:20" or "\u{bd}", but not "5th".
+fn is_figure(key: &str) -> bool {
+    key.starts_with(char::is_numeric) && !is_order(key)
+}
+
+/// "5th", or "hundredth", which stays a word.
+fn is_order(key: &str) -> bool {
+    key.strip_suffix("th").is_some_and(|value| {
+        scale_word(value).is_some()
+            || (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+    })
+}
+
+/// The second word of "two thirds" or "one half".
+fn is_part(key: &str) -> bool {
+    let one = key.strip_suffix('s').unwrap_or_default();
+    matches!(key, "half" | "halves" | "quarter" | "quarters")
+        || (one != "second" && (order_word(one).is_some() || is_order(one)))
+}
+
+fn scale_word(word: &str) -> Option<u32> {
+    if word == "hundred" {
+        Some(2)
+    } else {
+        scale(word)
+    }
+}
+
+/// Whether "and five" could still belong to this number.
+fn hundreds(key: &str) -> bool {
+    scale_word(key).is_some()
+        || (key.ends_with("00") && key.bytes().all(|byte| byte.is_ascii_digit()))
 }

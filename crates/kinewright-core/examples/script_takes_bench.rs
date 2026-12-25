@@ -7,6 +7,7 @@
 //! generator counts the full takes it speaks, and the run stops if the search
 //! reports another number. In the second case every spoken word is the
 //! same and each line fails on its last word, so the search must stop at its limit.
+//! In the third case one long line of "um" gives every start many readings.
 
 use std::time::Instant;
 
@@ -185,4 +186,12 @@ fn main() {
         peak_kib()
     );
     assert!(complete < LINES);
+
+    let words = vec!["um".to_owned(); 10_000];
+    let script = parse_script(&words.join(" "), ScriptFormat::PlainText, &[]).unwrap();
+    let transcripts = [transcript(1, words)];
+    println!(
+        "a line of 10,000 hesitations until the limit: {}",
+        milliseconds(|| drop(search(&script, &transcripts)))
+    );
 }
