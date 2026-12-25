@@ -1,3 +1,4 @@
+mod angle_cuts;
 mod audio_planning;
 mod color_looks;
 #[path = "dialogue_tools/server.rs"]
@@ -2421,6 +2422,7 @@ impl KinewrightMcp {
                 )
             }
             "plan_sound_cue" => self.plan_sound_cue(&decode_args("plan_sound_cue", arguments)?),
+            "plan_angle_cuts" => self.plan_angle_cuts(decode_args("plan_angle_cuts", arguments)?),
             "plan_room_tone_fill" => {
                 let args: RoomToneFillPlanArgs = decode_args("plan_room_tone_fill", arguments)?;
                 self.plan_room_tone_fill(&args)
@@ -12373,6 +12375,7 @@ mod tests {
             "plan_graphic_copy",
             // MO1 R20: the motion planner joins the same budget.
             "plan_motion",
+            "plan_angle_cuts",
         ] {
             let tool = tools.iter().find(|tool| tool.name == name).unwrap();
             let description = tool.description.as_deref().unwrap_or_default();
@@ -14430,6 +14433,7 @@ mod tests {
             "queue_export",
             "get_export_jobs",
             "cancel_export",
+            "plan_angle_cuts",
         ] {
             assert!(names.contains(name), "missing M34 tool {name}");
         }
@@ -17609,15 +17613,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (500_939, 5_660),
+            (503_138, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 333_529,
+            registry_metrics.input_schema_bytes, 334_864,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 139_352,
+            registry_metrics.description_bytes, 140_054,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
