@@ -3,8 +3,8 @@ use std::collections::HashSet;
 
 use eframe::egui;
 use kinewright_core::{
-    ClipContent, FrameRounding, IncidentSubject, LabelIncident, TimeCode, clip_effective_fps,
-    map_frames_with_rounding,
+    AngleChange, ClipContent, FrameRounding, IncidentSubject, LabelIncident, TimeCode,
+    clip_effective_fps, map_frames_with_rounding,
 };
 
 use crate::app::{KinewrightApp, MaterialTab};
@@ -43,10 +43,14 @@ pub(crate) enum KeyAction {
     Mixer,
     Help,
     Tool(TimelineTool),
+    /// Cut to this synced camera at the playhead.
+    CutToAngle(usize),
+    /// Show this synced camera for the whole shot at the playhead.
+    ChangeShotAngle(usize),
 }
 
 #[cfg(test)]
-const ALL_ACTIONS: [KeyAction; 31] = [
+const ALL_ACTIONS: [KeyAction; 33] = [
     KeyAction::TogglePlayback,
     KeyAction::LoopCut,
     KeyAction::Split,
@@ -78,6 +82,8 @@ const ALL_ACTIONS: [KeyAction; 31] = [
     KeyAction::Tool(TimelineTool::Roll),
     KeyAction::Tool(TimelineTool::Slip),
     KeyAction::Tool(TimelineTool::Slide),
+    KeyAction::CutToAngle(1),
+    KeyAction::ChangeShotAngle(1),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -90,7 +96,7 @@ pub(crate) struct KeyBinding {
     pub(crate) description: &'static str,
 }
 
-pub(crate) const KEYMAP: [KeyBinding; 33] = [
+pub(crate) const KEYMAP: [KeyBinding; 35] = [
     KeyBinding {
         key: egui::Key::Space,
         ctrl: false,
@@ -355,6 +361,23 @@ pub(crate) const KEYMAP: [KeyBinding; 33] = [
         shortcut: "U",
         description: "Slide a clip between its neighbors",
     },
+    // `angle_key` reads the other eight digits.
+    KeyBinding {
+        key: egui::Key::Num1,
+        ctrl: false,
+        shift: false,
+        action: KeyAction::CutToAngle(1),
+        shortcut: "1 to 9",
+        description: "Cut to that synced camera at the playhead",
+    },
+    KeyBinding {
+        key: egui::Key::Num1,
+        ctrl: false,
+        shift: true,
+        action: KeyAction::ChangeShotAngle(1),
+        shortcut: "Shift+1 to 9",
+        description: "Show that synced camera for the whole shot",
+    },
 ];
 
 /// The first shortcut pressed this frame, matched on the modifiers each press
@@ -364,13 +387,17 @@ fn pressed_action(input: &egui::InputState) -> Option<KeyAction> {
     input.events.iter().find_map(|event| {
         let egui::Event::Key {
             key,
+            physical_key,
             pressed: true,
+            repeat,
             modifiers,
-            ..
         } = event
         else {
             return None;
         };
+        if let Some(action) = crate::angle_strip::angle_key(*key, *physical_key, *modifiers) {
+            return (!repeat).then_some(action);
+        }
         KEYMAP
             .iter()
             .find(|binding| {
@@ -504,6 +531,10 @@ impl KinewrightApp {
             }
             KeyAction::Help => self.help_open = true,
             KeyAction::Tool(tool) => self.timeline_tool = tool,
+            KeyAction::CutToAngle(number) => self.switch_angle(number, AngleChange::CutHere),
+            KeyAction::ChangeShotAngle(number) => {
+                self.switch_angle(number, AngleChange::WholeShot);
+            }
         }
     }
 
@@ -662,7 +693,7 @@ mod tests {
             .collect::<HashSet<_>>();
         assert_eq!(bindings.len(), KEYMAP.len(), "duplicate key binding");
 
-        assert_eq!(KEYMAP.len(), 33);
+        assert_eq!(KEYMAP.len(), 35);
         let actions = KEYMAP
             .iter()
             .map(|binding| binding.action)
