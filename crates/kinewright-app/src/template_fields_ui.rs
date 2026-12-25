@@ -94,6 +94,7 @@ impl KinewrightApp {
 
     pub(crate) fn show_template_dialogs(&mut self, ctx: &egui::Context) {
         self.show_template_fields_dialog(ctx);
+        self.show_graphic_picker(ctx);
         self.show_graphic_copy_dialog(ctx);
     }
 

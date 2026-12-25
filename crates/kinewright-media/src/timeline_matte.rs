@@ -2,7 +2,7 @@
 
 use kinewright_core::{Clip, MatteChannel, MediaError, TRACK_MATTE_DEPTH_MAX, TrackId};
 
-use crate::timeline::TimelineVisualLayer;
+use crate::timeline::{TimelineVisualLayer, TransitionRenderParams};
 
 /// A layer and what shapes it.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,18 +34,22 @@ impl TimelineVisualLayer {
         }
     }
 
+    /// The transition of the clip this layer was resolved from.
+    pub(crate) fn transition(&self) -> TransitionRenderParams {
+        match self {
+            Self::Video(layer) => layer.transition,
+            Self::Title(layer) => layer.transition,
+            Self::Solid(layer) => layer.transition,
+            Self::Adjustment(layer) => layer.transition,
+            Self::Composite(layer) => layer.transition,
+            Self::Matted(matted) => matted.layer.transition(),
+        }
+    }
+
     /// Whether the layer pushes what is below it across the frame, which it
     /// does wherever it is itself transparent too.
     fn moves_the_picture_below(&self) -> bool {
-        let transition = match self {
-            Self::Video(layer) => &layer.transition,
-            Self::Title(layer) => &layer.transition,
-            Self::Solid(layer) => &layer.transition,
-            Self::Adjustment(layer) => &layer.transition,
-            Self::Composite(layer) => &layer.transition,
-            Self::Matted(layer) => return layer.layer.moves_the_picture_below(),
-        };
-        transition.backdrop.is_some()
+        self.transition().backdrop.is_some()
     }
 }
 

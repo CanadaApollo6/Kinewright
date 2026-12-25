@@ -2096,6 +2096,18 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         )
         .with_annotations(read_only()),
         Tool::new(
+            "list_graphics",
+            "List the built-in animated graphics (lower third, title card, end card, callout, big statistic, player comparison) with what each is for, its field names and starting values, and its default and minimum length in frames for this project. They lay themselves out for the project's frame shape. Read-only.",
+            schema_object::<EmptyArgs>(),
+        )
+        .with_annotations(read_only()),
+        Tool::new(
+            "plan_graphic",
+            "Prepare a built-in animated graphic on the main timeline as an ordinary composite shot. Take the field names from list_graphics (ASCII case ignored) and give each either text or color. Fields left out keep placeholder text, so set every text field, or pass an empty text to leave it out. Text is sized and broken into lines to fit; check tight_text for words that ended up too small. duration changes only the still part between entrance and exit. Uses the top video track if free or adds one. Review the prepared_edit_plan before commit_edit_plan. Change it later like any other shot.",
+            schema_object::<super::built_in_graphics::Request>(),
+        )
+        .with_annotations(read_only()),
+        Tool::new(
             "get_source_info",
             "Inspect one asset as source media with optional exact source-frame in/out marks. Returns the evidence snapshot's timeline_revision, typed compatible video/audio destinations with track ids and sync-lock state, technical metadata, cached transcript words, speaker labels, scene boundaries, beats, and analysis lifecycle for that range.",
             schema_object::<SourceInfoArgs>(),

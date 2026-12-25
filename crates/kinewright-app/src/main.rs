@@ -1,5 +1,6 @@
 mod angle_strip;
 mod app;
+mod built_in_graphics_ui;
 mod captions;
 mod chat_ui;
 mod color_qc_ui;
@@ -54,6 +55,7 @@ mod speech_model_ui;
 mod studio;
 mod studio_feedback;
 mod studio_review;
+mod studio_review_ranges;
 mod studio_run_view;
 mod studio_voice;
 mod sync_cameras_ui;

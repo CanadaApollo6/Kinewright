@@ -95,6 +95,8 @@ struct Step {
     path: Vec<CompositeId>,
     /// Where to put the playhead, or `None` for where it was last time.
     at: Option<TimeCode>,
+    /// The clip to select there, or `None` for what was selected last time.
+    select: Option<ClipId>,
 }
 
 struct Thumbnail {
@@ -438,19 +440,11 @@ fn new_track(id: TrackId, kind: TrackKind) -> Operation {
     }
 }
 
-/// A track of `kind` with nothing across `span`: the topmost video track or
-/// the first audio track that is free.
+/// A track of `kind` with room across `span`: the topmost video track or the
+/// first audio track that has it.
 fn free_track(document: &Document, kind: TrackKind, span: &Range<TimeCode>) -> Option<TrackId> {
     let free = |track: &&Track| {
-        track.kind == kind
-            && track.clips.iter().all(|clip| {
-                let end = document
-                    .clip_duration(clip)
-                    .ok()
-                    .and_then(|duration| clip.timeline_start.checked_add(duration))
-                    .unwrap_or(clip.timeline_start);
-                end <= span.start || clip.timeline_start >= span.end
-            })
+        track.kind == kind && document.timeline().has_room_for_a_layer(track, span)
     };
     match kind {
         TrackKind::Video => document.tracks.iter().rev().find(free),
@@ -668,7 +662,39 @@ impl KinewrightApp {
 
     /// Ask to go to another timeline before the next frame.
     fn want_step(&mut self, path: Vec<CompositeId>, at: Option<TimeCode>) {
-        self.focused_mut().shots.wanted = Some(Step { path, at });
+        self.focused_mut().shots.wanted = Some(Step {
+            path,
+            at,
+            select: None,
+        });
+    }
+
+    /// Select the last clip of `clips`, opening the shots of those before it.
+    /// The first is on the main timeline, which must be on screen.
+    pub(crate) fn reveal_clip(&mut self, clips: &[ClipId]) {
+        let session = self.focused();
+        let (mut document, mut at) = (Arc::clone(session.view()), session.position);
+        let mut path = Vec::new();
+        let Some((&select, around)) = clips.split_last() else {
+            return;
+        };
+        for clip in around {
+            let Some((shot, shown)) = frame_shown(&document, *clip, at) else {
+                return;
+            };
+            let Some(inside) = session.document.opened_at(shot) else {
+                return;
+            };
+            (document, at) = (Arc::new(inside), shown);
+            path.push(shot);
+        }
+        let main = around.first().copied().unwrap_or(select);
+        self.focused_mut().set_selection(Selection::one(main));
+        self.focused_mut().shots.wanted = Some(Step {
+            path,
+            at: Some(at),
+            select: Some(select),
+        });
     }
 
     /// Open the shot a clip shows, at the moment under the playhead.
@@ -727,10 +753,15 @@ impl KinewrightApp {
         if studio.selection.is_some() || studio.mode == crate::studio::Mode::Studio {
             self.leave_shots();
         }
-        if let Some(step) = self.focused_mut().shots.wanted.take()
-            && self.focused_mut().go_to(step.path, step.at)
-        {
-            self.show_other_timeline();
+        if let Some(step) = self.focused_mut().shots.wanted.take() {
+            if self.focused_mut().go_to(step.path, step.at) {
+                self.show_other_timeline();
+            }
+            if let Some(clip) = step.select
+                && self.focused().view().clip(clip).is_some()
+            {
+                self.focused_mut().set_selection(Selection::one(clip));
+            }
         }
         let open = (self.focused().id, self.focused().open_timeline());
         if self.drawn_timeline != open {
@@ -1039,17 +1070,16 @@ impl KinewrightApp {
 
     /// The media bin's list of shots.
     pub(crate) fn shot_list(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Composite shots").font(theme::semibold(type_size::BODY)));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let new = ui
-                    .small_button("New shot")
-                    .on_hover_text("Make an empty composite shot");
-                crate::mixer_ui::record_strip_rect("shot_new", new.rect);
-                if new.clicked() {
-                    self.new_empty_shot();
-                }
-            });
+            self.add_graphic_button(ui);
+            let new = ui
+                .small_button("New shot")
+                .on_hover_text("Make an empty composite shot");
+            crate::mixer_ui::record_strip_rect("shot_new", new.rect);
+            if new.clicked() {
+                self.new_empty_shot();
+            }
         });
         let document = Arc::clone(&self.focused().document);
         // Every copy of a template is a shot, so the list scrolls and leaves
