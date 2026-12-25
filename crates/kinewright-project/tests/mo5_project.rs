@@ -194,3 +194,49 @@ fn mo5_an_old_mask_is_saved_as_it_was_and_windows_are_checked() {
         assert_eq!(fs::read_to_string(&path).unwrap(), bad);
     }
 }
+
+/// A key saved before it could take a screen out is written again byte for
+/// byte, and a screen key with a value out of bounds is refused at load.
+#[test]
+fn mo5_an_old_key_is_saved_as_it_was_and_a_screen_key_is_checked() {
+    let directory = TempDirectory::new("mo5-keys");
+    let path = directory.path("edit.kinewright");
+    let key = |parameters: &[(&str, i64)]| {
+        let effect = Effect {
+            enabled: true,
+            enabled_curve: None,
+            id: EffectId(1),
+            name: "chroma_key".into(),
+            parameters: (parameters.iter())
+                .map(|(name, value)| ((*name).into(), ParamValue::Integer(*value)))
+                .collect(),
+            keyframes: std::collections::BTreeMap::new(),
+        };
+        let mut document = project();
+        Operation::AddEffect {
+            clip: ClipId(1),
+            effect,
+        }
+        .apply(&mut document)
+        .unwrap();
+        document
+    };
+    let old = key(&[("key_green", 190), ("threshold_percent", 17)]);
+    write_project_document(&old, &path, None).unwrap();
+    let before = fs::read_to_string(&path).unwrap();
+    assert!(!before.contains("method_token") && !before.contains("screen_"));
+    let loaded = load_document(&path).unwrap().0;
+    assert_eq!(loaded, old);
+    write_project_document(&loaded, &path, None).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+    let screen = key(&[("method_token", 1), ("screen_removal_percent", 87)]);
+    write_project_document(&screen, &path, None).unwrap();
+    assert_eq!(load_document(&path).unwrap().0, screen);
+    let good = fs::read_to_string(&path).unwrap();
+    let bad = good.replace("87", "97");
+    assert_ne!(bad, good);
+    fs::write(&path, &bad).unwrap();
+    assert!(load_document(&path).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+}

@@ -1,4 +1,4 @@
-# MO5: mattes and masks
+# MO5: mattes, masks and keys
 
 A clip can take its shape from another track: footage showing through title letters, a
 graphic wiped on by an animated shape, a picture confined to a moving solid. You choose
@@ -7,6 +7,8 @@ the clip is there.
 
 A clip can also be cut out by a mask of up to four windows that move with keys or follow a
 saved motion track. [Masks with several windows](#masks-with-several-windows) covers those.
+A clip shot in front of a green or blue screen can have the screen taken out.
+[Taking out a green screen](#taking-out-a-green-screen) covers that.
 
 This page is the design as built, for the MO5 entry in
 [MO0 §8](MO0-MOTION-PROGRAMME.md).
@@ -106,6 +108,8 @@ the same code.
 | `crates/kinewright-core/tests/mo5_core.rs` | what is refused, and what each edit does to a matte, through undo |
 | `crates/kinewright-project/tests/mo5_project.rs` | saving, and refusing a broken file |
 | `crates/kinewright-media/src/mo5_fixtures.rs` | the picture against a separate CPU version, in and around shots, exported, and what it costs |
+| `crates/kinewright-media/src/mask_window_fixtures.rs` | masks with windows against the CPU version, exported, and older masks unchanged |
+| `crates/kinewright-media/src/screen_key_fixtures.rs` | the same for keys, and how good a key is on a made-up shot |
 | `crates/kinewright-app/src/track_matte_ui_tests.rs` | the Inspector section and the timeline marks |
 | `crates/kinewright-agent/tests/mcp_server/track_mattes.rs` | an agent setting, reading and clearing one |
 
@@ -192,3 +196,79 @@ windows, and nothing for one without.
 
 A project that changes size lists every mask that can reach further than before, including
 any window that is turned.
+
+## Taking out a green screen
+
+A `chroma_key` has two ways to work, chosen by `method_token`.
+
+- **Colour** (0) is the original key. It hides what is close to a colour. A key without
+  `method_token` works this way, so older projects are saved and drawn exactly as before.
+- **Screen** (1) measures how much of the screen's light each pixel holds and takes that
+  light out. New keys in the editor start this way.
+
+| Parameter | Range | Starts at | Meaning |
+|---|---|---|---|
+| `key_red`, `key_green`, `key_blue` | 0 to 255 | 0, 255, 0 | the screen's colour in 8-bit BT.709 codes, used by both |
+| `screen_removal_percent` | 0 to 95 | 25 | how much of the screen goes: raise it for a dark or uneven screen |
+| `screen_softness_percent` | 0 to 100 | 90 | how gradual the edge is |
+| `screen_spill_percent` | 0 to 100 | 100 | how much screen light is taken off the subject |
+| `screen_balance_percent` | 0 to 100 | 45 | the tint left where that light was |
+
+`threshold_percent`, `softness_percent` and `spill_percent` belong to the colour way. Neither
+way reads the other's controls. Every value takes keys, and `method_token` only takes `hold`
+keys. The bounds are checked for an edit and when a project is opened.
+
+### How the screen way works
+
+All of it happens in linear light, where light adds up, on the clip's own picture after its
+colour corrections. Call the screen's strongest channel its main one.
+
+1. A pixel holds screen light when its main channel is above both others. The share is how far
+   above, measured against the screen's own colour. Where the main channel is well above, the
+   other two count by their mean, which reads a mixture of screen and skin more truly.
+2. The matte is what is left of the pixel, cut at `screen_removal_percent` and stretched over
+   the width `screen_softness_percent` gives it.
+3. The screen's share is subtracted from the colour, so hair and motion blur keep their own
+   colour and not a green one.
+4. What the main channel still has above a point between the other two is taken as spill and
+   removed as screen light. `screen_balance_percent` sets that point. A strong colour with no
+   screen behind it, such as a yellow shirt, is left alone.
+
+Two things follow. A pixel that is not more the screen's colour than both others is never made
+see-through, so skin, yellow and every warm colour stay whole at any setting. A key colour too
+close to grey does nothing.
+
+### In the editor
+
+The key card has two tools for the Program viewer. "Pick colour" shows the clip alone, without
+its key, mask or opacity, and a click takes the mean of a five by five pixel square. It refuses
+a colour too grey to key. "Matte" shows how much of the clip is kept, white for all of it.
+"Reset effect" keeps the way a key works.
+
+### For an agent
+
+The effect operations write the parameters above. `get_video_scopes_v2` with a region gives the
+mean of the screen before a key is added, and `inspect_grade_matte` measures the matte after.
+
+### How good it is
+
+The figures come from `the_screen_key_beats_the_old_key_on_a_hard_shot`, on a made-up shot whose
+matte and colours are known: seven skin tones, hair from 0.7 to 2.5 pixels wide, arms smeared
+over 24 pixels, a screen a third darker in one corner, screen light on every subject, camera
+noise and 8-bit codes. "Tuned" is the best of 49 settings of the original key for this shot.
+Matte errors are means from 0 to 1. Colour errors are mean CIELAB differences.
+
+| Mean error | Original, untouched | Original, tuned | Screen, untouched |
+| --- | --- | --- | --- |
+| Matte, whole picture | 0.028 | 0.063 | 0.023 |
+| Matte, along edges | 0.217 | 0.162 | 0.099 |
+| Matte, inside a subject | 0.000 | 0.110 | 0.000 |
+| Matte, on the bare screen | 0.000 | 0.029 | 0.016 |
+| Colour of the finished picture | 4.07 | 3.48 | 1.82 |
+| Colour along edges | 22.5 | 9.1 | 5.6 |
+| Colour of skin | 5.6 | 5.6 | 4.5 |
+| Colour of a grey card | 2.8 | 2.2 | 0.5 |
+| Colour of a yellow card | 1.8 | 1.8 | 1.8 |
+
+The bare screen is where the screen key is worse than the original left alone: a faint trace stays
+in the dark corner. More "Screen removal" clears it.
