@@ -55,9 +55,12 @@ impl ShapeParams {
         } else {
             [0, 1].map(|axis| rows.quad(&geometry, size, axis))
         };
-        let [[a, b, c], [d, e, f]] = rows.0;
-        geometry.params.row_x = vec4([a, b, c, extent[0]]);
-        geometry.params.row_y = vec4([d, e, f, extent[1]]);
+        let row = |axis: usize| {
+            let [x, y, shift] = rows.0[axis];
+            vec4([x, y, shift, extent[axis]])
+        };
+        geometry.params.row_x = row(0);
+        geometry.params.row_y = row(1);
         let opaque = |color: SolidColor| [color.r, color.g, color.b].map(linear);
         let [r, g, b] = opaque(look.fill);
         geometry.params.fill = [r, g, b, single(share(look.fill_opacity))];
