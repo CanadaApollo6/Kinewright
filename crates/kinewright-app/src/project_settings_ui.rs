@@ -308,7 +308,8 @@ impl ProjectSettingsDialog {
                             .speed(2),
                     )
                     .labelled_by(label.id);
-                if field.dragged() {
+                // A field being typed in is dragged to select its text.
+                if field.dragged() && field.changed() && !field.has_focus() {
                     *side -= *side % 2;
                 }
                 record_strip_rect(name, field.rect);

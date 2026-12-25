@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kinewright_core::{ClipId, CompositeId, Document, Operation, PlacedLayer, Rational};
-use kinewright_core::{FormatCheck, size_change};
+use kinewright_core::{FormatCheck, layer_places, size_change};
 use serde_json::{Value, json};
 
 /// The most entries of one list. `total` counts them all.
@@ -13,7 +13,8 @@ const LISTED: usize = 100;
 /// What the new picture sizes of a plan do, each to the project as the steps
 /// before it leave it. `None` when no step changes the size. A clip is listed
 /// once for each thing that happens to it. Clip and composite ids are the
-/// project's; lengths are pixels, before the first change and after the last.
+/// project's; lengths are pixels, before the first change that moves the layer
+/// and after the last change of the plan.
 pub(crate) fn preview(before: &Document, operations: &[Operation]) -> Option<Value> {
     let last = operations.iter().rposition(sets_format)?;
     let mut document = before.clone();
@@ -30,6 +31,7 @@ pub(crate) fn preview(before: &Document, operations: &[Operation]) -> Option<Val
         }
         operation.apply_to_unpublished(&mut document).ok()?;
     }
+    done.settle(&document);
     done.sizes.then(|| done.told())
 }
 
@@ -38,8 +40,13 @@ fn sets_format(operation: &Operation) -> bool {
 }
 
 /// Entries in the order they came, each once.
-#[derive(Default)]
 struct Once<T>(Vec<T>, BTreeSet<T>);
+
+impl<T> Default for Once<T> {
+    fn default() -> Self {
+        Self(Vec::new(), BTreeSet::new())
+    }
+}
 
 impl<T: Copy + Ord> Once<T> {
     fn extend(&mut self, entries: impl IntoIterator<Item = T>) {
@@ -58,7 +65,7 @@ struct Done {
     moved: Vec<PlacedLayer>,
     /// Where each clip is in `moved`.
     places: BTreeMap<ClipId, usize>,
-    checks: BTreeSet<(CompositeId, ClipId, FormatCheck)>,
+    checks: Once<(ClipId, FormatCheck)>,
     titles: BTreeSet<ClipId>,
     resized: Once<CompositeId>,
     others: Once<CompositeId>,
@@ -77,20 +84,28 @@ impl Done {
         shapes.get_or_insert_default().extend(clips);
         for layer in change.placed {
             if let Some(&place) = self.places.get(&layer.clip) {
-                let first = &mut self.moved[place];
-                first.position[1] = layer.position[1];
-                first.size[1] = layer.size[1];
-                first.moves |= layer.moves;
+                self.moved[place].moves |= layer.moves;
             } else {
                 self.places.insert(layer.clip, self.moved.len());
                 self.moved.push(layer);
             }
         }
-        self.checks.extend(change.checks);
+        self.checks
+            .extend((change.checks.into_iter()).map(|(_, clip, check)| (clip, check)));
         self.titles
             .extend(change.titles.into_iter().map(|(_, clip)| clip));
         self.resized.extend(change.shots);
         self.others.extend(change.other_shots);
+    }
+
+    /// Take where the moved layers are after the last change. A later size may
+    /// not list one that it leaves in place or makes fill the frame.
+    fn settle(&mut self, document: &Document) {
+        let moved = self.places.keys().copied().collect();
+        for (clip, (position, size)) in layer_places(document, &moved) {
+            let layer = &mut self.moved[self.places[&clip]];
+            (layer.position[1], layer.size[1]) = (position, size);
+        }
     }
 
     fn told(self) -> Value {
@@ -108,7 +123,7 @@ impl Done {
             })
             .collect();
         let checks =
-            (self.checks.iter()).map(|(_, clip, check)| json!({"clip": clip, "check": check}));
+            (self.checks.0.iter()).map(|(clip, check)| json!({"clip": clip, "check": check}));
         let resized = &self.resized.1;
         let kept: Vec<_> = (self.others.0.iter())
             .filter(|shot| !resized.contains(shot))

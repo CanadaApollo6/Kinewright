@@ -297,7 +297,7 @@ pub use operation::{
 };
 pub use project_format::{
     FormatCheck, PROJECT_MAX_FPS, PROJECT_SIDE_RANGE, PlacedLayer, SizeChange, check_format,
-    frame_rate_use, size_change,
+    frame_rate_use, layer_places, size_change,
 };
 pub use qa::{QaIssue, QaReport, QaSeverity, qa_document};
 pub use scopes::{

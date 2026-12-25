@@ -135,6 +135,55 @@ fn each_new_size_in_a_plan_is_told_once() {
     assert_eq!(seen["moved_layers"], json!({"total": 0, "listed": []}));
 }
 
+/// A fitted still that a later size leaves alone, because it fills that frame,
+/// is told where it ends up, not where the size between left it.
+#[test]
+fn a_moved_layer_is_told_where_the_whole_plan_leaves_it() {
+    let square = (1080, 1080);
+    let mut document = project();
+    let (x, y, fine) = kinewright_core::scale_to_frame_fit(square, WIDE);
+    let fit = [
+        ("scale_x_percent", x),
+        ("scale_y_percent", y),
+        ("scale_fine_hundredths", fine),
+    ];
+    document.media_pool[0].kind = MediaKind::Image;
+    document.media_pool[0].resolution = Some(square);
+    document.tracks[0].clips[0].effects = vec![effect(1, "transform", &fit)];
+    document.validate().unwrap();
+    let moved = |operations: &[Operation]| {
+        let seen = preview(&document, operations).unwrap();
+        seen["moved_layers"].clone()
+    };
+    let small = || format((720, 720), true);
+    let sizes = |layers: Value| layers["listed"][0]["size"].clone();
+    assert_eq!(sizes(moved(&[small()])), json!([[1080, 1080], [720, 720]]));
+    assert_eq!(
+        sizes(moved(&[small(), format(WIDE, false)])),
+        json!([[1080, 1080], WIDE])
+    );
+    assert_eq!(
+        moved(&[small(), format(square, false)]),
+        json!({"total": 0, "listed": []})
+    );
+}
+
+/// The plan puts masked footage in a shot between two new sizes.
+#[test]
+fn a_clip_that_changes_timeline_is_listed_once() {
+    let make = Operation::MakeComposite {
+        composite: CompositeId(1),
+        name: "Card".to_owned(),
+        clips: vec![ClipId(1)],
+    };
+    let plan = [format(TALL, true), make, format((1080, 1080), true)];
+    let seen = preview(&masked(), &plan).unwrap();
+    assert_eq!(
+        seen["to_check"],
+        json!({"total": 1, "listed": [{"clip": 1, "check": "mask"}]})
+    );
+}
+
 #[test]
 fn a_clip_added_earlier_in_the_plan_counts() {
     let mut document = project();

@@ -184,6 +184,36 @@ fn a_dragged_side_is_even() {
     }
 }
 
+/// The width after pulling its field this far.
+fn pulled(bench: &mut Bench, right: f32, down: f32) -> u32 {
+    let at = bench.rect("project_width").unwrap().center();
+    bench.drag(at, at + egui::vec2(right, down), SETTINGS);
+    bench.frame(Vec::new(), SETTINGS);
+    let dialog = bench.app.project_settings.as_ref().unwrap();
+    dialog.draft.resolution.0
+}
+
+#[test]
+fn a_typed_side_stays_while_its_text_is_selected() {
+    let mut bench = open(with_footage());
+    bench.write_in("project_width", "1441", SETTINGS);
+    assert_eq!(pulled(&mut bench, -14.0, 0.0), 1_441);
+}
+
+#[test]
+fn a_typed_side_stays_until_a_pull_changes_it() {
+    let mut bench = open(with_footage());
+    bench.write_in("project_width", "1441", SETTINGS);
+    bench.press("project_height", SETTINGS);
+    for _ in 0..3 {
+        bench.frame(Vec::new(), SETTINGS);
+    }
+    let still = pulled(&mut bench, 20.0, 20.0);
+    assert_eq!(still, 1_441, "right is up and down is down");
+    let wider = pulled(&mut bench, 20.0, 0.0);
+    assert!(wider > 1_441 && wider.is_multiple_of(2), "{wider}");
+}
+
 /// What only the answer can tell, such as a project that grows too large.
 #[test]
 fn a_refusal_that_comes_back_keeps_the_draft_and_allows_another_attempt() {

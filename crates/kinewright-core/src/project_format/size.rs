@@ -130,6 +130,27 @@ pub fn size_change(document: &Document, to: (u32, u32), keep_shapes: bool) -> Si
     change
 }
 
+/// Where these layers are and how large, as [`PlacedLayer`] has them: also the
+/// ones that fill their frame. One that is not on a video track is left out.
+#[must_use]
+pub fn layer_places(
+    document: &Document,
+    clips: &BTreeSet<ClipId>,
+) -> BTreeMap<ClipId, ([i64; 2], [i64; 2])> {
+    let on = |timeline: Timeline| {
+        (timeline.tracks.iter())
+            .filter(|track| track.kind == TrackKind::Video)
+            .flat_map(|track| &track.clips)
+            .filter(|clip| clips.contains(&clip.id))
+            .map(|clip| {
+                let view = View::of(clip, TimeCode::ZERO);
+                (clip.id, view.place(timeline.resolution))
+            })
+            .collect::<Vec<_>>()
+    };
+    document.timelines().flat_map(on).collect()
+}
+
 /// Crop or fit again what a frame of size `to` would stretch. `document` is at
 /// its main timeline.
 pub(super) fn keep_shapes(document: &mut Document, to: (u32, u32)) {
@@ -326,17 +347,7 @@ impl Layer<'_> {
         if !moves && views.iter().all(View::fills_the_frame) {
             return None;
         }
-        let [old, new] = [0, 1].map(|index| {
-            let frame = pixels(self.frame[index]);
-            // Without its crop, the picture is the whole layer.
-            let view = View {
-                crop: None,
-                ..views[index]
-            };
-            let middle = view.map(1.0, frame).apply([0.5; 2]);
-            let size = [view.scale[0] * frame[0], view.scale[1] * frame[1]];
-            (middle.map(rounded), size.map(rounded))
-        });
+        let [old, new] = [0, 1].map(|index| views[index].place(self.frame[index]));
         (old != new).then_some(PlacedLayer {
             timeline: self.timeline.id,
             clip: self.clip.id,
@@ -703,6 +714,16 @@ impl View {
         self.scale.iter().all(|scale| near(*scale, 1.0))
             && self.offset.iter().all(|offset| near(*offset, 0.0))
             && near(self.rotation, 0.0)
+    }
+
+    /// The middle of the layer, from the middle of the frame, and its size.
+    fn place(self, frame: (u32, u32)) -> ([i64; 2], [i64; 2]) {
+        let frame = pixels(frame);
+        // Without its crop, the picture is the whole layer.
+        let view = Self { crop: None, ..self };
+        let middle = view.map(1.0, frame).apply([0.5; 2]);
+        let size = [view.scale[0] * frame[0], view.scale[1] * frame[1]];
+        (middle.map(rounded), size.map(rounded))
     }
 
     /// From a picture of this shape, 0 to 1 each way, to pixels from the middle

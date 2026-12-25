@@ -5,7 +5,7 @@
 
 mod size;
 
-pub use size::{FormatCheck, PlacedLayer, SizeChange, size_change};
+pub use size::{FormatCheck, PlacedLayer, SizeChange, layer_places, size_change};
 pub(crate) use size::{clips_that_grow, largest_crop};
 
 use crate::{Document, MAIN_TIMELINE, OpError, Rational};
