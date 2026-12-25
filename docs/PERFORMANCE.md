@@ -115,7 +115,7 @@ that is still decoding. These are four or five runs each on one laptop:
 
 | Switch while a frame decodes | Unoptimised test build | Host and project code optimised |
 |---|---|---|
-| Media already certified | 0.90 to 0.94 s | 0.40 to 0.44 s |
+| Media already certified | 0.90 to 0.94 s | 0.41 to 0.44 s |
 | Media certified during the switch | 1.54 to 1.75 s | 1.08 to 1.13 s |
 
 The optimised build also carried temporary timing marks, since removed.
@@ -123,10 +123,11 @@ The optimised build also carried temporary timing marks, since removed.
 The tests `te14_fix1_decode_switch` and
 `te14_fix1_retained_certificate_switch_after_memo_eviction` used to fail if the
 switch took more than two seconds, so they failed every time on one crowded core
-although nothing was stuck. They now hold the decode until the switch is done, so
-a switch that waits for the decode cannot pass. They allow 45 seconds and do not
-measure speed: a switch that only got slower still passes. The two `stop` tests
-beside them work the same way.
+although nothing was stuck. The decode stays held until the switch is done or 45
+seconds have passed, and the read's own time limit is now 10 minutes, so a switch
+that waits for the decode cannot pass. The tests do not measure speed: a slower
+switch passes up to those 45 seconds. The two `stop` tests beside them work the
+same way.
 
 ## PF1 S4c qualified evidence (R91/R92/R93)
 
