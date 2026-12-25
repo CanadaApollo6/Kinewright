@@ -669,6 +669,7 @@ impl KinewrightApp {
         egui::Window::new("Keyboard shortcuts")
             .open(&mut self.help_open)
             .resizable(false)
+            .vscroll(true)
             .show(ctx, |ui| {
                 egui::Grid::new("keymap-help").striped(true).show(ui, |ui| {
                     for binding in KEYMAP {
