@@ -507,11 +507,12 @@ fn mo5_a_matted_frame_exports_as_it_previews() {
     ];
     let mut document = document(clips);
     document.fps = kinewright_core::Rational::new(10, 1).expect("a frame rate");
-    exports_as_it_previews(&mut r, &grouped(&document, 1, &[2, 3]));
+    exports_as_it_previews(&mut r, &grouped(&document, 1, &[2, 3]), 12);
 }
 
-/// Every frame, before and after the encoder. The document has no sound.
-pub(crate) fn exports_as_it_previews(r: &mut FrameRenderer, document: &Document) {
+/// Every frame, before and after the encoder, which may put a pixel off by
+/// `most`. The document has no sound.
+pub(crate) fn exports_as_it_previews(r: &mut FrameRenderer, document: &Document, most: u8) {
     let (scale, strategy) = (RenderScale::FullResolution, DecodeStrategy::Seek);
     let mut previews = Vec::new();
     for at in 0..document.duration.0 {
@@ -576,7 +577,7 @@ pub(crate) fn exports_as_it_previews(r: &mut FrameRenderer, document: &Document)
         let worst = codes().max().unwrap_or(0);
         let total: u64 = codes().map(u64::from).sum();
         println!("MO5_EXPORT at={at};worst={worst};total={total}");
-        assert!(worst <= 12, "frame {at} is off by {worst}");
+        assert!(worst <= most, "frame {at} is off by {worst}");
         assert!(
             total <= film.rgba.len() as u64,
             "frame {at} is off by {total} in all"

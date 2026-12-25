@@ -434,7 +434,9 @@ fn drag(project: &mut Project, from: egui::Pos2, to: egui::Pos2) -> Vec<Rects> {
     crate::theme::install(&ctx);
     let middle = from + (to - from) / 2.0;
     let frames = [
-        vec![egui::Event::PointerMoved(from), button(from, true)],
+        // What is under the pointer is known from the frame before.
+        vec![egui::Event::PointerMoved(from)],
+        vec![button(from, true)],
         vec![egui::Event::PointerMoved(middle)],
         vec![egui::Event::PointerMoved(to)],
         vec![button(to, false)],

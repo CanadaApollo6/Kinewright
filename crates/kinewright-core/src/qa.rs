@@ -476,9 +476,9 @@ fn carried_title_bounds(
                 let point = [x / size[0] - 0.5, y / size[1] - 0.5];
                 for axis in 0..2 {
                     let row = &rows[axis * 3..];
-                    let side = row[0] * point[0] + row[1] * point[1] + row[2] + 0.5;
-                    low[axis] = low[axis].min(side * size[axis]);
-                    high[axis] = high[axis].max(side * size[axis]);
+                    let place = row[0] * point[0] + row[1] * point[1] + row[2] + 0.5;
+                    low[axis] = low[axis].min(place * size[axis]);
+                    high[axis] = high[axis].max(place * size[axis]);
                 }
             }
         }

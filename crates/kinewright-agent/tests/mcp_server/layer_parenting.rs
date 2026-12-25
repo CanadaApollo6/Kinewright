@@ -4,6 +4,7 @@ use super::{
     Arc, CallToolRequestParams, CallToolResult, ClipId, Core, Document, FfmpegMediaEngine,
     McpServer, Rational, StreamableHttpClientTransport, TimeCode, invoke_capability, json,
     mo2_solo_png, mo2_solo_solid, mo2_solo_stack, mo3_commit, prepare_plan, query_document,
+    resolve_plan_confirmation,
 };
 use rmcp::ServiceExt as _;
 
@@ -113,7 +114,10 @@ async fn an_agent_links_layers_and_the_child_goes_along() {
     assert_eq!(refused.is_error, Some(true), "{refused:?}");
     let mut both = link(2, None, Some(11));
     both.as_array_mut().unwrap().push(delete);
-    mo3_commit(&client, 2, both).await;
+    tokio::join!(
+        mo3_commit(&client, 2, both),
+        resolve_plan_confirmation(server.confirmations(), true),
+    );
     assert_eq!(seen(3).await, [false, true], "it stays where it went");
     linked = query_document(&core);
     assert!(linked.clip(ClipId(1)).is_none());
