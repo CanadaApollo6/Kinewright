@@ -1,10 +1,10 @@
-//! MO5: a track matte in a saved project.
+//! MO5: track mattes and masks with windows in a saved project.
 
 use std::fs;
 
 use kinewright_core::{
-    ClipId, CompositeId, Document, MatteChannel, Operation, SolidColor, TimeCode, Track, TrackId,
-    TrackKind, TrackMatte, apply_batch,
+    ClipId, CompositeId, Document, Effect, EffectId, MatteChannel, Operation, ParamValue,
+    SolidColor, TimeCode, Track, TrackId, TrackKind, TrackMatte, apply_batch,
 };
 use kinewright_media::test_support::TempDirectory;
 use kinewright_project::project::required_format_version;
@@ -130,5 +130,67 @@ fn find(value: &mut serde_json::Value) -> Option<&mut serde_json::Value> {
         }
         serde_json::Value::Array(items) => items.iter_mut().find_map(find),
         _ => None,
+    }
+}
+
+/// A mask saved before windows existed comes back and is written again byte for
+/// byte. Windows are saved, and a file with one nobody could have made is
+/// refused and left as it was.
+#[test]
+fn mo5_an_old_mask_is_saved_as_it_was_and_windows_are_checked() {
+    let directory = TempDirectory::new("mo5-masks");
+    let path = directory.path("edit.kinewright");
+    let mask = |parameters: &[(&str, i64)]| {
+        let effect = Effect {
+            enabled: true,
+            enabled_curve: None,
+            id: EffectId(1),
+            name: "mask".into(),
+            parameters: (parameters.iter())
+                .map(|(name, value)| ((*name).into(), ParamValue::Integer(*value)))
+                .collect(),
+            keyframes: std::collections::BTreeMap::new(),
+        };
+        let mut document = project();
+        Operation::AddEffect {
+            clip: ClipId(1),
+            effect,
+        }
+        .apply(&mut document)
+        .unwrap();
+        document
+    };
+    let old = mask(&[
+        ("shape_token", 2),
+        ("center_x_percent", 40),
+        ("center_y_percent", 50),
+        ("width_percent", 60),
+        ("height_percent", 70),
+        ("feather_percent", 10),
+        ("invert", 1),
+    ]);
+    write_project_document(&old, &path, None).unwrap();
+    let before = fs::read_to_string(&path).unwrap();
+    assert!(!before.contains("window"), "{before}");
+    let loaded = load_document(&path).unwrap().0;
+    assert_eq!(loaded, old);
+    write_project_document(&loaded, &path, None).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+    let windows = mask(&[
+        ("window_count", 4),
+        ("combine_token", 1),
+        ("window3_center_x_basis_points", 12_345),
+        ("window3_rotation_centidegrees", -4_500),
+    ]);
+    write_project_document(&windows, &path, None).unwrap();
+    assert_eq!(load_document(&path).unwrap().0, windows);
+    let good = fs::read_to_string(&path).unwrap();
+    for (from, to) in [("12345", "20001"), ("-4500", "-18001")] {
+        let bad = good.replace(from, to);
+        assert_ne!(bad, good);
+        fs::write(&path, &bad).unwrap();
+        assert!(load_document(&path).is_err(), "{to}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), bad);
     }
 }

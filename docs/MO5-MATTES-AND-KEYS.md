@@ -1,12 +1,15 @@
-# MO5: track mattes
+# MO5: mattes and masks
 
 A clip can take its shape from another track: footage showing through title letters, a
 graphic wiped on by an animated shape, a picture confined to a moving solid. You choose
 the track in the Inspector, and what that track shows at each frame decides how much of
 the clip is there.
 
-This page is the design as built. It covers track mattes, the first part of the MO5 entry
-in [MO0 §8](MO0-MOTION-PROGRAMME.md).
+A clip can also be cut out by a mask of up to four windows that move with keys or follow a
+saved motion track. [Masks with several windows](#masks-with-several-windows) covers those.
+
+This page is the design as built, for the MO5 entry in
+[MO0 §8](MO0-MOTION-PROGRAMME.md).
 
 ## The model
 
@@ -126,3 +129,66 @@ Time per frame, averaged over 120 frames of each:
 
 Two rounds of the same picture differed by up to 1.6 ms on the Intel graphics and 6.6 ms
 in software, so no cost shows on the graphics chip and the software figure is rough.
+
+## Masks with several windows
+
+A `mask` effect holds up to four windows. Each one is a rectangle or an ellipse with a
+centre, a size, a rotation, a soft edge and its own invert. The windows are joined by
+union or intersection, and `invert` turns the joined mask round.
+
+| Parameter | Range | Meaning |
+|---|---|---|
+| `window_count` | 0 to 4 | 0 draws the older single shape from its seven parameters |
+| `combine_token` | 0 or 1 | union or intersection |
+| `window0_*` to `window3_*` | as `matte_window0_*` | one window |
+
+The window parameters are the colour windows' own, without the `matte_` prefix: the same
+units, bounds, neutrals and geometry. Every one takes keys. Switches such as the shape and
+the invert only take `hold` keys. Both are checked for an edit and when a project is opened.
+
+**Older masks do not change.** A mask without `window_count` is saved and drawn as before.
+Adding a window to one, or dragging it in the viewer, first turns its shape into window 0
+in the same undo step. Keys move across with their timing. Two things can differ: a very
+steep soft edge moves by up to a hundredth of a percent of the picture, which is the
+smallest step a window can store, and an edge whose size and softness both have keys can
+differ while the two travel.
+
+### Following a track
+
+A window can follow a saved motion track. The link is `{"mask_window": {"window": 1}}`, and
+it writes keys for that window's centre and nothing else. Where the subject was lost the
+window stays where it was, as graphics on a track do. Correcting the track moves the window
+with every other follower.
+
+While a window follows a track, windows cannot be removed from that mask, and an older
+single shape that follows a track cannot be turned into windows. Detach it in "Saved tracks"
+first.
+
+### In the editor
+
+The mask card has two tools for the Program viewer. "Handles" shows every window: drag
+inside one to move it, its squares to size it, the round handle to turn it and the diamond
+to soften its edge. "Matte" shows the mask itself, white where the clip is there. A value
+with keys is keyed at the playhead. One drag is one undo step.
+
+The open tool is kept for each project and is not saved.
+
+### For an agent
+
+- The effect operations write the parameters above. Describing `mask` gives one window's
+  controls once and says how the other three are named.
+- `track_mask_region` plans the keys that make one window follow a subject. `window_index`
+  names the window and is required when the mask has windows. It returns the operations at
+  a stated revision, thins the keys and refuses a track it is not sure of.
+- The `motion_track` actions attach, detach and correct mask windows.
+- `inspect_grade_matte` measures a mask or a key, and shows it.
+
+### Rendering
+
+The compositor draws mask windows with the code that draws colour windows, so they cost the
+same and look the same. The clip's picture is multiplied by the mask after its key, fade and
+crop. The block travels with the layer's colour nodes and adds 256 bytes for a mask with
+windows, and nothing for one without.
+
+A project that changes size lists every mask that can reach further than before, including
+any window that is turned.
