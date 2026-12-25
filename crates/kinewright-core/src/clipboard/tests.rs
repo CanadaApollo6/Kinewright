@@ -608,6 +608,69 @@ fn a_shot_cannot_be_pasted_inside_itself_at_any_depth() {
     assert_eq!(refused(2, MAIN_TIMELINE), None);
 }
 
+/// MO4: into the same timeline, a shot and another project. One pasted
+/// over it leaves both ends as they were.
+#[test]
+fn a_pasted_clip_keeps_its_speed_curve() {
+    let mut original = project(vec![sound(1, 0, 60)], Vec::new(), Vec::new());
+    let mut remap = crate::TimeRemap {
+        curve: keys(&[(0, 200_000), (30, 215_000), (70, 215_000), (90, 205_000)]),
+        duration: TimeCode(90),
+        sampling: crate::FrameSampling::Blend,
+    };
+    for key in &mut remap.curve.keyframes {
+        (key.tangent_in, key.tangent_out) = (0, 0);
+    }
+    let ramp = Operation::SetClipTimeRemap {
+        clip: ClipId(1),
+        remap,
+    };
+    ramp.apply(&mut original).unwrap();
+    let clips = copy(&original, &[1]);
+    let shown = |document: &Document, clip: &Clip| {
+        let map = crate::clip_time_map(document.media_pool[0].fps, clip).unwrap();
+        (0..document.clip_duration(clip).unwrap().0)
+            .map(|at| {
+                map.moment(&clip.source_range, TimeCode(at), document.fps)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = shown(&original, original.clip(ClipId(1)).unwrap());
+
+    let shot = original.opened_at(SHOT).unwrap();
+    let other = project(Vec::new(), vec![solid(5, 0, 40)], Vec::new());
+    for (mut document, at) in [(original.clone(), 120), (shot, 210), (other, 50)] {
+        let known: Vec<ClipId> = document.tracks[0]
+            .clips
+            .iter()
+            .map(|clip| clip.id)
+            .collect();
+        paste(&mut document, &clips, at, ThreePointMode::Overwrite);
+        let track = &document.tracks[0];
+        let pasted = (track.clips.iter())
+            .find(|clip| !known.contains(&clip.id))
+            .unwrap();
+        assert_eq!(shown(&document, pasted), before);
+        assert_eq!(
+            pasted.time_remap,
+            original.clip(ClipId(1)).unwrap().time_remap
+        );
+    }
+
+    let lone = project(vec![solid(7, 0, 20)], Vec::new(), Vec::new());
+    let over = copy(&lone, &[7]);
+    paste(&mut original, &over, 30, ThreePointMode::Overwrite);
+    let ends = (original.tracks[0].clips.iter())
+        .filter(|clip| clip.time_remap.is_some())
+        .map(|clip| (clip.timeline_start.0, shown(&original, clip)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ends,
+        [(0, before[..30].to_vec()), (50, before[50..].to_vec())]
+    );
+}
+
 #[test]
 fn copies_are_refused_where_they_would_mean_something_else() {
     let mut look = solid(3, 0, 20);
