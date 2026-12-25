@@ -312,8 +312,8 @@ Two identical subjects that return together are a separate risk. In a test made
 to provoke this, the tracker followed one of them in 11 of 500 clips.
 
 A long gap takes time to search. With **Scale** and **Rotation** on, 110 lost
-samples add about 5 to 11 seconds in an optimised build, depending on the box.
-A 9:16 clip takes at most about one and a half times as long as a 16:9 clip.
+samples add about 5 to 11 seconds in an optimised build, depending on the box and
+the shape of the picture. Without them, the same gap adds up to about 1.3 seconds.
 
 #### Track a graphic as an agent
 
