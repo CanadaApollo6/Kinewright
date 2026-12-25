@@ -440,19 +440,11 @@ fn new_track(id: TrackId, kind: TrackKind) -> Operation {
     }
 }
 
-/// A track of `kind` with nothing across `span`: the topmost video track or
-/// the first audio track that is free.
+/// A track of `kind` with room across `span`: the topmost video track or the
+/// first audio track that has it.
 fn free_track(document: &Document, kind: TrackKind, span: &Range<TimeCode>) -> Option<TrackId> {
     let free = |track: &&Track| {
-        track.kind == kind
-            && track.clips.iter().all(|clip| {
-                let end = document
-                    .clip_duration(clip)
-                    .ok()
-                    .and_then(|duration| clip.timeline_start.checked_add(duration))
-                    .unwrap_or(clip.timeline_start);
-                end <= span.start || clip.timeline_start >= span.end
-            })
+        track.kind == kind && document.timeline().has_room_for_a_layer(track, span)
     };
     match kind {
         TrackKind::Video => document.tracks.iter().rev().find(free),
@@ -1078,17 +1070,16 @@ impl KinewrightApp {
 
     /// The media bin's list of shots.
     pub(crate) fn shot_list(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Composite shots").font(theme::semibold(type_size::BODY)));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let new = ui
-                    .small_button("New shot")
-                    .on_hover_text("Make an empty composite shot");
-                crate::mixer_ui::record_strip_rect("shot_new", new.rect);
-                if new.clicked() {
-                    self.new_empty_shot();
-                }
-            });
+            self.add_graphic_button(ui);
+            let new = ui
+                .small_button("New shot")
+                .on_hover_text("Make an empty composite shot");
+            crate::mixer_ui::record_strip_rect("shot_new", new.rect);
+            if new.clicked() {
+                self.new_empty_shot();
+            }
         });
         let document = Arc::clone(&self.focused().document);
         // Every copy of a template is a shot, so the list scrolls and leaves

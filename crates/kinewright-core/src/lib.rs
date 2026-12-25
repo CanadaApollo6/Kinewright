@@ -19,6 +19,7 @@ pub mod au6_scenarios;
 mod audio_qc;
 mod audio_repair;
 mod automation;
+mod built_in_graphics;
 mod captions;
 /// CC7 §2's scenario authority. Gated exactly as [`au6_scenarios`] is and for
 /// the same reason (R26); it set the ungated precedent AU6 followed.
@@ -89,6 +90,7 @@ pub use automation::{
     MAX_KEY_FRAME_OFFSET, PROVEN_VALUE_BOUND, clamp_project_curve, ease_kernel, rebase_clip_curve,
     rebase_clip_curve_keep_outside, shift_keys_keep_outside, value_at_keys,
 };
+pub use built_in_graphics::{BuiltGraphic, BuiltInGraphic, GraphicField, GraphicValue};
 pub use captions::{
     CaptionCue, CaptionMotion, CaptionPlanError, animated_caption_operations,
     animated_caption_operations_at, authored_caption_cues, caption_cues, caption_title_operations,
@@ -315,7 +317,7 @@ pub use title::{
     CaptionPreset, TITLE_COLORS, TITLE_FONT_SIZES, TITLE_MAX_WORDS, TITLE_PARAMETER_DESCRIPTORS,
     Title, TitleAlignment, TitleColorDescriptor, TitleFontSizeDescriptor, TitleLayout,
     TitleParameterDescriptor, TitleParameterKind, TitlePixelBounds, TitlePosition, title_color,
-    title_font_bytes, title_font_size, title_layout, title_parameter_descriptor,
+    title_font, title_font_bytes, title_font_size, title_layout, title_parameter_descriptor,
     title_parameter_value,
 };
 pub use track_matte::{MatteChannel, TRACK_MATTE_DEPTH_MAX, TrackMatte};
