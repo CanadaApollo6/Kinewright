@@ -3853,7 +3853,9 @@ impl AudioMixSource {
             return Ok(());
         }
         self.opened = true;
-        if self.source_sample_start >= self.source_sample_end {
+        let played = self.next_project_sample - self.project_sample_start;
+        let source_start = self.source_sample_start.saturating_add(played);
+        if source_start >= self.source_sample_end {
             self.finished = true;
             return Ok(());
         }
@@ -3873,7 +3875,9 @@ impl AudioMixSource {
                     source: certified.as_ref(),
                     cancel: cancel.clone(),
                     live: live.as_deref(),
-                    run_origin: Some(*run_origin),
+                    // After an interruption playback cannot wait for all that
+                    // to be decoded again.
+                    run_origin: (played == 0).then_some(*run_origin),
                 };
                 (path, options, decoder)
             }
@@ -3882,11 +3886,11 @@ impl AudioMixSource {
             path,
             self.output_rate,
             self.output_channels,
-            self.source_sample_start..self.source_sample_end,
+            source_start..self.source_sample_end,
             &options,
         )?;
-        let mut skip = (self.source_sample_start - decoder.target_sample)
-            .saturating_mul(u64::from(self.output_channels));
+        let mut skip =
+            (source_start - decoder.target_sample).saturating_mul(u64::from(self.output_channels));
         while skip > 0 {
             // Reaching a late cue can mean decoding hours first.
             check_cancel(options.cancel.as_ref())?;
@@ -3919,17 +3923,31 @@ impl AudioMixSource {
     }
 
     fn add_samples(&mut self, destination: &mut [f32]) -> Result<(), MediaError> {
-        self.play_into(destination)
-            .map_err(|error| match &self.feed {
-                // An owned export reports which input it could not use.
-                SoundFeed::Media {
-                    asset,
-                    certified: Some(_),
-                    cancel: Some(_),
-                    ..
-                } => crate::export::name_owned_refusal(error, *asset),
-                _ => error,
-            })
+        let played = self.play_into(destination);
+        if played == Err(MediaError::MediaReadTemporarilyUnavailable) {
+            self.open_again();
+        }
+        played.map_err(|error| match &self.feed {
+            // An owned export reports which input it could not use.
+            SoundFeed::Media {
+                asset,
+                certified: Some(_),
+                cancel: Some(_),
+                ..
+            } => crate::export::name_owned_refusal(error, *asset),
+            _ => error,
+        })
+    }
+
+    /// Have the next call go on at `next_project_sample` with a new decoder. An
+    /// interrupted one is of no more use. A shot's mixer goes on by itself.
+    fn open_again(&mut self) {
+        self.opened = false;
+        self.pending.clear();
+        self.pending_index = 0;
+        if let SoundFeed::Media { decoder, .. } = &mut self.feed {
+            *decoder = None;
+        }
     }
 
     fn play_into(&mut self, destination: &mut [f32]) -> Result<(), MediaError> {
@@ -4134,6 +4152,9 @@ pub(crate) struct AudioMixer {
     /// MO3: which of a composite shot's tracks this plays. `None` for the
     /// timeline being played, which plays all of them.
     shot: Option<TrackKind>,
+    /// The tracks of a chunk whose mix was interrupted, and its length. The
+    /// next call goes on with it, or its sounds would come apart.
+    unfinished: Option<(usize, HashMap<TrackId, Vec<f32>>)>,
 }
 
 /// What every mixer of one playback or export shares.
@@ -4490,6 +4511,7 @@ impl AudioMixer {
             output_rate,
             preroll_end: samples.start.saturating_add(latency),
             shot,
+            unfinished: None,
         })
     }
 
@@ -4636,19 +4658,42 @@ impl AudioMixer {
         if silent || self.cursor_sample >= self.end_sample {
             return Ok(None);
         }
-        let remaining = self.end_sample.saturating_sub(self.cursor_sample);
-        let sample_frames = usize::try_from(remaining)
-            .unwrap_or(usize::MAX)
-            .min(maximum_sample_frames.max(1));
+        let (sample_frames, mut track_buffers) = self.unfinished.take().unwrap_or_else(|| {
+            let remaining = self.end_sample.saturating_sub(self.cursor_sample);
+            let sample_frames = usize::try_from(remaining)
+                .unwrap_or(usize::MAX)
+                .min(maximum_sample_frames.max(1));
+            (sample_frames, HashMap::new())
+        });
         let chunk_end = self
             .cursor_sample
             .saturating_add(u64::try_from(sample_frames).unwrap_or(u64::MAX));
+        if let Err(error) = self.mix_sources(chunk_end, sample_frames, &mut track_buffers) {
+            self.unfinished = Some((sample_frames, track_buffers));
+            return Err(error);
+        }
+        let mixed = self
+            .processor
+            .mix_chunk(&track_buffers, self.cursor_sample, sample_frames)?;
+        self.cursor_sample = chunk_end;
+        Ok(Some(mixed))
+    }
+
+    /// Add what each source plays up to `chunk_end` to its track.
+    fn mix_sources(
+        &mut self,
+        chunk_end: u64,
+        sample_frames: usize,
+        track_buffers: &mut HashMap<TrackId, Vec<f32>>,
+    ) -> Result<(), MediaError> {
         let sample_count = sample_frames
             .checked_mul(self.output_channels)
             .ok_or_else(|| MediaError::Backend("audio mix chunk is too large".to_owned()))?;
-        let mut track_buffers = HashMap::<TrackId, Vec<f32>>::new();
         for source in &mut self.sources {
-            let overlap_start = self.cursor_sample.max(source.project_sample_start);
+            // A source is ahead of the mix only in a chunk that was interrupted.
+            let overlap_start = (self.cursor_sample)
+                .max(source.project_sample_start)
+                .max(source.next_project_sample);
             let overlap_end = chunk_end.min(source.project_sample_end);
             if overlap_end <= overlap_start {
                 continue;
@@ -4668,11 +4713,7 @@ impl AudioMixer {
                 source.retire();
             }
         }
-        let mixed = self
-            .processor
-            .mix_chunk(&track_buffers, self.cursor_sample, sample_frames)?;
-        self.cursor_sample = chunk_end;
-        Ok(Some(mixed))
+        Ok(())
     }
 
     #[cfg(test)]

@@ -941,7 +941,8 @@ twice in a row, the read ends with an error.
 A drive that fails during a read ends it with an error, never with silence.
 While a project is being moved, its files can be out of reach for a moment. An
 export, a review or an analysis that reads one then ends with an error that
-says so, and you can run it again.
+says so, and you can run it again. Preview playback waits, and goes on at the
+sample where it stopped.
 
 Measured on a 4.4 GB Matroska recording that was not in the disk cache,
 playback from the middle started in about 20 ms with a stored count and about

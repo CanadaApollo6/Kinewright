@@ -1,17 +1,19 @@
 //! What becomes of the sound when a source cannot be read for a moment, as
 //! while its project is being moved. `FFmpeg` hears "try again", and some of
 //! its demuxers take that for the end of the file.
-use std::sync::Mutex;
+use std::{collections::BTreeMap, sync::Mutex};
 
-use kinewright_core::MediaSourceOrigin;
+use kinewright_core::{
+    AssetId, Clip, ClipId, CompositeId, MediaSourceOrigin, Operation, Track, TrackId,
+};
 
 use super::{
     packet_index::tests::{certify, exact, named},
     *,
 };
 use crate::{
-    owned_io::{CertifiedSource, ReadAuthority},
-    test_support::GeneratedMedia,
+    owned_io::{CertifiedSource, ManifestFonts, PlaybackInputs, ReadAuthority},
+    test_support::{GeneratedMedia, single_clip_document},
 };
 
 /// The right to read a source, which a test can take away for a moment.
@@ -158,4 +160,111 @@ fn an_interrupted_read_never_passes_for_the_end_of_the_file() {
     }
     let right = wrong.iter().all(|(.., found)| found.is_empty());
     assert!(right, "interrupted after {wrong:#?}");
+}
+
+/// Two files that sound together, from the second second of each.
+fn duet(files: [&Path; 2]) -> Document {
+    let assets = [1, 2].map(|id| {
+        let path = files[usize::try_from(id - 1).unwrap()];
+        crate::decode::probe_path(path, AssetId(id)).unwrap()
+    });
+    let mut document = single_clip_document(assets[0].clone());
+    document.tracks[0].kind = TrackKind::Audio;
+    let clip = document.tracks[0].clips[0].clone();
+    let second = |fps: Rational| i64::from(fps.numerator() / fps.denominator());
+    let length = 3 * second(document.fps);
+    document.tracks = (assets.iter().zip(1..))
+        .map(|(asset, id)| {
+            let from = second(asset.fps);
+            Track {
+                id: TrackId(id),
+                clips: vec![Clip {
+                    id: ClipId(id),
+                    asset: asset.id,
+                    source_range: TimeCode(from)..TimeCode(4 * from),
+                    ..clip.clone()
+                }],
+                ..document.tracks[0].clone()
+            }
+        })
+        .collect();
+    document.duration = TimeCode(length);
+    document.media_pool = assets.into();
+    document.validate().unwrap();
+    document
+}
+
+/// Playback asks again on its next turn. It has to go on where it was, with
+/// all of its sounds still together, however long the source was away.
+#[test]
+fn playback_goes_on_where_it_was_interrupted() {
+    let files = [tone("wav"), webm()];
+    let paths = [files[0].path(), files[1].path()];
+    let lease = Lease::default();
+    let sources = [1, 2].map(|id| {
+        let source = lease.source(paths[usize::try_from(id - 1).unwrap()]);
+        (AssetId(id), source)
+    });
+    counted(paths[1], &sources[1].1);
+    let flat = duet(paths);
+    let mut shot = flat.clone();
+    Operation::MakeComposite {
+        composite: CompositeId(1),
+        name: "Shot".into(),
+        clips: vec![ClipId(1), ClipId(2)],
+    }
+    .apply(&mut shot)
+    .unwrap();
+    for document in [flat, shot] {
+        let inputs = PlaybackInputs::admit(
+            Arc::new(document.clone()),
+            BTreeMap::from(sources.clone()),
+            Arc::new(crate::LutLibrary::default()),
+            Arc::new(()),
+            ManifestFonts::bind([]),
+        )
+        .unwrap();
+        let play = |checks| {
+            let mut mixer = AudioMixer::open_with_inputs(
+                &document,
+                TimeCode::ZERO,
+                48_000,
+                2,
+                None,
+                Some(&inputs),
+            )?;
+            let mut heard = Vec::new();
+            let mut refused = 0;
+            loop {
+                match mixer.next_chunk() {
+                    Ok(Some(chunk)) => heard.extend(chunk),
+                    Ok(None) => return Ok(heard),
+                    Err(MediaError::MediaReadTemporarilyUnavailable) => {
+                        refused += 1;
+                        assert!(refused <= checks, "it does not come back");
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        let whole = play(0).unwrap();
+        let mut wrong = Vec::new();
+        for (before, checks) in (0..).step_by(61).zip([1, 4].into_iter().cycle()) {
+            lease.go_away(before, checks);
+            let heard = play(checks);
+            if !lease.was_missed() {
+                assert!(before > 1_000, "only {before} checks");
+                break;
+            }
+            match heard {
+                Ok(heard) if heard == whole => {}
+                Ok(heard) => wrong.push(format!(
+                    "{before} for {checks}: {}",
+                    first_difference(&heard, &whole)
+                )),
+                Err(error) => wrong.push(format!("{before} for {checks}: {error}")),
+            }
+        }
+        assert!(wrong.is_empty(), "interrupted after {wrong:#?}");
+    }
 }
