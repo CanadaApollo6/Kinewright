@@ -1,4 +1,5 @@
 mod app;
+mod built_in_graphics_ui;
 mod captions;
 mod chat_ui;
 mod color_qc_ui;

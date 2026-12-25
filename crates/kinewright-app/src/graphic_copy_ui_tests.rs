@@ -1454,3 +1454,16 @@ fn a_copy_gets_the_first_free_name_that_fits() {
     assert!(name.len() <= COMPOSITE_NAME_MAX_BYTES);
     assert!(name.ends_with("é copy"), "{name}");
 }
+
+#[test]
+fn a_built_in_graphic_laid_out_for_another_frame_size_is_refused() {
+    let mut bench = Bench::new();
+    bench
+        .app
+        .open_built_in_dialog(kinewright_core::BuiltInGraphic::Callout);
+    let mut document = (*bench.document()).clone();
+    assert!(bench.dialog().make_plan(&document, TimeCode(0)).is_ok());
+    document.resolution = (1_080, 1_920);
+    let reason = bench.dialog().make_plan(&document, TimeCode(0));
+    assert!(reason.unwrap_err().contains("frame size or rate changed"));
+}

@@ -437,6 +437,7 @@ pub(crate) struct KinewrightApp {
     pub(crate) sound_cue_dialog: Option<crate::sound_cue_ui::SoundCueDialog>,
     pub(crate) graphic_copy_dialog: Option<crate::graphic_copy_ui::GraphicCopyDialog>,
     pub(crate) template_fields_dialog: Option<crate::template_fields_ui::TemplateFieldsDialog>,
+    pub(crate) graphic_picker: crate::built_in_graphics_ui::GraphicPicker,
     /// MO2 R26: the open solo-strip dialog, if any.
     pub(crate) solo_dialog: Option<crate::solo_ui::SoloDialog>,
     /// IN1 §5.2: playback observations waiting for the next `route_incidents`
@@ -763,6 +764,7 @@ impl KinewrightApp {
             sound_cue_dialog: None,
             graphic_copy_dialog: None,
             template_fields_dialog: None,
+            graphic_picker: crate::built_in_graphics_ui::GraphicPicker::default(),
             solo_dialog: None,
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),
@@ -7527,6 +7529,7 @@ pub(crate) mod in1_tests {
             sound_cue_dialog: None,
             graphic_copy_dialog: None,
             template_fields_dialog: None,
+            graphic_picker: crate::built_in_graphics_ui::GraphicPicker::default(),
             solo_dialog: None,
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),
@@ -12913,6 +12916,7 @@ mod in2b_tests {
             sound_cue_dialog: None,
             graphic_copy_dialog: None,
             template_fields_dialog: None,
+            graphic_picker: crate::built_in_graphics_ui::GraphicPicker::default(),
             solo_dialog: None,
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),

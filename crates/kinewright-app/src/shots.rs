@@ -1039,17 +1039,16 @@ impl KinewrightApp {
 
     /// The media bin's list of shots.
     pub(crate) fn shot_list(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Composite shots").font(theme::semibold(type_size::BODY)));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let new = ui
-                    .small_button("New shot")
-                    .on_hover_text("Make an empty composite shot");
-                crate::mixer_ui::record_strip_rect("shot_new", new.rect);
-                if new.clicked() {
-                    self.new_empty_shot();
-                }
-            });
+        ui.label(egui::RichText::new("Composite shots").font(theme::semibold(type_size::BODY)));
+        ui.horizontal_wrapped(|ui| {
+            self.add_graphic_button(ui);
+            let new = ui
+                .small_button("New shot")
+                .on_hover_text("Make an empty composite shot");
+            crate::mixer_ui::record_strip_rect("shot_new", new.rect);
+            if new.clicked() {
+                self.new_empty_shot();
+            }
         });
         let document = Arc::clone(&self.focused().document);
         // Every copy of a template is a shot, so the list scrolls and leaves
