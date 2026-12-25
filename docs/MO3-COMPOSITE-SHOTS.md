@@ -172,7 +172,9 @@ there too.
 **Versions** shows the export as two coloured strips, one for the graphics and one for the
 picture, with a count of each result. Open **All checked and skipped parts** for the times,
 names and reasons. **Show** goes to that time in the editor, opens the shot and selects the
-layer. The same list stays with a sealed version. Versions sealed before this list existed open as before, without it.
+layer. The same list stays with a sealed version. Versions sealed before this list existed
+open as before, without it. An older Kinewright refuses to open a project, with or without
+composite shots, once one of its reviews has this list.
 
 A version whose whole picture is inside shots has no frame to measure sync against, so
 its sync stays unmeasured if it also has sound. To get a sealed review in that case, break
