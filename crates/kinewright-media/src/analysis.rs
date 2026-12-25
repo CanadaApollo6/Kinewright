@@ -12,7 +12,7 @@ use kinewright_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    audio::decode_audio_peaks,
+    audio::{count_known_file, decode_audio_peaks},
     decode::thumbnail,
     derived_cache::{
         CacheDirectory, CacheStats, ContentHashes, JsonCache, TempFileStyle, atomic_write,
@@ -360,6 +360,8 @@ impl VisualAssetWorker {
         let hash = self.content_hash(&asset.path)?;
         let store = WaveformStore::new(self.root.child("waveforms")?);
         if let Some(mut cached) = store.load(&hash, asset.fps, asset.duration)? {
+            // The waveform is all that was asked for.
+            let _ = count_known_file(&asset.path, &hash);
             cached.asset = asset.id;
             cached.path.clone_from(&asset.path);
             cached.request_generation = request_generation;
@@ -367,6 +369,7 @@ impl VisualAssetWorker {
         }
         let peaks = decode_audio_peaks(
             &asset.path,
+            &hash,
             asset.fps,
             asset.duration,
             WAVEFORM_SAMPLE_RATE,

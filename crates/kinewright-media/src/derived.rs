@@ -273,6 +273,7 @@ impl DerivedAnalysisService {
     }
 
     pub(crate) fn clear_cache(&self) -> Result<CacheStats, MediaError> {
+        crate::audio::packet_index::forget();
         self.root.clear()
     }
 
@@ -444,6 +445,7 @@ impl DerivedAnalysisWorker {
             .progress(&asset.path, cancellation, SilenceStatus::Analyzing);
         let windows = decode_energy_windows(
             &asset.path,
+            &hash,
             asset.fps,
             asset.duration,
             config.window_milliseconds,
@@ -540,6 +542,7 @@ impl DerivedAnalysisWorker {
         );
         let windows = decode_energy_windows(
             &asset.path,
+            &hash,
             asset.fps,
             asset.duration,
             config.window_milliseconds,
@@ -643,6 +646,7 @@ impl EnergyWindows {
 
 fn decode_energy_windows(
     path: &Path,
+    content: &str,
     fps: Rational,
     duration: TimeCode,
     milliseconds: u32,
@@ -657,6 +661,7 @@ fn decode_energy_windows(
     let end = crate::clock::frame_to_samples(duration, ANALYSIS_SAMPLE_RATE, fps);
     let expected = usize::try_from(end).map_err(crate::decode::backend)?;
     let mut decoder = AudioDecoder::open(path, ANALYSIS_SAMPLE_RATE, 1, 0, end)?;
+    decoder.count_packets(content);
     let mut windows = EnergyWindows::new(ANALYSIS_SAMPLE_RATE, milliseconds);
     windows
         .rms
@@ -666,6 +671,7 @@ fn decode_energy_windows(
         check_cancelled(cancellation)?;
         windows.extend(&chunk[..chunk.len().min(expected - windows.samples)]);
     }
+    decoder.finish_packets(|| check_cancelled(cancellation))?;
     check_cancelled(cancellation)?;
     Ok(windows.finish(expected))
 }
@@ -1557,6 +1563,7 @@ mod tests {
             write_pcm16_mono(&path, sample_rate, &tone_silence_tone(sample_rate));
             let decoded = decode_energy_windows(
                 &path,
+                "tone-gap",
                 fps,
                 TimeCode(90),
                 DEFAULT_SILENCE_WINDOW_MILLISECONDS,

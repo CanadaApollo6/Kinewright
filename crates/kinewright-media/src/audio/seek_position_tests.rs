@@ -148,3 +148,72 @@ fn a_replaced_file_is_counted_again() {
     std::fs::copy(second.path(), first.path()).unwrap();
     assert_same_from_anywhere(first.path(), 0.0);
 }
+
+/// The file with its packets copied into another container, some restamped.
+fn copied(file: &Path, input: &[&str], output: &[&str], extension: &str) -> GeneratedMedia {
+    let mut all = input.to_vec();
+    all.extend(["-i", file.to_str().unwrap(), "-c", "copy"]);
+    all.extend(output);
+    GeneratedMedia::ffmpeg("seek-copy", &all, extension)
+}
+
+/// An edit list that starts more than a second into the coded sound says so as
+/// codec delay, which a decoder would drop again after every seek.
+#[test]
+fn a_long_trim_at_the_start_reads_the_same_from_anywhere() {
+    let sound = "aevalsrc=exprs=0.3*sin(2*PI*(150*t+220*t*t)):s=48000:d=8";
+    let trimmed = GeneratedMedia::ffmpeg(
+        "seek-trim",
+        &[
+            "-itsoffset",
+            "-2.0",
+            "-f",
+            "lavfi",
+            "-i",
+            sound,
+            "-c:a",
+            "aac",
+            "-aac_pns",
+            "0",
+        ],
+        "mp4",
+    );
+    assert_same_from_anywhere(trimmed.path(), 0.0);
+}
+
+/// Copying a Matroska recording into an MP4 keeps its rounded stamps.
+#[test]
+fn an_mp4_copied_from_matroska_reads_the_same_from_anywhere() {
+    for rate in [44_100, 48_000] {
+        let recorded = encoded(rate, &["-c:a", "aac", "-aac_pns", "0"], "mkv");
+        let mp4 = copied(recorded.path(), &[], &[], "mp4");
+        assert_same_from_anywhere(mp4.path(), 0.0);
+    }
+    let late = stored("late-packets-opus-music.webm");
+    assert_same_from_anywhere(copied(&late, &[], &[], "mp4").path(), 0.0);
+}
+
+/// Joining recordings leaves the padding of each one's last packet in the
+/// middle, where the decoder drops it.
+#[test]
+fn joined_recordings_read_the_same_from_anywhere() {
+    let part = stored("late-packets-opus-music.webm");
+    let line = format!("file '{}'\n", part.display());
+    let list = GeneratedMedia::from_bytes("seek-join", "txt", line.repeat(2).as_bytes());
+    let joined = copied(list.path(), &["-f", "concat", "-safe", "0"], &[], "webm");
+    assert_same_from_anywhere(joined.path(), 0.0);
+}
+
+/// Between these two rates the resampler repeats only once a second, so the
+/// silence that lines it up is long and goes through in parts.
+#[test]
+fn a_rate_with_no_common_factor_reads_the_same_from_anywhere() {
+    crate::initialize_ffmpeg().unwrap();
+    let odd = encoded(95_999, &["-c:a", "pcm_s16le"], "wav");
+    let whole = read(odd.path(), 48_000, 0..u64::MAX);
+    for start in [100_001, 143_990, 200_003] {
+        let part = read(odd.path(), 48_000, start..start + 4_800);
+        let start = usize::try_from(start).unwrap();
+        assert!(part == whole[start..start + 4_800], "from {start}");
+    }
+}

@@ -1458,6 +1458,7 @@ fn open_segment(
                     cancel: Some(&cancel),
                     has_effects: !audio_mix.buses.is_empty()
                         || !audio_mix.master.effects.is_empty(),
+                    live: false,
                     depth: 0,
                 },
             )?;

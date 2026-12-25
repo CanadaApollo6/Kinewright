@@ -571,6 +571,7 @@ fn mo3_cancelling_reaches_the_sound_inside_a_shot() {
             inputs: None,
             cancel: Some(&cancel),
             has_effects: false,
+            live: false,
             depth: 0,
         },
     )

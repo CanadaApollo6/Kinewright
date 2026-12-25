@@ -441,6 +441,20 @@ fn sample_source(file: &mut fs::File, length: u64) -> std::io::Result<[u8; 32]> 
     Ok(hasher.finalize())
 }
 
+/// A name for the file at `path` as it is now, for data derived from it before
+/// its content hash is known. It changes with everything [`SourceStamp`]
+/// compares except the device number, which a restart can change.
+pub(crate) fn stamped_name(path: &Path) -> Option<String> {
+    let (mut file, _) = crate::sha256::open_regular_file(path).ok()?;
+    let stamp = FileStamp::read(&file)
+        .ok()
+        .filter(FileStamp::supports_digest_reuse)?;
+    let sample = sample_source(&mut file, stamp.length).ok()?;
+    let mut name = sample.to_vec();
+    name.extend(stamp.without_device());
+    Some(crate::sha256::sha256_bytes(&name))
+}
+
 /// Worker-local digests bound to the opened file's metadata and sampled bytes.
 #[derive(Default)]
 pub(crate) struct ContentHashes {

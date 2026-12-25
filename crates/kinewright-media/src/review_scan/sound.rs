@@ -473,13 +473,13 @@ fn decode_part(
         output_start
     };
     let shaping = ClipAudioShaping::new(clip, plan.clip_duration(clip), rate, plan.project_fps);
-    let mut decoder = AudioDecoder::open_with_source(
+    let mut decoder = AudioDecoder::open_cancellable(
         &asset.path,
         rate,
         output.channels,
-        source_start,
-        source_end,
-        Some(&certified),
+        source_start..source_end,
+        &certified,
+        cancellation,
     )?;
     let channels = usize::from(output.channels);
     let mut hops = HopMeter::new(rate, channels, max_hop);

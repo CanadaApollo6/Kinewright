@@ -143,6 +143,17 @@ impl DecodeInput {
         }
         Ok(())
     }
+    /// Whether a read since the file was opened was refused for a moment.
+    pub(crate) fn interrupted(&self) -> bool {
+        matches!(self, Self::Certified(input) if input.avio.cursor().interrupted)
+    }
+    /// Whether any read since the file was opened failed. What the demuxer
+    /// made of that is not in the file.
+    pub(crate) fn read_failed(&self) -> bool {
+        let refused =
+            matches!(self, Self::Certified(input) if input.avio.cursor().failure.is_some());
+        refused || self.interrupted() || kinewright_media_input::packet_samples::io_failed(self)
+    }
     pub(crate) fn video(
         &mut self,
         frame: &ffmpeg::frame::Video,
@@ -321,6 +332,10 @@ impl CertifiedSource {
             return Err(kinewright_core::MediaError::OwnedMediaOperationUnavailable);
         }
         Ok(index)
+    }
+    /// Count memory that a decoder of this source holds beside its buffers.
+    pub(crate) fn charge(&self, bytes: u64) -> Result<LifetimeGuard, kinewright_core::MediaError> {
+        (self.0.reserve)(bytes).map_err(|error| media_io_error(OwnedIoError::Capacity(error)))
     }
     pub fn with_read_authority(mut self, authority: ReadAuthority) -> Result<Self, OwnedIoError> {
         authority.check().map_err(authority_error)?;
@@ -564,6 +579,7 @@ impl CertifiedSource {
             next_slot: 0,
             position: 0,
             failure: None,
+            interrupted: false,
             cancel,
             _charge: charge,
             #[cfg(any(test, feature = "test-util"))]
@@ -894,6 +910,9 @@ pub struct VerifiedCursor {
     next_slot: usize,
     position: u64,
     failure: Option<OwnedIoError>,
+    /// Whether a read was ever refused for a moment. `FFmpeg` may have taken
+    /// that for the end of the file.
+    interrupted: bool,
     cancel: Option<Arc<AtomicBool>>,
     _charge: LifetimeGuard,
     #[cfg(any(test, feature = "test-util"))]
@@ -921,6 +940,7 @@ impl VerifiedCursor {
             && let Err(error) = authority.check()
         {
             if ReadAuthority::is_temporarily_unavailable(&error) {
+                self.interrupted = true;
                 return Err(OwnedIoError::TemporarilyUnavailable);
             }
             return self.fail(OwnedIoError::Unavailable(error.to_string()));

@@ -849,10 +849,29 @@ edit heard on its own then matches the same edit heard in context.
 Kinewright numbers samples by counting them, not by trusting the time
 stamped on each packet. Most containers stamp sound finely enough to find
 the first number after a seek. Matroska and WebM round to a millisecond, and
-some recordings stamp packets up to 30 ms late for seconds at a time. For
-those files Kinewright counts the packets once, when a read first starts
-more than a second in. It reads the whole file to do that and keeps the
-count until the app closes.
+some recordings stamp packets up to 30 ms late for seconds at a time. An MP4
+or MOV copied from such a recording keeps those stamps. For these files
+Kinewright counts the packets once, which means reading the file to its end.
+
+The waveform and silence analysis that follow an import read the whole file
+anyway, so they keep the count. It is stored with the other derived analysis,
+where later sessions and other Kinewright processes find it. Clearing the
+analysis cache removes it, and a changed file is counted again.
+
+If a read starts more than a second into a file with no count yet, one reader
+counts and the rest wait for it:
+
+- An export, a review or an agent's check waits for the count, so it is always
+  exact. Cancelling it stops the wait. A count that was cancelled or could not
+  read the whole file is never kept.
+- Preview playback waits at most 100 ms. After that it plays from the file's
+  timestamps while the count goes on in the background. That sound can sit a
+  few tens of milliseconds away from its exact place. The next time playback
+  starts, or reaches the next clip, it uses the count.
+
+Measured on a 4.4 GB Matroska recording that was not in the disk cache,
+playback from the middle started in about 20 ms with a stored count and about
+120 ms without one. Counting that file took about one second.
 
 Every read also starts one second early, so the decoder has settled by the
 first sample you hear.
@@ -864,10 +883,14 @@ first sample you hear.
 | AAC | The same samples, unless the encoder replaced noise with a noise marker. The decoder then makes up new noise in those bands on each read. |
 | MP3 | Within one 16-bit step, or three after a change of sample rate. The decoder carries its rounding from sample to sample. |
 
-If timestamps move more than 100 ms away from the count, the recording has a
-hole or its clock drifted. Sound after that point is placed by its timestamp,
-so it stays with the picture. A read that runs across a hole still closes it
-up.
+A recording's sound clock can run a little faster or slower than its
+timestamps. Once they are 100 ms apart, the count follows the timestamps by at
+most one sample in a thousand, so nothing jumps. From there on, two reads that
+start at different places can differ by the drift between those places. At a
+typical drift of 50 parts per million that is 0.05 ms for each second. If the
+two are more than 200 ms apart, the recording has a hole. Sound after it is
+placed by its timestamp, so it stays with the picture. A read that runs across
+a hole still closes it up.
 
 ## Compare two cuts in the desktop editor
 
