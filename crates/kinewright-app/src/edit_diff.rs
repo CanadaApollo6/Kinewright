@@ -219,6 +219,7 @@ fn classify_clip_delta(
     if old.asset != new.asset
         || old.source_range != new.source_range
         || old.speed_percent != new.speed_percent
+        || old.time_remap != new.time_remap
     {
         kinds = kinds.union(ChangeKinds::TRIMMED);
     }
@@ -656,6 +657,7 @@ fn clip_content_equal(left: &Clip, right: &Clip) -> bool {
         && left.effects == right.effects
         && left.transition_in == right.transition_in
         && left.speed_percent == right.speed_percent
+        && left.time_remap == right.time_remap
         && left.picture_only == right.picture_only
         && left.audio_gain_tenth_db == right.audio_gain_tenth_db
         && left.audio_fade_in_frames == right.audio_fade_in_frames
@@ -839,6 +841,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                time_remap: None,
             })
             .collect();
         Document {

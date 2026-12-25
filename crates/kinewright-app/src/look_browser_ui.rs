@@ -423,6 +423,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            time_remap: None,
         }
     }
 
@@ -675,6 +676,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            time_remap: None,
         };
         let mut document = Document {
             media_pool: vec![kinewright_core::MediaAsset {

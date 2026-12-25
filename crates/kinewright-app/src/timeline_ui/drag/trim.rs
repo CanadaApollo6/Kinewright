@@ -3,12 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use eframe::egui;
 use kinewright_core::{
     Clip, ClipContent, ClipId, Document, Operation, Rational, TimeCode, TimelineRevision, Track,
-    TrackId, clip_effective_fps, map_frames, map_source_range_to_project,
+    TrackId, map_frames, map_source_range_to_project,
 };
 
 use super::super::{
-    ClipBounds, TrimEdge, collect_clip_bounds, format_timecode, is_internal_marker, lane_caption,
-    linked_members, nearest_snap, project_delta_to_source, snap_move,
+    ClipBounds, TrimEdge, collect_clip_bounds, constant_rate, format_timecode, is_internal_marker,
+    lane_caption, linked_members, nearest_snap, project_delta_to_source, snap_move, speed_ramps,
 };
 use super::{DragTarget, DragView, Ghost, Plan, Readout};
 
@@ -127,7 +127,7 @@ pub(in crate::timeline_ui) fn grip(
 ) -> Option<DragTarget> {
     let id = match target {
         DragTarget::Clip(id) | DragTarget::ClipStart(id) | DragTarget::ClipEnd(id) => id,
-        DragTarget::Marker(_) | DragTarget::Trim(_) => return Some(target),
+        DragTarget::Marker(_) | DragTarget::Trim(_) | DragTarget::Speed(_) => return Some(target),
     };
     let (track, held) = document.tracks.iter().find_map(|track| {
         let clip = track.clips.iter().find(|clip| clip.id == id)?;
@@ -278,9 +278,14 @@ fn covers_three_quarters_of_shorter(a: ClipBounds, b: ClipBounds) -> bool {
 }
 
 fn shares_source_time(document: &Document, a: &Clip, b: &Clip) -> bool {
+    if a.time_remap.is_some() && b.time_remap.is_some() {
+        return speed_ramps::in_step(document, a, b);
+    }
     if a.asset != b.asset
         || a.content != b.content
         || a.speed_percent != b.speed_percent
+        || a.time_remap.is_some()
+        || b.time_remap.is_some()
         || a.source_range.end <= b.source_range.start
         || b.source_range.end <= a.source_range.start
     {
@@ -696,7 +701,8 @@ fn source_clock(document: &Document, clip: &Clip) -> Option<SourceClock> {
         _ => return None,
     };
     Some(SourceClock {
-        playback: clip_effective_fps(native, clip).ok()?,
+        // A clip that changes speed slips by its source's own frames.
+        playback: constant_rate(native, clip).unwrap_or(native),
         native,
         media_end: end,
     })
@@ -715,15 +721,14 @@ fn insufficient_media(
     };
     let clip = document.clip(id)?;
     let clock = source_clock(document, clip)?;
-    let (unused, side) = match edge {
-        TrimEdge::Right => (
-            clip.source_range.end..TimeCode(clock.media_end?),
-            "after its out point",
-        ),
-        TrimEdge::Left => (
-            TimeCode::ZERO..clip.source_range.start,
-            "before its in point",
-        ),
+    let wanted = delta.saturating_abs();
+    if clip.time_remap.is_some() {
+        let room = speed_ramps::spare(document, clip, edge, wanted);
+        return (room < wanted).then(|| missing_media(id, edge, room));
+    }
+    let unused = match edge {
+        TrimEdge::Right => clip.source_range.end..TimeCode(clock.media_end?),
+        TrimEdge::Left => TimeCode::ZERO..clip.source_range.start,
     };
     let room = if unused.end > unused.start {
         map_source_range_to_project(unused, clock.playback, document.fps)
@@ -732,13 +737,19 @@ fn insufficient_media(
     } else {
         0
     };
-    (room < delta.saturating_abs()).then(|| {
-        if room == 0 {
-            format!("Clip {id} has no media {side}.")
-        } else {
-            format!("Clip {id} has only {room} frames of media {side}.")
-        }
-    })
+    (room < wanted).then(|| missing_media(id, edge, room))
+}
+
+fn missing_media(id: ClipId, edge: TrimEdge, room: i64) -> String {
+    let side = match edge {
+        TrimEdge::Right => "after its out point",
+        TrimEdge::Left => "before its in point",
+    };
+    if room == 0 {
+        format!("Clip {id} has no media {side}.")
+    } else {
+        format!("Clip {id} has only {room} frames of media {side}.")
+    }
 }
 
 fn slip_changes_duration(

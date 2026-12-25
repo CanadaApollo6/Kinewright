@@ -1981,6 +1981,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            time_remap: None,
         }];
         document.duration = TimeCode(timeline_start.0 + 30);
         document.validate().expect("the fixture is a legal project");
@@ -2700,6 +2701,7 @@ pub(crate) mod mo2_tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    time_remap: None,
                 }],
             }],
             fps: Rational::new(30, 1).expect("valid fps"),

@@ -1748,6 +1748,7 @@ mod tests {
                         audio_gain_curve: None,
                         blend_mode: kinewright_core::BlendMode::Normal,
                         track_matte: None,
+                        time_remap: None,
                     }],
                 },
                 Track {
@@ -5524,6 +5525,7 @@ mod tests {
                         audio_gain_curve: None,
                         blend_mode: kinewright_core::BlendMode::Normal,
                         track_matte: None,
+                        time_remap: None,
                     })
                     .collect(),
             })

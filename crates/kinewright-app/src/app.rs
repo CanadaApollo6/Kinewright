@@ -5307,7 +5307,9 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
             ..
         } => format!("Added freeze frame {source_frame} from asset {asset}"),
         Operation::SplitClip { clip, at } => format!("Split clip {clip} at frame {at}"),
-        Operation::TrimClip { clip, .. } => format!("Trimmed clip {clip}"),
+        Operation::TrimClip { clip, .. } | Operation::TrimRemappedClip { clip, .. } => {
+            format!("Trimmed clip {clip}")
+        }
         Operation::OverwriteMove { moves } => match moves.as_slice() {
             [one] => format!("Moved clip {} to frame {}", one.clip, one.to),
             _ => format!("Moved {} clips", moves.len()),
@@ -5471,6 +5473,7 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
             clip,
             speed_percent,
         } => format!("Set clip {clip} speed to {speed_percent}%"),
+        Operation::SetClipTimeRemap { clip, .. } => format!("Changed clip {clip} speed"),
         Operation::SetClipBlendMode { clip, blend_mode } => {
             format!("Set clip {clip} blend to {blend_mode:?}")
         }
@@ -6913,6 +6916,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    time_remap: None,
                 }],
             }],
             fps: Rational::new(30, 1).unwrap(),

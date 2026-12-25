@@ -4,12 +4,12 @@ use std::collections::HashSet;
 use eframe::egui;
 use kinewright_core::{
     AngleChange, ClipContent, FrameRounding, IncidentSubject, LabelIncident, ThreePointMode,
-    TimeCode, clip_effective_fps, map_frames_with_rounding,
+    TimeCode, map_frames_with_rounding,
 };
 
 use crate::app::{KinewrightApp, MaterialTab};
 use crate::edit_loop::point::adjacent_edit;
-use crate::timeline_ui::TimelineTool;
+use crate::timeline_ui::{TimelineTool, constant_rate};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum KeyAction {
@@ -649,6 +649,10 @@ impl KinewrightApp {
             );
             return;
         };
+        if clip.time_remap.is_some() {
+            self.trim_ramp_to_playhead(&clip, set_in);
+            return;
+        }
         // The rate the clip plays its source at, speed change included. Titles
         // and other generated clips count in project frames.
         let source_fps = match &clip.content {
@@ -661,13 +665,13 @@ impl KinewrightApp {
                     );
                     return;
                 };
-                clip_effective_fps(asset.fps, &clip).ok()
+                constant_rate(asset.fps, &clip).ok()
             }
             ClipContent::Composite(shot) => self
                 .focused()
                 .view()
                 .composite_fps(*shot)
-                .and_then(|fps| clip_effective_fps(fps, &clip).ok()),
+                .and_then(|fps| constant_rate(fps, &clip).ok()),
             _ => Some(self.focused().view().fps),
         };
         let (Some(source_fps), Ok(project_duration)) =

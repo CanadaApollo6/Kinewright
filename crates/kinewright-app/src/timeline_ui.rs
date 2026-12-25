@@ -1,10 +1,11 @@
 mod drag;
+pub(crate) mod speed_ramps;
 
 use std::{collections::BTreeSet, sync::Arc};
 
 use eframe::egui;
 use kinewright_core::{
-    Analysis, AutomationCurve, Clip, ClipContent, ClipId, ClipMove, Document,
+    Analysis, AutomationCurve, Clip, ClipContent, ClipId, ClipMove, ClipTimeMap, Document,
     ENVELOPE_DISPLAY_MIN_TENTH_DB, EffectId, FrameRounding, IncidentCode, IncidentSubject,
     Keyframe, KeyframeInterpolation, LabelIncident, MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId,
     MediaAsset, MediaKind, Operation, ParamValue, Rational, SceneStatus, SilenceStatus,
@@ -1437,6 +1438,7 @@ impl KinewrightApp {
         let mut scroll_target = self.focused().timeline_scroll_target;
         let project_duration = self.focused().view().duration;
         let mut show_envelopes = self.focused().show_envelopes;
+        let mut show_speed = self.focused().show_speed;
         let fit_zoom = fit_zoom(ui.available_width(), project_duration);
         let minimum_zoom = fit_zoom.min(MINIMUM_ZOOM);
         ui.allocate_ui_with_layout(
@@ -1500,6 +1502,11 @@ impl KinewrightApp {
                     );
                 if envelopes.clicked() {
                     show_envelopes = !show_envelopes;
+                }
+                let speed = ui.add(egui::Button::new("Speed").selected(show_speed));
+                crate::mixer_ui::record_strip_rect("timeline_speed", speed.rect);
+                if speed.clicked() {
+                    show_speed = !show_speed;
                 }
                 let room_tone_block = self.room_tone_block();
                 let room_tone = ui
@@ -1585,6 +1592,7 @@ impl KinewrightApp {
         self.projects[project_index].timeline_scroll_target = scroll_target;
         self.projects[project_index].pixels_per_frame = pixels_per_frame;
         self.projects[project_index].show_envelopes = show_envelopes;
+        self.projects[project_index].show_speed = show_speed;
 
         let document = Arc::clone(self.focused().view());
         let mut selection = self.focused().selection();
@@ -1633,6 +1641,7 @@ impl KinewrightApp {
         let revision = self.focused().revision;
         let mut finished_drag = None;
         let mut pending_operations = None;
+        let mut refused_speed = None;
         let mut envelope_edits = InspectorEdits::default();
         let mut envelope_drag = ui
             .data_mut(|data| data.get_temp::<EnvelopeDrag>(egui::Id::new(ENVELOPE_DRAG_MEMORY_ID)));
@@ -1689,6 +1698,7 @@ impl KinewrightApp {
                         ui.input(|input| input.pointer.interact_pos())
                             .map(|pointer| drag::DragView {
                                 pointer_frame: frame_at(pointer.x),
+                                pointer_y: pointer.y,
                                 track: lanes
                                     .iter()
                                     .enumerate()
@@ -2339,7 +2349,7 @@ impl KinewrightApp {
                                     analysis.as_ref(),
                                     asset,
                                     band_kind(clip, asset),
-                                    clip.source_range.clone(),
+                                    speed_ramps::Shown::of(clip),
                                     draw_rect,
                                     body.hovered() || left.hovered() || right.hovered(),
                                     selected,
@@ -2422,6 +2432,11 @@ impl KinewrightApp {
                             {
                                 paint_speed_badge(&painter, draw_rect, clip.speed_percent);
                             }
+                            if let Some(span) =
+                                speed_ramps::speed_span(&document, clip).filter(|_| !show_speed)
+                            {
+                                paint_clip_badge(&painter, draw_rect, span);
+                            }
                             crate::track_matte_ui::paint_clip_badge(
                                 &painter, &document, clip, draw_rect,
                             );
@@ -2496,6 +2511,25 @@ impl KinewrightApp {
                             }
                             if let Some(wash) = disabled_clip_wash(clip.enabled) {
                                 painter.rect_filled(draw_rect, radius::SM, wash);
+                            }
+                            if show_speed {
+                                let lane = speed_ramps::Lane {
+                                    document: &document,
+                                    revision,
+                                    rect: draw_rect,
+                                    pixels_per_frame,
+                                    busy: drag.held.is_some(),
+                                };
+                                let edit = speed_ramps::show(
+                                    ui, &painter, &lane, clip, selected, frame_at,
+                                );
+                                match edit {
+                                    Some(Ok(operations)) => {
+                                        pending_operations = Some(operations);
+                                    }
+                                    Some(Err(error)) => refused_speed = Some((clip.id, error)),
+                                    None => {}
+                                }
                             }
                         }
                     }
@@ -2731,6 +2765,13 @@ impl KinewrightApp {
                 None => data.remove::<OpacityDrag>(id),
             }
         });
+        if let Some((clip, error)) = refused_speed {
+            self.note_label(
+                LabelIncident::Operations,
+                IncidentSubject::Clip(clip),
+                error,
+            );
+        }
         if let Some(operations) = pending_operations {
             self.send_operations(operations);
         }
@@ -3381,7 +3422,7 @@ fn paint_clip(
     media: &dyn Analysis,
     asset: &MediaAsset,
     band_kind: MediaKind,
-    source_range: std::ops::Range<TimeCode>,
+    shown: speed_ramps::Shown<'_>,
     rect: egui::Rect,
     hovered: bool,
     selected: bool,
@@ -3401,7 +3442,7 @@ fn paint_clip(
             visual_cache,
             media,
             asset,
-            source_range.clone(),
+            shown,
             rect,
         );
     }
@@ -3417,7 +3458,7 @@ fn paint_clip(
                 clip_bounds,
                 waveform.as_ref(),
                 asset,
-                source_range.clone(),
+                shown,
                 waveform_rect,
                 selected,
             );
@@ -3454,7 +3495,7 @@ fn paint_clip(
     if dragging {
         painter.rect_filled(rect, radius::SM, color::SURFACE_ACTIVE);
     }
-    paint_derived_markers(painter, clip_bounds, media, asset, source_range, rect);
+    paint_derived_markers(painter, clip_bounds, media, asset, shown, rect);
     paint_clip_chrome(painter, rect, hovered, selected, dragging);
     if hovered || selected || dragging {
         let handle_width = edge_handle_width(rect.width());
@@ -3926,13 +3967,18 @@ fn paint_derived_markers(
     clip_bounds: egui::Rect,
     media: &dyn Analysis,
     asset: &MediaAsset,
-    source_range: std::ops::Range<TimeCode>,
+    shown: speed_ramps::Shown<'_>,
     rect: egui::Rect,
 ) {
     let visible = rect.intersect(clip_bounds);
     if !visible.is_positive() {
         return;
     }
+    if shown.is_ramped() {
+        speed_ramps::paint_derived_markers(painter, visible, media, asset, shown, rect);
+        return;
+    }
+    let source_range = shown.source_range;
     let source_span = source_range
         .end
         .0
@@ -3997,7 +4043,7 @@ fn paint_filmstrip(
     visual_cache: &mut VisualCache,
     media: &dyn Analysis,
     asset: &MediaAsset,
-    source_range: std::ops::Range<TimeCode>,
+    shown: speed_ramps::Shown<'_>,
     rect: egui::Rect,
 ) {
     let visible = rect.intersect(clip_bounds);
@@ -4009,7 +4055,6 @@ fn paint_filmstrip(
         .min(tile_count.saturating_sub(1));
     let last =
         (((visible.right() - rect.left()) / FILMSTRIP_TILE_WIDTH).ceil() as usize).min(tile_count);
-    let source_span = source_range.end.0.saturating_sub(source_range.start.0);
     for tile in first..last.max(first + 1) {
         let left = rect.left() + tile as f32 * FILMSTRIP_TILE_WIDTH;
         let tile_rect = egui::Rect::from_min_max(
@@ -4020,13 +4065,7 @@ fn paint_filmstrip(
             ),
         );
         let ratio = (tile as f64 + 0.5) / tile_count as f64;
-        let source_at = TimeCode(
-            source_range
-                .start
-                .0
-                .saturating_add((source_span as f64 * ratio).round() as i64)
-                .min(source_range.end.0.saturating_sub(1)),
-        );
+        let source_at = shown.frame(ratio);
         if let Some(texture) = visual_cache.thumbnail(media, asset, source_at, THUMBNAIL_WIDTH) {
             painter.image(
                 texture.id(),
@@ -4049,7 +4088,7 @@ fn paint_waveform(
     clip_bounds: egui::Rect,
     waveform: &WaveformData,
     asset: &MediaAsset,
-    source_range: std::ops::Range<TimeCode>,
+    shown: speed_ramps::Shown<'_>,
     rect: egui::Rect,
     selected: bool,
 ) {
@@ -4063,16 +4102,11 @@ fn paint_waveform(
     let columns = visible.width().ceil().max(1.0) as usize;
     let center = rect.center().y;
     let amplitude = rect.height() / 2.0;
-    let source_span = source_range
-        .end
-        .0
-        .saturating_sub(source_range.start.0)
-        .max(1);
     let peak_count = waveform.peaks.len();
     for column in 0..columns {
         let x = visible.left() + column as f32;
         let clip_ratio = ((x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-        let source_frame = source_range.start.0 as f64 + source_span as f64 * f64::from(clip_ratio);
+        let source_frame = shown.place(f64::from(clip_ratio));
         let peak_index =
             ((source_frame / asset.duration.0 as f64) * peak_count as f64).floor() as usize;
         let peak = waveform.peaks[peak_index.min(peak_count.saturating_sub(1))];
@@ -4308,7 +4342,15 @@ fn shot_rate(
     let fps = document
         .composite_fps(shot)
         .ok_or_else(|| "This shot no longer exists".to_owned())?;
-    kinewright_core::clip_effective_fps(fps, clip).map_err(|error| error.to_string())
+    constant_rate(fps, clip)
+}
+
+/// The rate a clip that keeps one speed plays its source at.
+pub(crate) fn constant_rate(source_fps: Rational, clip: &Clip) -> Result<Rational, String> {
+    match kinewright_core::clip_time_map(source_fps, clip).map_err(|error| error.to_string())? {
+        ClipTimeMap::Constant(rate) => Ok(rate),
+        ClipTimeMap::Remap(_) => Err(format!("Clip {} changes speed", clip.id)),
+    }
 }
 
 fn linked_trim_operations(
@@ -4325,8 +4367,7 @@ fn linked_trim_operations(
             let asset = document
                 .asset(primary_clip.asset)
                 .ok_or_else(|| format!("Asset {} no longer exists", primary_clip.asset))?;
-            kinewright_core::clip_effective_fps(asset.fps, primary_clip)
-                .map_err(|error| error.to_string())?
+            constant_rate(asset.fps, primary_clip)?
         }
         ClipContent::Composite(shot) => shot_rate(document, primary_clip, *shot)?,
         _ => document.fps,
@@ -4337,24 +4378,37 @@ fn linked_trim_operations(
     };
     let project_delta =
         source_boundary_project_delta(old_boundary, new_boundary, primary_fps, document.fps)?;
+    linked_trims_by(document, primary, Some(&new_source), project_delta, edge)
+}
+
+/// Move one edge of a clip and of the clips linked to it by the same number of
+/// timeline frames. `new_source` is the clip's own new range, when it is known.
+fn linked_trims_by(
+    document: &Document,
+    primary: ClipId,
+    new_source: Option<&std::ops::Range<TimeCode>>,
+    project_delta: i64,
+    edge: TrimEdge,
+) -> Result<Vec<Operation>, String> {
     let mut operations = Vec::new();
     for (_, clip) in linked_members(document, primary) {
+        if clip.time_remap.is_some() {
+            operations.extend(speed_ramps::trim(document, &clip, project_delta, edge));
+            continue;
+        }
         let (source_fps, maximum_end) = match &clip.content {
             ClipContent::Media => {
                 let asset = document
                     .asset(clip.asset)
                     .ok_or_else(|| format!("Asset {} no longer exists", clip.asset))?;
-                (
-                    kinewright_core::clip_effective_fps(asset.fps, &clip)
-                        .map_err(|error| error.to_string())?,
-                    asset.duration.0,
-                )
+                (constant_rate(asset.fps, &clip)?, asset.duration.0)
             }
             // A shot can be shown past its end, where it is empty.
             ClipContent::Composite(shot) => (shot_rate(document, &clip, *shot)?, i64::MAX),
             _ => (document.fps, i64::MAX),
         };
-        let linked_source = if clip.id == primary {
+        let own = new_source.filter(|_| clip.id == primary);
+        let linked_source = if let Some(new_source) = own {
             new_source.clone()
         } else {
             let source_delta = project_delta_to_source(project_delta, document.fps, source_fps);
@@ -4477,13 +4531,18 @@ pub(crate) fn linked_delete_operations(
 // Speed percentages are small integers; the f64 division is display-only.
 #[allow(clippy::cast_precision_loss)]
 fn paint_speed_badge(painter: &egui::Painter, rect: egui::Rect, speed_percent: u32) {
+    let text = format!("{:.2}x", f64::from(speed_percent) / 100.0);
+    paint_clip_badge(painter, rect, text);
+}
+
+fn paint_clip_badge(painter: &egui::Painter, rect: egui::Rect, text: String) {
     if rect.width() < 64.0 {
         return;
     }
     painter.text(
         egui::pos2(rect.right() - space::ONE, rect.top() + 21.0),
         egui::Align2::RIGHT_TOP,
-        format!("{:.2}x", f64::from(speed_percent) / 100.0),
+        text,
         egui::FontId::new(type_size::MICRO, egui::FontFamily::Monospace),
         color::TEXT_PRIMARY,
     );
@@ -5440,6 +5499,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            time_remap: None,
         };
         Document {
             investigator: None,
@@ -5773,6 +5833,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    time_remap: None,
                 },
                 Clip {
                     enabled: true,
@@ -5793,6 +5854,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    time_remap: None,
                 },
             ],
         });
@@ -7625,6 +7687,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            time_remap: None,
         };
         let second =
             map_project_duration_to_source(TimeCode::ZERO, TimeCode(30), asset_fps, project_fps)
@@ -7957,6 +8020,7 @@ mod tests {
                         audio_gain_curve: None,
                         blend_mode: kinewright_core::BlendMode::Normal,
                         track_matte: None,
+                        time_remap: None,
                     }],
                 },
             ],
@@ -8501,6 +8565,7 @@ pub(crate) mod mo2_tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            time_remap: None,
         }
     }
 
