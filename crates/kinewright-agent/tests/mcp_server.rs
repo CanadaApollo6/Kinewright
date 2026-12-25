@@ -13001,6 +13001,163 @@ async fn graphic_copy_prepares_independent_words_and_color_on_the_inspected_revi
     server.shutdown();
 }
 
+/// Shot 1 at revision 1, made of a solid as clip 1, a short name on the left as
+/// clip 2 and scores on the right of the same row from clip 3 up. The name is
+/// the only editable field and its label needs escaping.
+async fn name_beside_scores(
+    scores: u64,
+) -> (
+    Core,
+    McpServer,
+    RunningService<RoleClient, ()>,
+    serde_json::Value,
+) {
+    use kinewright_core::{ClipContent, Title, TitleAlignment};
+
+    let title = |text: &str, alignment| {
+        ClipContent::Title(Title {
+            text: text.into(),
+            alignment,
+            fade_in_frames: TimeCode(3),
+            fade_out_frames: TimeCode(4),
+            ..Title::default()
+        })
+    };
+    let mut clips = vec![
+        mo2_solo_solid(1, [200, 20, 20], 12),
+        mo2_solo_clip(2, title("Al", TitleAlignment::Left), 12),
+    ];
+    clips.extend(
+        (3..3 + scores)
+            .map(|id| mo2_solo_clip(id, title("Score 88 to 84", TitleAlignment::Right), 12)),
+    );
+    let ids: Vec<_> = clips.iter().map(|clip| clip.id).collect();
+    let document = mo2_solo_stack(
+        Document {
+            duration: TimeCode(12),
+            ..Document::default()
+        },
+        clips,
+    );
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let core = Core::for_test(document).unwrap();
+    let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+    mo3_commit(
+        &client,
+        0,
+        json!([
+            {"op":"make_composite","composite":1,"name":"Guest","clips":ids},
+            {"op":"set_template_fields","composite":1,
+                "fields":{"selected":[{"clip":2,"name":"Guest \"A\"\u{202e}"}]}}
+        ]),
+    )
+    .await;
+    let args = json!({
+        "expected_revision":1,"composite":1,"name":"Guest two","at":25,"duration":20,
+        "fields":[{"clip":2,"text":LONG_NAME}]
+    });
+    (core, server, client, args)
+}
+
+/// Long enough to fill the row at any type size, so it always meets a score.
+const LONG_NAME: &str =
+    "Maximiliana Featherstonehaugh Adeyemi Vandenberg Castellanos of Northumberland";
+
+/// MO6: an agent hears that new words may run over a fixed title before it
+/// commits, and can still commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn graphic_copy_warns_of_overlapping_text_before_it_is_committed() {
+    use kinewright_core::{ClipContent, CompositeId};
+
+    let (core, server, client, args) = name_beside_scores(1).await;
+    let original = query_document(&core);
+
+    let mut short = args.clone();
+    short["fields"][0]["text"] = json!("Bo");
+    let clean = invoke_capability(&client, "plan_graphic_copy", short).await;
+    assert_eq!(clean.is_error, Some(false), "{clean:?}");
+    let body = clean.structured_content.unwrap();
+    assert!(body.get("text_overlaps").is_none(), "{body}");
+    assert!(body.get("text_overlaps_total").is_none(), "{body}");
+    assert!(!clean.content[0].as_text().unwrap().text.contains("overlap"));
+
+    let warned = invoke_capability(&client, "plan_graphic_copy", args).await;
+    assert_eq!(warned.is_error, Some(false), "{warned:?}");
+    assert_eq!(query_document(&core), original);
+    let body = warned.structured_content.unwrap();
+    let at = &body["source_hold"]["start"];
+    assert!(at.as_i64().unwrap() > 0, "{body}");
+    // The label reads as `get_composite_shot` prints it.
+    let label = r#"Guest \"A\"\u{202e}"#;
+    assert_eq!(
+        body["text_overlaps"],
+        json!([{"first":2,"first_label":"Guest \"A\"\u{202e}","second":3,"second_label":"Layer 3","at":at}])
+    );
+    assert!(body.get("text_overlaps_total").is_none(), "{body}");
+    let text = &warned.content[0].as_text().unwrap().text;
+    assert!(
+        text.contains(&format!(
+            "At frame {at} of the copy, the text boxes for \"{label}\" (original clip 2) and \"Layer 3\" (original clip 3) overlap more"
+        )),
+        "{text}"
+    );
+    for private in [LONG_NAME, "Score 88"] {
+        assert!(!text.contains(private), "{text}");
+        assert!(!body["text_overlaps"].to_string().contains(private));
+    }
+    let (inside, _) = mo3_open_shot(&client, json!({"composite":1})).await;
+    assert!(inside.contains(&format!("name=\"{label}\"")), "{inside}");
+
+    au5_commit_prepared(&client, &body).await;
+    let after = query_document(&core);
+    assert_eq!(
+        after.composite(CompositeId(1)),
+        original.composite(CompositeId(1))
+    );
+    let copy = CompositeId(body["placement"]["composite"].as_u64().unwrap());
+    assert!(
+        after
+            .composite(copy)
+            .unwrap()
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .any(|clip| matches!(
+                &clip.content,
+                ClipContent::Title(title) if title.text == LONG_NAME
+            ))
+    );
+
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
+/// MO6: a crowded shot lists the first four pairs and says how many there are.
+#[tokio::test(flavor = "multi_thread")]
+async fn graphic_copy_bounds_the_overlapping_pairs_it_lists() {
+    let (core, server, client, args) = name_beside_scores(10).await;
+    let original = query_document(&core);
+    let warned = invoke_capability(&client, "plan_graphic_copy", args).await;
+    assert_eq!(warned.is_error, Some(false), "{warned:?}");
+    let text = &warned.content[0].as_text().unwrap().text;
+    assert!(text.contains("Listed the first 4 of 10 pairs."), "{text}");
+    let body = warned.structured_content.unwrap();
+    assert_eq!(body["text_overlaps_total"], 10);
+    let pairs = body["text_overlaps"].as_array().unwrap();
+    assert_eq!(pairs.len(), 4);
+    // Scores already share their place in the original, so only pairs with the
+    // edited name count.
+    assert!(pairs.iter().all(|pair| pair["first"] == 2), "{pairs:?}");
+    assert_eq!(query_document(&core), original);
+
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
 /// MO6: an agent names the editable layers of a shot, reads them back, and
 /// copies keep them. A layer left out is fixed.
 #[tokio::test(flavor = "multi_thread")]

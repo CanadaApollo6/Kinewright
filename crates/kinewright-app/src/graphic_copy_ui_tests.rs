@@ -1,5 +1,6 @@
 use kinewright_core::{
-    Clip, Marker, MarkerId, Rational, SolidColor, Title, Track, TrackId, TrackKind,
+    Clip, Effect, EffectId, Marker, MarkerId, ParamValue, Rational, SolidColor, TemplateField,
+    Title, TitleAlignment, Track, TrackId, TrackKind,
 };
 
 use super::*;
@@ -104,6 +105,70 @@ fn faded() -> Document {
     document
 }
 
+const WINNER: &str = "graphic_copy_text:103";
+const OPPONENT: &str = "graphic_copy_text:108";
+/// A surname that stops short of the score, and one that runs into it.
+const FITS: &str = "Vandenberg-Castellanos";
+const TOO_WIDE: &str = "Featherstonehaugh-Adeyemi";
+
+/// A match result with twelve fields, where each surname has a score beside it.
+fn card() -> Document {
+    use TitleAlignment::{Center, Left};
+
+    let layers = [
+        ("Round", "Final", 1, Left, -55, -2_972),
+        ("Winner given name", "Ana", 0, Left, 219, -1_700),
+        ("Winner surname", "Silva", 2, Left, 219, -764),
+        ("Winner sets", "0", 2, Center, 1_625, -764),
+        ("Winner aces", "0", 1, Center, 2_625, -764),
+        ("Winner winners", "0", 1, Center, 3_625, -764),
+        ("Opponent given name", "Eva", 0, Left, 219, 944),
+        ("Opponent surname", "Novak", 2, Left, 219, 1_800),
+        ("Opponent sets", "0", 2, Center, 1_625, 1_800),
+        ("Opponent aces", "0", 1, Center, 2_625, 1_800),
+        ("Opponent winners", "0", 1, Center, 3_625, 1_800),
+        ("Set scores", "0–0", 0, Left, -39, 3_111),
+    ];
+    let mut fields = Vec::new();
+    let mut clips = Vec::new();
+    for (id, (name, text, font_size_token, alignment, x, y)) in (101..).zip(layers) {
+        fields.push(TemplateField {
+            clip: ClipId(id),
+            name: name.to_owned(),
+        });
+        let words = ClipContent::Title(Title {
+            text: text.to_owned(),
+            font_size_token,
+            alignment,
+            background_scrim: false,
+            fade_in_frames: TimeCode(8),
+            fade_out_frames: TimeCode(12),
+            ..Title::default()
+        });
+        let place = Effect {
+            id: EffectId(1),
+            name: "transform".to_owned(),
+            parameters: [("x_basis_points", x), ("y_basis_points", y)]
+                .map(|(name, value)| (name.to_owned(), ParamValue::Integer(value)))
+                .into(),
+            keyframes: std::collections::BTreeMap::new(),
+            enabled: true,
+            enabled_curve: None,
+        };
+        clips.push(Clip {
+            effects: vec![place],
+            ..clip(ClipId(id), words, 0, 60)
+        });
+    }
+    let mut document = project();
+    document.composites[0] = CompositeShot {
+        template_fields: TemplateFields::Selected(fields),
+        ..shot(TEMPLATE, "Match result", 30, clips)
+    };
+    document.validate().expect("the fixture is a legal project");
+    document
+}
+
 pub(crate) struct Bench {
     pub(crate) app: KinewrightApp,
     ctx: egui::Context,
@@ -199,15 +264,26 @@ impl Bench {
             .rect(name)
             .unwrap_or_else(|| panic!("{name} is drawn: {:?}", self.rects))
             .center();
-        let button = |pressed| egui::Event::PointerButton {
-            pos: at,
+        self.press_at(at, draw);
+    }
+
+    fn press_at(&mut self, at: egui::Pos2, draw: Draw) {
+        self.drag(at, at, draw);
+    }
+
+    fn drag(&mut self, from: egui::Pos2, to: egui::Pos2, draw: Draw) {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
             button: egui::PointerButton::Primary,
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
-        self.frame(vec![egui::Event::PointerMoved(at)], draw);
-        self.frame(vec![button(true)], draw);
-        self.frame(vec![button(false)], draw);
+        self.frame(vec![egui::Event::PointerMoved(from)], draw);
+        self.frame(vec![button(from, true)], draw);
+        if from != to {
+            self.frame(vec![egui::Event::PointerMoved(to)], draw);
+        }
+        self.frame(vec![button(to, false)], draw);
     }
 
     fn write(&mut self, name: &str, text: &str) {
@@ -243,6 +319,49 @@ impl Bench {
             .graphic_copy_dialog
             .as_ref()
             .expect("the dialog is open")
+    }
+
+    /// The overlap warning as painted, if there is one.
+    fn notice(&self) -> Option<&str> {
+        let text = self.texts.iter().find(|text| text.contains("may overlap"));
+        assert_eq!(text.is_some(), self.rect("graphic_copy_overlap").is_some());
+        text.map(String::as_str)
+    }
+
+    /// Whether a field is wholly inside the part of the list on screen.
+    fn in_view(&self, name: &str) -> bool {
+        let view = self.rect("graphic_copy_fields").unwrap().expand(0.5);
+        let field = self.rect(name).unwrap();
+        view.top() <= field.top() && field.bottom() <= view.bottom()
+    }
+
+    fn scroll_to(&mut self, name: &str) {
+        for _ in 0..4 {
+            self.frame(Vec::new(), DIALOG);
+        }
+        let view = self.rect("graphic_copy_fields").unwrap().center();
+        let field = self.rect(name).unwrap().center();
+        self.frame(vec![egui::Event::PointerMoved(view)], DIALOG);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, view.y - field.y),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.frame(vec![wheel], DIALOG);
+        for _ in 0..30 {
+            self.frame(Vec::new(), DIALOG);
+        }
+        assert!(self.in_view(name), "{name}: {:?}", self.rects);
+    }
+
+    /// Scroll to a field, type in it, and let the window settle.
+    fn fill(&mut self, name: &str, text: &str) {
+        self.scroll_to(name);
+        self.write(name, text);
+        for _ in 0..12 {
+            self.frame(Vec::new(), DIALOG);
+        }
     }
 
     fn refusal(&mut self) -> String {
@@ -810,6 +929,206 @@ fn on_a_narrow_screen_the_length_controls_wrap_inside_the_window() {
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, bench.screen);
     for rect in [length, reset] {
         assert!(screen.contains_rect(rect), "{rect:?}");
+    }
+}
+
+#[test]
+fn a_name_over_a_score_warns_until_it_is_shortened() {
+    let mut bench = Bench::open_on(card());
+    let before = bench.document();
+    let revision = bench.app.focused().revision;
+    bench.fill(WINNER, FITS);
+    assert_eq!(bench.notice(), None, "it stops short of the score");
+
+    bench.fill(WINNER, TOO_WIDE);
+    let hold = bench.dialog().hold.clone().expect("it holds still");
+    let expected = format!(
+        "“Winner surname” and “Winner sets” may overlap at frame {} of the copy.",
+        hold.start
+    );
+    let notice = bench.notice().expect("it reaches the score").to_owned();
+    assert!(notice.starts_with(&expected), "{notice}");
+    assert!(!notice.contains("other pair"), "{notice}");
+
+    bench.fill(OPPONENT, TOO_WIDE);
+    let both = bench.notice().expect("both reach a score");
+    assert!(both.starts_with(&expected), "{both}");
+    assert!(both.contains("One other pair may overlap too."), "{both}");
+    bench.fill(OPPONENT, FITS);
+    assert_eq!(bench.notice(), Some(notice.as_str()));
+
+    // A plan that cannot be placed says only why.
+    bench.fill("graphic_copy_length", "x");
+    let reason = bench.refusal();
+    assert!(bench.shows(&reason), "{:?}", bench.texts);
+    assert_eq!(bench.notice(), None);
+    bench.fill("graphic_copy_length", "60");
+    assert_eq!(bench.notice(), Some(notice.as_str()));
+    bench.app.playing = true;
+    bench.frame(Vec::new(), DIALOG);
+    assert_eq!(bench.notice(), None);
+    bench.app.playing = false;
+    bench.frame(Vec::new(), DIALOG);
+    assert_eq!(bench.notice(), Some(notice.as_str()));
+
+    bench.fill(WINNER, FITS);
+    assert_eq!(bench.notice(), None);
+    assert!(bench.dialog().planned.as_ref().unwrap().plan.is_ok());
+    assert_eq!(bench.app.focused().revision, revision);
+    assert_eq!(bench.document(), before, "typing edits nothing");
+}
+
+#[test]
+fn a_copy_with_a_warning_is_placed_as_typed_and_one_undo_takes_it_back() {
+    let mut bench = Bench::open_on(card());
+    let before = bench.document();
+    bench.fill(WINNER, TOO_WIDE);
+    let notice = bench.notice().expect("it reaches the score").to_owned();
+    let draft = bench.dialog().fields.clone();
+
+    // An edit that lands first refuses the copy. The draft and warning stay.
+    bench.add_marker();
+    bench.press("graphic_copy_place", DIALOG);
+    assert!(bench.dialog().sent.is_some());
+    bench.frame(Vec::new(), DIALOG);
+    assert!(bench.shows("Placing the copy…"), "{:?}", bench.texts);
+    assert_eq!(bench.notice(), None);
+    bench.settle();
+    bench.frame(Vec::new(), DIALOG);
+    assert!(bench.dialog().sent.is_none());
+    assert_eq!(bench.dialog().fields, draft);
+    assert_eq!(bench.notice(), Some(notice.as_str()));
+
+    bench.place();
+    assert!(
+        bench.app.graphic_copy_dialog.is_none(),
+        "{}",
+        bench.app.status
+    );
+    let after = bench.document();
+    assert_eq!(after.composites[..3], before.composites[..]);
+    let mut expected = contents(&before.composites[0]);
+    let ClipContent::Title(surname) = &mut expected[2] else {
+        unreachable!()
+    };
+    TOO_WIDE.clone_into(&mut surname.text);
+    assert_eq!(contents(&after.composites[3]), expected);
+
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(bench.document().tracks, before.tracks);
+    assert_eq!(bench.document().composites, before.composites);
+}
+
+#[test]
+fn a_warning_stays_above_the_buttons_and_leaves_the_edited_field_in_view() {
+    let mut long = card();
+    let TemplateFields::Selected(fields) = &mut long.composites[0].template_fields else {
+        unreachable!()
+    };
+    let mut names = Vec::new();
+    for field in fields {
+        let mut name = format!("{} {}", field.name, "as shown on the card ".repeat(6));
+        name.truncate(kinewright_core::TEMPLATE_FIELD_NAME_MAX_BYTES);
+        name.trim_end().clone_into(&mut field.name);
+        names.push(field.name.clone());
+    }
+    long.validate().expect("the fixture is a legal project");
+
+    let short = ["Opponent surname", "Opponent sets"];
+    let full = [names[7].as_str(), names[8].as_str()];
+    for (document, labels, screen) in [
+        (card(), short, egui::vec2(900.0, 700.0)),
+        (card(), short, egui::vec2(640.0, 360.0)),
+        (card(), short, egui::vec2(240.0, 700.0)),
+        (long.clone(), full, egui::vec2(360.0, 700.0)),
+        (long, full, egui::vec2(240.0, 700.0)),
+    ] {
+        let mut bench = Bench::open_on(document);
+        bench.screen = screen;
+        bench.fill(OPPONENT, TOO_WIDE);
+        let text = bench.notice().expect("it reaches the score");
+        for label in labels {
+            assert!(text.contains(&format!("“{label}”")), "{screen}: {text}");
+        }
+        assert!(bench.in_view(OPPONENT), "{screen}: {:?}", bench.rects);
+
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, screen);
+        let fields = bench.rect("graphic_copy_fields").unwrap();
+        let notice = bench.rect("graphic_copy_overlap").unwrap();
+        let place = bench.rect("graphic_copy_place").unwrap();
+        assert!(fields.bottom() <= notice.top(), "{screen}: {notice:?}");
+        assert!(notice.bottom() <= place.top(), "{screen}: {notice:?}");
+        for rect in [notice, place] {
+            assert!(area.contains_rect(rect), "{screen}: {rect:?}");
+        }
+    }
+}
+
+const TEMPLATE_SHORTCUTS: Draw = |app, ui| {
+    app.keyboard_shortcuts(ui.ctx());
+    app.show_template_dialogs(ui.ctx());
+};
+
+fn marker_key() -> egui::Event {
+    egui::Event::Key {
+        key: egui::Key::M,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+#[test]
+fn clicking_the_warning_then_typing_does_not_edit_the_timeline() {
+    let mut bench = Bench::open_on(card());
+    bench.fill(WINNER, TOO_WIDE);
+    let before = bench.document().markers.len();
+    bench.press("graphic_copy_overlap", TEMPLATE_SHORTCUTS);
+    bench.frame(Vec::new(), TEMPLATE_SHORTCUTS);
+    bench.frame(vec![marker_key()], TEMPLATE_SHORTCUTS);
+    bench.settle();
+    assert_eq!(bench.document().markers.len(), before);
+
+    bench.drag(
+        egui::pos2(25.0, 30.0),
+        egui::pos2(120.0, 30.0),
+        TEMPLATE_SHORTCUTS,
+    );
+    bench.frame(vec![marker_key()], TEMPLATE_SHORTCUTS);
+    bench.settle();
+    assert_eq!(bench.document().markers.len(), before + 1);
+}
+
+#[test]
+fn a_hidden_copy_does_not_take_shortcuts_away_from_the_timeline() {
+    let mut bench = Bench::open();
+    bench.write("graphic_copy_name", "Guest intro");
+    let before = bench.document().markers.len();
+    bench.app.open_template_fields_dialog(TEMPLATE);
+    bench.frame(Vec::new(), TEMPLATE_SHORTCUTS);
+    bench.press_at(egui::pos2(25.0, 30.0), TEMPLATE_SHORTCUTS);
+    assert!(bench.app.template_fields_dialog.is_some());
+    assert_eq!(bench.dialog().name, "Guest intro");
+    bench.frame(vec![marker_key()], TEMPLATE_SHORTCUTS);
+    bench.settle();
+    assert_eq!(bench.document().markers.len(), before + 1);
+}
+
+#[test]
+fn a_warning_that_comes_and_goes_does_not_scroll_the_fields() {
+    let mut bench = Bench::open_on(card());
+    bench.scroll_to(OPPONENT);
+    let offset = |bench: &Bench| bench.rect(OPPONENT).unwrap().top();
+    let before = offset(&bench);
+    for (text, warns) in [(TOO_WIDE, true), (FITS, false)] {
+        bench.write(OPPONENT, text);
+        for _ in 0..12 {
+            bench.frame(Vec::new(), DIALOG);
+        }
+        assert_eq!(bench.notice().is_some(), warns);
+        assert!((offset(&bench) - before).abs() < 1.0, "{text}");
     }
 }
 

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use eframe::egui;
-use kinewright_agent::graphic_copy::{self, Field, Hold, HoldError, Plan};
+use kinewright_agent::graphic_copy::{self, Field, Hold, HoldError, Plan, TextOverlap};
 use kinewright_core::{
     COMPOSITE_NAME_MAX_BYTES, ClipContent, ClipId, Command, CompositeId, CompositeShot, Document,
     Event, IncidentSubject, MAIN_TIMELINE, Operation, TemplateFields, TimeCode, TimelineRevision,
@@ -20,6 +20,7 @@ use crate::{
 };
 
 const FIXED_HEIGHT: f32 = 220.0;
+const MAX_FIELD_HEIGHT: f32 = 420.0;
 
 struct Planned {
     document: Arc<Document>,
@@ -44,6 +45,12 @@ pub(crate) struct GraphicCopyDialog {
     fields: Result<Vec<Field>, String>,
     planned: Option<Planned>,
     sent: Option<Sent>,
+    /// The room the overlap notice took last frame, which the fields give up.
+    notice_height: f32,
+    /// Keep the field being typed in on screen when a new notice covers it.
+    reveal_edit: bool,
+    /// Keep typing off the timeline even if a press missed a field.
+    pub(crate) last_press_inside: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +121,9 @@ impl KinewrightApp {
             template: template.clone(),
             planned: None,
             sent: None,
+            notice_height: 0.0,
+            reveal_edit: false,
+            last_press_inside: false,
         });
     }
 
@@ -164,19 +174,37 @@ impl KinewrightApp {
             dialog.sent = None;
         }
         if self.template_fields_dialog.is_some() {
+            dialog.last_press_inside = false;
             self.graphic_copy_dialog = Some(dialog);
             return;
         }
         let blocked = self.graphic_copy_block();
         let mut action = Action::Stay;
-        egui::Window::new("Use as template")
+        // Let a notice grow downwards without moving the field being edited.
+        let screen = ctx.content_rect();
+        let height = FIXED_HEIGHT + MAX_FIELD_HEIGHT;
+        let top = screen.center().y - height * 0.5;
+        let window = egui::Window::new("Use as template")
             .collapsible(false)
             .resizable(false)
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(ctx.content_rect().center())
+            .pivot(egui::Align2::CENTER_TOP)
+            .default_pos(egui::pos2(screen.center().x, top.max(screen.top())))
             .show(ctx, |ui| {
                 action = dialog.show(ui, &document, at, blocked.as_deref());
             });
+        if let Some(window) = window
+            && ctx.input(|input| input.pointer.any_pressed())
+        {
+            // A drag on the timeline should release the shortcuts too.
+            // The colour picker opens on its own layer inside the form.
+            let layer = ctx
+                .pointer_interact_pos()
+                .and_then(|pos| ctx.layer_id_at(pos));
+            dialog.last_press_inside = layer.is_some_and(|layer| {
+                layer == window.response.layer_id
+                    || (dialog.last_press_inside && egui::Popup::is_id_open(ctx, layer.id))
+            });
+        }
         match action {
             Action::Stay => self.graphic_copy_dialog = Some(dialog),
             Action::Cancel => {}
@@ -294,20 +322,23 @@ impl GraphicCopyDialog {
     ) -> Action {
         let screen = ui.ctx().content_rect().size();
         ui.set_width((screen.x - space::EIGHT).clamp(180.0, 340.0));
-        egui::ScrollArea::vertical()
+        let field_height = screen.y - FIXED_HEIGHT - self.notice_height;
+        let fields = egui::ScrollArea::vertical()
             .id_salt("graphic-copy-fields")
-            .max_height((screen.y - FIXED_HEIGHT).clamp(80.0, 420.0))
+            .max_height(field_height.clamp(80.0, MAX_FIELD_HEIGHT))
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                let changed = ui
-                    .add_enabled_ui(self.sent.is_none(), |ui| self.controls(ui))
-                    .inner;
-                if changed {
-                    self.planned = None;
-                    // The length controls precede the fields that can change the hold.
-                    ui.ctx().request_repaint();
-                }
+                ui.add_enabled_ui(self.sent.is_none(), |ui| self.controls(ui))
+                    .inner
             });
+        record_strip_rect("graphic_copy_fields", fields.inner_rect);
+        let changed = fields.inner;
+        if changed {
+            self.planned = None;
+            // The length controls precede the fields that can change the hold.
+            ui.ctx().request_repaint();
+        }
+        let mut notice_height = 0.0;
         ui.separator();
         let ready = if let Some(reason) = blocked {
             ui.colored_label(color::STATUS_WARNING, reason);
@@ -325,6 +356,7 @@ impl GraphicCopyDialog {
                         frame_count(plan.duration),
                         track_name(plan, document)
                     ));
+                    notice_height = overlap_notice(ui, &plan.text_overlaps);
                     true
                 }
                 Err(reason) => {
@@ -333,6 +365,11 @@ impl GraphicCopyDialog {
                 }
             }
         };
+        if (notice_height - self.notice_height).abs() > 0.5 {
+            self.reveal_edit = changed && notice_height > self.notice_height;
+            self.notice_height = notice_height;
+            ui.ctx().request_repaint();
+        }
         ui.separator();
         let mut action = Action::Stay;
         ui.horizontal(|ui| {
@@ -355,6 +392,7 @@ impl GraphicCopyDialog {
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) -> bool {
+        let reveal_edit = std::mem::take(&mut self.reveal_edit);
         let Ok(fields) = &mut self.fields else {
             return false;
         };
@@ -417,6 +455,9 @@ impl GraphicCopyDialog {
                         )
                         .labelled_by(label.id);
                     record_keyed_rect("graphic_copy_text", clip.0, text.rect);
+                    if reveal_edit && text.has_focus() {
+                        text.scroll_to_me(None);
+                    }
                     text_changed |= text.changed();
                     text.changed()
                 }
@@ -428,6 +469,30 @@ impl GraphicCopyDialog {
         }
         changed
     }
+}
+
+/// Warn that the new words may run into other text, and return the height used.
+fn overlap_notice(ui: &mut egui::Ui, overlaps: &[TextOverlap]) -> f32 {
+    let Some(text) = overlap_text(overlaps) else {
+        return 0.0;
+    };
+    let notice = ui.colored_label(color::STATUS_WARNING, text);
+    record_strip_rect("graphic_copy_overlap", notice.rect);
+    notice.rect.height() + ui.spacing().item_spacing.y
+}
+
+/// The planner compares text boxes on one frame, so this never says "will".
+fn overlap_text(overlaps: &[TextOverlap]) -> Option<String> {
+    let (overlap, others) = overlaps.split_first()?;
+    let others = match others.len() {
+        0 => String::new(),
+        1 => " One other pair may overlap too.".to_owned(),
+        count => format!(" {count} other pairs may overlap too."),
+    };
+    Some(format!(
+        "“{}” and “{}” may overlap at frame {} of the copy.{others} Check the text in motion after placing it.",
+        overlap.first_label, overlap.second_label, overlap.at
+    ))
 }
 
 fn length_field(ui: &mut egui::Ui, length: &mut String, original: TimeCode) -> bool {

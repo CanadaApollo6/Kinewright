@@ -8,6 +8,7 @@ use kinewright_project::operation_actor::Core;
 
 use super::*;
 
+mod overlap;
 mod timing;
 
 const CARD: CompositeId = CompositeId(1);

@@ -5,11 +5,11 @@
 
 use std::{iter, ops::Range, sync::Arc};
 
-use kinewright_agent::graphic_copy::{Field, Plan, fields, plan};
+use kinewright_agent::graphic_copy::{Field, Plan, TextOverlap, fields, hold_with_fields, plan};
 use kinewright_core::{
     Analysis, ClipId, Command, CompositeId, Document, Event, Export, ExportCancellation,
     ExportSettings, Operation, ParamValue, SolidColor, TemplateField, TemplateFields, TimeCode,
-    Title, TitlePosition, Track, TrackId, TrackKind, apply_batch,
+    Title, TitleAlignment, TitlePosition, Track, TrackId, TrackKind, apply_batch,
 };
 use kinewright_media::{
     FfmpegMediaEngine,
@@ -23,6 +23,8 @@ const BAR: ClipId = ClipId(2);
 const NAME: ClipId = ClipId(3);
 /// A grey strip along the top that the author keeps fixed.
 const STRIP: ClipId = ClipId(4);
+/// The figure to the right of the name on the results card.
+const SCORE: ClipId = ClipId(2);
 const LENGTH: i64 = 16;
 /// Where the source shot, the first copy and the second copy start.
 const STARTS: [i64; 3] = [0, 20, 40];
@@ -226,6 +228,77 @@ fn interview() -> Document {
             composite: SHOT,
             at: TimeCode::ZERO,
             source: TimeCode::ZERO..TimeCode(70),
+        },
+    ];
+    apply_batch(&mut document, &operations).unwrap();
+    document
+}
+
+/// The winner's row of a results card on a plain panel, at the size and
+/// spacing of the full graphic. The score is the lower layer, so the pair is
+/// not in the order the fields are offered.
+fn results_card() -> Document {
+    let mut document = Document {
+        resolution: (1280, 720),
+        ..Document::default()
+    };
+    let line = |track, text: &str, color_token, alignment| Operation::AddTitle {
+        track: TrackId(track),
+        at: TimeCode::ZERO,
+        duration: TimeCode(LENGTH),
+        title: Title {
+            text: text.into(),
+            font_size_token: 2,
+            color_token,
+            alignment,
+            background_scrim: false,
+            fade_in_frames: TimeCode(4),
+            fade_out_frames: TimeCode(4),
+            ..Title::default()
+        },
+    };
+    let moved = |clip, x, y| Operation::AddEffect {
+        clip,
+        effect: serde_json::from_value(json!({
+            "id": 1, "name": "transform",
+            "parameters": {"x_basis_points": x, "y_basis_points": y}
+        }))
+        .unwrap(),
+    };
+    let named = [(NAME, "Winner surname"), (SCORE, "Winner sets")];
+    let operations = [
+        video_track(1),
+        video_track(2),
+        Operation::AddSolidClip {
+            track: TrackId(1),
+            timeline_start: TimeCode::ZERO,
+            duration: TimeCode(60),
+            color: SolidColor {
+                r: 24,
+                g: 40,
+                b: 66,
+            },
+        },
+        Operation::AddComposite {
+            composite: SHOT,
+            name: "Match result".into(),
+        },
+        video_track(3).inside(SHOT),
+        video_track(4).inside(SHOT),
+        line(3, "2", 2, TitleAlignment::Center).inside(SHOT),
+        line(4, "Surname", 0, TitleAlignment::Left).inside(SHOT),
+        moved(SCORE, 1625, -944).inside(SHOT),
+        moved(NAME, 219, -764).inside(SHOT),
+        Operation::SetTemplateFields {
+            composite: SHOT,
+            fields: TemplateFields::Selected(
+                named
+                    .map(|(clip, name)| TemplateField {
+                        clip,
+                        name: name.into(),
+                    })
+                    .into(),
+            ),
         },
     ];
     apply_batch(&mut document, &operations).unwrap();
@@ -470,6 +543,76 @@ fn shorter_and_longer_copies_of_a_lower_third_enter_and_leave_at_the_same_speed(
     assert_eq!(seen(&exit[11]), (0, 0));
     let (unnamed, first_word) = (seen(&entrance[5]).1, seen(&entrance[7]).1);
     assert!(unnamed == 0 && first_word > 0 && first_word < words);
+}
+
+#[test]
+fn a_results_card_warns_when_the_longer_name_covers_the_score() {
+    let media = FfmpegMediaEngine::legacy_fixture().unwrap();
+    let before = Arc::new(results_card());
+    for (surname, collides) in [
+        ("Vandenberg-Castellanos", false),
+        ("Featherstonehaugh-Adeyemi", true),
+    ] {
+        let changes = [Field::Text {
+            clip: NAME,
+            value: surname.into(),
+        }];
+        let hold = hold_with_fields(before.composite(SHOT).unwrap(), &changes).unwrap();
+        assert!(hold.start > TimeCode::ZERO, "the card fades in");
+
+        // Core takes the copy with or without a warning, words and all.
+        let core = Core::for_test(Arc::clone(&before)).unwrap();
+        let (copy, after) = place(&core, &before, surname, STARTS[1], &changes);
+        let layers = fields(&after, copy.composite).unwrap();
+        let [
+            Field::Text { clip: name, value },
+            Field::Text { clip: score, .. },
+        ] = layers.as_slice()
+        else {
+            panic!("the copy offers other fields: {layers:?}");
+        };
+        assert_eq!(value, surname);
+
+        // Draw each line without the other. A pixel that both of them change
+        // is one where the name covers the score.
+        let at = STARTS[1] + hold.start.0;
+        let without = |clip| {
+            let mut document = Document::clone(&after);
+            let hide = Operation::SetClipEnabled {
+                clip,
+                enabled: false,
+            };
+            apply_batch(&mut document, &[hide.inside(copy.composite)]).unwrap();
+            frame(&media, &Arc::new(document), at)
+        };
+        let panel = frame(&media, &before, at);
+        let drawn = |picture: Vec<u8>| -> Vec<bool> {
+            let pixels = picture.as_chunks::<4>().0.iter();
+            let panel = panel.as_chunks::<4>().0;
+            pixels.zip(panel).map(|(a, b)| a != b).collect()
+        };
+        let (name, score) = (drawn(without(*score)), drawn(without(*name)));
+        for line in [&name, &score] {
+            let pixels = line.iter().filter(|drawn| **drawn).count();
+            assert!(pixels > 200, "{surname}: a line is missing");
+        }
+        let shared = name.iter().zip(&score).filter(|(a, b)| **a && **b).count();
+        assert_eq!(shared > 0, collides, "{surname} shares {shared} pixels");
+
+        let warning = TextOverlap {
+            first: SCORE,
+            second: NAME,
+            first_label: "Winner sets".into(),
+            second_label: "Winner surname".into(),
+            at: hold.start,
+        };
+        let expected = if shared > 0 {
+            vec![warning]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(copy.text_overlaps, expected, "{surname}");
+    }
 }
 
 #[test]

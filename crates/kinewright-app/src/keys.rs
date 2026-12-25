@@ -388,7 +388,12 @@ impl KinewrightApp {
         let envelope_hover = self.focused_mut().envelope_hover.take();
         let key_lane_hover = self.focused_mut().key_lane_hover.take();
         let graph_focused = crate::inspector_ui::graph_has_focus(ctx);
-        if !graph_focused && ctx.egui_wants_keyboard_input() {
+        if (!graph_focused && ctx.egui_wants_keyboard_input())
+            || self
+                .graphic_copy_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.last_press_inside)
+        {
             return;
         }
         let delete =

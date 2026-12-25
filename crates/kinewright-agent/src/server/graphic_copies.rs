@@ -1,12 +1,15 @@
 use kinewright_core::{CompositeId, TimeCode, TimelineRevision, TrackId};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
     CallToolResult, KinewrightMcp, McpError, error_text, revision_conflict_text, success_structured,
 };
-use crate::graphic_copy::{self, Field};
+use crate::graphic_copy::{self, Field, TextOverlap};
+
+/// The most overlapping pairs one response lists.
+const MAX_LISTED_OVERLAPS: usize = 4;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -61,9 +64,19 @@ impl KinewrightMcp {
                 )
             },
         );
+        let mut body = json!({
+            "timeline_revision":revision, "source_composite":request.composite,
+            "source_hold":hold.ok().map(|h| json!({
+                "start":h.start, "end_exclusive":h.end, "minimum_duration":h.minimum_duration
+            })),
+            "placement":{"composite":plan.composite,"clip":plan.clip,"at":request.at,
+                "duration":plan.duration,"track_id":plan.track,"creates_track":plan.creates_track},
+            "prepared_edit_plan":{"plan_id":prepared.id,"expected_revision":revision,"preview":prepared.preview}
+        });
+        let overlap = overlap_advisory(&mut body, &plan.text_overlaps);
         Ok(success_structured(
             format!(
-                "Prepared a {}-frame copy of shot {} as shot {} on track {} at frame {}. {timing} Review plan {} before committing.",
+                "Prepared a {}-frame copy of shot {} as shot {} on track {} at frame {}. {timing}{overlap} Review plan {} before committing.",
                 plan.duration,
                 request.composite,
                 plan.composite,
@@ -71,15 +84,67 @@ impl KinewrightMcp {
                 request.at,
                 prepared.id
             ),
-            json!({
-                "timeline_revision":revision, "source_composite":request.composite,
-                "source_hold":hold.ok().map(|h| json!({
-                    "start":h.start, "end_exclusive":h.end, "minimum_duration":h.minimum_duration
-                })),
-                "placement":{"composite":plan.composite,"clip":plan.clip,"at":request.at,
-                    "duration":plan.duration,"track_id":plan.track,"creates_track":plan.creates_track},
-                "prepared_edit_plan":{"plan_id":prepared.id,"expected_revision":revision,"preview":prepared.preview}
-            }),
+            body,
         ))
+    }
+}
+
+/// Keep the original labels in structured data. Quote them for human readers
+/// in the same way as `get_composite_shot`.
+fn overlap_advisory(body: &mut Value, overlaps: &[TextOverlap]) -> String {
+    let Some(pair) = overlaps.first() else {
+        return String::new();
+    };
+    let count = overlaps.len();
+    let listed = count.min(MAX_LISTED_OVERLAPS);
+    body["text_overlaps"] = overlaps[..listed]
+        .iter()
+        .map(|pair| {
+            json!({
+                "first":pair.first, "first_label":pair.first_label,
+                "second":pair.second, "second_label":pair.second_label,
+                "at":pair.at
+            })
+        })
+        .collect();
+    let more = if count > listed {
+        body["text_overlaps_total"] = json!(count);
+        format!(" Listed the first {listed} of {count} pairs.")
+    } else if count > 1 {
+        format!(" See text_overlaps for all {count} pairs.")
+    } else {
+        String::new()
+    };
+    format!(
+        " At frame {} of the copy, the text boxes for {:?} (original clip {}) and {:?} (original clip {}) overlap more than in the template.{more} Shorten the text or check this frame after placing the copy.",
+        pair.at, pair.first_label, pair.first, pair.second_label, pair.second,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use kinewright_core::{ClipId, TEMPLATE_FIELD_NAME_MAX_BYTES};
+
+    use super::*;
+
+    #[test]
+    fn overlap_warnings_stay_small_with_the_longest_field_names() {
+        let pair = |second| TextOverlap {
+            first: ClipId(1),
+            second: ClipId(second),
+            first_label: "\"".repeat(TEMPLATE_FIELD_NAME_MAX_BYTES),
+            second_label: "\u{202e}".repeat(TEMPLATE_FIELD_NAME_MAX_BYTES / 3),
+            at: TimeCode(6),
+        };
+        let overlaps: Vec<_> = (2..102).map(pair).collect();
+        let mut body = json!({});
+        let note = overlap_advisory(&mut body, &overlaps);
+        assert_eq!(
+            body["text_overlaps"].as_array().unwrap().len(),
+            MAX_LISTED_OVERLAPS
+        );
+        assert_eq!(body["text_overlaps_total"], 100);
+        let bytes = note.len() + body.to_string().len();
+        assert!(bytes < 4096, "{bytes}");
     }
 }
