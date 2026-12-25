@@ -1,0 +1,220 @@
+//! Matching a script against transcribed recordings.
+//!
+//! [`parse_script`] reads the script into lines. [`TakeSearch`] finds every
+//! complete take of every line by exact wording and reports the exact source
+//! frames. For a line without a take, [`TakeSearch::near_misses`] explains the
+//! closest attempts. Nothing here reads media, stores a result or picks a take.
+
+mod nearest;
+mod script;
+mod search;
+mod words;
+
+#[cfg(test)]
+mod tests;
+
+use std::ops::Range;
+
+pub use nearest::{CriticalWord, Difference, DifferenceKind, NearMiss};
+pub use script::{
+    CueKind, PassageAnswer, PassageRole, SCRIPT_MAX_BYTES, SCRIPT_MAX_LINES, SCRIPT_MAX_WORDS,
+    Script, ScriptCue, ScriptError, ScriptFormat, ScriptLine, parse_script,
+};
+pub use search::{LineTakes, SearchLimits, Take};
+
+use crate::{AssetTranscript, TimeCode, TranscriptWord, silence_cut_margin_frames};
+
+/// The most recordings in one search.
+pub const MAX_RECORDINGS: usize = 32;
+/// The most recognized words in one search, over all recordings.
+pub const MAX_RECOGNIZED_WORDS: usize = 100_000;
+/// Comparison steps for one call of [`TakeSearch::near_misses`] or several
+/// that share a budget.
+pub const NEAR_MISS_BUDGET: u64 = 100_000_000;
+
+/// A transcript and the length of the media it describes.
+#[derive(Debug, Clone, Copy)]
+pub struct Recording<'a> {
+    pub transcript: &'a AssetTranscript,
+    pub duration: TimeCode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TakeSearchError {
+    #[error("search at most {MAX_RECORDINGS} recordings at once")]
+    TooManyRecordings,
+    #[error("the transcripts have {0} words; search at most {MAX_RECOGNIZED_WORDS} at once")]
+    TooManyWords(usize),
+}
+
+/// The takes of every script line in a set of recordings.
+#[derive(Debug)]
+pub struct TakeSearch<'a> {
+    script: &'a Script,
+    recordings: Vec<Recording<'a>>,
+    index: search::Index,
+    lines: Vec<LineTakes>,
+    comparisons: u64,
+}
+
+/// Measured facts about one take. None of them rates the performance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakeFacts {
+    /// From the start of the first word to the end of the last.
+    pub words: Range<TimeCode>,
+    /// The same range with up to 100 ms of room on each side. It stops at the
+    /// neighbouring words and at the ends of the recording.
+    pub cut: Range<TimeCode>,
+    /// The longest silence between two words, and the word before it.
+    pub longest_pause: Option<(TimeCode, usize)>,
+    /// "Um" and "uh" that the script does not have.
+    pub added_fillers: usize,
+    /// Word times are out of order, empty, outside the recording, or overlap a
+    /// word next to the take.
+    pub uncertain_timing: bool,
+    /// The speech runs on into a word that could change the meaning: "not"
+    /// beside the take, or anything after a number the take ends on.
+    pub runs_on: bool,
+}
+
+impl<'a> TakeSearch<'a> {
+    /// Search every line in every recording. Lines with unclear passages are
+    /// not searched and stay incomplete.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the recordings are over the stated limits.
+    pub fn new(
+        script: &'a Script,
+        recordings: Vec<Recording<'a>>,
+        limits: SearchLimits,
+    ) -> Result<Self, TakeSearchError> {
+        if recordings.len() > MAX_RECORDINGS {
+            return Err(TakeSearchError::TooManyRecordings);
+        }
+        let total = recordings.iter().map(|r| r.transcript.words.len()).sum();
+        if total > MAX_RECOGNIZED_WORDS {
+            return Err(TakeSearchError::TooManyWords(total));
+        }
+        let lines = script
+            .lines
+            .iter()
+            .map(|line| {
+                if line.unclear.is_empty() {
+                    line.tokens()
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        let heard = recordings
+            .iter()
+            .map(|recording| {
+                words::tokens(
+                    recording
+                        .transcript
+                        .words
+                        .iter()
+                        .map(|word| word.text.as_str()),
+                )
+            })
+            .collect();
+        let index = search::Index::new(lines, heard);
+        let (lines, comparisons) = index.search(limits);
+        Ok(Self {
+            script,
+            recordings,
+            index,
+            lines,
+            comparisons,
+        })
+    }
+
+    /// One entry for each script line.
+    #[must_use]
+    pub fn lines(&self) -> &[LineTakes] {
+        &self.lines
+    }
+
+    /// How many word comparisons the search made.
+    #[must_use]
+    pub const fn comparisons(&self) -> u64 {
+        self.comparisons
+    }
+
+    /// The recognized words from `range`, as written in the transcript.
+    #[must_use]
+    pub fn heard(&self, recording: usize, range: Range<usize>) -> String {
+        let words = &self.recordings[recording].transcript.words[range];
+        let words: Vec<_> = words.iter().map(|word| word.text.trim()).collect();
+        words.join(" ")
+    }
+
+    /// The closest attempts at a line, nearest first. They are explanations and
+    /// never takes. Returns `None` when `budget` cannot cover the comparison.
+    #[must_use]
+    pub fn near_misses(&self, line: usize, budget: &mut u64) -> Option<Vec<NearMiss>> {
+        let words: Vec<_> = self.script.lines[line].text.split_whitespace().collect();
+        nearest::nearest(
+            &self.index.lines[line],
+            &self.index.recordings,
+            &words,
+            &|recording, range| self.heard(recording, range),
+            budget,
+        )
+    }
+
+    #[must_use]
+    pub fn facts(&self, line: usize, take: &Take) -> TakeFacts {
+        let recording = &self.recordings[take.recording];
+        let all = &recording.transcript.words;
+        let said = &all[take.words.clone()];
+        let before = take.words.start.checked_sub(1).map(|index| &all[index]);
+        let after = all.get(take.words.end);
+        let start = said.iter().map(|word| word.source_start).min();
+        let end = said.iter().map(|word| word.source_end).max();
+        let words = start.unwrap_or_default()..end.unwrap_or_default();
+        let margin = silence_cut_margin_frames(recording.transcript.source_fps);
+        let floor = before.map_or(TimeCode::ZERO, |word| word.source_end);
+        let ceiling = after.map_or(recording.duration, |word| word.source_start);
+        let in_order = |pair: &[TranscriptWord]| pair[0].source_start <= pair[1].source_start;
+        let fillers = |tokens: &[words::Token]| tokens.iter().filter(|t| t.is_filler()).count();
+        let heard = &self.index.recordings[take.recording].tokens;
+        let first = heard.partition_point(|token| token.words.start < take.words.start);
+        let last = heard.partition_point(|token| token.words.end <= take.words.end);
+        let runs_on = |left: &words::Token, right: &words::Token, outside: &words::Token| {
+            left.stop != words::Stop::Sentence
+                && (outside.is_negation() || (std::ptr::eq(outside, right) && left.is_number()))
+        };
+        let longest_pause = said
+            .windows(2)
+            .enumerate()
+            .map(|(at, pair)| {
+                let pause = pair[1].source_start.0.saturating_sub(pair[0].source_end.0);
+                (TimeCode(pause), take.words.start + at)
+            })
+            .filter(|(pause, _)| *pause > TimeCode::ZERO)
+            .max_by_key(|(pause, at)| (*pause, std::cmp::Reverse(*at)));
+        TakeFacts {
+            cut: words
+                .start
+                .min(floor.max(TimeCode(words.start.0.saturating_sub(margin.0))))
+                ..words
+                    .end
+                    .max(ceiling.min(TimeCode(words.end.0.saturating_add(margin.0)))),
+            longest_pause,
+            runs_on: (first > 0 && runs_on(&heard[first - 1], &heard[first], &heard[first - 1]))
+                || heard
+                    .get(last)
+                    .is_some_and(|next| runs_on(&heard[last - 1], next, next)),
+            added_fillers: fillers(&heard[first..last])
+                .saturating_sub(fillers(&self.index.lines[line].tokens)),
+            uncertain_timing: said.iter().any(|word| word.source_start >= word.source_end)
+                || !said.windows(2).all(in_order)
+                || words.start < floor
+                || words.end > ceiling
+                || words.end > recording.duration,
+            words,
+        }
+    }
+}

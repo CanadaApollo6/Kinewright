@@ -46,6 +46,7 @@ pub mod output_review;
 mod qa;
 mod replay_budget;
 mod scopes;
+pub mod script_takes;
 mod time;
 mod title;
 mod transcript_edit;
