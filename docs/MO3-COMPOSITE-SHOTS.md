@@ -282,21 +282,35 @@ what the same layers do on paper, and it is not corrected.
 |---|---|
 | Delete a parent in the editor | its children stay where they are at the playhead, in the same undo step, and the status line says how many no longer follow it |
 | Delete a parent with an operation | refused with `MissingClipParent` until its children are free |
-| Cover a parent, or paste over it | as for deleting it |
+| Delete several, with or without closing the gap | as for deleting one, for the children of all of them |
+| Cover a parent by a drop, a paste or a Source edit | as for deleting it |
+| Delete a track with a parent on it, or break apart a shot that others follow | as for deleting it |
 | Cut a whole parent with its words | the same, except that the children stay where they are when the cut starts |
 | Split a parent | children that start at the cut or later follow the right part; the others stay with the left one. Both parts move alike, so nothing moves |
 | Split a child | both parts follow the parent; when it was cut there too, each follows its own part |
-| Delete or cover one part of a split parent | the children follow a part that is left, if it still moves alike |
+| Delete or cover one part of a split parent | its children follow a part that is left, by the rule below |
 | Trim a parent or a child | nothing moves |
-| Move a parent or a child in time | they are carried by other keys than before; the status line, and `preview.out_of_step` in an agent's plan, say which |
+| Move a parent or a child in time | they are carried by other keys than before; the status line, and `preview.out_of_step` in an agent's plan, say which. A child that is still seen in the same place is not named |
 | Copy both | the copy of the child follows the copy of the parent |
 | Copy a child alone | the copy follows the same parent; on another timeline or in another project the paste is refused, saying why |
 | Copy a clip's attributes | the parent of the clip pasted onto is left alone |
-| Move a child to an audio track | its parent is cleared; a clip that others follow cannot go there |
+| Move a child to an audio track | its parent is cleared |
+| Move a parent to an audio track | refused, also in the editor |
 | Make a composite shot | a clip and what it follows go in together, or it is refused |
-| Break a composite shot | the copies follow each other; refused when the shot's own clip has a parent |
+| Break a composite shot | the copies follow each other; refused when the shot's own clip has a parent. When others follow that clip, see deleting a parent |
 | Copy a graphic | the layers of the copy follow the copy's own layers. A new length is refused when a followed layer has keys outside its own time |
 | Change the picture size | placed layers keep their place, and clips with a link are listed [to check](M13-EDITING-ERGONOMICS.md#to-check) |
+
+A part of a split parent takes over from a lost part only when all of this holds:
+
+- It was there before the edit. A clip that is being pasted never takes over.
+- It is on the same track, and shows the same thing.
+- It touches the lost part on the timeline and also in its source.
+- The two move alike, apart from what a split itself changes.
+
+Parts that were moved apart are separate clips. When one of them goes, an operation is
+refused and the editor lets its children go. Clips that go in one edit are handed over
+together: when the first two of three parts are deleted, the third takes over from both.
 
 ### In the editor
 
@@ -317,12 +331,17 @@ export. While it is selected the viewer shows it as a small cross, which can be 
 
 `set_clip_parent` goes through `prepare_edit_plan` like any other edit. The timeline listing
 shows ` parent=clip:3` after a clip that has one, and ` parent=clip:3,offset` when a fixed
-offset places it. A scoped editor needs permission for the clip and for its parent. A solo
+offset places it. A scoped editor needs permission for the clip and for its parent. It also
+needs permission for every layer that a change to a parent moves. A split or a deletion that
+only gives a layer another part to follow, and moves nothing, does not need it. A solo
 render keeps a clip where its parents carry it. The tools that track something in the
 picture or pin a graphic to it refuse a clip with a parent, because they work out where it
 is from its own values.
 
-Studio's version review follows a graphic through its parents as it does through a shot. A
+Studio's version review follows a graphic through its parents as it does through a shot,
+frame by frame when a parent has keys. It does the same for an adjustment that follows
+something. The parents count towards the review's limit on work. The check for text that
+overlaps in a copied graphic also looks where the parents put each title. A
 comment drawn on a carried picture keeps its frame, but its place on the picture is not
 mapped to another version.
 
@@ -341,10 +360,13 @@ layer that follows nothing is sampled exactly as before.
 | `crates/kinewright-project/tests/kernel_contracts/mo3_core.rs` | every operation, through undo and reload |
 | `crates/kinewright-media/src/mo3_fixtures.rs` | picture, starting with the flat comparison over seven layers |
 | `crates/kinewright-media/src/mo3_sound_fixtures.rs` | sound, exported and live, against the flat mix |
-| `crates/kinewright-core/tests/parenting_core.rs` | links through every edit and undo, and thousands of random chains against a slow version |
+| `crates/kinewright-core/tests/parenting_core.rs` | links through every edit and undo, who takes over after a cut, thousands of random chains against a slow version, and the time taken with many parents |
 | `crates/kinewright-media/src/parenting_fixtures.rs` | the picture of carried layers against a separate CPU version, an arm of three layers, exported and in a shot |
 | `crates/kinewright-project/tests/parents_project.rs` | saving links, and refusing a broken file |
-| `crates/kinewright-app/src/parent_ui_tests.rs` | the picker, letting go on delete, controllers, dragging under a turned parent |
+| `crates/kinewright-app/src/parent_ui_tests.rs` | the picker, letting go on every way to delete or cover a clip, controllers, dragging under a turned parent |
+| `crates/kinewright-app/src/timeline_ui/drag/tests/parents.rs` | dropping a clip on one that others follow |
+| `crates/kinewright-agent/src/writer_host/review_expectations/tests/carried.rs` | the version review of carried titles and adjustments |
+| `crates/kinewright-agent/src/orchestration/policy/tests/followers.rs` | what a scoped agent may move |
 | `crates/kinewright-agent/tests/mcp_server/layer_parenting.rs` | an agent linking layers and being told what it breaks |
 
 Playback speed is measured by hand, because it depends on the machine:
