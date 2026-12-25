@@ -1305,7 +1305,7 @@ impl KinewrightApp {
         self.delete_selected_clips(true);
     }
 
-    fn delete_selected_clips(&mut self, ripple: bool) {
+    pub(crate) fn delete_selected_clips(&mut self, ripple: bool) {
         let Some(clip) = self.focused().selected_clip else {
             // Appendix B row 120, amended by erratum `IN1b`-C-R41: the site
             // fires because nothing is selected.
@@ -2304,6 +2304,8 @@ impl KinewrightApp {
                                         ui.close();
                                     }
                                 }
+                                ui.separator();
+                                self.clipboard_menu(ui);
                                 ui.separator();
                                 if ui.button("Copy attributes").clicked() {
                                     self.clip_attributes_clipboard = Some(clip.id);

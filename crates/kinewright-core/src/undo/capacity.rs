@@ -8,9 +8,10 @@ use crate::{
     InvestigatorPreferences, Keyframe, LinkId, LossBound, LossCode, LossRow, LossSite, LutAsset,
     LutAssetId, LutAssetKind, LutAssetSource, Marker, MarkerId, MediaAsset, MediaBin, MediaCatalog,
     MediaCounts, MediaKind, MediaSourceFingerprint, MotionFollower, MotionTrack, OpenComposite,
-    Operation, PanLaw, ParamValue, Rational, RelinkCandidate, RemoteLocator, SolidColor,
-    SourceSelect, StringOut, StringOutId, SyncGroup, SyncGroupId, SyncGroupMember, TemplateField,
-    TemplateFields, TimeCode, Title, Track, TrackId, TrackKind, TrackMix, Transition,
+    Operation, PanLaw, ParamValue, PastedClip, Rational, RelinkCandidate, RemoteLocator,
+    SolidColor, SourceSelect, StringOut, StringOutId, SyncGroup, SyncGroupId, SyncGroupMember,
+    TemplateField, TemplateFields, TimeCode, Title, Track, TrackId, TrackKind, TrackMix,
+    Transition,
 };
 use std::{collections::BTreeMap, mem::size_of, path::PathBuf};
 /// Source capacity and canonical wire replay capacity are both admitted.
@@ -328,6 +329,7 @@ fields!(Track {
     sync_lock,
     clips
 });
+fields!(PastedClip { track, clip });
 fields!(Marker {
     id,
     position,
@@ -988,6 +990,7 @@ impl Heap for Operation {
                 composite,
                 operation,
             } => sum([composite.measured(layout), operation.measured(layout)]),
+            Self::PasteClips { mode: _, clips } => clips.measured(layout),
         }
     }
 }

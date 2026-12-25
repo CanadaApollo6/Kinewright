@@ -1,5 +1,6 @@
 use super::{Error, RoleBounds, capacity, capacity::Heap, encoded_bytes, metrics};
 use crate::Operation as O;
+use crate::operation::{overwrite, paste};
 use crate::{Document, Operation, replay_budget::ReplayBudget};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -80,10 +81,10 @@ fn array_growth<T>(values: &Vec<T>) -> u64 {
 /// Reserve for both split boundaries, including pieces discarded at the end.
 fn overwrite_fan_out(
     timeline: crate::Timeline<'_>,
-    moves: &[crate::ClipMove],
+    covered: Result<overwrite::Covered, crate::OpError>,
 ) -> Result<(u64, u64), Error> {
-    let Ok(covered) = crate::operation::overwrite::coverage(timeline, moves) else {
-        // Core will reject the drop before making any copies.
+    let Ok(covered) = covered else {
+        // Core will reject the edit before making any copies.
         return Ok((0, 0));
     };
     let (mut live, mut encoded) = (0_u64, 0_u64);
@@ -158,15 +159,19 @@ pub(super) fn reservation(
     let tracks = shot.map_or(&document.tracks, |shot| &shot.tracks);
     let markers = shot.map_or(&document.markers, |shot| &shot.markers);
     let mix = shot.map_or(&document.audio_mix, |shot| &shot.audio_mix);
+    let timeline = shot
+        .and_then(|shot| document.composite_timeline(shot.id))
+        .unwrap_or_else(|| document.timeline());
     let operation = operation.edit();
     let (fan_live, fan_encoded) = match operation {
         O::BreakComposite { clips } => break_fan_out(document, tracks, mix, clips)?,
         O::OverwriteMove { moves } => {
-            let timeline = shot
-                .and_then(|shot| document.composite_timeline(shot.id))
-                .unwrap_or_else(|| document.timeline());
-            overwrite_fan_out(timeline, moves)?
+            overwrite_fan_out(timeline, overwrite::coverage(timeline, moves))?
         }
+        O::PasteClips {
+            mode: crate::ThreePointMode::Overwrite,
+            clips,
+        } => overwrite_fan_out(timeline, paste::coverage(timeline, clips))?,
         _ => (0, 0),
     };
     let copied = copied.saturating_add(fan_live);
@@ -264,6 +269,7 @@ pub(super) fn reservation(
         | O::TrimClip { .. }
         | O::MoveClip { .. }
         | O::OverwriteMove { .. }
+        | O::PasteClips { .. }
         | O::ThreePointEdit { .. }
         | O::PatchedThreePointEdit { .. }
         | O::SlipClip { .. }

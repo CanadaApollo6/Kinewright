@@ -1,5 +1,7 @@
 pub(crate) mod overwrite;
 pub use overwrite::ClipMove;
+pub(crate) mod paste;
+pub use paste::PastedClip;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use schemars::JsonSchema;
@@ -558,6 +560,13 @@ pub enum Operation {
         composite: CompositeId,
         /// Any operation except another `InComposite`.
         operation: Box<Operation>,
+    },
+    /// Put whole clips on tracks in one edit. Each has its new id, place and
+    /// link already chosen. `overwrite` replaces what they land on. `insert`
+    /// first opens one gap, from the first clip's start to the last one's end.
+    PasteClips {
+        mode: ThreePointMode,
+        clips: Vec<PastedClip>,
     },
 }
 
@@ -1854,6 +1863,7 @@ fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<(), OpError> 
             doc.enter(previous)?;
             Ok(())
         }
+        Operation::PasteClips { mode, clips } => paste::apply(doc, *mode, clips),
     }
 }
 
@@ -6779,7 +6789,8 @@ impl Operation {
             | Self::SetTemplateFields { .. }
             | Self::RemoveComposite { .. }
             | Self::MakeComposite { .. }
-            | Self::BreakComposite { .. } => IncidentSubject::Project,
+            | Self::BreakComposite { .. }
+            | Self::PasteClips { .. } => IncidentSubject::Project,
             // Whatever the edit inside the shot is about.
             Self::InComposite { operation, .. } => operation.incident_subject(),
         }
@@ -7106,7 +7117,7 @@ mod tests {
     /// Read off `Operation`'s own declaration — which id fields the variant
     /// carries — rather than off the accessor, so a variant that answers with
     /// the wrong kind fails here (review-2 S4).
-    const OPERATION_SUBJECTS: [(&str, &str); 78] = [
+    const OPERATION_SUBJECTS: [(&str, &str); 79] = [
         ("SetMotionTrack", "Project"),
         ("AddAsset", "Asset"),
         ("RelinkAsset", "Asset"),
@@ -7185,6 +7196,7 @@ mod tests {
         ("MakeComposite", "Project"),
         ("BreakComposite", "Project"),
         ("InComposite", "Inner"),
+        ("PasteClips", "Project"),
     ];
 
     /// `IN1b` §9 clause 1: the match is exhaustive over all `OpError`
@@ -7444,8 +7456,8 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 78, "`Operation` has 78 distinct variants");
-        assert_eq!(implemented.len(), 78, "the accessor covers every variant");
+        assert_eq!(declared.len(), 79, "`Operation` has 79 distinct variants");
+        assert_eq!(implemented.len(), 79, "the accessor covers every variant");
         for (variant, kind) in &declared {
             assert_eq!(
                 implemented.get(variant),

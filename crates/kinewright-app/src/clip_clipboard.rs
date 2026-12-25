@@ -1,0 +1,298 @@
+//! Copying, cutting, pasting and duplicating clips on the timeline on screen.
+//!
+//! The copied clips stay in this app. Only their count goes to the system
+//! clipboard, because the window system reports a paste key only while there is
+//! some text to paste.
+
+use std::sync::Arc;
+
+use eframe::egui;
+use kinewright_core::{
+    ClipId, CompositeId, CopiedClips, Document, Operation, PasteError, PastePlan, ThreePointMode,
+    TimeCode, TrackId,
+};
+use kinewright_project::operation_actor::Notification;
+
+use crate::{
+    app::KinewrightApp,
+    graphic_copy_ui::{refuses, reply_lost},
+    keys::KeyAction,
+    mixer_ui::record_strip_rect,
+    selection::Selection,
+    shots::refusal,
+};
+
+#[derive(Default)]
+pub(crate) struct ClipClipboard {
+    held: Option<Held>,
+    pasting: Option<Pasting>,
+}
+
+/// Copied clips, and the open project they came from.
+struct Held {
+    session: u64,
+    clips: CopiedClips,
+}
+
+/// A paste the project has not shown yet.
+struct Pasting {
+    session: u64,
+    timeline: CompositeId,
+    clips: Vec<ClipId>,
+    new_tracks: Vec<TrackId>,
+    /// Where the playhead was, and where it goes once the clips are there.
+    playhead: Option<(TimeCode, TimeCode)>,
+}
+
+impl Pasting {
+    fn sent(&self, operation: &Operation) -> bool {
+        match operation.edit() {
+            Operation::AddTrack { track } => self.new_tracks.first() == Some(&track.id),
+            Operation::PasteClips { clips, .. } => {
+                clips.first().map(|pasted| pasted.clip.id) == self.clips.first().copied()
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Where a paste at the playhead starts. The playhead stops on the last frame,
+/// so there it means the end of the timeline.
+fn paste_position(document: &Document, playhead: TimeCode) -> TimeCode {
+    if playhead.0 >= document.duration.0 - 1 {
+        document.duration
+    } else {
+        playhead
+    }
+}
+
+/// The timeline as `plan` leaves it.
+fn pasted(document: &Document, plan: &PastePlan) -> Result<Document, PasteError> {
+    let mut after = document.clone();
+    for operation in &plan.operations {
+        operation.apply(&mut after)?;
+    }
+    Ok(after)
+}
+
+/// Copies of `clips` straight after them: over free space, or else making room
+/// so that nothing is replaced.
+fn duplicate_plan(document: &Document, clips: &CopiedClips) -> Result<PastePlan, PasteError> {
+    let at = clips
+        .start()
+        .checked_add(clips.duration())
+        .ok_or(kinewright_core::OpError::TimeOverflow)?;
+    let plan = clips.paste(document, at, ThreePointMode::Overwrite)?;
+    let after = pasted(document, &plan)?;
+    let untouched = document
+        .tracks
+        .iter()
+        .flat_map(|track| &track.clips)
+        .all(|clip| after.clip(clip.id) == Some(clip));
+    if untouched {
+        Ok(plan)
+    } else {
+        clips.paste(document, at, ThreePointMode::Insert)
+    }
+}
+
+fn count(clips: usize) -> String {
+    if clips == 1 {
+        "1 clip".to_owned()
+    } else {
+        format!("{clips} clips")
+    }
+}
+
+impl KinewrightApp {
+    /// Take the selected clips, or say why there is nothing to take.
+    fn selected_copy(&mut self) -> Option<CopiedClips> {
+        if self.focused().transcript_selection.is_some() {
+            "Words are selected in the transcript. Select clips on the timeline instead."
+                .clone_into(&mut self.status);
+            return None;
+        }
+        let copied = CopiedClips::copy(self.focused().view(), &self.focused().selected_clips());
+        copied.map_err(|error| self.status = error.to_string()).ok()
+    }
+
+    pub(crate) fn copy_selected_clips(&mut self, ctx: &egui::Context) -> bool {
+        // Text selected in a label is copied as text.
+        if label_text_selected(ctx) {
+            return false;
+        }
+        let Some(clips) = self.selected_copy() else {
+            return false;
+        };
+        let count = count(clips.len());
+        ctx.copy_text(format!("{count} from Kinewright"));
+        self.status = format!("Copied {count}");
+        self.clip_clipboard.held = Some(Held {
+            session: self.focused().id,
+            clips,
+        });
+        true
+    }
+
+    pub(crate) fn cut_selected_clips(&mut self, ctx: &egui::Context) {
+        if !self.refuse_ja1_manual_edit() && self.copy_selected_clips(ctx) {
+            self.delete_selected_clips(self.ripple_mode);
+        }
+    }
+
+    pub(crate) fn paste_clips_at_playhead(&mut self, mode: ThreePointMode) {
+        let session = self.focused();
+        let playhead = session.position;
+        let at = paste_position(session.view(), playhead);
+        let Some(held) = &self.clip_clipboard.held else {
+            "Copy clips on the timeline first.".clone_into(&mut self.status);
+            return;
+        };
+        if held.session != session.id && !held.clips.stands_alone() {
+            "These clips use media, looks or composite shots of another project, so they can only \
+             be pasted there."
+                .clone_into(&mut self.status);
+            return;
+        }
+        let plan = held.clips.paste(session.view(), at, mode);
+        let end = TimeCode(at.0.saturating_add(held.clips.duration().0));
+        self.send_paste(plan, Some((playhead, end)));
+    }
+
+    pub(crate) fn duplicate_selected_clips(&mut self) {
+        if let Some(clips) = self.selected_copy() {
+            let plan = duplicate_plan(self.focused().view(), &clips);
+            self.send_paste(plan, None);
+        }
+    }
+
+    fn send_paste(
+        &mut self,
+        plan: Result<PastePlan, PasteError>,
+        playhead: Option<(TimeCode, TimeCode)>,
+    ) {
+        if self.refuse_ja1_manual_edit() {
+            return;
+        }
+        let session = self.focused();
+        // Clip ids are chosen from the project on screen, so a second paste
+        // waits until it shows the first.
+        if let Some(pasting) = &self.clip_clipboard.pasting
+            && pasting.session == session.id
+            && !reply_lost(session)
+        {
+            "Still pasting. Try again in a moment.".clone_into(&mut self.status);
+            return;
+        }
+        let document = Arc::clone(session.view());
+        let (id, timeline) = (session.id, session.open_timeline());
+        let checked = plan.and_then(|plan| {
+            pasted(&document, &plan)?;
+            Ok(plan)
+        });
+        match checked {
+            Ok(plan) => {
+                self.clip_clipboard.pasting = Some(Pasting {
+                    session: id,
+                    timeline,
+                    clips: plan.clips,
+                    new_tracks: plan.new_tracks,
+                    playhead,
+                });
+                self.send_operations(plan.operations);
+            }
+            Err(PasteError::Operation(error)) => self.status = refusal(&document, &error),
+            Err(PasteError::ShotInsideItself(shot)) => {
+                self.status = refusal(
+                    &document,
+                    &kinewright_core::OpError::CompositeContainsItself(shot),
+                );
+            }
+            Err(error) => self.status = error.to_string(),
+        }
+    }
+
+    /// Follow a paste the project turned down, so another can be made.
+    pub(crate) fn observe_paste_reply(&mut self, project_index: usize, reply: &Notification) {
+        let session = self.projects[project_index].id;
+        self.clip_clipboard.pasting.take_if(|pasting| {
+            pasting.session == session && refuses(reply, |operation| pasting.sent(operation))
+        });
+    }
+
+    /// Select clips that were just pasted and put the playhead after them.
+    /// Also let go of copied clips whose media has left the project: its id may
+    /// later belong to other media.
+    pub(crate) fn settle_paste(&mut self, project_index: usize) {
+        let session = &mut self.projects[project_index];
+        let clipboard = &mut self.clip_clipboard;
+        clipboard.held.take_if(|held| {
+            held.session == session.id && held.clips.check_project(&session.document).is_err()
+        });
+        let Some(pasted) = clipboard.pasting.take_if(|pasting| {
+            pasting.session == session.id
+                && pasting.clips.first().is_some_and(|clip| {
+                    session.document.timeline_of_clip(*clip) == Some(pasting.timeline)
+                })
+        }) else {
+            return;
+        };
+        if session.open_timeline() != pasted.timeline {
+            return;
+        }
+        session.selected_marker = None;
+        session.selected_asset = None;
+        session.reconcile_source_state();
+        session.set_selection(Selection::of(pasted.clips));
+        if let Some((from, to)) = pasted.playhead
+            && session.position == from
+            && !self.playing
+        {
+            session.position = to;
+            session.keep_position_inside();
+        }
+    }
+
+    /// The clipboard entries of the Edit menu and of a clip's own menu.
+    pub(crate) fn clipboard_menu(&mut self, ui: &mut egui::Ui) {
+        let selected = self.focused().selected_clip.is_some();
+        let held = self.clip_clipboard.held.is_some();
+        for (action, name, label, enabled) in [
+            (KeyAction::Cut, "menu_cut", "Cut", selected),
+            (KeyAction::Copy, "menu_copy", "Copy", selected),
+            (KeyAction::Paste, "menu_paste", "Paste", held),
+            (
+                KeyAction::PasteInsert,
+                "menu_paste_insert",
+                "Paste and make room",
+                held,
+            ),
+            (
+                KeyAction::Duplicate,
+                "menu_duplicate",
+                "Duplicate",
+                selected,
+            ),
+        ] {
+            let shortcut = crate::keys::KEYMAP
+                .iter()
+                .find(|binding| binding.action == action)
+                .map_or("", |binding| binding.shortcut);
+            let button = ui.add_enabled(enabled, egui::Button::new(label).shortcut_text(shortcut));
+            record_strip_rect(name, button.rect);
+            if button.clicked() {
+                self.perform_key_action(action, ui.ctx());
+                ui.close();
+            }
+        }
+    }
+}
+
+fn label_text_selected(ctx: &egui::Context) -> bool {
+    ctx.plugin_opt::<egui::text_selection::LabelSelectionState>()
+        .is_some_and(|labels| labels.lock().has_selection())
+}
+
+#[cfg(test)]
+#[path = "clip_clipboard_tests.rs"]
+mod tests;

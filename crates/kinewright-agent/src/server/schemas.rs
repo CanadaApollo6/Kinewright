@@ -2096,6 +2096,12 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         )
         .with_annotations(read_only()),
         Tool::new(
+            "plan_paste_clips",
+            "Copy or cut timeline clips and paste them elsewhere as one plan, keeping their spacing and tracks. Copies keep source range, speed, effects and keys, blend mode, level, envelope, fades, title, transition and links among the copied clips. Motion track links and markers stay with the originals. Works between the main timeline and composite shots with the same frame rate. overwrite replaces what the copies land on. insert moves later clips on synced tracks along first. Returns the new clip ids and the replaced or shortened ones. Review the prepared_edit_plan before commit_edit_plan.",
+            schema_object::<super::paste_clips::Request>(),
+        )
+        .with_annotations(read_only()),
+        Tool::new(
             "get_source_info",
             "Inspect one asset as source media with optional exact source-frame in/out marks. Returns the evidence snapshot's timeline_revision, typed compatible video/audio destinations with track ids and sync-lock state, technical metadata, cached transcript words, speaker labels, scene boundaries, beats, and analysis lifecycle for that range.",
             schema_object::<SourceInfoArgs>(),

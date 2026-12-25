@@ -3,8 +3,8 @@ use std::collections::HashSet;
 
 use eframe::egui;
 use kinewright_core::{
-    ClipContent, FrameRounding, IncidentSubject, LabelIncident, TimeCode, clip_effective_fps,
-    map_frames_with_rounding,
+    ClipContent, FrameRounding, IncidentSubject, LabelIncident, ThreePointMode, TimeCode,
+    clip_effective_fps, map_frames_with_rounding,
 };
 
 use crate::app::{KinewrightApp, MaterialTab};
@@ -43,10 +43,15 @@ pub(crate) enum KeyAction {
     Mixer,
     Help,
     Tool(TimelineTool),
+    Copy,
+    Cut,
+    Paste,
+    PasteInsert,
+    Duplicate,
 }
 
 #[cfg(test)]
-const ALL_ACTIONS: [KeyAction; 31] = [
+const ALL_ACTIONS: [KeyAction; 36] = [
     KeyAction::TogglePlayback,
     KeyAction::LoopCut,
     KeyAction::Split,
@@ -78,6 +83,11 @@ const ALL_ACTIONS: [KeyAction; 31] = [
     KeyAction::Tool(TimelineTool::Roll),
     KeyAction::Tool(TimelineTool::Slip),
     KeyAction::Tool(TimelineTool::Slide),
+    KeyAction::Copy,
+    KeyAction::Cut,
+    KeyAction::Paste,
+    KeyAction::PasteInsert,
+    KeyAction::Duplicate,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -90,7 +100,7 @@ pub(crate) struct KeyBinding {
     pub(crate) description: &'static str,
 }
 
-pub(crate) const KEYMAP: [KeyBinding; 33] = [
+pub(crate) const KEYMAP: [KeyBinding; 38] = [
     KeyBinding {
         key: egui::Key::Space,
         ctrl: false,
@@ -355,21 +365,70 @@ pub(crate) const KEYMAP: [KeyBinding; 33] = [
         shortcut: "U",
         description: "Slide a clip between its neighbors",
     },
+    KeyBinding {
+        key: egui::Key::C,
+        ctrl: true,
+        shift: false,
+        action: KeyAction::Copy,
+        shortcut: "Ctrl+C",
+        description: "Copy the selected clips",
+    },
+    KeyBinding {
+        key: egui::Key::X,
+        ctrl: true,
+        shift: false,
+        action: KeyAction::Cut,
+        shortcut: "Ctrl+X",
+        description: "Cut the selected clips",
+    },
+    KeyBinding {
+        key: egui::Key::V,
+        ctrl: true,
+        shift: false,
+        action: KeyAction::Paste,
+        shortcut: "Ctrl+V",
+        description: "Paste clips at the playhead, over what is there",
+    },
+    KeyBinding {
+        key: egui::Key::V,
+        ctrl: true,
+        shift: true,
+        action: KeyAction::PasteInsert,
+        shortcut: "Ctrl+Shift+V",
+        description: "Paste clips at the playhead and move later clips along",
+    },
+    KeyBinding {
+        key: egui::Key::D,
+        ctrl: true,
+        shift: false,
+        action: KeyAction::Duplicate,
+        shortcut: "Ctrl+D",
+        description: "Duplicate the selected clips straight after them",
+    },
 ];
 
 /// The first shortcut pressed this frame, matched on the modifiers each press
 /// carries. `InputState::modifiers` is what is held when the frame ends, which
 /// would turn a quick Ctrl+S in a slow frame into a bare S.
+///
+/// Ctrl with C, X or V arrives as a clipboard event instead of a press, with no
+/// modifiers of its own.
 fn pressed_action(input: &egui::InputState) -> Option<KeyAction> {
+    let shift = input.modifiers.shift;
     input.events.iter().find_map(|event| {
-        let egui::Event::Key {
-            key,
-            pressed: true,
-            modifiers,
-            ..
-        } = event
-        else {
-            return None;
+        let (key, modifiers) = match event {
+            egui::Event::Copy if shift => return Some(KeyAction::ColorQc),
+            egui::Event::Copy => return Some(KeyAction::Copy),
+            egui::Event::Cut => return Some(KeyAction::Cut),
+            egui::Event::Paste(_) if shift => return Some(KeyAction::PasteInsert),
+            egui::Event::Paste(_) => return Some(KeyAction::Paste),
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => (key, modifiers),
+            _ => return None,
         };
         KEYMAP
             .iter()
@@ -428,11 +487,11 @@ impl KinewrightApp {
                 self.status = "Widen the window to show the timeline and loop a cut.".into();
                 return;
             }
-            self.perform_key_action(action);
+            self.perform_key_action(action, ctx);
         }
     }
 
-    fn perform_key_action(&mut self, action: KeyAction) {
+    pub(crate) fn perform_key_action(&mut self, action: KeyAction, ctx: &egui::Context) {
         if self.focused().studio.selection.is_some()
             && !matches!(
                 action,
@@ -504,6 +563,13 @@ impl KinewrightApp {
             }
             KeyAction::Help => self.help_open = true,
             KeyAction::Tool(tool) => self.timeline_tool = tool,
+            KeyAction::Copy => {
+                self.copy_selected_clips(ctx);
+            }
+            KeyAction::Cut => self.cut_selected_clips(ctx),
+            KeyAction::Paste => self.paste_clips_at_playhead(ThreePointMode::Overwrite),
+            KeyAction::PasteInsert => self.paste_clips_at_playhead(ThreePointMode::Insert),
+            KeyAction::Duplicate => self.duplicate_selected_clips(),
         }
     }
 
@@ -662,7 +728,7 @@ mod tests {
             .collect::<HashSet<_>>();
         assert_eq!(bindings.len(), KEYMAP.len(), "duplicate key binding");
 
-        assert_eq!(KEYMAP.len(), 33);
+        assert_eq!(KEYMAP.len(), 38);
         let actions = KEYMAP
             .iter()
             .map(|binding| binding.action)
@@ -716,6 +782,33 @@ mod tests {
             tapped(egui::Key::Y, egui::Modifiers::NONE),
             Some(KeyAction::Tool(TimelineTool::Slip))
         );
+    }
+
+    /// The window system turns these presses into clipboard events, so the key
+    /// bindings alone would never fire in the real window.
+    #[test]
+    fn clipboard_events_reach_their_actions() {
+        let sent = |event, modifiers| {
+            let ctx = egui::Context::default();
+            let mut action = None;
+            let input = egui::RawInput {
+                modifiers,
+                events: vec![event],
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| action = ui.ctx().input(pressed_action));
+            action
+        };
+        let (ctrl, both) = (
+            egui::Modifiers::CTRL,
+            egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+        );
+        let paste = || egui::Event::Paste("text".to_owned());
+        assert_eq!(sent(egui::Event::Copy, ctrl), Some(KeyAction::Copy));
+        assert_eq!(sent(egui::Event::Cut, ctrl), Some(KeyAction::Cut));
+        assert_eq!(sent(paste(), ctrl), Some(KeyAction::Paste));
+        assert_eq!(sent(paste(), both), Some(KeyAction::PasteInsert));
+        assert_eq!(sent(egui::Event::Copy, both), Some(KeyAction::ColorQc));
     }
 
     /// AU1 §7 item 23: the mixer is reachable, and on the binding the contract

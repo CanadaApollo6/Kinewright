@@ -64,6 +64,59 @@ selection has landed. An invalid cut leaves the timeline unchanged. A single
 undo restores the entire drop, including everything it replaced. The agent's
 `move_clip` still rejects overlaps.
 
+## Copy, cut, paste and duplicate
+
+| To | Do this |
+| --- | --- |
+| Copy or cut the selected clips | Ctrl+C or Ctrl+X |
+| Paste at the playhead, over what is there | Ctrl+V |
+| Paste at the playhead and move later clips along | Ctrl+Shift+V |
+| Repeat the selection straight after itself | Ctrl+D |
+
+The same entries are in the **Edit** menu and in a clip's own menu. Each one is a
+single undo step. A cut removes clips the way Delete does, so it closes the gap when
+ripple editing is on.
+
+A copy takes the selected clips and the clips linked to them. Pasting keeps their
+spacing, their tracks and everything on them: source range, speed, effects and keys,
+blend mode, opacity, sound level and envelopes, titles and transitions. Afterwards
+the new clips are selected and the playhead is behind them, so pasting again
+continues the row.
+
+- **IDs.** Every pasted clip gets a new one. Clips that were linked to each other are
+  linked again under a new link. A link to a clip that was not copied is dropped.
+- **Transitions.** A transition belongs to the clip that comes in, so its copy keeps
+  it even when the clip before it was not copied.
+- **Tracks.** Clips go back to the tracks they came from. On another timeline they go
+  to the tracks in the same places, counting video and audio apart. Missing tracks
+  are added.
+- **Motion tracks.** A copy of a clip that follows a tracked subject keeps the movement
+  as ordinary keyframes. It is not linked to the track, so tracking again changes only
+  the original.
+- **Markers** are notes on the timeline and are not copied. Pasting with room moves
+  them along with the clips behind the playhead.
+- **The end of the timeline.** The playhead stops on the last frame. Pasting there
+  adds the clips after that frame and does not replace it.
+- **Duplicate** uses the free space after the selection. If there is not enough, it
+  moves later clips along, so it never replaces anything.
+- **Composite shots.** Clips can be pasted from one timeline to another in the project,
+  and a pasted shot shows the same shot. A shot is refused inside itself, at any
+  depth. Timelines with different frame rates refuse each other's clips.
+
+Copied clips stay in the app and are not written anywhere. The system clipboard only
+gets a line such as `2 clips from Kinewright`, because the window system reports a paste key
+only while there is text to paste. In a text field these keys work on text. Text
+selected in a label is copied as text.
+
+Titles, colours and adjustment layers without a look can be pasted into another open
+project. Clips that use media, a look or a composite shot are refused there,
+because their IDs mean something else in that project. If an undo takes the
+media of copied clips out of the project, the copy is let go.
+
+`PasteClips` puts whole clips on their tracks as one operation, so 500 clips are checked
+once and undone once. It refuses IDs that are in use. An agent uses
+[`plan_paste_clips`](AGENT-EDITING-REVIEW.md#copy-and-paste-clips).
+
 ## Markers
 
 Markers live on `Document` and contain an id, project-frame position, label,

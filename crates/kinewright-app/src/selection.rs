@@ -60,7 +60,7 @@ impl Selection {
         }
     }
 
-    fn of(clips: impl IntoIterator<Item = ClipId>) -> Self {
+    pub(crate) fn of(clips: impl IntoIterator<Item = ClipId>) -> Self {
         let mut clips = clips.into_iter();
         let main = clips.next();
         Self {
