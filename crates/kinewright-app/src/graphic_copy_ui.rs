@@ -804,7 +804,7 @@ fn hold_note(hold: Hold) -> String {
         format!("frames {}–{last}", hold.start)
     };
     format!(
-        "The shot holds still on {frames}. Use at least {}.",
+        "Holds still: {frames} · Shortest: {}",
         frame_count(hold.minimum_duration)
     )
 }
