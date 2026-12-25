@@ -69,6 +69,11 @@ struct LayerParams {
     coverage_on: f32,
     // Word offset of the mask's window block in the grade buffer, 0 for none.
     mask_block: f32,
+    key_method: f32,
+    key_screen_removal: f32,
+    key_screen_softness: f32,
+    key_screen_spill: f32,
+    key_screen_balance: f32,
 };
 
 // `header.w` values past any colour node's index: show the layer's key or its
@@ -891,6 +896,75 @@ fn track_matte(position: vec2<f32>, by_luma: bool, invert: bool) -> f32 {
     return select(kept, 1.0 - kept, invert);
 }
 
+// Take a lit screen out of a scene-linear pixel: what is left of its colour,
+// and in `a` how much of the picture is there.  Light adds, so the screen's
+// share is measured and subtracted in linear light, whatever the screen's own
+// brightness is at that pixel.
+//
+// Colours are turned so `x` is the channel the screen is lit in.
+fn screen_key(color: vec3<f32>) -> vec4<f32> {
+    let key = vec3<f32>(
+        decode_bt709(params.key_red),
+        decode_bt709(params.key_green),
+        decode_bt709(params.key_blue),
+    );
+    let red = key.r > key.g && key.r >= key.b;
+    let blue = !red && key.b > key.g;
+    var screen = key.gbr;
+    var c = color.gbr;
+    if red {
+        screen = key;
+        c = color;
+    } else if blue {
+        screen = key.brg;
+        c = color.brg;
+    }
+    let screen_low = min(screen.y, screen.z);
+    let screen_high = max(screen.y, screen.z);
+    let strength = screen.x - (screen_low + screen_high) * 0.5;
+    // A grey has no channel of its own to key by.
+    if strength <= 0.02 {
+        return vec4<f32>(color, 1.0);
+    }
+
+    // Only a pixel that is more the screen's colour than both others holds any
+    // of it, so skin, yellow and every warm colour stay whole.  Past that the
+    // other two count by their mean, which reads a mixture of screen and skin
+    // closer to the truth than the larger one does.
+    let low = min(c.y, c.z);
+    let high = max(c.y, c.z);
+    let over = c.x - high;
+    let trust = clamp(over / (0.3 * strength), 0.0, 1.0);
+    let light = clamp((over + trust * (high - low) * 0.5) / strength, 0.0, 1.0);
+    let kept = 1.0 - light;
+    let band = max((1.0 - params.key_screen_removal) * params.key_screen_softness, 0.0001);
+    let alpha = clamp((kept - params.key_screen_removal) / band, 0.0, 1.0);
+    if light > 0.0 {
+        c = (c - light * screen) / max(max(alpha, kept), 0.001);
+    }
+
+    // Screen light that fell on the subject: whatever the main channel has
+    // beyond a point between the other two.  A colour far past it with no
+    // screen behind it is the subject's own, such as a yellow shirt.
+    let clean_low = min(c.y, c.z);
+    let clean_high = max(c.y, c.z);
+    let limit = mix(clean_low, clean_high, params.key_screen_balance);
+    if c.x > limit {
+        let vivid = (c.x - (clean_low + clean_high) * 0.5) / strength;
+        let own_color = smoothstep(0.2, 0.35, vivid) * (1.0 - min(light * 10.0, 1.0));
+        let screen_limit = mix(screen_low, screen_high, params.key_screen_balance);
+        let fell = (c.x - limit) / max(screen.x - screen_limit, 0.02);
+        let taken = fell * params.key_screen_spill * (1.0 - own_color);
+        c = max(c - taken * screen, min(c, vec3<f32>(0.0)));
+    }
+    if red {
+        return vec4<f32>(c, alpha);
+    } else if blue {
+        return vec4<f32>(c.yzx, alpha);
+    }
+    return vec4<f32>(c.zxy, alpha);
+}
+
 @fragment
 fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let word = u32(round(params.blend_mode));
@@ -1022,7 +1096,14 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // continues down the pipeline is never clamped.  This runs whether or not
     // a legacy display stage is active, and after it so a legacy + key stack
     // keeps its established behaviour.
-    if params.key_threshold >= 0.0 {
+    if params.key_threshold >= 0.0 && params.key_method > 0.5 {
+        let keyed = screen_key(output_linear);
+        if grade_buffer.header.w == KEY_VIEW {
+            return vec4<f32>(vec3<f32>(keyed.a), 1.0);
+        }
+        output_linear = keyed.rgb;
+        alpha *= keyed.a;
+    } else if params.key_threshold >= 0.0 {
         // Only the distance uses the clamped copy: the key colour is a
         // display-coded 0..1 triple, so comparing against an over-range value
         // would report a distance the operator cannot reason about.

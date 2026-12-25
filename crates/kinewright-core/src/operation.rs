@@ -5414,7 +5414,8 @@ fn validate_curve(
 /// every qualifier scalar, keeps every interpolation.
 ///
 /// A mask's `window_count` and `combine_token`, and each of its windows'
-/// `shape_token` and `invert`, follow the matte rule.
+/// `shape_token` and `invert`, follow the matte rule, and so does a chroma
+/// key's `method_token`.
 ///
 /// AU2 §2.2 adds an audio branch: on any [`is_audio_effect`] name, `bypass`,
 /// `detector`, and `true_peak` are hold-only and nothing else is — a frequency,
@@ -5431,6 +5432,9 @@ pub fn is_hold_only_parameter(effect_name: &str, name: &str) -> bool {
     }
     if effect_name == "mask" {
         return crate::mask_windows::is_hold_only_mask_parameter(name);
+    }
+    if effect_name == "chroma_key" {
+        return name == crate::KEY_METHOD_PARAMETER;
     }
     let Some(kind) = crate::ColorNodeKind::from_effect_name(effect_name) else {
         return false;

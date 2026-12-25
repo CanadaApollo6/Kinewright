@@ -228,6 +228,8 @@ mod pf1_s2c_witness;
 mod project_format_fixtures;
 #[cfg(test)]
 mod project_format_layout;
+#[cfg(test)]
+mod screen_key_fixtures;
 mod still_orientation;
 
 use ffmpeg_next as ffmpeg;

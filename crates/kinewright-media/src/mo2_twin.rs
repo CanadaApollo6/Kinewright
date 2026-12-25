@@ -282,7 +282,10 @@ fn shade(
     if p.legacy_stage_active > 0.5 {
         rgb = legacy(p, rgb, cube);
     }
-    if p.key_threshold >= 0.0 {
+    if p.key_threshold >= 0.0 && p.key_method > 0.5 {
+        let (clean, kept) = super::screen_key_twin::screen_key(p, rgb);
+        (rgb, alpha) = (clean, alpha * kept);
+    } else if p.key_threshold >= 0.0 {
         let key = [p.key_red, p.key_green, p.key_blue];
         let coded = rgb.map(|v| encode_bt709(v).clamp(0.0, 1.0));
         let distance = (0..3)

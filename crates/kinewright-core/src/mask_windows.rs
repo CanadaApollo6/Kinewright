@@ -82,7 +82,7 @@ const fn control(name: &'static str, max: i64) -> EffectParameterDescriptor {
 
 /// The original seven parameters, the two that join windows, then the windows.
 pub(crate) const fn with_mask_windows(
-    single: [EffectParameterDescriptor; SINGLE_SHAPE_PARAMETER_COUNT],
+    single: &[EffectParameterDescriptor; SINGLE_SHAPE_PARAMETER_COUNT],
 ) -> [EffectParameterDescriptor; MASK_PARAMETER_COUNT] {
     let mut parameters = [control(MASK_WINDOW_COUNT_PARAMETER, 4); MASK_PARAMETER_COUNT];
     let mut index = 0;

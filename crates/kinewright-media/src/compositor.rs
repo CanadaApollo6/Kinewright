@@ -47,7 +47,7 @@ const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 // pre-MO1 word keeps its offset. (The constant used to read 48 with only 46
 // words on either side — two trailing zero words from the CC4 reclaim era;
 // the `as_bytes` length assert below pins the constant to the layout now.)
-const UNIFORM_FLOATS: usize = 57;
+const UNIFORM_FLOATS: usize = 62;
 const UNIFORM_SIZE: u64 = UNIFORM_FLOATS as u64 * 4;
 const UNIFORM_BYTES: usize = UNIFORM_FLOATS * 4;
 /// `vec4<u32>` header of the CC3 grade buffer: active node count, curve
@@ -1390,6 +1390,12 @@ pub(crate) struct LayerParams {
     pub(crate) coverage_on: f32,
     /// Where the windows of a mask start in the grade buffer, 0 for none.
     mask_block: f32,
+    /// 0 keys by distance from a colour, 1 takes a lit screen out.
+    key_method: f32,
+    key_screen_removal: f32,
+    key_screen_softness: f32,
+    key_screen_spill: f32,
+    key_screen_balance: f32,
 }
 
 impl Default for LayerParams {
@@ -1454,6 +1460,11 @@ impl Default for LayerParams {
             coverage_axis: 0.0,
             coverage_on: 0.0,
             mask_block: 0.0,
+            key_method: 0.0,
+            key_screen_removal: 0.0,
+            key_screen_softness: 0.0,
+            key_screen_spill: 0.0,
+            key_screen_balance: 0.0,
         }
     }
 }
@@ -3768,6 +3779,11 @@ impl LayerParams {
             self.coverage_axis,
             self.coverage_on,
             self.mask_block,
+            self.key_method,
+            self.key_screen_removal,
+            self.key_screen_softness,
+            self.key_screen_spill,
+            self.key_screen_balance,
         ];
         // Compile-forced: the word list and the uniform size agree, so a
         // field added to one side cannot silently desync the other.
@@ -4689,6 +4705,11 @@ pub(crate) fn params_for_at(
                 EffectUniform::KeyThreshold => params.key_threshold = value / 100.0,
                 EffectUniform::KeySoftness => params.key_softness = value / 200.0,
                 EffectUniform::KeySpill => params.key_spill = value / 100.0,
+                EffectUniform::KeyMethod => params.key_method = value,
+                EffectUniform::KeyScreenRemoval => params.key_screen_removal = value / 100.0,
+                EffectUniform::KeyScreenSoftness => params.key_screen_softness = value / 100.0,
+                EffectUniform::KeyScreenSpill => params.key_screen_spill = value / 100.0,
+                EffectUniform::KeyScreenBalance => params.key_screen_balance = value / 100.0,
             }
         }
     }
@@ -4743,6 +4764,9 @@ fn parameter_value(effect: &Effect, descriptor: &EffectParameterDescriptor) -> f
     }
 }
 
+#[cfg(test)]
+#[path = "screen_key_twin.rs"]
+mod screen_key_twin;
 #[cfg(test)]
 #[path = "mo2_twin.rs"]
 pub(crate) mod twin;
@@ -6157,7 +6181,7 @@ mod tests {
     }
 
     /// MO2 R14: exactly four words follow MO1's 52, then the mask's window
-    /// block (208 → 224 → 228 bytes), in this order on both sides of the ABI.
+    /// block (208 → 224 → 228 → 248 bytes), in this order on both sides of the ABI.
     #[test]
     fn mo2_uniform_appends_blend_and_coverage_words_exactly() {
         let params = LayerParams {
@@ -6166,10 +6190,15 @@ mod tests {
             coverage_axis: 54.0,
             coverage_on: 55.0,
             mask_block: 56.0,
+            key_method: 57.0,
+            key_screen_removal: 58.0,
+            key_screen_softness: 59.0,
+            key_screen_spill: 60.0,
+            key_screen_balance: 61.0,
             ..LayerParams::default()
         };
         let bytes = params.as_bytes();
-        assert_eq!((UNIFORM_BYTES, bytes.len()), (228, 228));
+        assert_eq!((UNIFORM_BYTES, bytes.len()), (248, 248));
         for (word, value) in bytes.as_chunks::<4>().0.iter().enumerate().skip(52) {
             assert_eq!(
                 f32::from_le_bytes(*value).to_bits(),
@@ -6182,13 +6211,18 @@ mod tests {
         let fields: Vec<_> = lines
             .filter_map(|line| line.trim().strip_suffix(": f32,"))
             .collect();
-        assert_eq!(fields.len(), 57);
+        assert_eq!(fields.len(), 62);
         let tail = [
             "blend_mode",
             "coverage_edge",
             "coverage_axis",
             "coverage_on",
             "mask_block",
+            "key_method",
+            "key_screen_removal",
+            "key_screen_softness",
+            "key_screen_spill",
+            "key_screen_balance",
         ];
         assert_eq!(fields[52..], tail);
     }

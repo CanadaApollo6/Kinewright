@@ -215,7 +215,11 @@ fn a_single_shape_keeps_its_look_as_a_window() {
     }
 }
 
-fn coverage(r: &mut FrameRenderer, document: &Document, effect: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn coverage(
+    r: &mut FrameRenderer,
+    document: &Document,
+    effect: u64,
+) -> Result<Vec<u8>, String> {
     let (scale, strategy) = (RenderScale::FullResolution, DecodeStrategy::Seek);
     r.render_matte(
         document,

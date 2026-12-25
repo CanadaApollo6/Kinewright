@@ -157,6 +157,17 @@ pub enum EffectUniform {
     /// Every window parameter of a `mask`, read by name through
     /// [`crate::mask_windows`] rather than flattened into the uniform block.
     MaskWindow,
+    /// Which way a `chroma_key` keys.
+    KeyMethod,
+    /// How much of the screen's light a pixel holds before it is all screen.
+    KeyScreenRemoval,
+    /// How wide the edge of a screen key's matte is.
+    KeyScreenSoftness,
+    /// How much of the screen's light on the subject is taken out.
+    KeyScreenSpill,
+    /// Which colour is left where that light was, between the subject's other
+    /// two channels.
+    KeyScreenBalance,
 }
 
 /// The accepted integer domain and neutral value for one effect parameter.
@@ -1810,7 +1821,7 @@ pub const EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
     },
     EffectDescriptor {
         name: "mask",
-        parameters: &crate::mask_windows::with_mask_windows([
+        parameters: &crate::mask_windows::with_mask_windows(&[
             EffectParameterDescriptor {
                 name: "shape_token",
                 min: 1,
@@ -1864,7 +1875,7 @@ pub const EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
     },
     EffectDescriptor {
         name: "chroma_key",
-        parameters: &[
+        parameters: &crate::screen_key::with_screen_key(&[
             EffectParameterDescriptor {
                 name: "key_red",
                 min: 0,
@@ -1907,7 +1918,7 @@ pub const EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
                 neutral: 50,
                 uniform: EffectUniform::KeySpill,
             },
-        ],
+        ]),
     },
     EffectDescriptor {
         name: "audio_gain",

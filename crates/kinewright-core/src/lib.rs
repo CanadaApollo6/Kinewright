@@ -52,6 +52,7 @@ mod project_format;
 mod qa;
 mod replay_budget;
 mod scopes;
+mod screen_key;
 pub mod script_takes;
 mod sound_match;
 mod time;
@@ -327,6 +328,7 @@ pub use scopes::{
     ScopeStatisticsDelta, SignedDelta, VectorscopeDensity, compare_scope_evidence, compare_scopes,
     matte_scoped_frame, measure_scope, measure_scopes,
 };
+pub use screen_key::{KEY_METHOD_PARAMETER, KEY_METHOD_SCREEN, is_screen_color, unkeyed_picture};
 pub use sound_match::{
     LONGEST_SOUND_MATCH_HOURS, SoundMatch, SoundOffset, sound_match_reference, sound_match_too_long,
 };
