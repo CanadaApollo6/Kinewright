@@ -13310,6 +13310,90 @@ async fn template_fields_are_named_inspected_enforced_and_kept_by_copies() {
     server.shutdown();
 }
 
+/// Captions placed at the top to clear a low subject keep their preset, so an
+/// agent can still list them and correct their words.
+#[tokio::test(flavor = "multi_thread")]
+async fn captions_placed_above_a_low_subject_stay_preset_captions() {
+    use kinewright_core::{
+        AssetTranscript, CaptionPreset, ClipContent, Title, TitlePosition, TranscriptWord,
+    };
+
+    // A transcript is tied to its file by hash, so the bytes need not decode.
+    let source = GeneratedMedia::from_bytes("caption-source", "mp4", b"caption source");
+    let mut document = edit_plan_document();
+    document.media_pool[0].path = source.path().to_path_buf();
+    let asset = &document.media_pool[0];
+    let word = |text: &str, start, end| TranscriptWord {
+        text: text.into(),
+        source_start: TimeCode(start),
+        source_end: TimeCode(end),
+        speaker: None,
+    };
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    media
+        .register_transcript(
+            asset,
+            AssetTranscript {
+                asset: asset.id,
+                content_sha256: kinewright_media::sha256_file(&asset.path).unwrap(),
+                source_fps: asset.fps,
+                words: vec![word("Hello", 5, 15), word("there", 16, 30)],
+            },
+        )
+        .unwrap();
+    let core = Core::for_test(document).unwrap();
+    let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+
+    let added = invoke_capability(
+        &client,
+        "add_styled_captions",
+        json!({"expected_revision": 0, "preset": "social", "subject_y_percent": 75}),
+    )
+    .await;
+    assert_eq!(added.is_error, Some(false), "{added:?}");
+
+    let listed = invoke_capability(&client, "get_captions", json!({})).await;
+    let listed = listed.structured_content.unwrap();
+    assert_eq!(listed["total"], 1, "{listed}");
+    let caption = &listed["captions"][0];
+    assert_eq!(caption["text"], "Hello there");
+    assert_eq!(caption["preset"], "social");
+    let clip = ClipId(caption["clip_id"].as_u64().unwrap());
+    let social_at_top = |text: &str| {
+        ClipContent::Title(Title {
+            position: TitlePosition::Top,
+            ..CaptionPreset::Social.title(text)
+        })
+    };
+    assert_eq!(
+        query_document(&core).clip(clip).unwrap().content,
+        social_at_top("Hello there")
+    );
+
+    let corrected = invoke_capability(
+        &client,
+        "plan_caption_corrections",
+        json!({
+            "expected_revision": 1,
+            "corrections": [{"clip_id": clip, "text": "Hello, there."}]
+        }),
+    )
+    .await;
+    assert_eq!(corrected.is_error, Some(false), "{corrected:?}");
+    au5_commit_prepared(&client, &corrected.structured_content.unwrap()).await;
+    assert_eq!(
+        query_document(&core).clip(clip).unwrap().content,
+        social_at_top("Hello, there.")
+    );
+
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
 #[path = "mcp_server/review_range.rs"]
 mod review_range;
 

@@ -10,15 +10,15 @@ building, matching the transcript panel's editing view.
 Input words are already ordered and de-duplicated. A cue is accumulated from
 their half-open project ranges. The builder applies these boundaries in order:
 
-1. Break before a word when the gap after the preceding word exceeds half a
+1. Break when the asset, clip or speaker changes, or when the gap exceeds half a
    second. Half a second is `round(project_fps / 2)` frames using the same
    integer nearest-rounding style as transcript cut margins.
 2. Break after a word ending in `.`, `!`, or `?`. Closing straight or curly
    quotes, parentheses, brackets, and braces are ignored when checking the
    final punctuation.
-3. Break before a word when joining it with single spaces would make the cue
-   longer than 42 Unicode characters. An individual word longer than the
-   limit remains one cue.
+3. Look for a phrase boundary within 48 characters, counting the spaces
+   between words. A single word can exceed the limit. The Clean preset's
+   separate QA check flags cues above 42 characters, even across two lines.
 
 These rules prioritize natural sentence boundaries, avoid leaving a caption
 visible across a meaningful silence, and keep unscripted fragments short
@@ -66,7 +66,23 @@ one batch containing:
 
 Caption titles use the sanctioned Small font-size token (`0`, 40 px at 1080
 lines), the default `text-primary` color token (`0`), `LowerThird` position, a
-background scrim, and zero-frame fades. Core allocates every title clip id.
+background scrim, and zero-frame fades. Core reserves track and clip IDs across
+the main timeline and every shot, including unused graphics. This keeps
+caption animation on the new titles.
+
+When a lower third already identifies the speaker, an agent can call
+`add_styled_captions` with `position` set to `top` or `center`. Without an
+explicit position, a `subject_y_percent` of 60 or more places the captions
+at the top. Otherwise they go in the lower third. Check the result against
+the speaker's face. The control uses the supplied height and does no face
+detection.
+
+Choosing the position during generation keeps the preset, automatic wrapping
+and support for `get_captions` and `plan_caption_corrections`. Changing the
+title's position later with `SetTitleParam` clears the preset. To nudge a
+caption while keeping its preset, use a transform. Older builds that require
+the preset's default position reject projects with top or centered preset
+captions.
 
 Burned-in captions are ordinary title clips. Preview and video export use the
 same title compositor, so caption position, font, color, and scrim export as
