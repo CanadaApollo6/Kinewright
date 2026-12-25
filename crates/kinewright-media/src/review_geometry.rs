@@ -3,7 +3,8 @@ use crate::compositor::{LayerParams, params_for_at, pixel_coverage_edge};
 use crate::timeline::{title_alpha, transition_render_params};
 use kinewright_core::{
     Clip, ClipContent, Document, Effect, EffectUniform as U, MediaError, PictureEffect, TimeCode,
-    TitlePixelBounds, TransitionShading, effect_descriptor, transition_descriptor,
+    TitlePixelBounds, TransitionShading, effect_descriptor, is_picture_effect,
+    transition_descriptor,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,11 +111,23 @@ fn overlay_geometry(
     }
     let params = params_for_at(&clip.effects, transition, Some(local));
     let spread = match extent {
-        Extent::Review => Spread::of(&clip.effects, Some(local), raster, &params),
+        Extent::Review => {
+            let shape = shown_size(document, clip).unwrap_or(raster);
+            Spread::of(&clip.effects, Some(local), (raster, shape), &params)
+        }
         // The words stay where they are, whatever is around them.
         Extent::Layout => Spread::default(),
     };
     Ok(project(bounds, raster, params, spread, extent))
+}
+
+/// The size of a clip's own picture where that is not the frame's.
+fn shown_size(document: &Document, clip: &Clip) -> Option<(u32, u32)> {
+    let size = match &clip.content {
+        ClipContent::Media | ClipContent::Freeze(_) => document.asset(clip.asset)?.resolution?,
+        _ => return None,
+    };
+    (size.0 > 0 && size.1 > 0).then_some(size)
 }
 
 /// How many pixels past its own picture a layer can be seen on each side,
@@ -128,22 +141,37 @@ pub(crate) struct Spread {
 }
 
 impl Spread {
+    /// `shape` is the size of the layer's own picture, which is stretched over
+    /// the raster with its blur.
     pub(crate) fn of(
         effects: &[Effect],
         at: Option<TimeCode>,
-        raster: (u32, u32),
+        (raster, shape): ((u32, u32), (u32, u32)),
         params: &LayerParams,
     ) -> Self {
         let height = f64::from(raster.1);
-        // Four deviations hold all of a Gaussian that can be seen.
-        let reach = |deviation: f64| (4.0 * deviation * height + 2.0).ceil();
-        let scale = f64::from(params.scale_x.abs().max(params.scale_y.abs()));
-        let (mut blur, mut halo) = (0.0_f64, Self::default());
+        let ratio = |(width, height): (u32, u32)| f64::from(width) / f64::from(height);
+        let stretch = if params.reframe_aspect > 0.0 {
+            ratio(raster) / f64::from(params.reframe_aspect)
+        } else {
+            ratio(raster) / ratio(shape)
+        };
+        // This many deviations hold all of a Gaussian that can be seen.
+        let reach = |deviation: f64| (4.5 * deviation * height + 2.0).ceil();
+        let scale = [
+            f64::from(params.scale_x.abs()) * stretch,
+            f64::from(params.scale_y.abs()),
+        ];
+        let (sin, cos) = f64::from(params.rotation).sin_cos();
+        let (mut blur, mut halo) = ([0.0_f64; 2], Self::default());
         for effect in effects {
             match PictureEffect::of(effect, at) {
                 Some(PictureEffect::Blur(it)) => {
-                    // The blur is as large as the layer makes it.
-                    blur += reach(it.deviation[0].max(it.deviation[1]) * scale);
+                    // The blur is as large as the layer makes it, and turns
+                    // with it.
+                    let [across, down] = [0, 1].map(|axis| it.deviation[axis] * scale[axis]);
+                    blur[0] += reach((across * cos).hypot(down * sin));
+                    blur[1] += reach((across * sin).hypot(down * cos));
                 }
                 Some(PictureEffect::Glow(glow)) => halo.include(reach(glow.deviation), [0.0; 2]),
                 Some(PictureEffect::Shadow(shadow)) => halo.include(
@@ -154,10 +182,10 @@ impl Spread {
             }
         }
         Self {
-            left: halo.left + blur,
-            right: halo.right + blur,
-            top: halo.top + blur,
-            bottom: halo.bottom + blur,
+            left: halo.left + blur[0],
+            right: halo.right + blur[0],
+            top: halo.top + blur[1],
+            bottom: halo.bottom + blur[1],
         }
     }
 
@@ -191,6 +219,42 @@ pub fn review_layer_reshapes_below_at(clip: &Clip, at: TimeCode) -> bool {
                     effect.is_enabled_at(local)
                         && effect_parameters_reshape(effect, Some(local), true)
                 })))
+}
+
+/// Whether a layer can change how the picture below it looks around a graphic,
+/// by reshaping it or by blurring or lighting it, during its range.
+#[must_use]
+pub fn review_layer_can_disturb_below(clip: &Clip) -> bool {
+    review_layer_can_reshape_below(clip)
+        || (matches!(clip.content, ClipContent::Adjustment)
+            && (clip.effects.iter()).any(|effect| {
+                (effect.enabled || effect.enabled_curve.is_some())
+                    && is_picture_effect(&effect.name)
+            }))
+}
+
+/// Whether it does so at one project frame of the main timeline. There is a
+/// picture everywhere below an adjustment there, so its shadow never shows.
+/// One that only reaches a part of the frame has a crop, a mask or a transform,
+/// which count as reshaping.
+#[must_use]
+pub fn review_layer_disturbs_below_at(clip: &Clip, at: TimeCode) -> bool {
+    let local = TimeCode(at.0 - clip.timeline_start.0);
+    let spreads = || {
+        matches!(clip.content, ClipContent::Adjustment)
+            && clip.is_enabled_at(local)
+            && (clip.effects.iter())
+                .filter_map(|effect| PictureEffect::of(effect, Some(local)))
+                .any(|effect| !matches!(effect, PictureEffect::Shadow(_)))
+            && params_for_at(
+                &clip.effects,
+                transition_render_params(clip, at),
+                Some(local),
+            )
+            .opacity
+                > 0.0
+    };
+    review_layer_reshapes_below_at(clip, at) || spreads()
 }
 
 fn reshaping_transition_frames(clip: &Clip) -> Option<i64> {

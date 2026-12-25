@@ -14,7 +14,7 @@ use crate::compositor::{LayerParams, params_for};
 use crate::render::shot_raster;
 use crate::review_geometry::{
     Extent, OverlayGeometry, Spread, effect_parameters_reshape, project,
-    review_layer_reshapes_below_at,
+    review_layer_disturbs_below_at,
 };
 use crate::review_overlays::is_transformed;
 use crate::review_shots::ShotPicture;
@@ -77,7 +77,8 @@ impl<'a> ShotOverlayPlacer<'a> {
                     0 => self.moved_by_main_layers(above, at),
                     _ => above.iter().find_map(upper_unknown),
                 });
-            let spread = Spread::of(layer.effects(), None, drawn, &params);
+            let shape = self.shown_size(layer).unwrap_or(drawn);
+            let spread = Spread::of(layer.effects(), None, (drawn, shape), &params);
             steps.push((params, spread, drawn));
             if let TimelineVisualLayer::Composite(shot) = layer {
                 drawn = shot_raster(shot.resolution, authored, drawn);
@@ -91,6 +92,18 @@ impl<'a> ShotOverlayPlacer<'a> {
             }
         }
         None
+    }
+
+    /// The size of a layer's own picture where that is not the raster's.
+    fn shown_size(&self, layer: &TimelineVisualLayer) -> Option<(u32, u32)> {
+        let size = match layer.unmatted() {
+            TimelineVisualLayer::Video(video) => {
+                self.document.asset(video.source.asset)?.resolution?
+            }
+            TimelineVisualLayer::Composite(shot) => shot.resolution,
+            _ => return None,
+        };
+        (size.0 > 0 && size.1 > 0).then_some(size)
     }
 
     /// Whether a picture is a title or image card, which the review checks.
@@ -107,7 +120,8 @@ impl<'a> ShotOverlayPlacer<'a> {
     }
 
     /// Layers above the shot on the main timeline follow the rule of the main
-    /// timeline's own titles: only one that moves the picture is in the way.
+    /// timeline's own titles: only one that moves the picture, or blurs or
+    /// lights it, is in the way.
     fn moved_by_main_layers(
         &self,
         above: &[TimelineVisualLayer],
@@ -115,7 +129,7 @@ impl<'a> ShotOverlayPlacer<'a> {
     ) -> Option<OverlayUnknown> {
         (above.iter())
             .filter_map(|layer| self.main.get(&layer.clip()))
-            .any(|clip| review_layer_reshapes_below_at(clip, at))
+            .any(|clip| review_layer_disturbs_below_at(clip, at))
             .then_some(OverlayUnknown::UpperLayerGeometry)
     }
 

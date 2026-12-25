@@ -1365,7 +1365,7 @@ pub(crate) struct LayerParams {
     crop_right: f32,
     crop_top: f32,
     crop_bottom: f32,
-    reframe_aspect: f32,
+    pub(crate) reframe_aspect: f32,
     reframe_focus_x: f32,
     reframe_focus_y: f32,
     exposure: f32,
