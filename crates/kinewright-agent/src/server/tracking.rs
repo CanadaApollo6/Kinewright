@@ -2522,6 +2522,8 @@ pub(super) enum Search {
     Adjacent(u8),
     Graphic,
     Correction,
+    /// Every position within this many pixels, the closest ones in full detail.
+    Nearby(u32),
 }
 
 pub(super) fn track_template(
@@ -2535,9 +2537,12 @@ pub(super) fn track_template(
     let (search_radius_percent, refinement_samples) = match search {
         Search::Adjacent(percent) => (percent, 24),
         Search::Graphic => (10, 80),
-        Search::Correction => (1, 80),
+        Search::Correction | Search::Nearby(_) => (1, 80),
     };
     let radius = [previous.width, previous.height].map(|size| {
+        if let Search::Nearby(pixels) = search {
+            return pixels;
+        }
         size.saturating_mul(u32::from(search_radius_percent))
             .div_ceil(100)
             .max(1)
@@ -2569,9 +2574,15 @@ pub(super) fn track_template(
         1_u64,
     );
     if !matches!(search, Search::Correction) {
-        refinement_radius = refinement_radius.div_ceil(8);
-        for y in candidate_axis(minimum[1], maximum[1], refinement_radius) {
-            for x in candidate_axis(minimum[0], maximum[0], refinement_radius) {
+        let step = if matches!(search, Search::Nearby(_)) {
+            refinement_radius = 2;
+            1
+        } else {
+            refinement_radius = refinement_radius.div_ceil(8);
+            refinement_radius
+        };
+        for y in candidate_axis(minimum[1], maximum[1], step) {
+            for x in candidate_axis(minimum[0], maximum[0], step) {
                 best = best.min(tracking_candidate(
                     previous,
                     current,

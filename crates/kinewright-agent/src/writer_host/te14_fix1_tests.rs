@@ -359,14 +359,19 @@ fn te14_fix1_media_control(cold: bool, switch: bool, timeout: bool) {
         }
         host.hooks.context_media_gate = Some(gate.clone());
         entered.store(true, Ordering::Release);
-        if timeout {
-            host.hooks.context_media_wait = Some(Duration::from_millis(300));
-        }
+        // Only the timeout case may reach the read's own deadline. Elsewhere it
+        // lies far past the limit below, so it can never free a blocked control.
+        host.hooks.context_media_wait = Some(if timeout {
+            Duration::from_millis(300)
+        } else {
+            Duration::from_mins(10)
+        });
         host.hooks.context_media_outcome = Some(outcome.clone());
         (probe, endpoint, target)
     };
     let before = f.projection(&run).tasks[1].progress.decisions.len();
     let started = Instant::now();
+    let mut read_cold = false;
     let (control_done, read_done, reply, control, held_pins) = std::thread::scope(|scope| {
         let read = scope.spawn(|| {
             mcp.runtime.block_on(
@@ -396,10 +401,7 @@ fn te14_fix1_media_control(cold: bool, switch: bool, timeout: bool) {
             }
         }
         gate.0.wait();
-        assert!(
-            !unexpected_cold.load(Ordering::Acquire),
-            "TE14_FIX1_READ_REUSES_CERTIFICATE"
-        );
+        read_cold = unexpected_cold.load(Ordering::Acquire);
         let control = scope.spawn(|| {
             if timeout {
                 return None;
@@ -471,22 +473,27 @@ fn te14_fix1_media_control(cold: bool, switch: bool, timeout: bool) {
                 ))
             }
         });
-        let limit = Instant::now() + Duration::from_secs(if timeout { 7 } else { 2 });
+        // The decode is held until this loop ends, so a control that waits for it
+        // cannot finish however long the limit is. The limit only has to outlast an
+        // unoptimised build on a crowded machine, and end before a host request
+        // gives up by itself after a minute.
+        let limit = Instant::now() + Duration::from_secs(if timeout { 7 } else { 45 });
         while (!read.is_finished() || !control.is_finished()) && Instant::now() < limit {
             std::thread::sleep(Duration::from_millis(5));
         }
         let control_done = control.is_finished();
         let read_done = read.is_finished();
-        let held = probe.retention_probe_for_fixture().unwrap().1;
+        let held = probe.retention_probe_for_fixture();
         gate.1.wait();
         (
             control_done,
             read_done,
             read.join().unwrap(),
             control.join().unwrap(),
-            held,
+            held.unwrap().1,
         )
     });
+    assert!(!read_cold, "TE14_FIX1_READ_REUSES_CERTIFICATE");
     let wait = Instant::now() + Duration::from_secs(10);
     while endpoint.media_read_pending_for_fixture() && Instant::now() < wait {
         std::thread::sleep(Duration::from_millis(5));
