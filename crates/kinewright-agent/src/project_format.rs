@@ -14,24 +14,27 @@ const LISTED: usize = 100;
 /// before it leave it. `None` when no step changes the size. A clip is listed
 /// once for each thing that happens to it. Clip and composite ids are the
 /// project's; lengths are pixels, before the first change that moves the layer
-/// and after the last change of the plan.
+/// and after the last one while it is there.
 pub(crate) fn preview(before: &Document, operations: &[Operation]) -> Option<Value> {
     let last = operations.iter().rposition(sets_format)?;
     let mut document = before.clone();
     let mut done = Done::default();
     for operation in &operations[..=last] {
+        let resolution = document.resolution;
         if let Operation::SetProjectFormat {
-            resolution,
+            resolution: to,
             keep_shapes,
             ..
         } = operation.edit()
-            && *resolution != document.resolution
+            && *to != resolution
         {
-            done.resize(&document, *resolution, *keep_shapes);
+            done.resize(&document, *to, *keep_shapes);
         }
         operation.apply_to_unpublished(&mut document).ok()?;
+        if document.resolution != resolution {
+            done.settle(&document);
+        }
     }
-    done.settle(&document);
     done.sizes.then(|| done.told())
 }
 
@@ -98,8 +101,8 @@ impl Done {
         self.others.extend(change.other_shots);
     }
 
-    /// Take where the moved layers are after the last change. A later size may
-    /// not list one that it leaves in place or makes fill the frame.
+    /// Take where the moved layers are after a change. It may not list one that
+    /// it leaves in place or makes fill the frame.
     fn settle(&mut self, document: &Document) {
         let moved = self.places.keys().copied().collect();
         for (clip, (position, size)) in layer_places(document, &moved) {

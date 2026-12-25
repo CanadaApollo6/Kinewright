@@ -168,6 +168,40 @@ fn a_moved_layer_is_told_where_the_whole_plan_leaves_it() {
     );
 }
 
+/// The places are the ones a new size gives, not what other edits of the plan
+/// make of them.
+#[test]
+fn a_moved_layer_is_told_as_the_last_new_size_leaves_it() {
+    let moved = |operations: &[Operation]| {
+        let seen = preview(&masked(), operations).unwrap();
+        seen["moved_layers"]["listed"].clone()
+    };
+    let title = |position: [i64; 2], size: [i64; 2]| {
+        json!([{
+            "clip": 2,
+            "position": [[480, 0], position],
+            "size": [WIDE, size],
+            "moves": false,
+        }])
+    };
+    let square = (1080, 1080);
+    let delete = || Operation::DeleteClip { clip: ClipId(2) };
+    let small = || format((720, 720), false);
+    let gone = [format(TALL, true), format(square, false), delete(), small()];
+    assert_eq!(moved(&gone), title([270, 0], [1080, 1080]));
+    let back = [format(TALL, true), format(WIDE, false), delete(), small()];
+    assert_eq!(moved(&back), json!([]));
+
+    let push = Operation::SetEffectParam {
+        clip: ClipId(2),
+        effect: EffectId(1),
+        name: "x_percent".to_owned(),
+        value: ParamValue::Integer(50),
+    };
+    let pushed = [format(TALL, true), push, format(TALL, false)];
+    assert_eq!(moved(&pushed), title([270, 0], [1080, 1920]));
+}
+
 /// The plan puts masked footage in a shot between two new sizes.
 #[test]
 fn a_clip_that_changes_timeline_is_listed_once() {

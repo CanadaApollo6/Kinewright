@@ -137,18 +137,20 @@ pub fn layer_places(
     document: &Document,
     clips: &BTreeSet<ClipId>,
 ) -> BTreeMap<ClipId, ([i64; 2], [i64; 2])> {
-    let on = |timeline: Timeline| {
-        (timeline.tracks.iter())
-            .filter(|track| track.kind == TrackKind::Video)
-            .flat_map(|track| &track.clips)
-            .filter(|clip| clips.contains(&clip.id))
-            .map(|clip| {
+    let mut places = BTreeMap::new();
+    if clips.is_empty() {
+        return places;
+    }
+    for timeline in document.timelines() {
+        let tracks = (timeline.tracks.iter()).filter(|track| track.kind == TrackKind::Video);
+        for clip in tracks.flat_map(|track| &track.clips) {
+            if clips.contains(&clip.id) {
                 let view = View::of(clip, TimeCode::ZERO);
-                (clip.id, view.place(timeline.resolution))
-            })
-            .collect::<Vec<_>>()
-    };
-    document.timelines().flat_map(on).collect()
+                places.insert(clip.id, view.place(timeline.resolution));
+            }
+        }
+    }
+    places
 }
 
 /// Crop or fit again what a frame of size `to` would stretch. `document` is at

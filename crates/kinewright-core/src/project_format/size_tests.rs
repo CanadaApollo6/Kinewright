@@ -8,7 +8,7 @@ use super::*;
 use crate::{
     AutomationCurve, Clip, ClipContent, ClipId, CompositeId, CompositeShot, Effect, EffectId,
     Keyframe, KeyframeInterpolation, MatteChannel, MotionFollower, MotionSample, MotionTarget,
-    MotionTrack, SolidColor, TimeCode, Title, TrackId, TrackMatte, TrackMotion,
+    MotionTrack, SolidColor, TimeCode, Title, TrackId, TrackKind, TrackMatte, TrackMotion,
 };
 
 pub(super) const WIDE: (u32, u32) = (1920, 1080);
@@ -587,4 +587,23 @@ fn a_crop_gets_a_number_that_is_free() {
     assert_eq!(ids(&[1, 7]), 8);
     assert_eq!(ids(&[u64::MAX]), 1);
     assert_eq!(ids(&[1, 2, 4, u64::MAX]), 3);
+}
+
+#[test]
+fn the_places_of_layers_are_found_on_every_timeline() {
+    let aside = |id| solid(id, vec![effect("transform", &[("x_percent", 25)])]);
+    let nested = at_start(2, ClipContent::Composite(CompositeId(1)), 0, vec![]);
+    let shots = vec![shot(1, (640, 360), vec![aside(20)])];
+    let mut document = with_shots(vec![aside(1), nested, aside(3), solid(4, vec![])], shots);
+    document.tracks[2].kind = TrackKind::Audio;
+    let asked = BTreeSet::from([1, 3, 4, 20, 99].map(ClipId));
+    let expected = BTreeMap::from([
+        (ClipId(1), ([480, 0], [1920, 1080])),
+        (ClipId(4), ([0, 0], [1920, 1080])),
+        (ClipId(20), ([160, 0], [640, 360])),
+    ]);
+    assert_eq!(layer_places(&document, &asked), expected);
+    let opened = document.opened_at(CompositeId(1)).unwrap();
+    assert_eq!(layer_places(&opened, &asked), expected);
+    assert_eq!(layer_places(&document, &BTreeSet::new()), BTreeMap::new());
 }
