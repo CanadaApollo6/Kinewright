@@ -12,11 +12,11 @@ use kinewright_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    audio::decode_audio_peaks,
+    audio::{count_known_file, decode_audio_peaks},
     decode::thumbnail,
     derived_cache::{
-        CacheDirectory, CacheStats, ContentHashes, JsonCache, TempFileStyle, atomic_write,
-        cache_path, cache_root, read_cache, spawn_worker, trim_cache,
+        CacheDirectory, CacheStats, ContentHashes, HashedFile, JsonCache, TempFileStyle,
+        atomic_write, cache_path, cache_root, read_cache, spawn_worker, trim_cache,
     },
 };
 
@@ -359,7 +359,9 @@ impl VisualAssetWorker {
     ) -> Result<VisualAssetResult, MediaError> {
         let hash = self.content_hash(&asset.path)?;
         let store = WaveformStore::new(self.root.child("waveforms")?);
-        if let Some(mut cached) = store.load(&hash, asset.fps, asset.duration)? {
+        if let Some(mut cached) = store.load(&hash.sha256, asset.fps, asset.duration)? {
+            // The waveform is all that was asked for.
+            let _ = count_known_file(&asset.path, &hash);
             cached.asset = asset.id;
             cached.path.clone_from(&asset.path);
             cached.request_generation = request_generation;
@@ -367,6 +369,7 @@ impl VisualAssetWorker {
         }
         let peaks = decode_audio_peaks(
             &asset.path,
+            &hash,
             asset.fps,
             asset.duration,
             WAVEFORM_SAMPLE_RATE,
@@ -379,7 +382,7 @@ impl VisualAssetWorker {
             asset: asset.id,
             request_generation,
             path: asset.path.clone(),
-            content_sha256: hash,
+            content_sha256: hash.sha256,
             source_fps: asset.fps,
             source_frames: asset.duration,
             peaks,
@@ -394,7 +397,7 @@ impl VisualAssetWorker {
         key: ThumbnailKey,
         request_generation: u64,
     ) -> Result<VisualAssetResult, MediaError> {
-        let hash = self.content_hash(&asset.path)?;
+        let hash = self.content_hash(&asset.path)?.sha256;
         let store = ThumbnailStore::new(self.root.child("thumbnails")?);
         let image =
             if let Some(cached) = store.load(&hash, asset.fps, key.source_at, key.max_width)? {
@@ -412,7 +415,7 @@ impl VisualAssetWorker {
         }))
     }
 
-    fn content_hash(&mut self, path: &Path) -> Result<String, MediaError> {
+    fn content_hash(&mut self, path: &Path) -> Result<HashedFile, MediaError> {
         self.hashes.get(path)
     }
 }

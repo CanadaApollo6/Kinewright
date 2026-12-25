@@ -252,8 +252,14 @@ fn profile(
     for window in windows {
         let start = samples_at(ExactMicros::integer(window.start), rate);
         let end = samples_at(ExactMicros::integer(window.end), rate);
-        let mut decoder =
-            AudioDecoder::open_with_source(&media.path, rate, 1, start, end, Some(&certified))?;
+        let mut decoder = AudioDecoder::open_cancellable(
+            &media.path,
+            rate,
+            1,
+            start..end,
+            &certified,
+            cancellation,
+        )?;
         let mut taken = 0_u64;
         while let Some(chunk) = decoder.next_chunk()? {
             if cancellation.is_cancelled() {
