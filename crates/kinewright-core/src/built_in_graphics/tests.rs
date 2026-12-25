@@ -156,6 +156,7 @@ fn every_graphic_is_a_legal_timeline_with_named_fields() {
 
 #[test]
 fn text_stays_in_the_safe_area_and_apart_in_every_shape() {
+    let mut faults = Vec::new();
     for graphic in BuiltInGraphic::ALL {
         for size in SIZES {
             for text in [
@@ -181,27 +182,27 @@ fn text_stays_in_the_safe_area_and_apart_in_every_shape() {
                 drawn.retain(|(_, rect)| !backgrounds(rect));
                 drawn.extend(boxes.iter().cloned());
                 for (name, [l, t, r, b]) in &drawn {
-                    assert!(
-                        *l >= left - 2.0
-                            && *r <= right + 2.0
-                            && *t >= top - 2.0
-                            && *b <= bottom + 2.0,
-                        "{graphic:?} {size:?} {name} {text:?}: {l} {t} {r} {b}"
-                    );
+                    if *l < left - 2.0 || *r > right + 2.0 || *t < top - 2.0 || *b > bottom + 2.0 {
+                        faults.push(format!(
+                            "{graphic:?} {size:?} {text:?}: {name} is at {l} {t} {r} {b}"
+                        ));
+                    }
                 }
                 for (index, (name, a)) in boxes.iter().enumerate() {
                     for (other, b) in &boxes[index + 1..] {
                         let across = a[2].min(b[2]) - a[0].max(b[0]);
                         let down = a[3].min(b[3]) - a[1].max(b[1]);
-                        assert!(
-                            across <= 2.0 || down <= 2.0,
-                            "{graphic:?} {size:?} {text:?}: {name} and {other} overlap by {across}x{down}"
-                        );
+                        if across > 2.0 && down > 2.0 {
+                            faults.push(format!(
+                                "{graphic:?} {size:?} {text:?}: {name} and {other} overlap by {across}x{down}"
+                            ));
+                        }
                     }
                 }
             }
         }
     }
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
 }
 
 #[test]
@@ -290,16 +291,26 @@ fn a_frame_too_small_for_text_and_foreign_fields_are_refused() {
 }
 
 #[test]
-fn line_breaks_typed_into_a_callout_shrink_its_text_and_say_so() {
+fn line_breaks_typed_into_a_callout_keep_it_in_place_and_warn_when_small() {
     let graphic = BuiltInGraphic::Callout;
-    let mut fields = graphic.fields();
-    fields[0].value = GraphicValue::Text("a\nb\nc\nd".to_owned());
-    fields[1].value = GraphicValue::Text("a\nb\nc\nd\ne\nf".to_owned());
-    let built = build(graphic, (1_080, 1_080), &fields);
-    let solids = resting(&built.shot, true);
-    let (_, panel) = solids.iter().find(|(name, _)| name == "Panel").unwrap();
-    assert!(panel[1] >= 1_080.0 * 0.08 - 2.0, "{panel:?}");
-    assert!(built.tight_text.contains(&"Detail".to_owned()));
+    for size in [(1_080, 1_080), (1_080, 1_920)] {
+        for (lines, tight) in [([4, 6], false), ([4, 20], true)] {
+            let mut fields = graphic.fields();
+            for (field, count) in lines.into_iter().enumerate() {
+                fields[field].value = GraphicValue::Text(vec!["a"; count].join("\n"));
+            }
+            let built = build(graphic, size, &fields);
+            let solids = resting(&built.shot, true);
+            let (_, panel) = solids.iter().find(|(name, _)| name == "Panel").unwrap();
+            let top = f64::from(size.1) * if size.0 == size.1 { 0.08 } else { 0.12 };
+            assert!(panel[1] >= top - 2.0, "{size:?} {lines:?}: {panel:?}");
+            assert_eq!(
+                built.tight_text.contains(&"Detail".to_owned()),
+                tight,
+                "{size:?} {lines:?}"
+            );
+        }
+    }
 }
 
 #[test]

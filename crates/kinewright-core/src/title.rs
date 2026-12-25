@@ -568,9 +568,7 @@ pub fn title_layout(title: &Title, resolution: (u32, u32)) -> Option<TitleLayout
     for font_pixels in (MINIMUM_FONT_PIXELS..=base_font_pixels).rev() {
         let scale = PxScale::from(font_pixels as f32);
         let scaled = font.as_scaled(scale);
-        let line_height = (scaled.ascent() - scaled.descent() + scaled.line_gap())
-            .ceil()
-            .max(1.0) as u32;
+        let line_height = title_line_height(&scaled);
         let horizontal_padding = if title.background_scrim {
             (font_pixels as f32 * 0.55).ceil() as i32
         } else {
@@ -766,6 +764,14 @@ fn wrap_long_word(font: &PxScaleFont<&FontArc>, word: &str, maximum_width: f32) 
     }
     pieces.push(piece);
     pieces
+}
+
+/// How far apart the lines of a title are, in whole pixels.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub(crate) fn title_line_height(font: &PxScaleFont<&FontArc>) -> u32 {
+    (font.ascent() - font.descent() + font.line_gap())
+        .ceil()
+        .max(1.0) as u32
 }
 
 pub(crate) fn title_line_width(font: &PxScaleFont<&FontArc>, text: &str) -> f32 {

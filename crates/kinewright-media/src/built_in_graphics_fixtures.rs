@@ -23,7 +23,7 @@ use crate::{
 };
 
 const LONG: &str = "Featherstonehaugh-Adeyemi";
-const SIZES: [(u32, u32); 3] = [(480, 270), (270, 480), (270, 270)];
+const SIZES: [(u32, u32); 4] = [(480, 270), (270, 480), (270, 270), (360, 270)];
 const GRID: u32 = 12;
 /// The largest difference in one cell, in 8-bit steps.
 const TOLERANCE: u8 = 2;

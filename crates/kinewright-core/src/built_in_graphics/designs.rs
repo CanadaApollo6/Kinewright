@@ -319,7 +319,7 @@ fn end_card(stage: &mut Stage<'_>) {
         Shape::Square => (bold(104.0, 52.0, 3), 42.0, 64.0),
         Shape::Portrait => (bold(116.0, 56.0, 4), 48.0, 72.0),
     };
-    let headline = stage.fit(HEADLINE, headline, safe.w, safe.h * 0.45);
+    let headline = stage.fit(HEADLINE, headline, safe.w, safe.h * 0.42);
     let line = stage.fit(LINE, quiet(body_size, 28.0, 3), safe.w, safe.h * 0.2);
     // An address is never broken, because a hyphen at the break reads as part of it.
     let address = stage.fit(LINK, bold(address_size, 32.0, 1), safe.w, safe.h * 0.2);
@@ -390,9 +390,18 @@ fn callout(stage: &mut Stage<'_>) {
         Shape::Portrait => (bold(64.0, 36.0, 3), quiet(42.0, 30.0, 3)),
         _ => (bold(56.0, 34.0, 2), quiet(38.0, 28.0, 3)),
     };
-    let label = stage.fit(LABEL, label, room, stage.h * 0.2);
-    let detail = stage.fit(DETAIL, detail, room, stage.h * 0.2);
-    let words = Column::new([(label, 0.0), (detail, 4.0 * u)]);
+    let gap = 4.0 * u;
+    // Beside its marker the panel is centred on it. Otherwise it stands over the
+    // marker, and has to stop at the top of the safe area.
+    let tallest = if sideways {
+        stage.h * 0.4
+    } else {
+        point.1 - reach - safe.y - edge * 2.0 - gap
+    };
+    let label = stage.fit(LABEL, label, room, tallest * 0.5);
+    let left = tallest - label.as_ref().map_or(0.0, |label| label.h);
+    let detail = stage.fit(DETAIL, detail, room, left.min(stage.h * 0.2));
+    let words = Column::new([(label, 0.0), (detail, gap)]);
     let (width, height) = (words.width() + side * 2.0, words.height() + edge * 2.0);
     let (panel, line, opens, draws) = if sideways {
         (
@@ -565,20 +574,23 @@ struct Table {
 impl Table {
     fn new(stage: &Stage<'_>, safe: Rect) -> Self {
         let u = stage.unit;
+        let gap = 20.0 * u;
+        // A frame near 4:3 has less room across than the design asks for.
+        let narrow = ((safe.w - gap * 2.0) / (1_520.0 * u)).min(1.0);
         let (side, middle) = match stage.shape {
-            Shape::Landscape => (560.0 * u, 400.0 * u),
+            Shape::Landscape => (560.0 * u * narrow, 400.0 * u * narrow),
             Shape::Square => (safe.w * 0.34, safe.w * 0.28),
             Shape::Portrait => (safe.w * 0.47, safe.w),
         };
         let center = safe.center_x();
         let away = match stage.shape {
-            Shape::Landscape => f64::midpoint(side, middle) + 20.0 * u,
+            Shape::Landscape => f64::midpoint(side, middle) + gap,
             Shape::Square | Shape::Portrait => (safe.w - side) * 0.5,
         };
         let (name, detail, value, label, row) = match stage.shape {
             Shape::Landscape => (
-                bold(60.0, 34.0, 2),
-                quiet(34.0, 26.0, 1),
+                bold(60.0, 34.0, 3),
+                quiet(34.0, 26.0, 2),
                 bold(64.0, 34.0, 1),
                 quiet(36.0, 26.0, 2),
                 106.0,

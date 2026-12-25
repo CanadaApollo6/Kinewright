@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use ab_glyph::{Font, ScaleFont};
 
 use super::{GraphicField, GraphicValue};
-use crate::title::title_line_width;
+use crate::title::{title_line_height, title_line_width};
 use crate::{
     AutomationCurve, Clip, ClipContent, ClipId, Effect, EffectId, Keyframe, KeyframeInterpolation,
     ParamValue, ProtectedFrames, Rational, SolidColor, TITLE_FONT_SIZES, TemplateField, TimeCode,
@@ -31,6 +31,7 @@ const DEPART: KeyframeInterpolation = KeyframeInterpolation::Bezier {
 };
 /// How far below its design size text may shrink before a line is broken.
 const EASY_SHRINK: f64 = 0.88;
+const TOO_SLOW: &str = "This project's frame rate is too low for the moves in this graphic.";
 /// The smallest frame a graphic is made for, along its shorter edge.
 const SMALLEST_EDGE: u32 = 120;
 
@@ -90,6 +91,8 @@ pub(super) struct Fitted {
     text: String,
     pixels: f64,
     style: Type,
+    lines: usize,
+    short_edge: f64,
     pub w: f64,
     pub h: f64,
 }
@@ -100,11 +103,10 @@ impl Fitted {
     }
 
     pub fn at_size(self, pixels: f64) -> Self {
-        let scale = pixels / self.pixels;
         Self {
             pixels,
-            w: self.w * scale,
-            h: self.h * scale,
+            w: self.w * pixels / self.pixels,
+            h: block_height(self.lines, self.style.bold, pixels, self.short_edge),
             ..self
         }
     }
@@ -226,6 +228,10 @@ impl<'a> Stage<'a> {
         }
     }
 
+    fn short_edge(&self) -> f64 {
+        f64::from(self.size.0.min(self.size.1))
+    }
+
     pub fn color(&self, field: usize) -> SolidColor {
         match &self.fields[field].value {
             GraphicValue::Color(color) => *color,
@@ -277,7 +283,12 @@ impl<'a> Stage<'a> {
                 best = Some((lines, pixels));
             }
         }
-        let (lines, pixels) = best?;
+        let (lines, mut pixels) = best?;
+        let short_edge = self.short_edge();
+        let tall = block_height(lines.len(), style.bold, pixels, short_edge);
+        if tall > height {
+            pixels *= height / tall;
+        }
         if pixels < least {
             self.tight.push(field);
         }
@@ -285,15 +296,15 @@ impl<'a> Stage<'a> {
             .iter()
             .map(|line| em_width(line, style.bold))
             .fold(0.0, f64::max);
-        #[allow(clippy::cast_precision_loss)]
-        let count = lines.len() as f64;
         Some(Fitted {
             field,
             text: lines.join("\n"),
             pixels,
             style,
+            lines: lines.len(),
+            short_edge,
             w: widest * pixels,
-            h: line * pixels * count,
+            h: block_height(lines.len(), style.bold, pixels, short_edge),
         })
     }
 
@@ -308,23 +319,11 @@ impl<'a> Stage<'a> {
         slide: (f64, f64),
         cue: Cue,
     ) {
-        let short_edge = f64::from(self.size.0.min(self.size.1));
-        // The next size up, so text is only ever drawn smaller and stays sharp.
-        let mut sizes = TITLE_FONT_SIZES
-            .iter()
-            .filter(|size| size.bold == fitted.style.bold);
-        let token = sizes
-            .clone()
-            .find(|size| {
-                (f64::from(size.pixels_at_1080p) * short_edge / 1_080.0).round() + 0.5
-                    >= fitted.pixels
-            })
-            .or(sizes.next_back())
-            .expect("titles have sizes");
+        let (token, _) = drawn_size(fitted.style.bold, fitted.pixels, fitted.short_edge);
         let (start, length) = self.span(cue);
         let title = Title {
             text: fitted.text.clone(),
-            font_size_token: token.token,
+            font_size_token: token,
             color_token: fitted.style.color_token,
             alignment,
             background_scrim: false,
@@ -371,12 +370,13 @@ impl<'a> Stage<'a> {
                 place.arrive(name, from[axis], rest[axis], arrive);
             }
         }
-        let effects = vec![place.into_effect(1, "transform", length)];
         self.push_field(
             fitted.field,
             ClipContent::Title(title),
             (start, length),
-            effects,
+            place
+                .into_effect(1, "transform", length)
+                .map(|effect| vec![effect]),
         );
     }
 
@@ -413,7 +413,12 @@ impl<'a> Stage<'a> {
         (start, self.length - out - start)
     }
 
-    fn solid_effects(&self, rect: Rect, motion: Motion, length: i64) -> Vec<Effect> {
+    fn solid_effects(
+        &self,
+        rect: Rect,
+        motion: Motion,
+        length: i64,
+    ) -> Result<Vec<Effect>, &'static str> {
         let mut place = Moves::default();
         let mut fade = Moves::default();
         let (grow, fade_in, fade_out) = match motion {
@@ -468,12 +473,12 @@ impl<'a> Stage<'a> {
         }
         let mut effects = Vec::new();
         if !place.is_empty() {
-            effects.push(place.into_effect(1, "transform", length));
+            effects.push(place.into_effect(1, "transform", length)?);
         }
         if !fade.is_empty() {
-            effects.push(fade.into_effect(2, "opacity", length));
+            effects.push(fade.into_effect(2, "opacity", length)?);
         }
-        effects
+        Ok(effects)
     }
 
     fn push_field(
@@ -481,7 +486,7 @@ impl<'a> Stage<'a> {
         field: usize,
         content: ClipContent,
         span: (i64, i64),
-        effects: Vec<Effect>,
+        effects: Result<Vec<Effect>, &'static str>,
     ) {
         let id = field as u64 + 1;
         let name = self.fields[field].name.clone();
@@ -501,8 +506,15 @@ impl<'a> Stage<'a> {
         name: &str,
         content: ClipContent,
         (start, length): (i64, i64),
-        effects: Vec<Effect>,
+        effects: Result<Vec<Effect>, &'static str>,
     ) {
+        let effects = match effects {
+            Ok(effects) => effects,
+            Err(reason) => {
+                self.failure.get_or_insert_with(|| reason.to_owned());
+                return;
+            }
+        };
         self.tracks.push(Track {
             id: TrackId(id),
             kind: TrackKind::Video,
@@ -580,9 +592,9 @@ impl Moves {
         keys.push(key(length - 1, to, DEPART));
     }
 
-    fn into_effect(self, id: u64, name: &str, length: i64) -> Effect {
+    fn into_effect(self, id: u64, name: &str, length: i64) -> Result<Effect, &'static str> {
         let protected = self.protected;
-        Effect {
+        Ok(Effect {
             id: EffectId(id),
             name: name.to_owned(),
             parameters: self.still,
@@ -595,14 +607,15 @@ impl Moves {
                         motion: None,
                     };
                     // Trimming the layer later keeps the speed of both ends.
-                    // Layers too short to have a still part stay as they are.
-                    let _ = curve.fit_motion(protected, TimeCode(length), TimeCode(length));
-                    (name, curve)
+                    curve
+                        .fit_motion(protected, TimeCode(length), TimeCode(length))
+                        .map_err(|_| TOO_SLOW)?;
+                    Ok::<_, &'static str>((name, curve))
                 })
-                .collect(),
+                .collect::<Result<_, _>>()?,
             enabled: true,
             enabled_curve: None,
-        }
+        })
     }
 }
 
@@ -668,6 +681,34 @@ fn em_width(text: &str, bold: bool) -> f64 {
 fn line_height(bold: bool) -> f64 {
     let font = title_font(bold).as_scaled(MEASURE);
     f64::from(font.ascent() - font.descent() + font.line_gap()) / f64::from(MEASURE)
+}
+
+/// The title size to draw text in, and its pixels on this frame. It is the next
+/// size up, so text is only ever drawn smaller and stays sharp.
+fn drawn_size(bold: bool, pixels: f64, short_edge: f64) -> (u8, f64) {
+    let mut sizes = TITLE_FONT_SIZES
+        .iter()
+        .filter(|size| size.bold == bold)
+        .map(|size| {
+            let drawn = (f64::from(size.pixels_at_1080p) * short_edge / 1_080.0).round();
+            (size.token, drawn)
+        });
+    sizes
+        .clone()
+        .find(|(_, drawn)| drawn + 0.5 >= pixels)
+        .or(sizes.next_back())
+        .expect("titles have sizes")
+}
+
+/// How tall lines of text come out. A title's lines are whole pixels apart at
+/// the size it is drawn in, before it is scaled.
+fn block_height(lines: usize, bold: bool, pixels: f64, short_edge: f64) -> f64 {
+    let (_, drawn) = drawn_size(bold, pixels, short_edge);
+    #[allow(clippy::cast_possible_truncation)]
+    let apart = f64::from(title_line_height(&title_font(bold).as_scaled(drawn as f32)));
+    #[allow(clippy::cast_precision_loss)]
+    let lines = lines as f64;
+    lines * apart / drawn * pixels
 }
 
 /// The text on one line, then on two and so on, each broken as evenly as its
