@@ -837,11 +837,9 @@ pub(crate) struct MatteOverlayState {
     selected_window: usize,
     /// Whether the viewer shows coverage instead of the picture (CC5 §6).
     matte_view: bool,
-    /// Whether `expanded` was opened from a mask or a key rather than from a
-    /// colour correction's matte section.
-    clip_tool: bool,
-    /// Whether the view is the clip's own picture, to pick a colour from.
-    picking: bool,
+    /// The tool a mask or key opened `expanded` with, `None` for a colour
+    /// correction's matte section.
+    clip_tool: Option<ToolKind>,
     /// Whether the last pick was too grey to key by.
     pick_refused: bool,
     drag: Option<MatteDrag>,
@@ -882,8 +880,7 @@ impl Default for MatteOverlayState {
             reported: false,
             selected_window: 0,
             matte_view: false,
-            clip_tool: false,
-            picking: false,
+            clip_tool: None,
             pick_refused: false,
             drag: None,
             coverage: None,
@@ -912,8 +909,7 @@ impl MatteOverlayState {
     pub(crate) fn report_expanded(&mut self, target: MatteTarget) {
         self.reported = true;
         self.set_expanded(Some(target));
-        if std::mem::take(&mut self.clip_tool) {
-            self.picking = false;
+        if self.clip_tool.take().is_some() {
             self.set_matte_view(false);
         }
     }
@@ -922,9 +918,9 @@ impl MatteOverlayState {
     pub(crate) fn report_clip_tool(&mut self, target: MatteTarget, kind: ToolKind) {
         self.reported = true;
         self.set_expanded(Some(target));
-        self.clip_tool = true;
-        let picking = kind == ToolKind::Pick;
-        if std::mem::replace(&mut self.picking, picking) != picking {
+        let picking = self.picking();
+        self.clip_tool = Some(kind);
+        if self.picking() != picking {
             self.invalidate_view();
         }
         self.set_matte_view(matches!(kind, ToolKind::Matte | ToolKind::Pick));
@@ -933,7 +929,7 @@ impl MatteOverlayState {
     /// Whether a click in the viewer takes a key's colour from the picture.
     #[must_use]
     pub(crate) const fn picking(&self) -> bool {
-        self.picking
+        matches!(self.clip_tool, Some(ToolKind::Pick))
     }
 
     pub(crate) const fn refuse_pick(&mut self) {
@@ -949,7 +945,11 @@ impl MatteOverlayState {
     /// colour checks may measure within.
     #[must_use]
     pub(crate) const fn colour_target(&self) -> Option<MatteTarget> {
-        if self.clip_tool { None } else { self.expanded }
+        if self.clip_tool.is_some() {
+            None
+        } else {
+            self.expanded
+        }
     }
 
     fn set_expanded(&mut self, target: Option<MatteTarget>) {
@@ -959,8 +959,7 @@ impl MatteOverlayState {
         }
         self.expanded = target;
         if target.is_none() {
-            self.clip_tool = false;
-            self.picking = false;
+            self.clip_tool = None;
             self.matte_view = false;
             self.drag = None;
         }

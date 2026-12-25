@@ -5,7 +5,7 @@ use kinewright_core::{
 
 use super::super::{add_effect_operation, motion_section};
 use super::*;
-use crate::viewer_tool::ViewerTool;
+use crate::viewer_tool::{ToolChoice, ViewerTool};
 
 const CLIP: ClipId = ClipId(1);
 
@@ -177,5 +177,5 @@ fn the_card_opens_the_picker() {
         target: MatteTarget::new(CLIP, key(&document).id),
         kind: ToolKind::Pick,
     };
-    assert_eq!(edits.viewer_tool_choice(), Some(Some(tool)));
+    assert_eq!(edits.viewer_tool_choice(), Some(ToolChoice::Open(tool)));
 }

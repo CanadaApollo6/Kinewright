@@ -4,7 +4,7 @@ use super::mo2_tests::{CLIP, select, settle, transform_document};
 use super::*;
 use crate::app::in1_tests::{in1_drain_core, in1_harness, in1_shutdown};
 use crate::matte_overlay_ui::{feather_handle_point, rotation_handle_point, window_handle_points};
-use crate::viewer_tool::{ToolKind, ViewerTool};
+use crate::viewer_tool::{ToolChoice, ToolKind, ViewerTool};
 
 const MASK: EffectId = EffectId(7);
 const TARGET: MatteTarget = MatteTarget::new(CLIP, MASK);
@@ -253,7 +253,7 @@ fn the_tool_stays_with_its_project_and_goes_with_its_card() {
         target: TARGET,
         kind: ToolKind::Matte,
     };
-    edits.choose_viewer_tool(Some(tool));
+    edits.choose_viewer_tool(ToolChoice::Open(tool));
     edits.report_viewer_tool(tool);
     app.submit_inspector_edits(edits);
     assert_eq!(app.focused().viewer_tool, Some(tool));

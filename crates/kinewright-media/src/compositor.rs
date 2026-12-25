@@ -2594,20 +2594,8 @@ impl Compositor {
         batch: &mut Option<upload_ring::UploadLease>,
     ) -> Result<LayerResources, MediaError> {
         let binding = self.lut_binding(layer.effects, library)?;
-        let cube_lut = &binding.legacy_lut;
         let mut params = params_for(layer.effects, layer.transition);
-        params.external_lut_enabled = if binding.legacy_enabled { 1.0 } else { 0.0 };
-        params.external_domain_min_r = cube_lut.domain_min[0];
-        params.external_domain_min_g = cube_lut.domain_min[1];
-        params.external_domain_min_b = cube_lut.domain_min[2];
-        params.external_domain_max_r = cube_lut.domain_max[0];
-        params.external_domain_max_g = cube_lut.domain_max[1];
-        params.external_domain_max_b = cube_lut.domain_max[2];
-        #[allow(clippy::cast_precision_loss)]
-        {
-            params.external_lut_z_origin = binding.legacy_z_origin as f32;
-            params.external_lut_size = cube_lut.size as f32;
-        }
+        external_lut_params(&mut params, &binding);
         // MO2 R18: an adjustment re-enters the linear snapshot below it.
         params.input_linear = if bindings.premultiplied {
             PREMULTIPLIED_INPUT
@@ -4736,6 +4724,22 @@ pub(crate) fn params_for_at(
         params.coverage_axis = f32::from(u8::from(coverage.axis == TransitionAxis::Vertical));
     }
     params
+}
+
+fn external_lut_params(params: &mut LayerParams, binding: &LayerLutBinding) {
+    let cube_lut = &binding.legacy_lut;
+    params.external_lut_enabled = if binding.legacy_enabled { 1.0 } else { 0.0 };
+    params.external_domain_min_r = cube_lut.domain_min[0];
+    params.external_domain_min_g = cube_lut.domain_min[1];
+    params.external_domain_min_b = cube_lut.domain_min[2];
+    params.external_domain_max_r = cube_lut.domain_max[0];
+    params.external_domain_max_g = cube_lut.domain_max[1];
+    params.external_domain_max_b = cube_lut.domain_max[2];
+    #[allow(clippy::cast_precision_loss)]
+    {
+        params.external_lut_z_origin = binding.legacy_z_origin as f32;
+        params.external_lut_size = cube_lut.size as f32;
+    }
 }
 
 /// MO2 R21 (ME8): move the coverage edge from a screen fraction to output

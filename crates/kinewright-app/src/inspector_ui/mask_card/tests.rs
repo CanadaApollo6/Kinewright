@@ -2,7 +2,7 @@ use kinewright_core::{AutomationCurve, Document, Keyframe, SolidColor, Track, Tr
 
 use super::super::motion_section;
 use super::*;
-use crate::viewer_tool::ViewerTool;
+use crate::viewer_tool::{ToolChoice, ViewerTool};
 
 const CLIP: ClipId = ClipId(1);
 const MASK: EffectId = EffectId(1);
@@ -270,13 +270,18 @@ fn a_tool_opens_reports_while_its_card_is_drawn_and_closes() {
     let (_, edits, _) = bench.frame(Vec::new());
     assert_eq!(edits.viewer_tool_report(), None);
     let opened = bench.press("viewer_tool");
-    assert_eq!(opened.viewer_tool_choice(), Some(Some(handles)));
+    assert_eq!(opened.viewer_tool_choice(), Some(ToolChoice::Open(handles)));
     bench.shown.tool = Some(handles);
     let (_, edits, _) = bench.frame(Vec::new());
     assert_eq!(edits.viewer_tool_report(), Some(handles));
-    let matte = bench.press_nth("viewer_tool", 1).viewer_tool_choice();
-    assert_eq!(matte.unwrap().unwrap().kind, ToolKind::Matte);
-    assert_eq!(bench.press("viewer_tool").viewer_tool_choice(), Some(None));
+    let matte = ViewerTool {
+        kind: ToolKind::Matte,
+        ..handles
+    };
+    let pressed = bench.press_nth("viewer_tool", 1).viewer_tool_choice();
+    assert_eq!(pressed, Some(ToolChoice::Open(matte)));
+    let pressed = bench.press("viewer_tool").viewer_tool_choice();
+    assert_eq!(pressed, Some(ToolChoice::Close));
 }
 
 #[test]

@@ -25,6 +25,13 @@ pub(crate) struct ViewerTool {
     pub(crate) kind: ToolKind,
 }
 
+/// What a card asks of the viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolChoice {
+    Open(ViewerTool),
+    Close,
+}
+
 /// What the cards of one frame need to know about the viewer and the project.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Shown {
@@ -65,7 +72,11 @@ pub(crate) fn toggles(
         let toggle = ui.selectable_label(open == Some(tool), *label);
         crate::mixer_ui::record_strip_rect("viewer_tool", toggle.rect);
         if toggle.clicked() {
-            pending.choose_viewer_tool((open != Some(tool)).then_some(tool));
+            pending.choose_viewer_tool(if open == Some(tool) {
+                ToolChoice::Close
+            } else {
+                ToolChoice::Open(tool)
+            });
         }
     }
     if let Some(tool) = open {
@@ -93,7 +104,10 @@ impl KinewrightApp {
     /// is drawn.
     pub(crate) fn follow_viewer_tool(&mut self, edits: &InspectorEdits) {
         if let Some(choice) = edits.viewer_tool_choice() {
-            self.focused_mut().viewer_tool = choice;
+            self.focused_mut().viewer_tool = match choice {
+                ToolChoice::Open(tool) => Some(tool),
+                ToolChoice::Close => None,
+            };
         }
         if let Some(tool) = edits.viewer_tool_report() {
             self.matte_overlay.report_clip_tool(tool.target, tool.kind);

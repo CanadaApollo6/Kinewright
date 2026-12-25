@@ -29,7 +29,7 @@ use crate::{
     media_workflow::{paint_source_status, source_display_state},
     theme::{self, color, size, space, type_size},
     timeline_ui::{is_internal_marker, linked_members, linked_transition_operations},
-    viewer_tool::ViewerTool,
+    viewer_tool::{ToolChoice, ViewerTool},
 };
 
 pub(crate) mod key_card;
@@ -111,7 +111,7 @@ pub(crate) struct InspectorEdits {
     /// of the frame's edits instead, and land where every other failure does.
     errors: Vec<String>,
     /// The viewer tool a card opened, or closed, this frame.
-    viewer_tool_choice: Option<Option<ViewerTool>>,
+    viewer_tool_choice: Option<ToolChoice>,
     /// The open viewer tool whose card was drawn this frame.
     viewer_tool_report: Option<ViewerTool>,
 }
@@ -276,15 +276,15 @@ impl InspectorEdits {
         self.matte_selected_window = Some((window, window_count));
     }
 
-    pub(crate) const fn choose_viewer_tool(&mut self, tool: Option<ViewerTool>) {
-        self.viewer_tool_choice = Some(tool);
+    pub(crate) const fn choose_viewer_tool(&mut self, choice: ToolChoice) {
+        self.viewer_tool_choice = Some(choice);
     }
 
     pub(crate) const fn report_viewer_tool(&mut self, tool: ViewerTool) {
         self.viewer_tool_report = Some(tool);
     }
 
-    pub(crate) const fn viewer_tool_choice(&self) -> Option<Option<ViewerTool>> {
+    pub(crate) const fn viewer_tool_choice(&self) -> Option<ToolChoice> {
         self.viewer_tool_choice
     }
 
@@ -5009,6 +5009,14 @@ fn hidden_motion_channel(
     }
 }
 
+/// A new key as this parameter takes it: a switch only holds.
+fn legal_key(effect: &str, name: &str, mut key: Keyframe) -> Keyframe {
+    if is_hold_only_parameter(effect, name) {
+        key.interpolation = KeyframeInterpolation::Hold;
+    }
+    key
+}
+
 /// MO1 R22: one motion parameter's keyframe list with `+ Key at playhead` and
 /// `Clear`. Row edits fold whole-curve through `SetEffectKeyframes`; the
 /// row's remove button sends `RemoveEffectKeyframe` so a last-key delete
@@ -5076,15 +5084,12 @@ fn motion_curve_list(
             .on_hover_text("Add a key at the playhead, holding the value it has there.");
         crate::mixer_ui::record_strip_rect("motion_add_key", add.rect);
         if add.clicked() {
-            let mut key = motion_plus_key(curve, at, fallback, range.clone());
-            if is_hold_only_parameter(&effect.name, name) {
-                key.interpolation = KeyframeInterpolation::Hold;
-            }
+            let key = motion_plus_key(curve, at, fallback, range.clone());
             pending.push(Operation::UpsertEffectKeyframe {
                 clip,
                 effect: effect.id,
                 name: name.to_owned(),
-                key,
+                key: legal_key(&effect.name, name, key),
             });
         }
         let clear = ui

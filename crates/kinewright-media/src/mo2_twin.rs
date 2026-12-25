@@ -271,14 +271,13 @@ fn legacy(p: &LayerParams, linear: [f32; 3], cube: Option<&CubeLut>) -> [f32; 3]
 fn shade(
     p: &LayerParams,
     cube: Option<&CubeLut>,
-    rgb: [f32; 3],
-    a: f32,
+    [r, g, b, a]: Rgba,
     uv: [f32; 2],
     pixel: [usize; 2],
     extent: [f32; 2],
     mask: Option<&Matte>,
 ) -> Rgba {
-    let (mut rgb, mut alpha) = (rgb, (a * p.opacity).clamp(0.0, 1.0));
+    let (mut rgb, mut alpha) = ([r, g, b], (a * p.opacity).clamp(0.0, 1.0));
     if p.legacy_stage_active > 0.5 {
         rgb = legacy(p, rgb, cube);
     }
@@ -546,8 +545,7 @@ fn render_sampled<F: CompositorInput>(
             let [r, g, b, alpha] = shade(
                 &p,
                 cube.as_ref(),
-                rgb,
-                a,
+                [rgb[0], rgb[1], rgb[2], a],
                 uv,
                 [i % width, i / width],
                 [w, h],

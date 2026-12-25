@@ -13,6 +13,7 @@ use crate::{
     app::KinewrightApp,
     inspector_ui::{InspectorEdits, key_card},
     matte_overlay_ui::MatteProofSource,
+    viewer_tool::ToolChoice,
 };
 
 /// Half the side of the square a pick averages, in pixels of the picture.
@@ -117,7 +118,7 @@ impl KinewrightApp {
         }
         let mut edits = InspectorEdits::default();
         edits.extend(key_card::pick_operations(target.clip, key, rgb, at));
-        edits.choose_viewer_tool(None);
+        edits.choose_viewer_tool(ToolChoice::Close);
         self.submit_inspector_edits(edits);
     }
 }
