@@ -2,7 +2,8 @@
 
 This is the typewriter slice of [MO0 §6](MO0-MOTION-PROGRAMME.md#6-titles-and-graphics-templates).
 A title clip can show its words one after another, on ordinary keys that a person or an agent edits.
-Templates, more fonts and per-character animation are separate work.
+More fonts are separate work. For titles that move letter by letter, see
+[Move the text a letter, word or line at a time](#move-the-text-a-letter-word-or-line-at-a-time).
 
 ## Keep a name in place
 
@@ -29,6 +30,57 @@ set `font_size_token` from 3 to 6 with `set_title_param`. The
 [built-in graphics](AGENT-EDITING-REVIEW.md#add-a-ready-made-graphic) use them.
 Titles in the regular sizes are saved and drawn as before. Older versions
 cannot read a project that uses a bold size.
+
+## Move the text a letter, word or line at a time
+
+Select a title and pick a move beside **In** or **Out** under **Text move** in the Inspector. The
+viewer shows it at once. There are seven: Rise, Fade, Scale, Spread, Slide, Tumble and Type. An exit
+carries on the way its entrance came, so text that rises in also rises out.
+
+A picked move has four more settings:
+
+- the unit: letters, words or lines
+- the order: forwards, backwards or from the center of each line
+- the delay between one unit and the next, in frames
+- the length of each unit's own move, in frames
+
+**Letter spacing** opens or closes the letters. It is in thousandths of the font size, from -200 to
+1000, and can have keys.
+
+An agent uses `set_title_animation` with one of `entrance`, `exit` or `letter_spacing`, and `null`
+to remove it. A move also takes its own offsets for position, scale, rotation, opacity and spread, so
+an agent can make moves that are not in the list. `set_title_param` with `letter_spacing` sets a fixed
+spacing.
+
+### Timing
+
+- **Trims and new lengths.** The entrance starts with the clip and the exit ends with it. Both stay
+  whole when the clip is trimmed or its text changes.
+- **Too little time.** When both moves do not fit with a frame of still text between them, they play
+  faster by the same amount until they do. A clip too short even for that shows plain text.
+- **Splits.** Both halves show what they showed before, even when the cut is in the middle of a move.
+  `hidden_before` and `hidden_after` hold the frames of the moves that the cut took away. Setting a move
+  again plays it whole from the clip's own end.
+- **Copies of a graphic.** The still part starts after the last unit arrives and ends before the first one
+  leaves, worked out with the copy's own words. A longer name takes longer to arrive.
+
+### Drawing
+
+- A unit moves around its own middle, from where the layout puts it. A title without a move is drawn by
+  the same code as before. A letter that has arrived is drawn exactly as in the plain title.
+- A letter is a grapheme cluster, so a letter and its accents, or the parts of one emoji, move as one.
+- The title font is Inter, laid out one character after another from left to right. It does not join or
+  reorder letters, so Arabic, Hebrew and Indic text is not set correctly, and characters that Inter lacks
+  show as empty boxes. Moves keep each cluster together but do not change that.
+- With letter spacing keys, the font size and the scrim leave room for the widest key, so the block stays
+  still while the letters move. The scrim does not move with the text.
+- Preview, export and the agent's pictures all draw the title that `Title::evaluated_at` returns for the
+  frame. A moving title is drawn again for each frame, and only the latest frame is kept.
+
+### Saved files
+
+`Title.lettering` holds the spacing, the two moves and the frames a cut hid. A title without them saves as
+it did before. Older versions cannot read a project that uses them.
 
 ## Contract
 
