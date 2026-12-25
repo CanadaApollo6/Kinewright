@@ -111,23 +111,67 @@ impl Picture {
                 .filter(|(_, weight)| *weight > 0.0)
                 .collect();
             let total: f64 = weights.iter().map(|(_, weight)| weight).sum();
-            let source = picture;
-            picture = Self::new(self.size, self.margin, |texel| {
-                let mut sum = [0.0; 4];
-                for (offset, weight) in &weights {
-                    let mut there = texel;
-                    there[axis] += offset;
+            picture = picture.convolved(axis, &weights, total, repeat);
+        }
+        picture
+    }
+
+    /// Each texel as the weighted mean of those at `weights`' offsets along one
+    /// axis. With `repeat` only the picture itself is worked out, not what lies
+    /// around it. Lines of nothing are left as they are.
+    fn convolved(
+        &self,
+        axis: usize,
+        weights: &[(i64, f64)],
+        total: f64,
+        repeat: Option<[[i64; 2]; 2]>,
+    ) -> Self {
+        let edge = if repeat.is_some() {
+            0
+        } else {
+            self.margin as i64
+        };
+        let sides = self.size.map(|side| side as i64);
+        let place = |along: i64, line: i64| {
+            if axis == 0 {
+                [along, line]
+            } else {
+                [line, along]
+            }
+        };
+        let (first, last) = (weights[0].0, weights[weights.len() - 1].0);
+        let mut texels = vec![[0.0; 4]; self.texels.len()];
+        for line in -edge..sides[1 - axis] + edge {
+            let read: Vec<Texel> = (first - edge..sides[axis] + edge + last)
+                .map(|along| {
+                    let mut there = place(along, line);
                     if let Some([low, high]) = repeat {
                         there = [0, 1].map(|axis| there[axis].clamp(low[axis], high[axis] - 1));
                     }
-                    for (sum, value) in sum.iter_mut().zip(source.at(there)) {
-                        *sum += weight / total * value;
-                    }
+                    self.at(there)
+                })
+                .collect();
+            if read.iter().flatten().all(|value| *value == 0.0) {
+                continue;
+            }
+            let targets = -edge..sides[axis] + edge;
+            for (along, window) in targets.zip(read.windows(weights.len())) {
+                let mut sum = [0.0; 4];
+                for ((_, weight), [r, g, b, a]) in weights.iter().zip(window) {
+                    sum[0] += weight * r;
+                    sum[1] += weight * g;
+                    sum[2] += weight * b;
+                    sum[3] += weight * a;
                 }
-                sum
-            });
+                let [x, y] = place(along, line).map(|side| (side + self.margin as i64) as usize);
+                texels[y * (self.size[0] + 2 * self.margin) + x] = sum.map(|sum| sum / total);
+            }
         }
-        picture
+        Self {
+            size: self.size,
+            margin: self.margin,
+            texels,
+        }
     }
 
     fn map(&self, change: impl Fn([i64; 2], Texel) -> Texel) -> Self {
