@@ -2732,7 +2732,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
     let operations = kinewright_agent::operation_tools().unwrap();
     assert_eq!(
         registry.len(),
-        171,
+        173,
         "AU1 adds set_track_mix and get_audio_levels; AU2 Part A adds no tool; \
          AU2 Part B adds set_audio_master, set_pan_law and get_audio_spectrum; \
          AU3 Part A adds get_audio_qc; AU3 Part B adds none; \
@@ -2749,7 +2749,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
          MO2 Part A generates set_clip_blend_mode, add_adjustment_clip, add_solid_clip and set_solid_color; \
          MO2 Part B adds preview_solo; IX1 adds two inspectors; \
          MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range, track_graphic and motion_track; \
-         MO6 adds set_title_reveal_curve, plan_graphic_copy and set_template_fields"
+         MO6 adds set_title_reveal_curve, plan_graphic_copy, set_template_fields, list_graphics and plan_graphic"
     );
     assert_eq!(
         operations.len(),
@@ -2786,7 +2786,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
     }
     assert_eq!(
         registry.len() - operations.len(),
-        98,
+        100,
         "AU1 adds get_audio_levels; AU2 Part B adds get_audio_spectrum; \
          AU3 Part A adds get_audio_qc; AU3 Part B adds no inspector; \
          AU4 Part A adds no inspector; AU4 Part B adds the two planners; \
@@ -2880,7 +2880,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (171, 500_939, 333_529, 139_352),
+        (173, 504_831, 336_202, 140_252),
         "registry={registry_metrics:?}"
     );
 
@@ -10808,17 +10808,17 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
     let operations = kinewright_agent::operation_tools().unwrap();
     assert_eq!(
         registry.len(),
-        171,
+        173,
         "IN1 adds two capabilities, IN2 Part A adds propose_fix, MO1 A4a/b/c add six mutators, MO1 Part C adds plan_motion, MO2 Part A adds four mutators, MO2 Part B adds preview_solo; IX1 adds two inspectors; \
          MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range, track_graphic and motion_track; \
-         MO6 adds set_title_reveal_curve, plan_graphic_copy and set_template_fields"
+         MO6 adds set_title_reveal_curve, plan_graphic_copy, set_template_fields, list_graphics and plan_graphic"
     );
     assert_eq!(
         operations.len(),
         73,
         "MO2 Part A adds four Operation variants, MO3 seven and MO6 two"
     );
-    assert_eq!(registry.len() - operations.len(), 98);
+    assert_eq!(registry.len() - operations.len(), 100);
     // MO2 R25/R30 (review 1 S1): the registry byte trio beside the counts.
     let registry_metrics = kinewright_agent::capability_tool_metrics().unwrap();
     assert_eq!(
@@ -10828,7 +10828,7 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (171, 500_939, 333_529, 139_352),
+        (173, 504_831, 336_202, 140_252),
         "registry={registry_metrics:?}"
     );
     let state = registry
@@ -12994,6 +12994,74 @@ async fn graphic_copy_prepares_independent_words_and_color_on_the_inspected_revi
             .to_lowercase()
             .contains("revision")
     );
+    core.request(Command::Undo).unwrap();
+    assert_eq!(query_document(&core), original);
+
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_built_in_graphic_is_listed_and_placed_filled_in_as_one_undo() {
+    let document = Document {
+        resolution: (1_080, 1_920),
+        ..Document::default()
+    };
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let core = Core::for_test(document).unwrap();
+    let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+    let original = query_document(&core);
+
+    let listed = invoke_capability(&client, "list_graphics", json!({})).await;
+    assert_eq!(listed.is_error, Some(false), "{listed:?}");
+    let listed = listed.structured_content.unwrap();
+    assert_eq!(listed["resolution"], json!([1_080, 1_920]));
+    let graphics = listed["graphics"].as_array().unwrap();
+    assert_eq!(graphics.len(), 6);
+    let lower_third = &graphics[0];
+    assert_eq!(lower_third["graphic"], "lower_third");
+    assert_eq!(lower_third["fields"][0]["name"], "Name");
+    assert!(lower_third["minimum_duration"].as_i64() < lower_third["duration"].as_i64());
+
+    let args = json!({
+        "expected_revision":0, "graphic":"lower_third", "at":25, "duration":120,
+        "fields":[{"name":"Name","text":"Robin Wu"},{"name":"Accent","color":{"r":12,"g":23,"b":34}}]
+    });
+    let mut unknown = args.clone();
+    unknown["fields"][0]["name"] = json!("Surname");
+    let refused = invoke_capability(&client, "plan_graphic", unknown).await;
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+    let refused = refused.content[0].as_text().unwrap().text.clone();
+    assert!(
+        refused.contains("Surname") && refused.contains("list_graphics"),
+        "{refused}"
+    );
+
+    let prepared = invoke_capability(&client, "plan_graphic", args.clone()).await;
+    assert_eq!(prepared.is_error, Some(false), "{prepared:?}");
+    assert_eq!(query_document(&core), original, "a plan edits nothing");
+    let body = prepared.structured_content.unwrap();
+    assert_eq!(body["placement"]["at"], 25);
+    assert_eq!(body["placement"]["duration"], 120);
+    assert_eq!(body["placeholder_text"], json!(["Role"]));
+    assert!(body.get("tight_text").is_none());
+    au5_commit_prepared(&client, &body).await;
+
+    let (inside, _) = mo3_open_shot(
+        &client,
+        json!({"composite": body["placement"]["composite"]}),
+    )
+    .await;
+    assert!(
+        inside.contains("Robin Wu") && inside.contains("#0c1722"),
+        "{inside}"
+    );
+    let stale = invoke_capability(&client, "plan_graphic", args).await;
+    assert_eq!(stale.is_error, Some(true));
     core.request(Command::Undo).unwrap();
     assert_eq!(query_document(&core), original);
 
