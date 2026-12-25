@@ -5,13 +5,13 @@ use crate::{
     AssetId, AudioBus, AudioBusId, AudioMaster, AudioMix, AutomationCurve, BinId, BlendMode, Clip,
     ClipContent, ClipId, ColorContext, ColorDescription, CompositeId, CompositeShot, Document,
     Effect, EffectId, Fidelity, FreezeFrame, ImportRecord, InterchangeFormat,
-    InvestigatorPreferences, Keyframe, LinkId, LossBound, LossCode, LossRow, LossSite, LutAsset,
-    LutAssetId, LutAssetKind, LutAssetSource, Marker, MarkerId, MediaAsset, MediaBin, MediaCatalog,
-    MediaCounts, MediaKind, MediaSourceFingerprint, MotionFollower, MotionTrack, OpenComposite,
-    Operation, PanLaw, ParamValue, PastedClip, Rational, RelinkCandidate, RemoteLocator,
-    SolidColor, SourceSelect, StringOut, StringOutId, SyncGroup, SyncGroupId, SyncGroupMember,
-    TemplateField, TemplateFields, TimeCode, Title, Track, TrackId, TrackKind, TrackMix,
-    Transition,
+    InvestigatorPreferences, Keyframe, Lettering, LinkId, LossBound, LossCode, LossRow, LossSite,
+    LutAsset, LutAssetId, LutAssetKind, LutAssetSource, Marker, MarkerId, MediaAsset, MediaBin,
+    MediaCatalog, MediaCounts, MediaKind, MediaSourceFingerprint, MotionFollower, MotionTrack,
+    OpenComposite, Operation, PanLaw, ParamValue, PastedClip, Rational, RelinkCandidate,
+    RemoteLocator, SolidColor, SourceSelect, StringOut, StringOutId, SyncGroup, SyncGroupId,
+    SyncGroupMember, TemplateField, TemplateFields, TimeCode, Title, Track, TrackId, TrackKind,
+    TrackMix, Transition,
 };
 use std::{collections::BTreeMap, mem::size_of, path::PathBuf};
 /// Source capacity and canonical wire replay capacity are both admitted.
@@ -69,6 +69,7 @@ inline!(
     crate::ClipMove,
     bool,
     u8,
+    i16,
     u16,
     u32,
     u64,
@@ -106,6 +107,7 @@ inline!(
     MediaCounts,
     crate::title::TitlePosition,
     crate::TitleAlignment,
+    crate::TextMove,
     crate::CaptionPreset,
     crate::automation::KeyframeInterpolation,
     crate::editorial::ThreePointMode,
@@ -497,7 +499,16 @@ fields!(Title {
     fade_out_frames,
     caption_preset,
     words_revealed,
-    words_revealed_curve
+    words_revealed_curve,
+    lettering
+});
+fields!(Lettering {
+    spacing,
+    spacing_curve,
+    entrance,
+    exit,
+    hidden_before,
+    hidden_after
 });
 fields!(MotionTiming {
     protected,
@@ -863,6 +874,13 @@ impl Heap for Operation {
             | Self::SetClipGainEnvelope { clip, curve } => {
                 sum([clip.measured(layout), curve.measured(layout)])
             }
+            Self::SetTitleAnimation { clip, animation } => sum([
+                clip.measured(layout),
+                match animation {
+                    crate::TitleAnimation::Entrance(_) | crate::TitleAnimation::Exit(_) => Ok(0),
+                    crate::TitleAnimation::LetterSpacing(curve) => curve.measured(layout),
+                },
+            ]),
             Self::CopyClipAttributes {
                 from_clip,
                 to_clip,

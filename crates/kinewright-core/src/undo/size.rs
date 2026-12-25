@@ -208,6 +208,7 @@ pub(super) fn reservation(
         | O::SetClipGainEnvelope { .. }
         | O::SetTitleParam { .. }
         | O::SetTitleRevealCurve { .. }
+        | O::SetTitleAnimation { .. }
         | O::SetMarkerParam { .. }
         | O::SetTemplateFields { .. }
         | O::SetAudioMaster { .. } => DocumentBound {

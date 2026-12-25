@@ -99,18 +99,26 @@ pub(crate) fn payload_memory_bound(bytes: &[u8]) -> Result<u64, BudgetError> {
 
 fn content_payload(content: &ClipContent) -> Result<u64, BudgetError> {
     Ok(match content {
-        ClipContent::Title(title) => sum([
-            title.text.capacity() as u64,
-            title
-                .words_revealed_curve
-                .as_deref()
-                .map_or(Ok(0), |curve| {
+        ClipContent::Title(title) => {
+            let curve_bytes = |curve: Option<&crate::AutomationCurve>| {
+                curve.map_or(Ok(0), |curve| {
                     sum([
                         size_of::<crate::AutomationCurve>() as u64 + 16,
                         transport_vector_bytes(&curve.keyframes)?,
                     ])
+                })
+            };
+            sum([
+                title.text.capacity() as u64,
+                curve_bytes(title.words_revealed_curve.as_deref())?,
+                title.lettering.as_deref().map_or(Ok(0), |lettering| {
+                    sum([
+                        size_of::<crate::Lettering>() as u64 + 16,
+                        curve_bytes(lettering.spacing_curve.as_ref())?,
+                    ])
                 })?,
-        ])?,
+            ])?
+        }
         ClipContent::Media
         | ClipContent::Freeze(_)
         | ClipContent::Adjustment
@@ -406,6 +414,7 @@ pub(crate) fn operation_workspace_bytes(
         | Operation::SetClipEnabled { .. }
         | Operation::SetClipEnabledCurve { .. }
         | Operation::SetTitleRevealCurve { .. }
+        | Operation::SetTitleAnimation { .. }
         | Operation::AddLutAsset { .. }
         | Operation::RemoveLutAsset { .. }
         | Operation::SetClipAudio { .. }
