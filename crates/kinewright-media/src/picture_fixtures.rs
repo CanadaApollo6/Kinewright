@@ -48,6 +48,9 @@ fn shadow(values: Values) -> Effect {
     effect(13, "drop_shadow", values)
 }
 
+/// A picture's premultiplied colour at each texel.
+type Texels = fn([i64; 2]) -> [f64; 4];
+
 /// An opaque picture with slopes, hard edges and a lamp brighter than white.
 fn plate([x, y]: [i64; 2]) -> [f64; 4] {
     #[allow(clippy::cast_precision_loss)]
@@ -75,7 +78,7 @@ fn badge([x, y]: [i64; 2]) -> [f64; 4] {
     [0.9 * there, 0.5 * there, 0.1 * there, there]
 }
 
-fn picture(texel: fn([i64; 2]) -> [f64; 4]) -> Picture {
+fn picture(texel: Texels) -> Picture {
     #[allow(clippy::cast_possible_wrap)]
     let inside =
         |[x, y]: [i64; 2]| (0..WIDTH as i64).contains(&x) && (0..HEIGHT as i64).contains(&y);
@@ -140,12 +143,7 @@ fn compositor() -> Option<Compositor> {
 
 /// Check one layer over a plain colour. Differences are a share of the
 /// brightest value of the picture where that is above white.
-fn matches(
-    compositor: &Compositor,
-    source: fn([i64; 2]) -> [f64; 4],
-    stack: &[Effect],
-    label: &str,
-) {
+fn matches(compositor: &Compositor, source: Texels, stack: &[Effect], label: &str) {
     let ground = frame(|_| [BELOW[0], BELOW[1], BELOW[2], 1.0]);
     let own = frame(source);
     let actual = render(compositor, &ground, layer(&own, stack, LayerRole::Pixels));
@@ -279,7 +277,7 @@ fn every_effect_has_its_place_in_the_order() {
         ])
     };
     let lit = || glow(&[("threshold_percent", 30), ("radius_basis_points", 600)]);
-    let cases: [(&str, fn([i64; 2]) -> [f64; 4], Vec<Effect>); 10] = [
+    let cases: [(&str, Texels, Vec<Effect>); 10] = [
         ("crop, repeated edge", plate, vec![soft(), cropped()]),
         ("crop, faded edge", plate, vec![faded(), cropped()]),
         ("mask", plate, vec![soft(), masked()]),
@@ -620,14 +618,14 @@ fn review_bounds_hold_all_that_a_graphic_draws() {
         let project = document(vec![plate(), clip.clone()]);
         let words = clip.content.title().expect("a title");
         let layout = kinewright_core::title_layout(words, (W, H)).expect("a layout");
-        let place = crate::review_geometry::review_overlay_geometry(
+        let geometry = crate::review_geometry::review_overlay_geometry(
             &project,
             &clip,
             TimeCode(4),
             layout.visual_bounds,
             (W, H),
         );
-        let crate::OverlayGeometry::Visible(bounds) = place.unwrap() else {
+        let crate::OverlayGeometry::Visible(bounds) = geometry.unwrap() else {
             panic!("the title is in view");
         };
         (project, bounds)
