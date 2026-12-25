@@ -107,6 +107,88 @@ end of the sequence do not. At a shared edge, select the clip you want
 the loop to follow before you start. Each side fits within the timeline
 and holds up to 120 whole frames. Playback requires an audio output.
 
+## Cut between synced cameras
+
+Record an event on several cameras, and a sound recorder if you have one.
+In the media bin, **Ctrl**+click the recordings and choose **Sync** under
+**Synced cameras**. Kinewright listens to all of them and finds where each
+one starts against the longest recording with sound.
+
+Check the result before you save:
+
+| Column | What it tells you |
+| --- | --- |
+| **Angle name** | The name the angle strip shows. Each angle needs its own. |
+| **Starts at** | The measured offset in project frames. Use **−** and **+** to nudge it by one frame, or type a number. |
+| **Match by sound** | How far the best place stands clear of the next best one. 0% would be a tie. |
+
+A recording is left out, with the reason, when it has no sound, when no
+place stands out, or when its clock runs fast or slow enough that one
+offset cannot hold from start to end. Tick it to set its offset by hand.
+Kinewright does not correct clock drift. For clocks that run apart, the
+offset is right at the middle of the shared sound.
+
+The offset follows the sound that reached each camera. Sound takes about
+3 ms to travel a metre, so a camera 11 metres from the speaker is placed one
+frame early at 30 fps. Nudge it later if the picture matters more.
+
+Under **Synced cameras** in the media bin, choose a picture and a sound and
+then **Add to timeline**. The picture goes on the first video track and the
+sound runs under it on the first audio track, after the last clip. They are
+not linked, so cuts in the picture leave the sound alone. **Adjust…** opens
+the saved offsets and names again.
+
+### Switch angles
+
+The strip above the tracks shows every camera at the playhead, with its
+number and name. The camera on the timeline is outlined. A camera that was
+not recording at that moment says so, and refuses a cut there. The pictures
+refresh when the playhead stops.
+
+| To do this | Use |
+| --- | --- |
+| Cut to a camera at the playhead | Click it, or press its number from **1** to **9**. It shows until the next cut. |
+| Change the camera of the current shot | **Shift**+click it, or press **Shift** and its number. No cut is added. |
+
+Each switch is one undo step. The new shot is an ordinary clip that you can
+roll, slip, trim or delete. Its effects, their keys and the transition into
+the shot stay. A motion track on the shot still follows the old picture,
+and the strip says so.
+
+If a camera stops recording before the next cut, the camera before it comes
+back at that point. When cameras run at different frame rates, some cuts
+cannot land on the exact frame. The cut then moves to the nearest frame
+where both cameras have a whole frame, and the strip says by how much.
+
+A shot that plays its own sound cannot be switched, because the sound would
+change with it. Put the sound on an audio track first. A cut inside a
+running transition is refused too.
+
+The sound under the pictures keeps every cut in sync. Without it, each shot
+is placed from the one before it, so cameras at different frame rates can
+drift by a frame over many cuts.
+
+### Switch angles as an agent
+
+Read the sync group's angle names from `get_timeline_state`, then call
+`plan_angle_cuts` through `invoke_capability`. It works on the main timeline.
+
+```json
+{
+  "expected_revision": 12,
+  "cuts": [
+    {"at": 240, "angle": "Close"},
+    {"at": 410, "angle": "Wide"},
+    {"at": 500, "angle": "2", "whole_shot": true}
+  ]
+}
+```
+
+Name an angle, or give its number counted over the cameras from 1. The cuts
+are made in order. One that cannot be made refuses the whole list and names
+its place. The reply gives each switch's `start`, `end`, `source_in` and
+`notes`, with a `prepared_edit_plan` to review and commit as one undo step.
+
 ## Place a sound effect on a cut
 
 In an ordinary project, choose **File → Import sound to bin…** to add an
