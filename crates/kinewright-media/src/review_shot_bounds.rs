@@ -15,8 +15,9 @@ use crate::render::shot_raster;
 use crate::review_geometry::{
     Extent, OverlayGeometry, effect_parameters_reshape, project, review_layer_reshapes_below_at,
 };
+use crate::review_overlays::is_transformed;
 use crate::review_shots::ShotPicture;
-use crate::timeline::{TimelineVisualLayer, TransitionRenderParams};
+use crate::timeline::TimelineVisualLayer;
 
 /// Which pixels of the export a graphic may touch, or why nobody can say.
 pub(crate) type ShotOverlayBounds = Result<TitlePixelBounds, OverlayUnknown>;
@@ -65,13 +66,12 @@ impl<'a> ShotOverlayPlacer<'a> {
         for (depth, id) in path.iter().enumerate() {
             let index = siblings.iter().position(|layer| layer.clip() == *id)?;
             let (layer, above) = (&siblings[index], &siblings[index + 1..]);
-            let (transition, blend) = treatment(layer);
-            let params = params_for(layer.effects(), transition);
+            let params = drawn_params(layer);
             if params.opacity <= 0.0 {
                 return None;
             }
             unknown = unknown
-                .or_else(|| own_unknown(layer, blend))
+                .or_else(|| own_unknown(layer))
                 .or_else(|| match depth {
                     0 => self.moved_by_main_layers(above, at),
                     _ => above.iter().find_map(upper_unknown),
@@ -152,10 +152,13 @@ fn follow(
     unknown: Option<OverlayUnknown>,
 ) -> Option<ShotOverlayBounds> {
     for (params, raster) in steps.into_iter().rev() {
-        let placed = cropped(stretched(bounds, from, raster), raster, &params)
-            .map_or(OverlayGeometry::Hidden, |visible| {
-                project(visible, raster, params, Extent::Review)
-            });
+        let sampled = from != raster || is_transformed(&params);
+        if sampled {
+            bounds = stretched(bounds, from, raster);
+        }
+        let placed = cropped(bounds, raster, &params).map_or(OverlayGeometry::Hidden, |visible| {
+            project(visible, raster, params, Extent::Review)
+        });
         bounds = match placed {
             OverlayGeometry::Visible(bounds) => bounds,
             // A reframe or an unknown effect may bring it back into view.
@@ -169,20 +172,31 @@ fn follow(
     Some(unknown.map_or(Ok(bounds), Err))
 }
 
-fn treatment(layer: &TimelineVisualLayer) -> (TransitionRenderParams, BlendMode) {
+/// How a layer is drawn. While its transition fades from a colour, the
+/// compositor draws all of it, however clear it is.
+pub(crate) fn drawn_params(layer: &TimelineVisualLayer) -> LayerParams {
+    let transition = layer.transition();
+    let mut params = params_for(layer.effects(), transition);
+    if transition.fade_mix > 0.0 {
+        params.opacity = 1.0;
+    }
+    params
+}
+
+fn blend_mode(layer: &TimelineVisualLayer) -> BlendMode {
     match layer {
-        TimelineVisualLayer::Video(layer) => (layer.transition, layer.blend_mode),
-        TimelineVisualLayer::Title(layer) => (layer.transition, layer.blend_mode),
-        TimelineVisualLayer::Solid(layer) => (layer.transition, layer.blend_mode),
-        TimelineVisualLayer::Adjustment(layer) => (layer.transition, layer.blend_mode),
-        TimelineVisualLayer::Composite(layer) => (layer.transition, layer.blend_mode),
-        TimelineVisualLayer::Matted(matted) => treatment(&matted.layer),
+        TimelineVisualLayer::Video(layer) => layer.blend_mode,
+        TimelineVisualLayer::Title(layer) => layer.blend_mode,
+        TimelineVisualLayer::Solid(layer) => layer.blend_mode,
+        TimelineVisualLayer::Adjustment(layer) => layer.blend_mode,
+        TimelineVisualLayer::Composite(layer) => layer.blend_mode,
+        TimelineVisualLayer::Matted(matted) => blend_mode(&matted.layer),
     }
 }
 
 /// What keeps the graphic, or a clip around it, from being checked.
-fn own_unknown(layer: &TimelineVisualLayer, blend: BlendMode) -> Option<OverlayUnknown> {
-    if blend != BlendMode::Normal {
+fn own_unknown(layer: &TimelineVisualLayer) -> Option<OverlayUnknown> {
+    if blend_mode(layer) != BlendMode::Normal {
         return Some(OverlayUnknown::BlendMode);
     }
     (layer.effects().iter())
@@ -193,15 +207,15 @@ fn own_unknown(layer: &TimelineVisualLayer, blend: BlendMode) -> Option<OverlayU
 /// What a layer above the graphic in the same shot does to it. A track matte
 /// leaves less of that layer, and what is left does the same.
 fn upper_unknown(layer: &TimelineVisualLayer) -> Option<OverlayUnknown> {
-    let (transition, blend) = treatment(layer);
-    if params_for(layer.effects(), transition).opacity <= 0.0 && transition.backdrop.is_none() {
+    let moves_below = layer.transition().backdrop.is_some();
+    if drawn_params(layer).opacity <= 0.0 && !moves_below {
         None
     } else if matches!(layer.unmatted(), TimelineVisualLayer::Adjustment(_)) {
         Some(OverlayUnknown::AdjustmentLayer)
-    } else if blend != BlendMode::Normal {
+    } else if blend_mode(layer) != BlendMode::Normal {
         Some(OverlayUnknown::BlendMode)
     } else {
-        (transition.backdrop.is_some()).then_some(OverlayUnknown::UpperLayerGeometry)
+        moves_below.then_some(OverlayUnknown::UpperLayerGeometry)
     }
 }
 
@@ -214,18 +228,16 @@ fn whole(raster: (u32, u32)) -> TitlePixelBounds {
     }
 }
 
-/// The rectangle after its raster is stretched over another one, with the
-/// neighbouring pixels that filtering reads.
+/// The rectangle after its raster is stretched over another one. Filtering
+/// blends each pixel with its neighbours, so the picture reaches half a pixel
+/// of the first raster further, which is many of a much larger one.
 fn stretched(bounds: TitlePixelBounds, from: (u32, u32), to: (u32, u32)) -> TitlePixelBounds {
-    if from == to {
-        return bounds;
-    }
     let axis = |low: i32, high: i32, from: u32, to: u32| {
         let ratio = f64::from(to) / f64::from(from.max(1));
         #[allow(clippy::cast_possible_truncation, reason = "rasters fit an i32")]
         let edges = (
-            (f64::from(low) * ratio).floor() as i32 - 1,
-            (f64::from(high) * ratio).ceil() as i32 + 1,
+            ((f64::from(low) - 0.5) * ratio).floor() as i32,
+            ((f64::from(high) + 0.5) * ratio).ceil() as i32,
         );
         edges
     };

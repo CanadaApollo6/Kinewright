@@ -11,9 +11,10 @@ use kinewright_core::{
 };
 
 use crate::{
-    compositor::{LayerParams, params_for, pixel_coverage_edge},
+    compositor::{LayerParams, pixel_coverage_edge},
     render::shot_raster,
     review_overlays::{quad_covers_pixel, quad_uv, sample_rgba_bilinear, transition_covers_pixel},
+    review_shot_bounds::drawn_params,
     timeline::{TimelineVisualLayer, visual_layers_at},
     title::TitleRasterizer,
 };
@@ -130,7 +131,7 @@ fn steps_to<'a>(
     let mut leaf = None;
     for id in path {
         let layer = (siblings.iter().find(|layer| layer.clip() == *id)?).unmatted();
-        steps.push((params_for(layer.effects(), layer.transition()), drawn));
+        steps.push((drawn_params(layer), drawn));
         siblings = &[];
         if let TimelineVisualLayer::Composite(shot) = layer {
             drawn = shot_raster(shot.resolution, authored, drawn);

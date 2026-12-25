@@ -11,8 +11,8 @@ use kinewright_core::{
 };
 
 use crate::{
-    compositor::params_for,
     render::{FrameRenderer, FrameTarget, StagedDeliveryLayers},
+    review_shot_bounds::drawn_params,
     timeline::{TimelineVisualLayer, visual_layers_at},
 };
 
@@ -55,7 +55,9 @@ pub(super) fn visibility_score(
         let Some(layer) = siblings.iter().find(|layer| layer.clip() == *clip) else {
             return Ok(0.0);
         };
-        score *= super::params_visibility(&params_for(layer.effects(), layer.transition()));
+        // A fade from a colour hides what the layer shows behind that colour.
+        let shown = 1.0 - layer.transition().fade_mix.clamp(0.0, 1.0);
+        score *= shown * super::params_visibility(&drawn_params(layer));
         siblings = match layer.unmatted() {
             TimelineVisualLayer::Composite(shot) => &shot.layers,
             _ => &[],

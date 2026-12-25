@@ -11,6 +11,7 @@ use crate::{
 
 mod cost;
 mod mattes;
+mod placement;
 
 const PLATE: SolidColor = SolidColor {
     r: 30,
