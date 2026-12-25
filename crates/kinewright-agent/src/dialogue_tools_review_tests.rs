@@ -230,7 +230,7 @@ fn dq_tools_review_enabled_origins_have_renderer_conformance() {
         12,
         112,
     );
-    doc.tracks[0].clips[0].enabled_curve = Some(kinewright_core::AutomationCurve {
+    doc.tracks[0].clips[0].enabled_curve = Some(Box::new(kinewright_core::AutomationCurve {
         motion: None,
         keyframes: [(0, 0), (23, 1)]
             .into_iter()
@@ -242,7 +242,7 @@ fn dq_tools_review_enabled_origins_have_renderer_conformance() {
                 tangent_out: 0,
             })
             .collect(),
-    });
+    }));
     let s = service(doc, v);
     let r = invoke(
         &s,
@@ -533,7 +533,7 @@ fn dq_tools_review_removal_count_boundary() {
 fn dq_tools_review_transcript_real_enabled_gap_starts_new_group() {
     let fps = Rational::new(100, 1).unwrap();
     let mut doc = document(fps, fps, 0, 400);
-    doc.tracks[0].clips[0].enabled_curve = Some(kinewright_core::AutomationCurve {
+    doc.tracks[0].clips[0].enabled_curve = Some(Box::new(kinewright_core::AutomationCurve {
         motion: None,
         keyframes: [(0, 1), (100, 0), (200, 1)]
             .into_iter()
@@ -545,7 +545,7 @@ fn dq_tools_review_transcript_real_enabled_gap_starts_new_group() {
                 tangent_out: 0,
             })
             .collect(),
-    });
+    }));
     let s = service(doc, ordinary());
     let r = invoke(&s, "get_timeline_transcript", json!({}));
     ok(&r);

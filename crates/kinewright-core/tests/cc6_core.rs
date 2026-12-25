@@ -1538,6 +1538,7 @@ fn managed_document_with_tracks(effects_per_track: &[Vec<Effect>]) -> Document {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 }],
             }
         })
@@ -2125,6 +2126,7 @@ fn track_document(clips: &[(u64, TimeCode)]) -> Document {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         })
         .collect();
     Document {

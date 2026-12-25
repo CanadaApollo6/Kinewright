@@ -4921,7 +4921,7 @@ fn clip_enable_toggle_operations(
     linked_members(document, clip)
         .iter()
         .map(|(_, member)| {
-            let Some(curve) = member.enabled_curve.as_ref() else {
+            let Some(curve) = member.enabled_curve.as_deref() else {
                 return Operation::SetClipEnabled {
                     clip: member.id,
                     enabled,
@@ -5547,7 +5547,7 @@ fn clip_enable_header(
         // N5.1 L2: shows the value at the playhead when keyed. A keyed toggle
         // auto-keys, so it obeys the K4 outside-clip disable (no clamping to
         // the last frame); a static toggle is not keying and stays live.
-        let mut enabled = enabled_toggle_displayed(clip.enabled, clip.enabled_curve.as_ref(), at);
+        let mut enabled = enabled_toggle_displayed(clip.enabled, clip.enabled_curve.as_deref(), at);
         let keyable = frame_in_clip(at, clip_duration) || clip.enabled_curve.is_none();
         let toggle = ui.add_enabled(keyable, egui::Checkbox::new(&mut enabled, "Enabled"));
         crate::mixer_ui::record_strip_rect("clip_enable_toggle", toggle.rect);
@@ -5561,7 +5561,10 @@ fn clip_enable_header(
         }
     });
     match clip_track_kind(document, clip.id) {
-        Some(TrackKind::Video) => blend_and_solo_row(ui, clip, pending),
+        Some(TrackKind::Video) => {
+            blend_and_solo_row(ui, clip, pending);
+            crate::track_matte_ui::section(ui, document, clip, pending);
+        }
         Some(TrackKind::Audio) => hidden_motion_controls(ui, clip, pending),
         None => {}
     }
@@ -5603,7 +5606,7 @@ fn clip_enable_header(
                 .unwrap_or_else(|| i64::from(clip.enabled))
                 .clamp(0, 1);
             next = Some(CurveWrite::Set(upsert_keyframe(
-                clip.enabled_curve.as_ref(),
+                clip.enabled_curve.as_deref(),
                 at,
                 value,
             )));
@@ -5624,7 +5627,7 @@ fn clip_enable_header(
     if let Some(applied) = next {
         let cleared = matches!(applied, CurveWrite::Clear);
         let next_curve = applied.into_curve();
-        let unchanged = next_curve.as_ref() == clip.enabled_curve.as_ref();
+        let unchanged = next_curve.as_ref() == clip.enabled_curve.as_deref();
         let operation = Operation::SetClipEnabledCurve {
             clip: clip.id,
             curve: next_curve,
@@ -6636,6 +6639,7 @@ mod tests {
                 speed_percent: 100,
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
+                track_matte: None,
             }],
         });
         assert_eq!(
@@ -6691,6 +6695,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         };
         assert_eq!(
             add_effect_operation(&clip, &descriptor),
@@ -6732,6 +6737,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         };
 
         let Operation::InsertEffect { effect, index, .. } = add_effect_operation(&clip, descriptor)
@@ -7053,6 +7059,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         };
         let Operation::AddEffect { effect, .. } = add_effect_operation(&clip, descriptor) else {
             panic!("expected add effect operation");
@@ -7085,6 +7092,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         };
         let mut freeze = media.clone();
         freeze.content = ClipContent::Freeze(kinewright_core::FreezeFrame {
@@ -7221,7 +7229,7 @@ mod tests {
         }
         let link = Some(LinkId(7));
         let mut keyed = media_clip(ClipId(10), AssetId(1), link);
-        keyed.enabled_curve = Some(AutomationCurve {
+        keyed.enabled_curve = Some(Box::new(AutomationCurve {
             motion: None,
             keyframes: vec![Keyframe {
                 at: TimeCode(0),
@@ -7230,7 +7238,7 @@ mod tests {
                 tangent_in: 0,
                 tangent_out: 0,
             }],
-        });
+        }));
         let document = Document {
             media_pool: vec![
                 asset(1, "picture.mov", MediaKind::Video),
@@ -7550,10 +7558,10 @@ mod tests {
     #[test]
     fn keyed_enable_toggle_clamps_a_negative_playhead_to_zero() {
         let mut keyed = media_clip(ClipId(10), kinewright_core::AssetId(1), None);
-        keyed.enabled_curve = Some(AutomationCurve {
+        keyed.enabled_curve = Some(Box::new(AutomationCurve {
             motion: None,
             keyframes: Vec::new(),
-        });
+        }));
         let document = Document {
             media_pool: vec![MediaAsset {
                 remote_locator: None,
@@ -8589,6 +8597,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         }
     }
 
@@ -10708,6 +10717,7 @@ mod tests {
                 speed_percent: 100,
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
+                track_matte: None,
             });
         }
         Document {
@@ -13431,6 +13441,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 }],
             }],
             fps: Rational::new(30, 1).expect("valid fps"),
@@ -13590,10 +13601,10 @@ mod tests {
 
     fn header_sender_drivers() -> Vec<(&'static str, &'static str, Vec<String>)> {
         let mut keyed_clip = media_clip(ClipId(2), AssetId(1), None);
-        keyed_clip.enabled_curve = Some(AutomationCurve {
+        keyed_clip.enabled_curve = Some(Box::new(AutomationCurve {
             motion: None,
             keyframes: vec![sender_key(0, 1)],
-        });
+        }));
         let header_keyed = header_document(keyed_clip.clone());
         let header_static = header_document(media_clip(ClipId(2), AssetId(1), None));
         vec![
@@ -13931,7 +13942,7 @@ mod tests {
         );
         // And `Clear` on a curved clip nulls it.
         let mut curved = clip.clone();
-        curved.enabled_curve = Some(AutomationCurve {
+        curved.enabled_curve = Some(Box::new(AutomationCurve {
             motion: None,
             keyframes: vec![Keyframe {
                 at: TimeCode::ZERO,
@@ -13940,7 +13951,7 @@ mod tests {
                 tangent_in: 0,
                 tangent_out: 0,
             }],
-        });
+        }));
         let cleared = header_press(&document, &curved, "clip_enable_clear");
         assert_eq!(
             cleared.operations(),

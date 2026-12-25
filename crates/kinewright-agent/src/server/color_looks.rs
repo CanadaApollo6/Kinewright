@@ -929,6 +929,9 @@ impl KinewrightMcp {
                 kinewright_media::TimelineVisualLayer::Composite(layer) => {
                     (layer.track, layer.clip, None)
                 }
+                kinewright_media::TimelineVisualLayer::Matted(_) => {
+                    unreachable!("with_shot_layers takes these apart")
+                }
             };
             let Some(timeline_clip) = Self::document_clip_on_track(&document, track_id, clip_id)
             else {
@@ -1894,6 +1897,19 @@ fn with_shot_layers(
         all: &mut Vec<(Option<ClipId>, kinewright_media::TimelineVisualLayer)>,
     ) {
         for mut layer in layers {
+            // What shapes a layer is part of the picture too.
+            if let kinewright_media::TimelineVisualLayer::Matted(matted) = layer {
+                let source = matted.matte.source.map(|source| *source);
+                visit(
+                    inside,
+                    [Some(*matted.layer), source]
+                        .into_iter()
+                        .flatten()
+                        .collect(),
+                    all,
+                );
+                continue;
+            }
             let nested = match &mut layer {
                 kinewright_media::TimelineVisualLayer::Composite(shot) => {
                     Some((shot.clip, std::mem::take(&mut shot.layers)))

@@ -858,6 +858,30 @@ fn render_overlay_reference_still(
     })
 }
 
+/// Whether a main timeline clip has a track matte, or is on a track some other
+/// clip uses as one. Either way its own picture is not what is on the output.
+pub(crate) fn is_shaped_or_shapes(document: &Document, clip: &Clip) -> bool {
+    clip.track_matte.is_some()
+        || (document.tracks.iter())
+            .filter(|track| track.clips.iter().any(|other| other.id == clip.id))
+            .any(|track| document.timeline().matte_users(track.id).next().is_some())
+}
+
+/// Why the picture of such a clip is not checked on its own.
+pub(crate) const TRACK_MATTE_REASON: &str =
+    "a track matte changes what this overlay looks like on the output";
+
+/// Why the output cannot show an overlay the way its clip alone looks.
+fn not_shown_as_it_is(document: &Document, clip: &Clip) -> Option<String> {
+    if clip.blend_mode != BlendMode::Normal {
+        return Some(format!(
+            "unsupported blend mode {:?} for standalone overlay reference",
+            clip.blend_mode
+        ));
+    }
+    is_shaped_or_shapes(document, clip).then(|| TRACK_MATTE_REASON.into())
+}
+
 /// Why a planned overlay is not on the main timeline.
 fn unseen_overlay_reason(expectations: &ReviewExpectations, element: ClipId) -> &'static str {
     let inside_shot = (expectations.overlays.captions.known())
@@ -894,11 +918,8 @@ fn composite_expected_overlay(
     card_cache: &mut DecodedCardCache,
     cancellation: &ExportCancellation,
 ) -> Result<Option<String>, MediaError> {
-    if clip.blend_mode != BlendMode::Normal {
-        return Ok(Some(format!(
-            "unsupported blend mode {:?} for standalone overlay reference",
-            clip.blend_mode
-        )));
+    if let Some(reason) = not_shown_as_it_is(frozen_document, clip) {
+        return Ok(Some(reason));
     }
     let local = TimeCode(project_at.0.saturating_sub(clip.timeline_start.0));
     let mut transition = transition_render_params(clip, project_at);
