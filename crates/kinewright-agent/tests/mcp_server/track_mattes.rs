@@ -190,3 +190,41 @@ async fn mo5_a_solo_does_not_uncover_a_matte_track() {
         server.shutdown();
     }
 }
+
+/// Shown over what is below it, a clip that shapes a lower one is seen itself,
+/// over the layers that it does not shape.
+#[tokio::test(flavor = "multi_thread")]
+async fn mo5_a_solo_of_a_matte_below_shows_the_matte_itself() {
+    let red = mo2_solo_solid(1, [160, 40, 40], 12);
+    let mut green = mo2_solo_solid(2, [20, 220, 20], 12);
+    green.track_matte = Some(TrackMatte {
+        track: TrackId(3),
+        channel: MatteChannel::Alpha,
+        invert: false,
+    });
+    let mut card = mo2_solo_solid(3, [240, 240, 240], 12);
+    card.effects.push(
+        serde_json::from_value(json!({
+            "id": 1, "name": "transform", "parameters": {"scale_percent": 50}
+        }))
+        .unwrap(),
+    );
+    let document = mo2_solo_stack(
+        Document {
+            fps: Rational::new(30, 1).unwrap(),
+            resolution: (160, 90),
+            duration: TimeCode(12),
+            ..Document::default()
+        },
+        vec![red, green, card],
+    );
+    let (server, client) = mo2_solo_start(document).await;
+    let solo = json!({"expected_revision": 0, "clip_id": 3, "context": "below", "full_res": true});
+    let solo = invoke_capability(&client, "preview_solo", solo).await;
+    assert_eq!(solo.is_error, Some(false), "{solo:?}");
+    let [middle, corner] = seen(&solo);
+    assert!(middle[0] > 220 && middle[2] > 220, "the card: {middle:?}");
+    assert!(corner[0] > 130 && corner[1] < 70, "the red: {corner:?}");
+    client.cancel().await.unwrap();
+    server.shutdown();
+}

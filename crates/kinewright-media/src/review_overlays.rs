@@ -495,17 +495,27 @@ pub fn verify_review_overlays(
 
     // Prepare lightweight per-overlay schedules ONLY (zero per-element raster buffers: Opus B1).
     let mut schedules: Vec<OverlaySchedule> = Vec::with_capacity(all_overlays.len());
+    let mut any_unknown_element = false;
     for overlay in all_overlays {
-        match build_overlay_schedule(
-            overlay,
-            expectations,
-            frozen_document,
-            total_output_frames,
-            config.min_support_pixels,
-        ) {
+        // MO5: a track matte leaves only this overlay unchecked, not the others.
+        let matted = find_clip(frozen_document, overlay.element)
+            .is_some_and(|clip| is_shaped_or_shapes(frozen_document, clip));
+        let schedule = if matted {
+            Err(TRACK_MATTE_REASON.to_owned())
+        } else {
+            build_overlay_schedule(
+                overlay,
+                expectations,
+                frozen_document,
+                total_output_frames,
+                config.min_support_pixels,
+            )
+        };
+        match schedule {
             Ok(schedule) => schedules.push(schedule),
             Err(reason) => {
-                unresolved = true;
+                unresolved |= !matted;
+                any_unknown_element |= matted;
                 report.push_finding(
                     finding_cap,
                     OverlayFinding {
@@ -1181,7 +1191,6 @@ pub fn verify_review_overlays(
         );
     }
 
-    let mut any_unknown_element = false;
     for (schedule, state) in schedules.iter().zip(states.iter()) {
         let expected_extremes = schedule.extreme_buckets.len() as u64;
         let measured_extremes = state.measured_extreme_buckets.len() as u64;
@@ -1204,24 +1213,6 @@ pub fn verify_review_overlays(
             || state.measurable_frames + state.unmeasurable_frames < schedule.expected_frames
         {
             any_unknown_element = true;
-            OverlayElementStatus::Unknown
-        } else if !sufficient_measurability
-            && find_clip(frozen_document, schedule.element)
-                .is_some_and(|clip| is_shaped_or_shapes(frozen_document, clip))
-        {
-            any_unknown_element = true;
-            report.push_finding(
-                finding_cap,
-                OverlayFinding {
-                    element: Some(schedule.element),
-                    overlay_kind: Some(schedule.kind),
-                    frame_index: None,
-                    pts: None,
-                    detail: OverlayFindingKind::UnresolvedExpectation {
-                        reason: TRACK_MATTE_REASON.into(),
-                    },
-                },
-            );
             OverlayElementStatus::Unknown
         } else if !sufficient_measurability {
             any_unknown_element = true;

@@ -789,8 +789,12 @@ fn feedback_on_a_clip_with_a_matte_keeps_its_frame_but_not_its_drawing() {
     };
     let exact = (TemporalStatus::Exact, SpatialStatus::Exact, vec![8]);
     assert_eq!(place(&mut story), exact);
-    let history = story.core.export_history().unwrap();
-    let track = history.history().document.next_track_id().unwrap();
+    // Each copy of the history is let go at once, so saving has room for its own.
+    let document = |story: &Commented| {
+        let history = story.core.export_history().unwrap();
+        history.history().document.clone()
+    };
+    let track = document(&story).next_track_id().unwrap();
     apply(
         &story.core,
         Operation::AddTrack {
@@ -812,8 +816,7 @@ fn feedback_on_a_clip_with_a_matte_keeps_its_frame_but_not_its_drawing() {
             color: kinewright_core::SolidColor { r: 9, g: 9, b: 9 },
         },
     );
-    let history = story.core.export_history().unwrap();
-    let tracks = &history.history().document.tracks;
+    let tracks = document(&story).tracks.clone();
     let solid = tracks.last().unwrap().clips[0].id;
     let matte = |clip, track| Operation::SetClipTrackMatte {
         clip,

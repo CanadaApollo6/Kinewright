@@ -82,7 +82,7 @@ track it takes up and for the one it gives up, because each starts or stops bein
 
 A solo render of a clip keeps what shapes it. Studio's version review leaves the picture
 of a matted clip, and of a clip that shapes one, unchecked and says why. Its colour proof
-reports a clip on a hidden track as not visible.
+covers a clip that shapes another one, because that clip is part of the picture.
 
 ## Rendering
 

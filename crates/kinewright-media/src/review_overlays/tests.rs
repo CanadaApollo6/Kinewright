@@ -1612,10 +1612,18 @@ fn s5_c6_fix1_translucent_partial_opacity_and_tiny_unmeasurable_overlays() {
 
 /// MO5: a title that only gives another clip its shape is not on the output as
 /// itself. It is left unchecked for that reason, and a plain title beside it is
-/// still checked.
+/// still checked. The same goes for one that starts and ends inside the
+/// timeline, and for one that is itself on screen part of the time.
 #[test]
 fn mo5_a_title_used_as_a_matte_is_left_unchecked_and_says_why() {
-    let dir = TempDirectory::new("mo5-title-matte");
+    // How long the shaped clip is, then the first frame and length of its matte.
+    for (index, spans) in [(5, 0, 5), (5, 1, 3), (1, 0, 5)].into_iter().enumerate() {
+        check_title_used_as_a_matte(&format!("mo5-title-matte-{index}"), spans);
+    }
+}
+
+fn check_title_used_as_a_matte(name: &str, (shaped, start, length): (i64, i64, i64)) {
+    let dir = TempDirectory::new(name);
     let track = |id: u64, clip: Clip| Track {
         id: TrackId(id),
         kind: TrackKind::Video,
@@ -1624,7 +1632,7 @@ fn mo5_a_title_used_as_a_matte_is_left_unchecked_and_says_why() {
         clips: vec![clip],
     };
     let color = |r, g, b| SolidColor { r, g, b };
-    let mut shaped = solid_clip(2, 5, color(230, 170, 40));
+    let mut shaped = solid_clip(2, shaped, color(230, 170, 40));
     shaped.track_matte = Some(kinewright_core::TrackMatte {
         track: TrackId(3),
         channel: kinewright_core::MatteChannel::Alpha,
@@ -1638,7 +1646,7 @@ fn mo5_a_title_used_as_a_matte_is_left_unchecked_and_says_why() {
         vec![
             track(1, solid_clip(1, 5, color(24, 40, 64))),
             track(2, shaped),
-            track(3, title_clip(3, 0, 5, letters)),
+            track(3, title_clip(3, start, length, letters)),
             track(4, title_clip(4, 0, 5, plain)),
         ],
         Vec::new(),

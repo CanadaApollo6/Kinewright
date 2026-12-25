@@ -294,9 +294,15 @@ pub fn preview_solo(
     };
     let below = context == SoloContext::Below;
     // A track that is only a shape in the whole project is not a layer here.
+    // Neither is one this clip shapes, which would take the clip off the picture.
     let under = |at: TimeCode| {
+        let own = document.tracks[track].id;
         let shapes = shaping_tracks(document, at, &|_, _| true);
-        move |index: usize| index < track && !shapes.contains(&document.tracks[index].id)
+        let layers: BTreeSet<usize> = (0..track)
+            .filter(|index| !shapes.contains(&document.tracks[*index].id))
+            .filter(|index| !shaping_tracks(document, at, &|kept, _| kept == *index).contains(&own))
+            .collect();
+        move |index: usize| layers.contains(&index)
     };
     let mut provenance = None;
     let mut samples = Vec::with_capacity(offsets.len());
