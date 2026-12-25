@@ -46,7 +46,7 @@ async fn an_agent_copies_cuts_and_pastes_clips_as_one_plan() {
         client.call_tool(request).await.unwrap()
     };
 
-    // Two linked clips over the middle of clips 1 and 2.
+    // Two linked clips after clips 1 and 2.
     let prepared = plan(json!({"expected_revision": 0, "clips": [1, 2], "at": 30})).await;
     assert_eq!(prepared.is_error, Some(false), "{prepared:?}");
     assert_eq!(query_document(&core), original, "planning changes nothing");
@@ -66,6 +66,12 @@ async fn an_agent_copies_cuts_and_pastes_clips_as_one_plan() {
         assert_ne!(copy.link, clip.link);
         assert!(copy.link.is_some());
     }
+
+    // Over the start of a copy, whose second half stays.
+    let prepared = plan(json!({"expected_revision": 1, "clips": [1], "at": 24})).await;
+    let body = prepared.structured_content.unwrap();
+    assert_eq!(body["replaced_clips"], json!([]));
+    assert_eq!(body["shortened_clips"], json!([4]));
 
     // Into a shot, which reports the clip it takes the place of.
     mo3_commit(

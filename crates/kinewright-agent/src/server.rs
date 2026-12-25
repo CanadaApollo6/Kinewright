@@ -192,7 +192,7 @@ use crate::{
     runtime::{
         CapabilityDescriptor, CapabilityKind, PreparedEditPlan, PreparedPlanId, PreparedPlanStore,
         ToolSurfaceMetrics, capabilities, decode_plan_operations, is_invocable_capability,
-        operation_label, search_capabilities,
+        operation_label, search_capabilities, written_by_a_planner,
     },
     schema::{SchemaError, decode_operation, operation_tool_name, operation_tools, schema_object},
 };
@@ -2497,11 +2497,8 @@ impl KinewrightMcp {
                     .into_iter()
                     .map(|operation| operation.0)
                     .collect::<Vec<_>>();
-                if operations
-                    .iter()
-                    .any(|op| matches!(op.edit(), Operation::SetMotionTrack { .. }))
-                {
-                    return Ok(error_text("Manage saved tracks through motion_track."));
+                if let Some(refusal) = operations.iter().find_map(written_by_a_planner) {
+                    return Ok(error_text(refusal));
                 }
                 self.apply_edit_plan(args.expected_revision, &operations)
             }
@@ -2524,10 +2521,10 @@ impl KinewrightMcp {
                     .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
                 // Wrapping an operation in `in_composite` must not get past
                 // the refusals above.
+                if let Some(refusal) = written_by_a_planner(&revisioned.operation) {
+                    return Ok(error_text(refusal));
+                }
                 match revisioned.operation.edit() {
-                    Operation::SetMotionTrack { .. } => {
-                        return Ok(error_text("Manage saved tracks through motion_track."));
-                    }
                     Operation::OverwriteMove { .. } => {
                         return Ok(error_text("OverwriteMove requires a timeline drop"));
                     }
@@ -6390,6 +6387,7 @@ mod tests {
     include!("dialogue_measurement_tests.rs");
     include!("dialogue_rehearsal_tests.rs");
     include!("server/tracked_graphics_tests.rs");
+    include!("server/paste_clips_tests.rs");
     use super::*;
     #[test]
     fn dq1_word_search_normalises_model_spelling() {

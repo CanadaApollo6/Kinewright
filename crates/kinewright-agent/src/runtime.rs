@@ -520,6 +520,17 @@ pub(crate) fn shot_edit_operation(value: Value) -> Result<Value, String> {
     serde_json::to_value(operation).map_err(|error| error.to_string())
 }
 
+/// The capability that writes `operation`, when a hand-written one is refused.
+/// Planners hand their operations straight to `prepare_operations`, which does
+/// not ask.
+pub(crate) fn written_by_a_planner(operation: &Operation) -> Option<&'static str> {
+    match operation.edit() {
+        Operation::SetMotionTrack { .. } => Some("Manage saved tracks through motion_track."),
+        Operation::PasteClips { .. } => Some("Paste clips through plan_paste_clips."),
+        _ => None,
+    }
+}
+
 pub(crate) fn decode_plan_operations(
     values: Vec<Value>,
 ) -> Result<Vec<Operation>, PreparePlanError> {
@@ -528,11 +539,9 @@ pub(crate) fn decode_plan_operations(
         .enumerate()
         .map(|(index, value)| {
             decode_plan_operation_value(value)
-                .and_then(|operation| {
-                    if matches!(operation.edit(), Operation::SetMotionTrack { .. }) {
-                        return Err("Manage saved tracks through motion_track.".into());
-                    }
-                    Ok(operation)
+                .and_then(|operation| match written_by_a_planner(&operation) {
+                    Some(refusal) => Err(refusal.to_owned()),
+                    None => Ok(operation),
                 })
                 .map_err(|error| PreparePlanError::InvalidOperation {
                     op_number: index + 1,

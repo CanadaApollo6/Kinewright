@@ -371,7 +371,7 @@ pub(crate) const KEYMAP: [KeyBinding; 38] = [
         shift: false,
         action: KeyAction::Copy,
         shortcut: "Ctrl+C",
-        description: "Copy the selected clips",
+        description: "Copy",
     },
     KeyBinding {
         key: egui::Key::X,
@@ -379,7 +379,7 @@ pub(crate) const KEYMAP: [KeyBinding; 38] = [
         shift: false,
         action: KeyAction::Cut,
         shortcut: "Ctrl+X",
-        description: "Cut the selected clips",
+        description: "Cut",
     },
     KeyBinding {
         key: egui::Key::V,
@@ -387,7 +387,7 @@ pub(crate) const KEYMAP: [KeyBinding; 38] = [
         shift: false,
         action: KeyAction::Paste,
         shortcut: "Ctrl+V",
-        description: "Paste clips at the playhead, over what is there",
+        description: "Paste over",
     },
     KeyBinding {
         key: egui::Key::V,
@@ -395,7 +395,7 @@ pub(crate) const KEYMAP: [KeyBinding; 38] = [
         shift: true,
         action: KeyAction::PasteInsert,
         shortcut: "Ctrl+Shift+V",
-        description: "Paste clips at the playhead and move later clips along",
+        description: "Paste and shift",
     },
     KeyBinding {
         key: egui::Key::D,
@@ -403,7 +403,7 @@ pub(crate) const KEYMAP: [KeyBinding; 38] = [
         shift: false,
         action: KeyAction::Duplicate,
         shortcut: "Ctrl+D",
-        description: "Duplicate the selected clips straight after them",
+        description: "Duplicate",
     },
 ];
 

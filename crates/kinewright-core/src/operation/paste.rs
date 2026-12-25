@@ -2,7 +2,7 @@
 use super::{
     ClipId, Document, LinkId, OpError, TimeCode, Timeline, TrackId, find_clip,
     overwrite::{Covered, clear, covered_by},
-    ripple_insert_gap_for_tracks, split_clip,
+    ripple_insert_for_tracks, split_clip,
 };
 use crate::{Clip, ThreePointMode};
 use schemars::JsonSchema;
@@ -80,8 +80,7 @@ pub(super) fn apply(
             for track in &mut doc.tracks {
                 track.clips.retain(|clip| !landing.contains(&clip.id));
             }
-            ripple_insert_gap_for_tracks(doc, &tracks, at, duration)?;
-            place(doc, pasted)
+            ripple_insert_for_tracks(doc, &tracks, at, duration, |doc| place(doc, pasted))
         }
     }
 }

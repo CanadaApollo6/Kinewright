@@ -1,5 +1,5 @@
 //! Copy, cut and paste for an agent, as one prepared plan.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kinewright_core::{
     ClipId, CompositeId, CopiedClips, Document, Operation, ThreePointMode, TimeCode,
@@ -62,6 +62,11 @@ fn plan(document: &Document, request: &Request) -> Result<Planned, String> {
     let paste = copied
         .paste(&view, request.at, request.mode)
         .map_err(|error| error.to_string())?;
+    // An insert covers nothing: what is there moves away.
+    let covered = match request.mode {
+        ThreePointMode::Overwrite => paste.overlaps(&view).map_err(|error| error.to_string())?,
+        ThreePointMode::Insert => BTreeMap::new(),
+    };
     let mut operations: Vec<Operation> = if request.cut {
         clips
             .iter()
@@ -83,11 +88,26 @@ fn plan(document: &Document, request: &Request) -> Result<Planned, String> {
         .ok_or("The destination no longer exists.")?;
     let (mut replaced, mut shortened) = (Vec::new(), Vec::new());
     for clip in view.tracks.iter().flat_map(|track| &track.clips) {
-        match after.clip(clip.id) {
-            None if request.cut && clips.contains(&clip.id) => {}
-            None => replaced.push(clip.id),
-            Some(kept) if kept.source_range != clip.source_range => shortened.push(clip.id),
-            Some(_) => {}
+        if request.cut && clips.contains(&clip.id) {
+            continue;
+        }
+        let duration = view
+            .clip_duration(clip)
+            .map_err(|error| error.to_string())?;
+        let whole = covered.get(&clip.id).is_some_and(|ranges| {
+            ranges.iter().any(|range| {
+                let start = clip.timeline_start;
+                range.start <= start && duration.0 <= range.end.0 - start.0
+            })
+        });
+        // The end of a clip whose start is covered stays under a new id.
+        if whole {
+            replaced.push(clip.id);
+        } else if after
+            .clip(clip.id)
+            .is_none_or(|kept| kept.source_range != clip.source_range)
+        {
+            shortened.push(clip.id);
         }
     }
     Ok(Planned {

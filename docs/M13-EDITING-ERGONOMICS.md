@@ -69,9 +69,9 @@ undo restores the entire drop, including everything it replaced. The agent's
 | To | Do this |
 | --- | --- |
 | Copy or cut the selected clips | Ctrl+C or Ctrl+X |
-| Paste at the playhead, over what is there | Ctrl+V |
-| Paste at the playhead and move later clips along | Ctrl+Shift+V |
-| Repeat the selection straight after itself | Ctrl+D |
+| Paste at the playhead, over what is there (**Paste over**) | Ctrl+V |
+| Paste at the playhead and move later clips along (**Paste and shift**) | Ctrl+Shift+V |
+| Repeat the selection straight after itself (**Duplicate**) | Ctrl+D |
 
 The same entries are in the **Edit** menu and in a clip's own menu. Each one is a
 single undo step. A cut removes clips the way Delete does, so it closes the gap when
@@ -93,7 +93,7 @@ continues the row.
 - **Motion tracks.** A copy of a clip that follows a tracked subject keeps the movement
   as ordinary keyframes. It is not linked to the track, so tracking again changes only
   the original.
-- **Markers** are notes on the timeline and are not copied. Pasting with room moves
+- **Markers** are notes on the timeline and are not copied. Paste and shift moves
   them along with the clips behind the playhead.
 - **The end of the timeline.** The playhead stops on the last frame. Pasting there
   adds the clips after that frame and does not replace it.

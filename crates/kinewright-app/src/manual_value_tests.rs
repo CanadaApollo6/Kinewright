@@ -939,6 +939,43 @@ fn manual_value_discrete_edits_are_ordered_and_bounded() {
 }
 
 #[test]
+fn a_duplicate_dropped_by_a_full_queue_can_be_made_again() {
+    let mut f = Fixture::new();
+    f.fill();
+    f.app
+        .focused_mut()
+        .ja1
+        .as_mut()
+        .unwrap()
+        .end_manual_gestures();
+    for value in 1..crate::manual_edits::PENDING_ACTIONS {
+        f.app
+            .focused_mut()
+            .send_manual_command(Command::Do(param(-i64::try_from(value).unwrap())))
+            .unwrap();
+    }
+    f.app.focused_mut().selected_clip = Some(ClipId(1));
+    f.app.duplicate_selected_clips();
+    assert!(f.app.status.contains("Too many edits"), "{}", f.app.status);
+    f.finish();
+    assert_eq!(f.app.focused().document.every_clip().count(), 1);
+
+    f.app.duplicate_selected_clips();
+    f.finish();
+    assert_eq!(
+        f.app.focused().document.every_clip().count(),
+        2,
+        "{}",
+        f.app.status
+    );
+    assert_eq!(
+        f.app.focused().selected_clips(),
+        [ClipId(2)].into(),
+        "the copy is selected"
+    );
+}
+
+#[test]
 fn manual_value_release_frame_submits_before_finishing_gesture() {
     let mut f = Fixture::new();
     let pos = egui::pos2(40.0, 40.0);

@@ -5,38 +5,38 @@
 //! id, so it only means something in the project it came from, unless
 //! [`CopiedClips::stands_alone`].
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    ops::Range,
+};
 
 use thiserror::Error;
 
 use crate::{
     Clip, ClipContent, ClipId, CompositeId, Document, LUT_ASSET_ID_PARAMETER, LinkId, LutAssetId,
     OpError, Operation, PastedClip, Rational, ThreePointMode, TimeCode, Track, TrackId, TrackKind,
-    is_lut_color_node,
+    is_lut_color_node, operation::paste::coverage,
 };
 
 /// Why clips could not be copied or pasted.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PasteError {
-    #[error("Select the clips to copy first.")]
+    #[error("No clips selected.")]
     NothingCopied,
     #[error("Clip {0} is not on this timeline.")]
     MissingClip(ClipId),
-    #[error(
-        "The copied clips are timed at {} frames per second and this timeline runs at {}. Paste them on a timeline with the same frame rate.",
-        rate(*copied), rate(*timeline)
-    )]
+    #[error("Copied at {} fps. This timeline is {} fps.", rate(*copied), rate(*timeline))]
     DifferentRate {
         copied: Rational,
         timeline: Rational,
     },
-    #[error("The media of a copied clip is no longer in this project. Copy the clips again.")]
+    #[error("The copied media is no longer in this project.")]
     MissingMedia,
-    #[error("A look on a copied clip is no longer in this project. Copy the clips again.")]
+    #[error("The copied look is no longer in this project.")]
     MissingLook,
-    #[error("The composite shot of a copied clip is no longer in this project.")]
+    #[error("The copied composite shot is no longer in this project.")]
     MissingShot,
-    #[error("Composite shot {0} cannot be pasted here because it would contain itself.")]
+    #[error("Composite shot {0} would contain itself.")]
     ShotInsideItself(CompositeId),
     #[error(transparent)]
     Operation(#[from] OpError),
@@ -84,6 +84,25 @@ pub struct PastePlan {
     /// Tracks made because the timeline had too few.
     pub new_tracks: Vec<TrackId>,
     pub duration: TimeCode,
+}
+
+impl PastePlan {
+    /// The clips on the timeline `document` is open at that lie under the new
+    /// ones, and the frames they share, in time order.
+    ///
+    /// # Errors
+    /// Returns an error when a clip's length cannot be worked out.
+    pub fn overlaps(
+        &self,
+        document: &Document,
+    ) -> Result<BTreeMap<ClipId, Vec<Range<TimeCode>>>, OpError> {
+        for operation in &self.operations {
+            if let Operation::PasteClips { clips, .. } = operation {
+                return coverage(document.timeline(), clips);
+            }
+        }
+        Ok(BTreeMap::new())
+    }
 }
 
 impl CopiedClips {
@@ -248,7 +267,7 @@ impl CopiedClips {
             })
             .collect();
         let mut next_clip = document.next_clip_id()?.0;
-        let mut next_link = document.next_link_id()?.0;
+        let mut next_link = document.next_link_id().ok();
         let mut links = BTreeMap::new();
         let mut pasted = Vec::with_capacity(self.len());
         for (copied, track) in self.tracks.iter().zip(tracks) {
@@ -257,11 +276,14 @@ impl CopiedClips {
                 clip.id = ClipId(next_clip);
                 next_clip = next_clip.checked_add(1).ok_or(OpError::ClipIdExhausted)?;
                 if let Some(link) = &mut clip.link {
-                    *link = *links.entry(*link).or_insert_with(|| {
-                        let fresh = LinkId(next_link);
-                        next_link = next_link.saturating_add(1);
-                        fresh
-                    });
+                    if let Some(fresh) = links.get(link) {
+                        *link = *fresh;
+                    } else {
+                        let fresh = next_link.ok_or(OpError::LinkIdExhausted)?;
+                        next_link = fresh.0.checked_add(1).map(LinkId);
+                        links.insert(*link, fresh);
+                        *link = fresh;
+                    }
                 }
                 clip.timeline_start = at
                     .checked_add(clip.timeline_start)

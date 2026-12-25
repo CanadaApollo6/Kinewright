@@ -3838,6 +3838,18 @@ fn ripple_insert_gap_for_tracks(
     at: TimeCode,
     duration: TimeCode,
 ) -> Result<(), OpError> {
+    ripple_insert_for_tracks(doc, target_track_ids, at, duration, |_| Ok(()))
+}
+
+/// Open a gap and `fill` it. Track automation moves last, because it is
+/// clamped to the end of the project with the filled gap.
+fn ripple_insert_for_tracks(
+    doc: &mut Document,
+    target_track_ids: &[TrackId],
+    at: TimeCode,
+    duration: TimeCode,
+    fill: impl FnOnce(&mut Document) -> Result<(), OpError>,
+) -> Result<(), OpError> {
     if at < TimeCode::ZERO {
         return Err(OpError::NegativeTimelinePosition(at));
     }
@@ -3867,6 +3879,7 @@ fn ripple_insert_gap_for_tracks(
                 .ok_or(OpError::TimeOverflow)?;
         }
     }
+    fill(doc)?;
     doc.recompute_duration()?;
     let project_duration = doc.duration;
     ripple_track_automation(doc, &rippled, |curve| {

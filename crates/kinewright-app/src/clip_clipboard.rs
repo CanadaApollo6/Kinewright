@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use eframe::egui;
 use kinewright_core::{
-    ClipId, CompositeId, CopiedClips, Document, Operation, PasteError, PastePlan, ThreePointMode,
-    TimeCode, TrackId,
+    ClipId, Command, CompositeId, CopiedClips, Document, IncidentSubject, JournalCommand,
+    Operation, PasteError, PastePlan, ThreePointMode, TimeCode,
 };
 use kinewright_project::operation_actor::Notification;
 
@@ -38,22 +38,11 @@ struct Held {
 struct Pasting {
     session: u64,
     timeline: CompositeId,
+    /// The batch as the project receives it.
+    operations: Vec<Operation>,
     clips: Vec<ClipId>,
-    new_tracks: Vec<TrackId>,
     /// Where the playhead was, and where it goes once the clips are there.
     playhead: Option<(TimeCode, TimeCode)>,
-}
-
-impl Pasting {
-    fn sent(&self, operation: &Operation) -> bool {
-        match operation.edit() {
-            Operation::AddTrack { track } => self.new_tracks.first() == Some(&track.id),
-            Operation::PasteClips { clips, .. } => {
-                clips.first().map(|pasted| pasted.clip.id) == self.clips.first().copied()
-            }
-            _ => false,
-        }
-    }
 }
 
 /// Where a paste at the playhead starts. The playhead stops on the last frame,
@@ -83,13 +72,7 @@ fn duplicate_plan(document: &Document, clips: &CopiedClips) -> Result<PastePlan,
         .checked_add(clips.duration())
         .ok_or(kinewright_core::OpError::TimeOverflow)?;
     let plan = clips.paste(document, at, ThreePointMode::Overwrite)?;
-    let after = pasted(document, &plan)?;
-    let untouched = document
-        .tracks
-        .iter()
-        .flat_map(|track| &track.clips)
-        .all(|clip| after.clip(clip.id) == Some(clip));
-    if untouched {
+    if plan.overlaps(document)?.is_empty() {
         Ok(plan)
     } else {
         clips.paste(document, at, ThreePointMode::Insert)
@@ -108,8 +91,7 @@ impl KinewrightApp {
     /// Take the selected clips, or say why there is nothing to take.
     fn selected_copy(&mut self) -> Option<CopiedClips> {
         if self.focused().transcript_selection.is_some() {
-            "Words are selected in the transcript. Select clips on the timeline instead."
-                .clone_into(&mut self.status);
+            "Transcript words are selected.".clone_into(&mut self.status);
             return None;
         }
         let copied = CopiedClips::copy(self.focused().view(), &self.focused().selected_clips());
@@ -145,13 +127,11 @@ impl KinewrightApp {
         let playhead = session.position;
         let at = paste_position(session.view(), playhead);
         let Some(held) = &self.clip_clipboard.held else {
-            "Copy clips on the timeline first.".clone_into(&mut self.status);
+            "No clips copied.".clone_into(&mut self.status);
             return;
         };
         if held.session != session.id && !held.clips.stands_alone() {
-            "These clips use media, looks or composite shots of another project, so they can only \
-             be pasted there."
-                .clone_into(&mut self.status);
+            "The copied clips belong to another project.".clone_into(&mut self.status);
             return;
         }
         let plan = held.clips.paste(session.view(), at, mode);
@@ -181,7 +161,7 @@ impl KinewrightApp {
             && pasting.session == session.id
             && !reply_lost(session)
         {
-            "Still pasting. Try again in a moment.".clone_into(&mut self.status);
+            "Still pasting.".clone_into(&mut self.status);
             return;
         }
         let document = Arc::clone(session.view());
@@ -192,14 +172,27 @@ impl KinewrightApp {
         });
         match checked {
             Ok(plan) => {
+                let operations: Vec<_> = (plan.operations.into_iter())
+                    .map(|operation| operation.inside(timeline))
+                    .collect();
+                let command = Command::DoBatch(operations.clone());
+                if let Err(error) = self.focused_mut().send_manual_command(command) {
+                    self.clip_clipboard.pasting = None;
+                    self.note_manual_send_error(
+                        error,
+                        IncidentSubject::Project,
+                        "Core actor stopped while pasting",
+                    );
+                    return;
+                }
                 self.clip_clipboard.pasting = Some(Pasting {
                     session: id,
                     timeline,
+                    operations,
                     clips: plan.clips,
-                    new_tracks: plan.new_tracks,
                     playhead,
                 });
-                self.send_operations(plan.operations);
+                "Pasting…".clone_into(&mut self.status);
             }
             Err(PasteError::Operation(error)) => self.status = refusal(&document, &error),
             Err(PasteError::ShotInsideItself(shot)) => {
@@ -216,14 +209,15 @@ impl KinewrightApp {
     pub(crate) fn observe_paste_reply(&mut self, project_index: usize, reply: &Notification) {
         let session = self.projects[project_index].id;
         self.clip_clipboard.pasting.take_if(|pasting| {
-            pasting.session == session && refuses(reply, |operation| pasting.sent(operation))
+            pasting.session == session
+                && refuses(reply, |first| pasting.operations.first() == Some(first))
         });
     }
 
     /// Select clips that were just pasted and put the playhead after them.
     /// Also let go of copied clips whose media has left the project: its id may
     /// later belong to other media.
-    pub(crate) fn settle_paste(&mut self, project_index: usize) {
+    pub(crate) fn settle_paste(&mut self, project_index: usize, applied: Option<&JournalCommand>) {
         let session = &mut self.projects[project_index];
         let clipboard = &mut self.clip_clipboard;
         clipboard.held.take_if(|held| {
@@ -231,9 +225,7 @@ impl KinewrightApp {
         });
         let Some(pasted) = clipboard.pasting.take_if(|pasting| {
             pasting.session == session.id
-                && pasting.clips.first().is_some_and(|clip| {
-                    session.document.timeline_of_clip(*clip) == Some(pasting.timeline)
-                })
+                && matches!(applied, Some(JournalCommand::DoBatch(done)) if *done == pasting.operations)
         }) else {
             return;
         };
@@ -260,11 +252,11 @@ impl KinewrightApp {
         for (action, name, label, enabled) in [
             (KeyAction::Cut, "menu_cut", "Cut", selected),
             (KeyAction::Copy, "menu_copy", "Copy", selected),
-            (KeyAction::Paste, "menu_paste", "Paste", held),
+            (KeyAction::Paste, "menu_paste", "Paste over", held),
             (
                 KeyAction::PasteInsert,
                 "menu_paste_insert",
-                "Paste and make room",
+                "Paste and shift",
                 held,
             ),
             (

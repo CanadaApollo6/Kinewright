@@ -381,6 +381,30 @@ fn an_insert_moves_everything_after_it_and_replaces_nothing() {
     assert_ne!(link(2), link(902), "the two sides are separate shots now");
 }
 
+/// Track 3 plays 0..60 with a volume key at 80, and track 1, which does not
+/// move with it, plays 0..100.
+#[test]
+fn an_insert_moves_volume_keys_with_room_for_the_new_clips() {
+    let mut document = project(
+        vec![solid(1, 0, LONG)],
+        Vec::new(),
+        vec![sound(2, 0, 50), sound(3, 50, 10)],
+    );
+    document.tracks[0].sync_lock = false;
+    document.audio_mix.tracks = vec![crate::TrackMix {
+        track: A1,
+        gain_curve: Some(keys(&[(0, 0), (80, -30)])),
+        ..crate::TrackMix::neutral(A1)
+    }];
+    document.validate().unwrap();
+    let copied = copy(&document, &[2]);
+    paste(&mut document, &copied, 60, ThreePointMode::Insert);
+    assert_eq!(document.duration, TimeCode(110));
+    let curve = document.audio_mix.tracks[0].gain_curve.as_ref().unwrap();
+    let at: Vec<_> = curve.keyframes.iter().map(|key| key.at.0).collect();
+    assert_eq!(at, [0, 109]);
+}
+
 #[test]
 fn a_link_to_a_clip_left_behind_is_dropped() {
     let linked = |mut clip: Clip| {
@@ -400,6 +424,33 @@ fn a_link_to_a_clip_left_behind_is_dropped() {
     let link = |clip: ClipId| document.clip(clip).unwrap().link;
     assert_eq!(link(plan.clips[0]), link(plan.clips[1]));
     assert_eq!(link(plan.clips[0]), Some(LinkId(5)));
+}
+
+#[test]
+fn two_links_are_never_joined_when_the_ids_run_out() {
+    let linked = |mut clip: Clip, link| {
+        clip.link = Some(LinkId(link));
+        clip
+    };
+    let document = project(
+        vec![
+            linked(solid(1, 0, 20), 1),
+            linked(solid(2, 20, 20), u64::MAX - 1),
+        ],
+        Vec::new(),
+        vec![
+            linked(sound(3, 0, 20), 1),
+            linked(sound(4, 20, 20), u64::MAX - 1),
+        ],
+    );
+    let paste = |clips: &[u64]| {
+        copy(&document, clips).paste(&document, TimeCode(100), ThreePointMode::Overwrite)
+    };
+    assert!(paste(&[1, 3]).is_ok(), "one id is left");
+    assert_eq!(
+        paste(&[1, 2, 3, 4]),
+        Err(PasteError::Operation(OpError::LinkIdExhausted))
+    );
 }
 
 #[test]
@@ -541,10 +592,7 @@ fn copies_are_refused_where_they_would_mean_something_else() {
     let mut slower = document.clone();
     slower.fps = Rational::new(24, 1).unwrap();
     let refused = into(&plain, &slower).unwrap_err();
-    assert!(
-        refused.to_string().contains("30 frames per second"),
-        "{refused}"
-    );
+    assert!(refused.to_string().contains("30 fps"), "{refused}");
     assert_eq!(
         CopiedClips::copy(&document, &BTreeSet::new()),
         Err(PasteError::NothingCopied)

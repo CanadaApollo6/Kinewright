@@ -1,4 +1,4 @@
-use kinewright_core::{ClipContent, Command, SolidColor, TrackKind};
+use kinewright_core::{ClipContent, SolidColor, TrackId, TrackKind};
 
 use super::*;
 use crate::shots::tests::Bench;
@@ -210,6 +210,44 @@ fn duplicates_go_after_the_selection_and_never_replace_anything() {
     );
 }
 
+/// The clip after the solid runs at half speed, so it cannot be cut after an
+/// odd number of frames.
+#[test]
+fn a_duplicate_makes_room_before_a_clip_that_cannot_be_cut_there() {
+    let mut bench = Bench::new();
+    bench.app.send_operations(vec![
+        Operation::AddSolidClip {
+            track: TrackId(1),
+            timeline_start: TimeCode::ZERO,
+            duration: TimeCode(3),
+            color: SolidColor { r: 9, g: 9, b: 9 },
+        },
+        Operation::AddClip {
+            track: TrackId(1),
+            asset: kinewright_core::AssetId(1),
+            at: TimeCode(3),
+            source: TimeCode::ZERO..TimeCode(10),
+        },
+        Operation::SetClipSpeed {
+            clip: ClipId(6),
+            speed_percent: 50,
+        },
+    ]);
+    bench.settle();
+    let slow = bench.view().clip(ClipId(6)).unwrap();
+    assert_eq!(slow.timeline_start, TimeCode(3));
+    assert_eq!(bench.view().clip_duration(slow), Ok(TimeCode(20)));
+    bench.choose(&[5]);
+    bench.press(key(egui::Key::D, egui::Modifiers::CTRL));
+    let clips = bench.layout().into_iter();
+    assert_eq!(
+        clips.map(|clip| (clip.1, clip.2)).collect::<Vec<_>>(),
+        [(5, 0), (7, 3), (6, 6), (1, 63), (3, 183), (2, 63), (4, 183)],
+        "{}",
+        bench.app.status
+    );
+}
+
 #[test]
 fn text_fields_keep_their_own_copy_cut_and_paste() {
     let mut bench = Bench::new();
@@ -253,6 +291,11 @@ fn clips_move_between_the_main_timeline_and_a_shot_but_not_a_shot_into_itself() 
     bench.press(paste());
     assert_eq!(bench.layout().len(), inside + 2);
     assert_eq!(bench.real().tracks, main, "only the shot changed");
+    assert_eq!(
+        bench.app.focused().selected_clips().len(),
+        2,
+        "the copies are selected in the shot"
+    );
     bench.app.undo();
     bench.settle();
     assert_eq!(bench.layout().len(), inside);
@@ -295,7 +338,7 @@ fn a_second_paste_waits_for_the_first_and_a_refused_one_lets_go() {
     bench.at(239);
     bench.frame(vec![paste()], KEYS);
     bench.frame(vec![paste()], KEYS);
-    assert_eq!(bench.app.status, "Still pasting. Try again in a moment.");
+    assert_eq!(bench.app.status, "Still pasting.");
     bench.settle();
     assert_eq!(bench.layout().len(), 6);
 
@@ -314,6 +357,12 @@ fn a_second_paste_waits_for_the_first_and_a_refused_one_lets_go() {
     bench.frame(vec![paste()], KEYS);
     bench.settle();
     assert_eq!(bench.layout().len(), 7, "the paste was refused");
+    let session = bench.app.focused();
+    assert_eq!(
+        session.selected_clips(),
+        [ClipId(5), ClipId(6)].into(),
+        "the other edit's clip is not taken for the copy"
+    );
     bench.press(paste());
     assert_eq!(bench.layout().len(), 9, "and the next one lands");
 }
