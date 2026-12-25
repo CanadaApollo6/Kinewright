@@ -142,6 +142,7 @@ async fn a_rendered_subject_that_leaves_and_returns_elsewhere_is_reported_and_fo
     let mut before = moving_subject();
     before.tracks[0].clips[0].source_range.end = TimeCode(18);
     before.tracks[1].clips[0].source_range.end = TimeCode(16);
+    before.duration = TimeCode(18);
     before.tracks[0].clips[0].effects[0].keyframes = serde_json::from_value(json!({
         "x_basis_points":{"keyframes":[
             {"at":0,"value":-2000,"interpolation":"linear"},
