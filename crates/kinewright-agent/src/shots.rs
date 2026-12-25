@@ -76,6 +76,7 @@ pub(crate) fn inside_shot(
         || matches!(
             tool,
             "get_clip_info"
+                | "plan_graphic_copy"
                 | "convert_legacy_look"
                 | "apply_edit_plan"
                 | "prepare_edit_plan"

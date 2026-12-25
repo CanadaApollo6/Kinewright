@@ -1,0 +1,610 @@
+use kinewright_core::{
+    Clip, Marker, MarkerId, Operation, Rational, SolidColor, Title, Track, TrackId, TrackKind,
+};
+
+use super::*;
+use crate::app::in1_tests::{in1_harness, in1_shutdown, in1_silence_media_events};
+
+const TEMPLATE: CompositeId = CompositeId(1);
+const PLAIN: CompositeId = CompositeId(2);
+const OTHER_RATE: CompositeId = CompositeId(3);
+const BAR: ClipId = ClipId(10);
+const PERSON: ClipId = ClipId(11);
+const ROLE: ClipId = ClipId(12);
+const BLUE: SolidColor = SolidColor {
+    r: 10,
+    g: 20,
+    b: 200,
+};
+
+fn title(text: &str) -> ClipContent {
+    ClipContent::Title(Title {
+        text: text.to_owned(),
+        ..Title::default()
+    })
+}
+
+fn clip(id: ClipId, content: ClipContent, at: i64, length: i64) -> Clip {
+    Clip::showing(id, content, TimeCode::ZERO..TimeCode(length), TimeCode(at))
+}
+
+fn track(id: u64, clips: Vec<Clip>) -> Track {
+    Track {
+        id: TrackId(id),
+        kind: TrackKind::Video,
+        name: None,
+        sync_lock: true,
+        clips,
+    }
+}
+
+fn shot(id: CompositeId, name: &str, fps: u32, layers: Vec<Clip>) -> CompositeShot {
+    CompositeShot {
+        id,
+        name: name.to_owned(),
+        tracks: layers
+            .into_iter()
+            .map(|layer| track(layer.id.0 + 100, vec![layer]))
+            .collect(),
+        markers: Vec::new(),
+        audio_mix: kinewright_core::AudioMix::default(),
+        fps: Rational::new(fps, 1).unwrap(),
+        resolution: (1_920, 1_080),
+        duration: TimeCode(60),
+    }
+}
+
+fn project() -> Document {
+    let shown = |id, at| clip(ClipId(id), ClipContent::Composite(TEMPLATE), at, 60);
+    let solid = ClipContent::Solid(BLUE);
+    let document = Document {
+        tracks: vec![
+            track(1, vec![clip(ClipId(1), solid.clone(), 0, 300)]),
+            track(2, vec![shown(2, 0), shown(3, 200)]),
+        ],
+        composites: vec![
+            shot(
+                TEMPLATE,
+                "Lower third",
+                30,
+                vec![
+                    clip(BAR, solid.clone(), 0, 60),
+                    clip(PERSON, title("Jane Doe"), 0, 60),
+                    clip(ROLE, title("Director"), 0, 60),
+                ],
+            ),
+            shot(PLAIN, "Plain", 30, vec![clip(ClipId(20), solid, 0, 60)]),
+            shot(
+                OTHER_RATE,
+                "Other rate",
+                24,
+                vec![clip(ClipId(30), title("Hello"), 0, 60)],
+            ),
+        ],
+        fps: Rational::new(30, 1).unwrap(),
+        resolution: (1_920, 1_080),
+        duration: TimeCode(300),
+        ..Document::default()
+    };
+    document.validate().expect("the fixture is a legal project");
+    document
+}
+
+struct Bench {
+    app: KinewrightApp,
+    ctx: egui::Context,
+    time: f64,
+    screen: egui::Vec2,
+    rects: Vec<(String, egui::Rect)>,
+    _engine: Arc<kinewright_media::FfmpegMediaEngine>,
+}
+
+type Draw = fn(&mut KinewrightApp, &mut egui::Ui);
+
+const DIALOG: Draw = |app, ui| app.show_graphic_copy_dialog(ui.ctx());
+const CARDS: Draw = KinewrightApp::shot_list;
+
+impl Bench {
+    fn new() -> Self {
+        let (mut app, engine) = in1_harness(project());
+        in1_silence_media_events(&mut app);
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        app.focused_mut().position = TimeCode(100);
+        Self {
+            app,
+            ctx,
+            time: 0.0,
+            screen: egui::vec2(900.0, 700.0),
+            rects: Vec::new(),
+            _engine: engine,
+        }
+    }
+
+    fn open() -> Self {
+        let mut bench = Self::new();
+        bench.app.open_graphic_copy_dialog(TEMPLATE);
+        assert!(bench.app.graphic_copy_dialog.is_some());
+        bench
+    }
+
+    fn settle(&mut self) {
+        self.app
+            .focused()
+            .core
+            .request(Command::Query(kinewright_core::Query::Document))
+            .unwrap();
+        self.app.poll_background(&self.ctx);
+        self.app.take_timeline_step(&self.ctx);
+    }
+
+    fn frame(&mut self, events: Vec<egui::Event>, draw: Draw) {
+        self.time += 0.05;
+        let _ = crate::mixer_ui::take_strip_rects();
+        let app = &mut self.app;
+        let _ = self.ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.screen)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            },
+            |ui| draw(app, ui),
+        );
+        self.rects = crate::mixer_ui::take_strip_rects();
+    }
+
+    fn rect(&self, name: &str) -> Option<egui::Rect> {
+        self.rects
+            .iter()
+            .find(|(held, _)| held == name)
+            .map(|(_, rect)| *rect)
+    }
+
+    fn press(&mut self, name: &str, draw: Draw) {
+        // A window's first frames only measure and place it.
+        for _ in 0..3 {
+            self.frame(Vec::new(), draw);
+        }
+        let at = self
+            .rect(name)
+            .unwrap_or_else(|| panic!("{name} is drawn: {:?}", self.rects))
+            .center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.frame(vec![egui::Event::PointerMoved(at)], draw);
+        self.frame(vec![button(true)], draw);
+        self.frame(vec![button(false)], draw);
+    }
+
+    fn write(&mut self, name: &str, text: &str) {
+        self.press(name, DIALOG);
+        self.frame(Vec::new(), DIALOG);
+        let select_all = egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        self.frame(
+            vec![select_all, egui::Event::Paste(text.to_owned())],
+            DIALOG,
+        );
+        self.frame(Vec::new(), DIALOG);
+    }
+
+    fn place(&mut self) {
+        self.press("graphic_copy_place", DIALOG);
+        self.settle();
+        self.frame(Vec::new(), DIALOG);
+    }
+
+    fn document(&self) -> Arc<Document> {
+        Arc::clone(&self.app.focused().document)
+    }
+
+    fn dialog(&self) -> &GraphicCopyDialog {
+        self.app
+            .graphic_copy_dialog
+            .as_ref()
+            .expect("the dialog is open")
+    }
+
+    fn refusal(&mut self) -> String {
+        self.frame(Vec::new(), DIALOG);
+        let planned = self.dialog().planned.as_ref().expect("a plan was made");
+        planned.plan.as_ref().expect_err("it is refused").clone()
+    }
+
+    fn add_marker(&mut self) {
+        self.app.send_operation(Operation::AddMarker {
+            marker: Marker {
+                id: MarkerId(1),
+                position: TimeCode(1),
+                label: "Marker 1".to_owned(),
+                color_token: 0,
+            },
+        });
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        in1_shutdown(&mut self.app);
+    }
+}
+
+fn contents(shot: &CompositeShot) -> Vec<ClipContent> {
+    shot.tracks
+        .iter()
+        .flat_map(|track| &track.clips)
+        .map(|clip| clip.content.clone())
+        .collect()
+}
+
+#[test]
+fn a_card_offers_a_copy_for_a_shot_with_a_title_beside_the_linked_add() {
+    let mut bench = Bench::new();
+    bench.frame(Vec::new(), CARDS);
+    assert!(bench.rect("shot_template:1").is_some());
+    assert!(bench.rect("shot_template:2").is_none(), "it has no title");
+    bench.press("shot_template:1", CARDS);
+    assert_eq!(bench.dialog().template.id, TEMPLATE);
+    assert_eq!(bench.dialog().name, "Lower third copy");
+
+    bench.press("shot_add:1", CARDS);
+    bench.settle();
+    let document = bench.document();
+    assert_eq!(document.composites, project().composites);
+    let uses = document
+        .tracks
+        .iter()
+        .flat_map(|track| &track.clips)
+        .filter(|clip| clip.content.composite() == Some(TEMPLATE))
+        .count();
+    assert_eq!(uses, 3);
+}
+
+#[test]
+fn an_edited_copy_lands_at_the_playhead_and_one_undo_takes_it_back() {
+    let mut bench = Bench::open();
+    let before = bench.document();
+    let revision = bench.app.focused().revision;
+    bench.write("graphic_copy_name", "Sam's lower third");
+    bench.write("graphic_copy_text:11", "Sam Lee\nthe second");
+    bench.write("graphic_copy_red:10", "250");
+    bench.settle();
+    assert_eq!(
+        bench.app.focused().revision,
+        revision,
+        "typing edits nothing"
+    );
+    assert_eq!(before, bench.document());
+
+    bench.place();
+    assert!(
+        bench.app.graphic_copy_dialog.is_none(),
+        "{}",
+        bench.app.status
+    );
+    let after = bench.document();
+    assert_eq!(after.composites[..3], before.composites[..]);
+    assert_eq!(after.composites.len(), 4);
+    let copy = &after.composites[3];
+    assert_eq!(copy.name, "Sam's lower third");
+    assert_eq!(
+        contents(copy),
+        [
+            ClipContent::Solid(SolidColor { r: 250, ..BLUE }),
+            title("Sam Lee\nthe second"),
+            title("Director"),
+        ]
+    );
+    let upper = &after.tracks[1].clips;
+    assert_eq!(upper.len(), 3);
+    for held in &before.tracks[1].clips {
+        assert!(upper.contains(held), "the other uses are as they were");
+    }
+    let placed = upper
+        .iter()
+        .find(|clip| clip.content.composite() == Some(copy.id))
+        .expect("the copy is on the free upper track");
+    assert_eq!(placed.timeline_start, TimeCode(100));
+
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(bench.document().tracks, before.tracks);
+    assert_eq!(bench.document().composites, before.composites);
+}
+
+#[test]
+fn a_name_in_use_or_blank_is_refused_and_place_stays_off() {
+    let mut bench = Bench::open();
+    let before = bench.app.focused().revision;
+    for name in ["Lower third", "  "] {
+        bench.write("graphic_copy_name", name);
+        assert!(!bench.refusal().is_empty());
+        bench.place();
+        assert_eq!(bench.app.focused().revision, before);
+        assert_eq!(bench.dialog().name, name);
+    }
+}
+
+#[test]
+fn a_shot_that_cannot_be_copied_says_why() {
+    let mut bench = Bench::new();
+    bench.press("shot_template:3", CARDS);
+    let reason = bench.refusal();
+    assert!(reason.contains("frame rate"), "{reason}");
+    assert!(bench.rect("graphic_copy_name").is_none());
+    let before = bench.app.focused().revision;
+    bench.place();
+    assert_eq!(bench.app.focused().revision, before);
+}
+
+#[test]
+fn an_open_shot_or_playback_turns_the_actions_off_and_keeps_the_draft() {
+    let mut bench = Bench::open();
+    bench.write("graphic_copy_text:11", "Sam Lee");
+    let draft = bench.dialog().fields.clone();
+    let before = bench.app.focused().revision;
+    let refused = |bench: &mut Bench| {
+        assert!(bench.app.graphic_copy_block().is_some());
+        bench.press("graphic_copy_place", DIALOG);
+        assert_eq!(bench.dialog().fields, draft);
+        assert!(bench.dialog().sent.is_none());
+        let dialog = bench.app.graphic_copy_dialog.take();
+        bench.press("shot_template:1", CARDS);
+        assert!(bench.app.graphic_copy_dialog.is_none());
+        bench.app.graphic_copy_dialog = dialog;
+    };
+
+    bench.app.playing = true;
+    refused(&mut bench);
+    bench.app.playing = false;
+
+    bench.app.open_shot(TEMPLATE);
+    bench.app.take_timeline_step(&bench.ctx);
+    refused(&mut bench);
+    bench.app.leave_shots();
+
+    assert_eq!(bench.app.focused().revision, before);
+    bench.place();
+    assert_eq!(bench.document().composites.len(), 4);
+}
+
+#[test]
+fn a_copy_dropped_during_recovery_keeps_the_draft_without_locking_it() {
+    use kinewright_media::test_support::{TempDirectory, workspace_target_dir};
+    use kinewright_project::{editing_session::Ja1EditingSession, storage_budget::StorageLimits};
+
+    let temp = TempDirectory::new_in(&workspace_target_dir(), "graphic-copy-recovery");
+    let mut bench = Bench::open();
+    bench.write("graphic_copy_text:11", "Robin Wu");
+    let draft = bench.dialog().fields.clone();
+    let before = bench.document();
+    let revision = bench.app.focused().revision;
+    let dialog = bench.app.graphic_copy_dialog.as_mut().unwrap();
+    dialog.sent = Some(Sent {
+        revision,
+        composite: CompositeId(4),
+        name: dialog.name.clone(),
+    });
+    let owner = Ja1EditingSession::new(
+        temp.root(),
+        &bench.app.focused().core,
+        StorageLimits::default(),
+    )
+    .unwrap();
+    let mut attachment = crate::ja1_attachment::Ja1Attachment::new(owner).unwrap();
+    attachment.operation_panicked();
+    bench.app.focused_mut().ja1 = Some(attachment);
+
+    assert!(bench.app.graphic_copy_block().is_some());
+    bench.press("graphic_copy_place", DIALOG);
+    assert_eq!(bench.dialog().fields, draft);
+    assert!(bench.dialog().sent.is_none());
+    bench.write("graphic_copy_text:11", "Another name");
+    assert_ne!(bench.dialog().fields, draft);
+    assert_eq!(bench.document(), before);
+}
+
+#[test]
+fn a_template_edited_since_the_dialog_opened_is_refused() {
+    let mut bench = Bench::open();
+    bench.write("graphic_copy_text:11", "Sam Lee");
+    bench.add_marker();
+    bench.settle();
+    bench.frame(Vec::new(), DIALOG);
+    let planned = bench.dialog().planned.as_ref().unwrap();
+    assert!(planned.plan.is_ok(), "an edit elsewhere does not matter");
+
+    bench.app.send_operation(
+        Operation::SetSolidColor {
+            clip: BAR,
+            color: SolidColor::default(),
+        }
+        .inside(TEMPLATE),
+    );
+    bench.settle();
+    let reason = bench.refusal();
+    assert!(reason.contains("changed after you opened this"), "{reason}");
+    bench.place();
+    assert_eq!(bench.document().composites.len(), 3);
+}
+
+#[test]
+fn an_edit_that_lands_first_refuses_the_copy_and_keeps_the_draft() {
+    let mut bench = Bench::open();
+    bench.write("graphic_copy_text:11", "Sam Lee");
+    let draft = bench.dialog().fields.clone();
+    // The app has not heard of the marker yet, so it sends the plan it shows.
+    bench.add_marker();
+    bench.press("graphic_copy_place", DIALOG);
+    assert!(bench.dialog().sent.is_some());
+    bench.settle();
+    bench.frame(Vec::new(), DIALOG);
+    assert_eq!(bench.document().markers.len(), 1);
+    assert_eq!(bench.document().composites.len(), 3);
+    assert_eq!(bench.dialog().fields, draft);
+    assert!(bench.dialog().sent.is_none());
+
+    bench.place();
+    assert_eq!(bench.document().composites.len(), 4);
+    assert!(bench.app.graphic_copy_dialog.is_none());
+}
+
+#[test]
+fn a_queued_copy_stays_locked_until_the_project_accepts_it() {
+    use kinewright_core::{CoreMutationRefusal, Event};
+    use kinewright_project::{
+        operation_actor::{Error, Refusal},
+        operation_protocol::Conflict,
+    };
+
+    let mut bench = Bench::open();
+    bench.write("graphic_copy_text:11", "Robin Wu");
+    let submitted = bench.dialog().fields.clone();
+    bench.press("graphic_copy_place", DIALOG);
+    let (sender, receiver) = crossbeam_channel::unbounded();
+    let accepted = std::mem::replace(&mut bench.app.focused_mut().core_events, receiver);
+    for waiting in [
+        Err(Refusal {
+            error: Error::Protocol(Conflict::Backpressure),
+            token: None,
+        }),
+        Ok(Event::MutationRefused {
+            reason: CoreMutationRefusal::ManualBackpressure,
+            token: None,
+        }),
+    ] {
+        sender.send(waiting).unwrap();
+        bench.app.poll_background(&bench.ctx);
+        bench.frame(Vec::new(), DIALOG);
+        assert!(bench.dialog().sent.is_some());
+        bench.write("graphic_copy_text:11", "Someone else");
+        assert_eq!(bench.dialog().fields, submitted);
+    }
+    bench.app.focused_mut().core_events = accepted;
+    bench.settle();
+    bench.frame(Vec::new(), DIALOG);
+    assert!(bench.app.graphic_copy_dialog.is_none());
+    assert_eq!(bench.document().composites.len(), 4);
+}
+
+#[test]
+fn a_rejected_batch_keeps_the_draft_and_allows_another_attempt() {
+    let mut bench = Bench::open();
+    bench.write("graphic_copy_text:11", "Robin Wu");
+    let draft = bench.dialog().fields.clone();
+    let before = bench.document();
+    let dialog = bench.app.graphic_copy_dialog.as_mut().unwrap();
+    let planned = dialog.planned.as_mut().unwrap().plan.as_mut().unwrap();
+    planned.operations.push(Operation::AddComposite {
+        composite: TEMPLATE,
+        name: "Duplicate".into(),
+    });
+    bench.place();
+    assert_eq!(bench.document(), before);
+    assert_eq!(bench.dialog().fields, draft);
+    bench.place();
+    assert_eq!(bench.document().composites.len(), 4);
+    assert!(bench.app.graphic_copy_dialog.is_none());
+}
+
+#[test]
+fn opening_the_same_template_again_keeps_the_draft_and_cancel_drops_it() {
+    let mut bench = Bench::open();
+    bench.write("graphic_copy_text:11", "Sam Lee");
+    let draft = bench.dialog().fields.clone();
+    bench.app.open_graphic_copy_dialog(TEMPLATE);
+    assert_eq!(bench.dialog().fields, draft);
+    let before = bench.app.focused().revision;
+    bench.press("graphic_copy_cancel", DIALOG);
+    bench.settle();
+    assert!(bench.app.graphic_copy_dialog.is_none());
+    assert_eq!(bench.app.focused().revision, before);
+}
+
+#[test]
+fn another_project_or_studio_closes_the_dialog() {
+    let mut bench = Bench::open();
+    bench.app.graphic_copy_dialog.as_mut().unwrap().session = u64::MAX;
+    bench.frame(Vec::new(), DIALOG);
+    assert!(bench.app.graphic_copy_dialog.is_none());
+
+    bench.app.open_graphic_copy_dialog(TEMPLATE);
+    bench.app.focused_mut().studio.mode = Mode::Studio;
+    bench.frame(Vec::new(), DIALOG);
+    assert!(bench.app.graphic_copy_dialog.is_none());
+}
+
+#[test]
+fn on_a_small_screen_the_fields_scroll_and_the_buttons_stay() {
+    let mut bench = Bench::open();
+    bench.screen = egui::vec2(640.0, 360.0);
+    for _ in 0..4 {
+        bench.frame(Vec::new(), DIALOG);
+    }
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, bench.screen);
+    let place = bench.rect("graphic_copy_place").unwrap();
+    assert!(screen.contains_rect(place), "{place:?}");
+    let hidden = bench.rect("graphic_copy_text:12").unwrap();
+    assert!(
+        hidden.bottom() > place.top(),
+        "the last field needs a scroll"
+    );
+
+    let over = bench.rect("graphic_copy_name").unwrap().center();
+    bench.frame(vec![egui::Event::PointerMoved(over)], DIALOG);
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -2_000.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    };
+    bench.frame(vec![wheel], DIALOG);
+    for _ in 0..30 {
+        bench.frame(Vec::new(), DIALOG);
+    }
+    let shown = bench.rect("graphic_copy_text:12").unwrap();
+    let place = bench.rect("graphic_copy_place").unwrap();
+    assert!(shown.bottom() < place.top(), "{shown:?} {place:?}");
+    assert!(screen.contains_rect(place));
+}
+
+#[test]
+fn layers_are_named_by_track_clip_and_words() {
+    let document = project();
+    let template = document.composite(TEMPLATE).unwrap();
+    let person = layer_label(template, PERSON);
+    assert!(person.contains("layer 11"), "{person}");
+    assert!(person.contains("“Jane Doe”"), "{person}");
+    let bar = layer_label(template, BAR);
+    assert!(bar.contains("layer 10 · solid colour"), "{bar}");
+}
+
+#[test]
+fn a_copy_gets_the_first_free_name_that_fits() {
+    let mut document = project();
+    assert_eq!(copy_name(&document, "Lower third"), "Lower third copy");
+    document.composites[1].name = "Lower third copy".to_owned();
+    assert_eq!(copy_name(&document, "Lower third"), "Lower third copy 2");
+    assert_eq!(
+        copy_name(&document, "Lower third copy"),
+        "Lower third copy 2"
+    );
+    assert_eq!(
+        copy_name(&document, "Hard copy text"),
+        "Hard copy text copy"
+    );
+    let long = "é".repeat(COMPOSITE_NAME_MAX_BYTES / 2);
+    let name = copy_name(&document, &long);
+    assert!(name.len() <= COMPOSITE_NAME_MAX_BYTES);
+    assert!(name.ends_with("é copy"), "{name}");
+}

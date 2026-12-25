@@ -94,6 +94,8 @@ histories are checked by applying their edits again, so an edit's result cannot 
 | Make a shot | Ctrl+G, or right-click the clips |
 | Start an empty one | **New shot** in the media bin |
 | Open one | double-click its clip or its card in the bin |
+| Reuse the same shot | **Add to timeline** on its card |
+| Give another guest an independent lower third | [**Use as template…** on a title shot](AGENT-EDITING-REVIEW.md#reuse-a-lower-third-with-a-new-name) |
 | Step back out | Ctrl+Up, or the path above the timeline |
 | Break one apart | right-click it, or use the Inspector |
 

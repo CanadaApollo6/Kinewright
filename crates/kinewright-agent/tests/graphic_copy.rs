@@ -1,0 +1,340 @@
+//! One animated lower third, reused with new words and colours.
+//!
+//! Each copy is compared with the source shot edited in place by ordinary
+//! operations, which is what a correct copy has to look like.
+
+use std::sync::Arc;
+
+use kinewright_agent::graphic_copy::{Field, Plan, fields, plan};
+use kinewright_core::{
+    Analysis, ClipId, Command, CompositeId, Document, Event, Export, ExportCancellation,
+    ExportSettings, Operation, ParamValue, SolidColor, TimeCode, Title, TitlePosition, Track,
+    TrackId, TrackKind, apply_batch,
+};
+use kinewright_media::{
+    FfmpegMediaEngine,
+    test_support::{TempDirectory, single_clip_document},
+};
+use kinewright_project::{load_document, operation_actor::Core, write_project_document};
+use serde_json::json;
+
+const SHOT: CompositeId = CompositeId(1);
+const BAR: ClipId = ClipId(2);
+const NAME: ClipId = ClipId(3);
+const LENGTH: i64 = 16;
+/// Where the source shot, the first copy and the second copy start.
+const STARTS: [i64; 3] = [0, 20, 40];
+
+const GREEN: SolidColor = SolidColor { r: 0, g: 150, b: 0 };
+const RED: SolidColor = SolidColor { r: 190, g: 0, b: 0 };
+const BLUE: SolidColor = SolidColor { r: 0, g: 0, b: 210 };
+
+fn video_track(id: u64) -> Operation {
+    Operation::AddTrack {
+        track: Track {
+            id: TrackId(id),
+            kind: TrackKind::Video,
+            name: None,
+            sync_lock: true,
+            clips: Vec::new(),
+        },
+    }
+}
+
+/// A dark plate with the source shot over its first frames. In the shot a bar
+/// slides in from the left while the name appears word by word.
+fn project() -> Document {
+    let mut document = Document {
+        resolution: (320, 180),
+        ..Document::default()
+    };
+    let slide = json!({
+        "id": 1, "name": "transform",
+        "parameters": {"scale_y_percent": 25, "y_percent": 30},
+        "keyframes": {"x_basis_points": {"keyframes": [
+            {"at": 0, "value": -8000, "interpolation": "linear"},
+            {"at": 8, "value": 0, "interpolation": "linear"}
+        ]}}
+    });
+    let reveal = json!({"keyframes": [
+        {"at": 0, "value": 1, "interpolation": "linear"},
+        {"at": 8, "value": 2, "interpolation": "linear"}
+    ]});
+    let operations = [
+        video_track(1),
+        video_track(2),
+        Operation::AddSolidClip {
+            track: TrackId(1),
+            timeline_start: TimeCode::ZERO,
+            duration: TimeCode(60),
+            color: SolidColor {
+                r: 24,
+                g: 24,
+                b: 24,
+            },
+        },
+        Operation::AddComposite {
+            composite: SHOT,
+            name: "Lower third".into(),
+        },
+        video_track(3).inside(SHOT),
+        video_track(4).inside(SHOT),
+        Operation::AddSolidClip {
+            track: TrackId(3),
+            timeline_start: TimeCode::ZERO,
+            duration: TimeCode(LENGTH),
+            color: GREEN,
+        }
+        .inside(SHOT),
+        Operation::AddTitle {
+            track: TrackId(4),
+            at: TimeCode::ZERO,
+            duration: TimeCode(LENGTH),
+            title: Title {
+                text: "SAM REED".into(),
+                position: TitlePosition::LowerThird,
+                background_scrim: false,
+                ..Title::default()
+            },
+        }
+        .inside(SHOT),
+        Operation::AddEffect {
+            clip: BAR,
+            effect: serde_json::from_value(slide).unwrap(),
+        }
+        .inside(SHOT),
+        Operation::SetTitleRevealCurve {
+            clip: NAME,
+            curve: Some(serde_json::from_value(reveal).unwrap()),
+        }
+        .inside(SHOT),
+        Operation::AddCompositeClip {
+            track: TrackId(2),
+            composite: SHOT,
+            at: TimeCode(STARTS[0]),
+            source: TimeCode::ZERO..TimeCode(LENGTH),
+        },
+    ];
+    apply_batch(&mut document, &operations).unwrap();
+    document
+}
+
+/// New words and a new bar colour, by the source shot's own clip ids.
+fn look(text: &str, color: SolidColor) -> Vec<Field> {
+    vec![
+        Field::Text {
+            clip: NAME,
+            value: text.into(),
+        },
+        Field::Color {
+            clip: BAR,
+            value: color,
+        },
+    ]
+}
+
+/// The ordinary edits a person makes after opening `shot`.
+fn edits(shot: CompositeId, changes: Vec<Field>) -> Vec<Operation> {
+    changes
+        .into_iter()
+        .map(|change| {
+            match change {
+                Field::Text { clip, value } => Operation::SetTitleParam {
+                    clip,
+                    name: "text".into(),
+                    value: ParamValue::Text(value),
+                },
+                Field::Color { clip, value } => Operation::SetSolidColor { clip, color: value },
+            }
+            .inside(shot)
+        })
+        .collect()
+}
+
+/// The project with its source shot edited in place instead of copied.
+fn edited_source(text: &str, color: SolidColor) -> Arc<Document> {
+    let mut document = project();
+    apply_batch(&mut document, &edits(SHOT, look(text, color))).unwrap();
+    Arc::new(document)
+}
+
+fn request(core: &Core, command: Command) -> Arc<Document> {
+    match core.request(command).unwrap() {
+        Event::DocumentChanged { doc, .. } => doc,
+        refused => panic!("the edit was refused: {refused:?}"),
+    }
+}
+
+/// Copy the source shot to `at` through Core.
+fn place(
+    core: &Core,
+    document: &Document,
+    name: &str,
+    at: i64,
+    changes: &[Field],
+) -> (Plan, Arc<Document>) {
+    let mut plan = plan(document, SHOT, name, TimeCode(at), None, changes).unwrap();
+    assert_eq!(plan.duration, TimeCode(LENGTH));
+    assert_eq!((plan.track, plan.creates_track), (TrackId(2), false));
+    let operations = std::mem::take(&mut plan.operations);
+    let after = request(core, Command::DoBatch(operations));
+    (plan, after)
+}
+
+fn frame(media: &dyn Analysis, document: &Arc<Document>, at: i64) -> Vec<u8> {
+    let image = media
+        .thumbnail_for_document(Arc::clone(document), TimeCode(at), 320)
+        .unwrap();
+    assert_eq!((image.width, image.height), (320, 180));
+    image.pixels
+}
+
+/// How many pixels show the bar, whose strongest channel is `channel`, and how
+/// many show the near-white words.
+fn bar_and_words(pixels: &[u8], channel: usize) -> (usize, usize) {
+    pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .fold((0, 0), |(bar, words), pixel| {
+            let others = (0..3).filter(|other| *other != channel);
+            let strongest_other = others.map(|other| pixel[other]).max().unwrap();
+            (
+                bar + usize::from(pixel[channel] > strongest_other.saturating_add(60)),
+                words + usize::from(pixel[..3].iter().all(|value| *value > 180)),
+            )
+        })
+}
+
+#[test]
+fn copies_of_a_lower_third_play_their_own_words_colour_and_animation() {
+    let media = FfmpegMediaEngine::legacy_fixture().unwrap();
+    let before = Arc::new(project());
+    let core = Core::for_test(Arc::clone(&before)).unwrap();
+    let source_shot = before.composite(SHOT).unwrap();
+
+    let alex = look("ALEX KIM", RED);
+    // One word more than the source, so the reveal has further to go.
+    let morgan = look("MORGAN LEE JONES", BLUE);
+    let (first, one) = place(&core, &before, "Alex", STARTS[1], &alex);
+    let (second, two) = place(&core, &one, "Morgan", STARTS[2], &morgan);
+    assert_ne!(first.composite, second.composite);
+    assert_eq!(two.composite(SHOT), Some(source_shot));
+    assert_eq!(request(&core, Command::Undo), one, "one copy is one undo");
+    assert_eq!(request(&core, Command::Redo), two);
+
+    let alex = edited_source("ALEX KIM", RED);
+    let morgan = edited_source("MORGAN LEE JONES", BLUE);
+    let expected = [&before, &alex, &morgan];
+    for local in [0, 4, 12, LENGTH - 1] {
+        let pictures = expected.map(|document| frame(&media, document, local));
+        for (index, start) in STARTS.into_iter().enumerate() {
+            assert!(
+                frame(&media, &two, start + local) == pictures[index],
+                "use {index} is wrong {local} frames in"
+            );
+        }
+        assert!(
+            frame(&media, &one, STARTS[1] + local) == pictures[1],
+            "the second copy changed the first {local} frames in"
+        );
+    }
+
+    // The comparison above means something only if the shots really animate.
+    for (start, channel) in STARTS.into_iter().zip([1, 0, 2]) {
+        let (bar, words) = bar_and_words(&frame(&media, &two, start), channel);
+        let (full_bar, all_words) = bar_and_words(&frame(&media, &two, start + 12), channel);
+        assert!(bar > 500 && full_bar > 2 * bar, "bar {bar} to {full_bar}");
+        assert!(words > 20 && all_words > words, "{words} to {all_words}");
+    }
+    let empty = frame(&media, &two, 18);
+    for start in STARTS {
+        assert!(frame(&media, &two, start + LENGTH) == empty, "{start} ends");
+        assert!(start == 0 || frame(&media, &two, start - 1) == empty);
+    }
+
+    // Opening one use and editing it leaves the others as they were.
+    let steady = STARTS.map(|start| frame(&media, &two, start + 12));
+    let restyled = fields(&two, first.composite)
+        .unwrap()
+        .into_iter()
+        .map(|field| match field {
+            Field::Text { clip, .. } => Field::Text {
+                clip,
+                value: "ALEX STONE".into(),
+            },
+            Field::Color { clip, .. } => Field::Color { clip, value: BLUE },
+        })
+        .collect();
+    let copy_edited = request(&core, Command::DoBatch(edits(first.composite, restyled)));
+    let stone = frame(&media, &edited_source("ALEX STONE", BLUE), 12);
+    let shown = STARTS.map(|start| frame(&media, &copy_edited, start + 12));
+    assert!(
+        shown.each_ref() == [&steady[0], &stone, &steady[2]],
+        "only the edited copy should change"
+    );
+
+    let source_edits = edits(SHOT, look("PAT", RED));
+    let source_edited = request(&core, Command::DoBatch(source_edits));
+    let pat = frame(&media, &edited_source("PAT", RED), 12);
+    let shown = STARTS.map(|start| frame(&media, &source_edited, start + 12));
+    assert!(
+        shown.each_ref() == [&pat, &stone, &steady[2]],
+        "editing the original should leave both copies alone"
+    );
+}
+
+#[test]
+fn copies_of_a_lower_third_survive_saving_and_h264_export() {
+    let media = FfmpegMediaEngine::legacy_fixture().unwrap();
+    let directory = TempDirectory::new("graphic-copy");
+    let before = Arc::new(project());
+    let core = Core::for_test(Arc::clone(&before)).unwrap();
+    let (_, one) = place(&core, &before, "Alex", STARTS[1], &look("ALEX KIM", RED));
+    let morgan = look("MORGAN LEE JONES", BLUE);
+    let (_, two) = place(&core, &one, "Morgan", STARTS[2], &morgan);
+
+    let path = directory.path("copies.kinewright");
+    write_project_document(&two, &path, None).unwrap();
+    let loaded = Arc::new(load_document(&path).unwrap().0);
+    assert_eq!(loaded, two);
+
+    let output = directory.path("copies.mp4");
+    let settings = ExportSettings {
+        fps: loaded.fps,
+        resolution: loaded.resolution,
+        delivery_color: loaded.color_context.delivery.clone(),
+        video_codec: "libx264".into(),
+        audio_codec: "aac".into(),
+        video_bitrate: 2_000_000,
+        audio_bitrate: 128_000,
+        loudness_normalization: None,
+        cancellation: ExportCancellation::default(),
+    };
+    let (progress, _updates) = crossbeam_channel::unbounded();
+    media
+        .export_document(Arc::clone(&loaded), &output, settings, progress)
+        .unwrap();
+    let exported = media.probe(&output).unwrap();
+    assert_eq!(exported.duration, loaded.duration);
+    let exported = Arc::new(single_clip_document(exported));
+
+    // Encoding shifts every value a little, so each exported frame has to be
+    // closest to its own preview: right words, right colour, right moment.
+    let moments = STARTS.map(|start| [start, start + 12]).concat();
+    let previews: Vec<_> = moments
+        .iter()
+        .map(|at| frame(&media, &loaded, *at))
+        .collect();
+    for at in &moments {
+        let decoded = frame(&media, &exported, *at);
+        let distance = |preview: &Vec<u8>| -> u64 {
+            let values = preview.iter().zip(&decoded);
+            values.map(|(a, b)| u64::from(a.abs_diff(*b))).sum()
+        };
+        let closest = (0..moments.len())
+            .min_by_key(|index| distance(&previews[*index]))
+            .unwrap();
+        assert_eq!(moments[closest], *at, "exported frame {at}");
+    }
+}

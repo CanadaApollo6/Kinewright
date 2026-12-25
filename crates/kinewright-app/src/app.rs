@@ -434,6 +434,7 @@ pub(crate) struct KinewrightApp {
     /// MO1 R25: the open plan-a-move dialog, if any.
     pub(crate) motion_plan_dialog: Option<MotionPlanDialog>,
     pub(crate) sound_cue_dialog: Option<crate::sound_cue_ui::SoundCueDialog>,
+    pub(crate) graphic_copy_dialog: Option<crate::graphic_copy_ui::GraphicCopyDialog>,
     /// MO2 R26: the open solo-strip dialog, if any.
     pub(crate) solo_dialog: Option<crate::solo_ui::SoloDialog>,
     /// IN1 §5.2: playback observations waiting for the next `route_incidents`
@@ -758,6 +759,7 @@ impl KinewrightApp {
             clip_attributes_clipboard: None,
             motion_plan_dialog: None,
             sound_cue_dialog: None,
+            graphic_copy_dialog: None,
             solo_dialog: None,
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),
@@ -3934,6 +3936,9 @@ impl KinewrightApp {
             })
             .collect::<Vec<_>>();
         for (project_index, notification) in core_events {
+            if let Some(dialog) = &mut self.graphic_copy_dialog {
+                dialog.observe_reply(self.projects[project_index].id, &notification);
+            }
             let event = match notification {
                 Ok(event) => event,
                 Err(kinewright_project::operation_actor::Refusal {
@@ -4708,6 +4713,7 @@ impl eframe::App for KinewrightApp {
         self.show_ja1(ui.ctx());
         self.show_motion_plan_dialog(ui.ctx());
         self.show_sound_cue_dialog(ui.ctx());
+        self.show_graphic_copy_dialog(ui.ctx());
         self.show_solo_dialog(ui.ctx());
         self.finish_edit_loop_frame(ui.ctx());
         if let Some(code) = self.screenshot_exit_code(ui.ctx()) {
@@ -7501,6 +7507,7 @@ pub(crate) mod in1_tests {
             clip_attributes_clipboard: None,
             motion_plan_dialog: None,
             sound_cue_dialog: None,
+            graphic_copy_dialog: None,
             solo_dialog: None,
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),
@@ -12885,6 +12892,7 @@ mod in2b_tests {
             clip_attributes_clipboard: None,
             motion_plan_dialog: None,
             sound_cue_dialog: None,
+            graphic_copy_dialog: None,
             solo_dialog: None,
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),

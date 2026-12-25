@@ -288,7 +288,7 @@ pub(crate) fn sound_cue_button(ui: &mut egui::Ui, asset: &MediaAsset) -> bool {
     button.clicked()
 }
 
-fn moment(at: TimeCode, document: &Document) -> String {
+pub(crate) fn moment(at: TimeCode, document: &Document) -> String {
     format!("{} · frame {at}", format_timecode(at, document.fps))
 }
 

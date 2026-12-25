@@ -2,6 +2,7 @@ mod audio_planning;
 mod color_looks;
 #[path = "dialogue_tools/server.rs"]
 mod dialogue_dispatch;
+mod graphic_copies;
 #[path = "interchange.rs"]
 mod interchange;
 mod media_analysis;
@@ -2227,6 +2228,9 @@ impl KinewrightMcp {
             "get_composite_shot" => {
                 let args: CompositeShotArgs = decode_args("get_composite_shot", arguments)?;
                 self.composite_shot(&args)
+            }
+            "plan_graphic_copy" => {
+                self.plan_graphic_copy(&decode_args("plan_graphic_copy", arguments)?)
             }
             "plan_source_program_edit" => {
                 let args: SourceProgramEditArgs =
@@ -12340,7 +12344,7 @@ mod tests {
         }
         // IN1 §6.6: get_incidents and resolve_incident join the registry;
         // IN2 §4.1 rule 2 adds propose_fix beside them.
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 95);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 96);
 
         for name in [
             "plan_primary_correction",
@@ -12366,6 +12370,7 @@ mod tests {
             "capture_room_tone",
             "plan_room_tone_fill",
             "plan_sound_cue",
+            "plan_graphic_copy",
             // MO1 R20: the motion planner joins the same budget.
             "plan_motion",
         ] {
@@ -16416,7 +16421,7 @@ mod tests {
             }
         }
 
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 95);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 96);
         // IN1 §6.1 rule 3: nothing the dispatcher accepted before is now
         // refused, and no generated operation tool became invocable.
         let stranded = crate::schema::INSPECTOR_TOOL_NAMES
@@ -17604,15 +17609,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (493_725, 5_660),
+            (496_476, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 328_016,
+            registry_metrics.input_schema_bytes, 330_165,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 137_993,
+            registry_metrics.description_bytes, 138_431,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -23791,8 +23796,8 @@ mod tests {
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 169);
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 95);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 170);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 96);
         assert_eq!(operation_tools().unwrap().len(), 72);
         let generated = operation_tools().unwrap();
         for name in [

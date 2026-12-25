@@ -13,6 +13,7 @@ mod edit_diff;
 mod edit_loop;
 mod error_ui;
 mod export_ui;
+mod graphic_copy_ui;
 mod icons;
 mod incident_ui;
 mod inspector_ui;

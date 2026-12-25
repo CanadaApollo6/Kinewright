@@ -1,0 +1,634 @@
+use kinewright_core::{
+    AssetId, AudioMix, AutomationCurve, BlendMode, Command, Effect, EffectId, Event, FreezeFrame,
+    Keyframe, KeyframeInterpolation, LinkId, Marker, MarkerId, MotionFollower, MotionSample,
+    MotionTarget, MotionTrack, Query, QueryResult, Rational, Title, TitleAlignment, TrackMix,
+    TrackMotion, Transition, apply_batch,
+};
+use kinewright_project::operation_actor::Core;
+
+use super::*;
+
+const CARD: CompositeId = CompositeId(1);
+const BAR: ClipId = ClipId(1);
+const PERSON: ClipId = ClipId(2);
+const ROLE: ClipId = ClipId(3);
+const LOOK: ClipId = ClipId(4);
+const TEAL: SolidColor = SolidColor {
+    r: 0,
+    g: 128,
+    b: 128,
+};
+const RED: SolidColor = SolidColor { r: 200, g: 0, b: 0 };
+
+fn lane(id: u64, kind: TrackKind, name: &str) -> Operation {
+    Operation::AddTrack {
+        track: Track {
+            id: TrackId(id),
+            kind,
+            name: Some(name.to_owned()),
+            sync_lock: id != 3,
+            clips: Vec::new(),
+        },
+    }
+}
+
+fn curve(keys: &[(i64, i64)]) -> AutomationCurve {
+    AutomationCurve {
+        motion: None,
+        keyframes: keys
+            .iter()
+            .map(|(at, value)| Keyframe {
+                at: TimeCode(*at),
+                value: *value,
+                interpolation: KeyframeInterpolation::Linear,
+                tangent_in: 0,
+                tangent_out: 0,
+            })
+            .collect(),
+    }
+}
+
+fn effect(id: u64, name: &str, parameter: &str, keys: &[(i64, i64)]) -> Effect {
+    Effect {
+        id: EffectId(id),
+        name: name.to_owned(),
+        parameters: BTreeMap::from([(parameter.to_owned(), ParamValue::Integer(keys[0].1))]),
+        keyframes: BTreeMap::from([(parameter.to_owned(), curve(keys))]),
+        enabled: true,
+        enabled_curve: None,
+    }
+}
+
+fn solid(track: u64, at: i64, duration: i64, color: SolidColor) -> Operation {
+    Operation::AddSolidClip {
+        track: TrackId(track),
+        timeline_start: TimeCode(at),
+        duration: TimeCode(duration),
+        color,
+    }
+}
+
+fn words(track: u64, at: i64, duration: i64, title: Title) -> Operation {
+    Operation::AddTitle {
+        track: TrackId(track),
+        at: TimeCode(at),
+        duration: TimeCode(duration),
+        title,
+    }
+}
+
+/// An empty main video track, and a 60-frame lower third that uses every kind
+/// of layer and every setting a copy keeps.
+fn project() -> Document {
+    let mut document = Document::default();
+    let mut switched = effect(9, "opacity", "percent", &[(0, 40), (10, 90)]);
+    switched.enabled = false;
+    switched.enabled_curve = Some(curve(&[(0, 0), (4, 1)]));
+    let inside = [
+        lane(2, TrackKind::Video, "Bar"),
+        lane(3, TrackKind::Video, "Words"),
+        lane(4, TrackKind::Video, "Look"),
+        lane(5, TrackKind::Audio, "Empty"),
+        solid(2, 0, 60, TEAL),
+        words(
+            3,
+            5,
+            25,
+            Title {
+                text: "Ada Lovelace".to_owned(),
+                alignment: TitleAlignment::Left,
+                background_scrim: false,
+                fade_out_frames: TimeCode(4),
+                words_revealed_curve: Some(Box::new(curve(&[(0, 0), (10, 2)]))),
+                ..Title::default()
+            },
+        ),
+        words(
+            3,
+            30,
+            30,
+            Title {
+                text: "Analyst".to_owned(),
+                ..Title::default()
+            },
+        ),
+        Operation::AddAdjustmentClip {
+            track: TrackId(4),
+            timeline_start: TimeCode(10),
+            duration: TimeCode(20),
+            effects: vec![effect(1, "opacity", "percent", &[(0, 10), (5, 100)])],
+        },
+        Operation::AddEffect {
+            clip: BAR,
+            effect: effect(7, "transform", "x_percent", &[(0, -100), (12, 0)]),
+        },
+        Operation::AddEffect {
+            clip: BAR,
+            effect: switched,
+        },
+        Operation::SetClipBlendMode {
+            clip: BAR,
+            blend_mode: BlendMode::Screen,
+        },
+        Operation::SetClipEnabledCurve {
+            clip: BAR,
+            curve: Some(curve(&[(0, 1), (50, 0)])),
+        },
+        Operation::AddTransition {
+            clip: PERSON,
+            transition: Transition {
+                name: "crossfade".to_owned(),
+                duration: TimeCode(6),
+            },
+        },
+        Operation::SetClipEnabled {
+            clip: ROLE,
+            enabled: false,
+        },
+        Operation::AddMarker {
+            marker: Marker {
+                id: MarkerId(3),
+                position: TimeCode(12),
+                label: "Name is in".to_owned(),
+                color_token: 1,
+            },
+        },
+    ];
+    let mut operations = vec![
+        lane(1, TrackKind::Video, "Main"),
+        Operation::AddComposite {
+            composite: CARD,
+            name: "Lower third".to_owned(),
+        },
+    ];
+    operations.extend(inside.map(|step| step.inside(CARD)));
+    apply_batch(&mut document, &operations).unwrap();
+    document
+}
+
+fn applied(document: &Document, plan: &Plan) -> Document {
+    let mut after = document.clone();
+    apply_batch(&mut after, &plan.operations).unwrap();
+    after
+}
+
+/// A shot's video tracks with the ids that every copy has to change removed.
+fn look(document: &Document, shot: CompositeId) -> Vec<Track> {
+    let mut tracks = document.composite(shot).unwrap().tracks.clone();
+    tracks.retain(|track| track.kind == TrackKind::Video);
+    for track in &mut tracks {
+        track.id = TrackId(0);
+        for clip in &mut track.clips {
+            clip.id = ClipId(0);
+        }
+    }
+    tracks
+}
+
+fn title_text(clip: ClipId, value: &str) -> Field {
+    Field::Text {
+        clip,
+        value: value.to_owned(),
+    }
+}
+
+fn copy(document: &Document, name: &str, changes: &[Field]) -> Result<Plan, String> {
+    plan(document, CARD, name, TimeCode(100), None, changes)
+}
+
+/// Edit the stored template and check that both entry points refuse it.
+fn refusal(edit: impl FnOnce(&mut Document)) -> String {
+    let mut document = project();
+    edit(&mut document);
+    let refused = copy(&document, "Copy", &[]).unwrap_err();
+    assert_eq!(fields(&document, CARD).unwrap_err(), refused);
+    refused
+}
+
+fn layer(document: &mut Document, id: ClipId) -> &mut Clip {
+    document.composites[0]
+        .tracks
+        .iter_mut()
+        .flat_map(|track| &mut track.clips)
+        .find(|clip| clip.id == id)
+        .unwrap()
+}
+
+#[test]
+fn the_form_lists_each_title_and_solid() {
+    assert_eq!(
+        fields(&project(), CARD).unwrap(),
+        [
+            Field::Color {
+                clip: BAR,
+                value: TEAL
+            },
+            title_text(PERSON, "Ada Lovelace"),
+            title_text(ROLE, "Analyst"),
+        ]
+    );
+}
+
+#[test]
+fn an_unchanged_copy_looks_exactly_like_the_original() {
+    let document = project();
+    let all = fields(&document, CARD).unwrap();
+    for changes in [&[][..], &all[..]] {
+        let plan = copy(&document, "  Copy  ", changes).unwrap();
+        assert_eq!(document, project(), "planning changes nothing");
+        assert!(
+            !plan
+                .operations
+                .iter()
+                .any(|step| matches!(step.edit(), Operation::SetTitleParam { .. }))
+        );
+
+        let after = applied(&document, &plan);
+        after.validate().unwrap();
+        assert_eq!(look(&after, plan.composite), look(&document, CARD));
+        assert_eq!(after.composite(CARD), document.composite(CARD));
+        let made = after.composite(plan.composite).unwrap();
+        let original = document.composite(CARD).unwrap();
+        assert_eq!(made.name, "Copy");
+        assert_eq!(made.markers, original.markers);
+        assert_eq!(
+            (made.fps, made.resolution, made.duration),
+            (original.fps, original.resolution, original.duration)
+        );
+
+        let shown = after.clip(plan.clip).unwrap();
+        assert_eq!(
+            *shown,
+            Clip::showing(
+                plan.clip,
+                ClipContent::Composite(plan.composite),
+                TimeCode(0)..TimeCode(60),
+                TimeCode(100),
+            )
+        );
+        assert_eq!(plan.duration, TimeCode(60));
+        assert_eq!(after.duration, TimeCode(160));
+    }
+}
+
+#[test]
+fn new_words_and_colours_change_only_the_copy() {
+    let document = project();
+    let plan = copy(
+        &document,
+        "Grace",
+        &[
+            title_text(PERSON, "Rear Admiral Grace Hopper"),
+            Field::Color {
+                clip: BAR,
+                value: RED,
+            },
+        ],
+    )
+    .unwrap();
+    let after = applied(&document, &plan);
+    assert_eq!(after.composite(CARD), document.composite(CARD));
+
+    let mut expected = look(&document, CARD);
+    expected[0].clips[0].content = ClipContent::Solid(RED);
+    let ClipContent::Title(title) = &mut expected[1].clips[0].content else {
+        panic!("the name is a title");
+    };
+    title.text = "Rear Admiral Grace Hopper".to_owned();
+    title.words_revealed_curve = Some(Box::new(curve(&[(0, 0), (10, 4)])));
+    assert_eq!(look(&after, plan.composite), expected);
+}
+
+#[test]
+fn copies_are_edited_separately() {
+    let mut document = project();
+    let first = copy(&document, "First", &[title_text(ROLE, "One")]).unwrap();
+    document = applied(&document, &first);
+    let second = plan(&document, CARD, "Second", TimeCode(160), None, &[]).unwrap();
+    document = applied(&document, &second);
+    assert_eq!(first.track, second.track);
+    let before = document.clone();
+
+    let Field::Text { clip, .. } = fields(&document, first.composite).unwrap()[2].clone() else {
+        panic!("the role is a title");
+    };
+    Operation::SetTitleParam {
+        clip,
+        name: "text".to_owned(),
+        value: ParamValue::Text("Edited".to_owned()),
+    }
+    .inside(first.composite)
+    .apply(&mut document)
+    .unwrap();
+    assert_ne!(
+        document.composite(first.composite),
+        before.composite(first.composite)
+    );
+    for untouched in [CARD, second.composite] {
+        assert_eq!(document.composite(untouched), before.composite(untouched));
+    }
+    // A copy can be copied again.
+    let third = plan(
+        &document,
+        first.composite,
+        "Third",
+        TimeCode(300),
+        None,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        look(&applied(&document, &third), third.composite),
+        look(&document, first.composite)
+    );
+}
+
+#[test]
+fn one_undo_removes_the_copy_and_redo_and_reopening_keep_it() {
+    let mut document = project();
+    solid(1, 90, 20, TEAL).apply(&mut document).unwrap();
+    let plan = copy(&document, "Copy", &[title_text(PERSON, "Grace M Hopper")]).unwrap();
+    assert!(plan.creates_track);
+
+    let core = Core::for_test(document.clone()).unwrap();
+    let read = || match core.request(Command::Query(Query::Document)).unwrap() {
+        Event::QueryResult(QueryResult::Document(document)) => document,
+        event => panic!("unexpected event: {event:?}"),
+    };
+    let after = applied(&document, &plan);
+    core.request(Command::DoBatch(plan.operations)).unwrap();
+    assert_eq!(*read(), after);
+    core.request(Command::Undo).unwrap();
+    assert_eq!(*read(), document);
+    core.request(Command::Redo).unwrap();
+    assert_eq!(*read(), after);
+
+    let saved = serde_json::to_string(&*read()).unwrap();
+    let reopened: Document = serde_json::from_str(&saved).unwrap();
+    reopened.validate().unwrap();
+    assert_eq!(reopened, after);
+}
+
+#[test]
+fn the_copy_uses_the_top_track_when_it_is_free_or_goes_above_it() {
+    let mut document = project();
+    apply_batch(
+        &mut document,
+        &[
+            lane(20, TrackKind::Video, "Top"),
+            lane(21, TrackKind::Audio, "Sound"),
+            solid(20, 90, 10, TEAL),
+            solid(20, 160, 10, TEAL),
+        ],
+    )
+    .unwrap();
+    let at = |frame, track: Option<u64>| {
+        plan(
+            &document,
+            CARD,
+            "Copy",
+            TimeCode(frame),
+            track.map(TrackId),
+            &[],
+        )
+    };
+
+    // Frames 100 to 160 fit exactly between the two clips.
+    let fits = at(100, None).unwrap();
+    assert_eq!((fits.track, fits.creates_track), (TrackId(20), false));
+    for frame in [99, 101] {
+        // A lower track is free, but the copy would be hidden behind the top one.
+        let above = at(frame, None).unwrap();
+        assert!(above.creates_track);
+        let after = applied(&document, &above);
+        let top = after.tracks.last().unwrap();
+        assert_eq!((top.id, top.kind), (above.track, TrackKind::Video));
+        assert_eq!(top.clips[0].id, above.clip);
+    }
+
+    let chosen = at(101, Some(1)).unwrap();
+    assert_eq!((chosen.track, chosen.creates_track), (TrackId(1), false));
+    for (frame, track, reason) in [
+        (101, 20, "already has a clip"),
+        (100, 21, "not a video track"),
+        (100, 2, "not on the main timeline"),
+        (100, 99, "not on the main timeline"),
+    ] {
+        let refused = at(frame, Some(track)).unwrap_err();
+        assert!(refused.contains(reason), "{refused}");
+    }
+    assert!(at(0, None).is_ok());
+    assert!(at(-1, None).unwrap_err().contains("before frame 0"));
+    assert!(at(i64::MAX, None).unwrap_err().contains("last timeline"));
+}
+
+#[test]
+fn ids_are_unused_by_every_timeline() {
+    let mut document = project();
+    apply_batch(
+        &mut document,
+        &[
+            Operation::AddComposite {
+                composite: CompositeId(8),
+                name: "Other".to_owned(),
+            },
+            lane(70, TrackKind::Video, "Far").inside(CompositeId(8)),
+            solid(70, 0, 5, TEAL).inside(CompositeId(8)),
+        ],
+    )
+    .unwrap();
+    document.composites[1].tracks[0].clips[0].id = ClipId(40);
+    solid(1, 100, 5, TEAL).apply(&mut document).unwrap();
+
+    let plan = copy(&document, "Copy", &[]).unwrap();
+    // Clip 41 is on the main timeline, and the copy has four layers.
+    assert_eq!(plan.composite, CompositeId(9));
+    assert_eq!(plan.clip, ClipId(46));
+    assert_eq!(plan.track, TrackId(74));
+    applied(&document, &plan).validate().unwrap();
+}
+
+#[test]
+fn a_trimmed_layer_keeps_its_place_length_and_keys() {
+    let mut document = project();
+    Operation::TrimClip {
+        clip: PERSON,
+        new_source: TimeCode(6)..TimeCode(20),
+    }
+    .inside(CARD)
+    .apply(&mut document)
+    .unwrap();
+    let plan = copy(&document, "Copy", &[]).unwrap();
+    let mut expected = look(&document, CARD);
+    let person = &mut expected[1].clips[0];
+    assert_eq!(person.timeline_start, TimeCode(11));
+    person.source_range = TimeCode(0)..TimeCode(14);
+    assert_eq!(look(&applied(&document, &plan), plan.composite), expected);
+}
+
+#[test]
+fn silent_tracks_and_their_mix_do_not_stop_a_copy() {
+    let mut document = project();
+    document.composites[0].audio_mix = AudioMix {
+        tracks: vec![TrackMix {
+            gain_tenth_db: -60,
+            ..TrackMix::neutral(TrackId(5))
+        }],
+        ..AudioMix::default()
+    };
+    let plan = copy(&document, "Copy", &[]).unwrap();
+    let after = applied(&document, &plan);
+    let made = after.composite(plan.composite).unwrap();
+    assert!(made.audio_mix.is_empty());
+    assert!(
+        made.tracks
+            .iter()
+            .all(|track| track.kind == TrackKind::Video)
+    );
+}
+
+#[test]
+fn shots_a_copy_would_not_match_are_refused() {
+    let media = refusal(|document| layer(document, BAR).content = ClipContent::Media);
+    assert!(media.contains("media file"), "{media}");
+    let freeze = refusal(|document| {
+        layer(document, BAR).content = ClipContent::Freeze(FreezeFrame {
+            source_frame: TimeCode(0),
+        });
+    });
+    assert!(freeze.contains("media file"), "{freeze}");
+    let nested = refusal(|document| {
+        layer(document, BAR).content = ClipContent::Composite(CompositeId(7));
+    });
+    assert!(nested.contains("another shot"), "{nested}");
+    let linked = refusal(|document| layer(document, PERSON).link = Some(LinkId(1)));
+    assert!(linked.contains("Unlink"), "{linked}");
+    let odd = refusal(|document| layer(document, PERSON).audio_gain_tenth_db = -10);
+    assert!(odd.contains("cannot keep"), "{odd}");
+    let sound = refusal(|document| {
+        let mut clip = layer(document, BAR).clone();
+        clip.content = ClipContent::Media;
+        clip.asset = AssetId(1);
+        document.composites[0].tracks[3].clips.push(clip);
+    });
+    assert!(sound.contains("has sound"), "{sound}");
+    let size = refusal(|document| document.composites[0].resolution = (1_080, 1_920));
+    assert!(size.contains("frame size"), "{size}");
+    let rate = refusal(|document| {
+        document.composites[0].fps = Rational::new(25, 1).unwrap();
+        document.fps = Rational::new(24, 1).unwrap();
+    });
+    assert!(rate.contains("frame rate"), "{rate}");
+    let wordless = refusal(|document| document.composites[0].tracks[1].clips.clear());
+    assert!(wordless.contains("no title"), "{wordless}");
+    let missing = refusal(|document| document.composites.clear());
+    assert!(missing.contains("no longer"), "{missing}");
+    let open = refusal(|document| *document = document.opened_at(CARD).unwrap());
+    assert!(open.contains("main timeline"), "{open}");
+}
+
+#[test]
+fn a_shot_with_too_many_parts_cannot_be_used_as_a_template() {
+    let set_markers = |document: &mut Document, markers: u64| {
+        document.composites[0].markers = (0..markers)
+            .map(|id| Marker {
+                id: MarkerId(id),
+                position: TimeCode(0),
+                label: String::new(),
+                color_token: 0,
+            })
+            .collect();
+    };
+    // The template has 4 tracks, 4 layers and 3 effects.
+    let mut full = project();
+    set_markers(&mut full, 117);
+    copy(&full, "Copy", &[]).unwrap();
+    let refused = refusal(|document| set_markers(document, 118));
+    assert!(refused.contains("129") && refused.contains("128"));
+}
+
+#[test]
+fn motion_track_links_are_refused_but_a_loose_track_is_not() {
+    let sample = |frame| MotionSample {
+        frame: TimeCode(frame),
+        center: [5_000, 5_000],
+        scale_basis_points: 10_000,
+        rotation_centidegrees: 0,
+        confidence: 9_000,
+        held: false,
+        pose_carried: false,
+    };
+    let track = |source_clip, followers| MotionTrack {
+        timeline: CARD,
+        source_clip,
+        source_signature: "a".repeat(64),
+        center: [5_000, 5_000],
+        box_size: [1_000, 1_000],
+        step_frames: 10,
+        corrections: Vec::new(),
+        motion: TrackMotion::Position,
+        samples: vec![sample(0), sample(10)],
+        followers,
+    };
+    let follower = MotionFollower {
+        clip: BAR,
+        effect: EffectId(7),
+        target: MotionTarget::Graphic {
+            motion: TrackMotion::Position,
+        },
+        signature: "b".repeat(64),
+    };
+    let save = |document: &mut Document, track| {
+        document.motion_tracks.insert("Hand".to_owned(), track);
+        document.validate().unwrap();
+    };
+    for bound in [track(None, vec![follower]), track(Some(BAR), Vec::new())] {
+        let refused = refusal(|document| save(document, bound));
+        assert!(refused.contains("motion track"), "{refused}");
+    }
+    let mut document = project();
+    save(&mut document, track(None, Vec::new()));
+    copy(&document, "Copy", &[]).unwrap();
+}
+
+#[test]
+fn names_and_changes_are_checked() {
+    let document = project();
+    let long = "n".repeat(COMPOSITE_NAME_MAX_BYTES);
+    copy(&document, &long, &[]).unwrap();
+    for (name, reason) in [
+        ("", "Name the new shot"),
+        (" \t", "Name the new shot"),
+        (" Lower third ", "already a shot"),
+        (format!("{long}n").as_str(), "at most"),
+    ] {
+        let refused = copy(&document, name, &[]).unwrap_err();
+        assert!(refused.contains(reason), "{refused}");
+    }
+
+    let colour = |clip| Field::Color { clip, value: RED };
+    for (changes, reason) in [
+        (vec![title_text(ClipId(99), "x")], "not in this shot"),
+        (vec![title_text(BAR, "x")], "not a title"),
+        (vec![title_text(LOOK, "x")], "not a title"),
+        (vec![colour(PERSON)], "not a solid"),
+        (
+            vec![title_text(ROLE, "x"), title_text(ROLE, "x")],
+            "more than once",
+        ),
+        (vec![title_text(ROLE, &"x".repeat(513))], "512"),
+    ] {
+        let refused = copy(&document, "Copy", &changes).unwrap_err();
+        assert!(refused.contains(reason), "{refused}");
+    }
+    // The main timeline's own clips are not part of the shot.
+    let mut document = document;
+    solid(1, 0, 5, TEAL).apply(&mut document).unwrap();
+    assert!(
+        copy(&document, "Copy", &[colour(ClipId(5))])
+            .unwrap_err()
+            .contains("not in this shot")
+    );
+    // An emptied line is a one-line lower third.
+    copy(&document, "Copy", &[title_text(ROLE, "")]).unwrap();
+}
