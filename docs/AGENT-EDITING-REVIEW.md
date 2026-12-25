@@ -279,13 +279,41 @@ Holding is safer than flying to the wrong thing, so the tracker keeps holding wh
 - two places match about equally well, or the pattern repeats
 - the subject returns for fewer than four samples, for example near the end
 - the subject returns partly hidden, cut off by the edge or in different light
-- the box is less than about 8 pixels wide or tall on the 384-pixel preview
+- the box is less than about 8 pixels wide or tall on the 384-pixel preview, at the size the subject had when it was lost
+- too many places look alike to compare them all
 - **Rotation** is on and the feature looks the same at several angles
 
 Click the subject in those cases. An identical object that arrives while the
 subject is hidden can still fool it, so check every recovery. If one is wrong,
 add a correction on that frame at the place where the graphic was holding. Add
 another where the real subject returns. A correction always wins from its frame.
+
+**Next recovery** visits only the places found by a search of the whole picture.
+A short hold that ends where the subject was is not a recovery.
+
+These rules were tested on 1,344 generated clips with known answers, in 16:9 at
+steps of 1 and 3 frames and in 9:16 at a step of 1. The tracker never left the
+hold in the 384 clips where the subject stayed hidden or never returned. It left
+it for the wrong thing in 3 of the other clips. Each was a plain white disc on a
+flat background, replaced by an almost identical disc. When the subject returned
+elsewhere, the tracker was still holding at the end of this many clips:
+
+| Picture and step | Position | Position, scale and rotation |
+| --- | --- | --- |
+| 16:9, 1 frame | 3 of 48 | 12 of 48 |
+| 16:9, 3 frames | 3 of 32 | 11 of 32 |
+| 9:16, 1 frame | 3 of 16 | 4 of 16 |
+
+The angle was within 1.2° and the size within 4.2% on every clip where it found
+the subject at a step of 1 frame. At 3 frames the worst were 12° and 16%, both on
+a repeating brick background.
+
+Two identical subjects that return together are a separate risk. In a test made
+to provoke this, the tracker followed one of them in 11 of 500 clips.
+
+A long gap takes time to search. With **Scale** and **Rotation** on, 110 lost
+samples add about 5 to 11 seconds in an optimised build, depending on the box.
+A 9:16 clip takes at most about one and a half times as long as a 16:9 clip.
 
 #### Track a graphic as an agent
 
@@ -314,8 +342,8 @@ and height. Omit `motion` for `position` or choose `position_scale`,
 report 10000 and 0 respectively.
 
 Omit `corrections` on a first pass. Check `held_frames`. `recovered_frames` lists
-each frame where the tracker found the subject by itself after a hold. Look at
-those frames before committing. After corrections,
+each frame where a search of the whole picture found the subject again. The
+sample there has `recovered: true`. Look at those frames before committing. After corrections,
 check `carried_pose_frames` for clicks that kept the previous size and angle.
 Those samples have `pose_carried: true`. Review motion across the gap with
 `get_review_range`, `compare_motion` and the returned
