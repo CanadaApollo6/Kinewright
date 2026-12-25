@@ -934,8 +934,14 @@ counts and the rest wait for it:
   next play or seek uses the count.
 
 At most two files are counted in the background at once, and the one being
-played goes first. If a file is replaced while it is counted, the count is
-dropped. A drive that fails during a read ends it with an error.
+played goes first. If a file is replaced while it is opened or counted, the
+count is dropped and the read starts again with the new file. If that happens
+twice in a row, the read ends with an error.
+
+A drive that fails during a read ends it with an error, never with silence.
+While a project is being moved, its files can be out of reach for a moment. An
+export, a review or an analysis that reads one then ends with an error that
+says so, and you can run it again.
 
 Measured on a 4.4 GB Matroska recording that was not in the disk cache,
 playback from the middle started in about 20 ms with a stored count and about

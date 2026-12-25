@@ -150,17 +150,13 @@ pub fn read_only(input: &mut ffmpeg::format::context::Input, stream: usize) {
     }
 }
 
-/// Whether reading the file itself has failed. A demuxer may hide that and
-/// report damage or the end of the file.
+/// The error that reading the file itself ended in, if it did. A demuxer may
+/// hide it and report damage or the end of the file.
 #[must_use]
-pub fn io_failed(input: &ffmpeg::format::context::Input) -> bool {
+pub fn io_error(input: &ffmpeg::format::context::Input) -> Option<ffmpeg::Error> {
     // SAFETY: the format context is live, and FFmpeg is idle during the borrow.
-    unsafe {
-        (*input.as_ptr())
-            .pb
-            .as_ref()
-            .is_some_and(|io| io.error < 0 && io.error != ffi::AVERROR_EOF)
-    }
+    let error = unsafe { (*input.as_ptr()).pb.as_ref()?.error };
+    (error < 0 && error != ffi::AVERROR_EOF).then(|| ffmpeg::Error::from(error))
 }
 
 impl Drop for PacketSamples {

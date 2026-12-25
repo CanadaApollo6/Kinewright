@@ -143,16 +143,23 @@ impl DecodeInput {
         }
         Ok(())
     }
-    /// Whether a read since the file was opened was refused for a moment.
-    pub(crate) fn interrupted(&self) -> bool {
-        matches!(self, Self::Certified(input) if input.avio.cursor().interrupted)
-    }
-    /// Whether any read since the file was opened failed. What the demuxer
-    /// made of that is not in the file.
-    pub(crate) fn read_failed(&self) -> bool {
-        let refused =
-            matches!(self, Self::Certified(input) if input.avio.cursor().failure.is_some());
-        refused || self.interrupted() || kinewright_media_input::packet_samples::io_failed(self)
+    /// [`Self::check`], and that every read since the file was opened went
+    /// well. A demuxer may take a read that failed, or was refused for a
+    /// moment, for damage or for the end of the file, and it may keep to that.
+    /// So nothing it says afterwards is about the file, even once the source
+    /// can be read again. Whoever wants to go on has to open it again.
+    pub(crate) fn check_reads(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<(), kinewright_core::MediaError> {
+        crate::locator::check()?;
+        if let Self::Certified(input) = self {
+            input.check_uninterrupted().map_err(media_io_error)?;
+        }
+        match kinewright_media_input::packet_samples::io_error(self) {
+            Some(error) => Err(crate::decode::media_error(path, "audio read failed", error)),
+            None => Ok(()),
+        }
     }
     pub(crate) fn video(
         &mut self,
@@ -1175,7 +1182,7 @@ impl CertifiedInput {
         // Every probe decoder needs a fixed stream table, a reservation and options.
         // A stream nothing will decode gets none of them, and its decoder stays shut.
         let prepared = bridge::prepare_stream_table(&mut input.format);
-        input.check()?;
+        input.check_uninterrupted()?;
         prepared?;
         let mut bounds = Vec::new();
         let mut stream_kinds = Vec::new();
@@ -1197,7 +1204,7 @@ impl CertifiedInput {
             }
         }
         let probed = bridge::find_stream_info(&mut input.format, &bounds);
-        input.check()?;
+        input.check_uninterrupted()?;
         if input.format.nb_streams() as usize != bounds.len()
             || input
                 .format
@@ -1217,6 +1224,14 @@ impl CertifiedInput {
     }
     fn check(&mut self) -> Result<(), OwnedIoError> {
         self.avio.check()
+    }
+    /// [`Self::check`], and that no read was ever refused for a moment.
+    fn check_uninterrupted(&mut self) -> Result<(), OwnedIoError> {
+        self.check()?;
+        if self.avio.cursor().interrupted {
+            return Err(OwnedIoError::TemporarilyUnavailable);
+        }
+        Ok(())
     }
     fn packet(&mut self, stream_index: usize) -> Result<Option<ffmpeg::Packet>, OwnedIoError> {
         loop {
@@ -1512,6 +1527,10 @@ impl kinewright_media_input::owned_io::Cursor for VerifiedCursor {
         OwnedIoError::Capacity(message.into())
     }
     fn decoder(&mut self, message: String) -> Self::Error {
+        // A header it could not read says nothing about the file.
+        if self.interrupted {
+            return OwnedIoError::TemporarilyUnavailable;
+        }
         OwnedIoError::Decoder(message)
     }
     fn unavailable(&mut self, message: &str) -> Self::Error {

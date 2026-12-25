@@ -29,7 +29,7 @@ use crate::{
         CacheDirectory, HashedFile, TempFileStyle, atomic_write, cache_path, stamped_name,
         trim_cache,
     },
-    owned_io::{CertifiedSource, LifetimeGuard, ReadAuthority},
+    owned_io::{CertifiedSource, LifetimeGuard},
 };
 
 // Bump for any change to how packets are counted or stored.
@@ -184,8 +184,8 @@ pub(super) struct Recording {
 
 impl Recording {
     /// `None` where the file system cannot tell a changed file. Make it before
-    /// opening the file to count: a file that takes its place later has another
-    /// name, and [`Counting::finish`] sees that. The content hash counts only
+    /// opening the file to read or count: a file that takes its place later has
+    /// another name, and [`Self::unchanged`] sees that. The content hash counts only
     /// if it was taken from the file that is there now.
     pub(super) fn new(
         path: &Path,
@@ -216,7 +216,8 @@ impl Recording {
         self.stream == other.stream && self.names.iter().any(|name| other.names.contains(name))
     }
 
-    fn unchanged(&self) -> bool {
+    /// Whether the path still holds the file it held when this was made.
+    pub(super) fn unchanged(&self) -> bool {
         (self.path.as_deref()).is_none_or(|path| stamped_name(path).as_ref() == self.names.first())
     }
 }
@@ -397,8 +398,8 @@ impl Indexes {
 
     /// The index of a recording, for a reader that has to be exact and has
     /// `found` that much. It counts the packets itself or waits for whoever is
-    /// counting. When the file cannot be read to its end, the index is empty
-    /// and nothing is kept.
+    /// counting. It is empty when the packets cannot be counted, and a read that
+    /// fails is an error. The file may have been replaced in the meantime.
     pub(super) fn exact(
         &'static self,
         path: &Path,
@@ -699,23 +700,22 @@ pub(super) struct PacketCount {
     silent: Vec<Packet>,
     /// Set by the first decoded frame, with its length.
     clock: Option<(SampleClock, i64)>,
+    /// The decoder turned down a packet before the first frame.
+    undecodable: bool,
     /// `None` once the packets turn out not to be countable.
     ends: Option<Vec<(u64, i64)>>,
 }
 
 impl PacketCount {
-    /// `None` for a codec whose packets cannot be counted.
     pub(super) fn new(
         counting: Counting,
         source: Option<CertifiedSource>,
         stream: IndexedStream,
         parameters: &ffmpeg::codec::Parameters,
-    ) -> Option<Self> {
-        let Ok(lengths) = PacketSamples::new(parameters) else {
-            counting.finish(PacketIndex::default());
-            return None;
-        };
-        Some(Self {
+    ) -> Result<Self, MediaError> {
+        // A decoder is open with these parameters, so nothing is wrong with them.
+        let lengths = PacketSamples::new(parameters).map_err(crate::decode::backend)?;
+        Ok(Self {
             counting,
             source,
             charges: Vec::new(),
@@ -723,12 +723,33 @@ impl PacketCount {
             lengths,
             silent: Vec::new(),
             clock: None,
+            undecodable: false,
             ends: Some(Vec::new()),
         })
     }
 
     pub(super) const fn waits_for_sound(&self) -> bool {
         self.clock.is_none()
+    }
+
+    /// The decoder turned a packet down. These are the errors that are about
+    /// the packet. After any other the same sound may decode the next time.
+    pub(super) fn turned_down(&mut self, error: ffmpeg::Error) {
+        self.undecodable = self.waits_for_sound()
+            && matches!(
+                error,
+                ffmpeg::Error::InvalidData
+                    | ffmpeg::Error::PatchWelcome
+                    | ffmpeg::Error::Other {
+                        errno: ffmpeg::error::EINVAL
+                    }
+            );
+    }
+
+    /// Whether the sound does not decode from its start. It then has no count,
+    /// and its timestamps are all there is.
+    pub(super) const fn is_undecodable(&self) -> bool {
+        self.undecodable
     }
 
     pub(super) fn packet(&mut self, packet: &ffmpeg::Packet) -> Result<(), MediaError> {
@@ -849,14 +870,11 @@ fn count(
     };
     let mut reader = AudioDecoder::open_with(path, 48_000, 1, 0..u64::MAX, &options)?;
     kinewright_media_input::packet_samples::read_only(&mut reader.input, reader.stream.index);
-    reader.count_with(counting, source);
+    reader.count_with(counting, source)?;
+    // There is none if FFmpeg stepped over damage. Its timestamps are then all
+    // the file has. Whatever else went wrong is an error.
     let index = reader.finish_count(|| check_wanted(cancel))?;
-    match index {
-        Some(index) => Ok(index),
-        // The caller may try again, which a read by timestamps would hide.
-        None if reader.input.interrupted() => Err(ReadAuthority::temporarily_unavailable()),
-        None => Ok(Arc::default()),
-    }
+    Ok(index.unwrap_or_default())
 }
 
 #[cfg(test)]

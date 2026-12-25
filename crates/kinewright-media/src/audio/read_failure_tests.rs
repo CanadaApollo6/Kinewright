@@ -124,7 +124,7 @@ fn drain(decoder: &mut AudioDecoder) -> Result<usize, MediaError> {
 
 fn count_in(decoder: &mut AudioDecoder, recording: &Recording) {
     let counting = INDEXES.claim(recording).expect("nobody else counts this");
-    decoder.count_with(counting, None);
+    decoder.count_with(counting, None).unwrap();
 }
 
 #[test]
@@ -189,7 +189,52 @@ fn a_damaged_packet_is_stepped_over_and_not_counted() {
         (whole - 4 * 1_024..whole).contains(&played),
         "{played} of {whole}"
     );
-    assert!(!reader.input.read_failed());
+    reader.input.check_reads(&damaged).unwrap();
     reader.finish_packets(|| Ok(())).unwrap();
     assert!(matches!(INDEXES.find(&recording), Found::Missing));
+}
+
+/// Demuxers pass a failed read on as the end of the file, as damage, or as a
+/// packet that is cut short.
+#[test]
+fn nothing_read_on_a_failed_drive_passes_for_sound_or_for_the_end() {
+    let stored = |name: &str| {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/seek")
+            .join(name)
+    };
+    let made = [
+        sound(&["-c:a", "pcm_s16le"], "wav"),
+        sound(&["-c:a", "pcm_s16le"], "mkv"),
+        sound(&["-c:a", "pcm_s16le"], "avi"),
+        sound(&["-c:a", "aac"], "aac"),
+        sound(&["-c:a", "aac", "-movflags", "+faststart"], "mp4"),
+    ];
+    let files = (made.iter().map(|file| file.path().to_path_buf()))
+        .chain(["vorbis.webm", "flac.flac", "late-packets-opus-music.webm"].map(stored));
+    let mut wrong = Vec::new();
+    for path in files {
+        let mut reader = on_failing_drive(&path, None);
+        let mut cut_short = 0;
+        let ended = patiently(|| {
+            loop {
+                match reader.decoder.next_chunk() {
+                    Ok(Some(_)) => {
+                        let whole = reader.decoder.input.check_reads(&path).is_ok();
+                        cut_short += usize::from(!whole);
+                    }
+                    Ok(None) => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+            }
+        });
+        assert!(reader.failed.load(Ordering::Acquire) > 0);
+        let said =
+            matches!(&ended, Err(MediaError::Backend(error)) if error.contains("read failed"));
+        if cut_short > 0 || !said {
+            let name = path.extension().unwrap().to_owned();
+            wrong.push((name, cut_short, ended));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
