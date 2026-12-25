@@ -70,26 +70,29 @@ pub(super) fn apply(
         }
     }
     validate_clip_selection(doc, remove, 0)?;
-    for clip in remove {
-        delete_clip(doc, *clip)?;
-    }
-    // The new clips are in place before anything is cut, so a piece cut from
-    // another clip can never take one of their ids.
+    // The new clips are in place before anything is cut, and the removed ones
+    // stay until all cuts are made, so a piece cut from another clip can never
+    // take one of their ids.
     place(doc, pasted)?;
     match mode {
         ThreePointMode::Overwrite => {
-            let covered = coverage(doc.timeline(), pasted, &[])?;
-            clear(doc, covered)
+            let covered = coverage(doc.timeline(), pasted, remove)?;
+            clear(doc, covered)?;
+            for clip in remove {
+                delete_clip(doc, *clip)?;
+            }
+            Ok(())
         }
         ThreePointMode::Insert => {
             let (at, duration) = extent(doc.timeline(), pasted)?;
-            let landing = ids(pasted);
+            let mut spared = ids(pasted);
+            spared.extend(remove);
             let mut tracks: Vec<_> = pasted.iter().map(|pasted| pasted.track).collect();
             tracks.sort_unstable();
             tracks.dedup();
-            cut_at(doc, &tracks, &landing, at)?;
+            cut_at(doc, &tracks, &spared, at)?;
             for track in &mut doc.tracks {
-                track.clips.retain(|clip| !landing.contains(&clip.id));
+                track.clips.retain(|clip| !spared.contains(&clip.id));
             }
             ripple_insert_for_tracks(doc, &tracks, at, duration, |doc| place(doc, pasted))
         }
@@ -131,7 +134,7 @@ fn place(doc: &mut Document, pasted: &[PastedClip]) -> Result<(), OpError> {
 fn cut_at(
     doc: &mut Document,
     tracks: &[TrackId],
-    landing: &HashSet<ClipId>,
+    spared: &HashSet<ClipId>,
     at: TimeCode,
 ) -> Result<(), OpError> {
     let mut straddling = Vec::new();
@@ -140,7 +143,7 @@ fn cut_at(
             continue;
         }
         for clip in &track.clips {
-            if clip.timeline_start < at && at < doc.clip_end(clip)? && !landing.contains(&clip.id) {
+            if clip.timeline_start < at && at < doc.clip_end(clip)? && !spared.contains(&clip.id) {
                 straddling.push((clip.id, clip.link));
             }
         }

@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use eframe::egui;
 use kinewright_core::{
-    ClipId, Command, CompositeId, CopiedClips, Document, IncidentSubject, JournalCommand,
-    Operation, PasteError, PastePlan, ThreePointMode, TimeCode,
+    ClipId, Command, CompositeId, CopiedClips, Document, Event, IncidentSubject, JournalCommand,
+    Operation, PasteError, PastePlan, ThreePointMode, TimeCode, TimelineRevision,
 };
 use kinewright_project::operation_actor::Notification;
 
@@ -58,6 +58,9 @@ impl Held {
 struct Pasting {
     session: u64,
     timeline: CompositeId,
+    /// The project the paste was planned on. It is refused on any other, where
+    /// the ids it names may belong to something else.
+    expected: TimelineRevision,
     /// The batch as the project receives it.
     operations: Vec<Operation>,
     clips: Vec<ClipId>,
@@ -190,7 +193,7 @@ impl KinewrightApp {
             return;
         }
         let document = Arc::clone(session.view());
-        let (id, timeline) = (session.id, session.open_timeline());
+        let (id, timeline, expected) = (session.id, session.open_timeline(), session.revision);
         let checked = plan.and_then(|plan| {
             pasted(&document, &plan)?;
             Ok(plan)
@@ -200,7 +203,10 @@ impl KinewrightApp {
                 let operations: Vec<_> = (plan.operations.into_iter())
                     .map(|operation| operation.inside(timeline))
                     .collect();
-                let command = Command::DoBatch(operations.clone());
+                let command = Command::DoBatchIfRevision {
+                    expected,
+                    operations: operations.clone(),
+                };
                 if let Err(error) = self.focused_mut().send_manual_command(command) {
                     self.clip_clipboard.pasting = None;
                     self.note_manual_send_error(
@@ -213,6 +219,7 @@ impl KinewrightApp {
                 self.clip_clipboard.pasting = Some(Pasting {
                     session: id,
                     timeline,
+                    expected,
                     operations,
                     clips: plan.clips,
                     playhead,
@@ -234,8 +241,13 @@ impl KinewrightApp {
     pub(crate) fn observe_paste_reply(&mut self, project_index: usize, reply: &Notification) {
         let session = self.projects[project_index].id;
         self.clip_clipboard.pasting.take_if(|pasting| {
+            let outdated = matches!(
+                reply,
+                Ok(Event::RevisionConflict { expected, token: None, .. })
+                    if *expected == pasting.expected
+            );
             pasting.session == session
-                && refuses(reply, |first| pasting.operations.first() == Some(first))
+                && (outdated || refuses(reply, |first| pasting.operations.first() == Some(first)))
         });
     }
 

@@ -529,15 +529,18 @@ fn same_shot(old: Timeline<'_>, new: Timeline<'_>) -> bool {
             .all(|(old, new)| old.id == new.id && old.kind == new.kind && old.clips == new.clips)
 }
 
-/// Whether media `id` is one file in both projects: at the same place, or known
-/// to have the same contents.
+/// Whether media `id` is one file in both projects: the same contents where both
+/// are known, or else at the same place.
 fn same_file(before: &Document, after: &Document, id: AssetId) -> bool {
     let (Some(old), Some(new)) = (before.asset(id), after.asset(id)) else {
         return false;
     };
-    old.display_location() == new.display_location()
-        || (old.source_fingerprint.is_verified()
-            && old.source_fingerprint == new.source_fingerprint)
+    let (old_contents, new_contents) = (&old.source_fingerprint, &new.source_fingerprint);
+    if old_contents.is_verified() && new_contents.is_verified() {
+        return old_contents == new_contents;
+    }
+    let place = old.display_location();
+    !place.is_empty() && place == new.display_location()
 }
 
 fn same_look(before: &Document, after: &Document, id: LutAssetId) -> bool {
