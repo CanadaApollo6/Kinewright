@@ -6,11 +6,11 @@
 use std::collections::BTreeMap;
 
 use kinewright_core::{
-    BuiltInGraphic, CompositeShot, Document, GraphicField, GraphicValue, MAIN_TIMELINE, TimeCode,
-    TrackId,
+    BuiltGraphic, BuiltInGraphic, CompositeShot, Document, GraphicField, GraphicValue,
+    MAIN_TIMELINE, Rational, TimeCode, TrackId,
 };
 
-use super::{Field, Plan, changes_by_layer, plan_shot};
+use super::{Field, Hold, HoldError, Plan, changes_by_layer, hold, plan_shot};
 
 /// The graphic as it starts out in this project, with every field in it. Its
 /// field layers are what the changes of [`plan_built_in`] name.
@@ -70,7 +70,43 @@ pub fn plan_built_in(
     if document.timeline_id() != MAIN_TIMELINE {
         return Err("Go back to the main timeline to add a graphic.".into());
     }
-    let template = built_in_template(document, graphic)?;
+    let built = filled(document.resolution, document.fps, graphic, changes)?;
+    let mut plan = plan_shot(
+        document,
+        &built.shot,
+        name,
+        at,
+        track,
+        &BTreeMap::new(),
+        duration,
+    )?;
+    plan.tight_text = built.tight_text;
+    Ok(plan)
+}
+
+/// The still part of the graphic with `changes` to its fields. Leaving out the
+/// last words to arrive makes the shortest graphic shorter.
+///
+/// # Errors
+///
+/// Returns why the changes were refused or why the length is fixed.
+pub fn built_in_hold(
+    template: &CompositeShot,
+    graphic: BuiltInGraphic,
+    changes: &[Field],
+) -> Result<Hold, HoldError> {
+    let built = filled(template.resolution, template.fps, graphic, changes)
+        .map_err(HoldError::InvalidFields)?;
+    hold(&built.shot).map_err(HoldError::FixedLength)
+}
+
+fn filled(
+    size: (u32, u32),
+    fps: Rational,
+    graphic: BuiltInGraphic,
+    changes: &[Field],
+) -> Result<BuiltGraphic, String> {
+    let template = graphic.build(size, fps, &graphic.fields())?.shot;
     let changes = changes_by_layer(&template, changes)?;
     let mut fields = graphic.fields();
     for (layer, change) in changes {
@@ -87,18 +123,7 @@ pub fn plan_built_in(
     if !fields.iter().any(has_words) {
         return Err("Fill in at least one text field.".into());
     }
-    let built = graphic.build(document.resolution, document.fps, &fields)?;
-    let mut plan = plan_shot(
-        document,
-        &built.shot,
-        name,
-        at,
-        track,
-        &BTreeMap::new(),
-        duration,
-    )?;
-    plan.tight_text = built.tight_text;
-    Ok(plan)
+    graphic.build(size, fps, &fields)
 }
 
 fn has_words(field: &GraphicField) -> bool {

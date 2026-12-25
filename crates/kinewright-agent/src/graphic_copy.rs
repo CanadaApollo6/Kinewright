@@ -13,7 +13,7 @@ mod overlap;
 mod table;
 mod timing;
 
-pub use built_in::{built_in_name, built_in_template, plan_built_in};
+pub use built_in::{built_in_hold, built_in_name, built_in_template, plan_built_in};
 pub use overlap::TextOverlap;
 pub use table::fill_from_table;
 pub(crate) use table::named_layer;

@@ -68,13 +68,20 @@ impl KinewrightMcp {
             Ok(template) => template,
             Err(error) => return Ok(error_text(error)),
         };
-        let mut fields = Vec::with_capacity(request.fields.len());
+        let count = graphic.fields().len();
+        if request.fields.len() > count {
+            return Ok(error_text(format!(
+                "Set each field once. {} has {count} fields.",
+                graphic.id()
+            )));
+        }
+        let mut fields = Vec::with_capacity(count);
         let mut given = Vec::new();
         for (index, input) in request.fields.into_iter().enumerate() {
             let (FieldInput::Text { name, .. } | FieldInput::Color { name, .. }) = &input;
             let Ok(clip) = graphic_copy::named_layer(&template, name) else {
                 return Ok(error_text(format!(
-                    "fields[{index}]. {name:?} is not a field of {}. Its fields are listed by list_graphics.",
+                    "fields[{index}]. {} has no field of that name. Its fields are listed by list_graphics.",
                     graphic.id()
                 )));
             };
