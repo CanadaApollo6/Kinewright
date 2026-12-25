@@ -12346,7 +12346,7 @@ mod tests {
         }
         // IN1 §6.6: get_incidents and resolve_incident join the registry;
         // IN2 §4.1 rule 2 adds propose_fix beside them.
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 96);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 97);
 
         for name in [
             "plan_primary_correction",
@@ -16425,7 +16425,7 @@ mod tests {
             }
         }
 
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 96);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 97);
         // IN1 §6.1 rule 3: nothing the dispatcher accepted before is now
         // refused, and no generated operation tool became invocable.
         let stranded = crate::schema::INSPECTOR_TOOL_NAMES
@@ -23797,12 +23797,12 @@ mod tests {
     /// MO2 Part B added `preview_solo`. IX1 adds two more inspectors for `155 / 64 / 91`.
     /// MO3 adds the seven composite shot operations and `get_composite_shot`,
     /// registry-only. MO6 generates `set_title_reveal_curve` and
-    /// `set_template_fields`.
+    /// `set_template_fields`. `plan_angle_cuts` adds one inspector planner.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 171);
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 96);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 172);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 97);
         assert_eq!(operation_tools().unwrap().len(), 73);
         let generated = operation_tools().unwrap();
         for name in [
