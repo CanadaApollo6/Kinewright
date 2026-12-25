@@ -2602,6 +2602,14 @@ impl KinewrightMcp {
             Operation::DeleteClip { clip } | Operation::RippleDeleteClip { clip } => Some(format!(
                 "The agent wants to delete clip {clip}. This edit can be undone."
             )),
+            Operation::PasteClips { remove, .. } if !remove.is_empty() => {
+                let clips: Vec<_> = remove.iter().map(ToString::to_string).collect();
+                Some(format!(
+                    "The agent wants to delete clip{} {}. This edit can be undone.",
+                    if clips.len() == 1 { "" } else { "s" },
+                    clips.join(", ")
+                ))
+            }
             Operation::RemoveTrack { track } => {
                 let track = document
                     .tracks
@@ -6259,6 +6267,9 @@ fn plan_removal_counts(
         match operation.edit() {
             Operation::DeleteClip { .. } | Operation::RippleDeleteClip { .. } => {
                 removed_clips = removed_clips.saturating_add(1);
+            }
+            Operation::PasteClips { remove, .. } => {
+                removed_clips = removed_clips.saturating_add(remove.len());
             }
             Operation::RemoveTrack { track } => {
                 let existing = timeline

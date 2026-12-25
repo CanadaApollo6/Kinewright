@@ -113,11 +113,16 @@ selected in a label is copied as text.
 
 Titles, colours and adjustment layers without a look can be pasted into another open
 project. Clips that use media, a look or a composite shot are refused there,
-because their IDs mean something else in that project. If an undo takes the
-media of copied clips out of the project, the copy is let go.
+because their IDs mean something else in that project.
+
+Copied clips can use media, a look, a composite shot, or the track of a matte that was
+not copied. The copy is let go when one of these leaves the project, even if something
+new gets its ID. Editing one of them keeps the copy. Undoing or redoing such an edit
+lets it go.
 
 `PasteClips` puts whole clips on their tracks as one operation, so 500 clips are checked
-once and undone once. It refuses IDs that are in use. An agent uses
+once and undone once. It refuses IDs that are in use. It can also take clips off the same
+timeline first, which moves them and keeps the automation after them. An agent uses
 [`plan_paste_clips`](AGENT-EDITING-REVIEW.md#copy-and-paste-clips).
 
 ## Markers

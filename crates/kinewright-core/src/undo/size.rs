@@ -171,7 +171,8 @@ pub(super) fn reservation(
         O::PasteClips {
             mode: crate::ThreePointMode::Overwrite,
             clips,
-        } => overwrite_fan_out(timeline, paste::coverage(timeline, clips))?,
+            remove,
+        } => overwrite_fan_out(timeline, paste::coverage(timeline, clips, remove))?,
         _ => (0, 0),
     };
     let copied = copied.saturating_add(fan_live);

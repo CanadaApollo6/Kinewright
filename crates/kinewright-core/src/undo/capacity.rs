@@ -995,7 +995,11 @@ impl Heap for Operation {
                 composite,
                 operation,
             } => sum([composite.measured(layout), operation.measured(layout)]),
-            Self::PasteClips { mode: _, clips } => clips.measured(layout),
+            Self::PasteClips {
+                mode: _,
+                clips,
+                remove,
+            } => sum([clips.measured(layout), remove.measured(layout)]),
         }
     }
 }

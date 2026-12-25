@@ -4068,7 +4068,7 @@ impl KinewrightApp {
                     self.projects[project_index].reconcile_source_state();
                     self.projects[project_index].keep_position_inside();
                     self.settle_made_shot(project_index);
-                    self.settle_paste(project_index, journal_command.as_ref());
+                    self.settle_paste(project_index, &previous_document, journal_command.as_ref());
                     if stepped_out && project_index == self.focused_project {
                         "The shot that was open is no longer in the project"
                             .clone_into(&mut self.status);

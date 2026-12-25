@@ -97,7 +97,9 @@ List linked picture and sound together, because a link to a clip that is not in 
 is dropped. A clip with a track matte needs clips of its matte track in the list when it
 goes to another timeline. Leave out `to_composite` to stay on the clips' own timeline, or pass 0 for
 the main one. `mode` is `overwrite` unless you ask for `insert`, which moves later
-clips along. `cut` also removes the originals, and the person is asked first.
+clips along. `cut` also removes the originals, and the person is asked first. A cut to
+another timeline can make the first one shorter, and its automation is then cut to the
+new end.
 
 The answer lists the new clip IDs, any tracks it adds, and the clips it replaces
 (`replaced_clips`) or cuts into (`shortened_clips`). Commit `prepared_edit_plan` with

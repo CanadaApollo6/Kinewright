@@ -1,8 +1,8 @@
 //! Whole clips landing in one edit.
 use super::{
-    ClipId, Document, LinkId, OpError, TimeCode, Timeline, TrackId, find_clip,
+    ClipId, Document, LinkId, OpError, TimeCode, Timeline, TrackId, delete_clip, find_clip,
     overwrite::{Covered, clear, covered_by},
-    ripple_insert_for_tracks, split_clip,
+    ripple_insert_for_tracks, split_clip, validate_clip_selection,
 };
 use crate::{Clip, ThreePointMode};
 use schemars::JsonSchema;
@@ -21,8 +21,12 @@ pub struct PastedClip {
     pub clip: Clip,
 }
 
-/// What pasting over `timeline` replaces.
-pub(crate) fn coverage(timeline: Timeline<'_>, pasted: &[PastedClip]) -> Result<Covered, OpError> {
+/// What pasting over `timeline` replaces, once the clips in `removed` are gone.
+pub(crate) fn coverage(
+    timeline: Timeline<'_>,
+    pasted: &[PastedClip],
+    removed: &[ClipId],
+) -> Result<Covered, OpError> {
     let mut targets = BTreeMap::<TrackId, Vec<Range<TimeCode>>>::new();
     for PastedClip { track, clip } in pasted {
         targets
@@ -30,7 +34,9 @@ pub(crate) fn coverage(timeline: Timeline<'_>, pasted: &[PastedClip]) -> Result<
             .or_default()
             .push(span(timeline, clip)?);
     }
-    covered_by(timeline, &ids(pasted), targets)
+    let mut spared = ids(pasted);
+    spared.extend(removed);
+    covered_by(timeline, &spared, targets)
 }
 
 fn ids(pasted: &[PastedClip]) -> HashSet<ClipId> {
@@ -52,6 +58,7 @@ pub(super) fn apply(
     doc: &mut Document,
     mode: ThreePointMode,
     pasted: &[PastedClip],
+    remove: &[ClipId],
 ) -> Result<(), OpError> {
     if pasted.is_empty() {
         return Err(OpError::TooFewLinkedClips { minimum: 1 });
@@ -62,12 +69,16 @@ pub(super) fn apply(
             return Err(OpError::DuplicateClip(clip.id));
         }
     }
+    validate_clip_selection(doc, remove, 0)?;
+    for clip in remove {
+        delete_clip(doc, *clip)?;
+    }
     // The new clips are in place before anything is cut, so a piece cut from
     // another clip can never take one of their ids.
     place(doc, pasted)?;
     match mode {
         ThreePointMode::Overwrite => {
-            let covered = coverage(doc.timeline(), pasted)?;
+            let covered = coverage(doc.timeline(), pasted, &[])?;
             clear(doc, covered)
         }
         ThreePointMode::Insert => {

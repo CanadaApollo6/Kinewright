@@ -11560,7 +11560,8 @@
               "transition_in": null
             }
           }
-        ]
+        ],
+        "remove": [2]
       }
     }
   }

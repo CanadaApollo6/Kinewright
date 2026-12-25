@@ -31,7 +31,27 @@ pub(crate) struct ClipClipboard {
 /// Copied clips, and the open project they came from.
 struct Held {
     session: u64,
+    /// The project when the clips were last known to mean what was copied.
+    document: Arc<Document>,
     clips: CopiedClips,
+}
+
+impl Held {
+    /// Follow the project to `now`, reached from `previous` by `change`. False
+    /// when something the clips use is gone or may be something else.
+    fn follow(
+        &mut self,
+        previous: &Arc<Document>,
+        now: &Arc<Document>,
+        change: Option<&JournalCommand>,
+    ) -> bool {
+        // A studio view replaces the project without a change to follow.
+        let same = (Arc::ptr_eq(&self.document, previous)
+            || self.clips.same_after(&self.document, previous, None))
+            && (Arc::ptr_eq(previous, now) || self.clips.same_after(previous, now, change));
+        self.document = Arc::clone(now);
+        same
+    }
 }
 
 /// A paste the project has not shown yet.
@@ -111,6 +131,7 @@ impl KinewrightApp {
         self.status = format!("Copied {count}");
         self.clip_clipboard.held = Some(Held {
             session: self.focused().id,
+            document: Arc::clone(&self.focused().document),
             clips,
         });
         true
@@ -123,7 +144,11 @@ impl KinewrightApp {
     }
 
     pub(crate) fn paste_clips_at_playhead(&mut self, mode: ThreePointMode) {
-        let session = self.focused();
+        let session = &self.projects[self.focused_project];
+        let now = &session.document;
+        self.clip_clipboard
+            .held
+            .take_if(|held| held.session == session.id && !held.follow(now, now, None));
         let playhead = session.position;
         let at = paste_position(session.view(), playhead);
         let Some(held) = &self.clip_clipboard.held else {
@@ -215,13 +240,18 @@ impl KinewrightApp {
     }
 
     /// Select clips that were just pasted and put the playhead after them.
-    /// Also let go of copied clips whose media has left the project: its id may
-    /// later belong to other media.
-    pub(crate) fn settle_paste(&mut self, project_index: usize, applied: Option<&JournalCommand>) {
+    /// Also let go of copied clips once something they use has left the project:
+    /// its id may belong to something else by now, or later.
+    pub(crate) fn settle_paste(
+        &mut self,
+        project_index: usize,
+        previous: &Arc<Document>,
+        applied: Option<&JournalCommand>,
+    ) {
         let session = &mut self.projects[project_index];
         let clipboard = &mut self.clip_clipboard;
         clipboard.held.take_if(|held| {
-            held.session == session.id && held.clips.check_project(&session.document).is_err()
+            held.session == session.id && !held.follow(previous, &session.document, applied)
         });
         let Some(pasted) = clipboard.pasting.take_if(|pasting| {
             pasting.session == session.id

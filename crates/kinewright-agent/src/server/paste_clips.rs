@@ -35,8 +35,8 @@ const fn overwrite() -> ThreePointMode {
 }
 
 /// A planned paste, with what it does to clips already there.
-struct Planned {
-    operations: Vec<Operation>,
+pub(super) struct Planned {
+    pub(super) operations: Vec<Operation>,
     destination: CompositeId,
     clips: Vec<ClipId>,
     new_tracks: Vec<kinewright_core::TrackId>,
@@ -45,7 +45,7 @@ struct Planned {
     shortened: Vec<ClipId>,
 }
 
-fn plan(document: &Document, request: &Request) -> Result<Planned, String> {
+pub(super) fn plan(document: &Document, request: &Request) -> Result<Planned, String> {
     let clips: BTreeSet<ClipId> = request.clips.iter().copied().collect();
     let first = clips.first().ok_or("List at least one clip to copy.")?;
     let source = document
@@ -59,15 +59,19 @@ fn plan(document: &Document, request: &Request) -> Result<Planned, String> {
     };
     let copied = CopiedClips::copy(&open(source)?, &clips).map_err(|error| error.to_string())?;
     let view = open(destination)?;
-    let paste = copied
+    let mut paste = copied
         .paste(&view, request.at, request.mode)
         .map_err(|error| error.to_string())?;
+    let stays = source == destination;
+    if request.cut && stays {
+        paste = paste.removing(&clips);
+    }
     // An insert covers nothing: what is there moves away.
     let covered = match request.mode {
         ThreePointMode::Overwrite => paste.overlaps(&view).map_err(|error| error.to_string())?,
         ThreePointMode::Insert => BTreeMap::new(),
     };
-    let mut operations: Vec<Operation> = if request.cut {
+    let mut operations: Vec<Operation> = if request.cut && !stays {
         clips
             .iter()
             .map(|clip| Operation::DeleteClip { clip: *clip }.inside(source))

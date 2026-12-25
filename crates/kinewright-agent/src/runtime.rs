@@ -234,10 +234,14 @@ pub(crate) fn first_sentence(description: &str) -> String {
 /// and `RemoveAudioBus` destroyed a bin, a string-out, a sync group or a bus
 /// with no confirmation at all. A named predicate is what stops the two lists
 /// drifting apart again. `RemoveComposite` is the eighth, and an edit inside a
-/// composite shot is as destructive as the same edit outside one.
+/// composite shot is as destructive as the same edit outside one. A paste is
+/// destructive when it also removes clips.
 #[must_use]
 pub fn is_destructive_operation(operation: &Operation) -> bool {
     matches!(
+        operation.edit(),
+        Operation::PasteClips { remove, .. } if !remove.is_empty()
+    ) || matches!(
         operation.edit(),
         Operation::DeleteClip { .. }
             | Operation::RippleDeleteClip { .. }
