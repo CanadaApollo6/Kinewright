@@ -2,21 +2,22 @@ use std::sync::Arc;
 
 use ab_glyph::{Font, FontArc, OutlinedGlyph, PxScale, PxScaleFont, ScaleFont, point};
 use kinewright_core::{
-    FrameTexture, MediaError, Title, TitleAlignment, title_color, title_font_bytes, title_layout,
+    FrameTexture, MediaError, Title, TitleAlignment, title_color, title_font, title_layout,
 };
 
 const SCRIM_COLOR: [u8; 4] = [0x05, 0x07, 0x0A, 184];
 const CAPTION_OUTLINE_COLOR: [u8; 4] = [0x05, 0x07, 0x0A, 224];
 
 pub(crate) struct TitleRasterizer {
-    font: FontArc,
+    /// Regular, then bold.
+    fonts: [&'static FontArc; 2],
 }
 
 impl TitleRasterizer {
     pub(crate) fn new() -> Self {
-        let font = FontArc::try_from_slice(title_font_bytes())
-            .expect("the embedded Inter font must remain a valid OpenType font");
-        Self { font }
+        Self {
+            fonts: [false, true].map(title_font),
+        }
     }
 
     /// Rasterize a declarative title to a transparent full-frame RGBA layer.
@@ -43,7 +44,8 @@ impl TitleRasterizer {
             .ok_or_else(|| MediaError::Backend("title cannot fit its safe area".to_owned()))?;
         let px = layout.font_pixels as f32;
         let scale = PxScale::from(px);
-        let scaled = self.font.as_scaled(scale);
+        let font = self.fonts[usize::from(title.bold)];
+        let scaled = font.as_scaled(scale);
         let line_height = layout.line_height_pixels as f32;
         let line_widths = layout
             .lines
@@ -87,12 +89,12 @@ impl TitleRasterizer {
                     };
                     hidden_after = left;
                 }
-                let id = self.font.glyph_id(character);
+                let id = font.glyph_id(character);
                 if let Some(previous) = previous {
                     cursor_x += scaled.kern(previous, id);
                 }
                 let glyph = id.with_scale_and_position(scale, point(cursor_x, baseline));
-                if let Some(outlined) = self.font.outline_glyph(glyph) {
+                if let Some(outlined) = font.outline_glyph(glyph) {
                     if title.caption_preset.is_some() && !title.background_scrim {
                         let radius =
                             i32::try_from((layout.font_pixels / 32).clamp(2, 4)).unwrap_or(2);
@@ -241,6 +243,27 @@ mod tests {
                 .iter()
                 .any(|pixel| pixel[3] > 0)
         );
+    }
+
+    #[test]
+    fn bold_words_put_down_more_ink() {
+        let ink = |bold: bool| -> u64 {
+            let title = Title {
+                text: "Weight".to_owned(),
+                background_scrim: false,
+                bold,
+                ..Title::default()
+            };
+            let frame = TitleRasterizer::new().rasterize(&title, (640, 360));
+            let pixels = frame.unwrap().rgba;
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| u64::from(p[3]))
+                .sum()
+        };
+        assert!(ink(true) * 10 > ink(false) * 11);
     }
 
     #[test]

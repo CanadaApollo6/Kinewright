@@ -493,7 +493,8 @@ fields!(Title {
     fade_out_frames,
     caption_preset,
     words_revealed,
-    words_revealed_curve
+    words_revealed_curve,
+    bold
 });
 fields!(MotionTiming {
     protected,

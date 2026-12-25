@@ -4817,6 +4817,7 @@ fn set_title_param(
                 title.position = resolved.position;
                 title.alignment = resolved.alignment;
                 title.background_scrim = resolved.background_scrim;
+                title.bold = resolved.bold;
                 title.caption_preset = Some(preset);
             }
         }
@@ -4838,6 +4839,10 @@ fn set_title_param(
                     max: i64::from(crate::TITLE_MAX_WORDS),
                     actual: value,
                 })?;
+        }
+        ("bold", ParamValue::Boolean(value)) => {
+            title.bold = value;
+            title.caption_preset = None;
         }
         _ => {
             return Err(OpError::InvalidTitleParamType {
@@ -5615,6 +5620,7 @@ fn validate_title(clip: ClipId, title: &Title, duration: TimeCode) -> Result<(),
             || title.color_token != resolved.color_token
             || title.alignment != resolved.alignment
             || title.background_scrim != resolved.background_scrim
+            || title.bold != resolved.bold
         {
             return Err(OpError::CaptionPresetMismatch { clip, preset });
         }

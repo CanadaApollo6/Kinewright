@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use ab_glyph::{Font, FontArc, PxScale, PxScaleFont, ScaleFont};
+use ab_glyph::{Font, FontArc, FontRef, PxScale, PxScaleFont, ScaleFont, VariableFont};
 use serde::{Deserialize, Serialize};
 
 use crate::{AutomationCurve, ParamValue, TimeCode};
@@ -97,6 +97,16 @@ pub const TITLE_FONT_SIZES: &[TitleFontSizeDescriptor] = &[
         name: "Display",
         pixels_at_1080p: 96,
     },
+    TitleFontSizeDescriptor {
+        token: 3,
+        name: "Headline",
+        pixels_at_1080p: 144,
+    },
+    TitleFontSizeDescriptor {
+        token: 4,
+        name: "Statistic",
+        pixels_at_1080p: 280,
+    },
 ];
 
 pub const TITLE_COLORS: &[TitleColorDescriptor] = &[
@@ -126,7 +136,7 @@ pub const TITLE_PARAMETER_DESCRIPTORS: &[TitleParameterDescriptor] = &[
     },
     TitleParameterDescriptor {
         name: "font_size_token",
-        kind: TitleParameterKind::Integer { min: 0, max: 2 },
+        kind: TitleParameterKind::Integer { min: 0, max: 4 },
     },
     TitleParameterDescriptor {
         name: "color_token",
@@ -168,6 +178,10 @@ pub const TITLE_PARAMETER_DESCRIPTORS: &[TitleParameterDescriptor] = &[
             min: 0,
             max: TITLE_MAX_WORDS as i64,
         },
+    },
+    TitleParameterDescriptor {
+        name: "bold",
+        kind: TitleParameterKind::Boolean,
     },
 ];
 
@@ -292,6 +306,7 @@ impl CaptionPreset {
             caption_preset: Some(self),
             words_revealed: TITLE_MAX_WORDS,
             words_revealed_curve: None,
+            bold: false,
         }
     }
 }
@@ -349,6 +364,15 @@ pub struct Title {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(default)]
     pub words_revealed_curve: Option<Box<AutomationCurve>>,
+    /// Draw the text in Inter Bold instead of Inter Regular.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[schemars(default)]
+    pub bold: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 const fn all_words() -> u16 {
@@ -446,6 +470,7 @@ impl Default for Title {
             caption_preset: None,
             words_revealed: TITLE_MAX_WORDS,
             words_revealed_curve: None,
+            bold: false,
         }
     }
 }
@@ -480,6 +505,32 @@ pub const fn title_font_bytes() -> &'static [u8] {
     INTER_BYTES
 }
 
+/// The embedded font every `Kinewright` title renderer draws with. Bold is the
+/// same font file at weight 700, in the wider optical size meant for large text.
+///
+/// # Panics
+/// If the embedded font is damaged.
+#[must_use]
+pub fn title_font(bold: bool) -> &'static FontArc {
+    static REGULAR: OnceLock<FontArc> = OnceLock::new();
+    static BOLD: OnceLock<FontArc> = OnceLock::new();
+    let font = || {
+        FontRef::try_from_slice(INTER_BYTES)
+            .expect("the embedded Inter font must remain a valid OpenType font")
+    };
+    if bold {
+        BOLD.get_or_init(|| {
+            let mut font = font();
+            for (axis, value) in [(b"wght", 700.0), (b"opsz", 32.0)] {
+                assert!(font.set_variation(axis, value), "Inter keeps its axes");
+            }
+            FontArc::from(font)
+        })
+    } else {
+        REGULAR.get_or_init(|| FontArc::from(font()))
+    }
+}
+
 /// Resolve wrapping, adaptive type size, and safe-area placement for a title.
 ///
 /// Caption layouts reserve enough room for `Kinewright`'s largest built-in pop and
@@ -509,7 +560,7 @@ pub fn title_layout(title: &Title, resolution: (u32, u32)) -> Option<TitleLayout
     } else {
         safe_bounds
     };
-    let font = inter_font();
+    let font = title_font(title.bold);
 
     for font_pixels in (MINIMUM_FONT_PIXELS..=base_font_pixels).rev() {
         let scale = PxScale::from(font_pixels as f32);
@@ -613,14 +664,6 @@ fn text_left(
     }
 }
 
-fn inter_font() -> &'static FontArc {
-    static FONT: OnceLock<FontArc> = OnceLock::new();
-    FONT.get_or_init(|| {
-        FontArc::try_from_slice(INTER_BYTES)
-            .expect("the embedded Inter font must remain a valid OpenType font")
-    })
-}
-
 fn safe_bounds(resolution: (u32, u32)) -> TitlePixelBounds {
     let (width, height) = resolution;
     let horizontal = width.saturating_mul(TITLE_SAFE_MARGIN_PERCENT) / 100;
@@ -722,7 +765,7 @@ fn wrap_long_word(font: &PxScaleFont<&FontArc>, word: &str, maximum_width: f32) 
     pieces
 }
 
-fn title_line_width(font: &PxScaleFont<&FontArc>, text: &str) -> f32 {
+pub(crate) fn title_line_width(font: &PxScaleFont<&FontArc>, text: &str) -> f32 {
     let mut width = 0.0;
     let mut previous = None;
     for character in text.chars() {
@@ -754,6 +797,7 @@ pub fn title_parameter_value(title: &Title, name: &str) -> Option<ParamValue> {
         "fade_in_frames" => Some(ParamValue::Integer(title.fade_in_frames.0)),
         "fade_out_frames" => Some(ParamValue::Integer(title.fade_out_frames.0)),
         "words_revealed" => Some(ParamValue::Integer(i64::from(title.words_revealed))),
+        "bold" => Some(ParamValue::Boolean(title.bold)),
         _ => None,
     }
 }
@@ -761,6 +805,29 @@ pub fn title_parameter_value(title: &Title, name: &str) -> Option<ParamValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bold_is_saved_only_when_it_is_on_and_sets_wider_lines() {
+        let regular = Title {
+            text: "Statistic".to_owned(),
+            ..Title::default()
+        };
+        let saved = serde_json::to_string(&regular).unwrap();
+        assert!(!saved.contains("bold"), "{saved}");
+        assert_eq!(serde_json::from_str::<Title>(&saved).unwrap(), regular);
+
+        let bold = Title {
+            bold: true,
+            ..regular.clone()
+        };
+        let saved = serde_json::to_string(&bold).unwrap();
+        assert_eq!(serde_json::from_str::<Title>(&saved).unwrap(), bold);
+        let width = |title: &Title| {
+            let bounds = title_layout(title, (1_920, 1_080)).unwrap().visual_bounds;
+            bounds.right - bounds.left
+        };
+        assert!(width(&bold) > width(&regular));
+    }
 
     #[test]
     fn vertical_social_captions_keep_landscape_type_scale_and_wrap() {
