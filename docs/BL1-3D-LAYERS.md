@@ -1,6 +1,6 @@
 # BL1: 3D models and particles beside footage
 
-Status: Draft, 2026-12-25, waiting for a decision
+Status: Direction agreed by Riel, 2026-12-25. Three questions are open and nothing is built
 
 This page proposes how to put 3D models and particles in an edit, and what to build first. It replaces the parts of
 [BL0](BL0-BLENDER-PROGRAMME.md) listed at the end. Nothing here is built. Code references are to `9f3da28c`. Links
@@ -261,12 +261,16 @@ mounted disk images, the image helper, Windows, the live Blender session (it wou
 timeline-locked scripts, and the required AW2 changes. Put off until a video needs them: see-through glass, a chosen
 HDRI surround, and EXR frames through the [`exr`](https://docs.rs/crate/exr/1.74.3) crate, 1.74.3 from 2026-11-08.
 
+## Decided by Riel, 2026-12-25
+
+- Kinewright draws models itself first. Rendering from Blender comes later.
+- Particles come before the first model slice.
+- Blender may be installed on the laptop when a slice or a sandbox test needs it.
+
 ## Questions for Riel
 
-1. **Models drawn in Kinewright first, and Blender rendering later?** Suggested: yes.
-2. **Particles before the first model slice?** Suggested: yes. They are smaller.
-3. **After the first model slice, a playing phone screen or matching a real shot?** Suggested: the phone screen,
+1. **After the first model slice, a playing phone screen or matching a real shot?** Suggested: the phone screen,
    because launch videos need device mockups and both need the floor shadow.
-4. **Which real video should the first model go in?** Suggested: a short MockingBoard clip with a phone.
-5. **May the agent write and run Blender scripts in the sandbox after one yes per project?** Suggested: yes. It gets
+2. **Which real video should the first model go in?** Suggested: a short MockingBoard clip with a phone.
+3. **May the agent write and run Blender scripts in the sandbox after one yes per project?** Suggested: yes. It gets
    no network and no access to your files.
