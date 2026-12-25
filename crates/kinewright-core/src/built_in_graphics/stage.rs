@@ -310,13 +310,16 @@ impl<'a> Stage<'a> {
     ) {
         let short_edge = f64::from(self.size.0.min(self.size.1));
         // The next size up, so text is only ever drawn smaller and stays sharp.
-        let token = TITLE_FONT_SIZES
+        let mut sizes = TITLE_FONT_SIZES
             .iter()
+            .filter(|size| size.bold == fitted.style.bold);
+        let token = sizes
+            .clone()
             .find(|size| {
                 (f64::from(size.pixels_at_1080p) * short_edge / 1_080.0).round() + 0.5
                     >= fitted.pixels
             })
-            .or(TITLE_FONT_SIZES.last())
+            .or(sizes.next_back())
             .expect("titles have sizes");
         let (start, length) = self.span(cue);
         let title = Title {
@@ -327,7 +330,6 @@ impl<'a> Stage<'a> {
             background_scrim: false,
             fade_in_frames: TimeCode(self.frames(280)),
             fade_out_frames: TimeCode(self.frames(220)),
-            bold: fitted.style.bold,
             ..Title::default()
         };
         let Some(layout) = title_layout(&title, self.size) else {

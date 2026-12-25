@@ -9860,7 +9860,6 @@ mod tests {
                 words_revealed: kinewright_core::TITLE_MAX_WORDS,
                 alignment: kinewright_core::TitleAlignment::Center,
                 words_revealed_curve: None,
-                bold: false,
             }),
         ));
         final_document.duration = TimeCode(122);

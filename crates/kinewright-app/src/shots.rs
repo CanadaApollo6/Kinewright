@@ -1039,8 +1039,8 @@ impl KinewrightApp {
 
     /// The media bin's list of shots.
     pub(crate) fn shot_list(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Composite shots").font(theme::semibold(type_size::BODY)));
         ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Composite shots").font(theme::semibold(type_size::BODY)));
             self.add_graphic_button(ui);
             let new = ui
                 .small_button("New shot")

@@ -620,9 +620,8 @@ fn render_title(title: &Title) -> String {
         kinewright_core::TITLE_MAX_WORDS => String::new(),
         count => format!(" words_revealed={count}"),
     };
-    let bold = if title.bold { " bold=true" } else { "" };
     format!(
-        "text={:?} font_size_token={}{bold} color_token={} position={}{alignment} scrim={} fade_in_frames={} fade_out_frames={}{words}{}",
+        "text={:?} font_size_token={} color_token={} position={}{alignment} scrim={} fade_in_frames={} fade_out_frames={}{words}{}",
         title.text,
         title.font_size_token,
         title.color_token,

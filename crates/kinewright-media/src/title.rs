@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use ab_glyph::{Font, FontArc, OutlinedGlyph, PxScale, PxScaleFont, ScaleFont, point};
 use kinewright_core::{
-    FrameTexture, MediaError, Title, TitleAlignment, title_color, title_font, title_layout,
+    FrameTexture, MediaError, Title, TitleAlignment, title_color, title_font, title_font_size,
+    title_layout,
 };
 
 const SCRIM_COLOR: [u8; 4] = [0x05, 0x07, 0x0A, 184];
@@ -44,7 +45,8 @@ impl TitleRasterizer {
             .ok_or_else(|| MediaError::Backend("title cannot fit its safe area".to_owned()))?;
         let px = layout.font_pixels as f32;
         let scale = PxScale::from(px);
-        let font = self.fonts[usize::from(title.bold)];
+        let bold = title_font_size(title.font_size_token).is_some_and(|size| size.bold);
+        let font = self.fonts[usize::from(bold)];
         let scaled = font.as_scaled(scale);
         let line_height = layout.line_height_pixels as f32;
         let line_widths = layout
@@ -247,11 +249,11 @@ mod tests {
 
     #[test]
     fn bold_words_put_down_more_ink() {
-        let ink = |bold: bool| -> u64 {
+        let ink = |font_size_token| -> u64 {
             let title = Title {
                 text: "Weight".to_owned(),
                 background_scrim: false,
-                bold,
+                font_size_token,
                 ..Title::default()
             };
             let frame = TitleRasterizer::new().rasterize(&title, (640, 360));
@@ -263,7 +265,7 @@ mod tests {
                 .map(|p| u64::from(p[3]))
                 .sum()
         };
-        assert!(ink(true) * 10 > ink(false) * 11);
+        assert!(ink(3) * 10 > ink(1) * 11);
     }
 
     #[test]

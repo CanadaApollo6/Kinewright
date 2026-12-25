@@ -1663,15 +1663,6 @@ impl KinewrightApp {
 
         title_alignment(ui, clip.id, title.alignment, &mut pending);
 
-        let mut bold = title.bold;
-        if ui.checkbox(&mut bold, "Bold").changed() {
-            pending.push(title_param_operation(
-                clip.id,
-                "bold",
-                ParamValue::Boolean(bold),
-            ));
-        }
-
         let mut scrim = title.background_scrim;
         if ui.checkbox(&mut scrim, "Background scrim").changed() {
             pending.push(title_param_operation(

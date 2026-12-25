@@ -14775,7 +14775,6 @@ mod tests {
                     words_revealed: kinewright_core::TITLE_MAX_WORDS,
                     alignment: kinewright_core::TitleAlignment::Right,
                     words_revealed_curve: None,
-                    bold: false,
                 }),
                 timeline_start: TimeCode::ZERO,
                 effects: Vec::new(),

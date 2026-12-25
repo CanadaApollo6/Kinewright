@@ -23,11 +23,12 @@ a project that uses left or right alignment.
 
 ## Bold and larger text
 
-The Inspector has a **Bold** switch, and the size list has two larger steps,
-**Headline** and **Statistic**. Agents set `bold` and `font_size_token` (3 or
-4) with `set_title_param`. The [built-in graphics](AGENT-EDITING-REVIEW.md#add-a-ready-made-graphic)
-use both. A title that leaves them alone is saved and drawn as before. Older
-versions cannot read a project that uses either one.
+The size list in the Inspector has four bold steps after the regular ones:
+**Bold**, **Bold display**, **Bold headline** and **Bold statistic**. Agents
+set `font_size_token` from 3 to 6 with `set_title_param`. The
+[built-in graphics](AGENT-EDITING-REVIEW.md#add-a-ready-made-graphic) use them.
+Titles in the regular sizes are saved and drawn as before. Older versions
+cannot read a project that uses a bold size.
 
 ## Contract
 

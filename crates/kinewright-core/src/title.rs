@@ -55,6 +55,7 @@ pub struct TitleFontSizeDescriptor {
     pub token: u8,
     pub name: &'static str,
     pub pixels_at_1080p: u16,
+    pub bold: bool,
 }
 
 /// Stable title color tokens resolved from the Cut Room design system.
@@ -86,26 +87,43 @@ pub const TITLE_FONT_SIZES: &[TitleFontSizeDescriptor] = &[
         token: 0,
         name: "Small",
         pixels_at_1080p: 40,
+        bold: false,
     },
     TitleFontSizeDescriptor {
         token: 1,
         name: "Standard",
         pixels_at_1080p: 64,
+        bold: false,
     },
     TitleFontSizeDescriptor {
         token: 2,
         name: "Display",
         pixels_at_1080p: 96,
+        bold: false,
     },
     TitleFontSizeDescriptor {
         token: 3,
-        name: "Headline",
-        pixels_at_1080p: 144,
+        name: "Bold",
+        pixels_at_1080p: 64,
+        bold: true,
     },
     TitleFontSizeDescriptor {
         token: 4,
-        name: "Statistic",
+        name: "Bold display",
+        pixels_at_1080p: 96,
+        bold: true,
+    },
+    TitleFontSizeDescriptor {
+        token: 5,
+        name: "Bold headline",
+        pixels_at_1080p: 144,
+        bold: true,
+    },
+    TitleFontSizeDescriptor {
+        token: 6,
+        name: "Bold statistic",
         pixels_at_1080p: 280,
+        bold: true,
     },
 ];
 
@@ -136,7 +154,7 @@ pub const TITLE_PARAMETER_DESCRIPTORS: &[TitleParameterDescriptor] = &[
     },
     TitleParameterDescriptor {
         name: "font_size_token",
-        kind: TitleParameterKind::Integer { min: 0, max: 4 },
+        kind: TitleParameterKind::Integer { min: 0, max: 6 },
     },
     TitleParameterDescriptor {
         name: "color_token",
@@ -178,10 +196,6 @@ pub const TITLE_PARAMETER_DESCRIPTORS: &[TitleParameterDescriptor] = &[
             min: 0,
             max: TITLE_MAX_WORDS as i64,
         },
-    },
-    TitleParameterDescriptor {
-        name: "bold",
-        kind: TitleParameterKind::Boolean,
     },
 ];
 
@@ -306,7 +320,6 @@ impl CaptionPreset {
             caption_preset: Some(self),
             words_revealed: TITLE_MAX_WORDS,
             words_revealed_curve: None,
-            bold: false,
         }
     }
 }
@@ -364,15 +377,6 @@ pub struct Title {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(default)]
     pub words_revealed_curve: Option<Box<AutomationCurve>>,
-    /// Draw the text in Inter Bold instead of Inter Regular.
-    #[serde(default, skip_serializing_if = "is_false")]
-    #[schemars(default)]
-    pub bold: bool,
-}
-
-#[allow(clippy::trivially_copy_pass_by_ref)]
-const fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 const fn all_words() -> u16 {
@@ -470,7 +474,6 @@ impl Default for Title {
             caption_preset: None,
             words_revealed: TITLE_MAX_WORDS,
             words_revealed_curve: None,
-            bold: false,
         }
     }
 }
@@ -560,7 +563,7 @@ pub fn title_layout(title: &Title, resolution: (u32, u32)) -> Option<TitleLayout
     } else {
         safe_bounds
     };
-    let font = title_font(title.bold);
+    let font = title_font(descriptor.bold);
 
     for font_pixels in (MINIMUM_FONT_PIXELS..=base_font_pixels).rev() {
         let scale = PxScale::from(font_pixels as f32);
@@ -797,7 +800,6 @@ pub fn title_parameter_value(title: &Title, name: &str) -> Option<ParamValue> {
         "fade_in_frames" => Some(ParamValue::Integer(title.fade_in_frames.0)),
         "fade_out_frames" => Some(ParamValue::Integer(title.fade_out_frames.0)),
         "words_revealed" => Some(ParamValue::Integer(i64::from(title.words_revealed))),
-        "bold" => Some(ParamValue::Boolean(title.bold)),
         _ => None,
     }
 }
@@ -807,26 +809,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bold_is_saved_only_when_it_is_on_and_sets_wider_lines() {
-        let regular = Title {
-            text: "Statistic".to_owned(),
-            ..Title::default()
-        };
-        let saved = serde_json::to_string(&regular).unwrap();
-        assert!(!saved.contains("bold"), "{saved}");
-        assert_eq!(serde_json::from_str::<Title>(&saved).unwrap(), regular);
-
-        let bold = Title {
-            bold: true,
-            ..regular.clone()
-        };
-        let saved = serde_json::to_string(&bold).unwrap();
-        assert_eq!(serde_json::from_str::<Title>(&saved).unwrap(), bold);
-        let width = |title: &Title| {
-            let bounds = title_layout(title, (1_920, 1_080)).unwrap().visual_bounds;
+    fn bold_sizes_set_wider_lines_and_each_token_is_its_place_in_the_list() {
+        for (place, size) in (0..).zip(TITLE_FONT_SIZES) {
+            assert_eq!(size.token, place);
+        }
+        let width = |font_size_token| {
+            let title = Title {
+                text: "Statistic".to_owned(),
+                font_size_token,
+                ..Title::default()
+            };
+            let bounds = title_layout(&title, (1_920, 1_080)).unwrap().visual_bounds;
             bounds.right - bounds.left
         };
-        assert!(width(&bold) > width(&regular));
+        assert!(width(3) > width(1));
+        assert!(width(4) > width(2));
     }
 
     #[test]
