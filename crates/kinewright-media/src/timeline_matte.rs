@@ -1,6 +1,6 @@
 //! MO5: which layers of a frame are shaped by another track, and by what.
 
-use kinewright_core::{Clip, MatteChannel, MediaError, TrackId};
+use kinewright_core::{Clip, MatteChannel, MediaError, TRACK_MATTE_DEPTH_MAX, TrackId};
 
 use crate::timeline::TimelineVisualLayer;
 
@@ -62,25 +62,31 @@ pub(crate) fn shaped_layers(
     let mut layers = Vec::new();
     for (track, clip) in active {
         if !used(*track) {
-            layers.extend(shaped_layer(active, *track, clip, &resolve)?);
+            layers.extend(shaped_layer(active, *track, clip, &resolve, 0)?);
         }
     }
     Ok(layers)
 }
 
 /// One clip's layer, or `None` when an empty matte leaves nothing of it.
-/// Document validation bounds how far mattes follow one another.
+/// `depth` counts the mattes followed to reach it.
 fn shaped_layer(
     active: &[(TrackId, &Clip)],
     track: TrackId,
     clip: &Clip,
     resolve: &impl Fn(TrackId, &Clip) -> Result<TimelineVisualLayer, MediaError>,
+    depth: usize,
 ) -> Result<Option<TimelineVisualLayer>, MediaError> {
     let Some(matte) = clip.track_matte else {
         return resolve(track, clip).map(Some);
     };
+    if depth >= TRACK_MATTE_DEPTH_MAX {
+        return Err(MediaError::Backend(format!(
+            "track {track} follows more than {TRACK_MATTE_DEPTH_MAX} mattes in a row"
+        )));
+    }
     let source = match active.iter().find(|(track, _)| *track == matte.track) {
-        Some((track, clip)) => shaped_layer(active, *track, clip, resolve)?,
+        Some((track, clip)) => shaped_layer(active, *track, clip, resolve, depth + 1)?,
         None => None,
     };
     // An adjustment alone on a track has nothing to adjust, so it shows nothing.

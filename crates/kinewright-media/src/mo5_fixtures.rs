@@ -21,6 +21,7 @@ use crate::{
     perf_fixtures::{Workload, blend_heavy},
     render::{DecodeStrategy, FrameRenderer, FrameSizes, RenderScale, reader_demand},
     test_support::TempDirectory,
+    timeline::visual_layers_at,
 };
 
 /// The colour of a pixel in the middle of the frame, clear of every edge.
@@ -308,6 +309,20 @@ fn mo5_an_empty_matte_hides_the_clip_or_shows_it_whole() {
         let frame = document(vec![plate(), user, ellipse(3, BLUE)]);
         assert_eq!(working(&mut r, &frame, 4), working(&mut r, &shown, 4));
     }
+}
+
+/// Validation refuses a loop. A document that skipped it is an error and not a
+/// stack overflow.
+#[test]
+fn mo5_a_loop_of_mattes_is_an_error() {
+    let mut frame = document(vec![picture(vec![]), ellipse(3, BLUE), ellipse(4, GREY)]);
+    for (track, matte) in [(0, 2), (1, 1), (2, 1)] {
+        let clip = &mut frame.tracks[track].clips[0];
+        *clip = by_alpha(clip.clone(), matte);
+    }
+    assert!(frame.validate().is_err());
+    let error = visual_layers_at(&frame, TimeCode(4)).unwrap_err();
+    assert!(error.to_string().contains("matte"), "{error}");
 }
 
 /// Grouped with what shapes it, a clip looks as it did flat. A shot can be the
@@ -628,7 +643,10 @@ fn mo5_one_matte_plays_nearly_as_smoothly() {
             means[index] += mean / 2.0;
         }
     }
-    println!("MO5_PERF means_ms={means:.2?}");
+    let (_, adapter, _) = GpuContext::headless(software)
+        .expect("an adapter")
+        .observed_adapter();
+    println!("MO5_PERF adapter={adapter} means_ms={means:.2?}");
     // One more pass at the size of the frame.
     assert!(means[1] <= means[0] * 1.5, "one matte: {means:.2?}");
 }

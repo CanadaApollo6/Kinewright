@@ -1610,6 +1610,71 @@ fn s5_c6_fix1_translucent_partial_opacity_and_tiny_unmeasurable_overlays() {
     );
 }
 
+/// MO5: a title that only gives another clip its shape is not on the output as
+/// itself. It is left unchecked for that reason, and a plain title beside it is
+/// still checked.
+#[test]
+fn mo5_a_title_used_as_a_matte_is_left_unchecked_and_says_why() {
+    let dir = TempDirectory::new("mo5-title-matte");
+    let track = |id: u64, clip: Clip| Track {
+        id: TrackId(id),
+        kind: TrackKind::Video,
+        name: None,
+        sync_lock: false,
+        clips: vec![clip],
+    };
+    let color = |r, g, b| SolidColor { r, g, b };
+    let mut shaped = solid_clip(2, 5, color(230, 170, 40));
+    shaped.track_matte = Some(kinewright_core::TrackMatte {
+        track: TrackId(3),
+        channel: kinewright_core::MatteChannel::Alpha,
+        invert: false,
+    });
+    let mut plain = CaptionPreset::Clean.title("On screen");
+    plain.position = TitlePosition::LowerThird;
+    let mut letters = CaptionPreset::Clean.title("LETTERS");
+    letters.position = TitlePosition::Center;
+    let document = document_with(
+        vec![
+            track(1, solid_clip(1, 5, color(24, 40, 64))),
+            track(2, shaped),
+            track(3, title_clip(3, 0, 5, letters)),
+            track(4, title_clip(4, 0, 5, plain)),
+        ],
+        Vec::new(),
+        5,
+    );
+    document.validate().unwrap();
+    let expectations = derive_overlay_expectations_for_test(&document, &BTreeMap::new());
+    let (file, timing) = encode_doc(&document, BTreeMap::new(), &dir.path("matte.mp4"));
+    let report = verify_review_overlays(
+        file,
+        &timing,
+        &expectations,
+        &admit_inputs(&document, BTreeMap::new()),
+        fallback_gpu().context(),
+        &OverlayVerificationConfig::default(),
+        &ExportCancellation::default(),
+    )
+    .unwrap();
+    assert_eq!(report.row_result, ReviewRowResult::Unknown, "{report:?}");
+    let status = |id| {
+        let of = report.overlays.iter().find(|one| one.element == ClipId(id));
+        of.map(|one| one.status)
+    };
+    assert_eq!(status(3), Some(OverlayElementStatus::Unknown), "{report:?}");
+    assert_eq!(status(4), Some(OverlayElementStatus::Passed), "{report:?}");
+    let [finding] = &report.findings[..] else {
+        panic!("one finding: {report:?}");
+    };
+    assert_eq!(finding.element, Some(ClipId(3)));
+    assert!(
+        matches!(&finding.detail, OverlayFindingKind::UnresolvedExpectation { reason }
+            if reason.contains("track matte")),
+        "{finding:?}"
+    );
+}
+
 /// L14 timing, Opus m1 & GLM 4 witness: a caption shown early (`start - 1`) or lingering
 /// (`end`) fails outside-cue timing verification.
 #[test]

@@ -32,6 +32,7 @@ use crate::{
     owned_io::PlaybackInputs,
     render::{DecodeStrategy, FrameRenderer, RenderScale},
     review_output::ReviewOutputTiming,
+    review_stills::{TRACK_MATTE_REASON, is_shaped_or_shapes},
     timeline::{title_alpha, transition_render_params},
 };
 
@@ -1203,6 +1204,24 @@ pub fn verify_review_overlays(
             || state.measurable_frames + state.unmeasurable_frames < schedule.expected_frames
         {
             any_unknown_element = true;
+            OverlayElementStatus::Unknown
+        } else if !sufficient_measurability
+            && find_clip(frozen_document, schedule.element)
+                .is_some_and(|clip| is_shaped_or_shapes(frozen_document, clip))
+        {
+            any_unknown_element = true;
+            report.push_finding(
+                finding_cap,
+                OverlayFinding {
+                    element: Some(schedule.element),
+                    overlay_kind: Some(schedule.kind),
+                    frame_index: None,
+                    pts: None,
+                    detail: OverlayFindingKind::UnresolvedExpectation {
+                        reason: TRACK_MATTE_REASON.into(),
+                    },
+                },
+            );
             OverlayElementStatus::Unknown
         } else if !sufficient_measurability {
             any_unknown_element = true;

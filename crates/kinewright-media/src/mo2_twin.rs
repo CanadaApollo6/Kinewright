@@ -425,7 +425,7 @@ pub(crate) fn subtexel_envelope<F: CompositorInput>(
 /// MO5: how much of a layer each pixel of its track matte leaves, from the
 /// matte's picture drawn over nothing.
 fn matte_kept<F: CompositorInput>(
-    matte: MatteSource<'_, F>,
+    matte: &MatteSource<'_, F>,
     resolution: (u32, u32),
     library: Option<&LutLibrary>,
     subtexel: Subtexel,
@@ -470,7 +470,7 @@ fn render_sampled<F: CompositorInput>(
     for (index, layer) in layers.iter().enumerate() {
         let cube = legacy_cube(layer.effects)?;
         let kept = (layer.frame.matte())
-            .map(|matte| matte_kept(matte, resolution, library, subtexel))
+            .map(|matte| matte_kept(&matte, resolution, library, subtexel))
             .transpose()?;
         let d0 = Texture {
             width,

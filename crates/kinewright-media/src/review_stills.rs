@@ -867,6 +867,10 @@ pub(crate) fn is_shaped_or_shapes(document: &Document, clip: &Clip) -> bool {
             .any(|track| document.timeline().matte_users(track.id).next().is_some())
 }
 
+/// Why the picture of such a clip is not checked on its own.
+pub(crate) const TRACK_MATTE_REASON: &str =
+    "a track matte changes what this overlay looks like on the output";
+
 /// Why the output cannot show an overlay the way its clip alone looks.
 fn not_shown_as_it_is(document: &Document, clip: &Clip) -> Option<String> {
     if clip.blend_mode != BlendMode::Normal {
@@ -875,8 +879,7 @@ fn not_shown_as_it_is(document: &Document, clip: &Clip) -> Option<String> {
             clip.blend_mode
         ));
     }
-    is_shaped_or_shapes(document, clip)
-        .then(|| "a track matte changes what this overlay looks like on the output".into())
+    is_shaped_or_shapes(document, clip).then(|| TRACK_MATTE_REASON.into())
 }
 
 /// Why a planned overlay is not on the main timeline.
