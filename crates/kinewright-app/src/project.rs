@@ -1674,6 +1674,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         });
         document.duration = TimeCode(48);
         document.validate().expect("the fixture document is valid");
@@ -2227,6 +2228,7 @@ mod tests {
                 speed_percent: 100,
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
+                track_matte: None,
             });
             timeline_start += 30;
         }
