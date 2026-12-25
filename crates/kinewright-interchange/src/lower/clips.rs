@@ -53,6 +53,7 @@ pub(super) fn blank(id: ClipId, content: ClipContent, start: i64, span: Range<Ti
         enabled: true,
         enabled_curve: None,
         blend_mode: BlendMode::default(),
+        track_matte: None,
     }
 }
 

@@ -119,6 +119,9 @@ var<private> matte_debug_coverage: f32 = 0.0;
 @group(0) @binding(5) var accumulator: texture_2d<f32>;
 @group(0) @binding(6) var accumulator_sampler: sampler;
 @group(0) @binding(7) var<storage, read_write> validity: atomic<u32>;
+// MO5: the picture of the track that shapes this layer, premultiplied and the
+// size of the target (a cached 1x1 dummy without one).
+@group(0) @binding(8) var matte_texture: texture_2d<f32>;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -861,6 +864,26 @@ fn blend_transparent(
     return vec4<f32>(stored, f16_rte(vec3<f32>(coverage)).x);
 }
 
+// MO5: how much of a layer its track matte leaves at a pixel. Brightness is
+// the display-coded luma of the matte's colour, and counts only as far as the
+// matte is there.
+fn track_matte(position: vec2<f32>, by_luma: bool, invert: bool) -> f32 {
+    // An empty matte is one clear texel, so stay inside the picture that is bound.
+    let last = vec2<i32>(textureDimensions(matte_texture)) - vec2<i32>(1);
+    let texel = textureLoad(matte_texture, clamp(vec2<i32>(position), vec2<i32>(0), last), 0);
+    var kept = clamp(texel.a, 0.0, 1.0);
+    if by_luma && texel.a > 0.0 {
+        let color = texel.rgb / texel.a;
+        let coded = clamp(
+            vec3<f32>(encode_bt709(color.r), encode_bt709(color.g), encode_bt709(color.b)),
+            vec3<f32>(0.0),
+            vec3<f32>(1.0),
+        );
+        kept *= dot(coded, vec3<f32>(0.2126, 0.7152, 0.0722));
+    }
+    return select(kept, 1.0 - kept, invert);
+}
+
 @fragment
 fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let word = u32(round(params.blend_mode));
@@ -1077,6 +1100,9 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
             keep = coord < params.coverage_edge;
         }
         alpha *= select(0.0, 1.0, keep);
+    }
+    if (word & 64u) != 0u {
+        alpha *= track_matte(input.position.xy, (word & 128u) != 0u, (word & 256u) != 0u);
     }
     if mode == 0u {
         // MO2 R10 (ME11): every layer flags on write. Over a stored (finite,

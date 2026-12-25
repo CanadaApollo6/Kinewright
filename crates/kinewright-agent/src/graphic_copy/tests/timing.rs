@@ -465,13 +465,13 @@ fn switches_split_a_hold_and_a_title_has_to_be_on() {
         Some(on)
     };
     layer(&mut document, BAR).effects[0].enabled_curve = on(&[(0, 1), (55, 0)]);
-    layer(&mut document, BAR).enabled_curve = on(&[(0, 1), (57, 0)]);
+    layer(&mut document, BAR).enabled_curve = on(&[(0, 1), (57, 0)]).map(Box::new);
     assert_eq!(found(&document), Ok((10, 55, 16)));
-    layer(&mut document, NAME).enabled_curve = on(&[(0, 0), (40, 1)]);
+    layer(&mut document, NAME).enabled_curve = on(&[(0, 0), (40, 1)]).map(Box::new);
     assert_eq!(found(&document), Ok((40, 55, 46)));
     checked(&document, 50);
     // Switched off before the layer starts to show, so it is never on.
-    layer(&mut document, NAME).enabled_curve = Some(curve(&[(-20, 1), (4, 0)]));
+    layer(&mut document, NAME).enabled_curve = Some(Box::new(curve(&[(-20, 1), (4, 0)])));
     assert_eq!(found(&document), Ok((10, 55, 16)));
 }
 

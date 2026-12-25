@@ -49,6 +49,7 @@ mod replay_budget;
 mod scopes;
 mod time;
 mod title;
+mod track_matte;
 mod transcript_edit;
 mod transition;
 pub mod undo;
@@ -319,6 +320,7 @@ pub use title::{
     title_font, title_font_bytes, title_font_size, title_layout, title_parameter_descriptor,
     title_parameter_value,
 };
+pub use track_matte::{MatteChannel, TRACK_MATTE_DEPTH_MAX, TrackMatte};
 pub use transcript_edit::{
     TranscriptCutRange, is_filler_word, normalize_transcript_word, silence_cut_margin_frames,
     transcript_cut_ranges, transcript_cut_ranges_for_indices,

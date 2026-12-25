@@ -613,6 +613,7 @@ fn renderable_document(duration: i64) -> Document {
                 speed_percent: 100,
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
+                track_matte: None,
             }],
         }],
         duration: TimeCode(duration),
