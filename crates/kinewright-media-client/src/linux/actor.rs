@@ -26,7 +26,11 @@ pub(super) enum Command {
     Panic,
 }
 struct Job {
-    pending: Pending,
+    /// Leaves, with the source it holds, when the caller is answered. That can
+    /// be before native cleanup ends: the I/O worker has its own descriptor.
+    pending: Option<Pending>,
+    /// Keeps this source to one probe until cleanup ends.
+    identity: [u8; 32],
     /// Starts at launch: queue wait never spends another source's decode time.
     deadline: Instant,
     running: worker::Running,
@@ -35,7 +39,6 @@ struct Job {
     /// When a caused job's caller gets its typed failure even though native
     /// cleanup has not finished. The job, and so its reservation, stays active.
     answer_at: Option<Instant>,
-    answered: bool,
     payload: Option<kinewright_job_sys::ProcessHandle>,
     shim_rss: ResidentSample,
     payload_rss: ResidentSample,
@@ -46,12 +49,12 @@ impl Job {
     fn launched(pending: Pending, running: worker::Running, now: Instant) -> Self {
         Self {
             deadline: pending.decode_deadline(now),
-            pending,
+            identity: pending.request.source.identity(),
+            pending: Some(pending),
             running,
             cause: None,
             kill_at: None,
             answer_at: None,
-            answered: false,
             payload: None,
             shim_rss: ResidentSample::default(),
             payload_rss: ResidentSample::default(),
@@ -60,11 +63,13 @@ impl Job {
         }
     }
     fn check_deadline_and_authority(&mut self, now: Instant) {
-        if self.cause.is_none() && !self.answered {
-            if let Err(error) = self.pending.request.source.check() {
+        if self.cause.is_none()
+            && let Some(pending) = &self.pending
+        {
+            if let Err(error) = pending.request.source.check() {
                 self.cause = Some(Failure::Authority(error));
                 let _ = self.running.pin.kill();
-            } else if self.pending.request.cancel.load(Ordering::Acquire) {
+            } else if pending.request.cancel.load(Ordering::Acquire) {
                 self.cause = Some(Failure::Sandbox(Error::Cancelled));
                 self.kill_at = Some(now + CANCEL_GRACE);
                 self.running.shared.cancel.store(true, Ordering::Release);
@@ -244,9 +249,8 @@ impl Actor {
     }
     fn poll_resources(&mut self, now: Instant) {
         for job in &mut self.active {
-            if !job.pending.degraded
+            if (job.pending.as_ref()).is_none_or(|pending| !pending.degraded)
                 || job.cause.is_some()
-                || job.answered
                 || job.running.thread.is_finished()
                 || now < job.next_rss
             {
@@ -289,13 +293,12 @@ impl Actor {
                 // REAP_BUDGET; the caller never waits on native cleanup past it.
                 job.answer_at = Some(job.kill_at.unwrap_or(now) + REAP_BUDGET);
             }
-            if !job.answered
-                && !job.running.thread.is_finished()
+            if !job.running.thread.is_finished()
                 && job.answer_at.is_some_and(|deadline| now >= deadline)
+                && let Some(pending) = job.pending.take()
             {
-                // The cause moves to the caller; `answered` keeps the job from
-                // being caused, charged or answered again when cleanup ends.
-                job.answered = true;
+                // The cause moves to the caller; without a pending request the
+                // job is not caused, charged or answered again when cleanup ends.
                 let Some(cause) = job.take_cause() else {
                     continue;
                 };
@@ -303,22 +306,19 @@ impl Actor {
                     "MS2_CLEANUP_PENDING shim={} cause={cause:?} reservation=retained",
                     job.running.pin.pid()
                 );
-                let result = match job.pending.request.source.check() {
+                let result = match pending.request.source.check() {
                     Err(error) => Err(Failure::Authority(error)),
                     Ok(()) => Err(cause),
                 };
-                let identity = job.pending.request.source.identity();
                 let paused = self
                     .queue
                     .circuit
-                    .record(identity, Health::of(&result), now)
+                    .record(job.identity, Health::of(&result), now)
                     .paused;
-                // Cleanup still needs the source, so only the answer leaves here.
-                let result = Self::report(&job.pending, result, None);
-                let _ = job.pending.reply.send(result);
                 if paused {
                     self.queue.clear_for_pause(&self.status, now);
                 }
+                Self::answer(pending, result, None);
                 continue;
             }
             if job.running.thread.is_finished() {
@@ -331,15 +331,14 @@ impl Actor {
                     self.unproven += 1;
                     self.cleanup_failure.get_or_insert(Error::Crashed);
                 }
-                let mut request = job.pending;
-                let identity = request.request.source.identity();
+                let identity = job.identity;
                 if job.memory_violation {
                     self.queue.circuit.quarantine(identity, now);
                 }
-                if job.answered {
+                let Some(mut request) = job.pending else {
                     // The caller already has its failure and the breaker its token.
                     continue;
-                }
+                };
                 let timing = done.as_ref().ok().map(|done| done.timing);
                 let mut result = match done {
                     Ok(done) if uncaused && done.fallback && !unproven && !request.degraded => {
@@ -380,11 +379,7 @@ impl Actor {
             }
         }
     }
-    fn answer(request: Pending, result: Outcome, completed: Option<ProbeTiming>) {
-        let result = Self::report(&request, result, completed);
-        request.finish(result);
-    }
-    fn report(request: &Pending, mut result: Outcome, completed: Option<ProbeTiming>) -> Outcome {
+    fn answer(request: Pending, mut result: Outcome, completed: Option<ProbeTiming>) {
         match &mut result {
             Err(Failure::ProbeTimedOut(timing)) => {
                 timing.add(request.earlier_timing);
@@ -398,7 +393,7 @@ impl Actor {
             }
             Err(_) => {}
         }
-        result
+        request.finish(result);
     }
     fn restart(&mut self) {
         if let Some(finished) = self.expired_handshake()
@@ -464,9 +459,9 @@ impl Actor {
             let Some(mut item) = self.queue.next(
                 |item| {
                     expired_handshake.is_none_or(|finished| item.queued < finished)
-                        && !active.iter().any(|job| {
-                            job.pending.request.source.identity() == item.request.source.identity()
-                        })
+                        && !active
+                            .iter()
+                            .any(|job| job.identity == item.request.source.identity())
                 },
                 &self.status,
             ) else {
@@ -697,6 +692,7 @@ fn supervisor_failure(error: Unavailable) -> Failure {
 #[cfg(test)]
 mod ms_t10_tests {
     use super::*;
+    use std::sync::mpsc::TryRecvError;
 
     struct Input(std::fs::File);
     impl super::super::Source for Input {
@@ -714,16 +710,25 @@ mod ms_t10_tests {
     fn settle_cleanup(armed_timeout: bool, unproven: bool, failure: Option<Error>) -> Outcome {
         let (reply, result) = std::sync::mpsc::sync_channel(1);
         let source = Input(std::fs::File::open("/dev/null").unwrap());
-        settle_source(Box::new(source), reply, armed_timeout, unproven, failure);
+        settle_source(
+            Box::new(source),
+            reply,
+            armed_timeout,
+            unproven,
+            failure,
+            |_| {},
+        );
         result.try_recv().unwrap()
     }
 
+    /// `during_cleanup` sees the job on the actor before its cleanup may end.
     fn settle_source(
         source: Box<dyn super::super::Source>,
         reply: SyncSender<Outcome>,
         armed_timeout: bool,
         unproven: bool,
         failure: Option<Error>,
+        during_cleanup: impl FnOnce(&mut Actor),
     ) {
         let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
         let mut actor = Actor::new(
@@ -755,7 +760,10 @@ mod ms_t10_tests {
             job.deadline = queued;
             job.check_deadline_and_authority(queued);
         }
+        actor.active.push(job);
+        during_cleanup(&mut actor);
         finish_cleanup.send(()).unwrap();
+        let mut job = actor.active.pop().unwrap();
         while !job.running.thread.is_finished() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -775,13 +783,13 @@ mod ms_t10_tests {
         assert_eq!(actor.cleanup_failure, unproven.then_some(Error::Crashed));
     }
 
-    /// Reports, as it is dropped, whether the caller had its answer by then.
-    struct AnsweredFirst {
+    /// Reports, as it is dropped, what its caller had received by then.
+    struct ReleasedWhile {
         input: Input,
-        result: Receiver<Outcome>,
-        answered: SyncSender<bool>,
+        result: Arc<std::sync::Mutex<Receiver<Outcome>>>,
+        released: SyncSender<Result<(), TryRecvError>>,
     }
-    impl super::super::Source for AnsweredFirst {
+    impl super::super::Source for ReleasedWhile {
         fn file(&self) -> &std::fs::File {
             self.input.file()
         }
@@ -792,9 +800,10 @@ mod ms_t10_tests {
             self.input.check()
         }
     }
-    impl Drop for AnsweredFirst {
+    impl Drop for ReleasedWhile {
         fn drop(&mut self) {
-            let _ = self.answered.send(self.result.try_recv().is_ok());
+            let received = self.result.lock().unwrap().try_recv().map(drop);
+            let _ = self.released.send(received);
         }
     }
 
@@ -802,16 +811,44 @@ mod ms_t10_tests {
     /// source still held here would keep that store, and its folder, alive.
     #[test]
     fn the_source_is_released_before_its_caller_is_answered() {
-        for (armed_timeout, failure) in [(false, None), (true, None)] {
+        // Cleanup ends in time, with and without a timeout, or outlasts its
+        // budget, so that the caller is answered while it still runs.
+        for (armed_timeout, slow_cleanup) in [(false, false), (true, false), (true, true)] {
+            let case = format!("timed out: {armed_timeout}, slow cleanup: {slow_cleanup}");
             let (reply, result) = std::sync::mpsc::sync_channel(1);
-            let (answered, released) = std::sync::mpsc::sync_channel(1);
-            let source = AnsweredFirst {
+            let (released, order) = std::sync::mpsc::sync_channel(1);
+            let result = Arc::new(std::sync::Mutex::new(result));
+            let source = ReleasedWhile {
                 input: Input(std::fs::File::open("/dev/null").unwrap()),
-                result,
-                answered,
+                result: Arc::clone(&result),
+                released,
             };
-            settle_source(Box::new(source), reply, armed_timeout, false, failure);
-            assert_eq!(released.try_recv(), Ok(false), "timed out: {armed_timeout}");
+            let check = || {
+                assert_eq!(order.try_recv(), Ok(Err(TryRecvError::Empty)), "{case}");
+                assert!(result.lock().unwrap().try_recv().is_ok(), "{case}");
+            };
+            settle_source(
+                Box::new(source),
+                reply,
+                armed_timeout,
+                false,
+                None,
+                |actor| {
+                    if slow_cleanup {
+                        actor.settle(Instant::now());
+                        assert!(
+                            order.try_recv().is_err(),
+                            "{case}: the budget has not passed"
+                        );
+                        actor.settle(Instant::now() + CANCEL_GRACE + REAP_BUDGET);
+                        check();
+                        assert_eq!(actor.active.len(), 1, "{case}: its slot stays taken");
+                    }
+                },
+            );
+            if !slow_cleanup {
+                check();
+            }
         }
     }
 
@@ -992,13 +1029,14 @@ mod tests {
             job.deadline >= post_delay + super::super::INITIAL_DEADLINE,
             "decode deadline must start after spawn completes"
         );
+        let pending = job.pending.as_ref().unwrap();
         assert_eq!(
-            job.pending.earlier_timing.launch,
+            pending.earlier_timing.launch,
             Duration::ZERO,
             "actor must not double-count launch duration into earlier_timing"
         );
         let mut combined = job.running.shared.timing();
-        combined.add(job.pending.earlier_timing);
+        combined.add(pending.earlier_timing);
         let wall = Instant::now().saturating_duration_since(before_launch);
         assert!(
             combined.launch >= delay,
