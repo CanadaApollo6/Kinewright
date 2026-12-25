@@ -11,14 +11,19 @@
 //!
 //! - the start or end of the recording;
 //! - a sure end of a sentence in the transcript, see `Stop::Sentence`;
-//! - the script's neighbouring line, whole, with clear numbers and at least
-//!   [`NEIGHBOUR_WORDS`] words: the next line after the take, or the line before
-//!   it in front of the take.
+//! - a take of the script's neighbouring line: the next line after the take, or
+//!   the line before it in front of the take. That take must have clear numbers
+//!   and be closed on its own far side, so a cut at the end of a run of lines
+//!   opens the whole run. A line of fewer than [`NEIGHBOUR_WORDS`] words could
+//!   stand there by chance, so its far side must be closed by a line too.
 //!
 //! Every other edge is open and the take is cut from a longer sentence, whatever
 //! the words are. A pause closes nothing. Neither does a repeated start of the
 //! line: "half of, half of the crowd left" reads like a false start, and "half
 //! of half of the crowd left" is a quarter.
+//!
+//! An edge that waits for a line the search did not finish makes its own line
+//! incomplete too.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -31,8 +36,7 @@ use super::{
 };
 
 const NONE: u32 = u32::MAX;
-/// A neighbouring line with fewer words could stand there by chance, as "half"
-/// does before "the crowd left".
+/// "Half" before "the crowd left" may be a line of the script or not.
 const NEIGHBOUR_WORDS: usize = 3;
 /// The most words of the rest of a sentence that are given on one side.
 const LEFT_OUT_WORDS: usize = 12;
@@ -92,7 +96,8 @@ pub struct LeftOut {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LineTakes {
     pub takes: Vec<Take>,
-    /// False when a limit stopped the search. The line is then not missing.
+    /// False when a limit stopped the search of this line, or of a line that may
+    /// show that one of these takes is not cut. The line is then not missing.
     pub complete: bool,
 }
 
@@ -163,6 +168,11 @@ impl Stream {
             pairs: Vec::new(),
             triples: Vec::new(),
         }
+    }
+
+    /// A line that waits for an answer has no tokens and is never searched.
+    const fn is_read(&self) -> bool {
+        !self.tokens.is_empty()
     }
 
     /// A joined spelling only matters when some other token is spelled so.
@@ -242,6 +252,16 @@ impl Stream {
     }
 }
 
+/// A recording and a place in it, past any "um" or "uh". Two takes meet there
+/// when nothing but those stands between them.
+type Place = (usize, usize);
+
+#[derive(Debug, Clone, Copy)]
+enum Side {
+    Before,
+    After,
+}
+
 /// Script lines and recordings, ready to compare.
 #[derive(Debug)]
 pub(super) struct Index {
@@ -285,8 +305,8 @@ impl Index {
         }
     }
 
-    /// Search `wanted`, and then the line on each side of them, which can close
-    /// an edge.
+    /// Search `wanted`, and then outwards from them only while the lines there
+    /// can still close an edge. Only the wanted lines are returned.
     pub(super) fn search(
         &self,
         wanted: Range<usize>,
@@ -297,49 +317,127 @@ impl Index {
             takes: limits.takes,
         };
         let mut found = vec![LineTakes::default(); self.lines.len()];
-        let beside = [wanted.start.checked_sub(1), Some(wanted.end)];
-        let beside = beside.into_iter().flatten().filter(|&l| l < found.len());
-        for line in wanted.chain(beside.collect::<Vec<_>>()) {
+        for line in wanted.clone() {
             found[line] = self.search_line(&self.lines[line], &mut budget);
         }
-        self.close_edges(&mut found);
-        (found, limits.comparisons - budget.comparisons)
-    }
-
-    /// Takes start as cut on both sides. Clear the sides where nothing of the
-    /// sentence is left out.
-    fn close_edges(&self, found: &mut [LineTakes]) {
-        // The first and last words of the takes that can close an edge.
-        let (mut starts, mut ends) = (HashSet::new(), HashSet::new());
-        for (line, found) in found.iter().enumerate() {
-            let words = self.lines[line].tokens.iter();
-            let words = words.filter(|token| token.starts_word && !token.is_filler());
-            if words.count() < NEIGHBOUR_WORDS {
-                continue;
-            }
-            for take in found.takes.iter().filter(|take| !take.uncertain_number) {
-                starts.insert((line, take.recording, take.words.start));
-                ends.insert((line, take.recording, take.words.end));
+        if !wanted.is_empty() {
+            let first = self.search_on(wanted.start, Side::Before, &mut found, &mut budget);
+            let last = self.search_on(wanted.end - 1, Side::After, &mut found, &mut budget);
+            let mut unsure = self.close(first..wanted.end, Side::Before, &mut found);
+            unsure.extend(self.close((wanted.start..=last).rev(), Side::After, &mut found));
+            for line in unsure {
+                found[line].complete = false;
             }
         }
         for (line, found) in found.iter_mut().enumerate() {
-            for take in &mut found.takes {
-                let heard = &self.recordings[take.recording];
-                let tokens = heard.span(&take.words);
-                let (before, after) = (heard.before[tokens.start], heard.after[tokens.end]);
-                let last_line = |at: usize| {
-                    let end = heard.tokens[at - 1].words.end;
-                    line > 0 && ends.contains(&(line - 1, take.recording, end))
-                };
-                let next_line = |at: usize| {
-                    let start = heard.tokens[at].words.start;
-                    starts.contains(&(line + 1, take.recording, start))
-                };
-                take.cut_before =
-                    !(before.closed || last_line(tokens.start) || last_line(before.past));
-                take.cut_after = !(after.closed || next_line(tokens.end) || next_line(after.past));
+            if !wanted.contains(&line) {
+                *found = LineTakes::default();
             }
         }
+        (found, limits.comparisons - budget.comparisons)
+    }
+
+    /// The two ends of a take, seen from one side of it: its edge there, and the
+    /// place where it meets a line on its other side.
+    fn ends(&self, take: &Take, side: Side) -> (Outside, Place) {
+        let heard = &self.recordings[take.recording];
+        let tokens = heard.span(&take.words);
+        let (edge, meets) = match side {
+            Side::Before => (heard.before[tokens.start], heard.before[tokens.end]),
+            Side::After => (heard.after[tokens.end], heard.after[tokens.start]),
+        };
+        (edge, (take.recording, meets.past))
+    }
+
+    /// Whether a take of this line proves that the script goes on there.
+    fn is_long(&self, line: usize) -> bool {
+        let words = self.lines[line].tokens.iter();
+        let words = words.filter(|token| token.starts_word && !token.is_filler());
+        words.count() >= NEIGHBOUR_WORDS
+    }
+
+    /// Search on from `line` while a take there waits for the next line. Returns
+    /// the last line searched.
+    fn search_on(
+        &self,
+        mut line: usize,
+        side: Side,
+        found: &mut [LineTakes],
+        budget: &mut Budget,
+    ) -> usize {
+        // The places where lines further out can close something. A short line
+        // passes on only what a line closes, so it waits at a sentence end too.
+        let mut waiting: Option<HashSet<Place>> = None;
+        loop {
+            let long = self.is_long(line);
+            let takes = found[line].takes.iter().filter_map(|take| {
+                let (edge, meets) = self.ends(take, side);
+                // Every take of the first line counts.
+                let asked = (waiting.as_ref())
+                    .is_none_or(|waiting| !take.uncertain_number && waiting.contains(&meets));
+                (asked && !(long && edge.closed)).then_some((take.recording, edge.past))
+            });
+            let outer: HashSet<Place> = takes.collect();
+            let next = match side {
+                Side::Before => line.checked_sub(1),
+                Side::After => Some(line + 1),
+            };
+            let next = next.filter(|&next| self.lines.get(next).is_some_and(Stream::is_read));
+            let Some(next) = next.filter(|_| !outer.is_empty()) else {
+                return line;
+            };
+            waiting = Some(outer);
+            line = next;
+            found[line] = self.search_line(&self.lines[line], budget);
+        }
+    }
+
+    /// Takes start as cut on both sides. Clear this side where nothing of the
+    /// sentence is left out, from the outermost line inwards. Returns the lines
+    /// with an edge that a line the search did not finish could close.
+    fn close(
+        &self,
+        lines: impl Iterator<Item = usize>,
+        side: Side,
+        found: &mut [LineTakes],
+    ) -> Vec<usize> {
+        let mut unsure = Vec::new();
+        // Where the takes of the last line that close an edge, or may do so, end.
+        let (mut closing, mut maybe) = (HashSet::new(), HashSet::new());
+        let mut unfinished = false;
+        for line in lines {
+            let long = self.is_long(line);
+            let (mut closing_next, mut maybe_next) = (HashSet::new(), HashSet::new());
+            let LineTakes { takes, complete } = &mut found[line];
+            let mut waits = false;
+            for take in takes {
+                let (edge, meets) = self.ends(take, side);
+                let place = (take.recording, edge.past);
+                let by_line = closing.contains(&place);
+                // A line the search did not finish may still close it.
+                let open = !by_line && (unfinished || maybe.contains(&place));
+                let closed = edge.closed || by_line;
+                match side {
+                    Side::Before => take.cut_before = !closed,
+                    Side::After => take.cut_after = !closed,
+                }
+                waits |= open && !closed;
+                if take.uncertain_number {
+                    continue;
+                }
+                if by_line || (long && closed) {
+                    closing_next.insert(meets);
+                } else if open {
+                    maybe_next.insert(meets);
+                }
+            }
+            if waits {
+                unsure.push(line);
+            }
+            unfinished = !*complete && self.lines[line].is_read();
+            (closing, maybe) = (closing_next, maybe_next);
+        }
+        unsure
     }
 
     fn search_line(&self, line: &Stream, budget: &mut Budget) -> LineTakes {

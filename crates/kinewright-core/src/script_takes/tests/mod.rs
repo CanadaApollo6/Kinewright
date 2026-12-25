@@ -5,6 +5,7 @@ mod numbers;
 mod random;
 mod reading;
 mod sentences;
+mod sessions;
 
 use std::ops::Range;
 

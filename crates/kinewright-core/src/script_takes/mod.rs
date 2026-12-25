@@ -93,8 +93,10 @@ impl<'a> TakeSearch<'a> {
         Self::of_lines(script, 0..script.lines.len(), recordings, limits)
     }
 
-    /// Search only these lines. The line on each side of them is searched last,
-    /// because a take next to it is not cut. All others stay incomplete.
+    /// Search only these lines. Each has the same takes as in a search of all
+    /// lines, or it is incomplete. The lines around them are searched last, and
+    /// only while they can show that a take is not cut. They stay empty and
+    /// incomplete in the result.
     ///
     /// # Errors
     ///
@@ -115,10 +117,8 @@ impl<'a> TakeSearch<'a> {
         let lines = script
             .lines
             .iter()
-            .enumerate()
-            .map(|(at, line)| {
-                let near = at + 1 >= wanted.start && at <= wanted.end;
-                if near && line.unclear.is_empty() {
+            .map(|line| {
+                if line.unclear.is_empty() {
                     line.tokens()
                 } else {
                     Vec::new()

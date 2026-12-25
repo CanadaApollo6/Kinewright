@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 
-use super::words::{is_abbreviation, tokens};
+use super::words::tokens;
 
 /// The largest accepted script, in bytes.
 pub const SCRIPT_MAX_BYTES: usize = 1024 * 1024;
@@ -899,8 +899,6 @@ fn sentences(text: &[(usize, char)]) -> Vec<Range<usize>> {
             .take_while(|character| character.is_alphanumeric() || *character == '.')
             .collect();
         let word: String = word.chars().rev().collect();
-        let initial =
-            word.chars().count() == 1 && word != "I" && word.chars().all(char::is_uppercase);
         let ellipsis =
             dots && at > marks + 1 && text.get(marks + 1).is_some_and(|(_, c)| *c == '.');
         // "18. Players" opens with its number.
@@ -911,7 +909,7 @@ fn sentences(text: &[(usize, char)]) -> Vec<Range<usize>> {
         if next.is_lowercase()
             || ellipsis
             || number_first
-            || (dots && (initial || is_abbreviation(&word, next.is_ascii_digit())))
+            || (dots && is_abbreviation(&word, *next))
         {
             continue;
         }
@@ -928,4 +926,19 @@ fn sentences(text: &[(usize, char)]) -> Vec<Range<usize>> {
             Some(range.start + first..range.start + last + 1)
         })
         .collect()
+}
+
+/// Whether a full stop belongs to the word before it. Only the writer's own
+/// script is split with this, so the list is short. `words` is more careful.
+fn is_abbreviation(word: &str, next: char) -> bool {
+    const TITLES: [&str; 20] = [
+        "mr", "mrs", "ms", "dr", "prof", "st", "vs", "etc", "jr", "sr", "gen", "gov", "sen", "rep",
+        "lt", "sgt", "capt", "fig", "approx", "inc",
+    ];
+    let lower = word.to_lowercase();
+    let initial = word.chars().count() == 1 && word != "I" && word.chars().all(char::is_uppercase);
+    TITLES.contains(&lower.as_str())
+        || initial
+        || word.contains('.') && word.chars().any(char::is_alphabetic)
+        || (lower == "no" && next.is_ascii_digit())
 }

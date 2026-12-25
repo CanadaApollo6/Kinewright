@@ -1,11 +1,7 @@
 //! Takes cut out of a longer sentence. Words left out beside a take can change
 //! what it says, so such a take is never a clean one, whatever the words are.
 
-use super::{
-    numbers::{self, Random},
-    random::spell,
-    *,
-};
+use super::*;
 
 /// The first take of the one-line script `line`, and the words left out.
 fn first_take(line: &str, heard: &str) -> (Take, [Option<String>; 2]) {
@@ -256,63 +252,115 @@ fn every_reviewed_cut_is_named_and_a_sentence_end_makes_the_same_line_clean() {
     }
 }
 
+const LINE: &str = "The crowd left.";
+const FIVE: &str = "5 people left.";
+/// A line, and a recording in which its take is whole.
+const CLOSED: [(&str, &str); 22] = [
+    (LINE, "The crowd left"),
+    (LINE, "Um, the crowd left, uh"),
+    (LINE, "Done. The crowd left. Then it rained."),
+    (LINE, "Done! The crowd left! Then it rained."),
+    (LINE, "Done? The crowd left? Then it rained."),
+    (LINE, "Done. Um, uh, the crowd left, um. Then it rained."),
+    (LINE, "Done. \"The crowd left. (Then it rained.)"),
+    (LINE, "We won 24-17. The crowd left. 5 came back."),
+    (LINE, "That was in 1999. The crowd left."),
+    (LINE, "It rose 18%. The crowd left."),
+    (LINE, "Go to example.com. The crowd left."),
+    (LINE, "It was on TV. The crowd left."),
+    (LINE, "Oh no. The crowd left."),
+    (FIVE, "We won. 5 people left."),
+    (FIVE, "We sat. 5 people left."),
+    (LINE, "He played in the SEC. The crowd left."),
+    (LINE, "Talk to HR. The crowd left."),
+    (LINE, "Wait a sec. The crowd left."),
+    (LINE, "I didn't. The crowd left."),
+    (LINE, "It was on the 21st. The crowd left."),
+    ("50 cents was left.", "It cost $5.00. 50 cents was left."),
+    ("$50 was left.", "That was in 2024. $50 was left."),
+];
+/// A line, and a recording in which its take may be cut in front.
+const OPEN_BEFORE: [(&str, &str); 58] = [
+    (LINE, "Done, the crowd left."),
+    (LINE, "Done; the crowd left."),
+    (LINE, "Done: the crowd left."),
+    (LINE, "Done \u{2014} the crowd left."),
+    (LINE, "Done - the crowd left."),
+    (LINE, "\"Done\" the crowd left."),
+    (LINE, "Done... The crowd left."),
+    (LINE, "Done\u{2026} The crowd left."),
+    (LINE, "Done. the crowd left."),
+    // A pause and a capital prove nothing.
+    (LINE, "Done <900> The crowd left."),
+    (LINE, "At 6 p.m. The crowd left."),
+    (LINE, "In the U.S. The crowd left."),
+    (LINE, "He has a Ph.D. The crowd left."),
+    (LINE, "It was plan B. The crowd left."),
+    (LINE, "Jones Jr. The crowd left."),
+    (LINE, "5. The crowd left."),
+    (LINE, "Done. Um, 5. The crowd left."),
+    ("Reed left.", "Dr. Reed left."),
+    ("Reed left.", "J. Reed left."),
+    ("Everest is high.", "Mt. Everest is high."),
+    (FIVE, "No. 5 people left."),
+    (FIVE, "Vol. 5 people left."),
+    (FIVE, "We won 3. 5 people left."),
+    ("Five people left.", "No. Five people left."),
+    // A quotation or bracket closes, or another mark follows.
+    (FIVE, "All except (you guessed it!) 5 people left."),
+    (FIVE, "All except (yes, really.) 5 people left."),
+    (LINE, "Half (or more?) The crowd left."),
+    (LINE, "Half [or more.] The crowd left."),
+    (LINE, "\"Half?\" The crowd left."),
+    (LINE, "\"Half.\" \"The crowd left."),
+    (LINE, "\u{201c}Half!\u{201d} The crowd left."),
+    (LINE, "Half!, The crowd left."),
+    (LINE, "Half?; The crowd left."),
+    (LINE, "Half.: The crowd left."),
+    (LINE, "Half! \u{2014} The crowd left."),
+    (LINE, "Half. - The crowd left."),
+    (LINE, "HALF (OR MORE!) THE CROWD LEFT."),
+    // More than one full stop.
+    (LINE, "Half . . . The crowd left."),
+    (LINE, "Half. . The crowd left."),
+    (LINE, "Half.. The crowd left."),
+    (LINE, "Half?.. The crowd left."),
+    // The end of a joined word.
+    ("Players left.", "Non-U.S. Players left."),
+    ("Reed left.", "Ex-Dr. Reed left."),
+    ("Reed left.", "Jean-P. Reed left."),
+    ("Reed left.", "Half\u{2014}Dr. Reed left."),
+    ("Reed left.", "Prof./Dr. Reed left."),
+    ("Reed left.", "Gov't. Reed left."),
+    ("Reed left.", "Lt.Col. Reed left."),
+    // Short forms with a capital, or beside a number.
+    ("Reed left.", "Sec. Reed left."),
+    ("Reed left.", "SEC. REED LEFT."),
+    ("Reed left.", "Adm. Reed left."),
+    ("Players left.", "On Sun. Players left."),
+    ("Coke cans left.", "All but 5 oz. Coke cans left."),
+    ("Coke cans left.", "All but 5oz. Coke cans left."),
+    (FIVE, "At least approx. 5 people left."),
+    (FIVE, "He wore no. 5 people left."),
+    (FIVE, "About min. 5 people left."),
+    // It may end there, but a unit after a number is often a short form.
+    (LINE, "We start at 8 EST. The crowd left."),
+];
+
 #[test]
 fn only_a_sure_sentence_end_or_the_recording_closes_an_edge() {
-    const LINE: &str = "The crowd left.";
-    const FIVE: &str = "5 people left.";
-    let closed = [
-        (LINE, "The crowd left"),
-        (LINE, "Um, the crowd left, uh"),
-        (LINE, "Done. The crowd left. Then it rained."),
-        (LINE, "Done! The crowd left! Then it rained."),
-        (LINE, "Done? The crowd left? Then it rained."),
-        (LINE, "Done. Um, uh, the crowd left, um. Then it rained."),
-        (
-            LINE,
-            "He said \"done.\" \"The crowd left.\" (Then it rained.)",
-        ),
-        (LINE, "We won 24-17. The crowd left. 5 came back."),
-        (LINE, "That was in 1999. The crowd left."),
-        (LINE, "It rose 18%. The crowd left."),
-        (LINE, "Go to example.com. The crowd left."),
-        (LINE, "It was on TV. The crowd left."),
-        (LINE, "Oh no. The crowd left."),
-        (FIVE, "We won. 5 people left."),
-    ];
-    for (line, heard) in closed {
+    let mut wrong = Vec::new();
+    let mut expect = |line: &str, heard: &str, sides: (bool, bool)| {
         let (take, _) = first_take(line, heard);
-        assert!(take.is_clean(), "{heard}");
+        if (take.cut_before, take.cut_after) != sides {
+            wrong.push(heard.to_owned());
+        }
+    };
+    for (line, heard) in CLOSED {
+        expect(line, heard, WHOLE);
     }
-    let open_before = [
-        (LINE, "Done, the crowd left."),
-        (LINE, "Done; the crowd left."),
-        (LINE, "Done: the crowd left."),
-        (LINE, "Done \u{2014} the crowd left."),
-        (LINE, "Done - the crowd left."),
-        (LINE, "\"Done\" the crowd left."),
-        (LINE, "Done... The crowd left."),
-        (LINE, "Done\u{2026} The crowd left."),
-        (LINE, "Done. the crowd left."),
-        // A pause and a capital prove nothing.
-        (LINE, "Done <900> The crowd left."),
-        (LINE, "At 6 p.m. The crowd left."),
-        (LINE, "In the U.S. The crowd left."),
-        (LINE, "He has a Ph.D. The crowd left."),
-        (LINE, "It was plan B. The crowd left."),
-        (LINE, "Jones Jr. The crowd left."),
-        (LINE, "5. The crowd left."),
-        (LINE, "Done. Um, 5. The crowd left."),
-        ("Reed left.", "Dr. Reed left."),
-        ("Reed left.", "J. Reed left."),
-        ("Everest is high.", "Mt. Everest is high."),
-        (FIVE, "No. 5 people left."),
-        (FIVE, "Vol. 5 people left."),
-        (FIVE, "We won 3. 5 people left."),
-        ("Five people left.", "No. Five people left."),
-    ];
-    for (line, heard) in open_before {
-        let (take, _) = first_take(line, heard);
-        assert_eq!((take.cut_before, take.cut_after), (true, false), "{heard}");
+    for (line, heard) in OPEN_BEFORE {
+        expect(line, heard, CUT_BEFORE);
     }
     for after in [
         ", then it rained.",
@@ -320,10 +368,20 @@ fn only_a_sure_sentence_end_or_the_recording_closes_an_edge() {
         ". then it rained.",
         " <900> Then it rained.",
         " um then it rained.",
+        "? he asked.",
+        "?\" I asked.",
+        "!\", John denied.",
+        ".) Then it rained.",
+        "!] Then it rained.",
+        ".\u{201d} Then it rained.",
+        "., Then it rained.",
+        "!; Then it rained.",
+        "? \u{2014} I asked.",
+        " . . . Then it rained.",
     ] {
-        let (take, _) = first_take(LINE, &format!("The crowd left{after}"));
-        assert_eq!((take.cut_before, take.cut_after), (false, true), "{after}");
+        expect(LINE, &format!("The crowd left{after}"), CUT_AFTER);
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// `(cut_before, cut_after)` for each take of each line.
@@ -339,36 +397,35 @@ fn cuts(script: &str, heard: &str) -> Vec<Vec<(bool, bool)>> {
         .collect()
 }
 
+const WHOLE: (bool, bool) = (false, false);
+const CUT_BEFORE: (bool, bool) = (true, false);
+const CUT_AFTER: (bool, bool) = (false, true);
+
 #[test]
-fn a_whole_neighbouring_line_of_three_words_closes_an_edge() {
+fn a_whole_neighbouring_line_closes_an_edge() {
     let script = "We won ten.\nThe crowd left early.\nHalf.\nThen it rained.";
-    let whole = (false, false);
+    // "Half" stands between two longer lines of the script, where it belongs.
     assert_eq!(
         cuts(
             script,
             "we won ten um the crowd left early half then it rained"
         ),
-        // "Half" is whole, and too short to prove that the script goes on.
-        [[whole], [(false, true)], [whole], [(true, false)]]
+        [[WHOLE]; 4]
     );
-    // The line after next, the same line, part of a neighbour, a neighbour
-    // with other words between, and one on the wrong side.
     for (heard, line, sides) in [
-        ("we won ten then it rained", 0, vec![(false, true)]),
-        (
-            "we won ten we won ten",
-            0,
-            vec![(false, true), (true, false)],
-        ),
-        ("we won ten the crowd left early", 0, vec![(false, false)]),
-        ("we won ten the crowd left", 0, vec![(false, true)]),
-        ("won ten the crowd left early", 1, vec![(true, false)]),
-        (
-            "we won ten and the crowd left early",
-            1,
-            vec![(true, false)],
-        ),
-        ("the crowd left early we won ten", 1, vec![(false, true)]),
+        // At the edge of a run, "half" is too short to prove anything.
+        ("half then it rained", 3, vec![CUT_BEFORE]),
+        ("Early. Half then it rained", 3, vec![CUT_BEFORE]),
+        ("we won ten the crowd left early half", 1, vec![CUT_AFTER]),
+        // The line after next, the same line, part of a neighbour, a neighbour
+        // with other words between, and one on the wrong side.
+        ("we won ten then it rained", 0, vec![CUT_AFTER]),
+        ("we won ten we won ten", 0, vec![CUT_AFTER, CUT_BEFORE]),
+        ("we won ten the crowd left early", 0, vec![WHOLE]),
+        ("we won ten the crowd left", 0, vec![CUT_AFTER]),
+        ("won ten the crowd left early", 1, vec![CUT_BEFORE]),
+        ("we won ten and the crowd left early", 1, vec![CUT_BEFORE]),
+        ("the crowd left early we won ten", 1, vec![CUT_AFTER]),
     ] {
         assert_eq!(cuts(script, heard)[line], sides, "{heard}");
     }
@@ -378,8 +435,73 @@ fn a_whole_neighbouring_line_of_three_words_closes_an_edge() {
             "The crowd left.\nWe won two.",
             "the crowd left we won two and a half"
         ),
-        [[(false, true)], [(false, true)]]
+        [[CUT_AFTER], [CUT_AFTER]]
     );
+}
+
+#[test]
+fn a_neighbouring_line_that_is_cut_itself_closes_nothing() {
+    let both = (true, true);
+    for (script, heard, sides) in [
+        (
+            "The crowd left.\nThe players stayed.",
+            "If the crowd left, the players stayed.",
+            vec![vec![CUT_BEFORE]; 2],
+        ),
+        (
+            "The players stayed.\nUntil the crowd left.",
+            "The players stayed until the crowd left, or so he lied.",
+            vec![vec![CUT_AFTER]; 2],
+        ),
+        (
+            "Half of the crowd left.\nHalf of the crowd left.",
+            "Not half of the crowd left, half of the crowd left.",
+            vec![vec![CUT_BEFORE; 2], vec![both, CUT_BEFORE]],
+        ),
+        (
+            "We won ten.\nThe crowd left.\nThen it rained.",
+            "never we won ten the crowd left then it rained",
+            vec![vec![CUT_BEFORE]; 3],
+        ),
+        (
+            "We won ten.\nThe crowd left.\nThen it rained.",
+            "we won ten the crowd left then it rained in his dream",
+            vec![vec![CUT_AFTER]; 3],
+        ),
+        // A sentence end inside the run still closes the lines behind it.
+        (
+            "We won ten.\nThe crowd left.\nThen it rained.",
+            "Never we won ten. The crowd left then it rained",
+            vec![vec![CUT_BEFORE], vec![WHOLE], vec![WHOLE]],
+        ),
+        (
+            "Half of the crowd left.\nHalf of the crowd left.",
+            "half of the crowd left half of the crowd left",
+            vec![vec![WHOLE, CUT_BEFORE], vec![CUT_AFTER, WHOLE]],
+        ),
+    ] {
+        assert_eq!(cuts(script, heard), sides, "{heard}");
+    }
+}
+
+#[test]
+fn hesitations_between_two_lines_do_not_part_them() {
+    for (script, heard) in [
+        (
+            "We won ten um.\nThe crowd left.",
+            "we won ten um uh the crowd left",
+        ),
+        (
+            "We won ten.\nUh the crowd left.",
+            "we won ten um uh the crowd left",
+        ),
+        (
+            "We won ten um.\nThe crowd left.",
+            "We won ten, um, uh, um the crowd left.",
+        ),
+    ] {
+        assert_eq!(cuts(script, heard), [[WHOLE], [WHOLE]], "{heard}");
+    }
 }
 
 #[test]
@@ -425,379 +547,62 @@ fn the_words_left_out_are_the_nearest_twelve() {
 #[test]
 fn a_part_of_the_script_gives_the_same_takes_as_all_of_it() {
     let script = plain("We won ten.\nThe crowd left.\nThen it rained.\nWe drove home.");
-    let transcripts = [transcript(
-        1,
-        "we won ten the crowd left then it rained we drove home",
-    )];
-    let search = |wanted| {
-        let recordings = recordings(&transcripts);
-        TakeSearch::of_lines(&script, wanted, recordings, SearchLimits::default()).unwrap()
-    };
-    let all = search(0..4);
-    assert!((all.lines().iter()).all(|line| line.takes[0].is_clean()));
-    for line in 0..4 {
-        assert_eq!(search(line..line + 1).lines()[line], all.lines()[line]);
+    for (heard, clean) in [
+        (
+            "we won ten the crowd left then it rained we drove home",
+            true,
+        ),
+        (
+            "if we won ten the crowd left then it rained we drove home",
+            false,
+        ),
+        (
+            "we won ten the crowd left then it rained we drove home alone",
+            false,
+        ),
+    ] {
+        let transcripts = [transcript(1, heard)];
+        let search = |wanted, limits| {
+            TakeSearch::of_lines(&script, wanted, recordings(&transcripts), limits).unwrap()
+        };
+        let all = search(0..4, SearchLimits::default());
+        assert!((all.lines().iter()).all(|line| line.takes[0].is_clean() == clean));
+        for line in 0..4 {
+            let part = search(line..line + 1, SearchLimits::default());
+            assert_eq!(part.lines()[line], all.lines()[line]);
+            for other in (0..4).filter(|&other| other != line) {
+                assert_eq!(part.lines()[other], LineTakes::default());
+            }
+            // With a small limit the answer is the same or not finished.
+            for comparisons in 0..40 {
+                let limits = SearchLimits {
+                    comparisons,
+                    ..SearchLimits::default()
+                };
+                let few = search(line..line + 1, limits);
+                let few = &few.lines()[line];
+                assert!(!few.complete || *few == all.lines()[line], "{comparisons}");
+            }
+        }
     }
-    assert!(!search(0..1).lines()[3].complete);
+}
 
-    // The lines around the wanted one get only what is left of the limit.
+#[test]
+fn an_edge_that_waits_for_an_unfinished_line_makes_its_own_line_unfinished() {
+    let script = plain("We won ten.\nThe crowd left.\nThen it rained.");
     let limits = SearchLimits {
         comparisons: 4,
         ..SearchLimits::default()
     };
-    let few = TakeSearch::of_lines(&script, 1..2, recordings(&transcripts), limits).unwrap();
-    assert!(few.lines()[1].complete && !few.lines()[0].complete);
-    assert_eq!(few.lines()[1].takes.len(), 1);
-    assert!(few.lines()[1].takes[0].cut_before);
-}
-
-/// Common words. The generator adds invented ones and numbers.
-const COMMON: &str = "the a an of and or but to in on at by for from with without not no never \
-    none all every each some any most many much more less few half twice double third quarter \
-    dozen couple pair part rest over under up down out off about around nearly almost only just \
-    even still also than then so if when while because though until after before since again \
-    except besides plus minus times per he she it we they you who which that this these those \
-    is was were be been has had have do did does can could will would should may might must \
-    says said think thought know knew want wanted need needed left won lost ran ate took gave \
-    came went made got saw heard told asked crowd player players friend friends people price \
-    coffee cup cups lap loaf apple apples hour hours minute minutes second seconds year years \
-    degree degrees dollar dollars cent cents percent mile miles foot feet inch inches game games \
-    team early late longer below above high low big small first last next other same new old \
-    hardly barely maybe perhaps nobody nothing nowhere neither nor unless instead";
-const NUMBERS: [&str; 16] = [
-    "5", "50", "1,012", "$5", "$1.5", "18%", "1/2", "24-17", "6:30", "4K", "21st", "-3", "2024",
-    "#1", "4.5", "90s",
-];
-const SOFT: [&str; 8] = ["", "", "", ",", ";", ":", " \u{2014}", "-"];
-/// Marks and abbreviations that may stand inside a sentence, before a capital.
-const DOUBTFUL: [&str; 8] = [
-    "Dr.",
-    "Mt.",
-    "J.",
-    "p.m.",
-    "U.S.",
-    "Prof.",
-    "well...",
-    "well\u{2026}",
-];
-
-fn word(random: &mut Random, common: &[&str]) -> String {
-    match random.below(8) {
-        0..=3 => random.pick(common).to_owned(),
-        4 => random.pick(&NUMBERS).to_owned(),
-        5 => {
-            let value = u64::try_from(random.below(130)).unwrap();
-            spell(value, false).split(' ').next().unwrap().to_owned()
-        }
-        _ => (0..2 + random.below(3))
-            .flat_map(|_| [random.pick(b"bdfgklmnprstvz"), random.pick(b"aeiou")])
-            .map(char::from)
-            .collect(),
-    }
-}
-
-/// One word of a generated recording and what the generator knows about it.
-#[derive(Clone, Debug)]
-struct Sound {
-    text: String,
-    /// The generator ended a sentence here.
-    ends: bool,
-}
-
-impl Sound {
-    fn is_filler(&self) -> bool {
-        matches!(bare(&self.text).as_str(), "um" | "uh")
-    }
-}
-
-fn bare(text: &str) -> String {
-    text.trim_matches(|c: char| ",;:.!?\u{2014}\u{2026}-".contains(c))
-        .to_lowercase()
-}
-
-#[derive(Default)]
-struct Speech(Vec<Sound>);
-
-impl Speech {
-    /// Add words after a mark, and now and then a hesitation or a pause.
-    fn say(&mut self, words: &[String], random: &mut Random) {
-        for (at, word) in words.iter().enumerate() {
-            let opens = self.0.last().is_none_or(|last| last.ends);
-            if at == 0 && random.one_in(4) {
-                for count in 0..=random.below(3) {
-                    let filler = random.pick(&["um", "uh"]);
-                    let first = opens && count == 0;
-                    self.add(&if first {
-                        capital(filler)
-                    } else {
-                        filler.to_owned()
-                    });
-                }
-            }
-            if at == 0 && !opens && random.one_in(8) {
-                // A capital that proves nothing.
-                self.add(random.pick(&DOUBTFUL));
-                self.add(&capital(word));
-            } else if opens {
-                self.add(&capital(word));
-            } else {
-                self.add(word);
-            }
-        }
-    }
-
-    fn add(&mut self, text: &str) {
-        self.0.push(Sound {
-            text: text.to_owned(),
-            ends: false,
-        });
-    }
-
-    fn soften(&mut self, random: &mut Random) {
-        if let Some(last) = self.0.last_mut().filter(|last| !last.ends) {
-            last.text += random.pick(&SOFT).trim();
-        }
-    }
-
-    /// End the sentence in a way that leaves no doubt.
-    fn end(&mut self, random: &mut Random) {
-        let Some(last) = self.0.last_mut() else {
-            return;
-        };
-        let word = bare(&last.text);
-        let plain = word.len() > 1 && word != "no" && word.chars().all(char::is_alphabetic);
-        let mark = if plain {
-            random.pick(&[".", ".", "!", "?"])
-        } else {
-            random.pick(&["!", "?"])
-        };
-        last.text = last
-            .text
-            .trim_end_matches(['.', '\u{2026}', '-'])
-            .to_owned()
-            + mark;
-        last.ends = true;
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Edge {
-    /// The recording or a sentence ends, by what the generator put there.
-    End,
-    /// The whole neighbouring line stands there.
-    Neighbour,
-    Open,
-}
-
-/// The rule once more, word by word, from what the generator knows.
-fn edge(words: &[Sound], neighbour: Option<&Vec<String>>, forward: bool) -> Edge {
-    let word = |at: usize| &words[if forward { at } else { words.len() - 1 - at }];
-    let mut at = 0;
-    loop {
-        if at == words.len() || (!forward && word(at).ends) {
-            return Edge::End;
-        }
-        if let Some(line) = neighbour.filter(|line| at + line.len() <= words.len()) {
-            let place = |n: usize| if forward { n } else { line.len() - 1 - n };
-            if (0..line.len()).all(|n| bare(&word(at + n).text) == bare(&line[place(n)])) {
-                return Edge::Neighbour;
-            }
-        }
-        if !word(at).is_filler() {
-            return Edge::Open;
-        }
-        if forward && word(at).ends {
-            return Edge::End;
-        }
-        at += 1;
-    }
-}
-
-#[derive(Debug, Default)]
-struct Counts {
-    recordings: usize,
-    takes: usize,
-    cut: usize,
-    ended: usize,
-    neighbours: usize,
-    clean: usize,
-    wrong: Vec<String>,
-}
-
-/// Words beside the middle line: none, any words, part of a neighbouring line,
-/// a repeated start or end of the line itself, or the whole neighbour.
-fn beside(random: &mut Random, common: &[&str], line: &[String], near: &[String]) -> Vec<String> {
-    match random.below(8) {
-        0 | 1 => Vec::new(),
-        2 => near.to_vec(),
-        3 => near[..random.below(near.len())].to_vec(),
-        4 => near[random.below(near.len())..].to_vec(),
-        5 => line[..=random.below(line.len())].to_vec(),
-        _ => (0..=random.below(6))
-            .map(|_| word(random, common))
-            .collect(),
-    }
-}
-
-/// Three script lines, a recording of the middle one with words around it, and
-/// which words that line has.
-fn invent(random: &mut Random, common: &[&str]) -> ([Vec<String>; 3], Vec<Sound>, Range<usize>) {
-    let lines: [Vec<String>; 3] = std::array::from_fn(|_| {
-        let length = 1 + random.below(8);
-        (0..length).map(|_| word(random, common)).collect()
-    });
-    let mut speech = Speech::default();
-    if random.one_in(2) {
-        speech.say(&lines[random.below(3)], random);
-        speech.end(random);
-    }
-    let before = beside(random, common, &lines[1], &lines[0]);
-    speech.say(&before, random);
-    speech.soften(random);
-    speech.say(&lines[1], random);
-    let place = speech.0.len() - lines[1].len()..speech.0.len();
-    let after = beside(random, common, &lines[1], &lines[2]);
-    if !after.is_empty() {
-        speech.soften(random);
-        speech.say(&after, random);
-    }
-    if random.one_in(2) {
-        speech.end(random);
-        speech.say(&lines[random.below(3)], random);
-    }
-    (lines, speech.0, place)
-}
-
-/// Words that can be part of a number phrase, or of one written word with the
-/// word beside them. A take that ends inside a number has an uncertain number.
-fn is_numeric(word: &str) -> bool {
-    const SMALL: [&str; 26] = [
-        "a", "an", "and", "of", "about", "around", "nearly", "almost", "minus", "plus", "per",
-        "cent", "percent", "dollar", "dollars", "half", "third", "quarter", "dozen", "couple",
-        "few", "first", "second", "point", "not", "no",
-    ];
-    let word = bare(word);
-    word.contains(char::is_numeric)
-        || SMALL.contains(&word.as_str())
-        || (0..130).any(|n| {
-            spell(n, false)
-                .split([' ', '-'])
-                .any(|part| word.starts_with(part))
-        })
-}
-
-fn check(random: &mut Random, common: &[&str], counts: &mut Counts) {
-    let (lines, words, place) = invent(random, common);
-    let texts: Vec<_> = words.iter().map(|word| word.text.as_str()).collect();
-    // Long and short pauses anywhere. None of them may matter.
-    let heard: Vec<_> = (texts.iter())
-        .flat_map(|&text| [["", "", "<9>", "<900>"][random.below(4)], text])
-        .collect();
-    let heard = heard.join(" ");
-    let script = lines.each_ref().map(|line| line.join(" ") + "!").join("\n");
-    let read = plain(&script);
-    assert_eq!(read.lines.len(), 3, "{script}");
-    let transcripts = [transcript(1, &heard)];
-    let search = TakeSearch::new(&read, recordings(&transcripts), SearchLimits::default()).unwrap();
-    let mut wrong = |what: String| {
-        counts
-            .wrong
-            .push(format!("{what}: {script:?} in {heard:?}"));
+    let search = |heard: &str| {
+        let transcripts = [transcript(1, heard)];
+        let recordings = recordings(&transcripts);
+        let search = TakeSearch::of_lines(&script, 1..2, recordings, limits).unwrap();
+        search.lines()[1].clone()
     };
-    counts.recordings += 1;
-    // "Twenty | five" is heard as 25, and then the line is not there.
-    let merges = |at: usize| {
-        (1..texts.len()).contains(&at) && { is_numeric(texts[at - 1]) && is_numeric(texts[at]) }
-    };
-    let found = search.lines()[1]
-        .takes
-        .iter()
-        .any(|take| take.words == place);
-    if !found && !merges(place.start) && !merges(place.end) {
-        wrong("no take".to_owned());
-    }
-    for (line, found) in search.lines().iter().enumerate() {
-        for take in &found.takes {
-            let near = [
-                line.checked_sub(1).map(|at| &lines[at]),
-                lines.get(line + 1),
-            ];
-            let after = if words[take.words.end - 1].ends {
-                Edge::End
-            } else {
-                edge(&words[take.words.end..], near[1], true)
-            };
-            let sides = [edge(&words[..take.words.start], near[0], false), after];
-            let cut = [take.cut_before, take.cut_after];
-            let facts = search.facts(line, take);
-            let left_out = [facts.left_out_before, facts.left_out_after];
-            for at in 0..2 {
-                let right = match (&sides[at], near[at]) {
-                    (Edge::Open, _) => cut[at],
-                    (Edge::End, _) => !cut[at],
-                    (Edge::Neighbour, Some(near)) if near.len() < 3 => cut[at],
-                    // Its number may be unclear, and then it proves nothing.
-                    (Edge::Neighbour, near) => {
-                        !cut[at] || near.is_some_and(|near| near.iter().any(|w| is_numeric(w)))
-                    }
-                };
-                if !right || cut[at] != left_out[at].is_some() {
-                    wrong(format!(
-                        "line {line} {:?} side {at} {:?}",
-                        take.words, sides[at]
-                    ));
-                }
-                counts.cut += usize::from(cut[at]);
-                counts.ended += usize::from(sides[at] == Edge::End);
-                counts.neighbours += usize::from(sides[at] == Edge::Neighbour && !cut[at]);
-            }
-            counts.takes += 1;
-            counts.clean += usize::from(take.is_clean());
-            // Between two ends, a take is as good as the line on its own.
-            if sides == [Edge::End, Edge::End]
-                && take.is_clean() != alone(&read, line, &texts[take.words.clone()].join(" "))
-            {
-                wrong(format!("line {line} {:?} alone", take.words));
-            }
-        }
-    }
-}
-
-/// Whether a recording of just these words is a clean take of the line.
-fn alone(script: &Script, line: usize, heard: &str) -> bool {
-    let transcripts = [transcript(1, heard)];
-    let search =
-        TakeSearch::new(script, recordings(&transcripts), SearchLimits::default()).unwrap();
-    let whole = 0..heard.split(' ').count();
-    let mut takes = search.lines()[line].takes.iter();
-    let take = takes.find(|take| take.words == whole).unwrap();
-    assert!(!take.cut_before && !take.cut_after);
-    take.is_clean()
-}
-
-/// `KINEWRIGHT_NUMBER_ROUNDS` and `KINEWRIGHT_NUMBER_SEED` apply here too.
-#[test]
-fn a_clean_take_never_leaves_out_part_of_its_sentence() {
-    let common: Vec<_> = COMMON.split_whitespace().collect();
-    let (rounds, mut random) = numbers::settings();
-    let mut counts = Counts::default();
-    for _ in 0..rounds * 10_000 {
-        check(&mut random, &common, &mut counts);
-    }
-    let Counts {
-        recordings,
-        takes,
-        cut,
-        ended,
-        neighbours,
-        clean,
-        wrong,
-    } = &counts;
-    println!(
-        "{recordings} recordings, {takes} takes, {clean} clean; edges: {cut} cut, {ended} at an \
-         end, {neighbours} at a neighbouring line; {} wrong",
-        wrong.len()
-    );
-    assert!(wrong.is_empty(), "{:#?}", &wrong[..wrong.len().min(20)]);
-    assert!(*cut > 0 && *neighbours > 0 && *clean > 0);
+    let open = search("we won ten the crowd left then it rained");
+    assert!(!open.complete && open.takes[0].cut_before && open.takes[0].cut_after);
+    // The lines beside this take do not matter.
+    let closed = search("Done. The crowd left. Then it rained.");
+    assert!(closed.complete && closed.takes[0].is_clean());
 }

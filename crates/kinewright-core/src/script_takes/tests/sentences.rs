@@ -167,3 +167,27 @@ fn ordinary_sentences_with_numbers_are_clean_takes() {
         [&("The odds are fifty-fifty.", "The odds are 50-50.")]
     );
 }
+
+/// Two sentences that a speaker may record apart are two script lines.
+#[test]
+fn a_script_splits_after_a_short_word_that_is_no_title() {
+    for script in [
+        "He played in the SEC. The scouts noticed.",
+        "Talk to HR. They will help.",
+        "We start at 8 EST. Be on time.",
+        "Wait a sec. Look at this.",
+        "We sat. 5 minutes passed.",
+        "Stay out of the sun. 5 minutes is enough.",
+        "He said no. Then he left.",
+    ] {
+        assert_eq!(plain(script).lines.len(), 2, "{script}");
+    }
+    for script in [
+        "Dr. Reed left.",
+        "No. 5 left.",
+        "J. Reed left.",
+        "He has a Ph.D. Reed has none.",
+    ] {
+        assert_eq!(plain(script).lines.len(), 1, "{script}");
+    }
+}

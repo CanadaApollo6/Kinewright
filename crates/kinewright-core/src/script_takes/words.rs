@@ -298,8 +298,12 @@ impl Reader {
         }
         let mut opens = true;
         for (at, gap) in gaps.into_iter().enumerate() {
-            let number_next = tokens.get(at + 1).is_some_and(Token::is_number);
-            let ends = ends_sentence(text, gap, opens, number_next);
+            let number = |at: Option<usize>| {
+                at.and_then(|at| tokens.get(at))
+                    .is_some_and(Token::is_number)
+            };
+            let near_number = number(at.checked_sub(1)) || number(Some(at + 1));
+            let ends = ends_sentence(text, gap, opens, near_number);
             opens = ends || (opens && tokens[at].is_filler());
             if ends {
                 tokens[at].stop = Stop::Sentence;
@@ -309,56 +313,96 @@ impl Reader {
     }
 }
 
-/// Whether a sentence surely ends in the text at `gap`. It does not when the
-/// next word starts with a small letter, after an ellipsis, or when a full stop
-/// may belong to the word before it: an abbreviation, an initial, or a number
-/// that opens the sentence, as in a list, or that has no word after it.
-fn ends_sentence(text: &[char], gap: Range<usize>, opens: bool, number_next: bool) -> bool {
-    let (before, next) = (&text[..gap.start], text.get(gap.end));
+/// Whether a sentence surely ends in the text at `gap`. Only one shape does: a
+/// word, one full stop or some "!" and "?", white space, at most one opening
+/// quotation mark or bracket, and a number or a word without a small letter
+/// first. The full stop must not be one that belongs to its word.
+fn ends_sentence(text: &[char], gap: Range<usize>, opens: bool, near_number: bool) -> bool {
+    let (before, next) = (&text[..gap.start], &text[gap.end..]);
     let gap = &text[gap];
-    let Some(mark) = gap.iter().rposition(|c| matches!(c, '.' | '!' | '?')) else {
-        return false;
+    let marks = (gap.iter().take_while(|c| matches!(c, '.' | '!' | '?'))).count();
+    let (marks, rest) = gap.split_at(marks);
+    let spaces = rest.iter().take_while(|c| c.is_whitespace()).count();
+    let opened = match &rest[spaces..] {
+        [] => true,
+        [mark] => {
+            matches!(mark, '"' | '\'')
+                || matches!(
+                    get_general_category(*mark),
+                    GeneralCategory::InitialPunctuation | GeneralCategory::OpenPunctuation
+                )
+        }
+        _ => false,
     };
-    let ellipsis = gap.contains(&'\u{2026}') || gap.windows(2).any(|pair| pair == ['.', '.']);
-    let parted = next.is_none() || gap[mark..].contains(&' ');
-    if ellipsis || !parted || next.is_some_and(|c| c.is_lowercase()) {
+    let word = |c: &char| is_word_character(*c) && !c.is_lowercase();
+    if spaces == 0 || !opened || !(next.first().is_some_and(word) || starts_amount(next, 0)) {
         return false;
     }
-    if gap.iter().any(|c| matches!(c, '!' | '?')) {
-        return true;
+    match marks {
+        [] => false,
+        ['.'] => !stop_may_belong(before, next, opens, near_number),
+        marks => !marks.contains(&'.'),
     }
-    let start = before.iter().rposition(|c| c.is_whitespace());
-    let word: String = before[start.map_or(0, |at| at + 1)..].iter().collect();
-    let word = word.trim_start_matches(|c: char| !c.is_alphanumeric());
-    let mut characters = word.chars();
-    let initial = characters.next().is_some_and(char::is_alphabetic) && characters.next().is_none();
-    let listed = opens && word.bytes().all(|byte| byte.is_ascii_digit());
-    let decimal = word.ends_with(|c: char| c.is_ascii_digit())
-        && next.is_some_and(|next| !next.is_alphabetic());
-    !(initial || listed || decimal || is_abbreviation(word, number_next))
 }
 
-/// Whether a full stop right after `word` may belong to it.
-pub(super) fn is_abbreviation(word: &str, before_number: bool) -> bool {
-    const ALWAYS: [&str; 69] = [
-        "mr", "mrs", "ms", "dr", "prof", "st", "mt", "ft", "vs", "etc", "jr", "sr", "gen", "gov",
-        "sen", "rep", "col", "maj", "lt", "sgt", "cpl", "pvt", "capt", "cmdr", "rev", "hon", "fig",
-        "approx", "inc", "corp", "co", "ltd", "bros", "ave", "blvd", "rd", "dept", "univ", "est",
-        "al", "min", "sec", "hr", "hrs", "lb", "lbs", "oz", "sq", "yd", "yds", "jan", "feb", "mar",
-        "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec", "mon", "tue", "tues",
-        "thu", "thur", "thurs", "fri",
+/// Whether the full stop between `before` and `next` may belong to the last
+/// word: a number that opens the sentence, as in a list, or that may go on, a
+/// single letter, or an abbreviation. In "Ex-Dr" the last word is "Dr".
+fn stop_may_belong(before: &[char], next: &[char], opens: bool, near_number: bool) -> bool {
+    let part = |c: &char| is_word_character(*c) || *c == '.';
+    let from = before.iter().rposition(|c| !part(c)).map_or(0, |at| at + 1);
+    let (outside, word) = before.split_at(from);
+    let digits = |word: &[char]| word.iter().all(char::is_ascii_digit);
+    match (outside, word) {
+        // A symbol, which is only sure right after a word, as in "18%".
+        ([.., last, _], []) => return !is_word_character(*last),
+        (_, []) => return true,
+        // "Isn't" and "it's", and not "gov't".
+        ([.., last, mark], ['s' | 'S']) if is_apostrophe(*mark) && is_word_character(*last) => {
+            return false;
+        }
+        ([.., 'n' | 'N', mark], ['t' | 'T']) if is_apostrophe(*mark) => return false,
+        _ if digits(word) => return opens || next[0].is_numeric(),
+        _ => {}
+    }
+    let small = |c: Option<&char>| c.is_some_and(|c| c.is_lowercase());
+    // "SEC" where other words have small letters.
+    let acronym = word.len() > 1 && !word.iter().any(|c| c.is_lowercase()) && small(next.get(1));
+    let capital = word[0].is_uppercase() && !acronym;
+    word.split(|c| *c == '.').any(|part| {
+        matches!(part, [letter] if letter.is_alphabetic())
+            || is_abbreviation(part, capital, acronym, near_number)
+    })
+}
+
+/// Common short forms, and every other one without a vowel. "TV" is none, so the
+/// list also has titles such as "dr", for a text with "DR. Reed".
+fn is_abbreviation(word: &[char], capital: bool, acronym: bool, near_number: bool) -> bool {
+    const ALWAYS: [&str; 80] = [
+        "mr", "mrs", "ms", "messrs", "mme", "mlle", "dr", "prof", "st", "ste", "mt", "vs", "etc",
+        "jr", "sr", "esq", "gen", "gov", "pres", "sen", "rep", "atty", "amb", "supt", "insp",
+        "det", "adm", "brig", "col", "maj", "lt", "sgt", "cpl", "pvt", "capt", "cmdr", "rev",
+        "hon", "fig", "approx", "inc", "corp", "co", "ltd", "bros", "assn", "assoc", "ave", "blvd",
+        "rd", "hwy", "pkwy", "rte", "dept", "univ", "al", "jan", "feb", "mar", "apr", "jun", "jul",
+        "aug", "sep", "sept", "oct", "nov", "dec", "mon", "tue", "tues", "thu", "thur", "thurs",
+        "fri", "apt", "ext", "intl", "natl", "calif",
     ];
-    const BEFORE_NUMBERS: [&str; 11] = [
-        "no", "nos", "vol", "ch", "pg", "pp", "art", "ver", "wed", "sat", "sun",
+    // These may be words, so they count only with a capital or beside a number.
+    const MEASURES: [&str; 20] = [
+        "min", "sec", "hr", "hrs", "lb", "lbs", "oz", "sq", "yd", "yds", "ft", "est", "nos", "vol",
+        "ch", "pg", "pp", "art", "ver", "ca",
     ];
-    let word = word.to_lowercase();
-    // "U.S" and "Ph.D", and not "example.com".
-    let initials = word.contains('.')
-        && word.chars().any(char::is_alphabetic)
-        && word.split('.').all(|part| part.chars().count() <= 2);
-    initials
-        || ALWAYS.contains(&word.as_str())
-        || (before_number && BEFORE_NUMBERS.contains(&word.as_str()))
+    const DAYS: [&str; 3] = ["wed", "sat", "sun"];
+    let word: String = word.iter().flat_map(|c| c.to_lowercase()).collect();
+    // "5oz" and "21st".
+    let unit = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    let near_number = near_number || unit.len() < word.len();
+    let letters = word.len() > 1 && word.bytes().all(|byte| byte.is_ascii_alphabetic());
+    ALWAYS.contains(&word.as_str())
+        || (letters && !acronym && !word.contains(['a', 'e', 'i', 'o', 'u', 'y']))
+        || ((near_number || capital) && MEASURES.contains(&unit))
+        || (capital && DAYS.contains(&unit))
+        || (near_number && unit == "no")
 }
 
 /// Classify the text between two pieces, and say whether any of it could
