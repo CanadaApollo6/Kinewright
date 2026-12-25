@@ -53,7 +53,9 @@ mod replay_budget;
 mod scopes;
 pub mod script_takes;
 mod sound_match;
+mod speed_line;
 mod time;
+mod time_remap;
 mod title;
 mod track_matte;
 mod transcript_edit;
@@ -286,9 +288,8 @@ pub use model::{
     ParamValue, RelinkCandidate, RemoteLocator, SolidColor, SourceSelect, StringOut, StringOutId,
     SyncGroup, SyncGroupId, SyncGroupMember, TRACK_AUTOMATION_PARAMETERS, TRACK_MIX_GAIN_MAX,
     TRACK_MIX_GAIN_MIN, TRACK_MIX_PAN_MAX, TRACK_MIX_PAN_MIN, Track, TrackId, TrackKind, TrackMix,
-    Transition, chain_lookahead_milliseconds, clip_effective_fps, deserialize_format_version,
-    envelope_coalesce_key, project_format_version, sync_offset_limit,
-    track_automation_coalesce_key, validate_lut_asset,
+    Transition, chain_lookahead_milliseconds, deserialize_format_version, envelope_coalesce_key,
+    project_format_version, sync_offset_limit, track_automation_coalesce_key, validate_lut_asset,
 };
 pub use model::{clip_support_fields, document_support_fields, operation_support_fields};
 pub use motion_timing::{MOTION_EFFECT_NAMES, MotionTiming, ProtectedFrames};
@@ -325,11 +326,16 @@ pub use scopes::{
 pub use sound_match::{
     LONGEST_SOUND_MATCH_HOURS, SoundMatch, SoundOffset, sound_match_reference, sound_match_too_long,
 };
+pub use speed_line::{PointSide, REAL_TIME, RampRefusal, SPEED_POINT_MAX, SpeedLine, SpeedPoint};
 pub use time::{
     FrameRounding, Rational, TimeCode, TimeMappingError,
     covering_source_range_for_project_duration, longest_coverable_project_tile, map_frames,
     map_frames_with_rounding, map_project_duration_to_source, map_source_range_to_project,
     speed_scaled_fps,
+};
+pub use time_remap::{
+    ClipTimeMap, FrameSampling, MILLI_FRAMES, SourceMoment, TIME_REMAP_FRAMES_MAX,
+    TIME_REMAP_KEYS_MAX, TIME_REMAP_POSITION_MAX, TimeRemap, clip_time_map, source_position,
 };
 pub use title::{
     CaptionPreset, TITLE_COLORS, TITLE_FONT_SIZES, TITLE_MAX_WORDS, TITLE_PARAMETER_DESCRIPTORS,

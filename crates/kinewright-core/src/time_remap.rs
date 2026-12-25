@@ -1,0 +1,494 @@
+//! MO4: which source frame a clip shows at each of its own frames.
+//!
+//! A clip plays at one constant speed, or follows a curve. Every mapping
+//! between a clip's frames and its source's goes through [`ClipTimeMap`], so
+//! code that only knows the constant case does not compile.
+
+use std::ops::Range;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    AutomationCurve, Clip, FrameRounding, Keyframe, KeyframeInterpolation, OpError, Rational,
+    TimeCode, TimeMappingError, map_frames_with_rounding,
+};
+
+/// Source positions are stored in thousandths of a source frame.
+pub const MILLI_FRAMES: i64 = 1_000;
+/// The most points one speed curve may have.
+pub const TIME_REMAP_KEYS_MAX: usize = 4_096;
+/// How far a point may lie from the clip's first frame, about 25 days at 30 fps.
+pub const TIME_REMAP_FRAMES_MAX: i64 = 1 << 26;
+/// How far into a source a point may reach, in thousandths of a frame.
+pub const TIME_REMAP_POSITION_MAX: i64 = 1 << 36;
+
+/// The timing curve a change of speed is stored as: elapsed time runs evenly
+/// and only progress bends, so a cubic draws an exact parabola or cubic.
+pub(crate) const EVEN_TIME: (u8, u8) = (85, 170);
+
+/// What a clip shows between two source frames.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameSampling {
+    /// The frame it has reached.
+    #[default]
+    Nearest,
+    /// A mix of the frame it has reached and the next one.
+    Blend,
+}
+
+impl FrameSampling {
+    // Serde's `skip_serializing_if` callbacks receive references to the fields.
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    const fn is_nearest(&self) -> bool {
+        matches!(self, Self::Nearest)
+    }
+}
+
+/// A clip's changing speed.
+///
+/// `curve` gives a position in the source, in thousandths of a source frame,
+/// for each frame of the clip. A steeper line plays faster, a flat one holds a
+/// frame, and one that falls runs backwards. Points outside the clip are kept,
+/// so a trim never changes what plays. The clip lasts `duration`, whatever the
+/// curve does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TimeRemap {
+    /// Points in frames from the clip's start (negative before it), valued in
+    /// thousandths of a source frame from the start of the source.
+    pub curve: AutomationCurve,
+    /// How long the clip lasts, in frames of its timeline.
+    pub duration: TimeCode,
+    #[serde(default, skip_serializing_if = "FrameSampling::is_nearest")]
+    #[schemars(default)]
+    pub sampling: FrameSampling,
+}
+
+/// What a clip shows at one of its frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceMoment {
+    pub frame: TimeCode,
+    /// How much of the next source frame to mix in, in thousandths. Zero
+    /// unless the clip blends.
+    pub next: u16,
+}
+
+/// How a clip's own frames map to its source's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipTimeMap<'a> {
+    /// The source runs at this rate, speed included.
+    Constant(Rational),
+    /// The source follows a curve.
+    Remap(&'a TimeRemap),
+}
+
+/// How `clip` maps its frames to a source running at `source_fps`. Every
+/// mapping for a clip goes through this. Never scale a rate at a call site.
+///
+/// # Errors
+/// Returns [`TimeMappingError`] when the clip's speed gives an invalid rate.
+pub fn clip_time_map(
+    source_fps: Rational,
+    clip: &Clip,
+) -> Result<ClipTimeMap<'_>, TimeMappingError> {
+    match &clip.time_remap {
+        Some(remap) => Ok(ClipTimeMap::Remap(remap)),
+        None => crate::speed_scaled_fps(source_fps, clip.speed_percent).map(ClipTimeMap::Constant),
+    }
+}
+
+impl ClipTimeMap<'_> {
+    /// What the clip shows at its own frame `local`. `source` is the clip's
+    /// range, and `fps` the rate of the timeline it is on.
+    ///
+    /// # Errors
+    /// Returns [`TimeMappingError`] for a frame before the clip or an overflow.
+    pub fn moment(
+        &self,
+        source: &Range<TimeCode>,
+        local: TimeCode,
+        fps: Rational,
+    ) -> Result<SourceMoment, TimeMappingError> {
+        let last = source.end.0.saturating_sub(1);
+        match self {
+            Self::Constant(rate) => {
+                let offset = map_frames_with_rounding(local, fps, *rate, FrameRounding::Floor)?;
+                let frame = source
+                    .start
+                    .checked_add(offset)
+                    .ok_or(TimeMappingError::Overflow)?;
+                Ok(SourceMoment {
+                    frame: TimeCode(frame.0.min(last)),
+                    next: 0,
+                })
+            }
+            Self::Remap(remap) => Ok(remap.moment(source, local)),
+        }
+    }
+
+    /// The runs of the clip's own frames that show the `wanted` frames of its
+    /// source, which lie in the clip's range `source`. A slowed clip holds each
+    /// of them for several frames. A constant speed gives one run, empty when
+    /// it skips them all.
+    ///
+    /// # Errors
+    /// Returns [`TimeMappingError`] on overflow.
+    pub fn showing(
+        &self,
+        source: &Range<TimeCode>,
+        wanted: &Range<TimeCode>,
+        fps: Rational,
+    ) -> Result<Vec<Range<TimeCode>>, TimeMappingError> {
+        match self {
+            Self::Constant(rate) => {
+                let at = |frame: TimeCode| {
+                    let offset = frame
+                        .checked_sub(source.start)
+                        .ok_or(TimeMappingError::Overflow)?;
+                    map_frames_with_rounding(offset, *rate, fps, FrameRounding::Ceil)
+                };
+                Ok(vec![at(wanted.start)?..at(wanted.end)?])
+            }
+            Self::Remap(remap) => Ok(remap.showing(source, wanted)),
+        }
+    }
+}
+
+impl Clip {
+    /// Whether the clip plays its source at its natural speed throughout. One
+    /// that does not is silent, and its words and cuts do not line up with it.
+    #[must_use]
+    pub const fn plays_in_real_time(&self) -> bool {
+        self.speed_percent == 100 && self.time_remap.is_none()
+    }
+}
+
+/// The source position at frame `at`, in thousandths of a source frame.
+///
+/// The one kernel behind every remapped frame. It holds the first and last
+/// points outside them, and always rounds down, so a line drawn through two
+/// exact positions gives the same whole frame a constant speed does.
+/// Within the bounds [`TimeRemap::check`] enforces nothing here can overflow.
+///
+/// # Panics
+/// On an empty curve, which [`TimeRemap::check`] refuses.
+#[must_use]
+pub fn source_position(keys: &[Keyframe], at: i64) -> i64 {
+    let (from, moved, whole) = position_parts(keys, at);
+    from + i64::try_from(moved.div_euclid(whole)).expect("a position lies between its two points")
+}
+
+/// [`source_position`] rounded up. A new point goes here, so that no frame
+/// after it plays a hair early.
+pub(crate) fn source_position_up(keys: &[Keyframe], at: i64) -> i64 {
+    let (from, moved, whole) = position_parts(keys, at);
+    let moved = -(-moved).div_euclid(whole);
+    from + i64::try_from(moved).expect("a position lies between its two points")
+}
+
+/// The value of the point before `at`, and how far past it the position is, as
+/// a fraction.
+fn position_parts(keys: &[Keyframe], at: i64) -> (i64, i128, i128) {
+    let after = keys.partition_point(|key| key.at.0 <= at);
+    if after == 0 {
+        return (keys[0].value, 0, 1);
+    }
+    let start = keys[after - 1];
+    let Some(end) = keys.get(after) else {
+        return (start.value, 0, 1);
+    };
+    let span = i128::from(end.at.0 - start.at.0);
+    let offset = i128::from(at - start.at.0);
+    let (part, whole) = progress(start.interpolation, offset, span);
+    let travel = i128::from(end.value) - i128::from(start.value);
+    (start.value, travel * part, whole)
+}
+
+/// How far along a segment is after `offset` of its `span` frames, as a
+/// fraction. Exact for every kind except a hand-drawn timing curve, which has
+/// the millionth steps every other curve in the project has.
+fn progress(kind: KeyframeInterpolation, offset: i128, span: i128) -> (i128, i128) {
+    let left = span - offset;
+    match kind {
+        KeyframeInterpolation::Hold => (0, 1),
+        KeyframeInterpolation::Linear => (offset, span),
+        KeyframeInterpolation::EaseIn => (offset * offset, span * span),
+        KeyframeInterpolation::EaseOut => (offset * (span + left), span * span),
+        KeyframeInterpolation::EaseInOut => (
+            offset * offset * (3 * span - 2 * offset),
+            span * span * span,
+        ),
+        KeyframeInterpolation::Bezier { x1, y1, x2, y2 } if (x1, x2) == EVEN_TIME => {
+            let (y1, y2) = (i128::from(y1), i128::from(y2));
+            let bend = 3 * offset * left * (left * y1 + offset * y2);
+            let full = i128::from(u8::MAX);
+            (
+                bend + full * offset * offset * offset,
+                full * span * span * span,
+            )
+        }
+        KeyframeInterpolation::Bezier { .. } => {
+            let scale = i128::from(crate::CURVE_SCALE);
+            let elapsed = i64::try_from(offset * scale / span).unwrap_or(crate::CURVE_SCALE);
+            (i128::from(crate::ease_kernel(elapsed, kind)), scale)
+        }
+    }
+}
+
+/// The whole source frame a position lies in.
+#[must_use]
+pub(crate) const fn frame_of(position: i64) -> i64 {
+    position.div_euclid(MILLI_FRAMES)
+}
+
+impl TimeRemap {
+    /// The position at clip frame `local`, in thousandths of a source frame.
+    #[must_use]
+    pub fn position(&self, local: TimeCode) -> i64 {
+        source_position(&self.curve.keyframes, local.0)
+    }
+
+    fn moment(&self, source: &Range<TimeCode>, local: TimeCode) -> SourceMoment {
+        let position = self.position(local);
+        let last = source.end.0.saturating_sub(1);
+        let frame = frame_of(position);
+        let part = u16::try_from(position.rem_euclid(MILLI_FRAMES)).unwrap_or(0);
+        let mixes = self.sampling == FrameSampling::Blend && frame >= source.start.0;
+        SourceMoment {
+            frame: TimeCode(frame.min(last).max(source.start.0)),
+            next: if mixes && frame < last { part } else { 0 },
+        }
+    }
+
+    /// Check the curve by itself, whatever clip it is on.
+    ///
+    /// # Errors
+    /// Returns what is wrong with it.
+    pub fn check(&self) -> Result<(), &'static str> {
+        let keys = &self.curve.keyframes;
+        if keys.is_empty() {
+            return Err("a speed curve needs at least one point");
+        }
+        if keys.len() > TIME_REMAP_KEYS_MAX {
+            return Err("a speed curve can have at most 4096 points");
+        }
+        if self.curve.motion.is_some() {
+            return Err("a speed curve cannot refit itself to a new length");
+        }
+        if keys.windows(2).any(|pair| pair[1].at <= pair[0].at) {
+            return Err("the points of a speed curve must be in time order");
+        }
+        if self.duration.0 < 1 {
+            return Err("a clip with a speed curve must last at least one frame");
+        }
+        if self.duration.0 > TIME_REMAP_FRAMES_MAX {
+            return Err("a clip with a speed curve is too long");
+        }
+        if keys
+            .iter()
+            .any(|key| key.at.0.unsigned_abs() > TIME_REMAP_FRAMES_MAX.unsigned_abs())
+        {
+            return Err("a point of the speed curve is too far from the clip");
+        }
+        if keys
+            .iter()
+            .any(|key| key.value.unsigned_abs() > TIME_REMAP_POSITION_MAX.unsigned_abs())
+        {
+            return Err("a point of the speed curve is too far into the source");
+        }
+        Ok(())
+    }
+
+    /// The lowest and highest whole source frames shown, however far out of the
+    /// source they lie. A segment never leaves the span of its two ends, so
+    /// only the points and the clip's edges matter.
+    fn frames_reached(&self) -> (i64, i64) {
+        let last = self.duration.0 - 1;
+        let inside = (self.curve.keyframes.iter())
+            .map(|key| key.at.0)
+            // The frame before a point ends a held segment.
+            .flat_map(|at| [at - 1, at])
+            .filter(|at| (0..=last).contains(at));
+        [0, last]
+            .into_iter()
+            .chain(inside)
+            .map(|at| frame_of(source_position(&self.curve.keyframes, at)))
+            .fold((i64::MAX, i64::MIN), |(low, high), frame| {
+                (low.min(frame), high.max(frame))
+            })
+    }
+
+    /// The source frames the clip shows, first to one past the last. `end` is
+    /// where the source stops, if it does.
+    ///
+    /// The last frame may round one past the end, as a constant speed's can,
+    /// and then shows the source's last frame.
+    ///
+    /// # Errors
+    /// Returns what is wrong with the curve, or that it leaves the source.
+    pub fn source_range(&self, end: Option<TimeCode>) -> Result<Range<TimeCode>, &'static str> {
+        self.check()?;
+        let (low, high) = self.frames_reached();
+        if low < 0 {
+            return Err("the speed curve plays past the start of the source");
+        }
+        let past = high + 1;
+        let past = match end {
+            Some(end) if past > end.0.saturating_add(1) => {
+                return Err("the speed curve plays past the end of the source");
+            }
+            Some(end) => past.min(end.0),
+            None => past,
+        };
+        if past <= low {
+            return Err("the speed curve plays past the end of the source");
+        }
+        Ok(TimeCode(low)..TimeCode(past))
+    }
+
+    /// Every run of clip frames that shows one of the `wanted` source frames,
+    /// in order.
+    fn showing(&self, source: &Range<TimeCode>, wanted: &Range<TimeCode>) -> Vec<Range<TimeCode>> {
+        let shown = |local| self.moment(source, TimeCode(local)).frame;
+        let end = self.duration.0;
+        // The curve only turns at a point, and a held stretch ends the frame
+        // before one, so between these it goes one way.
+        let mut stops: Vec<i64> = (self.curve.keyframes.iter())
+            .flat_map(|key| [key.at.0, key.at.0 + 1])
+            .filter(|at| (1..end).contains(at))
+            .chain([end])
+            .collect();
+        stops.dedup();
+        let mut runs: Vec<Range<TimeCode>> = Vec::new();
+        let mut from = 0;
+        for to in stops {
+            let rising = shown(from) <= shown(to - 1);
+            let first = |reached: &dyn Fn(TimeCode) -> bool| {
+                let (mut low, mut high) = (from, to);
+                while low < high {
+                    let middle = low + (high - low) / 2;
+                    if reached(shown(middle)) {
+                        high = middle;
+                    } else {
+                        low = middle + 1;
+                    }
+                }
+                TimeCode(low)
+            };
+            let run = if rising {
+                first(&|at| at >= wanted.start)..first(&|at| at >= wanted.end)
+            } else {
+                first(&|at| at < wanted.end)..first(&|at| at < wanted.start)
+            };
+            from = to;
+            if run.is_empty() {
+                continue;
+            }
+            match runs.last_mut() {
+                Some(last) if last.end == run.start => last.end = run.end,
+                _ => runs.push(run),
+            }
+        }
+        runs
+    }
+
+    /// The same frames in the opposite order.
+    #[must_use]
+    pub fn mirrored(&self) -> Self {
+        let last = self.duration.0 - 1;
+        let keys = &self.curve.keyframes;
+        let mut keyframes = Vec::with_capacity(keys.len());
+        for (index, key) in keys.iter().enumerate().rev() {
+            // The segment that led up to this point now leads away from it.
+            let before = index.checked_sub(1).map(|before| keys[before]);
+            let shape = before.map_or(KeyframeInterpolation::Linear, |key| key.interpolation);
+            let at = TimeCode(last - key.at.0);
+            keyframes.push(Keyframe {
+                at,
+                interpolation: backwards(shape),
+                ..*key
+            });
+            if let Some(before) = before
+                && shape == KeyframeInterpolation::Hold
+                && key.at.0 - before.at.0 > 1
+            {
+                // It held the other end's frame right up to this one.
+                keyframes.push(Keyframe {
+                    at: TimeCode(at.0 + 1),
+                    value: before.value,
+                    interpolation: KeyframeInterpolation::Hold,
+                    ..*key
+                });
+            }
+        }
+        Self {
+            curve: AutomationCurve {
+                keyframes,
+                motion: None,
+            },
+            duration: self.duration,
+            sampling: self.sampling,
+        }
+    }
+
+    /// How many more frames an end of the clip could show, up to `most`, before
+    /// the curve leaves the source, which stops at `end` if it does.
+    #[must_use]
+    pub fn spare(&self, end: Option<TimeCode>, at_start: bool, most: i64) -> i64 {
+        let plays = |more: i64| {
+            let delta = TimeCode(if at_start { -more } else { 0 });
+            let duration = TimeCode(self.duration.0.saturating_add(more));
+            self.trimmed(delta, duration).source_range(end).is_ok()
+        };
+        let (mut good, mut bad) = (0, most.clamp(0, TIME_REMAP_FRAMES_MAX) + 1);
+        while bad - good > 1 {
+            let middle = good + (bad - good) / 2;
+            if plays(middle) {
+                good = middle;
+            } else {
+                bad = middle;
+            }
+        }
+        good
+    }
+
+    /// The same curve for a clip whose first frame moves by `delta` and that
+    /// lasts `duration`. Every frame it still has shows what it showed.
+    #[must_use]
+    pub fn trimmed(&self, delta: TimeCode, duration: TimeCode) -> Self {
+        Self {
+            curve: crate::rebase_clip_curve_keep_outside(&self.curve, delta),
+            duration,
+            sampling: self.sampling,
+        }
+    }
+}
+
+/// A segment's shape, read from its other end.
+const fn backwards(shape: KeyframeInterpolation) -> KeyframeInterpolation {
+    match shape {
+        KeyframeInterpolation::EaseIn => KeyframeInterpolation::EaseOut,
+        KeyframeInterpolation::EaseOut => KeyframeInterpolation::EaseIn,
+        KeyframeInterpolation::Bezier { x1, y1, x2, y2 } => KeyframeInterpolation::Bezier {
+            x1: u8::MAX - x2,
+            y1: u8::MAX - y2,
+            x2: u8::MAX - x1,
+            y2: u8::MAX - y1,
+        },
+        other => other,
+    }
+}
+
+/// Why a clip cannot have the speed curve it has or was given.
+pub(crate) fn refused(clip: &Clip, reason: &'static str) -> OpError {
+    OpError::InvalidTimeRemap {
+        clip: clip.id,
+        reason,
+    }
+}
+
+#[cfg(test)]
+#[path = "time_remap_tests.rs"]
+mod tests;

@@ -547,6 +547,13 @@ pub struct Clip {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(default)]
     pub track_matte: Option<crate::TrackMatte>,
+    /// MO4: a changing speed for a media or composite clip. It replaces
+    /// `speed_percent`, which stays as the constant speed to go back to, and
+    /// `source_range` is then the source frames the clip shows. The clip is
+    /// silent. Default none, skipped when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(default)]
+    pub time_remap: Option<Box<crate::TimeRemap>>,
 }
 
 const fn default_clip_speed() -> u32 {
@@ -581,6 +588,7 @@ impl Clip {
             enabled_curve: None,
             blend_mode: BlendMode::Normal,
             track_matte: None,
+            time_remap: None,
         }
     }
 
@@ -614,20 +622,6 @@ impl Clip {
             None => Vec::new(),
         }
     }
-}
-
-/// Return the frame rate at which a clip consumes its source, honoring its
-/// playback speed. Every source-to-project mapping for a clip must go through
-/// this — never scale fps at a call site.
-///
-/// # Errors
-///
-/// Returns [`crate::TimeMappingError`] when the scaled rate is invalid.
-pub fn clip_effective_fps(
-    asset_fps: crate::Rational,
-    clip: &Clip,
-) -> Result<crate::Rational, crate::TimeMappingError> {
-    crate::speed_scaled_fps(asset_fps, clip.speed_percent)
 }
 
 // Serde's `skip_serializing_if` callbacks receive references to the fields.
@@ -1797,11 +1791,11 @@ impl Document {
     ///
     /// Returns an error for a missing media asset or an unrepresentable frame-rate mapping.
     pub fn clip_duration(&self, clip: &Clip) -> Result<TimeCode, OpError> {
-        self.clip_duration_at_speed(clip, clip.speed_percent)
+        self.timeline().clip_duration(clip)
     }
 
-    /// [`Document::clip_duration`] as if the clip played at `speed_percent`,
-    /// without building a re-speeded copy of the clip.
+    /// [`Document::clip_duration`] as if the clip played at `speed_percent`
+    /// throughout, without building a re-speeded copy of the clip.
     ///
     /// # Errors
     ///
@@ -1814,7 +1808,8 @@ impl Document {
         self.clip_duration_at(clip, speed_percent, self.fps)
     }
 
-    /// A clip's duration on a timeline running at `timeline_fps`.
+    /// How long the source frames of a clip last at one speed on a timeline
+    /// running at `timeline_fps`.
     pub(crate) fn clip_duration_at(
         &self,
         clip: &Clip,
@@ -2263,6 +2258,7 @@ mod tests {
             speed_percent: 100,
             blend_mode: crate::BlendMode::Normal,
             track_matte: None,
+            time_remap: None,
         }
     }
 

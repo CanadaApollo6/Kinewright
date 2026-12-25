@@ -10,7 +10,7 @@ use crate::{
     MediaCounts, MediaKind, MediaSourceFingerprint, MotionFollower, MotionTrack, OpenComposite,
     Operation, PanLaw, ParamValue, PastedClip, Rational, RelinkCandidate, RemoteLocator,
     SolidColor, SourceSelect, StringOut, StringOutId, SyncGroup, SyncGroupId, SyncGroupMember,
-    TemplateField, TemplateFields, TimeCode, Title, Track, TrackId, TrackKind, TrackMix,
+    TemplateField, TemplateFields, TimeCode, TimeRemap, Title, Track, TrackId, TrackKind, TrackMix,
     Transition,
 };
 use std::{collections::BTreeMap, mem::size_of, path::PathBuf};
@@ -95,6 +95,7 @@ inline!(
     ColorContext,
     BlendMode,
     crate::TrackMatte,
+    crate::FrameSampling,
     PanLaw,
     LutAssetKind,
     SolidColor,
@@ -322,7 +323,8 @@ fields!(Clip {
     enabled,
     enabled_curve,
     blend_mode,
-    track_matte
+    track_matte,
+    time_remap
 });
 fields!(Track {
     id,
@@ -536,6 +538,11 @@ impl<T: Preserve> Preserve for Box<T> {
     }
 }
 fields!(AutomationCurve { keyframes, motion });
+fields!(TimeRemap {
+    curve,
+    duration,
+    sampling
+});
 fields!(Keyframe {
     at,
     value,
@@ -1005,6 +1012,14 @@ impl Heap for Operation {
                 fps,
                 keep_shapes: _,
             } => fps.measured(layout),
+            Self::SetClipTimeRemap { clip, remap } => {
+                sum([clip.measured(layout), remap.measured(layout)])
+            }
+            Self::TrimRemappedClip { clip, start, end } => sum([
+                clip.measured(layout),
+                start.measured(layout),
+                end.measured(layout),
+            ]),
         }
     }
 }

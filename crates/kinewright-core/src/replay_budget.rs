@@ -139,6 +139,12 @@ fn clip_payload(clip: &Clip) -> Result<u64, BudgetError> {
                 allocation::<crate::Keyframe>(curve.keyframes.capacity())?,
             ])
         })?,
+        clip.time_remap.as_ref().map_or(Ok(0), |remap| {
+            sum([
+                size_of::<crate::TimeRemap>() as u64 + 16,
+                allocation::<crate::Keyframe>(remap.curve.keyframes.capacity())?,
+            ])
+        })?,
     ])
 }
 
@@ -188,6 +194,7 @@ fn transport_clip_payload(clip: &Clip) -> Result<u64, BudgetError> {
     for curve in [
         clip.audio_gain_curve.as_deref(),
         clip.enabled_curve.as_deref(),
+        clip.time_remap.as_ref().map(|remap| &remap.curve),
     ]
     .into_iter()
     .flatten()
@@ -357,6 +364,8 @@ pub(crate) fn operation_workspace_bytes(
         | Operation::ReplaceClip { .. }
         | Operation::FitToFill { .. }
         | Operation::SetClipSpeed { .. }
+        | Operation::SetClipTimeRemap { .. }
+        | Operation::TrimRemappedClip { .. }
         | Operation::ConvertLegacyLook { .. }
         | Operation::SetTitleParam { .. }
         | Operation::SetEffectParam { .. }

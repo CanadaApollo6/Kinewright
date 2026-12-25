@@ -1,0 +1,376 @@
+use super::*;
+use crate::{AssetId, ClipContent, ClipId};
+
+/// A fixed-seed generator, so a failure repeats.
+struct Random(u64);
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn range(&mut self, range: Range<i64>) -> i64 {
+        let span = u64::try_from(range.end - range.start).unwrap();
+        range.start + i64::try_from(self.next() % span).unwrap()
+    }
+    fn byte(&mut self) -> u8 {
+        u8::try_from(self.next() % 256).unwrap()
+    }
+    fn easing(&mut self) -> KeyframeInterpolation {
+        match self.next() % 7 {
+            0 => KeyframeInterpolation::Hold,
+            1 | 2 => KeyframeInterpolation::Linear,
+            3 => KeyframeInterpolation::EaseIn,
+            4 => KeyframeInterpolation::EaseOut,
+            5 => KeyframeInterpolation::EaseInOut,
+            _ => KeyframeInterpolation::Bezier {
+                x1: EVEN_TIME.0,
+                y1: self.byte(),
+                x2: EVEN_TIME.1,
+                y2: self.byte(),
+            },
+        }
+    }
+    fn curve(&mut self, points: usize) -> AutomationCurve {
+        let mut at = self.range(-40..20);
+        let keyframes = (0..points)
+            .map(|_| {
+                let made = key(at, self.range(0..500_000), self.easing());
+                at += self.range(1..40);
+                made
+            })
+            .collect();
+        AutomationCurve {
+            keyframes,
+            motion: None,
+        }
+    }
+    fn remap(&mut self) -> TimeRemap {
+        let points = usize::try_from(self.range(1..9)).unwrap();
+        TimeRemap {
+            curve: self.curve(points),
+            duration: TimeCode(self.range(1..200)),
+            sampling: FrameSampling::Nearest,
+        }
+    }
+}
+
+fn key(at: i64, value: i64, interpolation: KeyframeInterpolation) -> Keyframe {
+    Keyframe {
+        at: TimeCode(at),
+        value,
+        interpolation,
+        tangent_in: 0,
+        tangent_out: 0,
+    }
+}
+
+/// The curve worked out the long way: a walk over every point, and each easing
+/// as a cubic in Bernstein form with thirds and 255ths as whole numbers.
+fn slow_position(keys: &[Keyframe], at: i64) -> i64 {
+    if at < keys[0].at.0 {
+        return keys[0].value;
+    }
+    for pair in keys.windows(2) {
+        if at < pair[0].at.0 || at >= pair[1].at.0 {
+            continue;
+        }
+        let whole = i128::from(pair[1].at.0 - pair[0].at.0);
+        let t = i128::from(at - pair[0].at.0);
+        let u = whole - t;
+        // Progress at the two handles, in thirds of 255.
+        let (one, two) = match pair[0].interpolation {
+            KeyframeInterpolation::Hold => return pair[0].value,
+            KeyframeInterpolation::Linear => (255, 510),
+            KeyframeInterpolation::EaseIn => (0, 255),
+            KeyframeInterpolation::EaseOut => (510, 765),
+            KeyframeInterpolation::EaseInOut => (0, 765),
+            KeyframeInterpolation::Bezier { y1, y2, .. } => {
+                (3 * i128::from(y1), 3 * i128::from(y2))
+            }
+        };
+        let (from, to) = (i128::from(pair[0].value), i128::from(pair[1].value));
+        let scale = 765 * whole * whole * whole;
+        let progress = 3 * u * u * t * one + 3 * u * t * t * two + 765 * t * t * t;
+        let sum = from * (scale - progress) + to * progress;
+        return i64::try_from(sum.div_euclid(scale)).unwrap();
+    }
+    keys[keys.len() - 1].value
+}
+
+fn clip(remap: Option<TimeRemap>, speed_percent: u32, source_range: Range<TimeCode>) -> Clip {
+    Clip {
+        asset: AssetId(1),
+        speed_percent,
+        time_remap: remap.map(Box::new),
+        ..Clip::showing(ClipId(1), ClipContent::Media, source_range, TimeCode::ZERO)
+    }
+}
+
+#[test]
+fn every_position_matches_the_curve_worked_out_the_long_way() {
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    for _ in 0..4_000 {
+        let remap = random.remap();
+        for at in -50..remap.duration.0 + 50 {
+            assert_eq!(
+                source_position(&remap.curve.keyframes, at),
+                slow_position(&remap.curve.keyframes, at),
+                "frame {at} of {remap:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_position_never_leaves_the_span_of_its_two_points() {
+    let mut random = Random(77);
+    for _ in 0..4_000 {
+        let mut remap = random.remap();
+        for key in &mut remap.curve.keyframes {
+            // Any hand-drawn curve too, not only the ones with even time.
+            if matches!(key.interpolation, KeyframeInterpolation::Bezier { .. }) {
+                key.interpolation = KeyframeInterpolation::Bezier {
+                    x1: random.byte(),
+                    y1: random.byte(),
+                    x2: random.byte(),
+                    y2: random.byte(),
+                };
+            }
+        }
+        for pair in remap.curve.keyframes.windows(2) {
+            let (low, high) = (
+                pair[0].value.min(pair[1].value),
+                pair[0].value.max(pair[1].value),
+            );
+            for at in pair[0].at.0..=pair[1].at.0 {
+                assert!((low..=high).contains(&remap.position(TimeCode(at))));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_straight_line_shows_what_a_constant_speed_does() {
+    let rates = [
+        (24, 1),
+        (25, 1),
+        (30, 1),
+        (60, 1),
+        (30_000, 1001),
+        (24_000, 1001),
+    ]
+    .map(|(n, d)| Rational::new(n, d).unwrap());
+    let mut random = Random(5);
+    let mut whole = 0;
+    for _ in 0..3_000 {
+        let source_fps = rates[usize::try_from(random.range(0..6)).unwrap()];
+        let project = rates[usize::try_from(random.range(0..6)).unwrap()];
+        let speed = u32::try_from(random.range(10..1_000)).unwrap();
+        let range = TimeCode(random.range(0..500))..TimeCode(100_000);
+        let constant = clip(None, speed, range.clone());
+        // One whole cycle of the ratio is an exact number of source frames.
+        let rate = crate::speed_scaled_fps(source_fps, speed).unwrap();
+        let up = i128::from(rate.numerator()) * i128::from(project.denominator());
+        let down = i128::from(rate.denominator()) * i128::from(project.numerator());
+        let (mut a, mut b) = (up, down);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        let (up, down) = (
+            i64::try_from(up / a).unwrap(),
+            i64::try_from(down / a).unwrap(),
+        );
+        if down > 10_000 {
+            continue;
+        }
+        whole += 1;
+        let start = range.start.0 * MILLI_FRAMES;
+        let line = TimeRemap {
+            curve: AutomationCurve {
+                keyframes: vec![
+                    key(0, start, KeyframeInterpolation::Linear),
+                    key(
+                        down,
+                        start + up * MILLI_FRAMES,
+                        KeyframeInterpolation::Linear,
+                    ),
+                ],
+                motion: None,
+            },
+            duration: TimeCode(down),
+            sampling: FrameSampling::Nearest,
+        };
+        let ramped = clip(Some(line), 100, range.clone());
+        for at in (0..=down.min(300)).map(TimeCode) {
+            let show = |clip: &Clip| {
+                clip_time_map(source_fps, clip)
+                    .unwrap()
+                    .moment(&range, at, project)
+                    .unwrap()
+            };
+            assert_eq!(show(&ramped), show(&constant), "{speed}% at {at}");
+        }
+    }
+    assert!(whole > 500, "only {whole} exact ratios were compared");
+}
+
+#[test]
+fn the_source_range_is_the_frames_shown() {
+    let mut random = Random(11);
+    for _ in 0..4_000 {
+        let remap = random.remap();
+        let shown: Vec<_> = (0..remap.duration.0)
+            .map(|at| slow_position(&remap.curve.keyframes, at).div_euclid(MILLI_FRAMES))
+            .collect();
+        let (low, high) = (*shown.iter().min().unwrap(), *shown.iter().max().unwrap());
+        assert_eq!(
+            remap.source_range(None),
+            Ok(TimeCode(low)..TimeCode(high + 1)),
+            "{remap:?}"
+        );
+        // One frame past the end shows the last frame, as constant speed does.
+        if high > low {
+            assert_eq!(
+                remap.source_range(Some(TimeCode(high))),
+                Ok(TimeCode(low)..TimeCode(high))
+            );
+        }
+        assert!(remap.source_range(Some(TimeCode(high - 1))).is_err());
+    }
+}
+
+#[test]
+fn every_run_that_shows_a_source_frame_is_found() {
+    let mut random = Random(23);
+    for _ in 0..4_000 {
+        let remap = random.remap();
+        let reached = (0..remap.duration.0)
+            .map(|local| frame_of(slow_position(&remap.curve.keyframes, local)))
+            .collect::<Vec<_>>();
+        let low = *reached.iter().min().unwrap();
+        let source = TimeCode(low)..TimeCode(reached.iter().max().unwrap() + 1);
+        let start = random.range(low - 3..source.end.0 + 3);
+        let wanted = TimeCode(start)..TimeCode(start + random.range(1..6));
+        let map = ClipTimeMap::Remap(&remap);
+        let runs = map.showing(&source, &wanted, Rational::default()).unwrap();
+        assert!(
+            runs.windows(2).all(|pair| pair[0].end < pair[1].start),
+            "{runs:?}"
+        );
+        for (local, frame) in (0..).zip(&reached) {
+            assert_eq!(
+                runs.iter().any(|run| run.contains(&TimeCode(local))),
+                wanted.contains(&TimeCode(*frame)),
+                "{wanted:?} at {local} in {remap:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_mirrored_curve_shows_every_frame_in_the_opposite_order() {
+    let mut random = Random(29);
+    for _ in 0..4_000 {
+        let remap = random.remap();
+        let mirrored = remap.mirrored();
+        let last = remap.duration.0 - 1;
+        for at in 0..=last {
+            assert_eq!(
+                mirrored.position(TimeCode(last - at)),
+                remap.position(TimeCode(at)),
+                "{at} in {remap:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn blending_mixes_the_next_frame_except_at_the_last() {
+    let mut remap = TimeRemap {
+        curve: AutomationCurve {
+            keyframes: vec![
+                key(0, 0, KeyframeInterpolation::Linear),
+                key(40, 10_000, KeyframeInterpolation::Linear),
+            ],
+            motion: None,
+        },
+        duration: TimeCode(40),
+        sampling: FrameSampling::Blend,
+    };
+    let range = remap.source_range(Some(TimeCode(10))).unwrap();
+    let show = |remap: &TimeRemap, at| {
+        let it = remap.moment(&range, TimeCode(at));
+        (it.frame.0, it.next)
+    };
+    assert_eq!(
+        (0..5).map(|at| show(&remap, at)).collect::<Vec<_>>(),
+        [(0, 0), (0, 250), (0, 500), (0, 750), (1, 0)]
+    );
+    assert_eq!(show(&remap, 39), (9, 0), "there is no frame after the last");
+    remap.sampling = FrameSampling::Nearest;
+    assert_eq!(show(&remap, 3), (0, 0));
+}
+
+#[test]
+fn curves_that_cannot_play_are_refused() {
+    let good = Random(3).remap();
+    assert_eq!(good.check(), Ok(()));
+    let bad = |change: &dyn Fn(&mut TimeRemap)| {
+        let mut remap = good.clone();
+        change(&mut remap);
+        assert!(remap.check().is_err(), "{remap:?}");
+    };
+    bad(&|remap| remap.curve.keyframes.clear());
+    bad(&|remap| remap.duration = TimeCode(0));
+    bad(&|remap| remap.duration = TimeCode(TIME_REMAP_FRAMES_MAX + 1));
+    bad(&|remap| remap.curve.keyframes[0].at = TimeCode(i64::MIN));
+    bad(&|remap| remap.curve.keyframes[0].value = i64::MIN);
+    bad(&|remap| {
+        let first = remap.curve.keyframes[0];
+        remap.curve.keyframes.insert(0, first);
+    });
+    bad(&|remap| {
+        remap.curve.keyframes = (0..=4_096)
+            .map(|at| key(at, 0, KeyframeInterpolation::Linear))
+            .collect();
+    });
+}
+
+#[test]
+fn the_largest_curve_allowed_does_not_overflow() {
+    for interpolation in [
+        KeyframeInterpolation::Linear,
+        KeyframeInterpolation::EaseInOut,
+        KeyframeInterpolation::Bezier {
+            x1: EVEN_TIME.0,
+            y1: 255,
+            x2: EVEN_TIME.1,
+            y2: 255,
+        },
+    ] {
+        let remap = TimeRemap {
+            curve: AutomationCurve {
+                keyframes: vec![
+                    key(-TIME_REMAP_FRAMES_MAX, 0, interpolation),
+                    key(
+                        TIME_REMAP_FRAMES_MAX,
+                        TIME_REMAP_POSITION_MAX,
+                        interpolation,
+                    ),
+                ],
+                motion: None,
+            },
+            duration: TimeCode(TIME_REMAP_FRAMES_MAX),
+            sampling: FrameSampling::Nearest,
+        };
+        assert_eq!(remap.check(), Ok(()));
+        for at in [-TIME_REMAP_FRAMES_MAX + 1, 0, TIME_REMAP_FRAMES_MAX - 1] {
+            assert_eq!(
+                remap.position(TimeCode(at)),
+                slow_position(&remap.curve.keyframes, at)
+            );
+        }
+    }
+}

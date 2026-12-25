@@ -1,0 +1,662 @@
+//! MO4: edits to clips whose speed follows a curve keep the frame shown at
+//! every point of the timeline. Each edit runs on random curves and is
+//! compared with a frame-by-frame reading of the timeline before it.
+
+use std::collections::BTreeMap;
+
+use kinewright_core::*;
+
+const V1: TrackId = TrackId(1);
+const A1: TrackId = TrackId(2);
+const FRAMES: i64 = 1_000;
+
+struct Random(u64);
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    /// A number from `low` up to but not including `high`.
+    fn range(&mut self, low: i64, high: i64) -> i64 {
+        low + i64::try_from(self.next() % u64::try_from(high - low).unwrap()).unwrap()
+    }
+    fn curve(&mut self) -> AutomationCurve {
+        let mut at = self.range(-60, 10);
+        let keyframes = (0..self.range(1, 7))
+            .map(|_| {
+                let interpolation = match self.next() % 7 {
+                    0 => KeyframeInterpolation::Hold,
+                    1 => KeyframeInterpolation::EaseIn,
+                    2 => KeyframeInterpolation::EaseOut,
+                    3 => KeyframeInterpolation::EaseInOut,
+                    4 => KeyframeInterpolation::Bezier {
+                        x1: 85,
+                        y1: u8::try_from(self.range(0, 256)).unwrap(),
+                        x2: 170,
+                        y2: u8::try_from(self.range(0, 256)).unwrap(),
+                    },
+                    _ => KeyframeInterpolation::Linear,
+                };
+                let made = key(at, self.range(0, FRAMES * 1_000), interpolation);
+                at += self.range(1, 60);
+                made
+            })
+            .collect();
+        AutomationCurve {
+            keyframes,
+            motion: None,
+        }
+    }
+    fn remap(&mut self) -> TimeRemap {
+        TimeRemap {
+            curve: self.curve(),
+            duration: TimeCode(self.range(2, 120)),
+            sampling: FrameSampling::Nearest,
+        }
+    }
+}
+
+fn key(at: i64, value: i64, interpolation: KeyframeInterpolation) -> Keyframe {
+    Keyframe {
+        at: TimeCode(at),
+        value,
+        interpolation,
+        tangent_in: 0,
+        tangent_out: 0,
+    }
+}
+
+fn line(points: &[(i64, i64)], duration: i64) -> TimeRemap {
+    TimeRemap {
+        curve: AutomationCurve {
+            keyframes: (points.iter())
+                .map(|(at, value)| key(*at, *value, KeyframeInterpolation::Linear))
+                .collect(),
+            motion: None,
+        },
+        duration: TimeCode(duration),
+        sampling: FrameSampling::Nearest,
+    }
+}
+
+fn asset(id: u64) -> MediaAsset {
+    MediaAsset {
+        remote_locator: None,
+        id: AssetId(id),
+        path: format!("/media/{id}.mov").into(),
+        name: format!("recording {id}"),
+        duration: TimeCode(FRAMES),
+        // Unlike the project's rate, which a curve does not depend on.
+        fps: Rational::new(60, 1).unwrap(),
+        kind: MediaKind::AudioVideo,
+        resolution: Some((1920, 1080)),
+        source_fingerprint: MediaSourceFingerprint::unknown(),
+        color_description: ColorDescription::default(),
+        assumed_from: None,
+    }
+}
+
+fn project() -> Document {
+    let mut document = Document {
+        fps: Rational::new(30, 1).unwrap(),
+        resolution: (1920, 1080),
+        media_pool: vec![asset(1), asset(2), asset(3)],
+        ..Document::default()
+    };
+    for (id, kind) in [(V1, TrackKind::Video), (A1, TrackKind::Audio)] {
+        let track = Track {
+            id,
+            kind,
+            name: None,
+            sync_lock: true,
+            clips: Vec::new(),
+        };
+        apply(&mut document, &Operation::AddTrack { track });
+    }
+    document
+}
+
+fn apply(document: &mut Document, operation: &Operation) {
+    if let Err(error) = operation.apply(document) {
+        panic!("{operation:?}: {error}");
+    }
+    document.validate().expect("the project stays valid");
+}
+
+fn place(document: &mut Document, track: TrackId, asset: u64, at: i64, frames: i64) -> ClipId {
+    let clip = document.next_clip_id().unwrap();
+    apply(
+        document,
+        &Operation::AddClip {
+            track,
+            asset: AssetId(asset),
+            at: TimeCode(at),
+            source: TimeCode(0)..TimeCode(frames * 2),
+        },
+    );
+    clip
+}
+
+fn ramp(document: &mut Document, clip: ClipId, remap: &TimeRemap) {
+    let remap = remap.clone();
+    apply(document, &Operation::SetClipTimeRemap { clip, remap });
+}
+
+fn end_of(document: &Document, clip: &Clip) -> i64 {
+    clip.timeline_start.0 + document.clip_duration(clip).unwrap().0
+}
+
+type Shown = BTreeMap<(TrackId, i64), (AssetId, TimeCode)>;
+
+/// The source frame shown at every frame of every track.
+fn shown(document: &Document) -> Shown {
+    let mut shown = Shown::new();
+    for track in &document.tracks {
+        for clip in &track.clips {
+            let source = document.asset(clip.asset).unwrap();
+            let map = clip_time_map(source.fps, clip).unwrap();
+            for local in 0..document.clip_duration(clip).unwrap().0 {
+                let moment = map
+                    .moment(&clip.source_range, TimeCode(local), document.fps)
+                    .unwrap();
+                let at = clip.timeline_start.0 + local;
+                let earlier = shown.insert((track.id, at), (clip.asset, moment.frame));
+                assert_eq!(earlier, None, "two clips at frame {at}");
+            }
+        }
+    }
+    shown
+}
+
+/// One clip with a random curve at frame 200, alone on the video track.
+fn ramped(random: &mut Random) -> (Document, ClipId, TimeRemap) {
+    let mut document = project();
+    let clip = place(&mut document, V1, 1, 200, 30);
+    let remap = random.remap();
+    ramp(&mut document, clip, &remap);
+    (document, clip, remap)
+}
+
+#[test]
+fn a_split_shows_the_same_frames() {
+    let mut random = Random(1);
+    for _ in 0..3_000 {
+        let (mut document, _, remap) = ramped(&mut random);
+        let before = shown(&document);
+        for _ in 0..3 {
+            let clips = &document.tracks[0].clips;
+            let index = usize::try_from(random.range(0, i64::try_from(clips.len()).unwrap()));
+            let clip = &clips[index.unwrap()];
+            let length = document.clip_duration(clip).unwrap().0;
+            if length < 2 {
+                continue;
+            }
+            let at = TimeCode(clip.timeline_start.0 + random.range(1, length));
+            let clip = clip.id;
+            apply(&mut document, &Operation::SplitClip { clip, at });
+            assert_eq!(shown(&document), before, "cut at {at}: {remap:?}");
+        }
+    }
+}
+
+#[test]
+fn a_trim_shows_the_same_frames_and_reveals_what_the_curve_holds() {
+    let mut random = Random(2);
+    for _ in 0..3_000 {
+        let (mut document, clip, remap) = ramped(&mut random);
+        let mut whole = document.clone();
+        ramp(
+            &mut whole,
+            clip,
+            &TimeRemap {
+                duration: TimeCode(400),
+                curve: AutomationCurve {
+                    keyframes: (remap.curve.keyframes.iter())
+                        .map(|key| Keyframe {
+                            at: TimeCode(key.at.0 + 150),
+                            ..*key
+                        })
+                        .collect(),
+                    motion: None,
+                },
+                ..remap
+            },
+        );
+        // The same curve, with 150 frames of it before the clip on show.
+        let whole = shown(&whole);
+        for _ in 0..3 {
+            let clip_now = document.clip(clip).unwrap();
+            let length = document.clip_duration(clip_now).unwrap().0;
+            let at = clip_now.timeline_start.0;
+            let start = random.range(-40, length);
+            let end = random.range(start + 1, length + 40);
+            apply(
+                &mut document,
+                &Operation::TrimRemappedClip {
+                    clip,
+                    start: TimeCode(start),
+                    end: TimeCode(end),
+                },
+            );
+            let now = shown(&document);
+            assert_eq!(now.len(), usize::try_from(end - start).unwrap());
+            for ((track, frame), picture) in &now {
+                assert!((at + start..at + end).contains(frame));
+                assert_eq!(whole.get(&(*track, frame + 150)), Some(picture));
+            }
+        }
+    }
+}
+
+/// Random curves on three clips that touch, and what they show.
+fn three(random: &mut Random) -> (Document, [ClipId; 3], Shown) {
+    let mut document = project();
+    let clips = [1, 2, 3].map(|asset| {
+        let clip = place(
+            &mut document,
+            V1,
+            asset,
+            i64::try_from(asset).unwrap() * 400,
+            30,
+        );
+        let remap = random.remap();
+        ramp(&mut document, clip, &remap);
+        clip
+    });
+    let mut at = 100;
+    for clip in clips {
+        let to = TimeCode(at);
+        let to_track = V1;
+        apply(&mut document, &Operation::MoveClip { clip, to_track, to });
+        at += document
+            .clip_duration(document.clip(clip).unwrap())
+            .unwrap()
+            .0;
+    }
+    let before = shown(&document);
+    (document, clips, before)
+}
+
+#[test]
+fn rolling_a_cut_and_sliding_a_clip_keep_the_frames_that_stay() {
+    let mut random = Random(3);
+    for _ in 0..3_000 {
+        let (document, [left, middle, right], before) = three(&mut random);
+        let ends = |clip| {
+            let clip = document.clip(clip).unwrap();
+            (clip.timeline_start.0, end_of(&document, clip))
+        };
+        let owner = |document: &Document| {
+            let mut owner = BTreeMap::new();
+            for clip in &document.tracks[0].clips {
+                for at in clip.timeline_start.0..end_of(document, clip) {
+                    owner.insert(at, clip.id);
+                }
+            }
+            owner
+        };
+
+        let mut rolled = document.clone();
+        let cut = random.range(ends(left).0 + 1, ends(middle).1);
+        apply(
+            &mut rolled,
+            &Operation::RollEdit {
+                left_clip: left,
+                right_clip: middle,
+                to: TimeCode(cut),
+            },
+        );
+        let (was, now) = (owner(&document), owner(&rolled));
+        for (at, picture) in shown(&rolled) {
+            assert_eq!(now[&at.1] == left, at.1 < cut);
+            if was[&at.1] == now[&at.1] {
+                assert_eq!(before[&at], picture, "frame {at:?}");
+            }
+        }
+
+        let mut slid = document.clone();
+        let (from, until) = ends(middle);
+        let to = random.range(ends(left).0 + 1, ends(right).1 - (until - from));
+        apply(
+            &mut slid,
+            &Operation::SlideClip {
+                clip: middle,
+                to: TimeCode(to),
+            },
+        );
+        let now = owner(&slid);
+        for (at, picture) in shown(&slid) {
+            if now[&at.1] == middle {
+                assert_eq!(before[&(V1, at.1 - to + from)], picture);
+            } else if was[&at.1] == now[&at.1] {
+                assert_eq!(before[&at], picture, "frame {at:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_slip_moves_every_frame_by_the_same_amount() {
+    let mut random = Random(4);
+    for _ in 0..2_000 {
+        let (mut document, clip, _) = ramped(&mut random);
+        let before = shown(&document);
+        let range = document.clip(clip).unwrap().source_range.clone();
+        let start = random.range(0, FRAMES - (range.end.0 - range.start.0) + 1);
+        apply(
+            &mut document,
+            &Operation::SlipClip {
+                clip,
+                new_source_in: TimeCode(start),
+            },
+        );
+        let moved = start - range.start.0;
+        for (at, (asset, frame)) in shown(&document) {
+            assert_eq!(before[&at], (asset, TimeCode(frame.0 - moved)));
+        }
+    }
+}
+
+#[test]
+fn dropping_another_clip_on_one_keeps_what_it_does_not_cover() {
+    let mut random = Random(5);
+    for _ in 0..2_000 {
+        let (mut document, _, _) = ramped(&mut random);
+        let before = shown(&document);
+        let frames = random.range(1, 30);
+        let other = place(&mut document, V1, 2, 0, frames);
+        let to = random.range(170, 330);
+        apply(
+            &mut document,
+            &Operation::OverwriteMove {
+                moves: vec![ClipMove {
+                    clip: other,
+                    to_track: V1,
+                    to: TimeCode(to),
+                }],
+            },
+        );
+        let after = shown(&document);
+        for (at, picture) in &before {
+            if !(to..to + frames).contains(&at.1) {
+                assert_eq!(after.get(at), Some(picture), "frame {at:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_shot_shows_the_frames_its_ramped_layers_showed() {
+    let mut random = Random(6);
+    for _ in 0..500 {
+        let (document, clips, before) = three(&mut random);
+        let mut made = document.clone();
+        let composite = made.next_composite_id().unwrap();
+        apply(
+            &mut made,
+            &Operation::MakeComposite {
+                composite,
+                name: "Shot".into(),
+                clips: clips.to_vec(),
+            },
+        );
+        let inside: Shown = shown(&made.opened_at(composite).unwrap())
+            .into_iter()
+            .map(|((_, at), picture)| ((V1, at + 100), picture))
+            .collect();
+        assert_eq!(inside, before);
+
+        // Trimming the shot and breaking it again cuts the ramps inside.
+        let outer = made.tracks[0].clips[0].clone();
+        let length = made.clip_duration(&outer).unwrap().0;
+        let start = random.range(0, length - 1);
+        let end = random.range(start + 1, length);
+        apply(
+            &mut made,
+            &Operation::TrimClip {
+                clip: outer.id,
+                new_source: TimeCode(start)..TimeCode(end),
+            },
+        );
+        let at = made.tracks[0].clips[0].timeline_start.0;
+        let clips = vec![outer.id];
+        apply(&mut made, &Operation::BreakComposite { clips });
+        let broken = shown(&made);
+        assert_eq!(broken.len(), usize::try_from(end - start).unwrap());
+        for ((_, frame), picture) in broken {
+            assert_eq!(before[&(V1, frame - at + start + 100)], picture);
+        }
+    }
+}
+
+#[test]
+fn a_shot_itself_can_be_ramped_split_and_trimmed() {
+    let mut document = project();
+    let clip = place(&mut document, V1, 1, 0, 200);
+    let composite = document.next_composite_id().unwrap();
+    let name = "Shot".to_owned();
+    let clips = vec![clip];
+    apply(
+        &mut document,
+        &Operation::MakeComposite {
+            composite,
+            name,
+            clips,
+        },
+    );
+    let shot = document.tracks[0].clips[0].id;
+    // Forward to frame 100, a hold, and back.
+    let points = [(0, 0), (50, 100_000), (70, 100_000), (120, 0)];
+    ramp(&mut document, shot, &line(&points, 120));
+    let picture = |document: &Document| -> Vec<i64> {
+        let fps = document.composite(composite).unwrap().fps;
+        (document.tracks[0].clips.iter())
+            .flat_map(|clip| {
+                let map = clip_time_map(fps, clip).unwrap();
+                let frames = document.clip_duration(clip).unwrap().0;
+                (0..frames)
+                    .map(|at| {
+                        map.moment(&clip.source_range, TimeCode(at), document.fps)
+                            .unwrap()
+                            .frame
+                            .0
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let before = picture(&document);
+    assert_eq!((before[25], before[60], before[95]), (50, 100, 50));
+    let (at, clip) = (TimeCode(60), shot);
+    apply(&mut document, &Operation::SplitClip { clip, at });
+    assert_eq!(picture(&document), before);
+    let (start, end) = (TimeCode(10), TimeCode(60));
+    apply(
+        &mut document,
+        &Operation::TrimRemappedClip { clip, start, end },
+    );
+    assert_eq!(picture(&document), before[10..]);
+    let clips = vec![shot];
+    assert!(matches!(
+        Operation::BreakComposite { clips }.apply(&mut document),
+        Err(OpError::CompositeNotBreakable { .. })
+    ));
+}
+
+#[test]
+fn copies_and_moves_keep_the_curve() {
+    let mut random = Random(7);
+    for _ in 0..500 {
+        let (mut document, clip, _) = ramped(&mut random);
+        let before = shown(&document);
+        let copy = document.clip(clip).unwrap().clone();
+        let length = document.clip_duration(&copy).unwrap().0;
+        let mut pasted = copy;
+        pasted.id = document.next_clip_id().unwrap();
+        pasted.timeline_start = TimeCode(600);
+        apply(
+            &mut document,
+            &Operation::PasteClips {
+                mode: ThreePointMode::Overwrite,
+                clips: vec![PastedClip {
+                    track: V1,
+                    clip: pasted,
+                }],
+                remove: Vec::new(),
+            },
+        );
+        let after = shown(&document);
+        for local in 0..length {
+            assert_eq!(after[&(V1, 600 + local)], before[&(V1, 200 + local)]);
+        }
+        apply(
+            &mut document,
+            &Operation::MoveClip {
+                clip,
+                to_track: V1,
+                to: TimeCode(0),
+            },
+        );
+        let after = shown(&document);
+        for local in 0..length {
+            assert_eq!(after[&(V1, local)], before[&(V1, 200 + local)]);
+        }
+    }
+}
+
+#[test]
+fn a_ramped_clip_is_silent_and_a_constant_speed_clears_the_curve() {
+    let mut document = project();
+    let clip = place(&mut document, V1, 1, 0, 100);
+    let heard = |document: &Document| document.clip(clip).unwrap().plays_in_real_time();
+    assert!(heard(&document));
+    ramp(&mut document, clip, &line(&[(0, 50_000), (100, 0)], 100));
+    assert!(!heard(&document), "it plays backwards");
+    let speed = |document: &mut Document, speed_percent| {
+        apply(
+            document,
+            &Operation::SetClipSpeed {
+                clip,
+                speed_percent,
+            },
+        );
+        document.clip(clip).unwrap().time_remap.is_some()
+    };
+    assert!(!speed(&mut document, 100));
+    assert!(heard(&document));
+    assert_eq!(
+        document.clip(clip).unwrap().source_range,
+        TimeCode(0)..TimeCode(51),
+        "the frames it showed"
+    );
+}
+
+#[test]
+fn refusals_name_the_clip_and_the_reason() {
+    let mut document = project();
+    let clip = place(&mut document, V1, 1, 0, 100);
+    let sound = place(&mut document, A1, 1, 0, 100);
+    let try_ramp = |clip, remap| {
+        Operation::SetClipTimeRemap { clip, remap }
+            .apply(&mut document.clone())
+            .map_err(|error| error.to_string())
+    };
+    for (points, expected) in [
+        ([(0, -1_000), (50, 0)], "past the start of the source"),
+        ([(0, 0), (50, 1_100_000)], "past the end of the source"),
+        ([(9, 0), (9, 0)], "in time order"),
+    ] {
+        let error = try_ramp(clip, line(&points, 100)).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains("clip 1"), "{error}");
+    }
+    let mut blend = line(&[(0, 0), (99, 50_000)], 100);
+    blend.sampling = FrameSampling::Blend;
+    assert_eq!(try_ramp(clip, blend.clone()), Ok(()));
+    let error = try_ramp(sound, blend).unwrap_err();
+    assert!(error.contains("only a recording's picture"), "{error}");
+    let trim = Operation::TrimRemappedClip {
+        clip,
+        start: TimeCode(0),
+        end: TimeCode(10),
+    };
+    let error = trim.apply(&mut document.clone()).unwrap_err().to_string();
+    assert!(error.contains("use trim_clip"), "{error}");
+    ramp(&mut document, clip, &line(&[(0, 0), (99, 50_000)], 100));
+    let new_source = TimeCode(0)..TimeCode(10);
+    let trim = Operation::TrimClip { clip, new_source };
+    let error = trim.apply(&mut document.clone()).unwrap_err().to_string();
+    assert!(error.contains("use trim_remapped_clip"), "{error}");
+}
+
+/// A project file can hold anything, so loading checks what an edit does.
+#[test]
+fn a_stored_curve_that_does_not_fit_its_clip_is_refused_on_load() {
+    let mut document = project();
+    let clip = place(&mut document, V1, 1, 0, 100);
+    let plain = serde_json::to_string(&document).unwrap();
+    assert!(!plain.contains("time_remap"), "{plain}");
+    ramp(&mut document, clip, &line(&[(0, 0), (100, 50_000)], 100));
+    let text = serde_json::to_string(&document).unwrap();
+    assert!(!text.contains("sampling"), "{text}");
+    let read: Document = serde_json::from_str(&text).unwrap();
+    assert_eq!(read, document);
+    read.validate().unwrap();
+    for change in [
+        (|clip: &mut Clip| clip.source_range.end = TimeCode(80)) as fn(&mut Clip),
+        |clip| clip.time_remap.as_mut().unwrap().duration = TimeCode(0),
+        |clip| clip.time_remap.as_mut().unwrap().duration = TimeCode(60),
+        |clip| {
+            let remap = clip.time_remap.as_mut().unwrap();
+            remap.curve.keyframes[1].value = i64::MAX;
+        },
+        |clip| clip.time_remap.as_mut().unwrap().curve.keyframes.clear(),
+    ] {
+        let mut bad = document.clone();
+        change(&mut bad.tracks[0].clips[0]);
+        assert!(bad.validate().is_err(), "{:?}", bad.tracks[0].clips[0]);
+    }
+}
+
+#[test]
+fn undo_brings_back_the_speed_and_the_length() {
+    let mut document = project();
+    let clip = place(&mut document, V1, 1, 0, 100);
+    let mut history = undo::History::new(
+        document.clone(),
+        undo::RetentionPolicy::NeverFold,
+        undo::RoleBounds::ORDINARY,
+    )
+    .unwrap();
+    let remap = line(&[(0, 0), (150, 50_000)], 150);
+    let ramp = Operation::SetClipTimeRemap { clip, remap };
+    history.execute(Command::Do(ramp.clone())).unwrap();
+    let mut ramped = document.clone();
+    apply(&mut ramped, &ramp);
+    assert_eq!(**history.document(), ramped);
+    history.execute(Command::Undo).unwrap();
+    assert_eq!(**history.document(), document);
+}
+
+/// A curve with thousands of points on thousands of cuts stays quick.
+#[test]
+fn many_points_and_many_cuts_stay_quick() {
+    let mut document = project();
+    let clip = place(&mut document, V1, 1, 0, 400);
+    let mut random = Random(8);
+    let points: Vec<_> = (0..4_096)
+        .map(|at| (at, random.range(0, FRAMES * 1_000)))
+        .collect();
+    ramp(&mut document, clip, &line(&points, 4_096));
+    let before = shown(&document);
+    let started = std::time::Instant::now();
+    for cut in (1..128).rev() {
+        let at = TimeCode(cut * 32);
+        apply(&mut document, &Operation::SplitClip { clip, at });
+    }
+    assert_eq!(shown(&document), before);
+    let took = started.elapsed();
+    assert!(took.as_secs() < 20, "127 cuts took {took:?}");
+}

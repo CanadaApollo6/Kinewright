@@ -206,6 +206,7 @@ pub(super) fn reservation(
         | O::SetEffectKeyframes { .. }
         | O::SetClipEnabledCurve { .. }
         | O::SetClipGainEnvelope { .. }
+        | O::SetClipTimeRemap { .. }
         | O::SetTitleParam { .. }
         | O::SetTitleRevealCurve { .. }
         | O::SetMarkerParam { .. }
@@ -292,6 +293,7 @@ pub(super) fn reservation(
         | O::AddTitle { .. }
         | O::SplitClip { .. }
         | O::TrimClip { .. }
+        | O::TrimRemappedClip { .. }
         | O::MoveClip { .. }
         | O::OverwriteMove { .. }
         | O::PasteClips { .. }

@@ -2841,6 +2841,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: crate::BlendMode::Normal,
             track_matte: None,
+            time_remap: None,
         }
     }
 

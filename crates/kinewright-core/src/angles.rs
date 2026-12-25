@@ -517,7 +517,7 @@ fn camera(document: &Document, asset: AssetId) -> Option<&MediaAsset> {
 /// Where the group's frame 0 falls on the timeline, going by one of its clips.
 /// A clip at another speed keeps no steady place in the group.
 fn origin(document: &Document, group: &SyncGroup, clip: &Clip) -> Option<i64> {
-    if !clip.content.is_media() || clip.speed_percent != 100 {
+    if !clip.content.is_media() || !clip.plays_in_real_time() {
         return None;
     }
     let offset = offset(document, member(group, clip.asset)?)?;

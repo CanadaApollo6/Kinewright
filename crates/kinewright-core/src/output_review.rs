@@ -106,6 +106,9 @@ pub enum SegmentSampling {
     /// The frames are drawn inside a composite shot, so an output frame is not
     /// a copy of one source frame. Source below covers every frame drawn.
     InsideShot { source_fps: Rational },
+    /// The clip's speed follows a curve, so an output frame may show any frame
+    /// of the source below, or a mix of two.
+    SpeedCurve { source_fps: Rational },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

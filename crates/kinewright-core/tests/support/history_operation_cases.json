@@ -11669,5 +11669,267 @@
         "keep_shapes": true
       }
     }
+  },
+  "SetClipTimeRemap": {
+    "document": {
+      "color_context": {
+        "delivery": {
+          "bit_depth": 8,
+          "confidence_basis_points": 10000,
+          "matrix": "bt709",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "limited",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "monitoring": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "pipeline_state": "managed_sdr_v1",
+        "working": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "linear",
+          "white_point": "d65"
+        }
+      },
+      "duration": 60,
+      "fps": {
+        "denominator": 1,
+        "numerator": 30
+      },
+      "media_pool": [
+        {
+          "color_description": {
+            "bit_depth": "unknown",
+            "confidence_basis_points": 0,
+            "matrix": "unknown",
+            "primaries": "unknown",
+            "provenance": "unknown",
+            "range": "unknown",
+            "transfer": "unknown",
+            "white_point": "unknown"
+          },
+          "duration": 300,
+          "fps": {
+            "denominator": 1,
+            "numerator": 30
+          },
+          "id": 1,
+          "kind": "Video",
+          "name": "asset-1",
+          "path": "asset-1.mp4",
+          "resolution": [
+            1920,
+            1080
+          ]
+        }
+      ],
+      "resolution": [
+        1920,
+        1080
+      ],
+      "tracks": [
+        {
+          "clips": [
+            {
+              "asset": 1,
+              "audio_fade_in_frames": 30,
+              "audio_fade_out_frames": 30,
+              "effects": [],
+              "id": 1,
+              "source_range": {
+                "end": 60,
+                "start": 0
+              },
+              "timeline_start": 0,
+              "transition_in": null
+            }
+          ],
+          "id": 1,
+          "kind": "Video"
+        }
+      ]
+    },
+    "operation": {
+      "SetClipTimeRemap": {
+        "clip": 1,
+        "remap": {
+          "curve": {
+            "keyframes": [
+              {
+                "at": 0,
+                "interpolation": "linear",
+                "value": 0
+              },
+              {
+                "at": 30,
+                "interpolation": {
+                  "bezier": {
+                    "x1": 85,
+                    "y1": 128,
+                    "x2": 170,
+                    "y2": 212
+                  }
+                },
+                "value": 30000
+              },
+              {
+                "at": 60,
+                "interpolation": "linear",
+                "value": 45000
+              },
+              {
+                "at": 75,
+                "interpolation": "linear",
+                "value": 45000
+              },
+              {
+                "at": 100,
+                "interpolation": "linear",
+                "value": 20000
+              }
+            ]
+          },
+          "duration": 90,
+          "sampling": "blend"
+        }
+      }
+    }
+  },
+  "TrimRemappedClip": {
+    "document": {
+      "color_context": {
+        "delivery": {
+          "bit_depth": 8,
+          "confidence_basis_points": 10000,
+          "matrix": "bt709",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "limited",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "monitoring": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "pipeline_state": "managed_sdr_v1",
+        "working": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "linear",
+          "white_point": "d65"
+        }
+      },
+      "duration": 60,
+      "fps": {
+        "denominator": 1,
+        "numerator": 30
+      },
+      "media_pool": [
+        {
+          "color_description": {
+            "bit_depth": "unknown",
+            "confidence_basis_points": 0,
+            "matrix": "unknown",
+            "primaries": "unknown",
+            "provenance": "unknown",
+            "range": "unknown",
+            "transfer": "unknown",
+            "white_point": "unknown"
+          },
+          "duration": 300,
+          "fps": {
+            "denominator": 1,
+            "numerator": 30
+          },
+          "id": 1,
+          "kind": "Video",
+          "name": "asset-1",
+          "path": "asset-1.mp4",
+          "resolution": [
+            1920,
+            1080
+          ]
+        }
+      ],
+      "resolution": [
+        1920,
+        1080
+      ],
+      "tracks": [
+        {
+          "clips": [
+            {
+              "asset": 1,
+              "audio_fade_in_frames": 20,
+              "audio_fade_out_frames": 20,
+              "effects": [],
+              "id": 1,
+              "source_range": {
+                "start": 10,
+                "end": 60
+              },
+              "timeline_start": 10,
+              "transition_in": null,
+              "time_remap": {
+                "curve": {
+                  "keyframes": [
+                    {
+                      "at": -10,
+                      "interpolation": "linear",
+                      "value": 0
+                    },
+                    {
+                      "at": 0,
+                      "interpolation": "linear",
+                      "value": 10000
+                    },
+                    {
+                      "at": 50,
+                      "interpolation": "linear",
+                      "value": 60000
+                    }
+                  ]
+                },
+                "duration": 50
+              }
+            }
+          ],
+          "id": 1,
+          "kind": "Video"
+        }
+      ]
+    },
+    "operation": {
+      "TrimRemappedClip": {
+        "clip": 1,
+        "start": -10,
+        "end": 40
+      }
+    }
   }
 }
