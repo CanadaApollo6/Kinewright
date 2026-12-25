@@ -2,7 +2,7 @@
 use crate::compositor::{LayerParams, params_for_at, pixel_coverage_edge};
 use crate::timeline::{title_alpha, transition_render_params};
 use kinewright_core::{
-    Clip, ClipContent, Document, Effect, EffectUniform as U, MediaError, TimeCode,
+    Clip, ClipContent, Document, Effect, EffectUniform as U, MediaError, PictureEffect, TimeCode,
     TitlePixelBounds, TransitionShading, effect_descriptor, transition_descriptor,
 };
 
@@ -108,12 +108,65 @@ fn overlay_geometry(
     }) {
         return Ok(OverlayGeometry::Unresolved);
     }
-    Ok(project(
-        bounds,
-        raster,
-        params_for_at(&clip.effects, transition, Some(local)),
-        extent,
-    ))
+    let params = params_for_at(&clip.effects, transition, Some(local));
+    let spread = match extent {
+        Extent::Review => Spread::of(&clip.effects, Some(local), raster, &params),
+        // The words stay where they are, whatever is around them.
+        Extent::Layout => Spread::default(),
+    };
+    Ok(project(bounds, raster, params, spread, extent))
+}
+
+/// How many pixels past its own picture a layer can be seen on each side,
+/// through a blur, a glow or a shadow.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Spread {
+    left: f64,
+    right: f64,
+    top: f64,
+    bottom: f64,
+}
+
+impl Spread {
+    pub(crate) fn of(
+        effects: &[Effect],
+        at: Option<TimeCode>,
+        raster: (u32, u32),
+        params: &LayerParams,
+    ) -> Self {
+        let height = f64::from(raster.1);
+        // Four deviations hold all of a Gaussian that can be seen.
+        let reach = |deviation: f64| (4.0 * deviation * height + 2.0).ceil();
+        let scale = f64::from(params.scale_x.abs().max(params.scale_y.abs()));
+        let (mut blur, mut halo) = (0.0_f64, Self::default());
+        for effect in effects {
+            match PictureEffect::of(effect, at) {
+                Some(PictureEffect::Blur(it)) => {
+                    // The blur is as large as the layer makes it.
+                    blur += reach(it.deviation[0].max(it.deviation[1]) * scale);
+                }
+                Some(PictureEffect::Glow(glow)) => halo.include(reach(glow.deviation), [0.0; 2]),
+                Some(PictureEffect::Shadow(shadow)) => halo.include(
+                    reach(shadow.deviation),
+                    shadow.offset.map(|share| share * height),
+                ),
+                None => {}
+            }
+        }
+        Self {
+            left: halo.left + blur,
+            right: halo.right + blur,
+            top: halo.top + blur,
+            bottom: halo.bottom + blur,
+        }
+    }
+
+    fn include(&mut self, reach: f64, [right, down]: [f64; 2]) {
+        self.left = self.left.max(reach - right);
+        self.right = self.right.max(reach + right);
+        self.top = self.top.max(reach - down);
+        self.bottom = self.bottom.max(reach + down);
+    }
 }
 
 /// Whether a layer can reshape the already-composited picture during its range.
@@ -181,6 +234,8 @@ pub(crate) fn effect_parameters_reshape(
                 | U::LutIntensity
                 | U::ExternalLutIntensity
                 | U::ColorNode
+                // These spread a picture and leave it where it is.
+                | U::PictureEffect
                 | U::AnchorX
                 | U::AnchorY => false,
                 U::Scale
@@ -222,6 +277,7 @@ pub(crate) fn project(
     bounds: TitlePixelBounds,
     raster: (u32, u32),
     mut params: LayerParams,
+    spread: Spread,
     extent: Extent,
 ) -> OverlayGeometry {
     if params.opacity <= 0.0 || params.scale_x == 0.0 || params.scale_y == 0.0 {
@@ -253,6 +309,10 @@ pub(crate) fn project(
     if ![left, top, right, bottom].into_iter().all(f64::is_finite) {
         return OverlayGeometry::Unresolved;
     }
+    left -= spread.left;
+    right += spread.right;
+    top -= spread.top;
+    bottom += spread.bottom;
     if params.coverage_on > 0.5 {
         pixel_coverage_edge(&mut params, raster.0, raster.1);
         let (low, high) = if params.coverage_axis > 0.5 {
@@ -374,6 +434,7 @@ mod tests {
                                     full,
                                     (raster.0.into(), raster.1.into()),
                                     params,
+                                    Spread::default(),
                                     Extent::Review,
                                 ) else {
                                     panic!("a rasterized quad must have expected bounds");

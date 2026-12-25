@@ -223,6 +223,8 @@ mod pf1_s2c_fixtures;
 #[cfg(test)]
 mod pf1_s2c_witness;
 #[cfg(test)]
+mod picture_fixtures;
+#[cfg(test)]
 mod project_format_fixtures;
 #[cfg(test)]
 mod project_format_layout;

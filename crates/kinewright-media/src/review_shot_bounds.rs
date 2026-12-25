@@ -13,7 +13,8 @@ use kinewright_core::{
 use crate::compositor::{LayerParams, params_for};
 use crate::render::shot_raster;
 use crate::review_geometry::{
-    Extent, OverlayGeometry, effect_parameters_reshape, project, review_layer_reshapes_below_at,
+    Extent, OverlayGeometry, Spread, effect_parameters_reshape, project,
+    review_layer_reshapes_below_at,
 };
 use crate::review_overlays::is_transformed;
 use crate::review_shots::ShotPicture;
@@ -76,7 +77,8 @@ impl<'a> ShotOverlayPlacer<'a> {
                     0 => self.moved_by_main_layers(above, at),
                     _ => above.iter().find_map(upper_unknown),
                 });
-            steps.push((params, drawn));
+            let spread = Spread::of(layer.effects(), None, drawn, &params);
+            steps.push((params, spread, drawn));
             if let TimelineVisualLayer::Composite(shot) = layer {
                 drawn = shot_raster(shot.resolution, authored, drawn);
                 authored = shot.resolution;
@@ -148,16 +150,16 @@ impl<'a> ShotOverlayPlacer<'a> {
 fn follow(
     mut bounds: TitlePixelBounds,
     mut from: (u32, u32),
-    steps: Vec<(LayerParams, (u32, u32))>,
+    steps: Vec<(LayerParams, Spread, (u32, u32))>,
     unknown: Option<OverlayUnknown>,
 ) -> Option<ShotOverlayBounds> {
-    for (params, raster) in steps.into_iter().rev() {
+    for (params, spread, raster) in steps.into_iter().rev() {
         let sampled = from != raster || is_transformed(&params);
         if sampled {
             bounds = stretched(bounds, from, raster);
         }
         let placed = cropped(bounds, raster, &params).map_or(OverlayGeometry::Hidden, |visible| {
-            project(visible, raster, params, Extent::Review)
+            project(visible, raster, params, spread, Extent::Review)
         });
         bounds = match placed {
             OverlayGeometry::Visible(bounds) => bounds,

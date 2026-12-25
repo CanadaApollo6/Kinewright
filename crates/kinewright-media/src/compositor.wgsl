@@ -834,6 +834,7 @@ fn blend_transparent(
     source: vec3<f32>,
     alpha: f32,
     copy_alpha: f32,
+    light: f32,
     replaces: bool,
     backdrop: vec4<f32>,
 ) -> vec4<f32> {
@@ -851,9 +852,14 @@ fn blend_transparent(
     }
     var composite = alpha * blended + (1.0 - alpha) * backdrop.rgb;
     var coverage = alpha + (1.0 - alpha) * backdrop.a;
+    if light > 0.0 {
+        let covers = alpha * (1.0 - light);
+        composite = covers * blended + (1.0 - covers) * backdrop.rgb + alpha * light * source;
+        coverage = covers + (1.0 - covers) * backdrop.a;
+    }
     if replaces {
         composite = alpha * (blended * copy_alpha) + (1.0 - alpha) * backdrop.rgb;
-        coverage = alpha * copy_alpha + (1.0 - alpha) * backdrop.a;
+        coverage = alpha * copy_alpha * (1.0 - light) + (1.0 - alpha) * backdrop.a;
     }
     let stored = f16_rte(composite);
     if non_finite(source) || non_finite(backdrop.rgb) || non_finite(blended)
@@ -867,13 +873,16 @@ fn blend_transparent(
 // MO5: how much of a layer its track matte leaves at a pixel. Brightness is
 // the display-coded luma of the matte's colour, and counts only as far as the
 // matte is there.
-fn track_matte(position: vec2<f32>, by_luma: bool, invert: bool) -> f32 {
+fn track_matte(position: vec2<f32>, by_luma: bool, invert: bool, lit: bool) -> f32 {
     // An empty matte is one clear texel, so stay inside the picture that is bound.
     let last = vec2<i32>(textureDimensions(matte_texture)) - vec2<i32>(1);
     let texel = textureLoad(matte_texture, clamp(vec2<i32>(position), vec2<i32>(0), last), 0);
     var kept = clamp(texel.a, 0.0, 1.0);
-    if by_luma && texel.a > 0.0 {
-        let color = texel.rgb / texel.a;
+    if by_luma && lit {
+        kept = max(kept, clamp(max(texel.r, max(texel.g, texel.b)), 0.0, 1.0));
+    }
+    if by_luma && kept > 0.0 {
+        let color = texel.rgb / select(texel.a, max(texel.a, kept), lit);
         let coded = clamp(
             vec3<f32>(encode_bt709(color.r), encode_bt709(color.g), encode_bt709(color.b)),
             vec3<f32>(0.0),
@@ -923,6 +932,10 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     if non_finite(vec3<f32>(sampled.a)) {
         atomicStore(&validity, 1u);
     }
+    // How far the picture is there. Light that covers nothing, as a glow around
+    // a layer, is there as far as it is bright, and `light` is its part.
+    let lit = (word & 512u) != 0u;
+    var there = sampled.a;
     var linear_rgb = vec3<f32>(
         decode_bt709(sampled.r),
         decode_bt709(sampled.g),
@@ -933,9 +946,12 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         // Dividing by a stored alpha can step past what a frame can hold even
         // though both numbers were fine, so the colour is held in range.
         linear_rgb = vec3<f32>(0.0);
-        if sampled.a > 0.0 && !non_finite(sampled.rgb) {
+        if lit {
+            there = max(sampled.a, min(max(sampled.r, max(sampled.g, sampled.b)), 1.0));
+        }
+        if there > 0.0 && !non_finite(sampled.rgb) {
             linear_rgb = clamp(
-                sampled.rgb / sampled.a,
+                sampled.rgb / there,
                 vec3<f32>(-65504.0),
                 vec3<f32>(65504.0),
             );
@@ -958,12 +974,16 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(coverage, coverage, coverage, 1.0);
     }
     var output_linear = linear_rgb;
-    var alpha = clamp(sampled.a * params.opacity, 0.0, 1.0);
+    var alpha = clamp(there * params.opacity, 0.0, 1.0);
+    var light = 0.0;
+    if lit && there > 0.0 {
+        light = 1.0 - clamp(sampled.a / there, 0.0, 1.0);
+    }
     // MO3: how much of the graded copy is there at all, apart from how
     // strongly it replaces what lies below.
     var copy_alpha = 1.0;
     if replaces_below {
-        copy_alpha = clamp(sampled.a, 0.0, 1.0);
+        copy_alpha = clamp(there, 0.0, 1.0);
         alpha = clamp(params.opacity, 0.0, 1.0);
     }
     if params.legacy_stage_active > 0.5 {
@@ -1057,6 +1077,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     output_linear = mix(output_linear, vec3<f32>(params.fade_white), params.fade_mix);
     if params.fade_mix > 0.0 {
         alpha = 1.0;
+        light = 0.0;
     }
     // MO2 ME8: a rasterized centre on the quad edge interpolates uv a few
     // ulps outside [0, 1]; the crop tests the uv the rasterizer meant.
@@ -1102,7 +1123,12 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         alpha *= select(0.0, 1.0, keep);
     }
     if (word & 64u) != 0u {
-        alpha *= track_matte(input.position.xy, (word & 128u) != 0u, (word & 256u) != 0u);
+        alpha *= track_matte(
+            input.position.xy,
+            (word & 128u) != 0u,
+            (word & 256u) != 0u,
+            (word & 1024u) != 0u,
+        );
     }
     if mode == 0u {
         // MO2 R10 (ME11): every layer flags on write. Over a stored (finite,
@@ -1113,13 +1139,24 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
             || (alpha > 0.0 && any(abs(output_linear) > vec3<f32>(65504.0))) {
             atomicStore(&validity, 1u);
         }
+        if lit {
+            return vec4<f32>(output_linear * alpha, alpha * (1.0 - light));
+        }
         return vec4<f32>(output_linear, alpha);
     }
     // MO2 R9/R9b (ME10): composite the over here and emit it opaque, so the
     // fixed-function blend stores `stored` unchanged (8 blends `Normal`).
     let backdrop = textureLoad(accumulator, vec2<i32>(input.position.xy), 0);
     if transparent_below {
-        return blend_transparent(mode, output_linear, alpha, copy_alpha, replaces_below, backdrop);
+        return blend_transparent(
+            mode,
+            output_linear,
+            alpha,
+            copy_alpha,
+            light,
+            replaces_below,
+            backdrop,
+        );
     }
     let below = backdrop.rgb;
     let blended = vec3<f32>(
@@ -1130,7 +1167,11 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // MO2 R10: operands and intermediates must be finite (checked before
     // min/max can erase them); magnitude only on the value stored, which is
     // rounded to f16 here (ME12) so the α = 1 store below is exact.
-    let composite = alpha * blended + (1.0 - alpha) * below;
+    var composite = alpha * blended + (1.0 - alpha) * below;
+    if light > 0.0 {
+        let covers = alpha * (1.0 - light);
+        composite = covers * blended + (1.0 - covers) * below + alpha * light * output_linear;
+    }
     let stored = f16_rte(composite);
     if non_finite(output_linear) || non_finite(below)
         || non_finite(blended)
