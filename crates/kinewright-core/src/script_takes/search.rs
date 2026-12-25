@@ -8,7 +8,10 @@
 
 use std::{collections::HashMap, ops::Range};
 
-use super::words::{Token, joined};
+use super::{
+    numbers::{Phrase, phrases},
+    words::{Token, joined},
+};
 
 const NONE: u32 = u32::MAX;
 
@@ -37,8 +40,8 @@ pub struct Take {
     pub recording: usize,
     /// Indices of the recognized words, without a gap.
     pub words: Range<usize>,
-    /// The first or last word is a number that may belong to a longer number,
-    /// as in "twelve eighteen". The words are complete, the value is not certain.
+    /// A number in the take is unclear, or the take holds only part of a longer
+    /// one. The words are complete, the value is not certain.
     pub uncertain_number: bool,
 }
 
@@ -57,6 +60,7 @@ pub(super) struct Stream {
     pub(super) ids: Vec<u32>,
     pub(super) pairs: Vec<u32>,
     pub(super) triples: Vec<u32>,
+    phrases: Vec<Phrase>,
 }
 
 impl Stream {
@@ -73,6 +77,7 @@ impl Stream {
             })
             .collect();
         Self {
+            phrases: phrases(&tokens),
             tokens,
             ids: numbers,
             pairs: Vec::new(),
@@ -94,6 +99,25 @@ impl Stream {
                 .collect::<Vec<_>>()
         };
         (self.pairs, self.triples) = (find(2), find(3));
+    }
+
+    /// Whether these heard tokens hold the same whole numbers as this line, and
+    /// every one of them is clear.
+    fn same_numbers(&self, heard: &Self, tokens: &Range<usize>) -> bool {
+        let first = heard
+            .phrases
+            .partition_point(|phrase| phrase.tokens.end <= tokens.start);
+        let mut spoken = heard.phrases[first..]
+            .iter()
+            .take_while(|phrase| phrase.tokens.start < tokens.end);
+        self.phrases.iter().all(|written| {
+            spoken.next().is_some_and(|spoken| {
+                tokens.start <= spoken.tokens.start
+                    && spoken.tokens.end <= tokens.end
+                    && spoken.value.is_some()
+                    && spoken.value == written.value
+            })
+        }) && spoken.next().is_none()
     }
 }
 
@@ -161,14 +185,18 @@ impl Index {
         let mut seen = Seen::new(line.ids.len());
         for (recording, heard) in self.recordings.iter().enumerate() {
             let first = [line.ids[0], line.pairs[0], line.triples[0]];
-            let starts = first.iter().filter_map(|id| self.starts[recording].get(id));
-            if budget.comparisons == 0 && starts.clone().next().is_some() {
-                return found;
-            }
-            let mut starts: Vec<usize> = starts.flatten().copied().collect();
-            starts.sort_unstable();
-            starts.dedup();
-            for start in starts {
+            // Three sorted lists, read together. Only the starts tried cost time.
+            let mut starts = first.map(|id| {
+                self.starts[recording]
+                    .get(&id)
+                    .map_or(&[][..], Vec::as_slice)
+            });
+            while let Some(&start) = starts.iter().filter_map(|list| list.first()).min() {
+                for list in &mut starts {
+                    while list.first() == Some(&start) {
+                        *list = &list[1..];
+                    }
+                }
                 let Some(ends) = ends_from(line, heard, start, &mut seen, budget) else {
                     return found;
                 };
@@ -181,7 +209,7 @@ impl Index {
                     found.takes.push(Take {
                         recording,
                         words: first.words.start..last.words.end,
-                        uncertain_number: first.open.before || last.open.after,
+                        uncertain_number: !line.same_numbers(heard, &(start..end)),
                     });
                 }
             }

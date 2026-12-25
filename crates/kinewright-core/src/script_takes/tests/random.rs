@@ -180,7 +180,8 @@ proptest! {
     }
 
     /// A line that holds only some words of a spoken number, order or signed
-    /// number is never a clean take. The whole phrase always is.
+    /// number is never a clean take. The whole phrase is, unless it can be read
+    /// in two ways or holds a hesitation.
     #[test]
     fn part_of_a_spoken_number_is_never_a_clean_take(
         value in prop_oneof![1_u64..130, 1_u64..3_000, 1_u64..2_000_000],
@@ -198,8 +199,13 @@ proptest! {
             phrase = phrase.replace('-', " ");
         }
         let mut words: Vec<&str> = phrase.split(' ').collect();
+        // "Twenty first" may be 20 first downs, and "twenty-second" a time.
+        let tail = value % 10;
+        let ordinal = value <= 20 || (value < 100 && (tail == 0 || (!split && tail != 2)));
+        let mut clear = !order || (sign.is_empty() && ordinal);
         if (1..words.len()).contains(&filler) {
             words.insert(filler, "um");
+            clear = false;
         }
         let heard = format!("we saw {} rows win", words.join(" "));
         let parts: Vec<(usize, usize)> = (0..words.len())
@@ -219,13 +225,13 @@ proptest! {
         let search =
             TakeSearch::new(&script, recordings(&transcripts), SearchLimits::default()).unwrap();
         for ((part, line), found) in parts.iter().zip(&lines).zip(search.lines()) {
-            let whole = usize::from(*part == (0, words.len()));
+            let whole = usize::from(clear && *part == (0, words.len()));
             prop_assert_eq!(certain(found).len(), whole, "{:?} in {:?}", line, heard);
         }
     }
 
     /// Signs, currencies and points in every order. Two written amounts match
-    /// only when all three are the same.
+    /// only when all three are the same and the sign comes first.
     #[test]
     fn a_written_amount_keeps_its_sign_and_currency(
         left in (0_usize..4, 0_usize..4, any::<bool>(), any::<bool>(), 1_u64..30),
@@ -242,14 +248,14 @@ proptest! {
         };
         let right = if same { (right.0, left.1, right.2, right.3, left.4) } else { right };
         let equal = (left.0 > 0, left.1, left.4) == (right.0 > 0, right.1, right.4);
-        let in_order = left.0 == 0 || left.1 == 0 || left.2 == right.2;
+        let in_order = left.0 == 0 || left.1 == 0 || (left.2 && right.2);
         let (left, right) = (write(left), write(right));
         prop_assert_eq!(matches(&left, &right), equal && in_order, "{} and {}", left, right);
     }
 }
 
 /// "One" as "first".
-fn order_name(word: &str) -> String {
+pub(super) fn order_name(word: &str) -> String {
     match word {
         "one" => "first".to_owned(),
         "two" => "second".to_owned(),
@@ -394,7 +400,7 @@ fn brute_force_agrees_on_a_case_with_every_rule() {
     assert!(!matches("touchdown um blue", "touch um down um Blue"));
 }
 
-fn grouped(value: u64) -> String {
+pub(super) fn grouped(value: u64) -> String {
     let digits = value.to_string();
     let mut out = String::new();
     for (at, digit) in digits.chars().enumerate() {
@@ -406,7 +412,9 @@ fn grouped(value: u64) -> String {
     out
 }
 
-fn spell(value: u64, and: bool) -> String {
+/// "And" comes only before the last part. "Two hundred and five thousand" may
+/// be 200 and 5,000, so a clean take never rests on it.
+pub(super) fn spell(value: u64, and: bool) -> String {
     const SMALL: [&str; 20] = [
         "zero",
         "one",
@@ -452,7 +460,10 @@ fn spell(value: u64, and: bool) -> String {
             .into_iter()
             .find(|(unit, _)| value >= *unit)
             .unwrap();
-            with_rest(format!("{} {name}", spell(value / unit, and)), value % unit)
+            with_rest(
+                format!("{} {name}", spell(value / unit, false)),
+                value % unit,
+            )
         }
     }
 }

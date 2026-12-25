@@ -21,7 +21,7 @@ fn the_same_words_written_differently_match() {
         ("The 21st row", "the twenty-first row"),
         ("the 3rd row", "The third row"),
         ("A hundred seeds", "100 seeds"),
-        ("Rows 10, 12, and 14", "rows ten twelve and fourteen"),
+        ("Rows 10, 12, and 14", "rows ten, twelve and fourteen"),
         ("A 5-yard row", "a five yard row"),
         (
             "between 100 and 200 seeds",
@@ -31,8 +31,10 @@ fn the_same_words_written_differently_match() {
         ("negative 3 degrees", "-3\u{b0}"),
         ("Salt & pepper", "salt and pepper"),
         ("at 6 p.m. sharp", "at 6 PM sharp"),
-        ("one twenty", "one twenty"),
         ("COVID-19", "covid nineteen"),
+        ("#1 pick", "number one pick"),
+        ("It costs $10K now", "it costs $10K now"),
+        ("In 16:9 or 4K", "in 16:9 or 4K"),
         ("kinewright.com", "Kinewright dot com"),
         ("in to the shed", "into the shed"),
     ] {
@@ -54,6 +56,9 @@ fn a_different_number_unit_name_or_negation_never_matches() {
         ("costs 1.5", "costs 15"),
         ("version 2.0 is out", "version 2 is out"),
         ("costs 120", "costs one twenty"),
+        // A time, a price or 120, whoever says it.
+        ("one twenty", "one twenty"),
+        ("Rows 10, 12, and 14", "rows ten twelve and fourteen"),
         ("at 1:20", "at 120"),
         ("a 10-7 record", "a 107 record"),
         ("the 22nd timeout", "the twenty second timeout"),

@@ -167,12 +167,43 @@ fn a_number_stops_at_a_sentence_colon_bracket_or_long_dash() {
         ],
     );
     for heard in [
-        "Year one thousand, two hundred five",
+        "Year one thousand two hundred five",
         "Year one thousand two hundred and five",
-        "Year one thousand, two hundred and five",
     ] {
         assert!(matches("Year 1,205", heard), "{heard}");
     }
+}
+
+#[test]
+fn a_symbol_or_word_outside_the_number_grammar_is_never_clean() {
+    let pairs = [
+        ("The grid is 2**3.", "The grid is two three."),
+        ("The grid is (2) * 3.", "The grid is two three."),
+        ("The grid is 20% * 3.", "The grid is twenty percent three."),
+        ("The grid is 2*-3.", "The grid is two minus three."),
+        ("The grid is 2^-3.", "The grid is two minus three."),
+        ("It moved -(5) degrees.", "It moved five degrees."),
+        ("It moved -five degrees.", "It moved five degrees."),
+        ("It moved ~5 degrees.", "It moved five degrees."),
+        ("It moved - 5 degrees.", "It moved five degrees."),
+        ("Year 1005", "Year one thousand ~ five"),
+        ("Year 1005", "Year one thousand -five"),
+        ("Rows 10, 1005.", "Rows ten, one thousand, and five."),
+        ("Year 1205", "Year one thousand, two hundred five"),
+        ("Rows 102,000.", "Rows one hundred and two thousand."),
+        ("The 21st down.", "The twenty first down."),
+        ("A 200-yard game.", "A two hundred-yard game."),
+        ("Three quarters are in.", "Two and three quarters are in."),
+        ("1/2 is in.", "2 and 1/2 is in."),
+        ("Half is in.", "Minus half is in."),
+        ("Five are in.", "About five are in."),
+        ("It costs 5M now.", "It costs 5m now."),
+        ("It costs 1,20 now.", "It costs 1,20 now."),
+        ("Rows 5#", "Rows five# two"),
+    ];
+    assert_no_clean_take(ScriptFormat::PlainText, &pairs);
+    let turned = pairs.map(|(written, heard)| (heard, written));
+    assert_no_clean_take(ScriptFormat::PlainText, &turned);
 }
 
 #[test]
@@ -312,6 +343,24 @@ fn a_line_of_hesitations_stops_at_the_limit_in_reasonable_time() {
     assert!(!search.lines()[0].complete);
     let took = thread_time().saturating_sub(start);
     assert!(took < Duration::from_secs(10), "{took:?}");
+}
+
+/// Once no more takes may be returned, a further line costs what it compares
+/// and not every place it could start on.
+#[test]
+fn lines_after_the_last_allowed_take_cost_little() {
+    let transcripts = [transcript(1, &"b ".repeat(MAX_RECOGNIZED_WORDS))];
+    let time = |lines: usize| {
+        let script = plain(&format!("bb\nbbb\n{}", "b b b\n".repeat(lines)));
+        let start = thread_time();
+        let search =
+            TakeSearch::new(&script, recordings(&transcripts), SearchLimits::default()).unwrap();
+        let last = search.lines().last().unwrap();
+        assert!(!last.complete && last.takes.is_empty());
+        thread_time().saturating_sub(start)
+    };
+    let (few, many) = (time(1), time(1_998));
+    assert!(many < few * 3, "{few:?} and {many:?}");
 }
 
 /// Markup that opens again and again and never closes.

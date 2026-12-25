@@ -1,7 +1,9 @@
 mod doubtful;
 mod labelled;
+mod numbers;
 mod random;
 mod reading;
+mod sentences;
 
 use std::ops::Range;
 

@@ -39,7 +39,7 @@ every complete take of every script line. It picks one take per line and passes 
 | Line state | Meaning |
 | --- | --- |
 | `takes_found` | At least one complete take. `more_takes_possible` appears if a recording was not searched. |
-| `number_uncertain` | The words match, but the number at the edge may belong to a longer number, as in "eighteen twelve", or "first row" inside "one hundred first row". These are in `uncertain_takes`. |
+| `number_uncertain` | The words match, but a number in the line or in the recording is not clear, or the take holds only part of a longer number. See [Numbers](#numbers). These are in `uncertain_takes`. |
 | `no_complete_take` | Every recording was searched to the end and no complete take exists. This does not prove that the line was never spoken, because recognition can be wrong. |
 | `search_incomplete` | A limit was reached or a recording has no transcript. The line is not missing. Search fewer `lines`, or transcribe the named asset. |
 | `needs_answer` | The line contains text that may be a cue or speech. |
@@ -56,20 +56,51 @@ words. A changed number or negation is marked `critical`.
 ### What counts as the same words
 
 - Case, punctuation and the style of apostrophe do not matter.
-- `18%` is "eighteen percent", `$5 million` is "five million dollars", `21st` is "twenty-first", and
-  `-3` is "minus three" or "negative three". `2.0` and `2` differ. A sign or currency is never dropped, so `-.5` is
-  not `.5` and `2*3` is not "two three". A hyphen with a space on both sides is read as a dash, not as a minus.
-- A spoken number ends at a colon, semicolon, bracket, quotation mark or long dash. A comma can only join groups such as
-  "one thousand, two hundred", so "one thousand, five" stays two numbers.
 - "Don't" is "do not", and "we're" is "we are". "It's" and "I'd" have two readings, so they match only themselves.
 - "Touch down" is "touchdown". Joins that could change the meaning, such as "not able" and "notable", are refused, and so
   are joins with half of a contraction: "I'm Erica" does not contain "America".
 - One "um" or "uh" between two script words is allowed. Two in a row are not, and an "um" in the script is required.
-- A number phrase with two readings, such as "one twenty", matches only the same phrase. Years are included: a script
-  that says 2026 does not match "twenty twenty-six", and the line is explained as a near miss.
 - Letter case is ignored, so "US" and "us" count as the same word.
 
 The number and contraction rules are English.
+
+### Numbers
+
+A number phrase is every number, number word, sign and fraction that stand together, up to an ordinary word or the end of a
+sentence. A take is clean only when each phrase in the line and in the recording fits the grammar below, the take holds
+the whole phrase, and both sides have the same value. **Everything else is uncertain.** That is the default, so a form
+the grammar does not know gives `number_uncertain` or no take, and not a clean one.
+
+| Form | Examples |
+| --- | --- |
+| Digits, with groups of three and one decimal point | `104`, `1,012`, `4.5`, `.5` |
+| Spoken cardinal, with "and" only before its last part | "one hundred and four", "twenty-five", "four point five" |
+| One scale word after digits or a decimal | `1.5 million`, "one point five million" |
+| One sign before a cardinal, "plus" after it, or "about" or "number" before any form | `-5`, "minus five", "negative five", `100+`, "about 70,000", `#1` |
+| One currency sign before, or one unit after | `$5` and "five dollars", `18%` and "eighteen percent" |
+| Ordinal | `21st` and "twenty-first", "third" |
+| Score, range, date, fraction, time, ratio | `24-17`, `9/11`, `1/2`, `6:30`, `16:9` |
+| Digits with letters, by exact letter case | `4K`, `90s`, `5M`, `$10K` |
+| Year in two parts | "nineteen ninety-nine", "twenty twenty-four" |
+| Part, alone or after a count | "half", "a third", "two thirds", "two and a half", "2 and 1/2" |
+| Number and ordinal side by side | "first two", "third quarter", "20 first downs" |
+| Two numbers side by side, when the writing parts them | "a 4.5 forty", "two 50-yard kicks" |
+| Rough counts | "a couple hundred", "half a dozen", "tens of thousands" |
+| A list of these with commas or "and" | "third and 8", "1, 2, and 3" |
+
+The full grammar is at the top of `crates/kinewright-core/src/script_takes/numbers.rs`. Some results of it:
+
+- The same value in digits and in words matches: `104` is "one hundred and four". A year in two parts matches only the same
+  words, because "twenty twenty-four" can also be a price or a time. `2.0` and `2` differ.
+- Two numbers that could be one are uncertain: "one twenty", "one thousand, five", "one hundred and two thousand".
+- "Twenty first" without a hyphen is uncertain, because it may be 20 first downs. So is "twenty-second", which may be a time,
+  and "two hundred-yard games", which may be two games of 100 yards.
+- The text between two words is kept until it is classified. Sentence ends, commas, colons, semicolons, brackets, quotation
+  marks, long dashes and one hyphen inside a word are understood. Any other symbol beside a number makes it uncertain:
+  `2**3`, `~5`, `-(5)`, `x = 5`. So does a quotation mark right after a number, which may mean feet or inches. A hyphen or
+  short dash with spaces around it counts as a possible minus, so "yards - 12 more" is uncertain. Write a long dash or a
+  comma instead.
+- A hesitation inside a number, as in "twenty um five", makes it uncertain.
 
 ### What counts as a cue
 
@@ -96,20 +127,22 @@ repeats and 50 lines that were never spoken. The search found exactly the 1,324 
 
 | Work | Median | Range |
 | --- | --- | --- |
-| Read the script | 6.7 ms | 6.7 to 6.9 ms |
-| Search every line, 286,360 comparisons | 21.7 ms | 21.6 to 23.0 ms |
-| Explain 16 lines without a take | 137 ms | 137 to 137 ms |
-| Slowest input, stopped by the limit at 67 of 1,000 lines | 1.44 s | 1.43 to 1.46 s |
-| One line of 10,000 "um" against the same, stopped by the limit | 564 ms | 563 to 564 ms |
+| Read the script | 7.0 ms | 6.9 to 7.3 ms |
+| Search every line, 286,360 comparisons | 24.1 ms | 23.2 to 31.0 ms |
+| Explain 16 lines without a take | 134 ms | 133 to 136 ms |
+| Slowest input, stopped by the limit at 67 of 1,000 lines | 1.32 s | 1.32 to 1.36 s |
+| One line of 10,000 "um" against the same, stopped by the limit | 470 ms | 468 to 477 ms |
 
-Peak memory was 9 MiB for the whole process with the realistic input, about 4 MiB above its start, and 16 MiB with the
+Peak memory was 11 MiB for the whole process with the realistic input, about 6 MiB above its start, and 19 MiB with the
 slowest input. The search limit is lower than the 200 million in §12 because every page repeats the search.
 
 Tests cover ten hand-labelled synthetic recordings, 6,000 random cases against a separate brute-force matcher that also
-knows joined words and contractions, and 6,000 random numbers in digits and in words. Other random tests check that part
-of a spoken number, order or signed number is never a clean take, that a written amount keeps its sign and currency, and
-that every reported place is a real piece of the script. `chosen_script_takes_become_a_cut_in_script_order` goes from a
-script to a committed cut through the real MCP server.
+knows joined words and contractions, and 6,000 random numbers in digits and in words. A generator writes random number
+phrases, each with its value, and compares every line with every recording: 160,000 pairs in the normal suite, and more with
+`KINEWRIGHT_NUMBER_ROUNDS`. No clean take may pair two values or cover part of a phrase. Sixty ordinary sentences with
+numbers measure the cost of this caution: 59 are clean takes, as before it. The other one, "fifty-fifty" heard as "50-50",
+never matched. Every reported place is also checked to be a real piece of the script.
+`chosen_script_takes_become_a_cut_in_script_order` goes from a script to a committed cut through the real MCP server.
 
 ### How this differs from the design
 
