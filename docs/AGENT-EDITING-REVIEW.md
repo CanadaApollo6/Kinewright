@@ -840,6 +840,35 @@ offset and the two WAVs matched byte for byte. These checks verify what the
 client sent to the recording endpoint. A hosted model's ability to judge
 an actor's performance still needs a live editing test.
 
+### Hear the same samples from any start point
+
+A clip, a review or a loop can start reading a file anywhere. It gets the
+samples that a read from the start of the file has at that place. A split
+edit heard on its own then matches the same edit heard in context.
+
+Kinewright numbers samples by counting them, not by trusting the time
+stamped on each packet. Most containers stamp sound finely enough to find
+the first number after a seek. Matroska and WebM round to a millisecond, and
+some recordings stamp packets up to 30 ms late for seconds at a time. For
+those files Kinewright counts the packets once, when a read first starts
+more than a second in. It reads the whole file to do that and keeps the
+count until the app closes.
+
+Every read also starts one second early, so the decoder has settled by the
+first sample you hear.
+
+| Sound | Compared with a read from the start |
+| --- | --- |
+| PCM, FLAC, ALAC, Vorbis, Opus music | The same samples |
+| Opus speech at low bit rates | Within 0.00001 of full scale |
+| AAC | The same samples, unless the encoder replaced noise with a noise marker. The decoder then makes up new noise in those bands on each read. |
+| MP3 | Within one 16-bit step, or three after a change of sample rate. The decoder carries its rounding from sample to sample. |
+
+If timestamps move more than 100 ms away from the count, the recording has a
+hole or its clock drifted. Sound after that point is placed by its timestamp,
+so it stays with the picture. A read that runs across a hole still closes it
+up.
+
 ## Compare two cuts in the desktop editor
 
 To check whether a reaction lands on the right word, place the main playhead

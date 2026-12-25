@@ -57,11 +57,17 @@ use crate::{
     timeline::{SoundSegment, SoundSource, sound_segments},
 };
 
+mod sample_clock;
+use sample_clock::{IndexedStream, PacketCursor, PacketIndex, SampleClock, nearest_sample};
 mod review;
 pub use review::{REVIEW_AUDIO_RATE, ReviewAudioSpan, review_audio_spans, review_shot_audio_spans};
 
 const AV_TIME_BASE: i64 = 1_000_000;
 const BUFFER_SECONDS: usize = 2;
+/// What a decoder reads before a seek target, so that what earlier packets
+/// left behind in it has faded out by then. Opus needs 80 ms to sound right
+/// and most of this to repeat a read from the start bit for bit.
+const DECODE_PREROLL_SECONDS: u32 = 1;
 pub(crate) const MIX_CHUNK_SAMPLE_FRAMES: usize = 1_024;
 /// AU1 §5.3: the ring keeps [`BUFFER_SECONDS`] of capacity but the fill loop
 /// stops once this much audio is already queued, so a live mixer edit is heard
@@ -5278,6 +5284,13 @@ pub(crate) fn selected_audio_stream(
         .ok_or_else(|| MediaError::Backend(format!("media {} has no audio stream", path.display())))
 }
 
+/// Where a read began, which decides how its first frame is placed.
+enum Begun {
+    AtStart,
+    /// After a seek. The cursor finds the frame where timestamps cannot.
+    Sought(Option<PacketCursor>),
+}
+
 pub(crate) struct AudioDecoder {
     legacy_media: Option<kinewright_core::LegacyMediaGrant>,
     path: PathBuf,
@@ -5291,6 +5304,9 @@ pub(crate) struct AudioDecoder {
     output_channels: usize,
     target_sample: u64,
     end_sample: u64,
+    begun: Begun,
+    /// Counts output samples once the first frame is placed.
+    clock: Option<SampleClock>,
     started: bool,
     finished: bool,
     eof_sent: bool,
@@ -5341,12 +5357,10 @@ impl AudioDecoder {
         cancel: Option<Arc<AtomicBool>>,
         run_origin: u64,
     ) -> Result<Self, MediaError> {
+        let cancel = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let end_sample = range.end;
         let mut input = if let Some(source) = source {
-            crate::owned_io::DecodeInput::open(
-                source,
-                cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
-            )?
+            crate::owned_io::DecodeInput::open(source, Arc::clone(&cancel))?
         } else {
             crate::owned_io::DecodeInput::Legacy(media_input(path)?)
         };
@@ -5361,41 +5375,52 @@ impl AudioDecoder {
         let stream_time_base = stream.time_base();
         let stream_start = normalized_start(stream.start_time());
         ensure_decoder(&stream, "audio", path)?;
-        let context = if let Some(source) = source {
-            input.context(source, stream_index, false)?
-        } else {
-            ffmpeg::codec::context::Context::from_parameters(stream.parameters()).map_err(
-                |error| media_error(path, "could not read audio codec parameters", error),
-            )?
+        let open_decoder = |input: &mut crate::owned_io::DecodeInput| {
+            open_audio_decoder(input, path, source, stream_index)
         };
-        crate::locator::check()?;
-        let decoder = context
-            .decoder()
-            .audio()
-            .map_err(|error| media_error(path, "could not open the audio decoder", error))?;
-        let target_sample = if run_origin == range.start
-            || (decoder.id().name().starts_with("pcm_") && decoder.rate() == output_rate)
+        let mut decoder = open_decoder(&mut input)?;
+        let target_sample = if run_origin == range.start || decoder.id().name().starts_with("pcm_")
         {
             range.start
-        } else if decoder.id().name().starts_with("pcm_") && input.format().name() == "wav" {
-            // WAV seeks to a PCM sample. Integral seconds relative to the original
-            // anchor preserve the resampler phase at both rates; prime its filter.
-            let rate = u64::from(output_rate).max(1);
-            run_origin + ((range.start - run_origin) / rate).saturating_sub(1) * rate
         } else {
             // AAC noise synthesis, for example, depends on decoder history even
             // after overlap priming. Preserve this segment’s original decode.
             run_origin
         };
+        let seek_sample = target_sample
+            .saturating_sub(u64::from(output_rate) * u64::from(DECODE_PREROLL_SECONDS));
         let target_us = i64::try_from(
-            u128::from(target_sample).saturating_mul(u128::from(AV_TIME_BASE as u64))
+            u128::from(seek_sample).saturating_mul(u128::from(AV_TIME_BASE as u64))
                 / u128::from(output_rate),
         )
         .unwrap_or(i64::MAX)
         .saturating_add(stream_timestamp_to_global(stream_start, stream_time_base));
         // A zero seek can discard codec preroll (including AAC's first
         // overlap frame). Opening at the beginning must decode those packets.
-        if target_sample != 0 {
+        let mut begun = Begun::AtStart;
+        if seek_sample != 0 {
+            // Lets FFmpeg move a frame's timestamp past the codec delay it trims.
+            decoder.set_packet_time_base(stream_time_base);
+            let stream = IndexedStream {
+                index: stream_index,
+                time_base: stream_time_base,
+                start: stream_start,
+                rate: decoder.rate(),
+            };
+            let packets = if stream.needs_index(input.format().name()) {
+                PacketIndex::of(
+                    &mut input,
+                    path,
+                    source,
+                    stream,
+                    open_decoder,
+                    Some(&cancel),
+                )?
+                .map(PacketCursor::new)
+            } else {
+                None
+            };
+            begun = Begun::Sought(packets);
             input
                 .seek(target_us, ..target_us)
                 .map_err(|error| media_error(path, "audio seek failed", error))?;
@@ -5413,6 +5438,8 @@ impl AudioDecoder {
             output_channels: usize::from(output_channels),
             target_sample,
             end_sample,
+            begun,
+            clock: None,
             started: false,
             finished: false,
             eof_sent: false,
@@ -5473,6 +5500,9 @@ impl AudioDecoder {
                     if packet.stream() != self.stream_index {
                         continue;
                     }
+                    if let Begun::Sought(Some(packets)) = &mut self.begun {
+                        packets.follow(packet.position());
+                    }
                     self.decoder
                         .send_packet(&packet)
                         .map_err(|error| media_error(&self.path, "audio decode failed", error))?;
@@ -5489,7 +5519,6 @@ impl AudioDecoder {
     }
 
     // FFmpeg frame receipt, resampling, and clipping form one ordered state transition.
-    #[allow(clippy::too_many_lines)]
     fn receive_frame_with(
         &mut self,
         observe: &mut impl FnMut(&ffmpeg::frame::Audio) -> Result<(), MediaError>,
@@ -5502,79 +5531,39 @@ impl AudioDecoder {
         }
         self.input.audio(&decoded)?;
         let pts = decoded.timestamp();
-        let decoded_format = decoded.format();
-        let mut decoded_layout = decoded.channel_layout();
-        if decoded_layout.is_empty() {
-            decoded_layout = ffmpeg::ChannelLayout::default(i32::from(decoded.channels()));
-            decoded.set_channel_layout(decoded_layout);
+        if decoded.channel_layout().is_empty() {
+            let layout = ffmpeg::ChannelLayout::default(i32::from(decoded.channels()));
+            decoded.set_channel_layout(layout);
         }
         observe(&decoded)?;
-        let decoded_rate = decoded.rate();
         if self.resampler.is_none() {
-            let output_layout =
-                ffmpeg::ChannelLayout::default(i32::try_from(self.output_channels).unwrap_or(1));
-            self.resampler = Some(
-                ffmpeg::software::resampling::Context::get(
-                    decoded_format,
-                    decoded_layout,
-                    decoded_rate,
-                    ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Planar),
-                    output_layout,
-                    self.output_rate,
-                )
-                .map_err(|error| {
-                    media_error(&self.path, "could not create audio resampler", error)
-                })?,
-            );
+            self.place_first_frame(&decoded, pts)?;
         }
-        let output = *self
-            .resampler
-            .as_ref()
-            .expect("resampler is initialized from the first decoded frame")
-            .output();
-        let output_samples = u64::try_from(decoded.samples())
-            .unwrap_or(u64::MAX)
-            .saturating_mul(u64::from(output.rate))
-            .saturating_add(u64::from(decoded_rate).saturating_sub(1))
-            / u64::from(decoded_rate.max(1));
-        let output_samples =
-            usize::try_from(output_samples.saturating_add(64)).unwrap_or(usize::MAX);
-        let mut converted =
-            ffmpeg::frame::Audio::new(output.format, output_samples, output.channel_layout);
-        converted.set_rate(output.rate);
-        self.resampler
-            .as_mut()
-            .expect("resampler is initialized from the first decoded frame")
-            .run(&decoded, &mut converted)
-            .map_err(|error| {
-                MediaError::Backend(format!(
-                    "audio resampling failed for {} ({decoded_format:?}, {decoded_layout:?}, {decoded_rate} Hz): {error}",
-                    self.path.display()
-                ))
-            })?;
+        let converted = self.resample(&decoded)?;
         let samples = converted.samples();
         if samples == 0 {
             return Ok(Some(Vec::new()));
         }
-        let chunk_start = pts.map_or(self.target_sample, |timestamp| {
-            timestamp_to_samples(
-                timestamp.saturating_sub(self.stream_start),
-                self.stream_time_base,
-                self.output_rate,
-            )
-        });
-        let chunk_end = chunk_start.saturating_add(u64::try_from(samples).unwrap_or(u64::MAX));
-        if chunk_start >= self.end_sample {
+        let stamp = pts.map(|timestamp| self.output_sample(timestamp));
+        let chunk_start = self
+            .clock
+            .as_mut()
+            .expect("the clock starts with the first decoded frame")
+            .place(stamp, samples);
+        let chunk_end = chunk_start.saturating_add(i64::try_from(samples).unwrap_or(i64::MAX));
+        let [target_sample, end_sample] = [self.target_sample, self.end_sample]
+            .map(|sample| i64::try_from(sample).unwrap_or(i64::MAX));
+        if chunk_start >= end_sample {
             self.finished = true;
             return Ok(None);
         }
-        if !self.started && chunk_end <= self.target_sample {
+        if !self.started && chunk_end <= target_sample {
             return Ok(Some(Vec::new()));
         }
-        let wanted_start = chunk_start.max(self.target_sample);
-        let wanted_end = chunk_end.min(self.end_sample);
+        let wanted_start = chunk_start.max(target_sample);
+        let wanted_end = chunk_end.min(end_sample);
         if wanted_end <= wanted_start {
-            self.finished = chunk_end >= self.end_sample;
+            self.finished = chunk_end >= end_sample;
             return Ok(Some(Vec::new()));
         }
         let skip = usize::try_from(wanted_start.saturating_sub(chunk_start))
@@ -5583,7 +5572,7 @@ impl AudioDecoder {
         let gap = if self.started {
             0
         } else {
-            chunk_start.saturating_sub(self.target_sample)
+            chunk_start.saturating_sub(target_sample)
         };
         let gap = usize::try_from(gap)
             .unwrap_or_default()
@@ -5602,11 +5591,142 @@ impl AudioDecoder {
             }
         }
         self.started = true;
-        if wanted_end >= self.end_sample {
+        if wanted_end >= end_sample {
             self.finished = true;
         }
         Ok(Some(interleaved))
     }
+
+    fn output_sample(&self, timestamp: i64) -> i64 {
+        let samples = timestamp_to_samples(
+            timestamp.saturating_sub(self.stream_start),
+            self.stream_time_base,
+            self.output_rate,
+        );
+        i64::try_from(samples).unwrap_or(i64::MAX)
+    }
+
+    /// Set up the resampler, and number the first decoded frame so that a read
+    /// from the middle of the file numbers its samples as one from the start.
+    fn place_first_frame(
+        &mut self,
+        decoded: &ffmpeg::frame::Audio,
+        pts: Option<i64>,
+    ) -> Result<(), MediaError> {
+        let output_layout =
+            ffmpeg::ChannelLayout::default(i32::try_from(self.output_channels).unwrap_or(1));
+        self.resampler = Some(
+            ffmpeg::software::resampling::Context::get(
+                decoded.format(),
+                decoded.channel_layout(),
+                decoded.rate(),
+                ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Planar),
+                output_layout,
+                self.output_rate,
+            )
+            .map_err(|error| media_error(&self.path, "could not create audio resampler", error))?,
+        );
+        let first = match &self.begun {
+            Begun::AtStart => None,
+            Begun::Sought(packets) => packets
+                .as_ref()
+                .and_then(PacketCursor::end)
+                .map(|end| end - i64::try_from(decoded.samples()).unwrap_or(0))
+                .or_else(|| {
+                    let at = pts?.saturating_sub(self.stream_start);
+                    Some(nearest_sample(at, self.stream_time_base, decoded.rate()))
+                }),
+        };
+        let Some(first) = first else {
+            let first = pts.map_or_else(
+                || i64::try_from(self.target_sample).unwrap_or(i64::MAX),
+                |timestamp| self.output_sample(timestamp),
+            );
+            self.clock = Some(SampleClock::starting_at(first, self.output_rate));
+            return Ok(());
+        };
+        // The resampler's filter repeats after this many samples in and out.
+        // Start it where a read from the start of the file would be.
+        let common = greatest_common_divisor(decoded.rate(), self.output_rate);
+        let cycle = i64::from(decoded.rate() / common);
+        let cycles = first.div_euclid(cycle);
+        let mut clock = SampleClock::starting_at(
+            cycles.saturating_mul(i64::from(self.output_rate / common)),
+            self.output_rate,
+        );
+        let early = usize::try_from(first.rem_euclid(cycle)).unwrap_or(0);
+        if early > 0 {
+            let mut silence =
+                ffmpeg::frame::Audio::new(decoded.format(), early, decoded.channel_layout());
+            silence.set_rate(decoded.rate());
+            for plane in 0..silence.planes() {
+                silence.data_mut(plane).fill(0);
+            }
+            clock.place(None, self.resample(&silence)?.samples());
+        }
+        self.clock = Some(clock);
+        Ok(())
+    }
+
+    fn resample(
+        &mut self,
+        decoded: &ffmpeg::frame::Audio,
+    ) -> Result<ffmpeg::frame::Audio, MediaError> {
+        let resampler = self
+            .resampler
+            .as_mut()
+            .expect("resampler is initialized from the first decoded frame");
+        let output = *resampler.output();
+        let decoded_rate = decoded.rate();
+        let output_samples = u64::try_from(decoded.samples())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(u64::from(output.rate))
+            .saturating_add(u64::from(decoded_rate).saturating_sub(1))
+            / u64::from(decoded_rate.max(1));
+        let output_samples =
+            usize::try_from(output_samples.saturating_add(64)).unwrap_or(usize::MAX);
+        let mut converted =
+            ffmpeg::frame::Audio::new(output.format, output_samples, output.channel_layout);
+        converted.set_rate(output.rate);
+        resampler.run(decoded, &mut converted).map_err(|error| {
+            MediaError::Backend(format!(
+                "audio resampling failed for {} ({:?}, {:?}, {decoded_rate} Hz): {error}",
+                self.path.display(),
+                decoded.format(),
+                decoded.channel_layout(),
+            ))
+        })?;
+        Ok(converted)
+    }
+}
+
+fn open_audio_decoder(
+    input: &mut crate::owned_io::DecodeInput,
+    path: &Path,
+    source: Option<&crate::owned_io::CertifiedSource>,
+    stream_index: usize,
+) -> Result<ffmpeg::decoder::Audio, MediaError> {
+    let context = if let Some(source) = source {
+        input.context(source, stream_index, false)?
+    } else {
+        let stream = input
+            .stream(stream_index)
+            .expect("selected audio stream exists");
+        ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+            .map_err(|error| media_error(path, "could not read audio codec parameters", error))?
+    };
+    crate::locator::check()?;
+    context
+        .decoder()
+        .audio()
+        .map_err(|error| media_error(path, "could not open the audio decoder", error))
+}
+
+const fn greatest_common_divisor(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
 }
 
 fn timestamp_to_samples(timestamp: i64, time_base: ffmpeg::Rational, output_rate: u32) -> u64 {
@@ -5662,7 +5782,8 @@ mod tests {
     )]
     fn s5_owned_export_pcm_collection_is_bounded_with_repeated_pts() {
         let asset = repeated_pcm_fixture();
-        let expected = 4_800;
+        // Longer than the 100 ms of jitter a timestamp may show.
+        let expected = 19_200;
         let mut decoder =
             AudioDecoder::open(asset.path(), 48_000, 2, 0, expected as u64 / 2).unwrap();
         let mut delivered = 0;
@@ -13035,3 +13156,7 @@ mod tests {
 #[cfg(test)]
 #[path = "audio/clock_conformance.rs"]
 mod clock_conformance;
+
+#[cfg(test)]
+#[path = "audio/seek_position_tests.rs"]
+mod seek_position_tests;
