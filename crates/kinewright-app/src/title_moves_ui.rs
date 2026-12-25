@@ -108,6 +108,7 @@ fn move_rows(
         };
         let combo = egui::ComboBox::from_id_salt((end.preset, clip.0))
             .selected_text(shown)
+            .height(f32::INFINITY)
             .show_ui(ui, |ui| {
                 let none = ui.selectable_label(current.is_none(), "None");
                 record_strip_rect("title_move_none", none.rect);

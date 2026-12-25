@@ -518,15 +518,17 @@ fn a_shot_broken_apart_mid_move_shows_the_same_letters() {
             clips: vec![TITLE],
         }],
     );
-    let shown = shot.tracks[0].clips[0].id;
+    let holder = shot.tracks[0].clips[0].id;
     apply(
         &mut shot,
         [
             Operation::TrimClip {
-                clip: shown,
+                clip: holder,
                 new_source: TimeCode(5)..TimeCode(34),
             },
-            Operation::BreakComposite { clips: vec![shown] },
+            Operation::BreakComposite {
+                clips: vec![holder],
+            },
         ],
     );
     let apart = picture(&shot, 40);
