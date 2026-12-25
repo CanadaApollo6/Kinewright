@@ -600,35 +600,3 @@ fn a_damaged_file_is_found() {
     fs::write(&path, untagged).unwrap();
     assert!(file::check(&path, size).is_err());
 }
-
-/// How long a 1920x1080 title and a soft full-frame gradient take to encode.
-#[test]
-#[ignore = "timing: cargo test --release -p kinewright-media --lib transparent_encoding_speed -- --ignored --nocapture"]
-fn transparent_encoding_speed() {
-    let (width, height) = (1920, 1080);
-    let picture = |alpha: &dyn Fn(u32, u32) -> f32| LinearRgbaImage {
-        width,
-        height,
-        pixels: (0..height)
-            .flat_map(|y| (0..width).map(move |x| (x, y)))
-            .flat_map(|(x, y)| {
-                let a = alpha(x, y);
-                [0.8 * a, 0.4 * a, 0.1 * a, a]
-            })
-            .collect(),
-    };
-    let sparse = picture(&|x, y| f32::from(u8::from(x / 40 % 7 == 0 && (400..600).contains(&y))));
-    #[allow(clippy::cast_precision_loss, reason = "small coordinates")]
-    let soft = picture(&|x, y| ((x * 7 + y * 13) % 3000) as f32 / 3000.0);
-    for (label, frame) in [("title", &sparse), ("soft", &soft)] {
-        let start = std::time::Instant::now();
-        let bytes = file::encode(Some(frame), (width, height))
-            .unwrap()
-            .bytes
-            .len();
-        println!(
-            "TRANSPARENT_SPEED {label};bytes={bytes};took={:?}",
-            start.elapsed()
-        );
-    }
-}
