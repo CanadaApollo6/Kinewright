@@ -9,6 +9,8 @@ use kinewright_core::{
 mod moving;
 #[cfg(test)]
 mod moving_tests;
+#[cfg(test)]
+mod plain_tests;
 
 const SCRIM_COLOR: [u8; 4] = [0x05, 0x07, 0x0A, 184];
 const CAPTION_OUTLINE_COLOR: [u8; 4] = [0x05, 0x07, 0x0A, 224];
