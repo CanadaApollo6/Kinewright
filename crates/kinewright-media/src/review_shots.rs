@@ -9,9 +9,10 @@ use kinewright_core::{
     output_review::OverlayUnknown,
 };
 
+use crate::render::shot_raster;
 use crate::review_shot_bounds::ShotOverlayPlacer;
 use crate::review_stills::clips_with_mattes;
-use crate::timeline::{TimelineVisualLayer, visual_layers_at};
+use crate::timeline::{TimelineCompositeLayer, TimelineVisualLayer, visual_layers_at};
 
 /// What one clip inside a shot draws. An adjustment draws nothing of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +37,9 @@ pub struct ShotPictureRun {
     pub clip_path: Vec<ClipId>,
     pub project: Range<TimeCode>,
     pub picture: ShotPicture,
+    /// The size its shot is drawn at, which a title is laid out for. It is
+    /// neither the shot's own size nor that of the export.
+    pub raster: (u32, u32),
     /// Where a title or image card is seen on the output, from first frame to
     /// last. Frames that show none of it are left out. Empty for any other
     /// picture, and when no output raster was given.
@@ -57,7 +61,8 @@ pub struct ShotOverlayRun {
 /// so trims, speeds, frame rates, enable curves and the end of a shot's
 /// contents need no second reading here. `charge` is told of the work before
 /// each frame and may stop it. With the raster of an export, each graphic is
-/// also placed on it, and one that a track matte hides is listed too.
+/// also placed on it, and one that a track matte hides is listed too. Without
+/// one, the main timeline is drawn at the project's own size.
 ///
 /// # Errors
 /// Returns what `charge` returns, or a media error when a frame cannot be
@@ -67,6 +72,7 @@ pub fn shot_picture_runs<E: From<MediaError>>(
     export: Option<(u32, u32)>,
     mut charge: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Vec<ShotPictureRun>, E> {
+    let main = (document.resolution, export.unwrap_or(document.resolution));
     let mut placer = export.map(|raster| ShotOverlayPlacer::new(document, raster));
     let with_mattes = clips_with_mattes(document);
     let has_matte = |path: &[ClipId]| path.iter().any(|clip| with_mattes.contains(clip));
@@ -77,18 +83,18 @@ pub fn shot_picture_runs<E: From<MediaError>>(
         for at in (frames.start.0..frames.end.0).map(TimeCode) {
             charge(1 + document.tracks.len())?;
             let layers = visual_layers_at(document, at)?;
-            let mut drawn = drawn_by(&layers);
+            let mut drawn = drawn_by(&layers, main);
             if let (Some(bare), Some(placer)) = (&bare, &placer) {
                 charge(1 + document.tracks.len())?;
-                let shown: BTreeSet<_> = drawn.iter().map(|(path, _)| path.clone()).collect();
-                let hidden = (drawn_by(&visual_layers_at(bare, at)?).into_iter())
-                    .filter(|(path, it)| placer.is_graphic(it) && !shown.contains(path))
-                    .map(|(path, _)| (path, ShotPicture::HiddenByMatte));
+                let shown: BTreeSet<_> = drawn.iter().map(|(path, ..)| path.clone()).collect();
+                let hidden = (drawn_by(&visual_layers_at(bare, at)?, main).into_iter())
+                    .filter(|(path, it, _)| placer.is_graphic(it) && !shown.contains(path))
+                    .map(|(path, _, raster)| (path, ShotPicture::HiddenByMatte, raster));
                 drawn.extend(hidden);
             }
             charge(drawn.len())?;
             let next = TimeCode(at.0 + 1);
-            for (clip_path, picture) in drawn {
+            for (clip_path, picture, raster) in drawn {
                 let bounds = match &mut placer {
                     Some(placer) if has_matte(&clip_path) => {
                         (placer.is_graphic(&picture)).then_some(Err(OverlayUnknown::TrackMatte))
@@ -124,6 +130,7 @@ pub fn shot_picture_runs<E: From<MediaError>>(
                         clip_path,
                         project: at..next,
                         picture,
+                        raster,
                         placed: overlay.into_iter().collect(),
                     });
                 }
@@ -178,39 +185,52 @@ fn frames_with_shots(document: &Document) -> Result<Vec<Range<TimeCode>>, MediaE
     Ok(merged)
 }
 
+/// The clips on the way to one drawn, what it draws and the raster it does so at.
+type Drawn = (Vec<ClipId>, ShotPicture, (u32, u32));
+
+/// The size a timeline was made at and the size it is drawn at.
+type Rasters = ((u32, u32), (u32, u32));
+
 /// What the shots among one frame's main timeline layers draw, each clip once
 /// even where its track shapes several others.
-fn drawn_by(layers: &[TimelineVisualLayer]) -> Vec<(Vec<ClipId>, ShotPicture)> {
+fn drawn_by(layers: &[TimelineVisualLayer], rasters: Rasters) -> Vec<Drawn> {
     let mut drawn = Vec::new();
     for layer in layers {
-        collect_shots(layer, &mut drawn);
+        collect_shots(layer, rasters, &mut drawn);
     }
     let mut seen = BTreeSet::new();
-    drawn.retain(|(path, _)| seen.insert(path.clone()));
+    drawn.retain(|(path, ..)| seen.insert(path.clone()));
     drawn
 }
 
 /// What the shots in one main timeline layer draw, those that only shape it
 /// included.
-fn collect_shots(layer: &TimelineVisualLayer, drawn: &mut Vec<(Vec<ClipId>, ShotPicture)>) {
+fn collect_shots(layer: &TimelineVisualLayer, rasters: Rasters, drawn: &mut Vec<Drawn>) {
     match layer {
         TimelineVisualLayer::Composite(shot) => {
-            collect(&shot.layers, &mut vec![shot.clip], drawn);
+            let inside = inside(shot, rasters);
+            collect(&shot.layers, inside, &mut vec![shot.clip], drawn);
         }
         TimelineVisualLayer::Matted(matted) => {
-            collect_shots(&matted.layer, drawn);
+            collect_shots(&matted.layer, rasters, drawn);
             if let Some(source) = &matted.matte.source {
-                collect_shots(source, drawn);
+                collect_shots(source, rasters, drawn);
             }
         }
         _ => {}
     }
 }
 
+fn inside(shot: &TimelineCompositeLayer, (authored, drawn): Rasters) -> Rasters {
+    let raster = shot_raster(shot.resolution, authored, drawn);
+    (shot.resolution, raster)
+}
+
 fn collect(
     layers: &[TimelineVisualLayer],
+    rasters: Rasters,
     clip_path: &mut Vec<ClipId>,
-    drawn: &mut Vec<(Vec<ClipId>, ShotPicture)>,
+    drawn: &mut Vec<Drawn>,
 ) {
     for layer in layers {
         let (clip, picture) = match layer {
@@ -227,22 +247,22 @@ fn collect(
             TimelineVisualLayer::Adjustment(_) => continue,
             TimelineVisualLayer::Composite(shot) => {
                 clip_path.push(shot.clip);
-                collect(&shot.layers, clip_path, drawn);
+                collect(&shot.layers, inside(shot, rasters), clip_path, drawn);
                 clip_path.pop();
                 continue;
             }
             // What shapes a layer is seen through it: title letters filled
             // with footage are text on the output.
             TimelineVisualLayer::Matted(matted) => {
-                collect(slice::from_ref(&matted.layer), clip_path, drawn);
+                collect(slice::from_ref(&matted.layer), rasters, clip_path, drawn);
                 if let Some(source) = &matted.matte.source {
-                    collect(slice::from_ref(source), clip_path, drawn);
+                    collect(slice::from_ref(source), rasters, clip_path, drawn);
                 }
                 continue;
             }
         };
         let path = clip_path.iter().copied().chain([clip]).collect();
-        drawn.push((path, picture));
+        drawn.push((path, picture, rasters.1));
     }
 }
 
@@ -326,6 +346,7 @@ mod tests {
                     asset: AssetId(1),
                     source: TimeCode(0)..TimeCode(19),
                 },
+                raster: (64, 64),
                 placed: Vec::new(),
             }]
         );

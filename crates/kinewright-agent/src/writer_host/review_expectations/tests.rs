@@ -1650,6 +1650,91 @@ fn mo3_text_inside_a_shot_is_expected_where_the_shot_puts_it() {
     assert!(!record.overlays.is_resolved());
 }
 
+/// A title is laid out for the raster its shot is drawn at, which may have
+/// room for a line the export has not, or the other way round.
+#[test]
+fn mo3_text_inside_a_shot_is_laid_out_at_the_size_of_the_shot() {
+    type Case<'a> = (&'a str, (u32, u32), &'a [(u32, u32)], (u32, u32), bool);
+    let long = &"Twelve signs".repeat(10);
+    let short = &"Twelve signs".repeat(5);
+    let (large, small) = ((1920, 1080), (320, 180));
+    let fits = |text: &str, size| {
+        let title = Title {
+            text: text.into(),
+            ..Title::default()
+        };
+        kinewright_core::title_layout(&title, size).is_some()
+    };
+    let tiny = (160, 90);
+    assert!(fits(long, large) && !fits(long, small) && fits(short, large) && !fits(short, tiny));
+
+    // The text, the project's size, those of the shots from the outside in,
+    // the export's size, and whether the line fits where it is drawn.
+    let cases: [Case<'_>; 7] = [
+        (long, small, &[large], small, true),
+        (short, large, &[tiny], large, false),
+        (long, small, &[(640, 360), large], small, true),
+        (short, large, &[large, tiny], large, false),
+        (short, tiny, &[tiny, large], tiny, true),
+        // A smaller export draws the shots smaller too.
+        (long, large, &[large], small, false),
+        (short, large, &[(960, 540), large], (960, 540), true),
+    ];
+    for (text, project, shots, export, fit) in cases {
+        let mut document = doc(Vec::new(), vec![track(1, vec![title(3, 0, text, false)])]);
+        for (index, size) in (1..).zip(shots.iter().rev()) {
+            let inside = document.tracks[0].clips[0].id;
+            let make = kinewright_core::Operation::MakeComposite {
+                composite: kinewright_core::CompositeId(index),
+                name: format!("Shot {index}"),
+                clips: vec![inside],
+            };
+            kinewright_core::apply_batch(&mut document, &[make]).unwrap();
+            document.composites.last_mut().unwrap().resolution = *size;
+        }
+        document.resolution = project;
+        document.validate().unwrap();
+        let mut settings = settings(&document);
+        settings.resolution = export;
+        let manifest = manifest(&document);
+        let input = ReviewExpectationInput {
+            document: &document,
+            snapshot: SNAPSHOT,
+            input_manifest: &manifest,
+            settings: &settings,
+            transcripts: &[],
+        };
+        let record = derive_review_expectations(&input, &annotations()).unwrap();
+        let titles: Vec<_> = record.overlays.titles.known().collect();
+        let case = format!(
+            "{} characters, {project:?} {shots:?} {export:?}",
+            text.len()
+        );
+        assert_eq!(titles.len(), 1, "{case}");
+        assert_eq!(titles[0].through.len(), shots.len(), "{case}");
+        let unavailable = OverlayUnknown::TextLayoutUnavailable;
+        let expected = if fit {
+            (
+                OverlayText::Expected(text.into()),
+                OverlayPixels::RenderedText,
+            )
+        } else {
+            (
+                OverlayText::Unknown(unavailable),
+                OverlayPixels::Unknown(unavailable),
+            )
+        };
+        assert_eq!(
+            (titles[0].text.clone(), titles[0].pixels),
+            expected,
+            "{case}"
+        );
+        let placed = &titles[0].visible[0].bounds;
+        assert_eq!(placed.is_ok(), fit, "{case}: {placed:?}");
+        assert_eq!(record.overlays.is_resolved(), fit, "{case}");
+    }
+}
+
 /// A title a track matte touches keeps its time and says why nobody can check
 /// it, on frames where the matte is empty too. The recording in the matte's
 /// place is expected only where it is drawn.

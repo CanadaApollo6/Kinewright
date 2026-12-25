@@ -203,7 +203,7 @@ fn shot_overlays(
         };
         let Some(first) = runs.first() else { continue };
         let shown = first.project.start..runs.last().map_or(first.project.end, |it| it.project.end);
-        let (text, pixels, _) = base(input, clip);
+        let (text, pixels, _) = base(input, clip, first.raster);
         let visible = shot_bounds(input, &runs)?;
         if visible.is_empty() {
             continue;
@@ -329,15 +329,17 @@ fn dynamic_overlay(clip: &Clip) -> bool {
             || title.words_revealed_curve.is_some())
 }
 
+/// The text, pixels and rectangle of an overlay on the raster it is drawn at,
+/// which inside a shot is not that of the export.
 fn base(
     input: &ReviewExpectationInput<'_>,
     clip: &Clip,
+    raster: (u32, u32),
 ) -> (
     OverlayText,
     OverlayPixels,
     Result<TitlePixelBounds, OverlayUnknown>,
 ) {
-    let raster = input.settings.resolution;
     if let ClipContent::Title(title) = &clip.content {
         return match title_layout(title, raster) {
             Some(layout) => (
@@ -385,7 +387,7 @@ fn overlay(
 ) -> Result<Option<ReviewOverlay>, ReviewExpectationError> {
     let clip = plan.clip;
     let frames = &plan.frames;
-    let (text, pixels, base) = base(input, clip);
+    let (text, pixels, base) = base(input, clip, input.settings.resolution);
     let document = input.document;
     let rate = input.settings.fps;
     let cue = times(clip.timeline_start..clip_end(document, clip)?, document.fps)?;
