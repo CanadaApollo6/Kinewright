@@ -1,9 +1,9 @@
 //! CPU-side projection of an authored overlay's bounds through the compositor.
-use crate::carrier::{carried, uncarried};
+use crate::carrier::{Carrier, carried, uncarried};
 use crate::compositor::{LayerParams, params_for_at, pixel_coverage_edge};
 use crate::timeline::{placed_render_params, title_alpha};
 use kinewright_core::{
-    Clip, ClipContent, Document, Effect, EffectUniform as U, MediaError, TimeCode,
+    Clip, ClipContent, Document, Effect, EffectUniform as U, MediaError, Parents, TimeCode,
     TitlePixelBounds, TransitionShading, effect_descriptor, transition_descriptor,
 };
 
@@ -26,7 +26,7 @@ pub fn layer_coordinates_at(
     let local = at.checked_sub(clip.timeline_start)?;
     let params = params_for_at(
         &clip.effects,
-        placed_render_params(document.timeline(), clip, at),
+        placed_render_params(&Parents::of(document.timeline(), [clip]), clip, at),
         Some(local),
     );
     let [width, height] = [raster.0, raster.1].map(f64::from);
@@ -66,39 +66,34 @@ fn from_clip_space([x, y]: [f64; 2]) -> [f64; 2] {
 }
 
 /// Project the title layout or the still's full quad at an active project frame.
-/// Pixel-dependent or unsupported geometry is marked unresolved.
+/// Pixel-dependent or unsupported geometry is marked unresolved. `parents` are
+/// those of the timeline the clip is on.
 ///
 /// # Errors
 /// Returns an error if the clip's project duration cannot be represented.
 pub fn review_overlay_geometry(
-    document: &Document,
+    parents: &Parents<'_>,
     clip: &Clip,
     at: TimeCode,
     bounds: TitlePixelBounds,
     raster: (u32, u32),
 ) -> Result<OverlayGeometry, MediaError> {
-    overlay_geometry(document, clip, at, bounds, raster, Extent::Review)
+    overlay_geometry(parents, clip, at, bounds, raster, Extent::Review)
 }
 
-/// Project the title's text box onto the document's pixel grid. Adjacent
+/// Project the title's text box onto the pixel grid of its timeline. Adjacent
 /// boxes share an edge even when the compositor filters the pixels there.
 ///
 /// # Errors
 /// Returns an error if the clip's project duration cannot be represented.
 pub fn project_text_box(
-    document: &Document,
+    parents: &Parents<'_>,
     clip: &Clip,
     at: TimeCode,
     bounds: TitlePixelBounds,
 ) -> Result<OverlayGeometry, MediaError> {
-    overlay_geometry(
-        document,
-        clip,
-        at,
-        bounds,
-        document.resolution,
-        Extent::Layout,
-    )
+    let raster = parents.timeline().resolution;
+    overlay_geometry(parents, clip, at, bounds, raster, Extent::Layout)
 }
 
 #[derive(Clone, Copy)]
@@ -108,16 +103,16 @@ pub(crate) enum Extent {
 }
 
 fn overlay_geometry(
-    document: &Document,
+    parents: &Parents<'_>,
     clip: &Clip,
     at: TimeCode,
     bounds: TitlePixelBounds,
     raster: (u32, u32),
     extent: Extent,
 ) -> Result<OverlayGeometry, MediaError> {
-    let mut transition = placed_render_params(document.timeline(), clip, at);
+    let mut transition = placed_render_params(parents, clip, at);
     if let ClipContent::Title(title) = &clip.content {
-        transition.alpha *= title_alpha(document, clip, title, at)?;
+        transition.alpha *= title_alpha(parents.timeline(), clip, title, at)?;
     }
     let local = TimeCode(at.0 - clip.timeline_start.0);
     if clip.effects.iter().any(|effect| {
@@ -134,27 +129,32 @@ fn overlay_geometry(
 }
 
 /// Whether a layer can reshape the already-composited picture during its range.
+/// An adjustment does so when it follows a clip as well: what is below goes
+/// along with it.
 #[must_use]
 pub fn review_layer_can_reshape_below(clip: &Clip) -> bool {
     reshaping_transition_frames(clip).is_some()
         || (matches!(clip.content, ClipContent::Adjustment)
-            && clip.effects.iter().any(|effect| {
-                (effect.enabled || effect.enabled_curve.is_some())
-                    && effect_parameters_reshape(effect, None, true)
-            }))
+            && (clip.parent.is_some()
+                || clip.effects.iter().any(|effect| {
+                    (effect.enabled || effect.enabled_curve.is_some())
+                        && effect_parameters_reshape(effect, None, true)
+                })))
 }
 
-/// Whether this layer can reshape the backdrop at one project frame.
+/// Whether this layer can reshape the backdrop at one project frame. `parents`
+/// are those of the timeline the layer is on.
 #[must_use]
-pub fn review_layer_reshapes_below_at(clip: &Clip, at: TimeCode) -> bool {
+pub fn review_layer_reshapes_below_at(parents: &Parents<'_>, clip: &Clip, at: TimeCode) -> bool {
     let local = TimeCode(at.0 - clip.timeline_start.0);
     clip.is_enabled_at(local)
         && (reshaping_transition_frames(clip).is_some_and(|end| (0..end).contains(&local.0))
             || (matches!(clip.content, ClipContent::Adjustment)
-                && clip.effects.iter().any(|effect| {
-                    effect.is_enabled_at(local)
-                        && effect_parameters_reshape(effect, Some(local), true)
-                })))
+                && (Carrier::of(parents, clip, at).is_some()
+                    || clip.effects.iter().any(|effect| {
+                        effect.is_enabled_at(local)
+                            && effect_parameters_reshape(effect, Some(local), true)
+                    }))))
 }
 
 fn reshaping_transition_frames(clip: &Clip) -> Option<i64> {
@@ -503,8 +503,11 @@ mod tests {
             parent: None,
         };
         assert!(review_layer_can_reshape_below(&clip));
-        assert!(review_layer_reshapes_below_at(&clip, TimeCode(10)));
-        assert!(review_layer_reshapes_below_at(&clip, TimeCode(29)));
-        assert!(!review_layer_reshapes_below_at(&clip, TimeCode(30)));
+        let document = Document::default();
+        let parents = Parents::of(document.timeline(), []);
+        let reshapes = |at| review_layer_reshapes_below_at(&parents, &clip, TimeCode(at));
+        assert!(reshapes(10));
+        assert!(reshapes(29));
+        assert!(!reshapes(30));
     }
 }

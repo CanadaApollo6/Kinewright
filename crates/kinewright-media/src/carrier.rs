@@ -6,7 +6,7 @@
     reason = "the four parts of a matrix and the two of a point"
 )]
 
-use kinewright_core::{Clip, Parents, Placement, TimeCode, Timeline};
+use kinewright_core::{Clip, Parents, Placement, TimeCode};
 
 /// Moves a layer once its own transform placed it, in clip space: from -1 to 1
 /// across the frame, with y up.
@@ -27,12 +27,6 @@ impl Carrier {
     pub(crate) fn of(parents: &Parents<'_>, clip: &Clip, at: TimeCode) -> Option<Self> {
         let placement = parents.carrier(clip, at)?;
         Self::new(&placement, parents.timeline().resolution)
-    }
-
-    /// The same for one clip.
-    pub(crate) fn on(timeline: Timeline<'_>, clip: &Clip, at: TimeCode) -> Option<Self> {
-        let placement = timeline.carrier(clip, at)?;
-        Self::new(&placement, timeline.resolution)
     }
 
     fn new(placement: &Placement, frame: (u32, u32)) -> Option<Self> {

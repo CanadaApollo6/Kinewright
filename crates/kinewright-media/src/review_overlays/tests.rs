@@ -232,6 +232,7 @@ fn derive_overlay_expectations_at_raster(
                 }
                 _ => continue,
             };
+            let parents = kinewright_core::Parents::of(document.timeline(), [clip]);
             let dur = document.clip_duration(clip).unwrap();
             let end = TimeCode(clip.timeline_start.0 + dur.0);
             let mut visible: Vec<OverlayBoundsRun> = Vec::new();
@@ -244,7 +245,7 @@ fn derive_overlay_expectations_at_raster(
                 )
                 .unwrap();
                 let OverlayGeometry::Visible(bounds) =
-                    review_overlay_geometry(document, clip, at, base_bounds, output_raster)
+                    review_overlay_geometry(&parents, clip, at, base_bounds, output_raster)
                         .unwrap()
                 else {
                     continue;

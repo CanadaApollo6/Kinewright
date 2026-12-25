@@ -34,7 +34,7 @@ use crate::{
     render::{DecodeStrategy, FrameRenderer, RenderScale},
     review_output::ReviewOutputTiming,
     review_stills::{TRACK_MATTE_REASON, clips_with_mattes},
-    timeline::{placed_render_params, title_alpha},
+    timeline::{title_alpha, transition_render_params},
 };
 
 mod probe_frames;
@@ -1794,14 +1794,16 @@ fn build_overlay_schedule(
     })
 }
 
+/// How much of an overlay's own picture shows. Its parents move it and hide
+/// nothing.
 fn overlay_visibility_score(
     document: &Document,
     clip: &Clip,
     project_at: TimeCode,
 ) -> Result<f32, String> {
-    let mut transition = placed_render_params(document.timeline(), clip, project_at);
+    let mut transition = transition_render_params(clip, project_at);
     if let ClipContent::Title(title) = &clip.content {
-        transition.alpha *= title_alpha(document, clip, title, project_at)
+        transition.alpha *= title_alpha(document.timeline(), clip, title, project_at)
             .map_err(|error| format!("overlay title alpha evaluation failed: {error}"))?;
     }
     let local = TimeCode(project_at.0.saturating_sub(clip.timeline_start.0));

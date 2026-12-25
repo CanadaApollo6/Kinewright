@@ -226,7 +226,7 @@ pub fn video_layers_at(
     if project_at < TimeCode::ZERO {
         return Ok(Vec::new());
     }
-    let mut layers = Vec::new();
+    let mut shown = Vec::new();
     for track in document
         .tracks
         .iter()
@@ -240,15 +240,18 @@ pub fn video_layers_at(
                 .ok_or_else(|| {
                     MediaError::Backend("active timeline clip disappeared".to_owned())
                 })?;
-            layers.push(TimelineVideoLayer {
-                source,
-                effects: evaluated_effects(clip, project_at),
-                transition: placed_render_params(document.timeline(), clip, project_at),
-                blend_mode: clip.blend_mode,
-            });
+            shown.push((source, clip));
         }
     }
-    Ok(layers)
+    let parents = Parents::of(document.timeline(), shown.iter().map(|(_, clip)| *clip));
+    Ok((shown.into_iter())
+        .map(|(source, clip)| TimelineVideoLayer {
+            source,
+            effects: evaluated_effects(clip, project_at),
+            transition: placed_render_params(&parents, clip, project_at),
+            blend_mode: clip.blend_mode,
+        })
+        .collect())
 }
 
 /// Resolve every active visual layer at a project frame in bottom-to-top track
@@ -300,10 +303,7 @@ fn clip_layer(
 ) -> Result<TimelineVisualLayer, MediaError> {
     let timeline = parents.timeline();
     let effects = evaluated_effects(clip, project_at);
-    let transition = TransitionRenderParams {
-        carrier: Carrier::of(parents, clip, project_at),
-        ..transition_render_params(clip, project_at)
-    };
+    let transition = placed_render_params(parents, clip, project_at);
     let blend_mode = clip.blend_mode;
     Ok(match &clip.content {
         ClipContent::Media => {
@@ -319,7 +319,7 @@ fn clip_layer(
             let title =
                 title.evaluated_at(TimeCode(project_at.0.saturating_sub(clip.timeline_start.0)));
             let mut transition = transition;
-            transition.alpha *= title_alpha_on(timeline, clip, &title, project_at)?;
+            transition.alpha *= title_alpha(timeline, clip, &title, project_at)?;
             TimelineVisualLayer::Title(TimelineTitleLayer {
                 track,
                 clip: clip.id,
@@ -747,27 +747,18 @@ pub(crate) fn transition_render_params(
 
 /// [`transition_render_params`] with what the parents of the clip do.
 pub(crate) fn placed_render_params(
-    timeline: Timeline<'_>,
+    parents: &Parents<'_>,
     clip: &Clip,
     project_at: TimeCode,
 ) -> TransitionRenderParams {
     TransitionRenderParams {
-        carrier: Carrier::on(timeline, clip, project_at),
+        carrier: Carrier::of(parents, clip, project_at),
         ..transition_render_params(clip, project_at)
     }
 }
 
-pub(crate) fn title_alpha(
-    document: &Document,
-    clip: &Clip,
-    title: &Title,
-    project_at: TimeCode,
-) -> Result<f32, MediaError> {
-    title_alpha_on(document.timeline(), clip, title, project_at)
-}
-
 #[allow(clippy::cast_precision_loss)]
-fn title_alpha_on(
+pub(crate) fn title_alpha(
     timeline: Timeline<'_>,
     clip: &Clip,
     title: &Title,

@@ -13,6 +13,8 @@ use kinewright_project::bundle_records::{ObjectRef, RecordKind};
 use kinewright_project::owned_inputs::{MediaInterpretation, StreamInterpretation};
 use std::collections::BTreeMap;
 
+mod carried;
+
 const SNAPSHOT: SnapshotIdentity = SnapshotIdentity {
     core: [1; 32],
     owner: [2; 32],

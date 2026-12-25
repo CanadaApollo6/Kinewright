@@ -6,7 +6,7 @@ use std::sync::{
 
 use kinewright_core::{
     Analysis, AutomationCurve, Clip, ClipContent, ClipId, Document, Keyframe,
-    KeyframeInterpolation, Operation, RgbaImage, TimeCode, TimelineRevision, TrackKind,
+    KeyframeInterpolation, Operation, Parents, RgbaImage, TimeCode, TimelineRevision, TrackKind,
     apply_batch, effect_descriptor,
 };
 use kinewright_media::{review_layer_can_reshape_below, review_layer_reshapes_below_at};
@@ -219,6 +219,8 @@ fn check_framing(
     first: TimeCode,
     last: TimeCode,
 ) -> Result<(), String> {
+    let timeline = document.timeline();
+    let parents = Parents::of(timeline, timeline.video_clips());
     let mut between = false;
     for track in document
         .tracks
@@ -242,7 +244,7 @@ fn check_framing(
                 let span = first.0.max(clip.timeline_start.0)..end.0.min(last.0 + 1);
                 if let Some(at) = span
                     .into_iter()
-                    .find(|&f| review_layer_reshapes_below_at(clip, TimeCode(f)))
+                    .find(|&f| review_layer_reshapes_below_at(&parents, clip, TimeCode(f)))
                 {
                     return Err(format!(
                         "Clip {} changes the framing between the subject and graphic at frame {at}. Move the adjustment above both layers or remove the spatial transition.",
@@ -1221,3 +1223,6 @@ impl KinewrightMcp {
         ))
     }
 }
+
+#[cfg(test)]
+mod framing_tests;
