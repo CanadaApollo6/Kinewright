@@ -383,14 +383,25 @@ fn ja1_s5a_c7_fix2_save_as_joins_an_unbound_waiting_driver() {
     ignore = "slow tier: cargo test --features slow-tests"
 )]
 fn ja1_s5a_c7_fix2_save_as_joins_a_bound_driver() {
+    use kinewright_core::output_review::{CoverageProfileId, RequiredReviewRow};
     let job = c7_job_driven(c7f_fixture(c7_title_doc("Hello world")), true);
     let (stills, _, _) = s5_c6_read_all_stills(&job.reviewer, 4);
     s5_review_until(
         || {
-            // Bound, with the technical rows recorded: the driver waits for
-            // the Reviewer's judgment.
+            // Bound, with every row the driver records before it waits for the
+            // Reviewer's judgment. Only the judgment, and the audit recorded
+            // after it, are still to come, so nothing else can land.
             matches!(c7f_phase(&job.f), Some(ReviewPhase::Checking(checks))
-                if checks.reviewer_attempt.is_some() && checks.rows.len() >= 4)
+                if checks.reviewer_attempt.is_some()
+                    && CoverageProfileId::OutputReviewV1
+                        .required_rows()
+                        .iter()
+                        .filter(|row| !matches!(
+                            row,
+                            RequiredReviewRow::IndependentVisualReview
+                                | RequiredReviewRow::EditorialAuditPresent
+                        ))
+                        .all(|row| checks.rows.contains_key(row)))
         },
         "C7F2_BOUND",
     );
