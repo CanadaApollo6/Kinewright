@@ -207,14 +207,7 @@ impl KinewrightApp {
                 .composite(sent.composite)
                 .is_some_and(|shot| shot.name == sent.name);
             if placed {
-                self.status = if dialog.built_in.is_some() {
-                    format!("Added “{}”.", sent.name)
-                } else {
-                    format!(
-                        "Placed “{}”. Open it to make changes. “{}” is unchanged.",
-                        sent.name, dialog.template.name
-                    )
-                };
+                self.status = format!("Placed “{}”.", sent.name);
                 return;
             }
             self.status = format!(
@@ -588,7 +581,7 @@ impl GraphicCopyDialog {
         };
         match graphic_copy::fill_from_table(&self.template, fields, &pasted.text) {
             Ok(filled) => {
-                self.hold = graphic_copy::hold_with_fields(&self.template, fields);
+                self.hold = draft_hold(self.built_in, &self.template, fields);
                 self.planned = None;
                 self.paste.filled = Some(filled);
                 self.close_rows();
@@ -607,9 +600,6 @@ impl GraphicCopyDialog {
         let Ok(fields) = &mut self.fields else {
             return false;
         };
-        if self.built_in.is_none() {
-            explain_copy(ui, &self.template);
-        }
         if let TemplateFields::Selected(selected) = &self.template.template_fields
             && !selected.is_empty()
         {
@@ -699,18 +689,22 @@ impl GraphicCopyDialog {
             };
         }
         if text_changed {
-            self.hold = graphic_copy::hold_with_fields(&self.template, fields);
+            self.hold = draft_hold(self.built_in, &self.template, fields);
         }
         changed
     }
 }
 
-fn explain_copy(ui: &mut egui::Ui, template: &CompositeShot) {
-    ui.label(format!(
-        "Makes a separate shot from “{}”. The original and everywhere it is used stay as they are.",
-        template.name
-    ));
-    ui.add_space(space::TWO);
+/// The still part of what the draft would place.
+fn draft_hold(
+    built_in: Option<BuiltInGraphic>,
+    template: &CompositeShot,
+    fields: &[Field],
+) -> Result<Hold, HoldError> {
+    match built_in {
+        Some(graphic) => graphic_copy::built_in_hold(template, graphic, fields),
+        None => graphic_copy::hold_with_fields(template, fields),
+    }
 }
 
 /// Two of the template's own field names, laid out like the rows to paste.
@@ -754,7 +748,7 @@ pub(crate) fn tight_text(tight: &[String]) -> Option<String> {
         count => format!("“{first}” and {count} other fields are"),
     };
     Some(format!(
-        "{names} too long to read easily here, so the text is very small. Shorten it."
+        "{names} too long to read easily here, so the text is very small."
     ))
 }
 

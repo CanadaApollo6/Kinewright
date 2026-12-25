@@ -1469,18 +1469,32 @@ fn a_built_in_graphic_laid_out_for_another_frame_size_is_refused() {
 }
 
 #[test]
-fn clearing_the_last_words_to_arrive_shortens_the_least_length() {
+fn clearing_the_last_row_to_arrive_shortens_the_least_length() {
     let mut bench = Bench::new();
     bench
         .app
-        .open_built_in_dialog(kinewright_core::BuiltInGraphic::TitleCard);
+        .open_built_in_dialog(kinewright_core::BuiltInGraphic::PlayerComparison);
     let least = |bench: &Bench| bench.dialog().hold.as_ref().unwrap().minimum_duration;
     let whole = least(&bench);
-    // The third field is the subtitle.
-    bench.write("graphic_copy_text:3", "");
+    // The label and both values of row 5.
+    for field in 21..=23 {
+        let name = format!("graphic_copy_text:{field}");
+        bench.fill(&name, "x");
+        let backspace = egui::Event::Key {
+            key: egui::Key::Backspace,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        bench.frame(vec![backspace], DIALOG);
+        bench.frame(Vec::new(), DIALOG);
+    }
+    let fields = bench.dialog().fields.as_ref().unwrap();
+    let is_blank = |field: &&Field| matches!(field, Field::Text { value, .. } if value.is_empty());
+    assert_eq!(fields.iter().filter(is_blank).count(), 3);
     let shorter = least(&bench);
     assert!(shorter < whole, "{shorter} of {whole}");
-    bench.write("graphic_copy_length", &shorter.to_string());
-    bench.frame(Vec::new(), DIALOG);
+    bench.fill("graphic_copy_length", &shorter.to_string());
     assert!(bench.dialog().planned.as_ref().unwrap().plan.is_ok());
 }
