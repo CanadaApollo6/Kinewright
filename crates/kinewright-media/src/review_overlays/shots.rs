@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 use kinewright_core::{
-    Clip, ClipContent, ClipId, Document, MediaError, TimeCode, TrackKind,
+    Clip, ClipContent, ClipId, Document, ExportCancellation, MediaError, TimeCode, TrackKind,
     output_review::{ReviewExpectations, ReviewOverlay},
 };
 
@@ -95,29 +95,36 @@ pub(super) struct Cover {
 
 impl Cover {
     /// Look at one frame that could not be measured. `measurable` compares
-    /// the export with a frame that has the graphic and one that has not.
+    /// the export with a frame that has the graphic and one that has not. Each
+    /// layer over the graphic may take two more renders, so a stop is noticed
+    /// before every pair.
     pub(super) fn look(
         &mut self,
         renderer: &mut FrameRenderer,
         target: FrameTarget<'_>,
         staged: &mut StagedDeliveryLayers,
         path: &[ClipId],
+        cancellation: &ExportCancellation,
         measurable: impl Fn(&[u8], &[u8]) -> bool,
     ) -> Result<(), MediaError> {
         let over = staged.layers_over(path);
         let Some(topmost) = over.first() else {
             return Ok(());
         };
-        let [with, without] = renderer.render_uncovered(target, staged, path, None)?;
-        if !measurable(&with.rgba64le, &without.rgba64le) {
+        let mut measurable_with = |keep: Option<&[ClipId]>| {
+            if cancellation.is_cancelled() {
+                return Err(MediaError::Cancelled);
+            }
+            let [with, without] = renderer.render_uncovered(target, staged, path, keep)?;
+            Ok(measurable(&with.rgba64le, &without.rgba64le))
+        };
+        if !measurable_with(None)? {
             return Ok(());
         }
         self.frames = self.frames.saturating_add(1);
         if self.by.is_empty() {
             for layer in &over {
-                let [with, without] =
-                    renderer.render_uncovered(target, staged, path, Some(layer))?;
-                if !measurable(&with.rgba64le, &without.rgba64le) {
+                if !measurable_with(Some(layer))? {
                     self.by.clone_from(layer);
                     return Ok(());
                 }

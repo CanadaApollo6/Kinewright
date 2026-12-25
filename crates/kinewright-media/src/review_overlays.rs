@@ -36,8 +36,11 @@ use crate::{
     timeline::{title_alpha, transition_render_params},
 };
 
+mod probe_frames;
 mod ranges;
 mod shots;
+
+use probe_frames::most_visible;
 
 /// Cap on findings retained in one [`OverlayVerificationReport`].
 pub const MAX_OVERLAY_FINDINGS: usize = 64;
@@ -555,7 +558,7 @@ fn compare_overlays(
         // this overlay unchecked, not the others.
         let matted = (overlay.clip_path().iter()).any(|clip| with_mattes.contains(clip));
         let schedule = if matted {
-            Err(TRACK_MATTE_REASON.to_owned())
+            Err(Unscheduled::Because(TRACK_MATTE_REASON.to_owned()))
         } else {
             build_overlay_schedule(
                 overlay,
@@ -563,11 +566,13 @@ fn compare_overlays(
                 frozen_document,
                 total_output_frames,
                 config.min_support_pixels,
+                cancellation,
             )
         };
         match schedule {
             Ok(schedule) => schedules.push(schedule),
-            Err(reason) => {
+            Err(Unscheduled::Cancelled) => return Err(MediaError::Cancelled),
+            Err(Unscheduled::Because(reason)) => {
                 // One graphic with a matte or in a shot that nobody can check
                 // leaves the row unknown, and the others are still worth
                 // checking.
@@ -967,11 +972,12 @@ fn compare_overlays(
                 match outcome {
                     InRangeOutcome::NotMeasurable => {
                         if !schedule.through.is_empty() {
-                            state.cover.look(
+                            let looked = state.cover.look(
                                 &mut renderer,
                                 (frozen_document, project_at, expectations.raster),
                                 &mut staged,
                                 &schedule.path(),
+                                cancellation,
                                 |with, without| {
                                     !matches!(
                                         compare_in_range_frame(
@@ -986,7 +992,29 @@ fn compare_overlays(
                                         InRangeOutcome::NotMeasurable
                                     )
                                 },
-                            )?;
+                            );
+                            match looked {
+                                Ok(()) => {}
+                                Err(MediaError::Cancelled) => return Err(MediaError::Cancelled),
+                                Err(error) => {
+                                    stream_unknown = true;
+                                    report.push_finding(
+                                        finding_cap,
+                                        OverlayFinding {
+                                            element: Some(schedule.element),
+                                            through: schedule.through.clone(),
+                                            overlay_kind: Some(schedule.kind),
+                                            frame_index: Some(frame_idx),
+                                            pts: Some(pts),
+                                            detail: OverlayFindingKind::StreamUnreadable {
+                                                reason: format!(
+                                                    "uncovered compositor render failed: {error}"
+                                                ),
+                                            },
+                                        },
+                                    );
+                                }
+                            }
                         }
                         state.unmeasurable_frames = state.unmeasurable_frames.saturating_add(1);
                         report.unmeasurable_frames = report.unmeasurable_frames.saturating_add(1);
@@ -1628,13 +1656,33 @@ fn find_clip(document: &Document, id: ClipId) -> Option<&Clip> {
         .find(|clip| clip.id == id)
 }
 
+/// Why an overlay has no schedule.
+#[derive(Debug, PartialEq, Eq)]
+enum Unscheduled {
+    Cancelled,
+    Because(String),
+}
+
+impl From<String> for Unscheduled {
+    fn from(reason: String) -> Self {
+        Self::Because(reason)
+    }
+}
+
+impl From<&str> for Unscheduled {
+    fn from(reason: &str) -> Self {
+        Self::Because(reason.into())
+    }
+}
+
 fn build_overlay_schedule(
     overlay: &ReviewOverlay,
     expectations: &ReviewExpectations,
     frozen_document: &Document,
     total_output_frames: u64,
     min_support_pixels: usize,
-) -> Result<OverlaySchedule, String> {
+    cancellation: &ExportCancellation,
+) -> Result<OverlaySchedule, Unscheduled> {
     if overlay.visible.is_empty() {
         return Err("overlay has no visible runs".into());
     }
@@ -1651,7 +1699,8 @@ fn build_overlay_schedule(
         return Err(format!(
             "overlay clip {} is missing from frozen document",
             overlay.element
-        ));
+        )
+        .into());
     };
 
     match &overlay.pixels {
@@ -1669,7 +1718,8 @@ fn build_overlay_schedule(
                 return Err(format!(
                     "frozen document title text disagrees with expectation record on clip {}",
                     overlay.element
-                ));
+                )
+                .into());
             }
         }
         OverlayPixels::PinnedImage { .. } => {
@@ -1681,7 +1731,7 @@ fn build_overlay_schedule(
             }
         }
         OverlayPixels::Unknown(reason) => {
-            return Err(format!("overlay pixels unresolved: {reason:?}"));
+            return Err(format!("overlay pixels unresolved: {reason:?}").into());
         }
     }
 
@@ -1691,7 +1741,7 @@ fn build_overlay_schedule(
         let bounds = match run.bounds {
             Ok(bounds) => bounds,
             Err(reason) if !overlay.through.is_empty() => return Err(reason.words().into()),
-            Err(reason) => return Err(format!("overlay bounds unresolved: {reason:?}")),
+            Err(reason) => return Err(format!("overlay bounds unresolved: {reason:?}").into()),
         };
         let frames =
             output_span_to_frames(&run.output, expectations.output_fps, total_output_frames)
@@ -1709,9 +1759,7 @@ fn build_overlay_schedule(
         {
             return Err("overlay bounds extend outside output raster".into());
         }
-        for frame in frames.clone() {
-            visible_frame_set.insert(frame);
-        }
+        visible_frame_set.extend(frames.clone());
         runs.push(FrameBoundsRun { frames, bounds });
     }
     if runs.is_empty() {
@@ -1724,10 +1772,10 @@ fn build_overlay_schedule(
         (clip, &overlay.through),
         expectations,
         frozen_document,
-        &runs,
-        &visible_frame_set,
+        (&runs, &visible_frame_set),
         total_output_frames,
         min_support_pixels,
+        cancellation,
     )?;
 
     Ok(OverlaySchedule {
@@ -1866,11 +1914,11 @@ fn compute_boundary_probes(
     (clip, through): (&Clip, &[ClipId]),
     expectations: &ReviewExpectations,
     frozen_document: &Document,
-    runs: &[FrameBoundsRun],
-    visible_frames: &BTreeSet<u64>,
+    (runs, visible_frames): (&[FrameBoundsRun], &BTreeSet<u64>),
     total_output_frames: u64,
     min_support_pixels: usize,
-) -> Result<Vec<BoundaryProbe>, String> {
+    cancellation: &ExportCancellation,
+) -> Result<Vec<BoundaryProbe>, Unscheduled> {
     // Merge contiguous visible runs into cue spans so we probe just before each cue's start
     // and just after each cue's end.
     let mut sorted_indices: Vec<usize> = (0..runs.len()).collect();
@@ -1901,26 +1949,18 @@ fn compute_boundary_probes(
     for (start, end, start_bounds, end_bounds) in spans {
         // Select the overlay's maximum-opacity (most visible) in-cue frame so fading or sliding
         // cues are still fully measurable at their boundaries.
-        let mut best_start_vis = start;
-        let mut best_start_score = -1.0_f32;
-        let mut best_end_vis = end.saturating_sub(1);
-        let mut best_end_score = -1.0_f32;
-        for frame in start..end {
+        let (best_start_vis, best_end_vis) = most_visible(start..end, |frame| {
+            // A graphic in a shot takes the whole document to look at.
+            if cancellation.is_cancelled() {
+                return Err(Unscheduled::Cancelled);
+            }
             let project_at = output_frame_to_project_at(frame, expectations, frozen_document)?;
-            let score = if through.is_empty() {
+            Ok(if through.is_empty() {
                 overlay_visibility_score(frozen_document, clip, project_at)?
             } else {
                 shots::visibility_score(frozen_document, through, clip.id, project_at)?
-            };
-            if score > best_start_score + 1e-4 {
-                best_start_score = score;
-                best_start_vis = frame;
-            }
-            if score >= best_end_score - 1e-4 {
-                best_end_score = score;
-                best_end_vis = frame;
-            }
-        }
+            })
+        })?;
         let best_start_bounds = bounds_at(best_start_vis).unwrap_or(start_bounds);
         let best_end_bounds = bounds_at(best_end_vis).unwrap_or(end_bounds);
 
