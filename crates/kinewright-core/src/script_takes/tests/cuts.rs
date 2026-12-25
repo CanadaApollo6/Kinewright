@@ -343,7 +343,7 @@ const OPEN_BEFORE: [(&str, &str); 61] = [
     ("Reed left.", "SEC. REED LEFT."),
     ("Reed left.", "SEC. REED left."),
     ("I loved it.", "IT WAS ON TV. I LOVED IT."),
-    ("I read it.", "ASK SEC. I. READ IT."),
+    ("I read it.", "Ask SEC. I. Read it."),
     ("Reed left.", "Adm. Reed left."),
     ("Players left.", "On Sun. Players left."),
     ("Coke cans left.", "All but 5 oz. Coke cans left."),

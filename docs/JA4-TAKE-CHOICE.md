@@ -86,7 +86,8 @@ A full stop is unsure after:
 - a single letter, or a form with one inside ("J.", "p.m.", "Ph.D.");
 - a number that opens the sentence or comes before a digit ("5. Players", "3. 5");
 - an abbreviation from a list of common English ones, or any other short form without a vowel ("Dr.", "Blvd."). In a joined
-  word the last part counts, as in "Ex-Dr.". "TV." and "SEC." are ordinary words when the next sentence has small letters;
+  word the last part counts, as in "Ex-Dr.". "TV." and "SEC." are ordinary words when the next sentence
+  begins in small letters, as in "I loved it";
 - a measure or day that is also a word, such as "sec", when it has a capital, and a measure or "no" beside a number.
 
 Every other take is cut from a longer sentence. The tool does not judge whether the missing words matter. It gives up to 12 of
