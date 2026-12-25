@@ -1999,7 +1999,7 @@ fn clip_enabled_curve_accepts_any_position_and_zero_to_one_values() {
         },
     ] {
         let mut doc = document_with_one_clip();
-        doc.tracks[0].clips[0].enabled_curve = Some(curve);
+        doc.tracks[0].clips[0].enabled_curve = Some(Box::new(curve));
         doc.validate().unwrap();
     }
     for (curve, reason) in [
@@ -2016,7 +2016,7 @@ fn clip_enabled_curve_accepts_any_position_and_zero_to_one_values() {
         ),
     ] {
         let mut doc = document_with_one_clip();
-        doc.tracks[0].clips[0].enabled_curve = Some(curve);
+        doc.tracks[0].clips[0].enabled_curve = Some(Box::new(curve));
         assert_eq!(
             doc.validate().unwrap_err(),
             OpError::InvalidEffectAutomation {
@@ -2028,7 +2028,7 @@ fn clip_enabled_curve_accepts_any_position_and_zero_to_one_values() {
     }
     for value in [-3, 2, 7] {
         let mut doc = document_with_one_clip();
-        doc.tracks[0].clips[0].enabled_curve = Some(linear(&[(0, value)]));
+        doc.tracks[0].clips[0].enabled_curve = Some(Box::new(linear(&[(0, value)])));
         assert_eq!(
             doc.validate().unwrap_err(),
             OpError::EffectParamOutOfRange {
@@ -2084,7 +2084,7 @@ fn effect_toggle(doc: &Document, id: ClipId) -> AutomationCurve {
 }
 
 fn clip_toggle(doc: &Document, id: ClipId) -> AutomationCurve {
-    clip(doc, id).enabled_curve.clone().expect("clip toggle")
+    *clip(doc, id).enabled_curve.clone().expect("clip toggle")
 }
 
 /// The A1 fixture plus both R11 sibling curves (hand-edit paths — no op
@@ -2092,7 +2092,7 @@ fn clip_toggle(doc: &Document, id: ClipId) -> AutomationCurve {
 fn siblinged() -> Document {
     let mut doc = clip_with_envelope_and_colour_curve();
     clip_mut(&mut doc, ClipId(1)).effects[0].enabled_curve = Some(hold_toggle());
-    clip_mut(&mut doc, ClipId(1)).enabled_curve = Some(hold_toggle());
+    clip_mut(&mut doc, ClipId(1)).enabled_curve = Some(Box::new(hold_toggle()));
     doc.validate().unwrap();
     doc
 }
@@ -2226,7 +2226,7 @@ fn slide_and_roll_shift_only_the_right_neighbour() {
         }
         .apply_with_history_oracle(&mut base)
         .unwrap();
-        clip_mut(&mut base, *id).enabled_curve = Some(hold_toggle());
+        clip_mut(&mut base, *id).enabled_curve = Some(Box::new(hold_toggle()));
     }
     base.validate().unwrap();
 
@@ -2519,7 +2519,7 @@ fn ripples_move_track_curves_and_never_clip_curves() {
     }
     .apply_with_history_oracle(&mut base)
     .unwrap();
-    clip_mut(&mut base, ClipId(2)).enabled_curve = Some(hold_toggle());
+    clip_mut(&mut base, ClipId(2)).enabled_curve = Some(Box::new(hold_toggle()));
     set_envelope(&mut base, ClipId(2), &linear(&[(0, 0), (59, -590)]));
     base.validate().unwrap();
 

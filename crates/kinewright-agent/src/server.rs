@@ -7061,6 +7061,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 }],
             }],
             media_pool: vec![asset],
@@ -7121,6 +7122,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 },
                 Clip {
                     enabled: true,
@@ -7140,6 +7142,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 },
             ],
         });
@@ -7329,6 +7332,7 @@ mod tests {
                         speed_percent: 100,
                         audio_gain_curve: None,
                         blend_mode: kinewright_core::BlendMode::Normal,
+                        track_matte: None,
                     }],
                 },
             ],
@@ -7391,6 +7395,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         };
         let document = Document {
             tracks: vec![
@@ -11636,6 +11641,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 }],
             }],
             media_pool: vec![asset],
@@ -12784,6 +12790,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         };
         Document {
             catalog: kinewright_core::MediaCatalog::default(),
@@ -13320,6 +13327,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         }];
         document.duration = TimeCode(300);
         document
@@ -14784,6 +14792,7 @@ mod tests {
                 speed_percent: 100,
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
+                track_matte: None,
             }],
         });
         document.validate().unwrap();
@@ -17611,15 +17620,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (504_042, 5_660),
+            (508_635, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 335_622,
+            registry_metrics.input_schema_bytes, 339_218,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 140_199,
+            registry_metrics.description_bytes, 141_027,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -20731,6 +20740,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 }],
             });
         }
@@ -21263,6 +21273,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         };
         Document {
             investigator: None,
@@ -22136,6 +22147,7 @@ mod tests {
                 speed_percent: 100,
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
+                track_matte: None,
             }],
         });
         let analysis = NoopMedia {
@@ -22251,6 +22263,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         };
         document.tracks[1].clips.push(short(3, 60, 6));
         document.tracks[1].clips.push(short(4, 66, 4));
@@ -22416,6 +22429,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         });
         let calls = Arc::new(Mutex::new(Vec::new()));
         let analysis = NoopMedia {
@@ -22597,6 +22611,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 }],
             }],
             media_pool: vec![MediaAsset {
@@ -23795,13 +23810,13 @@ mod tests {
     /// MO2 Part B added `preview_solo`. IX1 adds two more inspectors for `155 / 64 / 91`.
     /// MO3 adds the seven composite shot operations and `get_composite_shot`,
     /// registry-only. MO6 generates `set_title_reveal_curve` and
-    /// `set_template_fields`.
+    /// `set_template_fields`. MO5 generates `set_clip_track_matte`.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 172);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 173);
         assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 97);
-        assert_eq!(operation_tools().unwrap().len(), 73);
+        assert_eq!(operation_tools().unwrap().len(), 74);
         let generated = operation_tools().unwrap();
         for name in [
             "upsert_effect_keyframe",
@@ -23823,6 +23838,7 @@ mod tests {
             "in_composite",
             "set_title_reveal_curve",
             "set_template_fields",
+            "set_clip_track_matte",
         ] {
             assert!(
                 generated.iter().any(|tool| tool.tool.name == name),

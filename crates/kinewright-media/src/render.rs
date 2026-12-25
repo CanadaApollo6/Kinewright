@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     path::Path,
+    slice,
     sync::{
         Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
@@ -8,19 +9,20 @@ use std::{
 };
 
 use kinewright_core::{
-    AssetId, ClipId, ColorBitDepth, ColorDescription, ColorMatrix, ColorPrimaries, ColorProvenance,
-    ColorRange, ColorSourceProfileAssumption, ColorTransfer, ColorWhitePoint, Document, Effect,
-    EffectId, EffectUniform, FrameTexture, LinearRgbaImage, MatteProofError, MediaError,
-    MediaSourceFingerprint, Rational, SourceColorRefusal, TimeCode, Title,
-    classify_source_with_assumption, effect_descriptor,
+    AssetId, BlendMode, ClipId, ColorBitDepth, ColorDescription, ColorMatrix, ColorPrimaries,
+    ColorProvenance, ColorRange, ColorSourceProfileAssumption, ColorTransfer, ColorWhitePoint,
+    Document, Effect, EffectId, EffectUniform, FrameTexture, LinearRgbaImage, MatteChannel,
+    MatteProofError, MediaError, MediaSourceFingerprint, Rational, SourceColorRefusal, TimeCode,
+    Title, TrackId, classify_source_with_assumption, effect_descriptor,
 };
 
 use crate::{
-    TimelineVisualLayer,
+    TimelineMattedLayer, TimelineVisualLayer,
     cache::FrameCache,
     compositor::{
         CompositeSource, Compositor, CompositorInput, CompositorLayer, DeliveryFrame, GpuContext,
-        LayerMode, LayerRole, MatteRenderTarget, MonitorPurpose, ResidencyKey, ResidentContent,
+        LayerMode, LayerRole, MatteRenderTarget, MatteSource, MonitorPurpose, ResidencyKey,
+        ResidentContent,
     },
     decode::VideoDecoder,
     derived_cache::CacheStats,
@@ -93,6 +95,15 @@ struct DecodedLayer {
     /// MO3: a composite shot's layers and the raster they are drawn into.
     /// `frame` is then unused.
     shot: Option<DecodedShot>,
+    /// MO5: what shapes the layer.
+    matte: Option<DecodedMatte>,
+}
+
+struct DecodedMatte {
+    track: TrackId,
+    channel: MatteChannel,
+    invert: bool,
+    source: Option<Box<DecodedLayer>>,
 }
 
 struct DecodedShot {
@@ -126,6 +137,14 @@ impl CompositorInput for DecodedLayer {
         self.shot.as_ref().map(|shot| CompositeSource {
             resolution: shot.resolution,
             layers: compositor_layers(&shot.layers),
+        })
+    }
+    fn matte(&self) -> Option<MatteSource<'_, Self>> {
+        self.matte.as_ref().map(|matte| MatteSource {
+            track: matte.track,
+            channel: matte.channel,
+            invert: matte.invert,
+            layer: matte.source.as_deref().map(compositor_layer),
         })
     }
     fn upload_bytes(&self) -> Vec<u8> {
@@ -1719,6 +1738,36 @@ impl FrameRenderer {
         slots: &mut impl Iterator<Item = u32>,
         active_streams: usize,
     ) -> Result<DecodedLayer, MediaError> {
+        if let TimelineVisualLayer::Matted(TimelineMattedLayer { layer, matte }) = layer {
+            let rasters = (authored, resolution);
+            let mut stage = |layer: TimelineVisualLayer| {
+                self.stage_one_layer(
+                    document,
+                    layer,
+                    rasters,
+                    scale,
+                    video,
+                    slots,
+                    active_streams,
+                )
+            };
+            let mut staged = stage(*layer)?;
+            let mut source = (matte.source)
+                .map(|source| stage(*source).map(Box::new))
+                .transpose()?;
+            if let Some(source) = &mut source {
+                // It is drawn alone, with nothing below it to blend with.
+                source.mode.blend = BlendMode::Normal;
+                source.transition.backdrop = None;
+            }
+            staged.matte = Some(DecodedMatte {
+                track: matte.track,
+                channel: matte.channel,
+                invert: matte.invert,
+                source,
+            });
+            return Ok(staged);
+        }
         if let TimelineVisualLayer::Composite(layer) = layer {
             let raster = shot_raster(layer.resolution, authored, resolution);
             let mut layers = Vec::with_capacity(layer.layers.len());
@@ -1745,6 +1794,7 @@ impl FrameRenderer {
                     resolution: raster,
                     layers,
                 }),
+                matte: None,
             });
         }
         let slot = slots.next().unwrap_or(0);
@@ -1797,6 +1847,7 @@ impl FrameRenderer {
                     mode: pixels(layer.blend_mode),
                     recycle_on_drop: matches!(video, Video::Decode(_)),
                     shot: None,
+                    matte: None,
                 })
             }
             TimelineVisualLayer::Title(layer) => {
@@ -1813,6 +1864,7 @@ impl FrameRenderer {
                     mode: pixels(layer.blend_mode),
                     recycle_on_drop: false,
                     shot: None,
+                    matte: None,
                 })
             }
             TimelineVisualLayer::Solid(layer) => {
@@ -1829,6 +1881,7 @@ impl FrameRenderer {
                     mode: pixels(layer.blend_mode),
                     recycle_on_drop: false,
                     shot: None,
+                    matte: None,
                 })
             }
             // MO2 R18: the compositor ignores an adjustment's frame and
@@ -1845,8 +1898,11 @@ impl FrameRenderer {
                 },
                 recycle_on_drop: false,
                 shot: None,
+                matte: None,
             }),
-            TimelineVisualLayer::Composite(_) => unreachable!("staged above"),
+            TimelineVisualLayer::Composite(_) | TimelineVisualLayer::Matted(_) => {
+                unreachable!("staged above")
+            }
         }
     }
 
@@ -2144,7 +2200,9 @@ impl FrameRenderer {
                     TimelineVisualLayer::Title(_) | TimelineVisualLayer::Solid(_) => {
                         demand.generated += working_bytes(resolution);
                     }
-                    TimelineVisualLayer::Adjustment(_) | TimelineVisualLayer::Composite(_) => {}
+                    TimelineVisualLayer::Adjustment(_)
+                    | TimelineVisualLayer::Composite(_)
+                    | TimelineVisualLayer::Matted(_) => {}
                 }
             }
         }
@@ -2442,6 +2500,7 @@ fn layer_effects_and_transition_mut(
         TimelineVisualLayer::Solid(s) => (&mut s.effects, &mut s.transition),
         TimelineVisualLayer::Adjustment(a) => (&mut a.effects, &mut a.transition),
         TimelineVisualLayer::Composite(c) => (&mut c.effects, &mut c.transition),
+        TimelineVisualLayer::Matted(m) => layer_effects_and_transition_mut(&mut m.layer),
     }
 }
 
@@ -2454,6 +2513,7 @@ fn layer_effects_and_transition(
         TimelineVisualLayer::Solid(s) => (&s.effects, &s.transition),
         TimelineVisualLayer::Adjustment(a) => (&a.effects, &a.transition),
         TimelineVisualLayer::Composite(c) => (&c.effects, &c.transition),
+        TimelineVisualLayer::Matted(m) => layer_effects_and_transition(&m.layer),
     }
 }
 
@@ -2523,7 +2583,7 @@ pub(crate) fn shot_raster(shot: (u32, u32), authored: (u32, u32), drawn: (u32, u
 
 /// Every layer with content of its own and the raster it is drawn at, reaching
 /// into composite shots, in drawing order: a shot's layers stand where the
-/// shot does.
+/// shot does, and what shapes a layer comes right after it.
 fn content_rasters(
     layers: &[TimelineVisualLayer],
     authored: (u32, u32),
@@ -2536,11 +2596,18 @@ fn content_rasters(
         found: &mut Vec<(&'a TimelineVisualLayer, (u32, u32))>,
     ) {
         for layer in layers {
-            if let TimelineVisualLayer::Composite(shot) = layer {
-                let raster = shot_raster(shot.resolution, authored, drawn);
-                add(&shot.layers, shot.resolution, raster, found);
-            } else {
-                found.push((layer, drawn));
+            match layer {
+                TimelineVisualLayer::Composite(shot) => {
+                    let raster = shot_raster(shot.resolution, authored, drawn);
+                    add(&shot.layers, shot.resolution, raster, found);
+                }
+                TimelineVisualLayer::Matted(matted) => {
+                    add(slice::from_ref(&matted.layer), authored, drawn, found);
+                    if let Some(source) = &matted.matte.source {
+                        add(slice::from_ref(source), authored, drawn, found);
+                    }
+                }
+                _ => found.push((layer, drawn)),
             }
         }
     }
@@ -2549,31 +2616,24 @@ fn content_rasters(
     found
 }
 
+fn compositor_layer(layer: &DecodedLayer) -> CompositorLayer<'_, DecodedLayer> {
+    CompositorLayer {
+        frame: layer,
+        effects: &layer.effects,
+        transition: layer.transition,
+        mode: layer.mode,
+    }
+}
+
 /// Borrow the staged layers as compositor layers, preserving z-order.
 fn compositor_layers(layers: &[DecodedLayer]) -> Vec<CompositorLayer<'_, DecodedLayer>> {
-    layers
-        .iter()
-        .map(|layer| CompositorLayer {
-            frame: layer,
-            effects: &layer.effects,
-            transition: layer.transition,
-            mode: layer.mode,
-        })
-        .collect()
+    layers.iter().map(compositor_layer).collect()
 }
 
 fn compositor_layers_from_refs<'a>(
     layers: &[&'a DecodedLayer],
 ) -> Vec<CompositorLayer<'a, DecodedLayer>> {
-    layers
-        .iter()
-        .map(|layer| CompositorLayer {
-            frame: *layer,
-            effects: &layer.effects,
-            transition: layer.transition,
-            mode: layer.mode,
-        })
-        .collect()
+    layers.iter().map(|layer| compositor_layer(layer)).collect()
 }
 
 fn attribute_layer_refs(layers: &[&DecodedLayer], at: TimeCode, error: MediaError) -> MediaError {
@@ -2717,6 +2777,7 @@ mod tests {
                 mode: LayerMode::NORMAL,
                 recycle_on_drop: false,
                 shot: None,
+                matte: None,
             }
             .residency()
             .unwrap()
@@ -2922,6 +2983,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 }],
             }],
             ..Document::default()
@@ -3810,6 +3872,7 @@ mod tests {
             enabled: true,
             enabled_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         };
         let document = Document {
             resolution: (64, 36),

@@ -812,7 +812,7 @@ fn review1_generated_keep_outside_enable_keys_on(context: GpuContext) {
         keyed.timeline_start = TimeCode(10);
         let percent = curve(&[(-2, 0), (10, 100)], false);
         keyed.effects[1].keyframes.insert("percent".into(), percent);
-        keyed.enabled_curve = Some(curve(&[(-3, 1), (3, 0), (5, 1), (12, 0)], true));
+        keyed.enabled_curve = Some(Box::new(curve(&[(-3, 1), (3, 0), (5, 1), (12, 0)], true)));
         keyed.effects[0].enabled_curve = Some(curve(&[(-5, 0), (2, 1), (20, 0)], true));
         let mut doc = document(vec![solid(1, GREY, BlendMode::Normal, vec![])]);
         doc.tracks[0].clips[0].source_range.end = TimeCode(19);
@@ -1215,7 +1215,7 @@ fn rereview_projection_enabled_curve_on(context: GpuContext) {
         ],
     );
     let mut cover = solid(3, BLUE, BlendMode::Normal, vec![]);
-    cover.enabled_curve = Some(AutomationCurve {
+    cover.enabled_curve = Some(Box::new(AutomationCurve {
         motion: None,
         keyframes: vec![Keyframe {
             at: TimeCode(0),
@@ -1224,7 +1224,7 @@ fn rereview_projection_enabled_curve_on(context: GpuContext) {
             tangent_in: 0,
             tangent_out: 0,
         }],
-    });
+    }));
     let grey = solid(1, GREY, BlendMode::Normal, vec![]);
     let mut doc = document(vec![
         grey,

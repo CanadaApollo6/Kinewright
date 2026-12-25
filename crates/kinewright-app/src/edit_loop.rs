@@ -16,6 +16,7 @@ use point::EditPoint;
 use std::{
     collections::HashSet,
     ops::Range,
+    slice,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -81,6 +82,11 @@ fn uses_blocked(layers: &[TimelineVisualLayer], blocked: &HashSet<AssetId>) -> b
     layers.iter().any(|layer| match layer {
         TimelineVisualLayer::Video(v) => blocked.contains(&v.source.asset),
         TimelineVisualLayer::Composite(c) => uses_blocked(&c.layers, blocked),
+        TimelineVisualLayer::Matted(m) => {
+            uses_blocked(slice::from_ref(&m.layer), blocked)
+                || (m.matte.source.as_deref())
+                    .is_some_and(|source| uses_blocked(slice::from_ref(source), blocked))
+        }
         _ => false,
     })
 }
