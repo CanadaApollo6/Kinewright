@@ -365,14 +365,30 @@ fn stop_may_belong(before: &[char], next: &[char], opens: bool, near_number: boo
         _ if digits(word) => return opens || next[0].is_numeric(),
         _ => {}
     }
-    let small = |c: Option<&char>| c.is_some_and(|c| c.is_lowercase());
     // "SEC" where other words have small letters.
-    let acronym = word.len() > 1 && !word.iter().any(|c| c.is_lowercase()) && small(next.get(1));
+    let acronym =
+        word.len() > 1 && !word.iter().any(|c| c.is_lowercase()) && has_small_letters(next);
     let capital = word[0].is_uppercase() && !acronym;
     word.split(|c| *c == '.').any(|part| {
         matches!(part, [letter] if letter.is_alphabetic())
             || is_abbreviation(part, capital, acronym, near_number)
     })
+}
+
+/// Whether a sentence is written with small letters. The first letter that can
+/// show it decides: "I loved it" is, and "I LOVED IT" and "REED left" are not.
+fn has_small_letters(sentence: &[char]) -> bool {
+    let mut last = ' ';
+    for &letter in sentence {
+        if matches!(letter, '.' | '!' | '?') {
+            return false;
+        }
+        if letter.is_lowercase() || (letter.is_uppercase() && last.is_alphabetic()) {
+            return letter.is_lowercase();
+        }
+        last = letter;
+    }
+    false
 }
 
 /// Common short forms, and every other one without a vowel. "TV" is none, so the

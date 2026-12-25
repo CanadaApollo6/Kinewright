@@ -179,6 +179,7 @@ fn a_script_splits_after_a_short_word_that_is_no_title() {
         "We sat. 5 minutes passed.",
         "Stay out of the sun. 5 minutes is enough.",
         "He said no. Then he left.",
+        "Go to example.com. The crowd left.",
     ] {
         assert_eq!(plain(script).lines.len(), 2, "{script}");
     }
@@ -187,6 +188,8 @@ fn a_script_splits_after_a_short_word_that_is_no_title() {
         "No. 5 left.",
         "J. Reed left.",
         "He has a Ph.D. Reed has none.",
+        "At 6 p.m. Reed left.",
+        "Lt.Col. Reed left.",
     ] {
         assert_eq!(plain(script).lines.len(), 1, "{script}");
     }

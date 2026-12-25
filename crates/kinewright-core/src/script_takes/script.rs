@@ -937,8 +937,10 @@ fn is_abbreviation(word: &str, next: char) -> bool {
     ];
     let lower = word.to_lowercase();
     let initial = word.chars().count() == 1 && word != "I" && word.chars().all(char::is_uppercase);
-    TITLES.contains(&lower.as_str())
+    // "Ph.D" and "p.m", and not "example.com".
+    let letter = |part: &str| part.chars().count() == 1 && part.chars().all(char::is_alphabetic);
+    lower.split('.').any(|part| TITLES.contains(&part))
         || initial
-        || word.contains('.') && word.chars().any(char::is_alphabetic)
+        || (word.contains('.') && word.split('.').any(letter))
         || (lower == "no" && next.is_ascii_digit())
 }

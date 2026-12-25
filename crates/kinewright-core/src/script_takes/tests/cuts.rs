@@ -255,7 +255,7 @@ fn every_reviewed_cut_is_named_and_a_sentence_end_makes_the_same_line_clean() {
 const LINE: &str = "The crowd left.";
 const FIVE: &str = "5 people left.";
 /// A line, and a recording in which its take is whole.
-const CLOSED: [(&str, &str); 22] = [
+const CLOSED: [(&str, &str); 26] = [
     (LINE, "The crowd left"),
     (LINE, "Um, the crowd left, uh"),
     (LINE, "Done. The crowd left. Then it rained."),
@@ -273,6 +273,11 @@ const CLOSED: [(&str, &str); 22] = [
     (FIVE, "We sat. 5 people left."),
     (LINE, "He played in the SEC. The crowd left."),
     (LINE, "Talk to HR. The crowd left."),
+    // The first word after the short form has no second letter to go by.
+    ("I loved it.", "It was on TV. I loved it."),
+    ("I'm late.", "It was on TV. I'm late."),
+    ("A dog barked.", "He played in the SEC. A dog barked."),
+    (FIVE, "He played in the NFL. 5 people left."),
     (LINE, "Wait a sec. The crowd left."),
     (LINE, "I didn't. The crowd left."),
     (LINE, "It was on the 21st. The crowd left."),
@@ -280,7 +285,7 @@ const CLOSED: [(&str, &str); 22] = [
     ("$50 was left.", "That was in 2024. $50 was left."),
 ];
 /// A line, and a recording in which its take may be cut in front.
-const OPEN_BEFORE: [(&str, &str); 58] = [
+const OPEN_BEFORE: [(&str, &str); 61] = [
     (LINE, "Done, the crowd left."),
     (LINE, "Done; the crowd left."),
     (LINE, "Done: the crowd left."),
@@ -336,6 +341,9 @@ const OPEN_BEFORE: [(&str, &str); 58] = [
     // Short forms with a capital, or beside a number.
     ("Reed left.", "Sec. Reed left."),
     ("Reed left.", "SEC. REED LEFT."),
+    ("Reed left.", "SEC. REED left."),
+    ("I loved it.", "IT WAS ON TV. I LOVED IT."),
+    ("I read it.", "ASK SEC. I. READ IT."),
     ("Reed left.", "Adm. Reed left."),
     ("Players left.", "On Sun. Players left."),
     ("Coke cans left.", "All but 5 oz. Coke cans left."),

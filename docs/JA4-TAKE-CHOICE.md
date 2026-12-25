@@ -38,10 +38,10 @@ every complete take of every script line. It picks one take per line and passes 
 
 | Line state | Meaning |
 | --- | --- |
-| `takes_found` | At least one clean take. `more_takes_possible` appears if a recording was not searched. |
+| `takes_found` | At least one clean take. `more_takes_possible` appears if a recording was not searched, or a limit stopped the search. |
 | `only_uncertain_takes` | The words were spoken, but every take has a reason not to use it unread. |
 | `no_complete_take` | Every recording was searched to the end and no complete take exists. This does not prove that the line was never spoken, because recognition can be wrong. |
-| `search_incomplete` | A limit was reached, for this line or for one beside it, or a recording has no transcript. The line is not missing. Search fewer `lines`, or transcribe the named asset. |
+| `search_incomplete` | A limit was reached, for this line or for one that could show its takes are whole, or a recording has no transcript. The line is not missing. Search fewer `lines`, or transcribe the named asset. |
 | `needs_answer` | The line contains text that may be a cue or speech. |
 
 Clean takes are in `takes`, the others in `uncertain_takes` with their `reasons`: `cut_from_longer_sentence` (see
@@ -86,7 +86,7 @@ A full stop is unsure after:
 - a single letter, or a form with one inside ("J.", "p.m.", "Ph.D.");
 - a number that opens the sentence or comes before a digit ("5. Players", "3. 5");
 - an abbreviation from a list of common English ones, or any other short form without a vowel ("Dr.", "Blvd."). In a joined
-  word the last part counts, as in "Ex-Dr.";
+  word the last part counts, as in "Ex-Dr.". "TV." and "SEC." are ordinary words when the next sentence has small letters;
 - a measure or day that is also a word, such as "sec", when it has a capital, and a measure or "no" beside a number.
 
 Every other take is cut from a longer sentence. The tool does not judge whether the missing words matter. It gives up to 12 of
@@ -205,7 +205,6 @@ of a sentence, no surely whole take may be missed, and a search of some lines mu
 The caution costs whole takes that come out uncertain. With marks it is 2.4% (1.5% before), and without marks 88% (72%
 before), because words between two lines then leave every line beside them open. When the speaker only reads lines in order
 without marks it is 37% (35% before). Those runs start or end with a line of one or two words, or hold an unclear number.
-
 
 In a synthetic session of ten lines with false starts, repeats and asides, 8 lines have a clean take with punctuation and none
 without it. That reply is 7 KiB and shows the words around every take.
