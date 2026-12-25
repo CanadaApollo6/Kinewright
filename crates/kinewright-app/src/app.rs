@@ -439,8 +439,10 @@ pub(crate) struct KinewrightApp {
     pub(crate) graphic_copy_dialog: Option<crate::graphic_copy_ui::GraphicCopyDialog>,
     pub(crate) template_fields_dialog: Option<crate::template_fields_ui::TemplateFieldsDialog>,
     pub(crate) project_settings: Option<crate::project_settings_ui::ProjectSettingsDialog>,
+    pub(crate) graphic_picker: crate::built_in_graphics_ui::GraphicPicker,
     /// MO2 R26: the open solo-strip dialog, if any.
     pub(crate) solo_dialog: Option<crate::solo_ui::SoloDialog>,
+    pub(crate) multicam: crate::sync_cameras_ui::Multicam,
     /// IN1 §5.2: playback observations waiting for the next `route_incidents`
     /// tick, which attributes them to the focused project.
     pub(crate) pending_observations: Vec<IncidentObservation>,
@@ -767,7 +769,9 @@ impl KinewrightApp {
             graphic_copy_dialog: None,
             template_fields_dialog: None,
             project_settings: None,
+            graphic_picker: crate::built_in_graphics_ui::GraphicPicker::default(),
             solo_dialog: None,
+            multicam: crate::sync_cameras_ui::Multicam::default(),
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),
             speech_model: crate::speech_model_ui::SpeechModelPrompt::default(),
@@ -2679,6 +2683,7 @@ impl KinewrightApp {
 
     fn join_native_owners(&mut self) {
         self.edit_loop = None;
+        self.multicam = crate::sync_cameras_ui::Multicam::default();
         self.comparison = None;
         self.comparison_cache.clear();
         // Also covers owner destruction without the GUI's ordinary Quit callback.
@@ -4198,6 +4203,7 @@ impl KinewrightApp {
                 Event::RevisionConflict { .. } | Event::QueryResult(_) => {}
             }
         }
+        self.forget_dropped_pastes();
 
         if self.projects.iter().any(|project| {
             project.document.media_pool.iter().any(|asset| {
@@ -4737,6 +4743,7 @@ impl eframe::App for KinewrightApp {
         self.show_template_dialogs(ui.ctx());
         self.show_project_settings(ui.ctx());
         self.show_solo_dialog(ui.ctx());
+        self.show_sync_dialog(ui.ctx());
         self.finish_edit_loop_frame(ui.ctx());
         if let Some(code) = self.screenshot_exit_code(ui.ctx()) {
             std::process::exit(code);
@@ -7568,7 +7575,9 @@ pub(crate) mod in1_tests {
             graphic_copy_dialog: None,
             template_fields_dialog: None,
             project_settings: None,
+            graphic_picker: crate::built_in_graphics_ui::GraphicPicker::default(),
             solo_dialog: None,
+            multicam: crate::sync_cameras_ui::Multicam::default(),
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),
             speech_model: crate::speech_model_ui::SpeechModelPrompt::default(),
@@ -12957,7 +12966,9 @@ mod in2b_tests {
             graphic_copy_dialog: None,
             template_fields_dialog: None,
             project_settings: None,
+            graphic_picker: crate::built_in_graphics_ui::GraphicPicker::default(),
             solo_dialog: None,
+            multicam: crate::sync_cameras_ui::Multicam::default(),
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),
             speech_model: crate::speech_model_ui::SpeechModelPrompt::default(),

@@ -143,6 +143,24 @@ impl DecodeInput {
         }
         Ok(())
     }
+    /// [`Self::check`], and that every read since the file was opened went
+    /// well. A demuxer may take a read that failed, or was refused for a
+    /// moment, for damage or for the end of the file, and it may keep to that.
+    /// So nothing it says afterwards is about the file, even once the source
+    /// can be read again. Whoever wants to go on has to open it again.
+    pub(crate) fn check_reads(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<(), kinewright_core::MediaError> {
+        crate::locator::check()?;
+        if let Self::Certified(input) = self {
+            input.check_uninterrupted().map_err(media_io_error)?;
+        }
+        match kinewright_media_input::packet_samples::io_error(self) {
+            Some(error) => Err(crate::decode::media_error(path, "audio read failed", error)),
+            None => Ok(()),
+        }
+    }
     pub(crate) fn video(
         &mut self,
         frame: &ffmpeg::frame::Video,
@@ -321,6 +339,16 @@ impl CertifiedSource {
             return Err(kinewright_core::MediaError::OwnedMediaOperationUnavailable);
         }
         Ok(index)
+    }
+    /// This source without its other streams, whose decoders then take no room.
+    pub(crate) fn only_audio(&self, stream: usize) -> Result<Self, kinewright_core::MediaError> {
+        self.clone()
+            .with_selected_streams(None, Some(stream))
+            .map_err(media_io_error)
+    }
+    /// Count memory that a decoder of this source holds beside its buffers.
+    pub(crate) fn charge(&self, bytes: u64) -> Result<LifetimeGuard, kinewright_core::MediaError> {
+        (self.0.reserve)(bytes).map_err(|error| media_io_error(OwnedIoError::Capacity(error)))
     }
     pub fn with_read_authority(mut self, authority: ReadAuthority) -> Result<Self, OwnedIoError> {
         authority.check().map_err(authority_error)?;
@@ -564,6 +592,7 @@ impl CertifiedSource {
             next_slot: 0,
             position: 0,
             failure: None,
+            interrupted: false,
             cancel,
             _charge: charge,
             #[cfg(any(test, feature = "test-util"))]
@@ -894,6 +923,9 @@ pub struct VerifiedCursor {
     next_slot: usize,
     position: u64,
     failure: Option<OwnedIoError>,
+    /// Whether a read was ever refused for a moment. `FFmpeg` may have taken
+    /// that for the end of the file.
+    interrupted: bool,
     cancel: Option<Arc<AtomicBool>>,
     _charge: LifetimeGuard,
     #[cfg(any(test, feature = "test-util"))]
@@ -921,6 +953,7 @@ impl VerifiedCursor {
             && let Err(error) = authority.check()
         {
             if ReadAuthority::is_temporarily_unavailable(&error) {
+                self.interrupted = true;
                 return Err(OwnedIoError::TemporarilyUnavailable);
             }
             return self.fail(OwnedIoError::Unavailable(error.to_string()));
@@ -1149,7 +1182,7 @@ impl CertifiedInput {
         // Every probe decoder needs a fixed stream table, a reservation and options.
         // A stream nothing will decode gets none of them, and its decoder stays shut.
         let prepared = bridge::prepare_stream_table(&mut input.format);
-        input.check()?;
+        input.check_uninterrupted()?;
         prepared?;
         let mut bounds = Vec::new();
         let mut stream_kinds = Vec::new();
@@ -1171,7 +1204,7 @@ impl CertifiedInput {
             }
         }
         let probed = bridge::find_stream_info(&mut input.format, &bounds);
-        input.check()?;
+        input.check_uninterrupted()?;
         if input.format.nb_streams() as usize != bounds.len()
             || input
                 .format
@@ -1191,6 +1224,14 @@ impl CertifiedInput {
     }
     fn check(&mut self) -> Result<(), OwnedIoError> {
         self.avio.check()
+    }
+    /// [`Self::check`], and that no read was ever refused for a moment.
+    fn check_uninterrupted(&mut self) -> Result<(), OwnedIoError> {
+        self.check()?;
+        if self.avio.cursor().interrupted {
+            return Err(OwnedIoError::TemporarilyUnavailable);
+        }
+        Ok(())
     }
     fn packet(&mut self, stream_index: usize) -> Result<Option<ffmpeg::Packet>, OwnedIoError> {
         loop {
@@ -1486,6 +1527,10 @@ impl kinewright_media_input::owned_io::Cursor for VerifiedCursor {
         OwnedIoError::Capacity(message.into())
     }
     fn decoder(&mut self, message: String) -> Self::Error {
+        // A header it could not read says nothing about the file.
+        if self.interrupted {
+            return OwnedIoError::TemporarilyUnavailable;
+        }
         OwnedIoError::Decoder(message)
     }
     fn unavailable(&mut self, message: &str) -> Self::Error {

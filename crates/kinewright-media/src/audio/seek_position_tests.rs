@@ -1,0 +1,243 @@
+//! A read that starts in the middle of a file returns the samples that a read
+//! from the start returns at the same place.
+//!
+//! The test encoder has no Opus, Vorbis or FLAC, so those files are stored,
+//! each a few seconds of a rising tone from the system `FFmpeg` 9. The two
+//! Opus files are plain libopus encodes whose packets were then stamped late
+//! with the `setts` filter: 10 and 20 ms delays that last 4.8 seconds, plus
+//! single late packets. That copies the recording this was found on, where the
+//! delays lasted up to 3.5 seconds.
+use super::*;
+use crate::test_support::GeneratedMedia;
+
+fn stored(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/seek")
+        .join(name)
+}
+
+/// Six seconds in which no two moments sound alike.
+fn encoded(rate: u32, arguments: &[&str], extension: &str) -> GeneratedMedia {
+    let source =
+        format!("aevalsrc=exprs=0.3*sin(2*PI*(150*t+220*t*t))+0.02*(random(0)-0.5):s={rate}:d=6");
+    let mut all = vec!["-f", "lavfi", "-i", &source];
+    all.extend(arguments);
+    GeneratedMedia::ffmpeg("seek-position", &all, extension)
+}
+
+fn read(path: &Path, rate: u32, samples: std::ops::Range<u64>) -> Vec<f32> {
+    let mut decoder = AudioDecoder::open(path, rate, 1, samples.start, samples.end).unwrap();
+    let mut read = Vec::new();
+    while let Some(chunk) = decoder.next_chunk().unwrap() {
+        read.extend(chunk);
+    }
+    read
+}
+
+/// Compare reads from many places with one read from the start.
+fn assert_same_from_anywhere(path: &Path, tolerance: f32) {
+    crate::initialize_ffmpeg().unwrap();
+    for rate in [48_000, 44_100, 16_000] {
+        let whole = read(path, rate, 0..u64::MAX);
+        assert!(whole.iter().any(|sample| sample.abs() > 0.001));
+        let length = whole.len() as u64;
+        for start in (1..length).step_by(rate as usize * 7 / 16) {
+            let end = length.min(start + u64::from(rate) / 2);
+            let part = read(path, rate, start..end);
+            let expected = &whole[usize::try_from(start).unwrap()..usize::try_from(end).unwrap()];
+            assert_eq!(part.len(), expected.len(), "{rate} Hz from {start}");
+            let worst = (part.iter().zip(expected))
+                .map(|(part, whole)| (part - whole).abs())
+                .fold(0.0, f32::max);
+            assert!(
+                worst <= tolerance,
+                "{}: {rate} Hz from {start} is off by {worst}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn opus_with_late_packets_reads_the_same_from_anywhere() {
+    assert_same_from_anywhere(&stored("late-packets-opus-music.webm"), 0.0);
+}
+
+/// Opus's speech mode never quite forgets where it began, but what is left is
+/// far below what 16-bit sound can hold.
+#[test]
+fn opus_speech_with_late_packets_is_in_the_same_place_from_anywhere() {
+    assert_same_from_anywhere(&stored("late-packets-opus-speech.webm"), 1.0e-5);
+}
+
+#[test]
+fn matroska_reads_the_same_from_anywhere() {
+    assert_same_from_anywhere(&stored("vorbis.webm"), 0.0);
+    let flac = stored("flac.flac");
+    let flac = GeneratedMedia::ffmpeg(
+        "seek-position",
+        &["-i", flac.to_str().unwrap(), "-c", "copy"],
+        "mkv",
+    );
+    assert_same_from_anywhere(flac.path(), 0.0);
+    for codec in [
+        &["-c:a", "pcm_s16le"][..],
+        &["-c:a", "aac", "-aac_pns", "0"],
+    ] {
+        assert_same_from_anywhere(encoded(44_100, codec, "mkv").path(), 0.0);
+    }
+}
+
+#[test]
+fn other_containers_read_the_same_from_anywhere() {
+    assert_same_from_anywhere(&stored("flac.flac"), 0.0);
+    for (codec, extension) in [
+        (&["-c:a", "pcm_s16le"][..], "wav"),
+        (&["-c:a", "aac", "-aac_pns", "0"], "m4a"),
+        (&["-c:a", "aac", "-aac_pns", "0"], "aac"),
+    ] {
+        assert_same_from_anywhere(encoded(44_100, codec, extension).path(), 0.0);
+    }
+}
+
+/// The MP3 decoder rounds to 16 bits and carries each rounding error into the
+/// next sample. Two reads were up to 1.4 steps apart, and 2.6 after resampling.
+#[test]
+fn mp3_reads_within_three_16_bit_steps_from_anywhere() {
+    let step = 1.0 / 32_768.0;
+    for (rate, extension) in [(44_100, "mp3"), (22_050, "mp3"), (44_100, "mkv")] {
+        let mp3 = encoded(rate, &["-c:a", "libmp3lame"], extension);
+        assert_same_from_anywhere(mp3.path(), 3.0 * step);
+    }
+}
+
+/// A recording with a hole keeps its later sound where the picture is.
+#[test]
+fn sound_after_a_hole_is_placed_by_its_timestamp() {
+    crate::initialize_ffmpeg().unwrap();
+    let whole = encoded(48_000, &["-c:a", "pcm_s16le"], "mkv");
+    let holed = GeneratedMedia::ffmpeg(
+        "seek-hole",
+        &[
+            "-i",
+            whole.path().to_str().unwrap(),
+            "-c",
+            "copy",
+            "-bsf:a",
+            "setts=ts=TS+gte(TS\\,2000)*1500",
+        ],
+        "mkv",
+    );
+    let from = 5 * 48_000;
+    let moved = read(holed.path(), 48_000, from..from + 4_800);
+    let expected = read(whole.path(), 48_000, 0..u64::MAX);
+    let hole = 1_500 * 48;
+    // The container still rounds the stamp that places it to a millisecond.
+    let place = (from - hole - 48..=from - hole + 48).find(|place| {
+        let place = usize::try_from(*place).unwrap();
+        expected[place..place + 4_800] == moved
+    });
+    assert!(place.is_some(), "the sound after the hole moved");
+}
+
+#[test]
+fn a_replaced_file_is_counted_again() {
+    let first = encoded(44_100, &["-c:a", "pcm_s16le"], "mkv");
+    assert_same_from_anywhere(first.path(), 0.0);
+    let second = encoded(44_100, &["-c:a", "aac", "-aac_pns", "0"], "mkv");
+    std::fs::copy(second.path(), first.path()).unwrap();
+    assert_same_from_anywhere(first.path(), 0.0);
+}
+
+/// The file with its packets copied into another container, some restamped.
+fn copied(file: &Path, input: &[&str], output: &[&str], extension: &str) -> GeneratedMedia {
+    let mut all = input.to_vec();
+    all.extend(["-i", file.to_str().unwrap(), "-c", "copy"]);
+    all.extend(output);
+    GeneratedMedia::ffmpeg("seek-copy", &all, extension)
+}
+
+/// An edit list that starts more than a second into the coded sound says so as
+/// codec delay, which a decoder would drop again after every seek.
+#[test]
+fn a_long_trim_at_the_start_reads_the_same_from_anywhere() {
+    let sound = "aevalsrc=exprs=0.3*sin(2*PI*(150*t+220*t*t)):s=48000:d=8";
+    let trimmed = GeneratedMedia::ffmpeg(
+        "seek-trim",
+        &[
+            "-itsoffset",
+            "-2.0",
+            "-f",
+            "lavfi",
+            "-i",
+            sound,
+            "-c:a",
+            "aac",
+            "-aac_pns",
+            "0",
+        ],
+        "mp4",
+    );
+    assert_same_from_anywhere(trimmed.path(), 0.0);
+}
+
+/// Copying a Matroska recording into an MP4 keeps its rounded stamps.
+#[test]
+fn an_mp4_copied_from_matroska_reads_the_same_from_anywhere() {
+    for rate in [44_100, 48_000] {
+        let recorded = encoded(rate, &["-c:a", "aac", "-aac_pns", "0"], "mkv");
+        let mp4 = copied(recorded.path(), &[], &[], "mp4");
+        assert_same_from_anywhere(mp4.path(), 0.0);
+    }
+    let late = stored("late-packets-opus-music.webm");
+    assert_same_from_anywhere(copied(&late, &[], &[], "mp4").path(), 0.0);
+}
+
+/// Joining recordings leaves the padding of each one's last packet in the
+/// middle, where the decoder drops it.
+#[test]
+fn joined_recordings_read_the_same_from_anywhere() {
+    let part = stored("late-packets-opus-music.webm");
+    let line = format!("file '{}'\n", part.display());
+    let list = GeneratedMedia::from_bytes("seek-join", "txt", line.repeat(2).as_bytes());
+    let joined = copied(list.path(), &["-f", "concat", "-safe", "0"], &[], "webm");
+    assert_same_from_anywhere(joined.path(), 0.0);
+}
+
+/// Between these two rates the resampler repeats only once a second, so the
+/// silence that lines it up is long and goes through in parts.
+#[test]
+fn a_rate_with_no_common_factor_reads_the_same_from_anywhere() {
+    crate::initialize_ffmpeg().unwrap();
+    let odd = encoded(95_999, &["-c:a", "pcm_s16le"], "wav");
+    let whole = read(odd.path(), 48_000, 0..u64::MAX);
+    for start in [100_001, 143_990, 200_003] {
+        let part = read(odd.path(), 48_000, start..start + 4_800);
+        let start = usize::try_from(start).unwrap();
+        assert!(part == whole[start..start + 4_800], "from {start}");
+    }
+}
+
+/// Eight-bit silence is the middle of its range. Silence of another value in
+/// front of the first frame would ring in the resampler.
+#[test]
+fn eight_bit_sound_is_led_in_by_silence() {
+    crate::initialize_ffmpeg().unwrap();
+    let rate = 44_100_u32;
+    let samples = vec![0x80_u8; 4 * 44_100];
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + 4 * rate).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend(rate.to_le_bytes());
+    wav.extend(rate.to_le_bytes());
+    wav.extend(b"\x01\0\x08\0data");
+    wav.extend((4 * rate).to_le_bytes());
+    wav.extend(samples);
+    let quiet = GeneratedMedia::from_bytes("seek-quiet", "wav", &wav);
+    let mut decoder = AudioDecoder::open(quiet.path(), 48_000, 1, 100_001, 110_000).unwrap();
+    // Look at what the reader throws away before the place it was asked for.
+    decoder.target_sample = 0;
+    while let Some(chunk) = decoder.next_chunk().unwrap() {
+        assert!(chunk.iter().all(|sample| *sample == 0.0));
+    }
+}

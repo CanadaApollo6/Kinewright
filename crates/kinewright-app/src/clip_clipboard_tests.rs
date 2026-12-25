@@ -370,6 +370,35 @@ fn a_second_paste_waits_for_the_first_and_a_refused_one_lets_go() {
 }
 
 #[test]
+fn a_paste_planned_before_another_edit_is_refused_and_can_be_made_again() {
+    let mut bench = Bench::new();
+    bench.choose(&[1]);
+    bench.press(egui::Event::Copy);
+    bench.at(239);
+    // Another edit lands first. It takes no id the paste chose.
+    let other = Operation::AddMarker {
+        marker: kinewright_core::Marker {
+            id: kinewright_core::MarkerId(1),
+            position: TimeCode::ZERO,
+            label: "Agent".to_owned(),
+            color_token: 0,
+        },
+    };
+    let session = bench.app.focused_mut();
+    session.send_manual_command(Command::Do(other)).unwrap();
+    bench.frame(vec![paste()], KEYS);
+    bench.settle();
+    assert_eq!(bench.layout().len(), 4, "the paste was refused");
+    assert_eq!(
+        bench.app.status,
+        "The timeline moved between planning this edit and sending it, so nothing was applied."
+    );
+    assert!(bench.app.focused().pasting.is_none());
+    bench.press(paste());
+    assert_eq!(bench.layout().len(), 6, "and the next one lands");
+}
+
+#[test]
 fn clips_of_another_project_paste_only_when_they_need_nothing_from_it() {
     let mut bench = Bench::with_solid(0);
     bench.choose(&[1]);

@@ -182,7 +182,7 @@ Colour keys work on the colour alone and need no check.
 ### Frame rate
 
 The frame rate can change only while the project has no clips, markers, motion tracks or
-synchronized angles. All of those store frame numbers at the project's rate, and most would
+synced cameras. All of those store frame numbers at the project's rate, and most would
 fall between two frames at another rate. The dialog names what is in the way. There is no
 conversion yet.
 

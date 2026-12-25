@@ -378,7 +378,7 @@ fn counting_frames(empty: &Document) -> Vec<(&'static str, Document)> {
         };
         document.motion_tracks.insert("face".to_owned(), path);
     });
-    with("synchronized angles", &|document| {
+    with("synced cameras", &|document| {
         document.media_pool = vec![asset(1, None), asset(2, None)];
         let member = |asset| SyncGroupMember {
             asset: AssetId(asset),

@@ -186,6 +186,7 @@ const CAPABILITY_KIND_OVERRIDES: &[(&str, CapabilityKind)] = &[
     ("render_color_proof", CapabilityKind::Inspector),
     // CC4 §8: `list_look_assets` is read-only LUT-asset evidence.
     ("list_look_assets", CapabilityKind::Inspector),
+    ("list_graphics", CapabilityKind::Inspector),
     ("inspect_grade_matte", CapabilityKind::Inspector),
     ("motion_track", CapabilityKind::Inspector),
     ("inspect_interchange", CapabilityKind::Inspector),

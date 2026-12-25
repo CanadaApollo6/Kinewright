@@ -38,7 +38,7 @@ pub fn frame_rate_use(document: &Document) -> Option<&'static str> {
     } else if !document.motion_tracks.is_empty() {
         Some("motion tracks")
     } else if !document.catalog.sync_groups.is_empty() {
-        Some("synchronized angles")
+        Some("synced cameras")
     } else {
         None
     }

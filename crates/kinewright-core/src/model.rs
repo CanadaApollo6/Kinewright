@@ -749,6 +749,14 @@ pub struct SyncGroupMember {
     pub angle_name: String,
 }
 
+/// The furthest a source may start from its group's zero point, a day in
+/// frames. Further out, a source would only stretch the timeline past anything
+/// the editor draws.
+#[must_use]
+pub fn sync_offset_limit(fps: Rational) -> TimeCode {
+    TimeCode(24 * 60 * 60 * i64::from(fps.numerator()) / i64::from(fps.denominator().max(1)))
+}
+
 /// Reusable synchronization metadata and the stable foundation for multicam.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

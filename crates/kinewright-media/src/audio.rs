@@ -48,6 +48,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use crate::{
     clock::{frame_to_samples, samples_to_frame},
     decode::{backend, ensure_decoder, media_error, media_input, stream_timestamp_to_global},
+    derived_cache::HashedFile,
     dsp::{
         BiquadCoefficients, BiquadSection, Boxcar, DelayLine, MeanSquareWindow, SlidingMinimum,
         TRUE_PEAK_GROUP_DELAY_FRAMES, TruePeakEstimator,
@@ -57,11 +58,30 @@ use crate::{
     timeline::{SoundSegment, SoundSource, sound_segments},
 };
 
+pub(crate) mod packet_index;
+mod sample_clock;
+use packet_index::{
+    Counting, Found, INDEXES, LiveRun, PacketCount, PacketCursor, PacketIndex, Recording,
+};
+use sample_clock::{IndexedStream, SampleClock, nearest_sample};
 mod review;
 pub use review::{REVIEW_AUDIO_RATE, ReviewAudioSpan, review_audio_spans, review_shot_audio_spans};
 
 const AV_TIME_BASE: i64 = 1_000_000;
 const BUFFER_SECONDS: usize = 2;
+/// Silence goes through the resampler at most this many samples at a time.
+const LEAD_IN_SAMPLES: usize = 1_024;
+/// What a decoder reads before a seek target, so that what earlier packets
+/// left behind in it has faded out by then. Opus needs 80 ms to sound right
+/// and most of this to repeat a read from the start bit for bit.
+const DECODE_PREROLL_SECONDS: u32 = 1;
+/// Places in a row at which a file may be damaged. `FFmpeg` steps over each,
+/// unless its reader is stuck at one.
+const MAX_FAILED_READS: usize = 1 << 12;
+/// Says nothing about the file, unlike `FFmpeg`'s other errors.
+const OUT_OF_MEMORY: ffmpeg::Error = ffmpeg::Error::Other {
+    errno: ffmpeg::error::ENOMEM,
+};
 pub(crate) const MIX_CHUNK_SAMPLE_FRAMES: usize = 1_024;
 /// AU1 §5.3: the ring keeps [`BUFFER_SECONDS`] of capacity but the fill loop
 /// stops once this much audio is already queued, so a live mixer edit is heard
@@ -121,14 +141,16 @@ pub(crate) fn decode_audio_range_with_source(
     let expected = usize::try_from(end_sample.saturating_sub(start_sample))
         .unwrap_or(usize::MAX)
         .saturating_mul(usize::from(output_channels));
-    let mut decoder = AudioDecoder::open_with_source_and_cancel(
+    let mut decoder = AudioDecoder::open_with(
         path,
         output_rate,
         output_channels,
         start_sample..end_sample,
-        source,
-        source.map(|_| cancellation.shared_signal()),
-        start_sample,
+        &ReadOptions {
+            source,
+            cancel: Some(cancellation.shared_signal()),
+            ..ReadOptions::default()
+        },
     )?;
     collect_pcm(expected, cancellation, || decoder.next_chunk())
 }
@@ -156,11 +178,28 @@ fn collect_pcm(
     Ok(samples)
 }
 
+/// Make sure the packets of a file that was analysed before are counted too.
+pub(crate) fn count_known_file(path: &Path, content: &HashedFile) -> Result<(), MediaError> {
+    let options = ReadOptions::default();
+    let recording = Recording::new(path, None, Some(content), 0);
+    let opened = OpenedStream::open(path, 48_000, 0, &options)?;
+    if opened.stream.needs_index
+        && let Some(recording) = recording
+    {
+        let recording = recording.on_stream(opened.stream.index);
+        if matches!(INDEXES.find(&recording), Found::Missing) {
+            INDEXES.count_soon(path, None, &recording, false);
+        }
+    }
+    Ok(())
+}
+
 /// Decode a mono peak envelope without retaining the source samples. The
 /// decoder is opened once and each sample is reduced directly into a bounded
 /// min/max bucket.
 pub(crate) fn decode_audio_peaks(
     path: &Path,
+    content: &HashedFile,
     source_fps: Rational,
     source_end: TimeCode,
     output_rate: u32,
@@ -172,10 +211,11 @@ pub(crate) fn decode_audio_peaks(
         .min(maximum_peaks)
         .max(1);
     let mut accumulator = PeakAccumulator::new(end_sample, bucket_count);
-    let mut decoder = AudioDecoder::open(path, output_rate, 1, 0, end_sample)?;
+    let mut decoder = AudioDecoder::open_counting(path, content, output_rate, end_sample, None)?;
     while let Some(chunk) = decoder.next_chunk()? {
         accumulator.extend(&chunk);
     }
+    decoder.finish_packets(|| Ok(()))?;
     Ok(accumulator.finish())
 }
 
@@ -3766,6 +3806,8 @@ enum SoundFeed {
         certified: Option<crate::owned_io::CertifiedSource>,
         /// An export's cancel signal, which stops a read under way.
         cancel: Option<Arc<AtomicBool>>,
+        /// Playback, which must not wait for the file's packets to be counted.
+        live: Option<Arc<LiveRun>>,
         run_origin: u64,
         decoder: Option<Box<AudioDecoder>>,
     },
@@ -3811,36 +3853,47 @@ impl AudioMixSource {
             return Ok(());
         }
         self.opened = true;
-        if self.source_sample_start >= self.source_sample_end {
+        let played = self.next_project_sample - self.project_sample_start;
+        let source_start = self.source_sample_start.saturating_add(played);
+        if source_start >= self.source_sample_end {
             self.finished = true;
             return Ok(());
         }
         let _access = crate::locator::enter_retained(self.legacy_media.as_ref())?;
-        let (path, certified, cancel, run_origin, feed) = match &mut self.feed {
+        let (path, options, feed) = match &mut self.feed {
             SoundFeed::Shot { mixer, .. } => return mixer.preroll(),
             SoundFeed::Media {
                 path,
                 certified,
                 cancel,
+                live,
                 run_origin,
                 decoder,
                 ..
-            } => (path, certified, cancel, *run_origin, decoder),
+            } => {
+                let options = ReadOptions {
+                    source: certified.as_ref(),
+                    cancel: cancel.clone(),
+                    live: live.as_deref(),
+                    // After an interruption playback cannot wait for all that
+                    // to be decoded again.
+                    run_origin: (played == 0).then_some(*run_origin),
+                };
+                (path, options, decoder)
+            }
         };
-        let mut decoder = AudioDecoder::open_with_source_and_cancel(
+        let mut decoder = AudioDecoder::open_with(
             path,
             self.output_rate,
             self.output_channels,
-            self.source_sample_start..self.source_sample_end,
-            certified.as_ref(),
-            cancel.clone(),
-            run_origin,
+            source_start..self.source_sample_end,
+            &options,
         )?;
-        let mut skip = (self.source_sample_start - decoder.target_sample)
-            .saturating_mul(u64::from(self.output_channels));
+        let mut skip =
+            (source_start - decoder.target_sample).saturating_mul(u64::from(self.output_channels));
         while skip > 0 {
             // Reaching a late cue can mean decoding hours first.
-            check_cancel(cancel.as_ref())?;
+            check_cancel(options.cancel.as_ref())?;
             let Some(chunk) = decoder.next_chunk()? else {
                 self.finished = true;
                 return Ok(());
@@ -3870,17 +3923,31 @@ impl AudioMixSource {
     }
 
     fn add_samples(&mut self, destination: &mut [f32]) -> Result<(), MediaError> {
-        self.play_into(destination)
-            .map_err(|error| match &self.feed {
-                // An owned export reports which input it could not use.
-                SoundFeed::Media {
-                    asset,
-                    certified: Some(_),
-                    cancel: Some(_),
-                    ..
-                } => crate::export::name_owned_refusal(error, *asset),
-                _ => error,
-            })
+        let played = self.play_into(destination);
+        if played == Err(MediaError::MediaReadTemporarilyUnavailable) {
+            self.open_again();
+        }
+        played.map_err(|error| match &self.feed {
+            // An owned export reports which input it could not use.
+            SoundFeed::Media {
+                asset,
+                certified: Some(_),
+                cancel: Some(_),
+                ..
+            } => crate::export::name_owned_refusal(error, *asset),
+            _ => error,
+        })
+    }
+
+    /// Have the next call go on at `next_project_sample` with a new decoder. An
+    /// interrupted one is of no more use. A shot's mixer goes on by itself.
+    fn open_again(&mut self) {
+        self.opened = false;
+        self.pending.clear();
+        self.pending_index = 0;
+        if let SoundFeed::Media { decoder, .. } = &mut self.feed {
+            *decoder = None;
+        }
     }
 
     fn play_into(&mut self, destination: &mut [f32]) -> Result<(), MediaError> {
@@ -4085,6 +4152,9 @@ pub(crate) struct AudioMixer {
     /// MO3: which of a composite shot's tracks this plays. `None` for the
     /// timeline being played, which plays all of them.
     shot: Option<TrackKind>,
+    /// The tracks of a chunk whose mix was interrupted, and its length. The
+    /// next call goes on with it, or its sounds would come apart.
+    unfinished: Option<(usize, HashMap<TrackId, Vec<f32>>)>,
 }
 
 /// What every mixer of one playback or export shares.
@@ -4097,6 +4167,9 @@ pub(crate) struct MixerSetup<'a> {
     /// Whether a timeline above has effects that remember earlier sound. The
     /// decoders below them must then start where an export would.
     pub(crate) has_effects: bool,
+    /// Set if this plays as it mixes, so it may not wait for the packets of a
+    /// file to be counted.
+    pub(crate) live: Option<&'a Arc<LiveRun>>,
     /// How many shots are being mixed around this one.
     pub(crate) depth: usize,
 }
@@ -4255,12 +4328,19 @@ impl AudioMixer {
                 project_from.0, project_end.0
             )));
         }
-        let mut mixer = Self::for_range(
+        let live = Arc::default();
+        let mut mixer = Self::prerolled(
             document,
             project_from..project_end,
-            output_rate,
-            output_channels,
-            inputs,
+            MixerSetup {
+                output_rate,
+                output_channels,
+                inputs,
+                cancel: None,
+                has_effects: false,
+                live: Some(&live),
+                depth: 0,
+            },
         )?;
         mixer.meter = meter;
         Ok(mixer)
@@ -4275,20 +4355,29 @@ impl AudioMixer {
         output_channels: u16,
         inputs: Option<&crate::owned_io::PlaybackInputs>,
     ) -> Result<Self, MediaError> {
-        let sample = |at| frame_to_samples(at, output_rate, document.fps);
-        let mut mixer = Self::on_timeline(
-            document.timeline(),
-            None,
-            sample(range.start)..sample(range.end),
+        Self::prerolled(
+            document,
+            range,
             MixerSetup {
                 output_rate,
                 output_channels,
                 inputs,
                 cancel: None,
                 has_effects: false,
+                live: None,
                 depth: 0,
             },
-        )?;
+        )
+    }
+
+    fn prerolled(
+        document: &Document,
+        range: std::ops::Range<TimeCode>,
+        setup: MixerSetup<'_>,
+    ) -> Result<Self, MediaError> {
+        let sample = |at| frame_to_samples(at, setup.output_rate, document.fps);
+        let samples = sample(range.start)..sample(range.end);
+        let mut mixer = Self::on_timeline(document.timeline(), None, samples, setup)?;
         mixer.preroll()?;
         Ok(mixer)
     }
@@ -4356,6 +4445,7 @@ impl AudioMixer {
                         path: asset.path.clone(),
                         certified: inputs.map(|inputs| inputs.source(id)).transpose()?,
                         cancel: setup.cancel.cloned(),
+                        live: setup.live.cloned(),
                         run_origin: if setup.has_effects {
                             frame_to_samples(segment.source_range.start, output_rate, asset.fps)
                         } else {
@@ -4421,6 +4511,7 @@ impl AudioMixer {
             output_rate,
             preroll_end: samples.start.saturating_add(latency),
             shot,
+            unfinished: None,
         })
     }
 
@@ -4567,19 +4658,42 @@ impl AudioMixer {
         if silent || self.cursor_sample >= self.end_sample {
             return Ok(None);
         }
-        let remaining = self.end_sample.saturating_sub(self.cursor_sample);
-        let sample_frames = usize::try_from(remaining)
-            .unwrap_or(usize::MAX)
-            .min(maximum_sample_frames.max(1));
+        let (sample_frames, mut track_buffers) = self.unfinished.take().unwrap_or_else(|| {
+            let remaining = self.end_sample.saturating_sub(self.cursor_sample);
+            let sample_frames = usize::try_from(remaining)
+                .unwrap_or(usize::MAX)
+                .min(maximum_sample_frames.max(1));
+            (sample_frames, HashMap::new())
+        });
         let chunk_end = self
             .cursor_sample
             .saturating_add(u64::try_from(sample_frames).unwrap_or(u64::MAX));
+        if let Err(error) = self.mix_sources(chunk_end, sample_frames, &mut track_buffers) {
+            self.unfinished = Some((sample_frames, track_buffers));
+            return Err(error);
+        }
+        let mixed = self
+            .processor
+            .mix_chunk(&track_buffers, self.cursor_sample, sample_frames)?;
+        self.cursor_sample = chunk_end;
+        Ok(Some(mixed))
+    }
+
+    /// Add what each source plays up to `chunk_end` to its track.
+    fn mix_sources(
+        &mut self,
+        chunk_end: u64,
+        sample_frames: usize,
+        track_buffers: &mut HashMap<TrackId, Vec<f32>>,
+    ) -> Result<(), MediaError> {
         let sample_count = sample_frames
             .checked_mul(self.output_channels)
             .ok_or_else(|| MediaError::Backend("audio mix chunk is too large".to_owned()))?;
-        let mut track_buffers = HashMap::<TrackId, Vec<f32>>::new();
         for source in &mut self.sources {
-            let overlap_start = self.cursor_sample.max(source.project_sample_start);
+            // A source is ahead of the mix only in a chunk that was interrupted.
+            let overlap_start = (self.cursor_sample)
+                .max(source.project_sample_start)
+                .max(source.next_project_sample);
             let overlap_end = chunk_end.min(source.project_sample_end);
             if overlap_end <= overlap_start {
                 continue;
@@ -4599,11 +4713,7 @@ impl AudioMixer {
                 source.retire();
             }
         }
-        let mixed = self
-            .processor
-            .mix_chunk(&track_buffers, self.cursor_sample, sample_frames)?;
-        self.cursor_sample = chunk_end;
-        Ok(Some(mixed))
+        Ok(())
     }
 
     #[cfg(test)]
@@ -5278,19 +5388,195 @@ pub(crate) fn selected_audio_stream(
         .ok_or_else(|| MediaError::Backend(format!("media {} has no audio stream", path.display())))
 }
 
+/// Where a read began, which decides how its first frame is placed.
+enum Begun {
+    AtStart,
+    /// After a seek. The cursor finds the frame where timestamps cannot, and
+    /// goes once it has.
+    Sought(Option<PacketCursor>),
+}
+
+/// Who reads, and how.
+#[derive(Default)]
+struct ReadOptions<'a> {
+    source: Option<&'a crate::owned_io::CertifiedSource>,
+    cancel: Option<Arc<AtomicBool>>,
+    /// Playback. It starts with the file's timestamps when the packets are
+    /// not counted yet, and everything else waits for the count.
+    live: Option<&'a LiveRun>,
+    /// Where the clip this reads a part of begins, when that is not here.
+    run_origin: Option<u64>,
+}
+
+/// One audio stream of a file, open but still at its start.
+struct OpenedStream {
+    input: crate::owned_io::DecodeInput,
+    decoder: ffmpeg::decoder::Audio,
+    stream: IndexedStream,
+    /// The first output sample the read is for.
+    target: u64,
+    /// The output sample to seek to first. At zero the read has to begin at
+    /// the start of the file.
+    seek: u64,
+}
+
+impl OpenedStream {
+    fn open(
+        path: &Path,
+        output_rate: u32,
+        start_sample: u64,
+        options: &ReadOptions<'_>,
+    ) -> Result<Self, MediaError> {
+        let mut input = if let Some(source) = options.source {
+            let cancel = options.cancel.clone().unwrap_or_default();
+            crate::owned_io::DecodeInput::open(source, cancel)?
+        } else {
+            let input = match &options.cancel {
+                Some(cancel) => crate::decode::media_input_until(path, cancel),
+                None => media_input(path),
+            };
+            crate::owned_io::DecodeInput::Legacy(input?)
+        };
+        let index = if let Some(source) = options.source {
+            source.audio_stream_index(&input)?
+        } else {
+            selected_audio_stream(&input, path)?
+        };
+        let stream = input.stream(index).expect("selected audio stream exists");
+        let time_base = stream.time_base();
+        let start = normalized_start(stream.start_time());
+        ensure_decoder(&stream, "audio", path)?;
+        let target = if stream.parameters().id().name().starts_with("pcm_") {
+            start_sample
+        } else {
+            // AAC noise synthesis, for example, depends on decoder history even
+            // after overlap priming. Preserve this segment’s original decode.
+            options.run_origin.unwrap_or(start_sample)
+        };
+        let seek = target.saturating_sub(preroll_samples(output_rate));
+        let decoder = open_audio_decoder(&mut input, path, options.source, index, seek != 0)?;
+        let rate = decoder.rate();
+        let stream = input.stream(index).expect("selected audio stream exists");
+        let needs_index = sample_clock::needs_index(input.format().name(), &stream, rate);
+        let stream = IndexedStream {
+            index,
+            time_base,
+            start,
+            rate,
+            needs_index,
+        };
+        #[cfg(test)]
+        packet_index::tests::reach(packet_index::tests::Point::Opened);
+        Ok(Self {
+            input,
+            decoder,
+            stream,
+            target,
+            seek,
+        })
+    }
+
+    /// Open a stream to read from `start_sample`, with the index of its file if
+    /// that takes one.
+    fn open_indexed(
+        path: &Path,
+        output_rate: u32,
+        start_sample: u64,
+        options: &ReadOptions<'_>,
+    ) -> Result<(Self, Option<Arc<PacketIndex>>), MediaError> {
+        let latest = start_sample.max(options.run_origin.unwrap_or(0));
+        let may_seek = latest > preroll_samples(output_rate);
+        // The second time is for a file that was replaced during the first.
+        for _ in 0..2 {
+            let recording = may_seek
+                .then(|| Recording::new(path, options.source, None, 0))
+                .flatten();
+            let opened = Self::open(path, output_rate, start_sample, options)?;
+            if opened.seek == 0 || !opened.stream.needs_index {
+                return Ok((opened, None));
+            }
+            let Some(recording) = recording else {
+                return Ok((opened, Some(Arc::default())));
+            };
+            let recording = recording.on_stream(opened.stream.index);
+            let (opened, index) =
+                opened.with_index(path, output_rate, start_sample, options, &recording)?;
+            // One name before the first open and after the last, so the index
+            // and the open stream are of one file.
+            if recording.unchanged() {
+                return Ok((opened, Some(index)));
+            }
+        }
+        Err(MediaError::Backend(format!(
+            "media {} was changed while it was being opened",
+            path.display()
+        )))
+    }
+
+    /// This stream again, with the index of `recording`.
+    fn with_index(
+        self,
+        path: &Path,
+        output_rate: u32,
+        start_sample: u64,
+        options: &ReadOptions<'_>,
+        recording: &Recording,
+    ) -> Result<(Self, Arc<PacketIndex>), MediaError> {
+        if let Some(run) = options.live {
+            let index = run.index(path, recording, options.source);
+            return Ok((self, index));
+        }
+        let found = match INDEXES.find(recording) {
+            Found::Ready(index) => return Ok((self, index)),
+            found => found,
+        };
+        // Counting opens the file for itself, and a source's memory limit is
+        // set for one decoder.
+        drop(self);
+        let index = INDEXES.exact(path, recording, options, found)?;
+        let again = Self::open(path, output_rate, start_sample, options)?;
+        Ok((again, index))
+    }
+
+    fn seek(&mut self, path: &Path, rate: u32) -> Result<(), MediaError> {
+        let IndexedStream {
+            time_base, start, ..
+        } = self.stream;
+        // Lets FFmpeg move a frame's timestamp past the codec delay it trims.
+        self.decoder.set_packet_time_base(time_base);
+        let target = i64::try_from(
+            u128::from(self.seek).saturating_mul(u128::from(AV_TIME_BASE as u64))
+                / u128::from(rate),
+        )
+        .unwrap_or(i64::MAX)
+        .saturating_add(stream_timestamp_to_global(start, time_base));
+        let sought = self.input.seek(target, ..target);
+        self.input.check_reads(path)?;
+        sought.map_err(|error| media_error(path, "audio seek failed", error))
+    }
+}
+
+fn preroll_samples(output_rate: u32) -> u64 {
+    u64::from(output_rate) * u64::from(DECODE_PREROLL_SECONDS)
+}
+
 pub(crate) struct AudioDecoder {
     legacy_media: Option<kinewright_core::LegacyMediaGrant>,
     path: PathBuf,
     decoder: ffmpeg::decoder::Audio,
     resampler: Option<ffmpeg::software::resampling::Context>,
     input: crate::owned_io::DecodeInput,
-    stream_index: usize,
-    stream_time_base: ffmpeg::Rational,
-    stream_start: i64,
+    stream: IndexedStream,
     output_rate: u32,
     output_channels: usize,
     target_sample: u64,
     end_sample: u64,
+    begun: Begun,
+    /// Counts output samples once the first frame is placed.
+    clock: Option<SampleClock>,
+    /// Counts the file's packets while a read from the start passes them.
+    count: Option<Box<PacketCount>>,
+    cancel: Option<Arc<AtomicBool>>,
     started: bool,
     finished: bool,
     eof_sent: bool,
@@ -5321,102 +5607,154 @@ impl AudioDecoder {
         end_sample: u64,
         source: Option<&crate::owned_io::CertifiedSource>,
     ) -> Result<Self, MediaError> {
-        Self::open_with_source_and_cancel(
-            path,
-            output_rate,
-            output_channels,
-            target_sample..end_sample,
+        let options = ReadOptions {
             source,
-            None,
-            target_sample,
-        )
+            ..ReadOptions::default()
+        };
+        let range = target_sample..end_sample;
+        Self::open_with(path, output_rate, output_channels, range, &options)
     }
-
-    fn open_with_source_and_cancel(
+    /// A read that `cancellation` can stop.
+    pub(crate) fn open_cancellable(
         path: &Path,
         output_rate: u32,
         output_channels: u16,
         range: std::ops::Range<u64>,
         source: Option<&crate::owned_io::CertifiedSource>,
-        cancel: Option<Arc<AtomicBool>>,
-        run_origin: u64,
+        cancellation: &ExportCancellation,
     ) -> Result<Self, MediaError> {
-        let end_sample = range.end;
-        let mut input = if let Some(source) = source {
-            crate::owned_io::DecodeInput::open(
-                source,
-                cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
-            )?
-        } else {
-            crate::owned_io::DecodeInput::Legacy(media_input(path)?)
+        let options = ReadOptions {
+            source,
+            cancel: Some(cancellation.shared_signal()),
+            ..ReadOptions::default()
         };
-        let stream_index = if let Some(source) = source {
-            source.audio_stream_index(&input)?
-        } else {
-            selected_audio_stream(&input, path)?
-        };
-        let stream = input
-            .stream(stream_index)
-            .expect("selected audio stream exists");
-        let stream_time_base = stream.time_base();
-        let stream_start = normalized_start(stream.start_time());
-        ensure_decoder(&stream, "audio", path)?;
-        let context = if let Some(source) = source {
-            input.context(source, stream_index, false)?
-        } else {
-            ffmpeg::codec::context::Context::from_parameters(stream.parameters()).map_err(
-                |error| media_error(path, "could not read audio codec parameters", error),
-            )?
-        };
-        crate::locator::check()?;
-        let decoder = context
-            .decoder()
-            .audio()
-            .map_err(|error| media_error(path, "could not open the audio decoder", error))?;
-        let target_sample = if run_origin == range.start
-            || (decoder.id().name().starts_with("pcm_") && decoder.rate() == output_rate)
-        {
-            range.start
-        } else if decoder.id().name().starts_with("pcm_") && input.format().name() == "wav" {
-            // WAV seeks to a PCM sample. Integral seconds relative to the original
-            // anchor preserve the resampler phase at both rates; prime its filter.
-            let rate = u64::from(output_rate).max(1);
-            run_origin + ((range.start - run_origin) / rate).saturating_sub(1) * rate
-        } else {
-            // AAC noise synthesis, for example, depends on decoder history even
-            // after overlap priming. Preserve this segment’s original decode.
-            run_origin
-        };
-        let target_us = i64::try_from(
-            u128::from(target_sample).saturating_mul(u128::from(AV_TIME_BASE as u64))
-                / u128::from(output_rate),
-        )
-        .unwrap_or(i64::MAX)
-        .saturating_add(stream_timestamp_to_global(stream_start, stream_time_base));
+        Self::open_with(path, output_rate, output_channels, range, &options)
+    }
+
+    fn open_with(
+        path: &Path,
+        output_rate: u32,
+        output_channels: u16,
+        range: std::ops::Range<u64>,
+        options: &ReadOptions<'_>,
+    ) -> Result<Self, MediaError> {
+        let (mut opened, index) =
+            OpenedStream::open_indexed(path, output_rate, range.start, options)?;
         // A zero seek can discard codec preroll (including AAC's first
         // overlap frame). Opening at the beginning must decode those packets.
-        if target_sample != 0 {
-            input
-                .seek(target_us, ..target_us)
-                .map_err(|error| media_error(path, "audio seek failed", error))?;
+        let mut begun = Begun::AtStart;
+        if opened.seek != 0 {
+            let packets = index.map(|index| PacketCursor::new(index, options.source));
+            begun = Begun::Sought(packets.transpose()?);
+            opened.seek(path, output_rate)?;
         }
+        let OpenedStream {
+            input,
+            decoder,
+            stream,
+            target: target_sample,
+            seek: _,
+        } = opened;
         Ok(Self {
             legacy_media: crate::locator::capture(),
             path: path.to_path_buf(),
             input,
             decoder,
             resampler: None,
-            stream_index,
-            stream_time_base,
-            stream_start,
+            stream,
             output_rate,
             output_channels: usize::from(output_channels),
             target_sample,
-            end_sample,
+            end_sample: range.end,
+            begun,
+            clock: None,
+            count: None,
+            cancel: options.cancel.clone(),
             started: false,
             finished: false,
             eof_sent: false,
         })
+    }
+
+    /// A mono read from the start of a file, for an analysis. It counts the
+    /// packets on the way through, for the reads that will begin in the file's
+    /// middle, if nobody has. [`Self::finish_packets`] ends the count.
+    pub(crate) fn open_counting(
+        path: &Path,
+        content: &HashedFile,
+        output_rate: u32,
+        end_sample: u64,
+        cancellation: Option<&ExportCancellation>,
+    ) -> Result<Self, MediaError> {
+        let recording = Recording::new(path, None, Some(content), 0);
+        let options = ReadOptions {
+            cancel: cancellation.map(ExportCancellation::shared_signal),
+            ..ReadOptions::default()
+        };
+        let mut decoder = Self::open_with(path, output_rate, 1, 0..end_sample, &options)?;
+        if decoder.stream.needs_index
+            && let Some(recording) = recording
+        {
+            let recording = recording.on_stream(decoder.stream.index);
+            if matches!(INDEXES.find(&recording), Found::Missing)
+                && let Some(counting) = INDEXES.claim(&recording)
+            {
+                decoder.count_with(counting, None)?;
+            }
+        }
+        Ok(decoder)
+    }
+
+    fn count_with(
+        &mut self,
+        counting: Counting,
+        source: Option<&crate::owned_io::CertifiedSource>,
+    ) -> Result<(), MediaError> {
+        let parameters = self
+            .input
+            .stream(self.stream.index)
+            .expect("selected audio stream exists")
+            .parameters();
+        let count = PacketCount::new(counting, source.cloned(), self.stream, &parameters)?;
+        self.count = Some(Box::new(count));
+        Ok(())
+    }
+
+    /// Read on to the last packet, so that the count covers the file.
+    pub(crate) fn finish_packets(
+        &mut self,
+        wanted: impl Fn() -> Result<(), MediaError>,
+    ) -> Result<(), MediaError> {
+        self.finish_count(wanted).map(|_| ())
+    }
+
+    /// Read past the last packet without decoding, and keep the count. `None`
+    /// if there was nothing to count or the file is damaged. A read that ends
+    /// before the file does is an error, and then nothing is kept.
+    fn finish_count(
+        &mut self,
+        wanted: impl Fn() -> Result<(), MediaError>,
+    ) -> Result<Option<Arc<PacketIndex>>, MediaError> {
+        let _access = crate::locator::enter_retained(self.legacy_media.as_ref())?;
+        while !self.eof_sent
+            && let Some(count) = &self.count
+        {
+            wanted()?;
+            if !count.waits_for_sound() {
+                if self.read_packet()?.is_none() {
+                    break;
+                }
+            } else if let Err(error) = self.next_chunk() {
+                if (self.count.as_ref()).is_some_and(|count| count.is_undecodable()) {
+                    break;
+                }
+                return Err(error);
+            }
+        }
+        if self.count.is_some() {
+            self.input.check_reads(&self.path)?;
+        }
+        Ok(self.count.take().map(|count| count.finish()))
     }
 
     #[cfg(test)]
@@ -5428,7 +5766,7 @@ impl AudioDecoder {
         let (_, packet) = self
             .input
             .packets()
-            .find(|(stream, _)| stream.index() == self.stream_index)
+            .find(|(stream, _)| stream.index() == self.stream.index)
             .unwrap();
         self.decoder.send_packet(&packet).unwrap();
     }
@@ -5467,114 +5805,110 @@ impl AudioDecoder {
             if self.finished || self.eof_sent {
                 return Ok(None);
             }
-            let mut packet = ffmpeg::Packet::empty();
-            match packet.read(&mut self.input) {
-                Ok(()) => {
-                    if packet.stream() != self.stream_index {
-                        continue;
+            if let Some(packet) = self.read_packet()? {
+                if let Begun::Sought(Some(packets)) = &mut self.begun {
+                    packets.follow(packet.position());
+                }
+                if let Err(error) = self.decoder.send_packet(&packet) {
+                    if let Some(count) = &mut self.count {
+                        count.turned_down(error);
                     }
-                    self.decoder
-                        .send_packet(&packet)
-                        .map_err(|error| media_error(&self.path, "audio decode failed", error))?;
+                    return Err(media_error(&self.path, "audio decode failed", error));
                 }
-                Err(ffmpeg::Error::Eof) => {
-                    self.decoder.send_eof().map_err(|error| {
-                        media_error(&self.path, "audio decoder flush failed", error)
-                    })?;
-                    self.eof_sent = true;
+            } else {
+                self.decoder.send_eof().map_err(|error| {
+                    media_error(&self.path, "audio decoder flush failed", error)
+                })?;
+                self.eof_sent = true;
+            }
+        }
+    }
+
+    /// The stream's next packet, or `None` at the end of the file. `FFmpeg` steps
+    /// over damage. A read that failed, was refused or was cancelled is an
+    /// error, whatever the demuxer made of it.
+    fn read_packet(&mut self) -> Result<Option<ffmpeg::Packet>, MediaError> {
+        let mut damaged = 0;
+        self.input.check_reads(&self.path)?;
+        loop {
+            packet_index::check_wanted(self.cancel.as_ref())?;
+            #[cfg(test)]
+            packet_index::tests::reach(packet_index::tests::Point::Packet);
+            let mut packet = ffmpeg::Packet::empty();
+            let read = packet.read(&mut self.input);
+            if let Err(error) = self.input.check_reads(&self.path) {
+                self.count = None;
+                return Err(error);
+            }
+            match read {
+                Ok(()) if packet.stream() == self.stream.index => {
+                    if let Some(count) = &mut self.count {
+                        count.packet(&packet)?;
+                    }
+                    return Ok(Some(packet));
                 }
-                Err(_) => {}
+                Ok(()) => damaged = 0,
+                Err(ffmpeg::Error::Eof) => return Ok(None),
+                Err(error) => {
+                    // Whatever is missing here, the count would miss too.
+                    self.count = None;
+                    damaged += 1;
+                    if error == OUT_OF_MEMORY || damaged == MAX_FAILED_READS {
+                        return Err(media_error(&self.path, "audio read failed", error));
+                    }
+                }
             }
         }
     }
 
     // FFmpeg frame receipt, resampling, and clipping form one ordered state transition.
-    #[allow(clippy::too_many_lines)]
     fn receive_frame_with(
         &mut self,
         observe: &mut impl FnMut(&ffmpeg::frame::Audio) -> Result<(), MediaError>,
     ) -> Result<Option<Vec<f32>>, MediaError> {
         let mut decoded = ffmpeg::frame::Audio::empty();
-        let received = self.decoder.receive_frame(&mut decoded);
-        if received.is_err() {
+        if let Err(error) = self.decoder.receive_frame(&mut decoded) {
             self.input.check()?;
+            if error == OUT_OF_MEMORY {
+                return Err(media_error(&self.path, "audio decode failed", error));
+            }
             return Ok(None);
         }
         self.input.audio(&decoded)?;
         let pts = decoded.timestamp();
-        let decoded_format = decoded.format();
-        let mut decoded_layout = decoded.channel_layout();
-        if decoded_layout.is_empty() {
-            decoded_layout = ffmpeg::ChannelLayout::default(i32::from(decoded.channels()));
-            decoded.set_channel_layout(decoded_layout);
+        if decoded.channel_layout().is_empty() {
+            let layout = ffmpeg::ChannelLayout::default(i32::from(decoded.channels()));
+            decoded.set_channel_layout(layout);
         }
         observe(&decoded)?;
-        let decoded_rate = decoded.rate();
         if self.resampler.is_none() {
-            let output_layout =
-                ffmpeg::ChannelLayout::default(i32::try_from(self.output_channels).unwrap_or(1));
-            self.resampler = Some(
-                ffmpeg::software::resampling::Context::get(
-                    decoded_format,
-                    decoded_layout,
-                    decoded_rate,
-                    ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Planar),
-                    output_layout,
-                    self.output_rate,
-                )
-                .map_err(|error| {
-                    media_error(&self.path, "could not create audio resampler", error)
-                })?,
-            );
+            self.place_first_frame(&decoded, pts)?;
         }
-        let output = *self
-            .resampler
-            .as_ref()
-            .expect("resampler is initialized from the first decoded frame")
-            .output();
-        let output_samples = u64::try_from(decoded.samples())
-            .unwrap_or(u64::MAX)
-            .saturating_mul(u64::from(output.rate))
-            .saturating_add(u64::from(decoded_rate).saturating_sub(1))
-            / u64::from(decoded_rate.max(1));
-        let output_samples =
-            usize::try_from(output_samples.saturating_add(64)).unwrap_or(usize::MAX);
-        let mut converted =
-            ffmpeg::frame::Audio::new(output.format, output_samples, output.channel_layout);
-        converted.set_rate(output.rate);
-        self.resampler
-            .as_mut()
-            .expect("resampler is initialized from the first decoded frame")
-            .run(&decoded, &mut converted)
-            .map_err(|error| {
-                MediaError::Backend(format!(
-                    "audio resampling failed for {} ({decoded_format:?}, {decoded_layout:?}, {decoded_rate} Hz): {error}",
-                    self.path.display()
-                ))
-            })?;
+        let converted = self.resample(&decoded)?;
         let samples = converted.samples();
         if samples == 0 {
             return Ok(Some(Vec::new()));
         }
-        let chunk_start = pts.map_or(self.target_sample, |timestamp| {
-            timestamp_to_samples(
-                timestamp.saturating_sub(self.stream_start),
-                self.stream_time_base,
-                self.output_rate,
-            )
-        });
-        let chunk_end = chunk_start.saturating_add(u64::try_from(samples).unwrap_or(u64::MAX));
-        if chunk_start >= self.end_sample {
+        let stamp = pts.map(|timestamp| self.output_sample(timestamp));
+        let chunk_start = self
+            .clock
+            .as_mut()
+            .expect("the clock starts with the first decoded frame")
+            .place(stamp, samples);
+        let chunk_end = chunk_start.saturating_add(i64::try_from(samples).unwrap_or(i64::MAX));
+        let [target_sample, end_sample] = [self.target_sample, self.end_sample]
+            .map(|sample| i64::try_from(sample).unwrap_or(i64::MAX));
+        if chunk_start >= end_sample {
             self.finished = true;
             return Ok(None);
         }
-        if !self.started && chunk_end <= self.target_sample {
+        if !self.started && chunk_end <= target_sample {
             return Ok(Some(Vec::new()));
         }
-        let wanted_start = chunk_start.max(self.target_sample);
-        let wanted_end = chunk_end.min(self.end_sample);
+        let wanted_start = chunk_start.max(target_sample);
+        let wanted_end = chunk_end.min(end_sample);
         if wanted_end <= wanted_start {
-            self.finished = chunk_end >= self.end_sample;
+            self.finished = chunk_end >= end_sample;
             return Ok(Some(Vec::new()));
         }
         let skip = usize::try_from(wanted_start.saturating_sub(chunk_start))
@@ -5583,7 +5917,7 @@ impl AudioDecoder {
         let gap = if self.started {
             0
         } else {
-            chunk_start.saturating_sub(self.target_sample)
+            chunk_start.saturating_sub(target_sample)
         };
         let gap = usize::try_from(gap)
             .unwrap_or_default()
@@ -5602,11 +5936,159 @@ impl AudioDecoder {
             }
         }
         self.started = true;
-        if wanted_end >= self.end_sample {
+        if wanted_end >= end_sample {
             self.finished = true;
         }
         Ok(Some(interleaved))
     }
+
+    fn output_sample(&self, timestamp: i64) -> i64 {
+        let samples = timestamp_to_samples(
+            timestamp.saturating_sub(self.stream.start),
+            self.stream.time_base,
+            self.output_rate,
+        );
+        i64::try_from(samples).unwrap_or(i64::MAX)
+    }
+
+    /// Set up the resampler, and number the first decoded frame so that a read
+    /// from the middle of the file numbers its samples as one from the start.
+    fn place_first_frame(
+        &mut self,
+        decoded: &ffmpeg::frame::Audio,
+        pts: Option<i64>,
+    ) -> Result<(), MediaError> {
+        let output_layout =
+            ffmpeg::ChannelLayout::default(i32::try_from(self.output_channels).unwrap_or(1));
+        self.resampler = Some(
+            ffmpeg::software::resampling::Context::get(
+                decoded.format(),
+                decoded.channel_layout(),
+                decoded.rate(),
+                ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Planar),
+                output_layout,
+                self.output_rate,
+            )
+            .map_err(|error| media_error(&self.path, "could not create audio resampler", error))?,
+        );
+        let first = match &mut self.begun {
+            Begun::AtStart => None,
+            Begun::Sought(packets) => packets
+                .take()
+                .and_then(|packets| packets.end())
+                .map(|end| end.saturating_sub(i64::try_from(decoded.samples()).unwrap_or(0)))
+                .or_else(|| {
+                    let at = pts?.saturating_sub(self.stream.start);
+                    Some(nearest_sample(at, self.stream.time_base, decoded.rate()))
+                }),
+        };
+        if let Some(count) = &mut self.count {
+            let at = pts.map_or(0, |at| at.saturating_sub(self.stream.start).max(0));
+            let start = nearest_sample(at, self.stream.time_base, decoded.rate());
+            count.first_frame(start, decoded.samples(), decoded.rate())?;
+        }
+        let Some(first) = first else {
+            let first = pts.map_or_else(
+                || i64::try_from(self.target_sample).unwrap_or(i64::MAX),
+                |timestamp| self.output_sample(timestamp),
+            );
+            self.clock = Some(SampleClock::starting_at(first, self.output_rate));
+            return Ok(());
+        };
+        // The resampler's filter repeats after this many samples in and out.
+        // Start it where a read from the start of the file would be.
+        let common = greatest_common_divisor(decoded.rate(), self.output_rate);
+        let cycle = i64::from(decoded.rate() / common);
+        let cycles = first.div_euclid(cycle);
+        let mut clock = SampleClock::starting_at(
+            cycles.saturating_mul(i64::from(self.output_rate / common)),
+            self.output_rate,
+        );
+        let mut early = usize::try_from(first.rem_euclid(cycle)).unwrap_or(0);
+        while early > 0 {
+            // A cycle is a whole second between some rates.
+            let part = early.min(LEAD_IN_SAMPLES);
+            early -= part;
+            let mut silence =
+                ffmpeg::frame::Audio::new(decoded.format(), part, decoded.channel_layout());
+            silence.set_rate(decoded.rate());
+            // Eight-bit samples are unsigned, so their middle is not zero.
+            let middle = match decoded.format() {
+                ffmpeg::format::Sample::U8(_) => 0x80,
+                _ => 0,
+            };
+            for plane in 0..silence.planes() {
+                silence.data_mut(plane).fill(middle);
+            }
+            clock.place(None, self.resample(&silence)?.samples());
+        }
+        self.clock = Some(clock.at_any_offset());
+        Ok(())
+    }
+
+    fn resample(
+        &mut self,
+        decoded: &ffmpeg::frame::Audio,
+    ) -> Result<ffmpeg::frame::Audio, MediaError> {
+        let resampler = self
+            .resampler
+            .as_mut()
+            .expect("resampler is initialized from the first decoded frame");
+        let output = *resampler.output();
+        let decoded_rate = decoded.rate();
+        let output_samples = u64::try_from(decoded.samples())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(u64::from(output.rate))
+            .saturating_add(u64::from(decoded_rate).saturating_sub(1))
+            / u64::from(decoded_rate.max(1));
+        let output_samples =
+            usize::try_from(output_samples.saturating_add(64)).unwrap_or(usize::MAX);
+        let mut converted =
+            ffmpeg::frame::Audio::new(output.format, output_samples, output.channel_layout);
+        converted.set_rate(output.rate);
+        resampler.run(decoded, &mut converted).map_err(|error| {
+            MediaError::Backend(format!(
+                "audio resampling failed for {} ({:?}, {:?}, {decoded_rate} Hz): {error}",
+                self.path.display(),
+                decoded.format(),
+                decoded.channel_layout(),
+            ))
+        })?;
+        Ok(converted)
+    }
+}
+
+fn open_audio_decoder(
+    input: &mut crate::owned_io::DecodeInput,
+    path: &Path,
+    source: Option<&crate::owned_io::CertifiedSource>,
+    stream_index: usize,
+    sought: bool,
+) -> Result<ffmpeg::decoder::Audio, MediaError> {
+    let mut context = if let Some(source) = source {
+        input.context(source, stream_index, false)?
+    } else {
+        let stream = input
+            .stream(stream_index)
+            .expect("selected audio stream exists");
+        ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+            .map_err(|error| media_error(path, "could not read audio codec parameters", error))?
+    };
+    if sought {
+        kinewright_media_input::packet_samples::keep_first_samples(&mut context);
+    }
+    crate::locator::check()?;
+    context
+        .decoder()
+        .audio()
+        .map_err(|error| media_error(path, "could not open the audio decoder", error))
+}
+
+const fn greatest_common_divisor(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
 }
 
 fn timestamp_to_samples(timestamp: i64, time_base: ffmpeg::Rational, output_rate: u32) -> u64 {
@@ -5662,7 +6144,8 @@ mod tests {
     )]
     fn s5_owned_export_pcm_collection_is_bounded_with_repeated_pts() {
         let asset = repeated_pcm_fixture();
-        let expected = 4_800;
+        // Longer than the 100 ms of jitter a timestamp may show.
+        let expected = 19_200;
         let mut decoder =
             AudioDecoder::open(asset.path(), 48_000, 2, 0, expected as u64 / 2).unwrap();
         let mut delivered = 0;
@@ -13037,3 +13520,14 @@ mod tests {
 #[cfg(test)]
 #[path = "audio/clock_conformance.rs"]
 mod clock_conformance;
+
+#[cfg(test)]
+#[path = "audio/seek_position_tests.rs"]
+mod seek_position_tests;
+
+#[cfg(test)]
+#[path = "audio/interruption_tests.rs"]
+pub(crate) mod interruption_tests;
+#[cfg(test)]
+#[path = "audio/read_failure_tests.rs"]
+mod read_failure_tests;

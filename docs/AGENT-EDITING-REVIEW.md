@@ -167,6 +167,103 @@ end of the sequence do not. At a shared edge, select the clip you want
 the loop to follow before you start. Each side fits within the timeline
 and holds up to 120 whole frames. Playback requires an audio output.
 
+## Cut between synced cameras
+
+Record an event on several cameras, and a sound recorder if you have one.
+In the media bin, **Ctrl**+click the recordings and choose **Sync** under
+**Synced cameras**. Kinewright listens to all of them and finds where each
+one starts against the longest recording with sound.
+
+Check the result before you save:
+
+| Column | What it tells you |
+| --- | --- |
+| **Angle name** | The name the angle strip shows. Each angle needs its own. |
+| **Starts at** | The measured offset in project frames. Use **−** and **+** to nudge it by one frame, or type a number. |
+| **Match by sound** | How far the best place stands clear of the next best one. 0% is a tie, and 100% means that nothing else fits at all. |
+
+A recording is left out, with the reason, in these cases. Tick it to set its
+offset by hand.
+
+- It has no sound, or the two share less than three seconds of it.
+- No place stands out. Loops, steady tones, silence and a single bang fit in
+  more than one place, so they are refused.
+  A loop is only recognised when one recording holds two whole rounds of it.
+  With less, the offset can be a round out, so check it by hand.
+- Its clock runs fast or slow enough that one offset cannot hold from start
+  to end.
+- It is longer than 5 hours.
+
+Kinewright does not correct clock drift. For clocks that run apart, the
+offset is right at the middle of the shared sound.
+
+The offset follows the sound that reached each camera. Sound takes about
+3 ms to travel a metre, so a camera 11 metres from the speaker is placed one
+frame early at 30 fps. Nudge it later if the picture matters more.
+
+Under **Synced cameras** in the media bin, choose a picture and a sound and
+then **Add to timeline**. The picture goes on the first video track and the
+sound runs under it on the first audio track, after the last clip. They are
+not linked, so cuts in the picture leave the sound alone. **Adjust…** opens
+the saved offsets and names again.
+
+### Switch angles
+
+The strip above the tracks shows every camera at the playhead, with its
+number and name. The camera on the timeline is outlined. A camera that was
+not recording at that moment says so, and refuses a cut there. The number
+keys work while the strip is on screen and no window is open. The pictures
+refresh when the playhead stops.
+
+| To do this | Use |
+| --- | --- |
+| Cut to a camera at the playhead | Click it, or press its number from **1** to **9**. It shows until the next cut. |
+| Change the camera of the current shot | **Shift**+click it, or press **Shift** and its number. No cut is added. |
+
+Each switch is one undo step. The new shot is an ordinary clip that you can
+roll, slip, trim or delete. Its effects, their keys and the transition into
+the shot stay. A motion track on the shot still follows the old picture,
+and the strip says so.
+
+If a camera stops recording before the next cut, the camera before it comes
+back at that point. When cameras run at different frame rates, some cuts
+cannot land on the exact frame. The cut then moves to the nearest frame
+where both cameras have a whole frame, and the strip says by how much. If
+there is none close by, the cut is refused. A moved cut at the start of a
+shot leaves a frame or two of the old camera.
+
+A switch never adds sound. A camera with its own microphone stays silent
+when it takes over from one without.
+
+A shot that plays its own sound cannot be switched, because the sound would
+change with it. Put the sound on an audio track first. A cut inside a
+running transition is refused too.
+
+The sound under the pictures keeps every cut in sync. Without it, each shot
+is placed from the one before it, so cameras at different frame rates can
+drift by a frame over many cuts.
+
+### Switch angles as an agent
+
+Read the sync group's angle names from `get_timeline_state`, then call
+`plan_angle_cuts` through `invoke_capability`. It works on the main timeline.
+
+```json
+{
+  "expected_revision": 12,
+  "cuts": [
+    {"at": 240, "angle": "Close"},
+    {"at": 410, "angle": "Wide"},
+    {"at": 500, "angle": "2", "whole_shot": true}
+  ]
+}
+```
+
+Name an angle, or give its number counted over the cameras from 1. The cuts
+are made in order. One that cannot be made refuses the whole list and names
+its place. The reply gives each switch's `start`, `end`, `source_in` and
+`notes`, with a `prepared_edit_plan` to review and commit as one undo step.
+
 ## Place a sound effect on a cut
 
 In an ordinary project, choose **File → Import sound to bin…** to add an
@@ -648,7 +745,8 @@ compares text boxes on one still frame and skips the check entirely when
 `source_hold` is null.
 
 The copy goes on the top video track if it fits, or on a new track above
-it. Supply `track_id` to require a particular free video track. Review the
+it. A track that shapes another clip at that moment does not count, because
+it is not drawn. Supply `track_id` to require a particular free video track. Review the
 returned placement and `prepared_edit_plan`, then pass its `plan_id` and
 `expected_revision` to `commit_edit_plan`. After committing, use the new
 shot ID in `placement.composite` to inspect the copy.
@@ -671,6 +769,60 @@ To let editors change just the guest's name, include this operation in
 The list replaces the previous one in display order. Use
 `{"selected": []}` to keep every layer fixed or `"all"` to reset.
 Each name must be unique in the shot, with at most 128 UTF-8 bytes.
+
+### Add a ready-made graphic
+
+Kinewright comes with six animated graphics: a lower third, a title card, an
+end card, a callout, a big statistic and a two-player comparison. Put the
+playhead where the graphic should start, then choose **Add graphic…** beside
+**New shot** in the media bin. Pick one from its picture, fill in the words
+and colours, and choose **Place graphic**. That is one undo step.
+
+Each graphic lays itself out for the project's frame size, in landscape,
+portrait or square. In portrait it keeps text out of the bottom fifth of the
+frame and away from the right edge, where phone apps draw their buttons. If
+you change the project's frame size later, add the graphic again to get the
+layout for the new shape.
+
+Replace the placeholder words before you publish. Clear a text field to leave
+it out. A comparison closes the gap when all three cells of a row are blank.
+Long text goes onto more lines where there is room and then gets smaller. It
+is never cut off. When it gets too small to read easily, the dialog names the
+field so that you can shorten it.
+
+The length works as it does for a copy: the entrance and exit keep their
+speed and only the still part changes. The result is an ordinary composite
+shot. Open it to change anything, or use it as a template for the next one.
+
+#### Add a graphic as an agent
+
+Call `list_graphics` through `invoke_capability`. It gives each graphic's
+field names, starting values, default length and shortest length in frames.
+Then call `plan_graphic`. This example prepares a five-second lower third
+at frame 150 of a 30 fps project.
+
+```json
+{
+  "expected_revision": 7,
+  "graphic": "lower_third",
+  "at": 150,
+  "duration": 150,
+  "fields": [
+    {"name": "Name", "text": "Robin Wu"},
+    {"name": "Role", "text": "Head coach"},
+    {"name": "Accent", "color": {"r": 59, "g": 130, "b": 246}}
+  ]
+}
+```
+
+Omit `name` to use the graphic's own name, numbered if it is taken, and
+`duration` to use the default length. `track_id` works as it does for
+`plan_graphic_copy`. The answer has the placement and a
+`prepared_edit_plan` for `commit_edit_plan`.
+
+Read two lists before you commit. `placeholder_text` names the text fields
+you did not fill in, which would show their starting words. `tight_text`
+names fields with too much text to read easily.
 
 ### Reuse animation
 
@@ -962,6 +1114,71 @@ later and left the sound in place. The overlapping JPEGs matched at that
 offset and the two WAVs matched byte for byte. These checks verify what the
 client sent to the recording endpoint. A hosted model's ability to judge
 an actor's performance still needs a live editing test.
+
+### Hear the same samples from any start point
+
+A clip, a review or a loop can start reading a file anywhere. It gets the
+samples that a read from the start of the file has at that place. A split
+edit heard on its own then matches the same edit heard in context.
+
+Kinewright numbers samples by counting them, not by trusting the time
+stamped on each packet. Most containers stamp sound finely enough to find
+the first number after a seek. Matroska and WebM round to a millisecond, and
+some recordings stamp packets up to 30 ms late for seconds at a time. An MP4
+or MOV copied from such a recording keeps those stamps. For these files
+Kinewright counts the packets once, which means reading the file to its end.
+
+The waveform and silence analysis that follow an import read the whole file
+anyway, so they keep the count. It is stored with the other derived analysis,
+where later sessions and other Kinewright processes find it. Clearing the
+analysis cache removes it, and a changed file is counted again.
+
+If a read starts more than a second into a file with no count yet, one reader
+counts and the rest wait for it:
+
+- An export, a review or an agent's check waits for the count, so it is always
+  exact. Cancelling it stops the wait. A count that was cancelled or could not
+  read the whole file is never kept.
+- Preview playback waits at most 100 ms. After that it plays from the file's
+  timestamps while the count goes on in the background. That sound can sit a
+  few tens of milliseconds away from its exact place. Playback places every
+  clip of a file the same way until it stops, so nothing jumps at a cut. The
+  next play or seek uses the count.
+
+At most two files are counted in the background at once, and the one being
+played goes first. If a file is replaced while it is opened or counted, the
+count is dropped and the read starts again with the new file. If that happens
+twice in a row, the read ends with an error.
+
+A drive that fails during a read ends it with an error, never with silence.
+While a project is being moved, its files can be out of reach for a moment. An
+export, a review or an analysis that reads one then ends with an error that
+says so, and you can run it again. Preview playback waits, and goes on at the
+sample where it stopped.
+
+Measured on a 4.4 GB Matroska recording that was not in the disk cache,
+playback from the middle started in about 20 ms with a stored count and about
+120 ms without one, or while the count was still running. Counting that file
+took about one second.
+
+Every read also starts one second early, so the decoder has settled by the
+first sample you hear.
+
+| Sound | Compared with a read from the start |
+| --- | --- |
+| PCM, FLAC, ALAC, Vorbis, Opus music | The same samples |
+| Opus speech at low bit rates | Within 0.00001 of full scale |
+| AAC | The same samples, unless the encoder replaced noise with a noise marker. The decoder then makes up new noise in those bands on each read. |
+| MP3 | Up to 1.4 16-bit steps apart in our measurements, and up to 2.6 after a change of sample rate. The decoder carries its rounding from sample to sample. |
+
+A recording's sound clock can run a little faster or slower than its
+timestamps. Once they are 100 ms apart, the count follows the timestamps by at
+most one sample in a thousand, so nothing jumps. From there on, two reads that
+start at different places can differ by the drift between those places. At a
+typical drift of 50 parts per million that is 0.05 ms for each second. If the
+two are more than 200 ms apart, the recording has a hole. Sound after it is
+placed by its timestamp, so it stays with the picture. A read that runs across
+a hole still closes it up.
 
 ## Compare two cuts in the desktop editor
 

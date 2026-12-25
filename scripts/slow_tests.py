@@ -72,7 +72,8 @@ TEST_LINE = re.compile(r"^test (.+?) \.\.\. (.*)$")
 # message, sometimes without a newline, so a libtest line can land after it on the same line
 # (CI run 36536620605). Only this exact prefix shape is stripped; any other foreign text still
 # breaks the per-section counts and fails the parse.
-FFMPEG_LOG = r"\[[^\]\s]+ @ (?:0x)?[0-9a-fA-F]+\]"  # Windows prints the address without 0x
+# `Vorbis parser` is a context name with a space in it (CI run 51795115220).
+FFMPEG_LOG = r"\[(?:[^\]\s]+|Vorbis parser) @ (?:0x)?[0-9a-fA-F]+\]"  # Windows prints the address without 0x
 FFMPEG_LOG_PREFIX = re.compile(r"^(?:" + FFMPEG_LOG + r" )+")
 # On a result line a fragment can also sit before the outcome, and a message can trail the
 # outcome (Windows run 36536620605). The tail is cut only after a recognised outcome word, so a

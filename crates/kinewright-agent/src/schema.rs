@@ -13,7 +13,7 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-pub const INSPECTOR_TOOL_NAMES: [&str; 97] = [
+pub const INSPECTOR_TOOL_NAMES: [&str; 100] = [
     "get_timeline_state",
     // IN1 §6.1 rule 1: two internal capabilities, reached only through
     // `invoke_capability` and never added to `COMPACT_TOOL_NAMES`.
@@ -54,6 +54,9 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 97] = [
     "get_composite_shot",
     "plan_graphic_copy",
     "plan_paste_clips",
+    // MO6: registry-only, the graphics that come with the editor.
+    "list_graphics",
+    "plan_graphic",
     "get_source_info",
     "plan_source_program_edit",
     "get_review_range",
@@ -120,6 +123,7 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 97] = [
     "cancel_analysis",
     "apply_edit_plan",
     "import_media",
+    "plan_angle_cuts",
 ];
 
 /// Operation variants deliberately absent from the generated mutator tools.
@@ -786,7 +790,7 @@ fn operation_tool(
             " matte.track is another video track of the same timeline. At each frame the clip shows where that track's picture is opaque (channel alpha, the default) or bright (luma), or the opposite with invert. The track's own effects, transform, keys and mask count. Where the track is empty the clip is hidden, or whole when inverted. The track is not drawn on its own while a visible clip uses it; its sound still plays. A track cannot shape itself, directly or through other mattes, and cannot be removed while in use.",
         ),
         "SetProjectFormat" => description.push_str(
-            " get_timeline_state shows the current size and fps. Send both, repeating the one that stays. Sides are even, from 16 to 8192. Composite shots that had the old size follow; others keep theirs. Positions and scales stay the same share of the frame. Footage is stretched over a frame of another shape unless keep_shapes is true, which crops it. preview.size_change of the prepared plan lists the clips this stretches or crops, the layers that move, and what to check afterwards. The rate changes only while the project has no clips, markers, motion tracks or synchronized angles. The person is asked before the format of a project with clips changes.",
+            " get_timeline_state shows the current size and fps. Send both, repeating the one that stays. Sides are even, from 16 to 8192. Composite shots that had the old size follow; others keep theirs. Positions and scales stay the same share of the frame. Footage is stretched over a frame of another shape unless keep_shapes is true, which crops it. preview.size_change of the prepared plan lists the clips this stretches or crops, the layers that move, and what to check afterwards. The rate changes only while the project has no clips, markers, motion tracks or synced cameras. The person is asked before the format of a project with clips changes.",
         ),
         _ => {}
     }

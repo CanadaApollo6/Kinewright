@@ -1137,6 +1137,30 @@ fn a_file_that_was_moved_or_is_offline_is_still_the_same_file() {
 }
 
 #[test]
+fn a_file_replaced_in_the_same_place_or_without_a_place_is_not_the_same_file() {
+    let holding = |path: &str, contents: Option<&str>| {
+        let mut document = with_things();
+        document.media_pool[0].path = path.into();
+        document.media_pool[0].source_fingerprint = MediaSourceFingerprint {
+            content_sha256: contents.map(|digit| digit.repeat(64)),
+            byte_len: contents.map(|_| 9),
+        };
+        document
+    };
+    let same =
+        |before: &Document, after: &Document| copy(before, &[1]).same_after(before, after, None);
+    let (first, second) = (Some("a"), Some("b"));
+    assert!(!same(&holding("/1.mov", first), &holding("/1.mov", second)));
+    // Contents that are not known yet leave the place to go by.
+    assert!(same(&holding("/1.mov", None), &holding("/1.mov", first)));
+    assert!(!same(&holding("/1.mov", None), &holding("/2.mov", first)));
+    // Offline media can have no place at all.
+    assert!(!same(&holding("", None), &holding("", None)));
+    assert!(!same(&holding("", first), &holding("", None)));
+    assert!(same(&holding("", first), &holding("", first)));
+}
+
+#[test]
 fn removing_a_look_or_shot_lets_go_even_when_its_id_comes_back() {
     let before = with_things();
     let [media, look, shot] = [1, 2, 3].map(|clip| copy(&before, &[clip]));
@@ -1426,6 +1450,30 @@ fn a_move_refuses_a_clip_that_is_not_there_or_is_named_twice() {
     // Clip 900 is inside the shot.
     assert_eq!(refused(&[900]), OpError::MissingClip(ClipId(900)));
     assert_eq!(refused(&[1, 1]), OpError::DuplicateClipSelection(ClipId(1)));
+}
+
+#[test]
+fn a_piece_that_is_cut_off_never_takes_the_id_of_a_removed_clip() {
+    // Clip 900 is inside the shot, so 901 is the next id once clip 901 is gone.
+    let document = project(
+        vec![solid(1, 0, 20), solid(901, 20, 20)],
+        Vec::new(),
+        vec![],
+    );
+    for mode in [ThreePointMode::Overwrite, ThreePointMode::Insert] {
+        let mut after = document.clone();
+        let paste = Operation::PasteClips {
+            mode,
+            clips: vec![PastedClip {
+                track: V1,
+                clip: solid(2, 5, 5),
+            }],
+            remove: vec![ClipId(901)],
+        };
+        paste.apply(&mut after).unwrap();
+        assert_eq!(after.clip(ClipId(901)), None, "{mode:?}");
+        assert_eq!(after.tracks[0].clips.len(), 3, "{mode:?}");
+    }
 }
 
 #[test]

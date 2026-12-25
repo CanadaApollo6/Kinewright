@@ -1561,6 +1561,7 @@ impl KinewrightApp {
         );
 
         self.shot_row(ui);
+        self.angle_strip(ui);
 
         let mut playhead_position = self.focused().position;
         if (old_zoom_target - zoom_target).abs() > f32::EPSILON {

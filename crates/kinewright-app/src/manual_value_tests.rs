@@ -1564,6 +1564,101 @@ fn manual_value_fix1_recovery_owns_late_results_and_counts_only_refusals() {
     }
 }
 
+/// The project accepts one edit and recovers before it is sent the paste that
+/// waits behind it. Nothing answers that paste.
+#[test]
+fn a_paste_dropped_by_recovery_does_not_hold_up_the_next() {
+    let mut f = Fixture::new();
+    let gate = Arc::new(SendGate::default());
+    let _release = Release(Arc::clone(&gate));
+    let held = Arc::clone(&gate);
+    f.edits_mut().after_send = Some(Box::new(move || held.hold()));
+    f.app
+        .focused_mut()
+        .send_manual_command(Command::Do(param(20)))
+        .unwrap();
+    f.until(|_| gate.entered());
+    assert_eq!(duplicated(&mut f.app), "Pasting…");
+    assert_eq!(duplicated(&mut f.app), "Still pasting.");
+
+    let attachment = f.app.focused_mut().ja1.as_mut().unwrap();
+    let host = attachment.host.as_mut().unwrap();
+    host.begin_manual_recovery(&mut attachment.owner).unwrap();
+    f.release();
+    f.until(|f| !f.attachment().read_only());
+    gate.release();
+    f.until(|f| !f.edits().worker_owned());
+    let clips = |f: &Fixture| f.app.focused().document.every_clip().count();
+    assert_eq!(clips(&f), 1, "the paste was dropped");
+
+    // Another edit on its way is no paste.
+    let gate = Arc::new(SendGate::default());
+    let _release = Release(Arc::clone(&gate));
+    let held = Arc::clone(&gate);
+    f.edits_mut().before_send = Some(Box::new(move || held.hold()));
+    let edit = Command::Do(param(30));
+    f.app.focused_mut().send_manual_command(edit).unwrap();
+    f.until(|_| gate.entered());
+    assert_eq!(duplicated(&mut f.app), "Pasting…");
+    gate.release();
+    // It was planned before that edit, so it is refused.
+    f.until(|f| !f.attachment().manual_edits_pending());
+    assert_eq!((clips(&f), f.scalar()), (1, 30));
+
+    assert_eq!(duplicated(&mut f.app), "Pasting…");
+    f.until(|f| clips(f) == 2);
+    f.finish();
+}
+
+/// Duplicate the first clip and say what the status line shows.
+fn duplicated(app: &mut KinewrightApp) -> String {
+    let selection = crate::selection::Selection::one(ClipId(1));
+    app.focused_mut().set_selection(selection);
+    app.duplicate_selected_clips();
+    app.status.clone()
+}
+
+/// When its host cannot start, a Studio project is still edited here.
+#[test]
+fn a_second_paste_waits_in_a_studio_project_without_a_host() {
+    let temp = TempDirectory::new_in(&workspace_target_dir(), "paste-without-host");
+    let mut document = Document::default();
+    document.tracks.push(Track {
+        name: None,
+        id: TrackId(1),
+        kind: TrackKind::Video,
+        sync_lock: true,
+        clips: vec![],
+    });
+    let clip = Operation::AddSolidClip {
+        track: TrackId(1),
+        timeline_start: TimeCode(0),
+        duration: TimeCode(10),
+        color: SolidColor { r: 0, g: 0, b: 0 },
+    };
+    clip.apply(&mut document).unwrap();
+    let core = Core::for_test(Arc::new(document)).unwrap();
+    let admission = kinewright_project::bundle::BundleWriteAdmission::new_document();
+    let path = temp.path("p.kinewright");
+    let mut owner = Ja1EditingSession::activate(&path, admission, &core, None).unwrap();
+    owner.save_active().unwrap();
+    let (mut app, _engine) = in1_harness(Document::default());
+    app.focused_mut().ja1 = Some(Ja1Attachment::new(owner).unwrap());
+    app.focused_mut().install_ja1_view();
+
+    assert_eq!(duplicated(&mut app), "Pasting…");
+    assert_eq!(duplicated(&mut app), "Still pasting.");
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while app.focused().document.every_clip().count() == 1 {
+        assert!(Instant::now() < deadline, "{}", app.status);
+        app.poll_background(&egui::Context::default());
+        std::thread::yield_now();
+    }
+    assert_eq!(app.focused().selected_clips(), [ClipId(2)].into());
+    assert!(app.focused().pasting.is_none());
+    in1_shutdown(&mut app);
+}
+
 #[test]
 fn manual_value_glm_prepared_media_clean_refusal_stays_editable() {
     for forged_counter in [true, false] {
