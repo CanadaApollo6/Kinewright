@@ -6,7 +6,7 @@
 //! [`CopiedClips::stands_alone`].
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Range,
 };
 
@@ -219,8 +219,7 @@ impl CopiedClips {
                 && clip.content.composite().is_none()
                 && looks(clip).next().is_none()
                 && self.matte_left_behind(clip).is_none()
-                && self.parent_left_behind(clip).is_none()
-        })
+        }) && self.parents_left_behind().is_empty()
     }
 
     /// The track that shapes a copied clip, when nothing on it was copied.
@@ -230,10 +229,13 @@ impl CopiedClips {
             .filter(|track| self.tracks.iter().all(|copied| copied.id != *track))
     }
 
-    /// The clip that a copied one follows, when it was not copied.
-    fn parent_left_behind(&self, clip: &Clip) -> Option<ClipId> {
-        clip.parent_clip()
-            .filter(|parent| self.clips().all(|copied| copied.id != *parent))
+    /// The clips that copied ones follow and that were not copied.
+    fn parents_left_behind(&self) -> HashSet<ClipId> {
+        let copied: HashSet<_> = self.clips().map(|clip| clip.id).collect();
+        self.clips()
+            .filter_map(Clip::parent_clip)
+            .filter(|parent| !copied.contains(parent))
+            .collect()
     }
 
     /// Whether everything the clips use is still in the project.
@@ -259,11 +261,15 @@ impl CopiedClips {
             {
                 return Err(PasteError::MatteNotCopied);
             }
-            if let Some(parent) = self.parent_left_behind(clip)
-                && video_clip(document, self.timeline, parent).is_none()
-            {
-                return Err(PasteError::ParentNotCopied);
+        }
+        let mut parents = self.parents_left_behind();
+        if !parents.is_empty() {
+            for clip in video_clips(document, self.timeline) {
+                parents.remove(&clip.id);
             }
+        }
+        if !parents.is_empty() {
+            return Err(PasteError::ParentNotCopied);
         }
         Ok(())
     }
@@ -306,35 +312,45 @@ impl CopiedClips {
     /// Whether the clips that copied ones follow are still the same ones, and not
     /// others that were given their ids. Their values may have been edited.
     fn keeps_parents(&self, before: &Document, after: &Document) -> bool {
-        (self
-            .clips()
-            .filter_map(|clip| self.parent_left_behind(clip)))
-        .all(|id| {
-            let find = |document| video_clip(document, self.timeline, id);
-            (find(before).zip(find(after)))
+        let parents = self.parents_left_behind();
+        if parents.is_empty() {
+            return true;
+        }
+        let [before, after] = [before, after].map(|document| self.by_id(document));
+        (parents.iter()).all(|id| {
+            (before.get(id).zip(after.get(id)))
                 .is_some_and(|(old, new)| old.content == new.content && old.asset == new.asset)
         })
     }
 
     /// Whether what carries the clips is the same in two projects.
     fn carried_alike(&self, before: &Document, after: &Document) -> bool {
-        (self
-            .clips()
-            .filter_map(|clip| self.parent_left_behind(clip)))
-        .all(|parent| {
-            let mut up = Some(parent);
-            while let Some(id) = up {
-                let find = |document| video_clip(document, self.timeline, id);
-                let (Some(old), Some(new)) = (find(before), find(after)) else {
-                    return false;
-                };
-                if old != new {
-                    return false;
-                }
-                up = new.parent_clip();
+        let mut left: Vec<_> = self.parents_left_behind().into_iter().collect();
+        if left.is_empty() {
+            return true;
+        }
+        let [before, after] = [before, after].map(|document| self.by_id(document));
+        let mut seen = HashSet::new();
+        while let Some(id) = left.pop() {
+            if !seen.insert(id) {
+                continue;
             }
-            true
-        })
+            let (Some(old), Some(new)) = (before.get(&id), after.get(&id)) else {
+                return false;
+            };
+            if old != new {
+                return false;
+            }
+            left.extend(new.parent_clip());
+        }
+        true
+    }
+
+    /// The clips with a picture on the timeline these were copied from.
+    fn by_id<'a>(&self, document: &'a Document) -> HashMap<ClipId, &'a Clip> {
+        video_clips(document, self.timeline)
+            .map(|clip| (clip.id, clip))
+            .collect()
     }
 
     /// Whether `operation` takes something the clips use out of the project.
@@ -568,11 +584,10 @@ fn video_track(document: &Document, on: CompositeId, id: TrackId) -> Option<&Tra
         .find(|track| track.id == id && track.kind == TrackKind::Video)
 }
 
-fn video_clip(document: &Document, on: CompositeId, id: ClipId) -> Option<&Clip> {
-    (timeline(document, on)?.tracks.iter())
-        .filter(|track| track.kind == TrackKind::Video)
-        .flat_map(|track| &track.clips)
-        .find(|clip| clip.id == id)
+fn video_clips(document: &Document, on: CompositeId) -> impl Iterator<Item = &Clip> {
+    timeline(document, on)
+        .into_iter()
+        .flat_map(|timeline| timeline.video_clips())
 }
 
 /// Whether two states of a matte track show the same clips. Where they start

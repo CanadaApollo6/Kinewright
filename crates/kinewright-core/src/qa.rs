@@ -134,6 +134,7 @@ pub fn qa_document(document: &Document) -> QaReport {
     let mut has_audible_media = false;
     // AU3 §2.6: a clip that would have qualified had its track been audible.
     let mut has_audio_bearing_clip = false;
+    let parents = crate::Parents::of(document.timeline(), document.timeline().video_clips());
     for track in &document.tracks {
         let track_audible = document.track_audible(track.id);
         let mut gaps = document
@@ -282,7 +283,7 @@ pub fn qa_document(document: &Document) -> QaReport {
                     continue;
                 };
                 if let Some(layout) = layout {
-                    let animated = carried_title_bounds(document, clip, layout.visual_bounds)
+                    let animated = carried_title_bounds(&parents, clip, layout.visual_bounds)
                         .unwrap_or_else(|| {
                             transformed_title_bounds(
                                 layout.visual_bounds,
@@ -443,20 +444,20 @@ fn effect_ever_enabled(effect: &Effect) -> bool {
 /// none. Its parents and it can turn at once, so its frames are looked at one
 /// by one, or as many of them as a check can afford.
 fn carried_title_bounds(
-    document: &Document,
+    parents: &crate::Parents<'_>,
     clip: &Clip,
     bounds: TitlePixelBounds,
 ) -> Option<TitlePixelBounds> {
     const FRAMES: i64 = 240;
     clip.parent.as_ref()?;
-    let parents = crate::Parents::of(document.timeline(), [clip]);
-    let length = document.clip_duration(clip).ok()?.0.max(1);
+    let timeline = parents.timeline();
+    let length = timeline.clip_duration(clip).ok()?.0.max(1);
     let keyed = std::iter::once(clip)
         .chain(parents.above(clip))
         .flat_map(|clip| &clip.effects)
         .any(|effect| !effect.keyframes.is_empty() || effect.enabled_curve.is_some());
     let last = if keyed { (length - 1).min(FRAMES) } else { 0 };
-    let size = [document.resolution.0, document.resolution.1].map(f64::from);
+    let size = [timeline.resolution.0, timeline.resolution.1].map(f64::from);
     let sides = [
         [bounds.left, bounds.right].map(f64::from),
         [bounds.top, bounds.bottom].map(f64::from),
@@ -469,8 +470,8 @@ fn carried_title_bounds(
             i64::try_from(i128::from(length - 1) * i128::from(step) / i128::from(last)).ok()?
         };
         let at = TimeCode(clip.timeline_start.0.checked_add(local)?);
-        let own = crate::Placement::of(&clip.effects, TimeCode(local), document.resolution);
-        let rows = (parents.carrier(clip, at)?.after(&own)).shares(document.resolution);
+        let own = crate::Placement::of(&clip.effects, TimeCode(local), timeline.resolution);
+        let rows = (parents.carrier(clip, at)?.after(&own)).shares(timeline.resolution);
         for x in sides[0] {
             for y in sides[1] {
                 let point = [x / size[0] - 0.5, y / size[1] - 0.5];
