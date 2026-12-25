@@ -332,6 +332,48 @@ fn a_file_that_plays_past_its_stated_end_is_heard_up_to_it() {
     assert_eq!(found, [SoundMatch::TooLong]);
 }
 
+/// On a slow drive, opening a long recording can take a while.
+#[test]
+fn a_match_stops_while_a_recording_is_being_opened() {
+    use crate::decode::interrupt_seam::{Mode, arm, disarm, interrupts, poke, wait_entered};
+    use std::time::Duration;
+
+    let media = GeneratedMedia::ffmpeg(
+        "multicam-stop-opening",
+        &["-f", "lavfi", "-i", "sine=sample_rate=48000", "-t", "5"],
+        "wav",
+    );
+    let recording = crate::decode::probe_path(media.path(), AssetId(1)).unwrap();
+    let cancellation = ExportCancellation::default();
+    arm(media.path(), Mode::Interruptible);
+    let (entered, found) = std::thread::scope(|scope| {
+        let others = std::slice::from_ref(&recording);
+        let matching = scope.spawn(|| match_recordings(&recording, others, &cancellation));
+        let entered = wait_entered(media.path(), Duration::from_secs(20));
+        cancellation.cancel();
+        poke();
+        (entered, matching.join().unwrap())
+    });
+    let ended = interrupts(media.path());
+    disarm(media.path());
+    assert!(entered, "opening can be stopped");
+    assert!(ended > 0, "the open is what ended");
+    assert_eq!(found.unwrap_err(), MediaError::Cancelled);
+}
+
+#[test]
+fn a_cancelled_reader_opens_no_recording() {
+    let open = |cancellation: &ExportCancellation| {
+        let path = std::path::Path::new("no-such-recording.wav");
+        crate::audio::AudioDecoder::open_cancellable(path, 8_000, 1, 0..100, None, cancellation)
+            .err()
+    };
+    let cancellation = ExportCancellation::default();
+    assert!(matches!(open(&cancellation), Some(MediaError::Backend(_))));
+    cancellation.cancel();
+    assert_eq!(open(&cancellation), Some(MediaError::Cancelled));
+}
+
 /// The recording is not there, so opening it first would end another way.
 #[test]
 fn a_cancelled_match_opens_no_recording() {

@@ -6412,7 +6412,13 @@ fn validate_catalog(doc: &Document) -> Result<(), OpError> {
 
 fn validate_sync_groups(doc: &Document) -> Result<(), OpError> {
     let mut sync_group_ids = HashSet::new();
-    let offsets = crate::sync_offset_limit(doc.fps);
+    // Offsets are in the main timeline's frames, whichever timeline is open.
+    let main = (doc.timelines()).find(|timeline| timeline.id == crate::MAIN_TIMELINE);
+    let fps = main.map_or(doc.fps, |main| main.fps);
+    if !fps.is_valid() {
+        return Err(OpError::InvalidProjectRate);
+    }
+    let offsets = crate::sync_offset_limit(fps);
     for group in &doc.catalog.sync_groups {
         if !sync_group_ids.insert(group.id) {
             return Err(OpError::DuplicateSyncGroup(group.id));

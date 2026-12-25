@@ -687,6 +687,43 @@ fn a_cut_inside_the_opening_transition_is_refused_at_every_frame() {
     }
 }
 
+/// The limit is a day of the main timeline, not of the shot that is open.
+#[test]
+fn the_offset_limit_is_the_same_inside_a_shot_at_another_rate() {
+    let shot = crate::CompositeId(1);
+    // Thirteen hours at 60 frames a second, and more than a day at 30.
+    let far = TimeCode(3_000_000);
+    for (main, inner, fits) in [(60, 30, true), (30, 60, false)] {
+        let fps = rate(main, 1);
+        let mut document = synced(fps, [(fps, 1_800, 0), (fps, 900, 300), (fps, 2_000, -12)]);
+        Operation::AddComposite {
+            composite: shot,
+            name: "Interview".into(),
+        }
+        .apply(&mut document)
+        .unwrap();
+        let held = document.composites.iter_mut().find(|held| held.id == shot);
+        held.unwrap().fps = rate(inner, 1);
+        let mut sync_group = document.catalog.sync_groups[0].clone();
+        sync_group.members[2].offset = far;
+        let refused = OpError::SyncOffsetTooFar {
+            group: GROUP,
+            asset: CLOSE,
+        };
+        let expected = if fits { Ok(()) } else { Err(refused) };
+        let mut opened = document.opened_at(shot).unwrap();
+        assert_eq!(opened.fps, rate(inner, 1));
+        let edit = Operation::UpsertSyncGroup {
+            sync_group: sync_group.clone(),
+        };
+        assert_eq!(edit.apply(&mut opened), expected, "{main}");
+        opened.catalog.sync_groups[0] = sync_group;
+        assert_eq!(opened.validate(), expected, "{main}");
+        let back = opened.opened_at(crate::MAIN_TIMELINE);
+        assert_eq!(back.unwrap().validate(), expected, "{main}");
+    }
+}
+
 /// Such an offset would drop the camera from the strip, or stretch the
 /// timeline past what the editor can draw.
 #[test]

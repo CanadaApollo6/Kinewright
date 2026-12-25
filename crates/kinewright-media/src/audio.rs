@@ -5431,7 +5431,11 @@ impl OpenedStream {
             let cancel = options.cancel.clone().unwrap_or_default();
             crate::owned_io::DecodeInput::open(source, cancel)?
         } else {
-            crate::owned_io::DecodeInput::Legacy(media_input(path)?)
+            let input = match &options.cancel {
+                Some(cancel) => crate::decode::media_input_until(path, cancel),
+                None => media_input(path),
+            };
+            crate::owned_io::DecodeInput::Legacy(input?)
         };
         let index = if let Some(source) = options.source {
             source.audio_stream_index(&input)?
