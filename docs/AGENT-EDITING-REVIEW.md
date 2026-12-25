@@ -290,6 +290,33 @@ the whole file. Otherwise the planner reuses a free, audible SFX track or
 adds one. Audition the prepared plan with `get_review_range` before
 `commit_edit_plan`.
 
+## Change speed within a clip
+
+Turn on **Speed** in the timeline toolbar to draw each clip's speed as a line. Drag the line
+to change a stretch's speed, click it to add a point, and drag one half of a jump away from
+the other to make a ramp. **Freeze** and **Reverse** are in the inspector. The clip is silent
+while it has a speed line. [MO4](MO4-SPEED-RAMPS.md) has the rules.
+
+An agent plans slow motion around one moment with `plan_speed_ramp`, through
+`invoke_capability`:
+
+```json
+{
+  "expected_revision": 12,
+  "clip_id": 4,
+  "moment": 310,
+  "slow_percent": 25,
+  "slow_frames": 48,
+  "ramp_in_frames": 10,
+  "ramp_out_frames": 16,
+  "blend": true
+}
+```
+
+It returns a prepared plan with the exact operations, where the picture from frame 310 lands,
+and the clip's new length. Linked sound follows and later clips move when the clip needs room.
+Nothing changes until `commit_edit_plan`.
+
 ## Animate a clip
 
 Select a clip on a video track. Choose **Inspector** above the monitors to keep
