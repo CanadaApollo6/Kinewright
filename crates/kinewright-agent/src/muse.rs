@@ -1020,7 +1020,7 @@ mod tests {
             }
         }
         let mut command = std::process::Command::new("sh");
-        command.args(["-c",r#"IFS= read -r request; i=0; while [ "$i" -lt 32 ]; do printf '{"jsonrpc":"2.0","method":"noise","params":{"ordinal":%s}}\n' "$i"; i=$((i+1)); done; exec sleep 30"#]);
+        command.args(["-c",r#"IFS= read -r request; IFS= read -r go; i=0; while [ "$i" -lt 32 ]; do printf '{"jsonrpc":"2.0","method":"noise","params":{"ordinal":%s}}\n' "$i"; i=$((i+1)); done; exec sleep 30"#]);
         let client = AcpClient::spawn(command, "ACP overflow fixture").unwrap();
         let _reap = ReapClient(client.clone());
         let raw = client.incoming();
@@ -1030,6 +1030,10 @@ mod tests {
         let pending = client
             .begin_request("turn/start", &json!({"sessionId":"unrelated-session"}))
             .unwrap();
+        // The flood waits for this line. Started by the request itself, it could
+        // latch the fault before that request's own write was confirmed. This
+        // line can lose the same race, which is why its result is not read.
+        let _ = client.notify("fixture/flood", &json!({}));
         let acknowledgement =
             spawn_muse_acknowledgement(pending, events.clone(), Arc::clone(&done), client.clone())
                 .unwrap();

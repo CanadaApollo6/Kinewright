@@ -1568,9 +1568,29 @@ fn pf1_process_memory_reads_this_process() {
     );
 }
 
-/// V-3: the worker keeps filling while the preview thread is stuck in a 5 s
-/// render: 3.2 s of stepped callbacks, 20 ms apart, never underrun (a worker
-/// that rendered would starve the 1 s cushion within about a second).
+/// Lets a held render go, on a failed assertion too: the engine's drop joins
+/// the preview thread.
+struct RenderHold(Arc<Faults>);
+
+impl RenderHold {
+    fn new(faults: &Arc<Faults>) -> Self {
+        faults.hold_render.store(true, Ordering::Release);
+        Self(Arc::clone(faults))
+    }
+}
+
+impl Drop for RenderHold {
+    fn drop(&mut self) {
+        self.0.hold_render.store(false, Ordering::Release);
+    }
+}
+
+/// V-3: the worker keeps filling while the preview thread is stuck in a
+/// render. The render is held until the test ends, and 3.2 s of stepped
+/// callbacks must be served meanwhile: three times the 1 s cushion, so a
+/// worker that rendered, or waited for the render, would never fill the rest.
+/// Each callback waits for its audio. How soon a starved machine runs the
+/// worker is not the engine's promise.
 #[test]
 fn pf1_the_fill_runs_while_the_preview_renders() {
     let Some(gpu) = fixture_gpu_or_skip() else {
@@ -1578,28 +1598,37 @@ fn pf1_the_fill_runs_while_the_preview_renders() {
     };
     let (audio, data) = (SimulatedAudio::stepped(), TempDirectory::new("pf1-v3"));
     let (faults, diagnostics) = (Arc::new(Faults::default()), Arc::default());
-    faults.render_delay_ms.store(5_000, Ordering::Relaxed);
     let root = data.root().to_path_buf();
     let engine = FfmpegMediaEngine::new_for_harness(
         gpu,
         root,
         Some(audio.clone()),
-        faults,
+        Arc::clone(&faults),
         Arc::clone(&diagnostics),
     )
     .expect("the engine starts")
     .into_legacy_fixture();
+    let _held = RenderHold::new(&faults);
+    let wait = |ready: &dyn Fn() -> bool, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !ready() {
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
     engine.set_document(Arc::new(perf_fixtures::title_card((64, 64), 900)));
     engine.play(TimeCode::ZERO);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !audio.advance(0) {
-        assert!(Instant::now() < deadline, "the simulated stream opens");
-        thread::sleep(Duration::from_millis(1));
-    }
-    for _ in 0..150 {
+    wait(&|| audio.advance(0), "the simulated stream opens");
+    let render_held = || faults.render_held.load(Ordering::Acquire);
+    wait(&render_held, "the preview thread is in a render");
+    for callback in 0..150 {
+        wait(
+            &|| audio.buffered_frames() >= CALLBACK_FRAMES,
+            &format!("the worker fills callback {callback}"),
+        );
         assert!(audio.advance(CALLBACK_FRAMES));
-        thread::sleep(Duration::from_millis(20));
     }
+    assert!(render_held(), "the render outlasted every callback");
     assert_eq!(diagnostics.underrun_frames(), 0, "the worker kept filling");
     assert!(engine.position() >= TimeCode(95), "{:?}", engine.position());
     engine.pause();

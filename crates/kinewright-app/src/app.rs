@@ -12500,21 +12500,16 @@ pub(crate) mod in1_tests {
             vec!["commit".to_owned()],
             Vec::new(),
         );
-        let branch_operations_before = app
-            .investigator_branch_applied_operation_count(0)
-            .expect("S11 has a live branch before its confirmation");
-        let mut s11_requests = Vec::new();
-        let request_deadline = Instant::now() + IN1_APP_DEADLINE;
-        while s11_requests.is_empty() && Instant::now() < request_deadline {
-            s11_requests = app.investigator_take_and_reject_confirmation_requests(0);
-            if s11_requests.is_empty() {
-                assert!(
-                    app.investigator_running_count() > 0,
-                    "S11 remains alive until its confirmation is observed"
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
+        // The session's own pump takes and refuses the request, so the test
+        // reads the broker's record of it and never the queue: whoever polls
+        // the queue first gets the request, and the other sees none.
+        let (broker, branch) = app
+            .investigator_broker_and_branch_core(0)
+            .expect("S11 has a live session");
+        let branch_operations = || branch.operations(false).expect("the branch answers").len();
+        let branch_operations_before = branch_operations();
+        in2_pump_until_finished(&mut app);
+        let s11_requests = broker.raised_requests();
         assert_eq!(
             s11_requests.len(),
             1,
@@ -12525,12 +12520,13 @@ pub(crate) mod in1_tests {
             Some(id),
             "the confirmation request carries S11's incident id"
         );
-        in2_pump_until_finished(&mut app);
-        let branch_operations_after = app
-            .investigator_branch_applied_operation_count(0)
-            .unwrap_or(branch_operations_before);
+        assert!(
+            !broker.is_pending(s11_requests[0].id),
+            "the session answered S11's confirmation request"
+        );
         assert_eq!(
-            branch_operations_after, branch_operations_before,
+            branch_operations(),
+            branch_operations_before,
             "the rejected S11 confirmation leaves branch operations unchanged"
         );
         let s11 = in2_incident(&app, id);
