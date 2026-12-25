@@ -68,9 +68,10 @@ hidden footage appear with nothing to say why.
 ## In the editor
 
 Select a clip on a video track and choose a track under **Track matte** in the Inspector.
-The list leaves out tracks that would make a loop. **Opacity** and **Brightness** choose
-what is read, and **Invert** turns it round. On the timeline the clip says
-"Matte: *track name*" and the header of the track it uses says MATTE.
+The list leaves out tracks that would make a loop or too long a chain. **Opacity** and
+**Brightness** choose what is read, and **Invert** turns it round. On the timeline the
+clip says "Matte: *track name*" and the header of the track it uses has a small square
+with a hole. Rest the pointer on that to see which tracks it shapes.
 
 ## For an agent
 
