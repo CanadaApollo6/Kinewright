@@ -11,6 +11,7 @@ use super::*;
 mod built_in;
 mod mattes;
 mod overlap;
+mod shapes;
 mod timing;
 
 const CARD: CompositeId = CompositeId(1);
@@ -227,6 +228,7 @@ fn selected(chosen: &[(ClipId, &str)]) -> TemplateFields {
             .map(|(clip, name)| TemplateField {
                 clip: *clip,
                 name: (*name).to_owned(),
+                outline: false,
             })
             .collect(),
     )
@@ -262,8 +264,11 @@ fn two_columns_fill_named_fields_without_resetting_other_edits() {
     let mut second = fields(&next, placed.composite).unwrap();
     let shot = next.composite(placed.composite).unwrap();
     fill_from_table(shot, &mut second, "Player\tGeorge Kittle\nYards\t1,106").unwrap();
-    assert_ne!(second[0].clip(), PERSON);
-    assert_eq!(second[0], title_text(second[0].clip(), "George Kittle"));
+    assert_ne!(second[0].part().clip, PERSON);
+    assert_eq!(
+        second[0],
+        title_text(second[0].part().clip, "George Kittle")
+    );
 }
 
 #[test]

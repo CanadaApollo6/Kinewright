@@ -2085,13 +2085,13 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "get_composite_shot",
-            "Open one composite shot (a nested timeline that clips can show) and return what is inside it, exactly as get_timeline_state reports the main timeline, with its timeline_revision, plus a PNG of the shot on its own when timecode is given. Every frame, track id and clip id is the shot's own. template_fields is all, or the named title texts and solid colors plan_graphic_copy can change; set it with set_template_fields. get_timeline_state lists the shots. Edit inside one with an in_composite operation in prepare_edit_plan; create, place and unpack shots with make_composite, add_composite, add_composite_clip and break_composite. Read-only.",
+            "Open one composite shot (a nested timeline that clips can show) and return what is inside it, exactly as get_timeline_state reports the main timeline, with its timeline_revision, plus a PNG of the shot on its own when timecode is given. Every frame, track id and clip id is the shot's own. template_fields is all, or the named title texts, solid colors and shape colors plan_graphic_copy can change; set it with set_template_fields. get_timeline_state lists the shots. Edit inside one with an in_composite operation in prepare_edit_plan; create, place and unpack shots with make_composite, add_composite, add_composite_clip and break_composite. Read-only.",
             schema_object::<CompositeShotArgs>(),
         )
         .with_annotations(read_only()),
         Tool::new(
             "plan_graphic_copy",
-            "Prepare an independent copy of a title shot on the main timeline. Read template_fields in get_composite_shot. For each change give a field name (ASCII case ignored) or clip id and either text or color. When all layers are editable by default, use clip ids. Change each layer once. The shot may contain titles, solids and adjustment layers. Optional duration changes only the still part between entrance and exit. Check source_hold for the original frame range and minimum_duration. Uses the top video track if free or adds one. Review the prepared_edit_plan before commit_edit_plan.",
+            "Prepare an independent copy of a shot with titles or shapes on the main timeline. Read template_fields in get_composite_shot. For each change give a field name (ASCII case ignored) or clip id and either text or color, or a clip id and outline for a shape's outline color. When all layers are editable by default, use clip ids. Change each once. The shot may contain titles, solids, shapes and adjustment layers. Optional duration changes only the still part between entrance and exit. Check source_hold for the original frame range and minimum_duration. Uses the top video track if free or adds one. Review the prepared_edit_plan before commit_edit_plan.",
             schema_object::<super::graphic_copies::Request>(),
         )
         .with_annotations(read_only()),

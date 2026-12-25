@@ -93,6 +93,7 @@ operation_names! {
     MakeComposite => "make_composite", BreakComposite => "break_composite",
     InComposite => "in_composite", SetClipTrackMatte => "set_clip_track_matte",
     SetProjectFormat => "set_project_format",
+    AddShapeClip => "add_shape_clip", SetShapeKind => "set_shape_kind",
 }
 
 #[derive(Clone, Copy)]
@@ -611,6 +612,14 @@ impl TaskPolicy {
                 self.track(document, *track, tracks)?;
                 self.fields(&["track.clips"])?;
             }
+            Operation::AddShapeClip { track, effects, .. } => {
+                self.allow(Domain::Motion)?;
+                self.track(document, *track, tracks)?;
+                self.fields(&["track.clips"])?;
+                for effect in effects {
+                    self.effect_value(effect)?;
+                }
+            }
             Operation::AddAdjustmentClip { track, effects, .. } => {
                 if effects.is_empty() {
                     return Err("adjustment has no classified effects".into());
@@ -842,7 +851,8 @@ impl TaskPolicy {
             }
             Operation::SetTitleParam { clip, .. }
             | Operation::SetTitleRevealCurve { clip, .. }
-            | Operation::SetSolidColor { clip, .. } => {
+            | Operation::SetSolidColor { clip, .. }
+            | Operation::SetShapeKind { clip, .. } => {
                 self.allow(Domain::Motion)?;
                 self.clip(document, *clip, tracks)?;
                 self.fields(&["clip.content"])?;
@@ -1488,7 +1498,13 @@ fn effect_domain(name: &str) -> Result<Domain, String> {
         return Ok(Domain::Colour);
     }
     match name {
-        "opacity" | "transform" | "crop" | "reframe" | "mask" | "chroma_key" => Ok(Domain::Motion),
+        "opacity"
+        | "transform"
+        | "crop"
+        | "reframe"
+        | "mask"
+        | "chroma_key"
+        | kinewright_core::SHAPE_EFFECT => Ok(Domain::Motion),
         _ => Err(format!("unclassified effect: {name}")),
     }
 }

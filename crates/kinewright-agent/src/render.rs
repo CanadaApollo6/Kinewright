@@ -10,9 +10,10 @@ use kinewright_core::{
     AssetId, AssetTranscript, AutomationCurve, ClipContent, ClipId, Document, Effect,
     FrameRounding, LinkId, MAIN_TIMELINE, MatteChannel, NOISE_PROFILE_BAND_COUNT,
     NOISE_PROFILE_PARAMETER_NAMES, PROFILE_BAND_NEUTRAL_TENTH_DB, PanLaw, ParamValue, Rational,
-    SceneStatus, SilenceSpan, SilenceStatus, TRACK_AUTOMATION_PARAMETERS, TemplateFields, TimeCode,
-    TimelineSceneChange, TimelineSilenceSpan, Title, TrackKind, TranscriptStatus,
-    is_noise_profile_parameter, map_frames_with_rounding, map_source_range_to_project,
+    SceneStatus, ShapeKind, SilenceSpan, SilenceStatus, TRACK_AUTOMATION_PARAMETERS,
+    TemplateFields, TimeCode, TimelineSceneChange, TimelineSilenceSpan, Title, TrackKind,
+    TranscriptStatus, is_noise_profile_parameter, map_frames_with_rounding,
+    map_source_range_to_project,
 };
 
 use crate::shrink_silence_span_for_cutting_with_transcript;
@@ -327,7 +328,8 @@ fn render_template_fields(output: &mut String, document: &Document, fields: &Tem
     for field in fields {
         let kind = match document.clip(field.clip).map(|clip| &clip.content) {
             Some(ClipContent::Title(_)) => "text",
-            Some(ClipContent::Solid(_)) => "color",
+            Some(ClipContent::Shape(_)) if field.outline => "outline color",
+            Some(ClipContent::Solid(_) | ClipContent::Shape(_)) => "color",
             _ => "missing",
         };
         let _ = writeln!(
@@ -789,10 +791,21 @@ fn render_generated_kind(content: &ClipContent) -> Option<String> {
             "solid=#{:02x}{:02x}{:02x}",
             color.r, color.g, color.b
         )),
+        ClipContent::Shape(shape) => Some(render_shape(*shape)),
         ClipContent::Media
         | ClipContent::Title(_)
         | ClipContent::Freeze(_)
         | ClipContent::Composite(_) => None,
+    }
+}
+
+/// A shape's kind. Its look is on the line of its `shape` effect.
+fn render_shape(shape: ShapeKind) -> String {
+    match shape {
+        ShapeKind::Rectangle => "shape=rectangle".to_owned(),
+        ShapeKind::Ellipse => "shape=ellipse".to_owned(),
+        ShapeKind::Line { start, end } => format!("shape=line:{start:?},{end:?}").to_lowercase(),
+        ShapeKind::Polygon { sides } => format!("shape=polygon:{sides}"),
     }
 }
 
@@ -2738,7 +2751,11 @@ assets:
             )
         };
         let name = "Bar\" text name=\"Logo".to_owned();
-        let (main, inside) = configure(vec![TemplateField { clip, name }]);
+        let (main, inside) = configure(vec![TemplateField {
+            clip,
+            name,
+            outline: false,
+        }]);
         assert!(
             main.lines()
                 .any(|line| line.ends_with(" template_fields=1")),

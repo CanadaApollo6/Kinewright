@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
 
-use kinewright_core::{ClipId, CompositeShot, SolidColor, TemplateFields};
+use kinewright_core::{CompositeShot, SolidColor, TemplateFields};
 
-use super::{Field, changes_by_layer};
+use super::{Field, Part, changes_by_layer};
 
-pub(crate) fn named_layer(shot: &CompositeShot, name: &str) -> Result<ClipId, String> {
+pub(crate) fn named_part(shot: &CompositeShot, name: &str) -> Result<Part, String> {
     let TemplateFields::Selected(fields) = &shot.template_fields else {
         return Err(
             "This shot has no named fields. Use the clip IDs from get_composite_shot.".into(),
@@ -13,7 +13,7 @@ pub(crate) fn named_layer(shot: &CompositeShot, name: &str) -> Result<ClipId, St
     fields
         .iter()
         .find(|field| field.name.eq_ignore_ascii_case(name))
-        .map(|field| field.clip)
+        .map(Part::of)
         .ok_or_else(|| {
             "No editable field has that name. Check the names in Template fields.".into()
         })
@@ -46,19 +46,19 @@ pub fn fill_from_table(
                 "Row {row} needs a field name. Leave out blank rows."
             ));
         }
-        let clip = named_layer(shot, name).map_err(|reason| format!("Row {row}. {reason}"))?;
-        if !seen.insert(clip) {
+        let part = named_part(shot, name).map_err(|reason| format!("Row {row}. {reason}"))?;
+        if !seen.insert(part) {
             return Err(format!(
                 "Row {row} repeats an earlier field. Use each name once."
             ));
         }
         let field = draft
             .iter_mut()
-            .find(|f| f.clip() == clip)
+            .find(|field| field.part() == part)
             .ok_or_else(|| format!("Row {row} refers to a field missing from this copy."))?;
         match field {
             Field::Text { value: text, .. } => value.clone_into(text),
-            Field::Color { value: color, .. } => {
+            Field::Color { value: color, .. } | Field::Outline { value: color, .. } => {
                 *color = hex_color(value)
                     .ok_or_else(|| format!("Row {row} needs a colour like #14526B."))?;
             }

@@ -1450,6 +1450,7 @@ fn clip_content_name(content: &ClipContent) -> &'static str {
         ClipContent::Adjustment => "adjustment",
         ClipContent::Solid(_) => "solid",
         ClipContent::Composite(_) => "composite",
+        ClipContent::Shape(_) => "shape",
     }
 }
 

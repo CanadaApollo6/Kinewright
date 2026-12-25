@@ -368,6 +368,8 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::SetClipTrackMatte { .. } => "set_clip_track_matte",
         Operation::PasteClips { .. } => "paste_clips",
         Operation::SetProjectFormat { .. } => "set_project_format",
+        Operation::AddShapeClip { .. } => "add_shape_clip",
+        Operation::SetShapeKind { .. } => "set_shape_kind",
     }
 }
 
@@ -429,7 +431,7 @@ pub(crate) fn describe_task_shot_operation(name: &str, variant: &mut Value) {
         }
         "rename_composite" => "Rename a composite shot.",
         "set_template_fields" => {
-            "Choose and name the title texts and solid colors people can change in copies of a composite shot, in form order. Use the clip ids listed for that shot in the timeline evidence. \"all\" goes back to every title and solid."
+            "Choose and name the title texts, solid colors and shape colors people can change in copies of a composite shot, in form order. Use the clip ids listed for that shot in the timeline evidence. outline chooses a shape's outline color over its fill. \"all\" goes back to every title, solid and shape."
         }
         "remove_composite" => "Remove a composite shot that no clip shows.",
         "add_composite_clip" => {
@@ -604,7 +606,7 @@ fn operation_tool(
         // The first sentence is what search shows, so it says what a composite
         // shot is.
         "AddComposite" => ", creating an empty composite shot: a named nested timeline that clips can show, like a compound clip".to_owned(),
-        "SetTemplateFields" => ", choosing and naming the title texts and solid colors people can change in copies of a composite shot".to_owned(),
+        "SetTemplateFields" => ", choosing and naming the title texts, solid colors and shape colors people can change in copies of a composite shot".to_owned(),
         "RemoveComposite" => ", deleting a composite shot and everything inside it".to_owned(),
         "AddCompositeClip" => ", placing a composite shot on a track as one clip".to_owned(),
         "MakeComposite" => ", grouping clips into a new composite shot and showing the shot in their place".to_owned(),
@@ -612,6 +614,8 @@ fn operation_tool(
         "InComposite" => ", editing inside a composite shot with one ordinary operation".to_owned(),
         "SetClipTrackMatte" => ", giving a clip the shape of another video track: a track matte, such as footage showing through title letters. A null matte is the only clear, and an omitted one is an error".to_owned(),
         "SetProjectFormat" => ", setting the project's picture size and frame rate".to_owned(),
+        "AddShapeClip" => ", drawing a rectangle, rounded rectangle, ellipse, line, arrow or polygon on a video track".to_owned(),
+        "SetShapeKind" => ", changing what a shape clip draws while its size and look stay".to_owned(),
         _ => String::new(),
     };
     let mut description = format!(
@@ -769,7 +773,7 @@ fn operation_tool(
         ),
         "RenameComposite" => description.push_str(" Names are shown to the person; give the shot one they would recognise."),
         "SetTemplateFields" => description.push_str(
-            " fields is \"all\", the default, for every title and solid, or {\"selected\":[{\"clip\":3,\"name\":\"Speaker\"}]} for a complete replacement list in form order. An empty list allows no changes. Clip ids are those get_composite_shot reports. Names are shown to the person and must differ. The layers themselves do not change and stay editable; plan_graphic_copy refuses the ones left out, and copies keep the list.",
+            " fields is \"all\", the default, for every title, solid and shape, or {\"selected\":[{\"clip\":3,\"name\":\"Speaker\"}]} for a complete replacement list in form order. A shape's field is its fill color, or its outline color with outline true, the only one a line has. An empty list allows no changes. Clip ids are those get_composite_shot reports. Names are shown to the person and must differ. The layers themselves do not change and stay editable; plan_graphic_copy refuses the ones left out, and copies keep the list.",
         ),
         "RemoveComposite" => description.push_str(
             " Refused while any clip shows the shot, on the main timeline or in another shot; delete those clips first.",
@@ -792,6 +796,12 @@ fn operation_tool(
         ),
         "SetProjectFormat" => description.push_str(
             " get_timeline_state shows the current size and fps. Send both, repeating the one that stays. Sides are even, from 16 to 8192. Composite shots that had the old size follow; others keep theirs. Positions and scales stay the same share of the frame. Footage is stretched over a frame of another shape unless keep_shapes is true, which crops it. preview.size_change of the prepared plan lists the clips this stretches or crops, the layers that move, and what to check afterwards. The rate changes only while the project has no clips, markers, motion tracks or synced cameras. The person is asked before the format of a project with clips changes.",
+        ),
+        "AddShapeClip" => description.push_str(
+            " duration is in project frames. shape is \"rectangle\", \"ellipse\", {\"line\":{\"start\":\"flat\",\"end\":\"arrow\"}} or {\"polygon\":{\"sides\":6}}. Line ends are flat, round or arrow; polygons have 3 to 12 sides. The look is the clip's one shape effect, which takes keys like any other and is added when effects leaves it out: a white shape 4000 wide and high. Its lengths are basis points of the frame's shorter side, so 10000 is a whole side. fill_* and outline_* are display sRGB bytes. corner_radius_basis_points rounds rectangles and polygons. An outline lies inside the edge. drawn_basis_points is how much of the outline is there, clockwise from the top or the top left. A line runs left to right for its width; outline_width is its thickness and outline_* its color; it has no height or fill. Key drawn_basis_points from 0 to 10000 for a line that draws itself, with the arrow head at its tip. Place, turn and scale with a transform effect: an arrow from A to B is centred between them and turned with rotation_centidegrees. A shape works as a track matte. Effects, blend, transitions and enable apply as on any clip.",
+        ),
+        "SetShapeKind" => description.push_str(
+            " Only shape clips accept it. shape is written as in add_shape_clip. Change size, corner radius, colors, outline and how much of it is drawn with set_effect_param or keys on the clip's shape effect, which cannot be removed or turned off.",
         ),
         _ => {}
     }
@@ -1222,6 +1232,9 @@ mod tests {
                 // MO5, track mattes.
                 "set_clip_track_matte",
                 "set_project_format",
+                // Shapes.
+                "add_shape_clip",
+                "set_shape_kind",
             ]
         );
         for definition in tools {

@@ -49,6 +49,7 @@ fn choose_fields() -> Operation {
     let fields = [(NAME, "Speaker"), (BAR, "Accent")].map(|(clip, name)| TemplateField {
         clip,
         name: name.into(),
+        outline: false,
     });
     Operation::SetTemplateFields {
         composite: SHOT,
@@ -296,6 +297,7 @@ fn results_card() -> Document {
                     .map(|(clip, name)| TemplateField {
                         clip,
                         name: name.into(),
+                        outline: false,
                     })
                     .into(),
             ),
@@ -331,6 +333,7 @@ fn edits(shot: CompositeId, changes: Vec<Field>) -> Vec<Operation> {
                     value: ParamValue::Text(value),
                 },
                 Field::Color { clip, value } => Operation::SetSolidColor { clip, color: value },
+                Field::Outline { .. } => unreachable!("the shot has no shapes"),
             }
             .inside(shot)
         })
@@ -454,6 +457,7 @@ fn copies_of_a_lower_third_play_their_own_words_colour_and_animation() {
                 value: "ALEX STONE".into(),
             },
             Field::Color { clip, .. } => Field::Color { clip, value: BLUE },
+            Field::Outline { .. } => unreachable!("the shot has no shapes"),
         })
         .collect();
     let copy_edited = request(&core, Command::DoBatch(edits(first.composite, restyled)));

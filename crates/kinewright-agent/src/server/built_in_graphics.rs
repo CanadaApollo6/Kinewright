@@ -79,7 +79,8 @@ impl KinewrightMcp {
         let mut given = Vec::new();
         for (index, input) in request.fields.into_iter().enumerate() {
             let (FieldInput::Text { name, .. } | FieldInput::Color { name, .. }) = &input;
-            let Ok(clip) = graphic_copy::named_layer(&template, name) else {
+            let Ok(graphic_copy::Part { clip, .. }) = graphic_copy::named_part(&template, name)
+            else {
                 return Ok(error_text(format!(
                     "fields[{index}]. {} has no field of that name. Its fields are listed by list_graphics.",
                     graphic.id()

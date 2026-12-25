@@ -91,7 +91,7 @@ fn each_graphic_is_one_undo_and_can_be_copied_again() {
         let saved = serde_json::to_string(&*after).unwrap();
         assert_eq!(serde_json::from_str::<Document>(&saved).unwrap(), *after);
 
-        let first = named_layer(
+        let first = named_part(
             after.composite(plan.composite).unwrap(),
             &first_text(graphic),
         );
@@ -101,7 +101,7 @@ fn each_graphic_is_one_undo_and_can_be_copied_again() {
             "Placed again",
             TimeCode(400),
             None,
-            &[title_text(first.unwrap(), "Ana Li")],
+            &[title_text(first.unwrap().clip, "Ana Li")],
             None,
         )
         .unwrap();
@@ -137,8 +137,8 @@ fn a_blank_field_is_left_out_but_a_blank_graphic_is_refused() {
     let plan = place(&document, graphic, &[title_text(ClipId(2), "")], None).unwrap();
     let after = applied(&document, &plan);
     let shot = after.composite(plan.composite).unwrap();
-    assert!(named_layer(shot, "Name").is_ok());
-    assert!(named_layer(shot, "Role").is_err());
+    assert!(named_part(shot, "Name").is_ok());
+    assert!(named_part(shot, "Role").is_err());
 
     let blank = [title_text(ClipId(1), " "), title_text(ClipId(2), "")];
     assert_eq!(

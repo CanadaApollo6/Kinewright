@@ -17751,15 +17751,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (520_548, 5_660),
+            (536_869, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 346_904,
+            registry_metrics.input_schema_bytes, 358_419,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 144_445,
+            registry_metrics.description_bytes, 148_907,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -24005,12 +24005,13 @@ mod tests {
     /// `set_template_fields`, and adds `list_graphics` and `plan_graphic`.
     /// `plan_angle_cuts` adds one inspector planner. MO5
     /// generates `set_clip_track_matte`. M13 generates `set_project_format`.
+    /// Shapes generate `add_shape_clip` and `set_shape_kind`.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 178);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 180);
         assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 101);
-        assert_eq!(operation_tools().unwrap().len(), 75);
+        assert_eq!(operation_tools().unwrap().len(), 77);
         let generated = operation_tools().unwrap();
         for name in [
             "upsert_effect_keyframe",
@@ -24033,6 +24034,8 @@ mod tests {
             "set_title_reveal_curve",
             "set_template_fields",
             "set_clip_track_matte",
+            "add_shape_clip",
+            "set_shape_kind",
         ] {
             assert!(
                 generated.iter().any(|tool| tool.tool.name == name),

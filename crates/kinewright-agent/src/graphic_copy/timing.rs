@@ -4,14 +4,14 @@
 //! shot, and everything after it keeps its distance from the end. The work grows
 //! with the number of layers and keys, never with the number of frames.
 
-use std::{collections::BTreeMap, ops::Range};
+use std::ops::Range;
 
 use kinewright_core::{
     AutomationCurve, Clip, ClipContent, ClipId, CompositeShot, Effect, KeyframeInterpolation,
     Marker, MotionTiming, ProtectedFrames, TimeCode, TrackKind,
 };
 
-use super::{Field, changes_by_layer, check_layer, layers};
+use super::{Changes, Field, Part, changes_by_layer, check_layer, layers};
 
 /// The frames of a shot that a copy can repeat or leave out.
 ///
@@ -34,7 +34,7 @@ pub struct Hold {
 ///
 /// Returns why a copy can only have the original length.
 pub fn hold(shot: &CompositeShot) -> Result<Hold, String> {
-    hold_for_changes(shot, &BTreeMap::new())
+    hold_for_changes(shot, &Changes::new())
 }
 
 /// A field error says nothing about whether the shot can change length.
@@ -56,10 +56,7 @@ pub fn hold_with_fields(shot: &CompositeShot, changes: &[Field]) -> Result<Hold,
     hold_for_changes(shot, &changes).map_err(HoldError::FixedLength)
 }
 
-fn hold_for_changes(
-    shot: &CompositeShot,
-    changes: &BTreeMap<ClipId, &Field>,
-) -> Result<Hold, String> {
+fn hold_for_changes(shot: &CompositeShot, changes: &Changes<'_>) -> Result<Hold, String> {
     let still = still_part(shot, changes)?;
     let (spare, _) = spare_frames(shot, &still)?;
     Ok(Hold {
@@ -74,7 +71,7 @@ fn hold_for_changes(
 pub(super) fn retimed(
     shot: &CompositeShot,
     duration: TimeCode,
-    changes: &BTreeMap<ClipId, &Field>,
+    changes: &Changes<'_>,
 ) -> Result<(CompositeShot, TimeCode), String> {
     let still = still_part(shot, changes)?;
     let (spare, limit) = spare_frames(shot, &still)?;
@@ -241,7 +238,7 @@ fn spare_frames<'a>(
 /// its words.
 pub(super) fn still_part(
     shot: &CompositeShot,
-    changes: &BTreeMap<ClipId, &Field>,
+    changes: &Changes<'_>,
 ) -> Result<Range<i64>, String> {
     let duration = shot.duration.0;
     if duration <= 0 {
@@ -261,7 +258,11 @@ pub(super) fn still_part(
             ));
         }
         busy.append(&mut moves);
-        layer.add_incomplete_title(duration, changes.get(&clip.id).copied(), &mut busy);
+        layer.add_incomplete_title(
+            duration,
+            changes.get(&Part::own(clip.id)).copied(),
+            &mut busy,
+        );
     }
     longest_gap(&mut busy, duration).ok_or_else(|| {
         format!(
