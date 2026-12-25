@@ -3,8 +3,8 @@ use crate::{ClipContent, Document, title_layout};
 
 const LONG: &str = "Featherstonehaugh-Adeyemi";
 /// 16:9, 9:16, 1:1, 4:5, 5:4, 4:3, 3:4 and 2.39:1, with the narrowest frame that
-/// counts as landscape or portrait, at large and small sizes.
-const SIZES: [(u32, u32); 13] = [
+/// counts as landscape or portrait, at large, small and odd sizes.
+const SIZES: [(u32, u32); 17] = [
     (1_920, 1_080),
     (1_080, 1_920),
     (1_080, 1_080),
@@ -18,6 +18,10 @@ const SIZES: [(u32, u32); 13] = [
     (2_580, 1_080),
     (1_200, 1_000),
     (1_000, 1_200),
+    (1_367, 769),
+    (216, 216),
+    (384, 216),
+    (216, 384),
 ];
 
 fn build(graphic: BuiltInGraphic, size: (u32, u32), fields: &[GraphicField]) -> BuiltGraphic {
@@ -110,10 +114,21 @@ fn text_rests_inside_its_panel_in_every_shape() {
         BuiltInGraphic::BigStatistic,
     ] {
         for size in SIZES {
-            for text in ["A", LONG, "A much longer line than anyone would plan for"] {
+            for text in [
+                "A",
+                LONG,
+                "A much longer line than anyone would plan for",
+                "1\n2\n3\n4",
+                "1\n2\n3\n4\n5\n6",
+            ] {
                 let shot = build(graphic, size, &all_set_to(graphic, text)).shot;
                 let solids = resting(&shot, true);
-                let (_, panel) = solids.iter().find(|(name, _)| name == "Panel").unwrap();
+                let &(_, mut panel) = solids.iter().find(|(name, _)| name == "Panel").unwrap();
+                if graphic == BuiltInGraphic::BigStatistic {
+                    // The bar along the top of the panel stays clear as well.
+                    let (_, bar) = solids.iter().find(|(name, _)| name == "Accent").unwrap();
+                    panel[1] = bar[3];
+                }
                 for (name, text_box) in resting_text(&shot) {
                     assert!(
                         text_box[0] > panel[0]
@@ -279,7 +294,7 @@ fn a_frame_too_small_for_text_and_foreign_fields_are_refused() {
     let graphic = BuiltInGraphic::Callout;
     assert!(
         graphic
-            .build((100, 100), Rational::default(), &graphic.fields())
+            .build((215, 1_080), Rational::default(), &graphic.fields())
             .is_err()
     );
     let foreign = BuiltInGraphic::EndCard.fields();
@@ -288,6 +303,25 @@ fn a_frame_too_small_for_text_and_foreign_fields_are_refused() {
             .build((1_920, 1_080), Rational::default(), &foreign)
             .is_err()
     );
+}
+
+/// The viewer shows a large frame at 1280 pixels, where the same words can be too
+/// many although the export has room for them.
+#[test]
+fn words_that_the_viewer_or_the_document_cannot_take_are_refused() {
+    let refused = |graphic: BuiltInGraphic, size, field: usize, text: String| {
+        let mut fields = graphic.fields();
+        fields[field].value = GraphicValue::Text(text);
+        let Err(reason) = graphic.build(size, Rational::default(), &fields) else {
+            panic!("{graphic:?} at {size:?} took too much text");
+        };
+        assert!(reason.contains(&fields[field].name), "{reason}");
+    };
+    let wide = "W".repeat(180);
+    refused(BuiltInGraphic::LowerThird, (1_920, 1_080), 0, wide);
+    // The other detail takes the same size, which is under the smallest scale.
+    let lines = format!("a{}", "\na".repeat(215));
+    refused(BuiltInGraphic::PlayerComparison, (2_160, 3_840), 4, lines);
 }
 
 #[test]

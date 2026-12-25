@@ -494,8 +494,8 @@ fn big_statistic(stage: &mut Stage<'_>) {
     let source = stage.fit(SOURCE, quiet(30.0, 24.0, 2), words_room, safe.h * 0.1);
     let words = Column::new([(caption, 0.0), (source, 24.0 * u)]);
     let (number_width, number_box) = number.as_ref().map_or((0.0, 0.0), |n| (n.w, n.h));
-    // The top of a line of figures is air. The padding gives that.
-    let air = number_box * 0.17;
+    // The top of the first line of figures is air. The padding gives that.
+    let air = number.as_ref().map_or(0.0, |n| n.line() * 0.17);
     let gap = if number_box > 0.0 { gutter } else { 0.0 };
     let (wide, content) = if beside {
         (

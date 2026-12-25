@@ -32,8 +32,13 @@ const DEPART: KeyframeInterpolation = KeyframeInterpolation::Bezier {
 /// How far below its design size text may shrink before a line is broken.
 const EASY_SHRINK: f64 = 0.88;
 const TOO_SLOW: &str = "This project's frame rate is too low for the moves in this graphic.";
-/// The smallest frame a graphic is made for, along its shorter edge.
-const SMALLEST_EDGE: u32 = 120;
+/// The smallest frame a graphic is made for, along its shorter edge. Below it,
+/// the smallest text a title draws is too large for the designs.
+const SMALLEST_EDGE: u32 = 216;
+/// The longer edge of the picture that the viewer draws for a larger frame.
+const PREVIEW_EDGE: u32 = 1_280;
+/// The smallest `scale_fine_hundredths` a layer takes.
+const SMALLEST_SCALE: i64 = 100;
 
 /// The shape a design lays itself out for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,6 +105,13 @@ pub(super) struct Fitted {
 impl Fitted {
     pub fn pixels(&self) -> f64 {
         self.pixels
+    }
+
+    /// One line's share of the height.
+    pub fn line(&self) -> f64 {
+        #[allow(clippy::cast_precision_loss)]
+        let lines = self.lines as f64;
+        self.h / lines
     }
 
     pub fn at_size(self, pixels: f64) -> Self {
@@ -331,16 +343,29 @@ impl<'a> Stage<'a> {
             fade_out_frames: TimeCode(self.frames(220)),
             ..Title::default()
         };
-        let Some(layout) = title_layout(&title, self.size) else {
+        // The viewer draws a smaller frame, where the smallest text takes more room.
+        let layout = title_layout(&title, preview_size(self.size))
+            .and_then(|_| title_layout(&title, self.size))
+            .map(|layout| {
+                let scale = (fitted.pixels / f64::from(layout.font_pixels)).min(4.0);
+                (layout.text_bounds, rounded(scale * 10_000.0))
+            })
+            .filter(|(_, scale_fine)| *scale_fine >= SMALLEST_SCALE);
+        let Some((bounds, scale_fine)) = layout else {
             self.failure = Some(format!(
                 "“{}” has too much text to draw in this frame.",
                 self.fields[fitted.field].name
             ));
             return;
         };
-        let bounds = layout.text_bounds;
-        let scale = (fitted.pixels / f64::from(layout.font_pixels)).min(4.0);
-        let scale_fine = rounded(scale * 10_000.0);
+        // Text this close to its drawn size stays as it was drawn.
+        let scaled = (scale_fine - 10_000).abs() > 50;
+        #[allow(clippy::cast_precision_loss)]
+        let scale = if scaled {
+            scale_fine as f64 / 10_000.0
+        } else {
+            1.0
+        };
         let anchor = match alignment {
             TitleAlignment::Left => f64::from(bounds.left),
             TitleAlignment::Center => self.w * 0.5,
@@ -359,7 +384,7 @@ impl<'a> Stage<'a> {
             rest[1] + rounded(slide.1 / self.h * 10_000.0),
         ];
         let mut place = Moves::default();
-        if (scale_fine - 10_000).abs() > 50 {
+        if scaled {
             place.hold("scale_fine_hundredths", scale_fine);
         }
         let arrive = self.frames(520).min(length - 1);
@@ -664,6 +689,12 @@ fn scales(width: f64, height: f64, tall: bool) -> [i64; 3] {
     } else {
         [fine, moving, still]
     }
+}
+
+fn preview_size((width, height): (u32, u32)) -> (u32, u32) {
+    let long = width.max(height).max(PREVIEW_EDGE);
+    let small = |edge: u32| (edge * PREVIEW_EDGE / long).max(1);
+    (small(width), small(height))
 }
 
 #[allow(clippy::cast_possible_truncation)]

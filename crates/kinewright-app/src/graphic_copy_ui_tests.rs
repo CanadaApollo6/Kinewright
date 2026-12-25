@@ -687,7 +687,7 @@ fn the_length_note_names_the_last_frame_that_changes() {
         })
     };
     assert!(note(14, 58, 27).contains("frames 14–57"));
-    assert!(note(0, 1, 1).contains("frame 0."));
+    assert!(note(0, 1, 1).contains("frame 0 ·"));
 }
 
 #[test]
