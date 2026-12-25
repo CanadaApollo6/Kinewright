@@ -5165,7 +5165,7 @@ fn track_automation_label(parameter: &str) -> &str {
 ///
 /// AU4 §2.5 only: the effect count next door is long-standing wording and is
 /// pinned as it stands.
-fn plural_s(count: usize) -> &'static str {
+pub(crate) fn plural_s(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 
@@ -5447,6 +5447,9 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
                 )
             },
         ),
+        Operation::SetTitleAnimation { clip, animation } => {
+            crate::title_moves_ui::status(*clip, animation)
+        }
         Operation::SetClipAudio { clip, .. } => format!("Set audio on clip {clip}"),
         Operation::SetClipGainEnvelope { clip, curve } => curve.as_ref().map_or_else(
             || format!("Cleared the gain envelope on clip {clip}"),
