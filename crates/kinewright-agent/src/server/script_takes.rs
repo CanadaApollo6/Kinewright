@@ -3,13 +3,15 @@
 use std::{
     fmt::Write as _,
     hash::{DefaultHasher, Hash as _, Hasher as _},
+    ops::Range,
 };
 
 use kinewright_core::{
     AssetId, AssetTranscript, MediaAsset, TimeCode, TimelineRevision, TranscriptStatus,
     script_takes::{
-        LineTakes, MAX_RECORDINGS, NEAR_MISS_BUDGET, NearMiss, PassageAnswer, Recording, Script,
-        ScriptCue, ScriptFormat, SearchLimits, Take, TakeSearch, TakeSearchError, parse_script,
+        LeftOut, LineTakes, MAX_RECORDINGS, NEAR_MISS_BUDGET, NearMiss, PassageAnswer, Recording,
+        Script, ScriptCue, ScriptFormat, SearchLimits, Take, TakeSearch, TakeSearchError,
+        parse_script,
     },
 };
 use schemars::JsonSchema;
@@ -132,8 +134,8 @@ impl<'a> Source<'a> {
     }
 }
 
-/// Where a page starts: a line of the search and a take of that line.
-#[derive(Clone, Copy, Default)]
+/// Where a page starts: a script line and a take of that line, from zero.
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Place {
     line: usize,
     take: usize,
@@ -148,14 +150,18 @@ fn reply(
     if sources.len() > MAX_RECORDINGS {
         return Err(TakeSearchError::TooManyRecordings.to_string());
     }
-    let mut script = parse_script(&request.script, request.format, &request.passages)
+    let script = parse_script(&request.script, request.format, &request.passages)
         .map_err(|error| error.to_string())?;
     let written = script.lines.len();
-    let first = select_lines(&mut script, request.lines)?;
+    let wanted = select_lines(written, request.lines)?;
     let snapshot = snapshot(request, sources);
+    let first = Place {
+        line: wanted.start,
+        take: 0,
+    };
     let place = match &request.cursor {
-        Some(cursor) => read_cursor(cursor, &snapshot, script.lines.len())?,
-        None => Place::default(),
+        Some(cursor) => read_cursor(cursor, &snapshot, &wanted)?,
+        None => first,
     };
     let searched: Vec<_> = sources
         .iter()
@@ -168,11 +174,12 @@ fn reply(
             duration: asset.duration,
         })
         .collect();
-    let search = TakeSearch::new(&script, recordings, SearchLimits::default())
+    let limits = SearchLimits::default();
+    let search = TakeSearch::of_lines(&script, wanted.clone(), recordings, limits)
         .map_err(|error| error.to_string())?;
     let report = Report {
         script: &script,
-        first,
+        wanted: wanted.clone(),
         searched,
         search,
         every_source: sources.iter().all(|source| source.transcript.is_some()),
@@ -180,11 +187,10 @@ fn reply(
     let (lines, next) = report.page(place);
     let next = next.map(|next| format!("{}.{}.{snapshot}", next.line, next.take));
     let (summary, counts) = report.summary();
-    let limits = SearchLimits::default();
     let mut body = json!({
         "timeline_revision": revision,
         "script_lines": written,
-        "searched_lines": {"first": first + 1, "last": first + script.lines.len()},
+        "searched_lines": {"first": wanted.start + 1, "last": wanted.end},
         "comparisons": report.search.comparisons(),
         "limits": {"comparisons": limits.comparisons, "takes": limits.takes},
         "recordings": sources.iter().map(Source::report).collect::<Vec<_>>(),
@@ -192,8 +198,8 @@ fn reply(
         "lines": lines,
         "next_cursor": next,
     });
-    let closing = report.cues(script.lines.len());
-    if (place.line, place.take) == (0, 0) && !closing.is_empty() {
+    let closing = report.cues(written);
+    if place == first && wanted.end == written && !closing.is_empty() {
         body["cues_after_last_line"] = json!(closing);
     }
     let missing: Vec<_> = sources
@@ -215,26 +221,17 @@ fn reply(
     Ok((text, body))
 }
 
-/// Keep only the requested lines and return how many come before them.
-fn select_lines(script: &mut Script, range: Option<LineRange>) -> Result<usize, String> {
-    let Some(LineRange { first, last }) = range else {
-        return Ok(0);
-    };
-    if first == 0 || last < first || last > script.lines.len() {
-        return Err(format!(
-            "lines must be within 1 and {}, first before last",
-            script.lines.len()
-        ));
+/// The lines to search, counted from zero.
+fn select_lines(written: usize, range: Option<LineRange>) -> Result<Range<usize>, String> {
+    match range {
+        None => Ok(0..written),
+        Some(LineRange { first, last }) if first > 0 && first <= last && last <= written => {
+            Ok(first - 1..last)
+        }
+        Some(_) => Err(format!(
+            "lines must be within 1 and {written}, first before last"
+        )),
     }
-    script.lines.truncate(last);
-    script.lines.drain(..first - 1);
-    script
-        .cues
-        .retain(|cue| (first - 1..last).contains(&cue.line));
-    for cue in &mut script.cues {
-        cue.line -= first - 1;
-    }
-    Ok(first - 1)
 }
 
 /// What a cursor belongs to. Any change to the request or transcripts ends it.
@@ -255,13 +252,13 @@ fn snapshot(request: &Request, sources: &[Source<'_>]) -> String {
     format!("{:016x}", hash.finish())
 }
 
-fn read_cursor(cursor: &str, snapshot: &str, lines: usize) -> Result<Place, String> {
+fn read_cursor(cursor: &str, snapshot: &str, wanted: &Range<usize>) -> Result<Place, String> {
     let mut parts = cursor.splitn(3, '.');
     let mut number = || parts.next()?.parse::<usize>().ok();
     let place = number().zip(number());
     let same = parts.next() == Some(snapshot);
     place
-        .filter(|(line, _)| same && *line < lines)
+        .filter(|(line, _)| same && wanted.contains(line))
         .map(|(line, take)| Place { line, take })
         .ok_or_else(|| {
             "The script, lines, assets or transcripts changed. Start again without a cursor."
@@ -273,8 +270,8 @@ fn read_cursor(cursor: &str, snapshot: &str, lines: usize) -> Result<Place, Stri
 #[serde(rename_all = "snake_case")]
 enum LineState {
     TakesFound,
-    /// Only takes that begin or end inside a longer number phrase.
-    NumberUncertain,
+    /// Takes, and each has a reason not to use it before it is read.
+    OnlyUncertainTakes,
     NoCompleteTake,
     SearchIncomplete,
     NeedsAnswer,
@@ -282,8 +279,8 @@ enum LineState {
 
 struct Report<'a> {
     script: &'a Script,
-    /// Script lines before the searched ones.
-    first: usize,
+    /// The searched lines. The others are only there for their neighbours.
+    wanted: Range<usize>,
     searched: Vec<(&'a MediaAsset, &'a AssetTranscript)>,
     search: TakeSearch<'a>,
     every_source: bool,
@@ -294,23 +291,23 @@ impl Report<'_> {
         let LineTakes { takes, complete } = &self.search.lines()[line];
         if !self.script.lines[line].unclear.is_empty() {
             LineState::NeedsAnswer
-        } else if takes.iter().any(|take| !take.uncertain_number) {
+        } else if takes.iter().any(Take::is_clean) {
             LineState::TakesFound
         } else if !complete || !self.every_source {
             LineState::SearchIncomplete
         } else if takes.is_empty() {
             LineState::NoCompleteTake
         } else {
-            LineState::NumberUncertain
+            LineState::OnlyUncertainTakes
         }
     }
 
     /// Totals over every searched line, so each page says what is missing.
     fn summary(&self) -> (Value, String) {
         let numbers = |wanted: LineState| -> Vec<usize> {
-            (0..self.script.lines.len())
+            (self.wanted.clone())
                 .filter(|&line| self.state(line) == wanted)
-                .map(|line| self.first + line + 1)
+                .map(|line| line + 1)
                 .collect()
         };
         let found = numbers(LineState::TakesFound).len();
@@ -321,9 +318,9 @@ impl Report<'_> {
                 LineState::NoCompleteTake,
             ),
             (
-                "number_uncertain",
-                "Number uncertain",
-                LineState::NumberUncertain,
+                "only_uncertain_takes",
+                "Only uncertain takes",
+                LineState::OnlyUncertainTakes,
             ),
             (
                 "search_incomplete",
@@ -338,8 +335,8 @@ impl Report<'_> {
         ];
         let mut summary = json!({"takes_found": found});
         let mut text = format!(
-            "{found} of {} script lines have a complete take.",
-            self.script.lines.len()
+            "{found} of {} script lines have a clean take.",
+            self.wanted.len()
         );
         for (key, label, state) in groups {
             let lines = numbers(state);
@@ -356,7 +353,7 @@ impl Report<'_> {
         let mut lines = Vec::new();
         let mut room = PAGE_BYTES;
         let mut near_miss_budget = NEAR_MISS_BUDGET;
-        for line in place.line..self.script.lines.len() {
+        for line in place.line..self.wanted.end {
             let from = if line == place.line { place.take } else { 0 };
             if lines.len() == PAGE_LINES {
                 return (lines, Some(Place { line, take: 0 }));
@@ -376,10 +373,10 @@ impl Report<'_> {
                     return (lines, Some(Place { line, take: index }));
                 }
                 room = room.saturating_sub(size);
-                let group = if take.uncertain_number {
-                    "uncertain_takes"
-                } else {
+                let group = if take.is_clean() {
                     "takes"
+                } else {
+                    "uncertain_takes"
                 };
                 match entry[group].as_array_mut() {
                     Some(group) => group.push(value),
@@ -396,11 +393,12 @@ impl Report<'_> {
         let state = self.state(line);
         let found = &self.search.lines()[line];
         let mut entry = json!({
-            "line": self.first + line + 1,
+            "line": line + 1,
             "paragraph": written.beat + 1,
             "text": clip(&written.text, TEXT_CHARACTERS),
             "state": state,
             "takes_total": found.takes.len(),
+            "clean_total": found.takes.iter().filter(|take| take.is_clean()).count(),
         });
         let cues = self.cues(line);
         if !cues.is_empty() {
@@ -412,16 +410,11 @@ impl Report<'_> {
         if state == LineState::TakesFound && !(found.complete && self.every_source) {
             entry["more_takes_possible"] = json!(true);
         }
-        let same = self.script.lines[..line]
-            .iter()
-            .position(|earlier| earlier.text == written.text);
-        if let Some(same) = same {
-            entry["same_text_as_line"] = json!(self.first + same + 1);
+        let mut earlier = self.wanted.start..line;
+        if let Some(same) = earlier.find(|&at| self.script.lines[at].text == written.text) {
+            entry["same_text_as_line"] = json!(same + 1);
         }
-        if matches!(
-            state,
-            LineState::NoCompleteTake | LineState::NumberUncertain
-        ) {
+        if state == LineState::NoCompleteTake {
             match self.search.near_misses(line, near_miss_budget) {
                 Some(attempts) => {
                     let attempts: Vec<_> = attempts.iter().map(|a| self.near_miss(a)).collect();
@@ -455,7 +448,7 @@ impl Report<'_> {
             .filter(|other| {
                 other.recording == take.recording
                     && other.words.start > take.words.start
-                    && !other.uncertain_number
+                    && other.is_clean()
             })
             .count();
         let pause = facts
@@ -463,21 +456,43 @@ impl Report<'_> {
             .map_or(TimeCode::ZERO, |(pause, _)| pause);
         let long = i128::from(pause.0) * i128::from(asset.fps.denominator())
             > i128::from(LONG_PAUSE_SECONDS) * i128::from(asset.fps.numerator());
-        let checks: Vec<_> = [
-            (long, "long_pause"),
-            (facts.uncertain_timing, "word_times"),
-            (facts.runs_on, "speech_runs_on"),
+        let checks: Vec<_> = [(long, "long_pause"), (facts.uncertain_timing, "word_times")]
+            .into_iter()
+            .filter_map(|(check, name)| check.then_some(name))
+            .collect();
+        let reasons: Vec<_> = [
+            (
+                take.cut_before || take.cut_after,
+                "cut_from_longer_sentence",
+            ),
+            (take.uncertain_number, "number_uncertain"),
         ]
         .into_iter()
-        .filter_map(|(check, name)| check.then_some(name))
+        .filter_map(|(reason, name)| reason.then_some(name))
         .collect();
-        let neighbour = |index: Option<usize>, gap: &dyn Fn(TimeCode, TimeCode) -> i64| {
-            let word = transcript.words.get(index?)?;
-            Some(json!({
-                "word": clip(&word.text, NOTE_CHARACTERS),
-                "gap": gap(word.source_start, word.source_end),
-            }))
-        };
+        // The word next to the take, or the rest of the sentence it is cut from.
+        let words = &transcript.words;
+        let before = take.words.start.checked_sub(1).map(|at| {
+            let gap = facts.words.start.0.saturating_sub(words[at].source_end.0);
+            match &facts.left_out_before {
+                Some(LeftOut { words, more }) => {
+                    let text = self.search.heard(take.recording, words.clone());
+                    json!({"left_out": clip_start(&text, *more), "gap": gap})
+                }
+                None => json!({"word": clip(&words[at].text, NOTE_CHARACTERS), "gap": gap}),
+            }
+        });
+        let after = words.get(take.words.end).map(|word| {
+            let gap = word.source_start.0.saturating_sub(facts.words.end.0);
+            match &facts.left_out_after {
+                Some(LeftOut { words, more }) => {
+                    let mut text = self.search.heard(take.recording, words.clone());
+                    text.push_str(if *more { " \u{2026}" } else { "" });
+                    json!({"left_out": clip(&text, NOTE_CHARACTERS), "gap": gap})
+                }
+                None => json!({"word": clip(&word.text, NOTE_CHARACTERS), "gap": gap}),
+            }
+        });
         let mut value = json!({
             "take": index + 1,
             "asset_id": asset.id,
@@ -488,13 +503,12 @@ impl Report<'_> {
             "longest_pause": pause,
             "added_fillers": facts.added_fillers,
             "later_takes": later,
-            "before": neighbour(take.words.start.checked_sub(1), &|_, end| {
-                facts.words.start.0.saturating_sub(end.0)
-            }),
-            "after": neighbour(Some(take.words.end), &|start, _| {
-                start.0.saturating_sub(facts.words.end.0)
-            }),
+            "before": before,
+            "after": after,
         });
+        if !reasons.is_empty() {
+            value["reasons"] = json!(reasons);
+        }
         if !checks.is_empty() {
             value["check"] = json!(checks);
         }
@@ -535,6 +549,17 @@ fn clip(text: &str, characters: usize) -> String {
     match text.char_indices().nth(characters) {
         Some((at, _)) => format!("{}\u{2026}", &text[..at]),
         None => text.to_owned(),
+    }
+}
+
+/// The end of a text, for words that stand before a take.
+fn clip_start(text: &str, more: bool) -> String {
+    let long = text.char_indices().rev().nth(NOTE_CHARACTERS - 1);
+    let from = long.map_or(0, |(at, _)| at);
+    match (from, more) {
+        (0, false) => text.to_owned(),
+        (0, true) => format!("\u{2026} {text}"),
+        _ => format!("\u{2026}{}", &text[from..]),
     }
 }
 

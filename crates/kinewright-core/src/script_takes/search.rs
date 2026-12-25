@@ -5,16 +5,37 @@
 //! The search tries every word a take could start on, keeps every way of
 //! reading on from there, and stops only at the end of the recording or at a
 //! stated limit. A line it did not finish is reported as incomplete.
+//!
+//! A take is clean only when nothing of its sentence is left out. An edge of a
+//! take is closed when, past any "um" or "uh", one of these stands there:
+//!
+//! - the start or end of the recording;
+//! - a sure end of a sentence in the transcript, see `Stop::Sentence`;
+//! - the script's neighbouring line, whole, with clear numbers and at least
+//!   [`NEIGHBOUR_WORDS`] words: the next line after the take, or the line before
+//!   it in front of the take.
+//!
+//! Every other edge is open and the take is cut from a longer sentence, whatever
+//! the words are. A pause closes nothing. Neither does a repeated start of the
+//! line: "half of, half of the crowd left" reads like a false start, and "half
+//! of half of the crowd left" is a quarter.
 
-use std::{collections::HashMap, ops::Range};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
 
 use super::{
-    edges::OpenEdges,
     numbers::{Phrase, phrases},
-    words::{Token, joined},
+    words::{Stop, Token, joined},
 };
 
 const NONE: u32 = u32::MAX;
+/// A neighbouring line with fewer words could stand there by chance, as "half"
+/// does before "the crowd left".
+const NEIGHBOUR_WORDS: usize = 3;
+/// The most words of the rest of a sentence that are given on one side.
+const LEFT_OUT_WORDS: usize = 12;
 
 /// Stated bounds for one search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,9 +62,30 @@ pub struct Take {
     pub recording: usize,
     /// Indices of the recognized words, without a gap.
     pub words: Range<usize>,
-    /// A number in the take is unclear, or the take holds only part of a longer
-    /// amount. The words are complete, the value is not certain.
+    /// A number in the take is unclear, or the take holds only part of it. The
+    /// words are complete, the value is not certain.
     pub uncertain_number: bool,
+    /// The sentence began before the take.
+    pub cut_before: bool,
+    /// The sentence goes on after the take.
+    pub cut_after: bool,
+}
+
+impl Take {
+    /// Nothing of the sentence is left out and every number is certain.
+    #[must_use]
+    pub const fn is_clean(&self) -> bool {
+        !(self.uncertain_number || self.cut_before || self.cut_after)
+    }
+}
+
+/// The rest of the sentence on one side of a cut take, up to 12 words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    /// Indices of the recognized words, next to the take.
+    pub words: Range<usize>,
+    /// The sentence goes on past these words.
+    pub more: bool,
 }
 
 /// Every take of one line, in recording and time order.
@@ -62,7 +104,40 @@ pub(super) struct Stream {
     pub(super) pairs: Vec<u32>,
     pub(super) triples: Vec<u32>,
     phrases: Vec<Phrase>,
-    open: OpenEdges,
+    /// What stands before each token and at the end, and what follows there.
+    before: Vec<Outside>,
+    after: Vec<Outside>,
+}
+
+/// What stands on one side of a place, past any "um" or "uh".
+#[derive(Debug, Clone, Copy)]
+struct Outside {
+    /// The recording or a sentence ends there.
+    closed: bool,
+    /// The place past the hesitations.
+    past: usize,
+}
+
+/// The two sides of every place in these tokens. Nothing starts at the end or
+/// ends at the start, so those two places are never asked for.
+fn outsides(tokens: &[Token]) -> (Vec<Outside>, Vec<Outside>) {
+    let place = |past: usize| Outside {
+        closed: past == 0 || past == tokens.len() || tokens[past - 1].stop == Stop::Sentence,
+        past,
+    };
+    let mut before: Vec<_> = (0..=tokens.len()).map(place).collect();
+    let mut after = before.clone();
+    for at in 1..=tokens.len() {
+        if !before[at].closed && tokens[at - 1].is_filler() {
+            before[at] = before[at - 1];
+        }
+    }
+    for at in (0..tokens.len()).rev() {
+        if !after[at].closed && tokens[at].is_filler() {
+            after[at] = after[at + 1];
+        }
+    }
+    (before, after)
 }
 
 impl Stream {
@@ -78,9 +153,11 @@ impl Stream {
                 id
             })
             .collect();
+        let (before, after) = outsides(&tokens);
         Self {
             phrases: phrases(&tokens),
-            open: OpenEdges::new(&tokens),
+            before,
+            after,
             tokens,
             ids: numbers,
             pairs: Vec::new(),
@@ -104,8 +181,8 @@ impl Stream {
         (self.pairs, self.triples) = (find(2), find(3));
     }
 
-    /// Whether these heard tokens hold the same whole numbers as this line, every
-    /// one of them is clear, and no amount runs on past them.
+    /// Whether these heard tokens hold the same whole numbers as this line, and
+    /// every one of them is clear.
     fn same_numbers(&self, heard: &Self, tokens: &Range<usize>) -> bool {
         let first = heard
             .phrases
@@ -121,8 +198,47 @@ impl Stream {
                     && spoken.value == written.value
             })
         }) && spoken.next().is_none()
-            && !heard.open.starts[tokens.start]
-            && !heard.open.ends[tokens.end]
+    }
+
+    /// The tokens of some whole words.
+    pub(super) fn span(&self, words: &Range<usize>) -> Range<usize> {
+        let first = self.tokens.partition_point(|t| t.words.start < words.start);
+        first..self.tokens.partition_point(|t| t.words.end <= words.end)
+    }
+
+    /// The rest of the sentence before the token `at`, which starts a take.
+    pub(super) fn left_out_before(&self, at: usize) -> LeftOut {
+        let end = self.tokens[at].words.start;
+        let mut from = at;
+        while from > 0 && self.tokens[from - 1].stop < Stop::Sentence {
+            from -= 1;
+            if end - self.tokens[from].words.start > LEFT_OUT_WORDS {
+                break;
+            }
+        }
+        let start = self.tokens[from].words.start;
+        let near = start.max(end.saturating_sub(LEFT_OUT_WORDS));
+        LeftOut {
+            words: near..end,
+            more: near > start,
+        }
+    }
+
+    /// The rest of the sentence from the token `at`, which follows a take.
+    pub(super) fn left_out_after(&self, at: usize) -> LeftOut {
+        let start = self.tokens[at - 1].words.end;
+        let mut end = start;
+        for token in &self.tokens[at..] {
+            end = token.words.end;
+            if token.stop == Stop::Sentence || end - start > LEFT_OUT_WORDS {
+                break;
+            }
+        }
+        let near = end.min(start + LEFT_OUT_WORDS);
+        LeftOut {
+            words: start..near,
+            more: near < end,
+        }
     }
 }
 
@@ -169,17 +285,61 @@ impl Index {
         }
     }
 
-    pub(super) fn search(&self, limits: SearchLimits) -> (Vec<LineTakes>, u64) {
+    /// Search `wanted`, and then the line on each side of them, which can close
+    /// an edge.
+    pub(super) fn search(
+        &self,
+        wanted: Range<usize>,
+        limits: SearchLimits,
+    ) -> (Vec<LineTakes>, u64) {
         let mut budget = Budget {
             comparisons: limits.comparisons,
             takes: limits.takes,
         };
-        let lines = self
-            .lines
-            .iter()
-            .map(|line| self.search_line(line, &mut budget))
-            .collect();
-        (lines, limits.comparisons - budget.comparisons)
+        let mut found = vec![LineTakes::default(); self.lines.len()];
+        let beside = [wanted.start.checked_sub(1), Some(wanted.end)];
+        let beside = beside.into_iter().flatten().filter(|&l| l < found.len());
+        for line in wanted.chain(beside.collect::<Vec<_>>()) {
+            found[line] = self.search_line(&self.lines[line], &mut budget);
+        }
+        self.close_edges(&mut found);
+        (found, limits.comparisons - budget.comparisons)
+    }
+
+    /// Takes start as cut on both sides. Clear the sides where nothing of the
+    /// sentence is left out.
+    fn close_edges(&self, found: &mut [LineTakes]) {
+        // The first and last words of the takes that can close an edge.
+        let (mut starts, mut ends) = (HashSet::new(), HashSet::new());
+        for (line, found) in found.iter().enumerate() {
+            let words = self.lines[line].tokens.iter();
+            let words = words.filter(|token| token.starts_word && !token.is_filler());
+            if words.count() < NEIGHBOUR_WORDS {
+                continue;
+            }
+            for take in found.takes.iter().filter(|take| !take.uncertain_number) {
+                starts.insert((line, take.recording, take.words.start));
+                ends.insert((line, take.recording, take.words.end));
+            }
+        }
+        for (line, found) in found.iter_mut().enumerate() {
+            for take in &mut found.takes {
+                let heard = &self.recordings[take.recording];
+                let tokens = heard.span(&take.words);
+                let (before, after) = (heard.before[tokens.start], heard.after[tokens.end]);
+                let last_line = |at: usize| {
+                    let end = heard.tokens[at - 1].words.end;
+                    line > 0 && ends.contains(&(line - 1, take.recording, end))
+                };
+                let next_line = |at: usize| {
+                    let start = heard.tokens[at].words.start;
+                    starts.contains(&(line + 1, take.recording, start))
+                };
+                take.cut_before =
+                    !(before.closed || last_line(tokens.start) || last_line(before.past));
+                take.cut_after = !(after.closed || next_line(tokens.end) || next_line(after.past));
+            }
+        }
     }
 
     fn search_line(&self, line: &Stream, budget: &mut Budget) -> LineTakes {
@@ -215,6 +375,8 @@ impl Index {
                         recording,
                         words: first.words.start..last.words.end,
                         uncertain_number: !line.same_numbers(heard, &(start..end)),
+                        cut_before: true,
+                        cut_after: true,
                     });
                 }
             }

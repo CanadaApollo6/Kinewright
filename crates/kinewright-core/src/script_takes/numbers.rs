@@ -5,15 +5,9 @@
 //! when all of it fits this grammar. Anything else is unclear, and a take that
 //! touches an unclear phrase, or cuts any phrase, is never a clean one.
 //!
-//! A cut can also leave out words that change an amount without being part of
-//! its phrase. An amount is a number, fraction, scale, unit or measure, and "a"
-//! counts as one. So a take is not clean either when the nearest words on both
-//! sides of one of its edges, past hesitations and linking words such as "and",
-//! "of" and "to", belong to amounts: "half | a second", "a dollar | and 50
-//! cents". The same holds when the words left out change what follows them, as
-//! in "over | 50", "two of | the players", "half | the crowd" and "a loaf | and
-//! a half". `edges` has this rule. Otherwise a take that starts and ends with
-//! ordinary words is not affected by the numbers beside it.
+//! Words that change an amount without being part of its phrase, as in "half |
+//! the crowd", are not looked for here. A take that leaves them out is cut from
+//! a longer sentence, and `search` keeps those apart whatever the words are.
 //!
 //! ```text
 //! phrase   = item { ( "," | "and" | ", and" ) item }
@@ -568,10 +562,12 @@ pub(super) fn phrases(tokens: &[Token]) -> Vec<Phrase> {
         let mut end = at;
         while end < tokens.len()
             && counts[end]
-            && (end == at || tokens[end - 1].stop != Stop::Sentence)
+            && (end == at || tokens[end - 1].stop < Stop::MaybeSentence)
         {
             end += 1;
         }
+        // The number starts after "dollar and" in "a dollar and 50 cents". A take
+        // that starts there too is cut from its sentence.
         let loose =
             |token: &&Token| matches!(token.class, Class::And | Class::Unit | Class::Filler);
         let start = at + tokens[at..end].iter().take_while(loose).count();
@@ -607,7 +603,7 @@ fn counts(tokens: &[Token]) -> Vec<bool> {
     // The next token of this sentence that counts, past any hesitation.
     let mut next: Option<&Class> = None;
     for at in (0..tokens.len()).rev() {
-        if tokens[at].stop == Stop::Sentence {
+        if tokens[at].stop >= Stop::MaybeSentence {
             next = None;
         }
         let class = &tokens[at].class;

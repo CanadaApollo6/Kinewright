@@ -286,23 +286,3 @@ fn facts_are_measured_from_the_words_of_the_take() {
             .uncertain_timing
     );
 }
-
-#[test]
-fn a_take_says_when_the_speech_runs_on_into_a_changed_meaning() {
-    let runs_on = |written: &str, heard: &str| {
-        let script = plain(written);
-        let transcripts = [transcript(1, heard)];
-        let search =
-            TakeSearch::new(&script, recordings(&transcripts), SearchLimits::default()).unwrap();
-        search.facts(0, &search.lines()[0].takes[0]).runs_on
-    };
-    assert!(runs_on("He can.", "he can not go"));
-    assert!(runs_on("Good rows win.", "Not good rows win."));
-    assert!(runs_on("We picked 18.", "we picked eighteen baskets"));
-    assert!(!runs_on("He can.", "He can. Not today."));
-    assert!(!runs_on(
-        "We picked 18.",
-        "We picked eighteen. Baskets were full."
-    ));
-    assert!(!runs_on("He can.", "so he can go"));
-}

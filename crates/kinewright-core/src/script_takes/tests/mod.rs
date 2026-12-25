@@ -53,7 +53,8 @@ pub(super) fn recordings(transcripts: &[AssetTranscript]) -> Vec<Recording<'_>> 
         .collect()
 }
 
-/// `(recording, words)` for each take whose number is certain.
+/// `(recording, words)` for each take whose number is certain. It may be cut
+/// from a longer sentence.
 pub(super) fn certain(line: &LineTakes) -> Vec<(usize, Range<usize>)> {
     line.takes
         .iter()
@@ -66,12 +67,14 @@ pub(super) fn plain(text: &str) -> Script {
     parse_script(text, ScriptFormat::PlainText, &[]).unwrap()
 }
 
-/// Whether the whole of `heard` is a take of the one-line script `written`.
+/// Whether the whole of `heard` is a clean take of the one-line script `written`.
 pub(super) fn matches(written: &str, heard: &str) -> bool {
     let script = plain(written);
     assert_eq!(script.lines.len(), 1, "{written}");
     let transcripts = [transcript(1, heard)];
     let search =
         TakeSearch::new(&script, recordings(&transcripts), SearchLimits::default()).unwrap();
-    certain(&search.lines()[0]).contains(&(0, 0..heard.split_whitespace().count()))
+    let whole = 0..heard.split_whitespace().count();
+    let mut takes = search.lines()[0].takes.iter();
+    takes.any(|take| take.words == whole && take.is_clean())
 }

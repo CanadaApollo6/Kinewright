@@ -37,6 +37,10 @@ pub(super) enum Stop {
     Comma,
     /// Anything else, such as a colon, bracket, quotation mark or long dash.
     Break,
+    /// A mark that can end a sentence and may do something else here. Numbers on
+    /// both sides are still two numbers.
+    MaybeSentence,
+    /// A sentence surely ends here.
     Sentence,
 }
 
@@ -272,7 +276,9 @@ impl Reader {
             lexeme.odd = odd || odd_after || mark.is_some_and(|&c| is_quote(c));
             odd = odd_after;
         }
-        let mut tokens = Vec::with_capacity(count);
+        let mut tokens: Vec<Token> = Vec::with_capacity(count);
+        // The text between each token and the next one.
+        let mut gaps = Vec::with_capacity(count);
         let mut at = 0;
         while at < count {
             let (key, class, next) = read_token(&self.lexemes, at);
@@ -286,10 +292,73 @@ impl Reader {
                 stop: last.stop,
                 odd: first.odd || last.odd,
             });
+            let end = self.lexemes.get(next).map_or(text.len(), |l| l.span.start);
+            gaps.push(last.span.end..end);
             at = next;
+        }
+        let mut opens = true;
+        for (at, gap) in gaps.into_iter().enumerate() {
+            let number_next = tokens.get(at + 1).is_some_and(Token::is_number);
+            let ends = ends_sentence(text, gap, opens, number_next);
+            opens = ends || (opens && tokens[at].is_filler());
+            if ends {
+                tokens[at].stop = Stop::Sentence;
+            }
         }
         tokens
     }
+}
+
+/// Whether a sentence surely ends in the text at `gap`. It does not when the
+/// next word starts with a small letter, after an ellipsis, or when a full stop
+/// may belong to the word before it: an abbreviation, an initial, or a number
+/// that opens the sentence, as in a list, or that has no word after it.
+fn ends_sentence(text: &[char], gap: Range<usize>, opens: bool, number_next: bool) -> bool {
+    let (before, next) = (&text[..gap.start], text.get(gap.end));
+    let gap = &text[gap];
+    let Some(mark) = gap.iter().rposition(|c| matches!(c, '.' | '!' | '?')) else {
+        return false;
+    };
+    let ellipsis = gap.contains(&'\u{2026}') || gap.windows(2).any(|pair| pair == ['.', '.']);
+    let parted = next.is_none() || gap[mark..].contains(&' ');
+    if ellipsis || !parted || next.is_some_and(|c| c.is_lowercase()) {
+        return false;
+    }
+    if gap.iter().any(|c| matches!(c, '!' | '?')) {
+        return true;
+    }
+    let start = before.iter().rposition(|c| c.is_whitespace());
+    let word: String = before[start.map_or(0, |at| at + 1)..].iter().collect();
+    let word = word.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let mut characters = word.chars();
+    let initial = characters.next().is_some_and(char::is_alphabetic) && characters.next().is_none();
+    let listed = opens && word.bytes().all(|byte| byte.is_ascii_digit());
+    let decimal = word.ends_with(|c: char| c.is_ascii_digit())
+        && next.is_some_and(|next| !next.is_alphabetic());
+    !(initial || listed || decimal || is_abbreviation(word, number_next))
+}
+
+/// Whether a full stop right after `word` may belong to it.
+pub(super) fn is_abbreviation(word: &str, before_number: bool) -> bool {
+    const ALWAYS: [&str; 69] = [
+        "mr", "mrs", "ms", "dr", "prof", "st", "mt", "ft", "vs", "etc", "jr", "sr", "gen", "gov",
+        "sen", "rep", "col", "maj", "lt", "sgt", "cpl", "pvt", "capt", "cmdr", "rev", "hon", "fig",
+        "approx", "inc", "corp", "co", "ltd", "bros", "ave", "blvd", "rd", "dept", "univ", "est",
+        "al", "min", "sec", "hr", "hrs", "lb", "lbs", "oz", "sq", "yd", "yds", "jan", "feb", "mar",
+        "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec", "mon", "tue", "tues",
+        "thu", "thur", "thurs", "fri",
+    ];
+    const BEFORE_NUMBERS: [&str; 11] = [
+        "no", "nos", "vol", "ch", "pg", "pp", "art", "ver", "wed", "sat", "sun",
+    ];
+    let word = word.to_lowercase();
+    // "U.S" and "Ph.D", and not "example.com".
+    let initials = word.contains('.')
+        && word.chars().any(char::is_alphabetic)
+        && word.split('.').all(|part| part.chars().count() <= 2);
+    initials
+        || ALWAYS.contains(&word.as_str())
+        || (before_number && BEFORE_NUMBERS.contains(&word.as_str()))
 }
 
 /// Classify the text between two pieces, and say whether any of it could
@@ -315,7 +384,7 @@ fn between(text: &[char], from: usize, to: usize) -> (Stop, bool) {
             )
     };
     let stop = if gap.iter().any(ends) {
-        Stop::Sentence
+        Stop::MaybeSentence
     } else if gap.iter().all(|c| *c == ' ') {
         Stop::Space
     } else if gap.iter().all(|c| matches!(c, ' ' | ',')) {

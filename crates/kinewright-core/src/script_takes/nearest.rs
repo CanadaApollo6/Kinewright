@@ -259,7 +259,7 @@ fn pairings(
     .map(|(tokens, words, left, right)| same(left, right).then_some((tokens, words, 0)));
     let single = sound(1).zip(script(1)).map(|(token, word)| {
         let equal = heard.ids[token] == line.ids[word];
-        let ends = |token: usize| heard.tokens[token].stop == Stop::Sentence;
+        let ends = |token: usize| heard.tokens[token].stop >= Stop::MaybeSentence;
         let other_sentence =
             (word > 0 && token > 0 && ends(token - 1)) || (said < line.ids.len() && ends(token));
         let cost = match (equal, other_sentence) {

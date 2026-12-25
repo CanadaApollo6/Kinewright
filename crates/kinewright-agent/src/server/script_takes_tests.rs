@@ -132,11 +132,145 @@ fn a_wrong_number_is_explained_and_never_listed_as_a_take() {
         json!([{"kind": "different", "script": "18%.", "heard": "eighty percent.", "critical": "number"}])
     );
     let uncertain = &body["lines"][1];
-    assert_eq!(uncertain["state"], "number_uncertain");
+    assert_eq!(uncertain["state"], "only_uncertain_takes");
     assert_eq!(uncertain["takes"], Value::Null);
+    let take = &uncertain["uncertain_takes"][0];
+    assert_eq!(take["heard"], "We picked eighteen");
     assert_eq!(
-        uncertain["uncertain_takes"][0]["heard"],
-        "We picked eighteen"
+        take["reasons"],
+        json!(["cut_from_longer_sentence", "number_uncertain"])
+    );
+    assert_eq!(take["after"]["left_out"], "twelve were ripe.");
+}
+
+#[test]
+fn a_cut_take_is_kept_apart_with_the_words_it_leaves_out() {
+    let request = request("50 cents was left.\nThe crowd went home.");
+    let statuses = [heard(
+        1,
+        "The dollar and 50 cents was left. Half the crowd went home early. The crowd went home.",
+    )];
+    let (text, body) = ask(&request, &statuses).unwrap();
+    assert_eq!(
+        text,
+        "1 of 2 script lines have a clean take. Only uncertain takes: line 1."
+    );
+    assert_eq!(body["summary"]["only_uncertain_takes"], json!([1]));
+    let cut = &body["lines"][0];
+    assert_eq!(cut["state"], "only_uncertain_takes");
+    assert_eq!(
+        (&cut["takes_total"], &cut["clean_total"]),
+        (&json!(1), &json!(0))
+    );
+    assert_eq!(cut["takes"], Value::Null);
+    assert_eq!(cut["near_misses_not_usable"], Value::Null);
+    let take = &cut["uncertain_takes"][0];
+    assert_eq!(take["reasons"], json!(["cut_from_longer_sentence"]));
+    assert_eq!(
+        take["before"],
+        json!({"left_out": "The dollar and", "gap": 2})
+    );
+    assert_eq!(take["after"], json!({"word": "Half", "gap": 2}));
+
+    // The clean take decides the state, and the other one stays visible.
+    let found = &body["lines"][1];
+    assert_eq!(found["state"], "takes_found");
+    assert_eq!(found["takes"][0]["heard"], "The crowd went home.");
+    assert_eq!(found["takes"][0]["reasons"], Value::Null);
+    assert_eq!(found["takes"][0]["after"], Value::Null);
+    let other = &found["uncertain_takes"][0];
+    assert_eq!(
+        (&other["take"], &other["later_takes"]),
+        (&json!(1), &json!(1))
+    );
+    assert_eq!(other["before"]["left_out"], "Half");
+    assert_eq!(other["after"]["left_out"], "early.");
+}
+
+#[test]
+fn cut_takes_with_long_words_stay_within_the_page_limit() {
+    // Three bytes a character, and twelve such words on each side of a take.
+    let long = "\u{6f22}".repeat(400);
+    let side = [long.as_str(); 12].join(" ");
+    let spoken = format!("{side} water the seeds ").repeat(200);
+    let mut request = request("Water the seeds.");
+    let statuses = [heard(1, &spoken)];
+    let mut takes = Vec::new();
+    loop {
+        let (text, body) = ask(&request, &statuses).unwrap();
+        assert!(text.len() + body.to_string().len() < 64 * 1024);
+        for take in body["lines"][0]["uncertain_takes"].as_array().unwrap() {
+            takes.push(take["take"].as_u64().unwrap());
+            for side in ["before", "after"] {
+                let left_out = take[side]["left_out"].as_str().unwrap_or_default();
+                assert!(left_out.chars().count() <= NOTE_CHARACTERS + 1);
+            }
+        }
+        let Some(cursor) = body["next_cursor"].as_str() else {
+            break;
+        };
+        request.cursor = Some(cursor.to_owned());
+    }
+    assert_eq!(takes, (1..=200).collect::<Vec<_>>());
+}
+
+const SESSION_SCRIPT: &str = "Welcome back to the workshop.
+Today we build a small oak table.
+You need four boards and a good saw.
+Each board is 60 centimeters long.
+Cut the legs first.
+Sand every edge before you glue it.
+Let the glue dry for 12 hours.
+Do not skip this step.
+Two coats of oil are enough.
+Thanks for watching.";
+
+/// One person reads the ten lines, with false starts, repeats and asides, in
+/// the punctuation and casing that the recognizers write.
+const SESSION: &str = "Okay, is it on? Welcome back to the workshop. Um, welcome back to the workshop. \
+    Today we build, today we build a small oak table. Let me do that again. Today we build a small \
+    oak table. You need four boards and, uh, a good saw. Each board is 60 centimeters. No, sorry. \
+    Each board is sixty centimeters long. Cut the legs first. Sand every edge before you, sand \
+    every edge before you glue it. Let the glue dry for 12 hours, or overnight if you can. Let the \
+    glue dry for twelve hours. That was better. Do not skip this step. Don't skip this step, I mean \
+    it. Two coats, two coats of oil are enough. Thanks for watching. Okay, that's it.";
+
+#[test]
+fn a_natural_session_is_useful_with_and_without_punctuation() {
+    let bare: String = SESSION
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '\''))
+        .flat_map(char::to_lowercase)
+        .collect();
+    let states = |spoken: &str| {
+        let (text, body) = ask(&request(SESSION_SCRIPT), &[heard(1, spoken)]).unwrap();
+        println!("{text} {} bytes", body.to_string().len());
+        assert!(body["next_cursor"].is_null());
+        assert!(body.to_string().len() < 16 * 1024);
+        for line in body["lines"].as_array().unwrap() {
+            println!(
+                "{} {}: {} of {} clean",
+                line["line"], line["state"], line["clean_total"], line["takes_total"]
+            );
+            for take in line["uncertain_takes"].as_array().into_iter().flatten() {
+                println!(
+                    "    {} | {} | {}",
+                    take["before"], take["heard"], take["after"]
+                );
+            }
+        }
+        body["summary"].clone()
+    };
+    let written = states(SESSION);
+    assert_eq!(written["takes_found"], 8);
+    // The only takes of these two follow a false start in the same sentence.
+    assert_eq!(written["only_uncertain_takes"], json!([6, 9]));
+    // Each line is still listed with the words around it, and none is missing.
+    let spoken = states(&bare);
+    assert_eq!(spoken["takes_found"], 0);
+    assert_eq!(
+        spoken["only_uncertain_takes"],
+        json!((1..=10).collect::<Vec<_>>())
     );
 }
 
@@ -176,6 +310,12 @@ fn a_cursor_ends_when_the_words_change_and_a_line_range_keeps_its_numbers() {
         .collect();
     assert_eq!(numbers, [2, 3]);
     assert_eq!(body["summary"]["no_complete_take"], json!([3]));
+    // Line 2 is not asked for, and still shows that line 3 is not cut.
+    request.lines = Some(LineRange { first: 3, last: 3 });
+    let (_, body) = ask(&request, &[heard(1, "row 1 is full row 2 is full")]).unwrap();
+    assert_eq!(body["summary"]["takes_found"], 1);
+    assert_eq!(body["lines"].as_array().unwrap().len(), 1);
+    assert_eq!(body["lines"][0]["takes"][0]["heard"], "row 2 is full");
     request.lines = Some(LineRange { first: 3, last: 41 });
     assert!(ask(&request, &[heard(1, "Row 1 is full.")]).is_err());
 }

@@ -463,7 +463,8 @@ struct Counts {
 }
 
 /// Every phrase of one set against every phrase of another. A clean take
-/// always says the same value.
+/// always says the same value. Only the number is looked at, because lines cut
+/// from a longer sentence have a rule and a generator of their own in `cuts`.
 fn compare(random: &mut Random, size: usize, counts: &mut Counts) {
     let mut set = || -> Vec<Said> {
         (0..size)
@@ -511,7 +512,7 @@ fn compare(random: &mut Random, size: usize, counts: &mut Counts) {
     counts.pairs += size * size;
 }
 
-/// A line with only some of the words of a phrase is never a clean take. A
+/// A line with only some of the words of a phrase never has a certain number. A
 /// degree sign is the ordinary word "degrees", so a phrase ends there.
 fn cut(random: &mut Random, counts: &mut Counts) {
     let Said { text, .. } = phrase(random);

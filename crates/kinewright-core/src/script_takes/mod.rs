@@ -5,7 +5,6 @@
 //! frames. For a line without a take, [`TakeSearch::near_misses`] explains the
 //! closest attempts. Nothing here reads media, stores a result or picks a take.
 
-mod edges;
 mod nearest;
 mod numbers;
 mod script;
@@ -22,7 +21,7 @@ pub use script::{
     CueKind, PassageAnswer, PassageRole, SCRIPT_MAX_BYTES, SCRIPT_MAX_LINES, SCRIPT_MAX_WORDS,
     Script, ScriptCue, ScriptError, ScriptFormat, ScriptLine, parse_script,
 };
-pub use search::{LineTakes, SearchLimits, Take};
+pub use search::{LeftOut, LineTakes, SearchLimits, Take};
 
 use crate::{AssetTranscript, TimeCode, TranscriptWord, silence_cut_margin_frames};
 
@@ -74,9 +73,9 @@ pub struct TakeFacts {
     /// Word times are out of order, empty, outside the recording, or overlap a
     /// word next to the take.
     pub uncertain_timing: bool,
-    /// The speech runs on into a word that could change the meaning: "not"
-    /// beside the take, or anything after a number the take ends on.
-    pub runs_on: bool,
+    /// The rest of the sentence on the sides where the take is cut from it.
+    pub left_out_before: Option<LeftOut>,
+    pub left_out_after: Option<LeftOut>,
 }
 
 impl<'a> TakeSearch<'a> {
@@ -91,6 +90,21 @@ impl<'a> TakeSearch<'a> {
         recordings: Vec<Recording<'a>>,
         limits: SearchLimits,
     ) -> Result<Self, TakeSearchError> {
+        Self::of_lines(script, 0..script.lines.len(), recordings, limits)
+    }
+
+    /// Search only these lines. The line on each side of them is searched last,
+    /// because a take next to it is not cut. All others stay incomplete.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the recordings are over the stated limits.
+    pub fn of_lines(
+        script: &'a Script,
+        wanted: Range<usize>,
+        recordings: Vec<Recording<'a>>,
+        limits: SearchLimits,
+    ) -> Result<Self, TakeSearchError> {
         if recordings.len() > MAX_RECORDINGS {
             return Err(TakeSearchError::TooManyRecordings);
         }
@@ -101,8 +115,10 @@ impl<'a> TakeSearch<'a> {
         let lines = script
             .lines
             .iter()
-            .map(|line| {
-                if line.unclear.is_empty() {
+            .enumerate()
+            .map(|(at, line)| {
+                let near = at + 1 >= wanted.start && at <= wanted.end;
+                if near && line.unclear.is_empty() {
                     line.tokens()
                 } else {
                     Vec::new()
@@ -122,7 +138,7 @@ impl<'a> TakeSearch<'a> {
             })
             .collect();
         let index = search::Index::new(lines, heard);
-        let (lines, comparisons) = index.search(limits);
+        let (lines, comparisons) = index.search(wanted, limits);
         Ok(Self {
             script,
             recordings,
@@ -186,13 +202,8 @@ impl<'a> TakeSearch<'a> {
         let end = ceiling.min(TimeCode(words.end.0.saturating_add(margin.0)));
         let in_order = |pair: &[TranscriptWord]| pair[0].source_start <= pair[1].source_start;
         let fillers = |tokens: &[words::Token]| tokens.iter().filter(|t| t.is_filler()).count();
-        let heard = &self.index.recordings[take.recording].tokens;
-        let first = heard.partition_point(|token| token.words.start < take.words.start);
-        let last = heard.partition_point(|token| token.words.end <= take.words.end);
-        let runs_on = |left: &words::Token, right: &words::Token, outside: &words::Token| {
-            left.stop != words::Stop::Sentence
-                && (outside.is_negation() || (std::ptr::eq(outside, right) && left.is_number()))
-        };
+        let heard = &self.index.recordings[take.recording];
+        let tokens = heard.span(&take.words);
         let longest_pause = said
             .windows(2)
             .enumerate()
@@ -205,11 +216,9 @@ impl<'a> TakeSearch<'a> {
         TakeFacts {
             cut: inside(start.min(words.start))..inside(end.max(words.end)),
             longest_pause,
-            runs_on: (first > 0 && runs_on(&heard[first - 1], &heard[first], &heard[first - 1]))
-                || heard
-                    .get(last)
-                    .is_some_and(|next| runs_on(&heard[last - 1], next, next)),
-            added_fillers: fillers(&heard[first..last])
+            left_out_before: (take.cut_before).then(|| heard.left_out_before(tokens.start)),
+            left_out_after: (take.cut_after).then(|| heard.left_out_after(tokens.end)),
+            added_fillers: fillers(&heard.tokens[tokens])
                 .saturating_sub(fillers(&self.index.lines[line].tokens)),
             uncertain_timing: said.iter().any(|word| word.source_start >= word.source_end)
                 || !said.windows(2).all(in_order)

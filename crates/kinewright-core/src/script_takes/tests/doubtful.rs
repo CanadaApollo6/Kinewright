@@ -5,22 +5,23 @@ use std::time::Duration;
 
 use super::*;
 
-/// Certain takes of the one-line `script` anywhere in `heard`.
-fn clean_takes(script: &Script, heard: &str) -> usize {
+/// Takes of the one-line `script` anywhere in `heard` whose number is certain,
+/// cut from a longer sentence or not.
+fn certain_takes(script: &Script, heard: &str) -> usize {
     let transcripts = [transcript(1, heard)];
     let search =
         TakeSearch::new(script, recordings(&transcripts), SearchLimits::default()).unwrap();
     certain(&search.lines()[0]).len()
 }
 
-/// Lists every pair that has a clean take, so one run shows them all.
+/// Lists every pair that has such a take, so one run shows them all.
 fn assert_no_clean_take(format: ScriptFormat, pairs: &[(&str, &str)]) {
     let wrong: Vec<_> = pairs
         .iter()
         .filter(|(written, heard)| {
             let script = parse_script(written, format, &[]).unwrap();
             assert_eq!(script.lines.len(), 1, "{written}");
-            clean_takes(&script, heard) > 0
+            certain_takes(&script, heard) > 0
         })
         .collect();
     assert!(wrong.is_empty(), "offered as takes: {wrong:#?}");
@@ -98,10 +99,51 @@ fn the_start_of_a_longer_number_is_never_a_clean_take() {
         ],
     );
     let script = plain("We saw twenty.");
-    assert_eq!(clean_takes(&script, "We saw twenty rows of it"), 1);
+    assert_eq!(certain_takes(&script, "We saw twenty rows of it"), 1);
     let script = plain("First row.");
-    assert_eq!(clean_takes(&script, "The hall. First row."), 1);
-    assert_eq!(clean_takes(&script, "We saw one hundred. First row."), 1);
+    assert_eq!(certain_takes(&script, "The hall. First row."), 1);
+    assert_eq!(certain_takes(&script, "We saw one hundred. First row."), 1);
+}
+
+#[test]
+fn a_comma_before_a_written_fraction_starts_a_new_item() {
+    for (written, heard) in [
+        ("Add 2 and 1/2 cups.", "Add 2, and 1/2 cups."),
+        ("Add two and 1/2 cups.", "Add two, and 1/2 cups."),
+        ("Add 2 and 1/2 cups.", "Add 2, 1/2 cups."),
+        ("Add 2 and a half cups.", "Add 2, and a half cups."),
+    ] {
+        assert!(!matches(written, heard), "{written:?} and {heard:?}");
+        assert!(!matches(heard, written), "{heard:?} and {written:?}");
+    }
+    assert!(matches("Add 2 and 1/2 cups.", "Add two and 1/2 cups."));
+}
+
+#[test]
+fn hundreds_above_nine_stand_alone() {
+    assert!(matches("Rows 2,500.", "Rows twenty-five hundred."));
+    for (written, heard) in [
+        ("Rows 1,002,500.", "Rows one million twenty-five hundred."),
+        ("Rows 2,500,000.", "Rows twenty-five hundred thousand."),
+    ] {
+        assert!(!matches(written, heard), "{written:?} and {heard:?}");
+        assert!(!matches(heard, heard), "{heard:?}");
+    }
+}
+
+/// The number starts after "dollar and". That is right for the whole sentence,
+/// and half of the amount is cut from its sentence whatever the number says.
+#[test]
+fn a_unit_before_a_number_is_not_part_of_it() {
+    let sentence = "The dollar and 50 cents was left.";
+    assert!(matches(sentence, sentence));
+    assert!(!matches(sentence, "The dollar and 15 cents was left."));
+    let script = plain("50 cents was left.");
+    let transcripts = [transcript(1, sentence)];
+    let search =
+        TakeSearch::new(&script, recordings(&transcripts), SearchLimits::default()).unwrap();
+    let take = &search.lines()[0].takes[0];
+    assert!(!take.uncertain_number && take.cut_before && !take.is_clean());
 }
 
 #[test]

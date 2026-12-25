@@ -129,7 +129,7 @@ async fn chosen_script_takes_become_a_cut_in_script_order() {
     let (_second, two) = add(
         &media,
         2,
-        "Bring a hat <40> Bring a hat <66> and water. <40> Thank you.",
+        "Bring a hat. <40> Bring a hat <66> and water. <40> Thank you.",
     )
     .await;
     let mut document = single_clip_document(one);
