@@ -319,9 +319,33 @@ fn words_that_the_viewer_or_the_document_cannot_take_are_refused() {
     };
     let wide = "W".repeat(180);
     refused(BuiltInGraphic::LowerThird, (1_920, 1_080), 0, wide);
-    // The other detail takes the same size, which is under the smallest scale.
-    let lines = format!("a{}", "\na".repeat(215));
-    refused(BuiltInGraphic::PlayerComparison, (2_160, 3_840), 4, lines);
+    // The other detail takes the same size, which is under the smallest scale. The
+    // one with the words is named, on either side.
+    let lines = |count: usize| vec!["a"; count].join("\n");
+    for size in [(1_920, 1_080), (1_080, 1_920), (2_160, 3_840)] {
+        for detail in [2, 4] {
+            refused(BuiltInGraphic::PlayerComparison, size, detail, lines(227));
+        }
+    }
+    // This fits the export, and a viewer three pixels taller than the real one.
+    refused(BuiltInGraphic::TitleCard, (720, 1_640), 1, lines(134));
+}
+
+/// `the_viewer_draws_the_sizes_graphics_are_checked_at` holds the viewer to the
+/// same sizes.
+#[test]
+fn graphics_are_checked_at_the_size_the_viewer_draws() {
+    for (size, shown) in [
+        ((3_840, 2_160), (1_280, 720)),
+        ((1_080, 1_920), (720, 1_280)),
+        ((1_080, 2_340), (590, 1_278)),
+        ((769, 1_367), (720, 1_279)),
+        ((720, 1_640), (561, 1_277)),
+        ((640, 360), (640, 360)),
+        ((u32::MAX, u32::MAX), (1_280, 1_280)),
+    ] {
+        assert_eq!(stage::preview_size(size), shown, "{size:?}");
+    }
 }
 
 #[test]

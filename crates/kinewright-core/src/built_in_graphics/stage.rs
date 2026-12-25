@@ -345,19 +345,24 @@ impl<'a> Stage<'a> {
         };
         // The viewer draws a smaller frame, where the smallest text takes more room.
         let layout = title_layout(&title, preview_size(self.size))
-            .and_then(|_| title_layout(&title, self.size))
-            .map(|layout| {
-                let scale = (fitted.pixels / f64::from(layout.font_pixels)).min(4.0);
-                (layout.text_bounds, rounded(scale * 10_000.0))
-            })
-            .filter(|(_, scale_fine)| *scale_fine >= SMALLEST_SCALE);
-        let Some((bounds, scale_fine)) = layout else {
-            self.failure = Some(format!(
-                "“{}” has too much text to draw in this frame.",
-                self.fields[fitted.field].name
-            ));
+            .and_then(|_| title_layout(&title, self.size));
+        let too_much = format!(
+            "“{}” has too much text to draw in this frame.",
+            self.fields[fitted.field].name
+        );
+        let Some(layout) = layout else {
+            self.failure = Some(too_much);
             return;
         };
+        let bounds = layout.text_bounds;
+        let scale = (fitted.pixels / f64::from(layout.font_pixels)).min(4.0);
+        let scale_fine = rounded(scale * 10_000.0);
+        if scale_fine < SMALLEST_SCALE {
+            // Text may be this small only to match the text it is compared with,
+            // so a failure to lay that one out names the field to shorten.
+            self.failure.get_or_insert(too_much);
+            return;
+        }
         // Text this close to its drawn size stays as it was drawn.
         let scaled = (scale_fine - 10_000).abs() > 50;
         #[allow(clippy::cast_precision_loss)]
@@ -691,10 +696,17 @@ fn scales(width: f64, height: f64, tall: bool) -> [i64; 3] {
     }
 }
 
-fn preview_size((width, height): (u32, u32)) -> (u32, u32) {
-    let long = width.max(height).max(PREVIEW_EDGE);
-    let small = |edge: u32| (edge * PREVIEW_EDGE / long).max(1);
-    (small(width), small(height))
+/// The size the viewer draws a frame at. It limits the width first and takes the
+/// height from that, so a tall frame can come out a few pixels under the limit.
+pub(super) fn preview_size((width, height): (u32, u32)) -> (u32, u32) {
+    let share = |of: u32, by: u32, over: u32| {
+        u32::try_from(u64::from(of) * u64::from(by) / u64::from(over.max(1))).unwrap_or(u32::MAX)
+    };
+    let shown = share(PREVIEW_EDGE, width, height)
+        .min(PREVIEW_EDGE)
+        .min(width)
+        .max(1);
+    (shown, share(height, shown, width).max(1))
 }
 
 #[allow(clippy::cast_possible_truncation)]

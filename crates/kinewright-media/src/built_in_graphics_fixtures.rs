@@ -267,3 +267,23 @@ fn built_in_graphics_match_their_pinned_frames() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// `graphics_are_checked_at_the_size_the_viewer_draws` in the core crate holds the
+/// designs to the same sizes.
+#[test]
+fn the_viewer_draws_the_sizes_graphics_are_checked_at() {
+    for (size, shown) in [
+        ((3_840, 2_160), (1_280, 720)),
+        ((1_080, 1_920), (720, 1_280)),
+        ((1_080, 2_340), (590, 1_278)),
+        ((769, 1_367), (720, 1_279)),
+        ((720, 1_640), (561, 1_277)),
+        ((640, 360), (640, 360)),
+        ((u32::MAX, u32::MAX), (1_280, 1_280)),
+    ] {
+        let scale = RenderScale::Proxy {
+            max_width: crate::engine::monitor_max_width(size),
+        };
+        assert_eq!(scale.output_resolution(size), shown, "{size:?}");
+    }
+}
