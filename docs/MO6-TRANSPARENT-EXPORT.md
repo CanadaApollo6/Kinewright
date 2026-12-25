@@ -62,6 +62,14 @@ black, as composite shots already are. Some things need the picture around the c
 Other clips are left out before anything is read, so a missing file elsewhere in the
 project does not stop the export. A missing file or look the clip needs does.
 
+What is exported is a small project of its own: the clip's timeline, the shots it shows,
+the media and looks, the size, the frame rate and the colour settings. Everything else in a
+project names clips, tracks or frames, and would point at something that was left out:
+motion tracks, markers, bins and sync groups, the sound mix, the fields a graphic offers.
+None of it changes the picture, because a clip that follows a motion track has that motion
+as keys of its own. `only_the_picture` in `transparent_export.rs` lists every field of a
+project, so a new one does not compile there until someone decides which kind it is.
+
 ## A folder is whole or not there
 
 The files are written to a hidden folder beside the chosen one,
@@ -78,10 +86,35 @@ name.
 
 The chosen folder has to be new or empty. A folder with files in it is refused before the
 export starts and again at the end, because the system itself will not rename a folder onto
-one that has files. There is no overwrite.
+one that has files. There is no overwrite. A link to a folder is refused too, however the
+end of its name is written.
+
+A folder is also refused where media of the project belongs, at that path or inside the
+folder. The media may be missing: footage on a disk that is not connected, or pictures of an
+earlier export that were moved. New files there would take its place. All of this is checked
+when the export is asked for, again when its turn comes in the queue, and at the end.
+
+When an export stops, only files it wrote itself are removed, from the folder it made and
+not from whatever has that name by then.
 
 Before the first frame and before each file, the disk needs room for the frames being
 written and 256 MB more. The export stops while there is still room.
+
+**Memory.** Drawing, waiting and encoding frames take at most 2 GiB together, beside what the
+renderer itself uses. A drawn frame takes 16 bytes a pixel and one being encoded at most 32.
+Up to four frames are encoded at a time, with as many waiting, and fewer when the picture is
+large:
+
+| Picture | Encoded at a time | Waiting | Most memory |
+|---|---|---|---|
+| 1920x1080 | 4 | 4 | 0.4 GiB |
+| 3840x2160 | 4 | 4 | 1.6 GiB |
+| 5120x2880 | 2 | 2 | 1.5 GiB |
+| 7680x4320 | 1 | 1 | 2.0 GiB |
+| 8192x8192, the largest | 1 | 0 | 3.0 GiB |
+
+The last one goes over, because one frame has to be drawn while another is written. The
+files do not depend on any of this.
 
 If footage changes while an agent's export runs, the folder is renamed to
 `<name>.untrusted` and the job fails, as for a movie.
@@ -91,8 +124,13 @@ If footage changes while an agent's export runs, the folder is renamed to
 Select a clip and choose **File > Export with transparency…**, or right-click the clip.
 The window shows the number of files, their size, the notes above, the folder and the
 progress, with Cancel. When it is done it shows the size on disk, empty frames and frames
-with cut colours. It shares the movie export's place, so one of them runs at a time, and
-closing the project asks about either.
+with cut colours. It shares the movie export's place, so one of them runs at a time. Each
+window shows and cancels its own export, and the other one's Export button is off until it
+ends. Closing the project asks about either.
+
+The window belongs to its project. When another project is in front, the export goes on, the
+status bar says how it ended, and the window has the result when you come back. What an
+export of a closed project says is ignored.
 
 ## For an agent
 
@@ -114,10 +152,12 @@ Investigator sessions cannot call it, as with `queue_export`.
 | Files over black and over a saturated red match Kinewright's own picture of the same layer over them: titles, a soft edge, a half-transparent solid, transitions, a shot with Multiply and Screen inside, mattes each way round, footage with LUTs | `export/transparent/tests.rs` |
 | Another decoder (ffprobe) reads the number of files, size, format and colour tags | same |
 | Cancel, failure, a full disk and a folder with files in it | same |
+| A link, a place where media belongs, what is removed, how many frames are held | same |
+| A shot with a frame rate of its own | same, and `transparent_export_core.rs` |
 | Which clips come along, notes and refusals | `kinewright-core/tests/transparent_export_core.rs` |
-| Queue order, cancel, late cancel, changed footage | `export_queue/tests/transparent.rs` |
+| Queue order, cancel, late cancel, changed footage, a folder taken while waiting | `export_queue/tests/transparent.rs` |
 | An agent exports a shot, and a title inside it | `tests/mcp_server/transparent_export.rs` |
-| The window, from the menu to the files | `transparent_export_ui_tests.rs` |
+| The window, from the menu to the files, with two projects and with a movie export | `transparent_export_ui_tests.rs` |
 
 The tolerance is two steps of the half-float picture the renderer works in, at the value
 compared, and never under 1/1024 of full light. That floor is one step of a nearly solid
