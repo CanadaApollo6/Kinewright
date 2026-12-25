@@ -593,6 +593,23 @@ pub enum Operation {
         #[serde(default)]
         keep_shapes: bool,
     },
+    /// Place a drawn shape over a project-frame span of a video track. Its
+    /// size, colours, outline and corner radius are its `shape` effect: put one
+    /// in `effects`, or a plain one is added. Change and key them there.
+    AddShapeClip {
+        track: TrackId,
+        timeline_start: TimeCode,
+        duration: TimeCode,
+        shape: crate::ShapeKind,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        effects: Vec<Effect>,
+    },
+    /// Turn a shape clip into another shape, or give a line other ends. Its
+    /// `shape` effect stays.
+    SetShapeKind {
+        clip: ClipId,
+        shape: crate::ShapeKind,
+    },
 }
 
 /// AU4 §2.5 rule 28: `curve` is required on the wire *and* nullable.
@@ -1587,6 +1604,14 @@ pub enum OpError {
     TimeOverflow,
     #[error(transparent)]
     TimeMapping(#[from] TimeMappingError),
+    #[error("a shape clip needs a video track, and track {0} is an audio track")]
+    ShapeOnAudioTrack(TrackId),
+    #[error("shape clip {0} has no sound")]
+    ShapeClipHasNoAudio(ClipId),
+    #[error("clip {0} is not a shape clip")]
+    NotShapeClip(ClipId),
+    #[error("clip {clip}: {reason}")]
+    InvalidShape { clip: ClipId, reason: &'static str },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -1942,6 +1967,24 @@ fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<(), OpError> 
             fps,
             keep_shapes,
         } => crate::project_format::set(doc, *resolution, *fps, *keep_shapes),
+        Operation::AddShapeClip {
+            track,
+            timeline_start,
+            duration,
+            shape,
+            effects,
+        } => add_generated_clip(
+            doc,
+            *track,
+            *timeline_start,
+            *duration,
+            ClipContent::Shape(*shape),
+            crate::shape::starting_effects(effects.clone())?,
+        ),
+        Operation::SetShapeKind { clip, shape } => {
+            let (track_index, clip_index) = find_clip(doc, *clip)?;
+            crate::shape::set_kind(&mut doc.tracks[track_index].clips[clip_index], *shape)
+        }
     }
 }
 
@@ -1974,10 +2017,10 @@ fn add_generated_clip(
         .checked_add(duration)
         .ok_or(OpError::TimeOverflow)?;
     if doc.tracks[track_index].kind != TrackKind::Video {
-        return Err(if content == ClipContent::Adjustment {
-            OpError::AdjustmentOnAudioTrack(track_id)
-        } else {
-            OpError::SolidOnAudioTrack(track_id)
+        return Err(match content {
+            ClipContent::Adjustment => OpError::AdjustmentOnAudioTrack(track_id),
+            ClipContent::Shape(_) => OpError::ShapeOnAudioTrack(track_id),
+            _ => OpError::SolidOnAudioTrack(track_id),
         });
     }
     let clip_id = doc.next_clip_id()?;
@@ -2234,6 +2277,7 @@ fn set_clip_gain_envelope(
         ClipContent::Freeze(_) => return Err(OpError::FreezeClipHasNoAudio(clip_id)),
         ClipContent::Adjustment => return Err(OpError::AdjustmentClipHasNoAudio(clip_id)),
         ClipContent::Solid(_) => return Err(OpError::SolidClipHasNoAudio(clip_id)),
+        ClipContent::Shape(_) => return Err(OpError::ShapeClipHasNoAudio(clip_id)),
         ClipContent::Media if clip.picture_only => {
             return Err(OpError::PictureOnlyClipHasNoAudio(clip_id));
         }
@@ -2986,6 +3030,11 @@ fn move_clip(
         ClipContent::Solid(_) => {
             if doc.tracks[target_track_index].kind != TrackKind::Video {
                 return Err(OpError::SolidOnAudioTrack(target_track_id));
+            }
+        }
+        ClipContent::Shape(_) => {
+            if doc.tracks[target_track_index].kind != TrackKind::Video {
+                return Err(OpError::ShapeOnAudioTrack(target_track_id));
             }
         }
         // A shot has both a picture and sound, so either kind of track fits.
@@ -4811,8 +4860,15 @@ fn copy_clip_attributes(
             }
         }
     }
-    let in_scope =
-        |effect_name: &str| names.is_none_or(|list| list.iter().any(|name| name == effect_name));
+    // A shape's look is part of the clip, so by default it goes to shapes only.
+    let to_shape = matches!(
+        doc.tracks[to_track].clips[to_index].content,
+        ClipContent::Shape(_)
+    );
+    let in_scope = |effect_name: &str| match names {
+        Some(list) => list.iter().any(|name| name == effect_name),
+        None => to_shape || effect_name != crate::SHAPE_EFFECT,
+    };
     let source = doc.tracks[from_track].clips[from_index].effects.clone();
     let mut result = doc.tracks[to_track].clips[to_index].effects.clone();
     let mut slots: std::collections::BTreeMap<String, Vec<usize>> =
@@ -5049,6 +5105,7 @@ fn set_clip_audio(
         ClipContent::Freeze(_) => return Err(OpError::FreezeClipHasNoAudio(clip_id)),
         ClipContent::Adjustment => return Err(OpError::AdjustmentClipHasNoAudio(clip_id)),
         ClipContent::Solid(_) => return Err(OpError::SolidClipHasNoAudio(clip_id)),
+        ClipContent::Shape(_) => return Err(OpError::ShapeClipHasNoAudio(clip_id)),
         ClipContent::Media if clip.picture_only => {
             return Err(OpError::PictureOnlyClipHasNoAudio(clip_id));
         }
@@ -5590,6 +5647,7 @@ fn validate_clip_audio(clip: &Clip, clip_duration: TimeCode) -> Result<(), OpErr
             ClipContent::Freeze(_) => Err(OpError::FreezeClipHasNoAudio(clip.id)),
             ClipContent::Adjustment => Err(OpError::AdjustmentClipHasNoAudio(clip.id)),
             ClipContent::Solid(_) => Err(OpError::SolidClipHasNoAudio(clip.id)),
+            ClipContent::Shape(_) => Err(OpError::ShapeClipHasNoAudio(clip.id)),
             ClipContent::Media | ClipContent::Composite(_) => Ok(()),
         };
     }
@@ -5971,6 +6029,12 @@ fn validate_timeline(
                     }
                     validate_title_range(&clip.source_range)?;
                 }
+                ClipContent::Shape(_) => {
+                    if track.kind != TrackKind::Video {
+                        return Err(OpError::ShapeOnAudioTrack(track.id));
+                    }
+                    validate_title_range(&clip.source_range)?;
+                }
                 ClipContent::Composite(_) => {
                     validate_title_range(&clip.source_range)?;
                     validate_clip_speed(clip.speed_percent)?;
@@ -6015,6 +6079,7 @@ fn validate_timeline(
                 validate_color_curve_points(effect)?;
                 validate_effect_automation(clip.id, clip_duration, effect)?;
             }
+            crate::shape::validate(clip)?;
             let color_nodes = crate::managed_color_node_count(&clip.effects);
             if color_nodes > crate::COLOR_NODE_LIMIT_PER_LAYER {
                 return Err(OpError::TooManyColorNodes {
@@ -6669,7 +6734,10 @@ impl OpError {
             | Self::InvalidTemplateFields { .. }
             | Self::NestedInComposite { .. }
             | Self::UnsupportedProjectSize { .. }
-            | Self::UnsupportedProjectRate { .. } => IncidentFamily::Malformed,
+            | Self::UnsupportedProjectRate { .. }
+            | Self::ShapeClipHasNoAudio { .. }
+            | Self::NotShapeClip { .. }
+            | Self::InvalidShape { .. } => IncidentFamily::Malformed,
             Self::DuplicateAsset { .. }
             | Self::DuplicateBin { .. }
             | Self::DuplicateBinAsset { .. }
@@ -6706,7 +6774,8 @@ impl OpError {
             | Self::TitleClipHasNoAudio { .. }
             | Self::FreezeClipHasNoAudio { .. }
             | Self::SpeedOnNonMediaClip { .. }
-            | Self::NotACompositeClip { .. } => IncidentFamily::Placement,
+            | Self::NotACompositeClip { .. }
+            | Self::ShapeOnAudioTrack { .. } => IncidentFamily::Placement,
             Self::MissingMotionTrack { .. }
             | Self::MissingBin { .. }
             | Self::MissingStringOut { .. }
@@ -6873,7 +6942,8 @@ impl Operation {
             | Self::SetClipSpeed { clip, .. }
             | Self::SetClipBlendMode { clip, .. }
             | Self::SetSolidColor { clip, .. }
-            | Self::SetClipTrackMatte { clip, .. } => IncidentSubject::Clip(*clip),
+            | Self::SetClipTrackMatte { clip, .. }
+            | Self::SetShapeKind { clip, .. } => IncidentSubject::Clip(*clip),
             // A roll edit addresses two adjacent clips; the left one is the
             // edit's own anchor and is the subject both sides dedup on.
             Self::RollEdit { left_clip, .. } => IncidentSubject::Clip(*left_clip),
@@ -6901,6 +6971,7 @@ impl Operation {
             | Self::AddAdjustmentClip { track, .. }
             | Self::AddSolidClip { track, .. }
             | Self::AddCompositeClip { track, .. }
+            | Self::AddShapeClip { track, .. }
             | Self::RippleInsertGap { track, .. } => IncidentSubject::Track(*track),
             // Chain: one bus, or the master.
             Self::UpsertAudioBus { bus } => IncidentSubject::Chain(AudioChain::Bus(bus.id)),
@@ -7061,7 +7132,7 @@ mod tests {
     /// another fails here instead of cancelling out against another move
     /// (review-2 S4, review-1 N2). It is transcribed from
     /// `docs/IN1B-ERROR-MIGRATION.md`'s Appendix A, not from the accessor.
-    const APPENDIX_A: [(&str, &str); 192] = [
+    const APPENDIX_A: [(&str, &str); 196] = [
         ("InvalidMotionTrack", "Malformed"),
         ("MissingMotionTrack", "Missing"),
         ("MotionTrackInUse", "Structure"),
@@ -7255,6 +7326,10 @@ mod tests {
         ("ProjectRateInUse", "Structure"),
         ("TrackIdExhausted", "Internal"),
         ("CompositeIdExhausted", "Internal"),
+        ("ShapeOnAudioTrack", "Placement"),
+        ("ShapeClipHasNoAudio", "Malformed"),
+        ("NotShapeClip", "Malformed"),
+        ("InvalidShape", "Malformed"),
     ];
 
     /// §3.3 rule 20's precedence applied **per variant**: all `Operation`
@@ -7263,7 +7338,7 @@ mod tests {
     /// Read off `Operation`'s own declaration — which id fields the variant
     /// carries — rather than off the accessor, so a variant that answers with
     /// the wrong kind fails here (review-2 S4).
-    const OPERATION_SUBJECTS: [(&str, &str); 81] = [
+    const OPERATION_SUBJECTS: [(&str, &str); 83] = [
         ("SetMotionTrack", "Project"),
         ("AddAsset", "Asset"),
         ("RelinkAsset", "Asset"),
@@ -7345,6 +7420,8 @@ mod tests {
         ("SetClipTrackMatte", "Clip"),
         ("PasteClips", "Project"),
         ("SetProjectFormat", "Project"),
+        ("AddShapeClip", "Track"),
+        ("SetShapeKind", "Clip"),
     ];
 
     /// `IN1b` §9 clause 1: the match is exhaustive over all `OpError`
@@ -7373,10 +7450,10 @@ mod tests {
             .collect();
         assert_eq!(
             declared.len(),
-            192,
-            "Appendix A names 192 distinct variants"
+            196,
+            "Appendix A names 196 distinct variants"
         );
-        assert_eq!(implemented.len(), 192, "the accessor names 192 variants");
+        assert_eq!(implemented.len(), 196, "the accessor names 192 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),
@@ -7604,8 +7681,8 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 81, "`Operation` has 81 distinct variants");
-        assert_eq!(implemented.len(), 81, "the accessor covers every variant");
+        assert_eq!(declared.len(), 83, "`Operation` has 83 distinct variants");
+        assert_eq!(implemented.len(), 83, "the accessor covers every variant");
         for (variant, kind) in &declared {
             assert_eq!(
                 implemented.get(variant),

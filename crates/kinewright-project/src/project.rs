@@ -330,7 +330,7 @@ pub fn required_format_version(
         || document.every_clip().any(|clip| {
             matches!(
                 clip.content,
-                ClipContent::Adjustment | ClipContent::Solid(_)
+                ClipContent::Adjustment | ClipContent::Solid(_) | ClipContent::Shape(_)
             ) || clip.blend_mode != BlendMode::Normal
                 || clip.track_matte.is_some()
                 || clip.transition_in.as_ref().is_some_and(|transition| {

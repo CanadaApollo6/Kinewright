@@ -115,7 +115,8 @@ fn content_payload(content: &ClipContent) -> Result<u64, BudgetError> {
         | ClipContent::Freeze(_)
         | ClipContent::Adjustment
         | ClipContent::Solid(_)
-        | ClipContent::Composite(_) => 0,
+        | ClipContent::Composite(_)
+        | ClipContent::Shape(_) => 0,
     })
 }
 fn clip_payload(clip: &Clip) -> Result<u64, BudgetError> {
@@ -423,7 +424,9 @@ pub(crate) fn operation_workspace_bytes(
         | Operation::SetTemplateFields { .. }
         | Operation::RemoveComposite { .. }
         | Operation::AddCompositeClip { .. }
-        | Operation::SetClipTrackMatte { .. } => Ok(0),
+        | Operation::SetClipTrackMatte { .. }
+        | Operation::AddShapeClip { .. }
+        | Operation::SetShapeKind { .. } => Ok(0),
     }
 }
 

@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::composite::Timeline;
 use crate::{
     Clip, ClipContent, ClipId, CompositeId, Document, Effect, EffectId, MAIN_TIMELINE, ParamValue,
-    TimeCode, Track, TrackKind, is_matte_capable_color_node, matte_window_parameter_names,
-    title_layout,
+    ShapeLook, TimeCode, Track, TrackKind, is_matte_capable_color_node,
+    matte_window_parameter_names, title_layout,
 };
 use mattes::{MattePair, matte_groups, matte_pairs};
 
@@ -146,7 +146,7 @@ pub fn layer_places(
         for clip in tracks.flat_map(|track| &track.clips) {
             if clips.contains(&clip.id) {
                 let view = View::of(clip, TimeCode::ZERO);
-                places.insert(clip.id, view.place(timeline.resolution));
+                places.insert(clip.id, view.place_of(clip, timeline.resolution));
             }
         }
     }
@@ -346,10 +346,11 @@ impl Layer<'_> {
                         .is_some_and(|first| keys.any(|key| key != first))
                 })
             });
-        if !moves && views.iter().all(View::fills_the_frame) {
+        let covers = !matches!(self.clip.content, ClipContent::Shape(_));
+        if !moves && covers && views.iter().all(View::fills_the_frame) {
             return None;
         }
-        let [old, new] = [0, 1].map(|index| views[index].place(self.frame[index]));
+        let [old, new] = [0, 1].map(|index| views[index].place_of(self.clip, self.frame[index]));
         (old != new).then_some(PlacedLayer {
             timeline: self.timeline.id,
             clip: self.clip.id,
@@ -716,6 +717,18 @@ impl View {
         self.scale.iter().all(|scale| near(*scale, 1.0))
             && self.offset.iter().all(|offset| near(*offset, 0.0))
             && near(self.rotation, 0.0)
+    }
+
+    /// [`Self::place`], for a shape the place of what it draws. Its size is the
+    /// one at the clip's first frame.
+    fn place_of(self, clip: &Clip, frame: (u32, u32)) -> ([i64; 2], [i64; 2]) {
+        let (middle, size) = self.place(frame);
+        let ClipContent::Shape(kind) = clip.content else {
+            return (middle, size);
+        };
+        let drawn = ShapeLook::at(clip, TimeCode::ZERO).size_in(kind, frame);
+        let size = [0, 1].map(|axis| rounded(drawn[axis] * self.scale[axis]));
+        (middle, size)
     }
 
     /// The middle of the layer, from the middle of the frame, and its size.

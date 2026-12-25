@@ -154,6 +154,8 @@ pub enum EffectUniform {
     /// node stack described in `docs/CC3-CURVES-AND-WHEELS.md` §3.2 and must
     /// never flatten them into the per-layer uniform block.
     ColorNode,
+    /// Read by the shape drawing, never by the `LayerParams` uniform block.
+    Shape,
 }
 
 /// The accepted integer domain and neutral value for one effect parameter.
@@ -2329,6 +2331,10 @@ pub const EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
                 uniform: EffectUniform::DeclickLookahead,
             },
         ],
+    },
+    EffectDescriptor {
+        name: crate::shape::SHAPE_EFFECT,
+        parameters: crate::shape::SHAPE_PARAMETERS,
     },
 ];
 

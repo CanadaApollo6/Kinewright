@@ -53,18 +53,21 @@ pub const TEMPLATE_FIELD_NAME_MAX_BYTES: usize = 128;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TemplateField {
-    /// A title or solid on a video track of the shot.
+    /// A title, solid or shape on a video track of the shot.
     pub clip: ClipId,
     /// The label shown for the field, unique in the shot ignoring ASCII case.
     pub name: String,
+    /// The colour of a shape's outline, rather than of the shape itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outline: bool,
 }
 
-/// Which titles and solids of a shot can be changed when it is copied as a
-/// template.
+/// Which titles, solids and shapes of a shot can be changed when it is copied
+/// as a template.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TemplateFields {
-    /// Every title and solid.
+    /// Every title, solid and shape.
     #[default]
     All,
     /// Only these, in this order. An empty list offers nothing.
@@ -80,8 +83,8 @@ impl TemplateFields {
     ///
     /// # Errors
     /// Returns [`OpError::InvalidTemplateFields`] when there are too many
-    /// fields, a name is malformed or repeated, or a clip is repeated or is not
-    /// a title or solid on a video track.
+    /// fields, a name is malformed or repeated, or a clip is repeated or has
+    /// nothing a copy can change.
     pub fn validate(&self, composite: CompositeId, tracks: &[Track]) -> Result<(), OpError> {
         let Self::Selected(fields) = self else {
             return Ok(());
@@ -93,7 +96,12 @@ impl TemplateFields {
         let layers = template_layers(tracks);
         let mut clips = BTreeSet::new();
         let mut names = BTreeSet::new();
-        for TemplateField { clip, name } in fields {
+        for TemplateField {
+            clip,
+            name,
+            outline,
+        } in fields
+        {
             if name.is_empty() {
                 return refuse(format!("layer {clip} needs a name"));
             }
@@ -110,29 +118,42 @@ impl TemplateFields {
                     "the name for layer {clip} contains a control character"
                 ));
             }
-            if !clips.insert(*clip) {
+            if !clips.insert((*clip, *outline)) {
                 return refuse(format!("layer {clip} is listed twice"));
             }
             if !names.insert(name.to_ascii_lowercase()) {
                 return refuse(format!("the name for layer {clip} is already used"));
             }
-            if !layers.contains(clip) {
+            let Some(content) = layers.get(clip) else {
                 return refuse(format!(
-                    "layer {clip} is not a title or solid on a video track of the shot"
+                    "layer {clip} is not a title, solid or shape on a video track of the shot"
                 ));
+            };
+            if *outline && !has_outline(content) {
+                return refuse(format!("layer {clip} has no outline of its own"));
             }
         }
         Ok(())
     }
 }
 
-fn template_layers(tracks: &[Track]) -> BTreeSet<ClipId> {
+/// Whether a layer has an outline with a colour apart from its own.
+const fn has_outline(content: &ClipContent) -> bool {
+    matches!(content, ClipContent::Shape(kind) if !kind.is_line())
+}
+
+fn template_layers(tracks: &[Track]) -> BTreeMap<ClipId, &ClipContent> {
     tracks
         .iter()
         .filter(|track| track.kind == TrackKind::Video)
         .flat_map(|track| &track.clips)
-        .filter(|clip| matches!(clip.content, ClipContent::Title(_) | ClipContent::Solid(_)))
-        .map(|clip| clip.id)
+        .filter(|clip| {
+            matches!(
+                clip.content,
+                ClipContent::Title(_) | ClipContent::Solid(_) | ClipContent::Shape(_)
+            )
+        })
+        .map(|clip| (clip.id, &clip.content))
         .collect()
 }
 
@@ -558,7 +579,8 @@ impl Document {
             ClipContent::Title(_)
             | ClipContent::Freeze(_)
             | ClipContent::Adjustment
-            | ClipContent::Solid(_) => Ok(None),
+            | ClipContent::Solid(_)
+            | ClipContent::Shape(_) => Ok(None),
         }
     }
 }
@@ -801,7 +823,10 @@ pub(crate) fn drop_missing_template_fields(doc: &mut Document) {
             && !fields.is_empty()
         {
             let layers = template_layers(tracks);
-            fields.retain(|field| layers.contains(&field.clip));
+            fields.retain(|field| {
+                (layers.get(&field.clip))
+                    .is_some_and(|content| !field.outline || has_outline(content))
+            });
         }
     };
     if let Some(open) = &mut doc.opened {
