@@ -619,7 +619,9 @@ impl KinewrightApp {
     /// be made. Core gives the same answer, but later and in its own terms.
     fn send_shot_edit(&mut self, operations: Result<Vec<Operation>, OpError>) -> bool {
         let document = Arc::clone(self.focused().view());
+        let at = self.focused().position;
         let planned = operations.and_then(|operations| {
+            let operations = crate::parent_ui::letting_go(&document, at, operations);
             let mut working = Document::clone(&document);
             for operation in &operations {
                 operation.apply(&mut working)?;
@@ -632,7 +634,7 @@ impl KinewrightApp {
                 true
             }
             Ok(operations) => {
-                self.send_operations(operations);
+                self.send_planned_operations(operations);
                 true
             }
             Err(error) => {

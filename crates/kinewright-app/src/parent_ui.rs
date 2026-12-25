@@ -2,12 +2,15 @@
 //! showing it on the timeline, controllers, and moving a carried layer in the
 //! viewer. See `docs/MO3-COMPOSITE-SHOTS.md`, "Layer parenting".
 
-use std::collections::BTreeMap;
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, HashMap},
+};
 
 use eframe::egui;
 use kinewright_core::{
     Clip, ClipContent, ClipId, Document, Effect, EffectId, OpError, Operation, ParamValue,
-    ParentLink, ParentOffset, TimeCode, TrackId, TrackKind,
+    ParentLink, ParentOffset, TimeCode, Timeline, TrackId, TrackKind,
 };
 
 use crate::{
@@ -46,13 +49,39 @@ fn clip_name(document: &Document, clip: &Clip) -> String {
     }
 }
 
-/// The track a clip is on, then its name.
-fn placed_name(document: &Document, clip: &Clip) -> String {
-    let lane = (document.tracks.iter().enumerate())
-        .find(|(_, track)| track.clips.iter().any(|other| other.id == clip.id))
-        .map(|(index, track)| lane_caption(track, index).0);
-    let name = clip_name(document, clip);
-    lane.map_or_else(|| name.clone(), |lane| format!("{lane} \u{b7} {name}"))
+/// The clips with a picture on one timeline and the track each is on, found
+/// once, and only when one is asked for.
+pub(crate) struct PlacedClips<'a> {
+    timeline: Timeline<'a>,
+    places: OnceCell<HashMap<ClipId, (usize, &'a Clip)>>,
+}
+
+impl<'a> PlacedClips<'a> {
+    pub(crate) const fn on(timeline: Timeline<'a>) -> Self {
+        Self {
+            timeline,
+            places: OnceCell::new(),
+        }
+    }
+
+    fn place(&self, clip: ClipId) -> Option<(usize, &'a Clip)> {
+        let places = self.places.get_or_init(|| {
+            (self.timeline.tracks.iter().enumerate())
+                .filter(|(_, track)| track.kind == TrackKind::Video)
+                .flat_map(|(index, track)| track.clips.iter().map(move |clip| (index, clip)))
+                .map(|(index, clip)| (clip.id, (index, clip)))
+                .collect()
+        });
+        places.get(&clip).copied()
+    }
+
+    /// The track a clip is on, then its name.
+    fn name(&self, clip: ClipId) -> Option<String> {
+        let (index, clip) = self.place(clip)?;
+        let lane = lane_caption(&self.timeline.tracks[index], index).0;
+        let name = clip_name(self.timeline.project, clip);
+        Some(format!("{lane} \u{b7} {name}"))
+    }
 }
 
 /// The Inspector's "Parent" row, for a clip on a video track. `at` is the frame
@@ -68,12 +97,11 @@ pub(crate) fn section(
     let mut chosen = link.clip;
     ui.horizontal(|ui| {
         ui.label("Parent");
-        let parent = chosen.and_then(|id| document.clip(id));
-        let shown =
-            parent.map_or_else(|| "None".to_owned(), |parent| placed_name(document, parent));
+        let placed = PlacedClips::on(document.timeline());
+        let shown = (chosen.and_then(|id| placed.name(id))).unwrap_or_else(|| "None".to_owned());
         let picker = egui::ComboBox::from_id_salt(("clip-parent", clip.id.0))
             .selected_text(shown)
-            .show_ui(ui, |ui| choices(ui, document, clip, &mut chosen));
+            .show_ui(ui, |ui| choices(ui, &placed, clip, &mut chosen));
         record_strip_rect("clip_parent", picker.response.rect);
         if link.offset != ParentOffset::NONE {
             let reset = ui.button("Reset offset");
@@ -98,11 +126,11 @@ pub(crate) fn section(
     }
 }
 
-fn choices(ui: &mut egui::Ui, document: &Document, clip: &Clip, chosen: &mut Option<ClipId>) {
+fn choices(ui: &mut egui::Ui, placed: &PlacedClips<'_>, clip: &Clip, chosen: &mut Option<ClipId>) {
     let none = ui.selectable_value(chosen, None, "None");
     record_strip_rect("clip_parent_none", none.rect);
-    let choices: Vec<_> = (document.timeline().parent_choices(clip.id).into_iter())
-        .map(|choice| (choice, placed_name(document, choice)))
+    let choices: Vec<_> = (placed.timeline.parent_choices(clip.id).into_iter())
+        .filter_map(|choice| Some((choice, placed.name(choice.id)?)))
         .collect();
     let mut uses = BTreeMap::<&str, usize>::new();
     for (_, name) in &choices {
@@ -111,7 +139,7 @@ fn choices(ui: &mut egui::Ui, document: &Document, clip: &Clip, chosen: &mut Opt
     for (choice, name) in &choices {
         // Several of one name on a track differ by where they start.
         let text = if uses.get(name.as_str()).is_some_and(|uses| *uses > 1) {
-            let start = format_timecode(choice.timeline_start, document.fps);
+            let start = format_timecode(choice.timeline_start, placed.timeline.fps);
             format!("{name} {start}")
         } else {
             name.clone()
@@ -124,7 +152,7 @@ fn choices(ui: &mut egui::Ui, document: &Document, clip: &Clip, chosen: &mut Opt
 /// Name the clip a layer follows, on the layer.
 pub(crate) fn paint_clip_badge(
     painter: &egui::Painter,
-    document: &Document,
+    placed: &PlacedClips<'_>,
     clip: &Clip,
     mut rect: egui::Rect,
 ) {
@@ -132,7 +160,7 @@ pub(crate) fn paint_clip_badge(
     if rect.width() < 48.0 {
         return;
     }
-    let Some(parent) = clip.parent_clip().and_then(|id| document.clip(id)) else {
+    let Some(parent) = clip.parent_clip().and_then(|id| placed.name(id)) else {
         return;
     };
     if clip.track_matte.is_some() {
@@ -140,7 +168,7 @@ pub(crate) fn paint_clip_badge(
         let right = rect.right().min(painter.clip_rect().right());
         rect.max.x = right - rect.width() / 2.0;
     }
-    let text = format!("Parent: {}", placed_name(document, parent));
+    let text = format!("Parent: {parent}");
     crate::track_matte_ui::paint_badge(painter, rect, text, ("clip_parent_badge", clip.id.0));
 }
 
@@ -277,9 +305,16 @@ fn controller_operations(
     Ok(operations)
 }
 
-/// Let go of the layers that follow a clip an edit takes away, so the edit can
-/// be made. They stay where they are on screen at `at`, and it is all one undo
-/// step. Edits core refuses for another reason come back as they were.
+#[cfg(test)]
+thread_local! {
+    /// How often an edit was tried out for layers to let go.
+    static TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Let go of the layers that follow a clip an edit takes away or covers, so the
+/// edit can be made. They stay where they are on screen at `at`, and it is all
+/// one undo step. Edits core refuses for another reason come back as they were,
+/// and so does a followed clip that is moved among the sound.
 pub(crate) fn letting_go(
     document: &Document,
     at: TimeCode,
@@ -289,33 +324,34 @@ pub(crate) fn letting_go(
     if !document.timeline().video_clips().any(follows) {
         return operations;
     }
+    #[cfg(test)]
+    TRIED.set(TRIED.get() + 1);
     let mut working = document.clone();
     let mut planned = Vec::with_capacity(operations.len());
     for operation in &operations {
-        loop {
-            let parent = match operation.apply(&mut working) {
-                Ok(()) => break,
-                Err(OpError::MissingClipParent { parent, .. }) => parent,
-                Err(_) => return operations,
-            };
-            // Only their links matter to what comes next. Core works out the
-            // offsets when it applies the plan.
-            let children = (working.tracks.iter_mut())
-                .flat_map(|track| &mut track.clips)
-                .filter(|clip| clip.parent_clip() == Some(parent));
-            let before = planned.len();
-            for clip in children {
-                clip.parent = None;
-                planned.push(Operation::SetClipParent {
-                    clip: clip.id,
-                    parent: None,
-                    keep_at: Some(at),
-                    offset: None,
-                });
+        match operation.apply(&mut working) {
+            Ok(()) => {}
+            Err(OpError::MissingClipParent { .. }) => {
+                let lost = kinewright_core::parents_taken_away(&working, operation);
+                let children = (working.tracks.iter_mut())
+                    .flat_map(|track| &mut track.clips)
+                    .filter(|clip| clip.parent_clip().is_some_and(|id| lost.contains(&id)));
+                // Only their links matter to what comes next. Core works out
+                // the offsets when it applies the plan.
+                for clip in children {
+                    clip.parent = None;
+                    planned.push(Operation::SetClipParent {
+                        clip: clip.id,
+                        parent: None,
+                        keep_at: Some(at),
+                        offset: None,
+                    });
+                }
+                if operation.apply(&mut working).is_err() {
+                    return operations;
+                }
             }
-            if planned.len() == before {
-                return operations;
-            }
+            Err(_) => return operations,
         }
         planned.push(operation.clone());
     }
@@ -360,9 +396,8 @@ pub(crate) fn notice(before: &Document, after: &Document) -> Option<String> {
         [] => {}
         [(parent, count)] => {
             let name = (before.timelines())
-                .flat_map(|timeline| timeline.video_clips())
-                .find(|clip| clip.id == **parent)
-                .map_or_else(|| "a clip".to_owned(), |clip| placed_name(before, clip));
+                .find_map(|timeline| PlacedClips::on(timeline).name(**parent))
+                .unwrap_or_else(|| "a clip".to_owned());
             let verb = if **count == 1 { "follows" } else { "follow" };
             said.push(format!("{} no longer {verb} {name}", layers(**count)));
         }

@@ -1323,8 +1323,13 @@ impl KinewrightApp {
             return;
         };
         let session = self.focused();
-        match crate::selection::delete_operations(session.view(), &session.selection(), ripple) {
-            Ok(operations) => self.send_operations(operations),
+        match crate::selection::delete_operations(
+            session.view(),
+            &session.selection(),
+            ripple,
+            session.position,
+        ) {
+            Ok(operations) => self.send_planned_operations(operations),
             Err(error) => {
                 self.note_label(
                     LabelIncident::Operations,
@@ -1743,6 +1748,7 @@ impl KinewrightApp {
                     // While a drag is held, every lane shows what releasing it
                     // would produce.
                     let document = Arc::clone(&drag.shown);
+                    let placed = crate::parent_ui::PlacedClips::on(document.timeline());
                     for (lane_index, track_index) in lanes.iter().copied().enumerate() {
                         let Some(track) = document.tracks.get(track_index) else {
                             continue;
@@ -2431,9 +2437,7 @@ impl KinewrightApp {
                             crate::track_matte_ui::paint_clip_badge(
                                 &painter, &document, clip, draw_rect,
                             );
-                            crate::parent_ui::paint_clip_badge(
-                                &painter, &document, clip, draw_rect,
-                            );
+                            crate::parent_ui::paint_clip_badge(&painter, &placed, clip, draw_rect);
                             if let Some(band) = envelope_kind
                                 .filter(|_| envelope_shown)
                                 .and_then(|kind| envelope_band_rect(draw_rect, kind))

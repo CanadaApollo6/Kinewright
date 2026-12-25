@@ -789,6 +789,42 @@ fn breaking_apart_restores_the_clips_or_says_why_it_cannot() {
 }
 
 #[test]
+fn breaking_a_followed_shot_lets_its_layers_go() {
+    let (mut bench, _) = Bench::with_shot();
+    let shown = bench.app.focused().selected_clip.unwrap();
+    let track = bench.view().next_track_id().unwrap();
+    let layer = bench.view().next_clip_id().unwrap();
+    bench.app.send_operations(vec![
+        Operation::AddTrack {
+            track: crate::timeline_ui::empty_track(track, TrackKind::Video),
+        },
+        Operation::AddSolidClip {
+            track,
+            timeline_start: TimeCode(60),
+            duration: TimeCode(60),
+            color: kinewright_core::SolidColor { r: 9, g: 9, b: 9 },
+        },
+        Operation::SetClipParent {
+            clip: layer,
+            parent: Some(shown),
+            keep_at: None,
+            offset: None,
+        },
+    ]);
+    bench.settle();
+    let before = bench.real().clone();
+    assert_eq!(before.clip(layer).unwrap().parent_clip(), Some(shown));
+    bench.app.break_shot_apart(shown);
+    bench.settle();
+    let status = &bench.app.status;
+    assert!(bench.real().clip(shown).is_none(), "{status}");
+    assert_eq!(bench.real().clip(layer).unwrap().parent_clip(), None);
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(*bench.real(), before, "one undo step");
+}
+
+#[test]
 fn the_breadcrumb_steps_out_to_the_part_clicked() {
     let (mut bench, outer) = Bench::with_shot();
     bench.open(outer);

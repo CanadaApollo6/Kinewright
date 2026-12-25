@@ -640,6 +640,38 @@ mod tests {
         assert_eq!(track_segments(&document, TrackId(2)), expected);
     }
 
+    /// A word cut takes the middle out of a parent, and a second one the rest.
+    #[test]
+    fn layers_keep_following_what_a_word_cut_leaves_and_are_let_go_with_the_last_part() {
+        let mut document = fixture();
+        document.tracks.truncate(2);
+        let mut title = clip(9, AssetId(1), None);
+        title.content = ClipContent::Title(kinewright_core::Title::default());
+        title.asset = kinewright_core::AssetId(0);
+        title.parent = Some(Box::new(kinewright_core::ParentLink {
+            clip: Some(ClipId(1)),
+            ..kinewright_core::ParentLink::default()
+        }));
+        document.tracks.push(Track {
+            id: TrackId(8),
+            kind: TrackKind::Video,
+            name: None,
+            sync_lock: false,
+            clips: vec![title],
+        });
+        document.validate().unwrap();
+        let follows = |document: &Document| document.clip(ClipId(9)).unwrap().parent_clip();
+        let mut cut_once = document.clone();
+        let edits = transcript_word_cut_operations(&document, &[cut(1, 0, 60)]).unwrap();
+        apply_batch(&mut cut_once, &edits).unwrap();
+        let rest = cut_once.tracks[0].clips[0].id;
+        assert_eq!(follows(&cut_once), Some(rest));
+        let edits = transcript_word_cut_operations(&document, &[cut(1, 0, 120)]).unwrap();
+        apply_batch(&mut document, &edits).unwrap();
+        assert!(document.tracks[0].clips.is_empty());
+        assert_eq!(follows(&document), None);
+    }
+
     #[test]
     fn unlocked_track_is_untouched_and_markers_shift_once() {
         let mut document = fixture();

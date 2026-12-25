@@ -3067,7 +3067,7 @@ impl KinewrightApp {
         };
         if !planned.is_empty() {
             planned.push(operation);
-            self.send_operation_values(planned, false);
+            self.send_planned_values(planned, false);
             return;
         }
         // The operation names the narrowest subject the refusal is about, but
@@ -3714,7 +3714,18 @@ impl KinewrightApp {
             return;
         }
         let session = self.focused();
-        let operations = crate::parent_ui::letting_go(session.view(), session.position, operations);
+        let planned = crate::parent_ui::letting_go(session.view(), session.position, operations);
+        self.send_planned_values(planned, matches_document);
+    }
+
+    /// Send edits that already let go of the layers of what they take away.
+    pub(crate) fn send_planned_operations(&mut self, operations: Vec<Operation>) {
+        if !self.refuse_ja1_manual_edit() {
+            self.send_planned_values(operations, false);
+        }
+    }
+
+    fn send_planned_values(&mut self, operations: Vec<Operation>, matches_document: bool) {
         let count = operations.len();
         if count == 0 {
             return;

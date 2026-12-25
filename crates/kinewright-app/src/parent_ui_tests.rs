@@ -228,9 +228,10 @@ fn a_layer_shows_the_name_of_what_it_follows_beside_its_matte() {
         crate::theme::install(&ctx);
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 36.0));
+            let placed = PlacedClips::on(document.timeline());
             for clip in document.tracks.iter().flat_map(|track| &track.clips) {
                 crate::track_matte_ui::paint_clip_badge(ui.painter(), document, clip, rect);
-                paint_clip_badge(ui.painter(), document, clip, rect);
+                paint_clip_badge(ui.painter(), &placed, clip, rect);
             }
         });
         (
@@ -559,3 +560,6 @@ fn a_change_to_a_parent_marks_the_layers_it_carries() {
     };
     assert_eq!(marks(faded), [(0, 100)]);
 }
+
+#[path = "parent_ui_tests/taking_away.rs"]
+mod taking_away;
