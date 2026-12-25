@@ -8,6 +8,8 @@
 //!
 //! Design: `docs/MO3-COMPOSITE-SHOTS.md`, "Layer parenting".
 
+mod carried;
+mod cuts;
 mod placement;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -15,13 +17,13 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub use carried::{CarriedLayers, slipped_layers};
+pub(crate) use cuts::{Heirs, after_split, hand_over};
 pub use placement::{ParentOffset, Placement};
 
 use crate::composite::Timeline;
 use crate::operation::find_clip;
-use crate::{
-    AutomationCurve, Clip, ClipId, Document, Effect, OpError, TimeCode, TrackId, TrackKind,
-};
+use crate::{Clip, ClipId, Document, OpError, Operation, TimeCode, TrackKind};
 
 /// How many layers may follow one another, counting every parent above a layer.
 pub const PARENT_DEPTH_MAX: usize = 16;
@@ -67,8 +69,7 @@ impl<'a> Parents<'a> {
             if wanted.is_empty() {
                 break;
             }
-            let found: Vec<_> = (timeline.tracks.iter())
-                .flat_map(|track| &track.clips)
+            let found: Vec<_> = (timeline.video_clips())
                 .filter(|clip| wanted.contains(&clip.id))
                 .collect();
             clips.extend(found.iter().map(|clip| (clip.id, *clip)));
@@ -85,8 +86,21 @@ impl<'a> Parents<'a> {
     /// offset.
     #[must_use]
     pub fn carrier(&self, clip: &Clip, at: TimeCode) -> Option<Placement> {
-        let link = clip.parent.as_deref()?;
-        Some(self.carry(Placement::FULL_FRAME, Some(link), at))
+        let link = *clip.parent.as_deref()?;
+        let steps = carried::steps(Some(link), |id| self.clips.get(&id).copied());
+        let frame = self.timeline.resolution;
+        Some(carried::carry(Placement::FULL_FRAME, steps, at, frame))
+    }
+
+    /// Whether what carries a clip has keys, so that it can take the clip
+    /// elsewhere from one frame to the next.
+    #[must_use]
+    pub fn carrier_has_keys(&self, clip: &Clip) -> bool {
+        (self.above(clip))
+            .flat_map(|parent| cuts::transforms(&parent.effects))
+            .any(|effect| {
+                effect.enabled_curve.is_some() || effect.enabled && !effect.keyframes.is_empty()
+            })
     }
 
     #[must_use]
@@ -95,35 +109,9 @@ impl<'a> Parents<'a> {
     }
 
     /// Every clip above this one, the nearest first.
-    pub(crate) fn above(&self, clip: &Clip) -> impl Iterator<Item = &'a Clip> {
+    pub fn above(&self, clip: &Clip) -> impl Iterator<Item = &'a Clip> {
         let next = |clip: &Clip| self.clips.get(&clip.parent_clip()?).copied();
         std::iter::successors(next(clip), move |clip| next(clip)).take(PARENT_DEPTH_MAX)
-    }
-
-    /// Take a picture up the chain that starts at `link`.
-    fn carry<'l>(
-        &self,
-        mut picture: Placement,
-        mut link: Option<&'l ParentLink>,
-        at: TimeCode,
-    ) -> Placement
-    where
-        'a: 'l,
-    {
-        let frame = self.timeline.resolution;
-        for _ in 0..=PARENT_DEPTH_MAX {
-            let Some(up) = link else { break };
-            if up.offset != ParentOffset::NONE {
-                picture = up.offset.placement(frame).after(&picture);
-            }
-            let Some(parent) = up.clip.and_then(|id| self.clips.get(&id)) else {
-                break;
-            };
-            let local = TimeCode(at.0.saturating_sub(parent.timeline_start.0));
-            picture = Placement::of(&parent.effects, local, frame).after(&picture);
-            link = parent.parent.as_deref();
-        }
-        picture
     }
 }
 
@@ -140,12 +128,6 @@ impl<'a> Timeline<'a> {
         (self.tracks.iter())
             .filter(|track| track.kind == TrackKind::Video)
             .flat_map(|track| &track.clips)
-    }
-
-    /// The clips that follow `clip` directly, in track order.
-    pub fn followers(&self, clip: ClipId) -> impl Iterator<Item = &'a Clip> + use<'a> {
-        self.video_clips()
-            .filter(move |other| other.parent_clip() == Some(clip))
     }
 
     /// The clips that `clip` could follow, in track order: every other one with
@@ -294,138 +276,25 @@ pub(crate) fn validate(timeline: Timeline<'_>) -> Result<(), OpError> {
     Ok(())
 }
 
-/// A clip was cut in two at `at`. Layers that start at the cut or later follow
-/// the right part. If the clip follows one that was cut there too, its right
-/// part follows the right part of that. Both parts of a clip move alike, so
-/// nothing moves now, and a later edit that shifts what comes after the cut
-/// takes parents and children along together.
-pub(crate) fn after_split(doc: &mut Document, left: ClipId, right: ClipId, at: TimeCode) {
-    for clip in doc.tracks.iter_mut().flat_map(|track| &mut track.clips) {
-        if clip.timeline_start >= at
-            && let Some(link) = clip.parent.as_deref_mut()
-            && link.clip == Some(left)
-        {
-            link.clip = Some(right);
-        }
+/// The clips that others follow and that `operation` would take off the
+/// timeline `document` is open at without a part of them to take over. It is
+/// refused with [`OpError::MissingClipParent`] until nothing follows them. A
+/// followed clip that would only lose its picture is not one of these.
+#[must_use]
+pub fn parents_taken_away(document: &Document, operation: &Operation) -> BTreeSet<ClipId> {
+    let mut trial = document.clone();
+    match crate::operation::apply_edit(operation, &mut trial) {
+        Ok(()) | Err(OpError::MissingClipParent { .. }) => {}
+        Err(_) => return BTreeSet::new(),
     }
-    let timeline = doc.timeline();
-    let Some(cut) = doc.clip(right) else { return };
-    let Some(parent) = cut.parent_clip() else {
-        return;
-    };
-    let track = (timeline.tracks.iter())
-        .find(|track| track.clips.iter().any(|clip| clip.id == parent))
-        .map(|track| &track.clips);
-    let next = track.and_then(|clips| {
-        let old = clips.iter().find(|clip| clip.id == parent)?;
-        // A clip that is being pasted at the cut can start there as well.
-        let next = clips.iter().find(|clip| {
-            clip.timeline_start == at
-                && clip.source_range.start == old.source_range.end
-                && one_piece(timeline, old, clip, PARENT_DEPTH_MAX)
-        })?;
-        (doc.clip_end(old).ok()? == at).then_some(next.id)
-    });
-    if let Some(next) = next
-        && let Ok((track, index)) = find_clip(doc, right)
-        && let Some(link) = doc.tracks[track].clips[index].parent.as_deref_mut()
-    {
-        link.clip = Some(next);
-    }
-}
-
-/// The clips in `gone` are about to be taken off their tracks. `taken` is one
-/// that is off already, with the track it was on. Layers that followed one of
-/// them follow another part of the same clip, when one stays and moves alike.
-/// Others keep the link, and the edit is refused unless they go too.
-pub(crate) fn hand_over(
-    doc: &mut Document,
-    taken: Option<(TrackId, &Clip)>,
-    gone: &HashSet<ClipId>,
-) {
-    let followed: BTreeSet<_> = (doc.timeline().video_clips())
-        .filter(|clip| !gone.contains(&clip.id))
+    let left: HashSet<_> = (trial.timeline().tracks.iter())
+        .flat_map(|track| &track.clips)
+        .map(|clip| clip.id)
+        .collect();
+    (trial.timeline().video_clips())
         .filter_map(Clip::parent_clip)
-        .filter(|parent| gone.contains(parent))
-        .collect();
-    if followed.is_empty() {
-        return;
-    }
-    let timeline = doc.timeline();
-    let heirs: BTreeMap<_, _> = (timeline.tracks.iter())
-        .flat_map(|track| track.clips.iter().map(move |clip| (track.id, clip)))
-        .chain(taken)
-        .filter(|(_, clip)| followed.contains(&clip.id))
-        .filter_map(|(on, old)| {
-            let track = timeline.tracks.iter().find(|track| track.id == on)?;
-            let heir = (track.clips.iter())
-                .filter(|clip| !gone.contains(&clip.id))
-                .find(|clip| one_piece(timeline, old, clip, PARENT_DEPTH_MAX))?;
-            Some((old.id, heir.id))
-        })
-        .collect();
-    for link in (doc.tracks.iter_mut())
-        .flat_map(|track| &mut track.clips)
-        .filter_map(|clip| clip.parent.as_deref_mut())
-    {
-        if let Some(heir) = link.clip.and_then(|clip| heirs.get(&clip)) {
-            link.clip = Some(*heir);
-        }
-    }
-}
-
-/// Whether two clips are parts of one that was cut, and move alike at every
-/// frame of their timeline.
-fn one_piece(timeline: Timeline<'_>, a: &Clip, b: &Clip, depth: usize) -> bool {
-    let offset = |clip: &Clip| clip.parent.as_deref().map(|link| link.offset);
-    a.content == b.content
-        && a.asset == b.asset
-        && a.speed_percent == b.speed_percent
-        && offset(a) == offset(b)
-        && same_motion(a, b)
-        && match (a.parent_clip(), b.parent_clip()) {
-            (None, None) => true,
-            (Some(a), Some(b)) if a == b => true,
-            (Some(a), Some(b)) if depth > 0 => {
-                let find = |id| timeline.video_clips().find(|clip| clip.id == id);
-                (find(a).zip(find(b))).is_some_and(|(a, b)| one_piece(timeline, a, b, depth - 1))
-            }
-            _ => false,
-        }
-}
-
-/// Whether two clips' transforms do the same at every frame of the timeline.
-fn same_motion(a: &Clip, b: &Clip) -> bool {
-    let starts = [a.timeline_start, b.timeline_start];
-    let same_curve = |a: &AutomationCurve, b: &AutomationCurve| {
-        a.keyframes.len() == b.keyframes.len()
-            && (a.keyframes.iter().zip(&b.keyframes)).all(|(a, b)| {
-                a.at.0.saturating_add(starts[0].0) == b.at.0.saturating_add(starts[1].0)
-                    && a.value == b.value
-                    && a.interpolation == b.interpolation
-            })
-            // One key holds its value wherever it is.
-            || matches!(
-                (a.keyframes.as_slice(), b.keyframes.as_slice()),
-                ([a], [b]) if a.value == b.value
-            )
-    };
-    let [a, b]: [Vec<&Effect>; 2] = [a, b].map(|clip| {
-        (clip.effects.iter())
-            .filter(|effect| effect.name == "transform")
-            .collect()
-    });
-    a.len() == b.len()
-        && a.iter().zip(&b).all(|(a, b)| {
-            a.enabled == b.enabled
-                && a.parameters == b.parameters
-                && a.keyframes.keys().eq(b.keyframes.keys())
-                && (a.keyframes.values().zip(b.keyframes.values())).all(|(a, b)| same_curve(a, b))
-                && match (&a.enabled_curve, &b.enabled_curve) {
-                    (Some(a), Some(b)) => same_curve(a, b),
-                    (a, b) => a.is_none() && b.is_none(),
-                }
-        })
+        .filter(|parent| !left.contains(parent))
+        .collect()
 }
 
 /// Refuse to put a layer in a shot without what it follows, or the other way
@@ -478,81 +347,4 @@ pub(crate) fn after_break(
             reason: "a layer inside follows one in the part of the shot that is trimmed away",
         }),
     }
-}
-
-/// The clips that an edit moved in time against a parent that moves, so that
-/// they are now carried elsewhere. Clips the edit gave another parent, or an
-/// offset, are left out.
-#[must_use]
-pub fn slipped_layers(before: &Document, after: &Document) -> Vec<ClipId> {
-    let mut slipped = Vec::new();
-    for new in after.timelines() {
-        let children: Vec<_> = (new.video_clips())
-            .filter(|clip| clip.parent_clip().is_some())
-            .collect();
-        if children.is_empty() {
-            continue;
-        }
-        let Some(old) = before.timelines().find(|timeline| timeline.id == new.id) else {
-            continue;
-        };
-        let ids: BTreeSet<_> = children.iter().map(|clip| clip.id).collect();
-        let were: BTreeMap<_, _> = (old.video_clips())
-            .filter(|clip| ids.contains(&clip.id))
-            .map(|clip| (clip.id, clip))
-            .collect();
-        let parents = [
-            Parents::of(old, were.values().copied()),
-            Parents::of(new, children.iter().copied()),
-        ];
-        slipped.extend(
-            (children.iter())
-                .filter(|child| {
-                    were.get(&child.id).is_some_and(|was| {
-                        was.parent == child.parent && slid(&parents, [was, child])
-                    })
-                })
-                .map(|child| child.id),
-        );
-    }
-    slipped
-}
-
-/// Whether the keys of a parent up the chain lie at another distance from the
-/// clip than they did, because one of the two was moved in time.
-fn slid(parents: &[Parents<'_>; 2], clips: [&Clip; 2]) -> bool {
-    let distance = |parent: &Clip, clip: &Clip| {
-        let first = (parent.effects.iter())
-            .filter(|effect| effect.name == "transform")
-            .flat_map(|effect| effect.keyframes.values().chain(&effect.enabled_curve))
-            .filter(|curve| curve.keyframes.len() > 1)
-            .filter_map(|curve| curve.keyframes.first())
-            .map(|key| key.at.0)
-            .min()?;
-        let own = clip.timeline_start.0;
-        Some(parent.timeline_start.0.saturating_add(first) - own)
-    };
-    // The frame of its source a clip shows first moves with a trimmed start.
-    let trimmed = clips[0].source_range.start != clips[1].source_range.start;
-    let mut up = clips;
-    for _ in 0..PARENT_DEPTH_MAX {
-        let next = [0, 1].map(|side| {
-            (up[side].parent_clip()).and_then(|id| parents[side].clips.get(&id).copied())
-        });
-        let [Some(old), Some(new)] = next else {
-            return false;
-        };
-        let moved = old.timeline_start != new.timeline_start
-            || clips[0].timeline_start != clips[1].timeline_start;
-        if moved && !trimmed && old.id == new.id {
-            let pair = [distance(old, clips[0]), distance(new, clips[1])];
-            if let [Some(old), Some(new)] = pair
-                && old != new
-            {
-                return true;
-            }
-        }
-        up = [old, new];
-    }
-    false
 }

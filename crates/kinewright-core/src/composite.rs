@@ -318,7 +318,10 @@ impl Document {
         }
     }
 
-    fn stored_timeline<'a>(&'a self, shot: &'a CompositeShot) -> Timeline<'a> {
+    /// The timeline of `shot`, which may be a changed copy that is not in the
+    /// project.
+    #[must_use]
+    pub fn stored_timeline<'a>(&'a self, shot: &'a CompositeShot) -> Timeline<'a> {
         Timeline {
             project: self,
             id: shot.id,
@@ -1461,9 +1464,11 @@ pub(crate) fn break_composite(doc: &mut Document, clips: &[ClipId]) -> Result<()
     let copies = doc.tracks.iter_mut().flat_map(|track| &mut track.clips);
     track_matte::rename(copies, &landed);
     parenting::after_break(doc, &pairs, shown[0].1.id)?;
+    let gone = clips.iter().copied().collect();
+    parenting::hand_over(doc, &gone, &pairs.values().copied().collect());
     // Last, so that no copy takes the id of a clip it replaces.
     for track in &mut doc.tracks {
-        track.clips.retain(|clip| !clips.contains(&clip.id));
+        track.clips.retain(|clip| !gone.contains(&clip.id));
     }
     Ok(())
 }
@@ -1537,9 +1542,6 @@ fn check_breakable(doc: &Document, shown: &[(TrackId, Clip)]) -> Result<Composit
         }
         if clip.parent.is_some() {
             return refuse("it follows another clip, or keeps an offset to one");
-        }
-        if doc.timeline().followers(clip.id).next().is_some() {
-            return refuse("another clip follows it");
         }
         let heard = (shot.tracks.iter())
             .filter(|track| track.kind == kind)

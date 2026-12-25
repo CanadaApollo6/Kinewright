@@ -1656,7 +1656,7 @@ fn apply_unchecked(operation: &Operation, doc: &mut Document) -> Result<(), OpEr
 }
 
 #[allow(clippy::too_many_lines)]
-fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<(), OpError> {
+pub(crate) fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<(), OpError> {
     match operation {
         Operation::SetMotionTrack { name, track } => {
             crate::motion_track::set(doc, name, track.as_deref())
@@ -2870,6 +2870,16 @@ fn add_freeze_frame(
 }
 
 fn split_clip(doc: &mut Document, clip_id: ClipId, at: TimeCode) -> Result<(), OpError> {
+    split_clip_beside(doc, clip_id, at, &HashSet::new())
+}
+
+/// The same while the clips in `pasted` are being put on the tracks.
+fn split_clip_beside(
+    doc: &mut Document,
+    clip_id: ClipId,
+    at: TimeCode,
+    pasted: &HashSet<ClipId>,
+) -> Result<(), OpError> {
     let (track_index, clip_index) = find_clip(doc, clip_id)?;
     let original = doc.tracks[track_index].clips[clip_index].clone();
     let end = doc.clip_end(&original)?;
@@ -2920,13 +2930,15 @@ fn split_clip(doc: &mut Document, clip_id: ClipId, at: TimeCode) -> Result<(), O
     right.timeline_start = at;
     right.transition_in = None;
     if let ClipContent::Title(title) = &mut doc.tracks[track_index].clips[clip_index].content {
-        title.fade_in_frames = title.fade_in_frames.min(offset);
-        title.fade_out_frames = TimeCode::ZERO;
+        let parts = title.divided_by_a_cut();
+        *parts.fade_in_frames = (*parts.fade_in_frames).min(offset);
+        *parts.fade_out_frames = TimeCode::ZERO;
     }
     if let ClipContent::Title(title) = &mut right.content {
-        title.fade_in_frames = TimeCode::ZERO;
         let right_duration = end.checked_sub(at).ok_or(OpError::TimeOverflow)?;
-        title.fade_out_frames = title.fade_out_frames.min(right_duration);
+        let parts = title.divided_by_a_cut();
+        *parts.fade_in_frames = TimeCode::ZERO;
+        *parts.fade_out_frames = (*parts.fade_out_frames).min(right_duration);
     }
     doc.tracks[track_index].clips[clip_index].audio_fade_out_frames = TimeCode::ZERO;
     right.audio_fade_in_frames = TimeCode::ZERO;
@@ -2943,7 +2955,7 @@ fn split_clip(doc: &mut Document, clip_id: ClipId, at: TimeCode) -> Result<(), O
         .position(|clip| clip.id == clip_id)
         .ok_or(OpError::MissingClip(clip_id))?;
     survive_clip_edit(doc, track_index, left_index, TimeCode::ZERO)?;
-    crate::parenting::after_split(doc, clip_id, new_id, at);
+    crate::parenting::after_split(doc, clip_id, new_id, at, pasted);
     Ok(())
 }
 
@@ -3392,10 +3404,8 @@ pub(crate) fn clear_track_range(
             let end = doc.clip_end(clip).ok()?;
             (clip.timeline_start >= range.start && end <= range.end).then_some(clip.id)
         })
-        .collect::<Vec<_>>();
-    for clip in remove {
-        delete_clip(doc, clip)?;
-    }
+        .collect::<HashSet<_>>();
+    delete_clips(doc, &remove, &HashSet::new());
     crate::motion_track::drop_dangling_links(doc);
     crate::composite::drop_missing_template_fields(doc);
     Ok(())
@@ -3707,7 +3717,7 @@ fn rebase_clip_automation(clip: &mut Clip, delta_local: TimeCode, new_duration: 
         )));
     }
     if let ClipContent::Title(title) = &mut clip.content
-        && let Some(curve) = title.words_revealed_curve.as_deref_mut()
+        && let Some(curve) = title.divided_by_a_cut().words_revealed_curve.as_deref_mut()
     {
         *curve = crate::rebase_clip_curve_keep_outside(curve, delta_local);
     }
@@ -3943,11 +3953,18 @@ fn source_start_for_project_duration(
 }
 
 fn delete_clip(doc: &mut Document, clip_id: ClipId) -> Result<(), OpError> {
-    let (track_index, clip_index) = find_clip(doc, clip_id)?;
-    let removed = doc.tracks[track_index].clips.remove(clip_index);
-    let on = doc.tracks[track_index].id;
-    crate::parenting::hand_over(doc, Some((on, &removed)), &HashSet::from([clip_id]));
+    find_clip(doc, clip_id)?;
+    delete_clips(doc, &HashSet::from([clip_id]), &HashSet::new());
     Ok(())
+}
+
+/// Take clips off their tracks in one edit. Layers that followed one follow a
+/// part of it that stays, never one of the clips just `pasted`.
+fn delete_clips(doc: &mut Document, gone: &HashSet<ClipId>, pasted: &HashSet<ClipId>) {
+    crate::parenting::hand_over(doc, gone, pasted);
+    for track in &mut doc.tracks {
+        track.clips.retain(|clip| !gone.contains(&clip.id));
+    }
 }
 
 fn ripple_delete_clip(doc: &mut Document, clip_id: ClipId) -> Result<(), OpError> {
@@ -3959,7 +3976,7 @@ fn ripple_delete_clip(doc: &mut Document, clip_id: ClipId) -> Result<(), OpError
         .checked_add(duration)
         .ok_or(OpError::TimeOverflow)?;
     let source_track = doc.tracks[track_index].id;
-    doc.tracks[track_index].clips.remove(clip_index);
+    delete_clip(doc, clip_id)?;
     let mut rippled = HashSet::new();
     for track in &mut doc.tracks {
         if track.id != source_track && !track.sync_lock {
@@ -3978,11 +3995,6 @@ fn ripple_delete_clip(doc: &mut Document, clip_id: ClipId) -> Result<(), OpError
         }
     }
     let start = removed.timeline_start;
-    crate::parenting::hand_over(
-        doc,
-        Some((source_track, &removed)),
-        &HashSet::from([clip_id]),
-    );
     ripple_track_automation(doc, &rippled, |curve| {
         ripple_delete_curve(curve, start, ripple_point, duration)
     });

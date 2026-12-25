@@ -415,6 +415,14 @@ pub struct FreezeFrame {
 }
 
 impl ClipContent {
+    /// Whether the two could be what two parts of one clip that was cut show.
+    pub(crate) fn is_alike_but_for_a_cut(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Title(one), Self::Title(two)) => one.is_alike_but_for_a_cut(two),
+            (one, two) => one == two,
+        }
+    }
+
     #[must_use]
     pub const fn is_media(&self) -> bool {
         matches!(self, Self::Media)

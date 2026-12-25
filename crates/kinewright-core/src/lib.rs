@@ -306,7 +306,8 @@ pub use operation::{
     is_hold_only_parameter,
 };
 pub use parenting::{
-    PARENT_DEPTH_MAX, ParentLink, ParentOffset, Parents, Placement, slipped_layers,
+    CarriedLayers, PARENT_DEPTH_MAX, ParentLink, ParentOffset, Parents, Placement,
+    parents_taken_away, slipped_layers,
 };
 pub use project_format::{
     FormatCheck, PROJECT_MAX_FPS, PROJECT_SIDE_RANGE, PlacedLayer, SizeChange, check_format,

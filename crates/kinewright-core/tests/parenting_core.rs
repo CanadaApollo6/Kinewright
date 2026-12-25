@@ -697,12 +697,16 @@ fn a_shot_takes_a_layer_and_what_it_follows_together() {
         color,
     };
     edit(&mut document, &solid).unwrap();
-    for (child, parent) in [(shown[0].0, other), (other, shown[0].0)] {
+    let refusal = |child, parent| {
         let mut document = document.clone();
         edit(&mut document, &follow(child, parent, 0)).unwrap();
-        let error = edit(&mut document, &open).unwrap_err();
-        assert!(matches!(error, OpError::CompositeNotBreakable { .. }));
-    }
+        edit(&mut document, &open).unwrap_err()
+    };
+    let error = refusal(shown[0].0, other);
+    assert!(matches!(error, OpError::CompositeNotBreakable { .. }));
+    // Followed by another clip, it is a parent that would go.
+    let error = refusal(other, shown[0].0);
+    assert!(matches!(error, OpError::MissingClipParent { .. }));
 }
 
 /// xorshift, so a failure can be run again.
@@ -851,7 +855,15 @@ fn thousands_of_layers_can_follow_one() {
     split.apply(&mut document).unwrap();
     let delete = Operation::DeleteClip { clip: ClipId(1) };
     delete.apply(&mut document).unwrap();
-    assert_eq!(document.timeline().followers(ClipId(4_002)).count(), 4_000);
+    let following = (document.timeline().video_clips())
+        .filter(|clip| clip.parent_clip() == Some(ClipId(4_002)));
+    assert_eq!(following.count(), 4_000);
     assert_eq!(document.timeline().parent_choices(ClipId(4_002)).len(), 0);
     assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
 }
+
+#[path = "parenting/cuts.rs"]
+mod cuts;
+
+#[path = "parenting/scale.rs"]
+mod scale;

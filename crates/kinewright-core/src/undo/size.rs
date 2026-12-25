@@ -584,6 +584,8 @@ mod tests {
         let mut document = footage(2_000, &[]);
         let part = ClipId(u64::MAX - 1);
         document.tracks[0].clips[1].id = part;
+        // The second clip goes on where the first ends, as after a cut.
+        document.tracks[0].clips[1].source_range = TimeCode(1)..TimeCode(2);
         for clip in document
             .tracks
             .iter_mut()
