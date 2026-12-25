@@ -5,7 +5,8 @@ name: CI
 #         per tested tree (scripts/ci_scope.py):
 #         archived libtest partitions with slow tests skipped, clippy and fmt.
 #   slow  the tests that each take a minute or more (end-to-end scenarios, loudness
-#         measurement, wire-limit probes): a push to main, a manual run, or a push
+#         measurement, wire-limit probes): a push to main whose tree no branch
+#         run has already passed, a manual run, or a push
 #         whose head commit message contains `[slow-tier]`.
 # A push that changes only documentation runs nothing. release.yml is not
 # affected: it triggers on `v*` tags only, which paths-ignore does not filter.
@@ -32,7 +33,8 @@ concurrency:
 
 jobs:
   # A pull request run defers to the push run of the same commit when both would
-  # test the same tree. Every other event tests its commit.
+  # test the same tree. A merge to main defers to the branch run that already passed
+  # both tiers on the same tree. Every other event tests its commit.
   scope:
     name: Choose the run that tests this commit
     runs-on: ubuntu-24.04
@@ -41,13 +43,13 @@ jobs:
       contents: read
       actions: read
     outputs:
-      run: ${{ steps.pull-request.outputs.run || 'true' }}
-      summary: ${{ steps.pull-request.outputs.summary }}
+      run: ${{ steps.scope.outputs.run || 'true' }}
+      summary: ${{ steps.scope.outputs.summary }}
     steps:
-      - if: github.event_name == 'pull_request'
+      - if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         uses: actions/checkout@v4
-      - if: github.event_name == 'pull_request'
-        id: pull-request
+      - if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        id: scope
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B scripts/ci_scope.py

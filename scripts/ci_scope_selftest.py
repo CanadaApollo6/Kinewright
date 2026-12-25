@@ -60,5 +60,55 @@ class Scope(unittest.TestCase):
             self.assertEqual(decide(github([[("completed", "success")]]), event), (None, 0))
 
 
+PASSED = {name: "success" for name in (*ci_scope.PROOF_JOBS, "Linux fast / test (0, 15)")}
+
+
+def merge(files=("crates/app/src/main.rs",), branch_tree="same", jobs=PASSED, unlisted=0, runs=1, renamed_from=None,
+          cached="cohere-v2-Linux-X64-ubuntu24-1.2-key", parents=("base", "branch")):
+    """Serve GitHub's view of a push to main."""
+    def get(path):
+        if "/git/commits/" in path:
+            sha = path.rsplit("/", 1)[1]
+            return {"tree": {"sha": branch_tree if sha == "branch" else "same" if sha == "main" else "old"},
+                    "parents": [{"sha": parent} for parent in parents]}
+        if "/compare/before...main" in path:
+            return {"files": [{"filename": name, "previous_filename": renamed_from} for name in files]}
+        if "/actions/caches" in path:
+            return {"actions_caches": [{"key": cached}]}
+        if path.endswith("/jobs?per_page=100"):
+            return {"total_count": len(jobs) + unlisted,
+                    "jobs": [{"name": name, "conclusion": conclusion} for name, conclusion in jobs.items()]}
+        assert "event=push&status=success&head_sha=branch" in path, path
+        return {"workflow_runs": [{"id": 1, "html_url": "branch-run"}] * runs}
+    return ci_scope.proven_on_branch({"before": "before"}, REPO, "main", "ubuntu24-1.2", get)[0]
+
+
+class Main(unittest.TestCase):
+    def test_defers_to_a_complete_green_branch_run_of_the_same_tree(self):
+        self.assertEqual(merge(), "branch-run")
+
+    def test_tests_here_without_equal_proof(self):
+        for name, change in {
+            "the merge combined two lines of work": {"branch_tree": "other"},
+            "a direct push has no merged branch": {"parents": ("base",)},
+            "a root commit has no parent": {"parents": ()},
+            "the branch never ran the slow tier": {"jobs": PASSED | {"Linux slow / Exact test coverage": "skipped"}},
+            "GitHub listed no jobs": {"jobs": {}},
+            "GitHub listed only some jobs": {"unlisted": 1},
+            "a proof job is missing": {"jobs": {k: v for k, v in PASSED.items() if "recognition" not in k}},
+            "the branch has no green run": {"runs": 0},
+        }.items():
+            with self.subTest(name):
+                self.assertIsNone(merge(**change))
+
+    def test_tests_here_when_main_must_save_caches(self):
+        for files in (["Cargo.lock"], ["crates/app/Cargo.toml"], [".github/workflows/ci.yml"],
+                      ["scripts/build-ffmpeg.py"], ["crates/app/build.rs"], ["crates/kinewright-media/src/display.rs"], ["docs/a.md"] * ci_scope.COMPARE_FILE_LIMIT):
+            with self.subTest(files[0]):
+                self.assertIsNone(merge(files=files))
+        self.assertIsNone(merge(renamed_from="ci/slow-tests.txt"))
+        self.assertIsNone(merge(cached="cohere-v2-Linux-X64-ubuntu24-1.1-key"))
+
+
 if __name__ == "__main__":
     unittest.main()
