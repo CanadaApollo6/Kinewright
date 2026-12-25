@@ -272,3 +272,6 @@ Matte errors are means from 0 to 1. Colour errors are mean CIELAB differences.
 
 The bare screen is where the screen key is worse than the original left alone: a faint trace stays
 in the dark corner. More "Screen removal" clears it.
+
+A blurred edge of a strong orange on green has the same colour as a yellow one, so it can keep a
+yellow rim.

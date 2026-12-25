@@ -5,6 +5,14 @@
 //! 1 at the 99th percentile and 0.25 on average. The quality of the key is
 //! measured on a made-up shot whose matte and colours are known.
 
+// Pixel arithmetic on a small raster.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::many_single_char_names
+)]
+
 use std::sync::Arc;
 
 use half::f16;
@@ -17,7 +25,7 @@ use crate::{
     compositor::{Compositor, CompositorLayer, LayerMode, twin},
     frame::WorkingFrame,
     gpu_test_support::fixture_gpu_or_skip,
-    mo2_fixtures::{BLUE, GREY, H, ORANGE, W, document, effect, matched, opacity, solid, working},
+    mo2_fixtures::{GREY, H, ORANGE, W, document, effect, matched, opacity, solid, working},
     mo5_fixtures::{exports_as_it_previews, moving},
     render::{DecodeStrategy, FrameRenderer, RenderScale},
     timeline::TransitionRenderParams,
@@ -205,7 +213,7 @@ impl Shot {
             let lit = 0.88 + 0.18 * ((across - 0.4) * 4.0).cos() * ((down - 0.5) * 2.5).cos()
                 - 0.22 * across * down;
             let tint = [1.0 + 0.1 * (down - 0.5), 1.0, 1.0 + 0.15 * (across - 0.5)];
-            let (mut colour, mut seen, mut cover) = ([0.0; 3], [0.0; 3], 0.0);
+            let (mut colour, mut lit_colour, mut cover) = ([0.0; 3], [0.0; 3], 0.0);
             let mut kind = (Kind::Screen, 0.0);
             let mut add = |tone: [u8; 3], what: Kind, edge: f32, share: f32| {
                 let spill = if what == Kind::Skin {
@@ -216,7 +224,7 @@ impl Shot {
                 let own = linear(tone);
                 for c in 0..3 {
                     colour[c] += share * own[c];
-                    seen[c] += share * (own[c] + spill * screen[c]);
+                    lit_colour[c] += share * (own[c] + spill * screen[c]);
                 }
                 cover += share;
                 if share > kind.1 {
@@ -235,7 +243,7 @@ impl Shot {
                 add(tone, what, 0.5, share);
             }
             codes.push(std::array::from_fn(|c| {
-                let light = seen[c] + (1.0 - cover) * screen[c] * lit * tint[c];
+                let light = lit_colour[c] + (1.0 - cover) * screen[c] * lit * tint[c];
                 let code = (encode_bt709(light) + noise()).clamp(0.0, 1.0);
                 (code * 255.0).round() as u8
             }));
@@ -525,13 +533,17 @@ fn an_old_key_keeps_its_look() {
     }
 }
 
-/// A shot with a green screen in it, keyed as a whole: a soft orange shape
-/// going across, over a blue background.
+/// A subject whose edges keep their colour through 4:2:0 video, which halves
+/// the colour's resolution: orange on green is 18 codes off by that alone.
+const SUBJECT: [u8; 3] = [200, 160, 140];
+
+/// A shot with a green screen in it, keyed as a whole: a soft shape going
+/// across, over grey.
 fn keyed_shot() -> kinewright_core::Document {
     let ellipse = [
         ("window_count", 1),
         ("window0_shape_token", 2),
-        ("window0_feather_basis_points", 4_000),
+        ("window0_feather_basis_points", 9_000),
     ];
     let shape = moving(
         effect(1, "mask", &ellipse),
@@ -540,9 +552,9 @@ fn keyed_shot() -> kinewright_core::Document {
         8_000,
     );
     let clips = vec![
-        solid(1, BLUE, BlendMode::Normal, vec![]),
+        solid(1, GREY, BlendMode::Normal, vec![]),
         solid(2, SCREEN, BlendMode::Normal, vec![]),
-        solid(3, ORANGE, BlendMode::Normal, vec![shape]),
+        solid(3, SUBJECT, BlendMode::Normal, vec![shape]),
     ];
     let mut document = document(clips);
     document.fps = kinewright_core::Rational::new(10, 1).expect("a frame rate");
@@ -583,7 +595,7 @@ fn a_keyed_shot_exports_as_it_previews() {
             .expect("the shot renders");
         let corner = ((H - 1) * W * 4) as usize;
         let middle = ((H / 2 * W + W / 2) * 4) as usize;
-        let (behind, shape) = (working(BLUE), working(ORANGE));
+        let (behind, shape) = (working(GREY), working(SUBJECT));
         for c in 0..3 {
             // Opacity does not bring the screen back.
             assert!((image.pixels[corner + c] - behind[c]).abs() < 2e-3);
@@ -613,8 +625,8 @@ fn the_picture_to_pick_from_shows_the_screen() {
     let shown = kinewright_core::unkeyed_picture(&document, kinewright_core::ClipId(2));
     let image = matched(&mut r, &shown.expect("the clip"), 4, "unkeyed");
     for pixel in image.pixels.as_chunks::<4>().0 {
-        for c in 0..3 {
-            assert!((pixel[c] - working(SCREEN)[c]).abs() < 2e-3);
+        for (shown, wanted) in pixel.iter().zip(working(SCREEN)) {
+            assert!((shown - wanted).abs() < 2e-3);
         }
     }
 }
