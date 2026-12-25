@@ -1,4 +1,6 @@
-use kinewright_core::{ClipContent, SolidColor, TrackId, TrackKind};
+use kinewright_core::{
+    ClipContent, MatteChannel, SolidColor, Track, TrackId, TrackKind, TrackMatte,
+};
 
 use super::*;
 use crate::shots::tests::Bench;
@@ -417,6 +419,125 @@ fn copied_clips_are_let_go_when_their_media_leaves_the_project() {
     bench.app.undo();
     bench.settle();
     assert!(bench.app.clip_clipboard.held.is_none());
+}
+
+const SHAPE: TrackId = TrackId(3);
+
+fn shape_track() -> Operation {
+    Operation::AddTrack {
+        track: Track {
+            id: SHAPE,
+            kind: TrackKind::Video,
+            name: None,
+            sync_lock: true,
+            clips: Vec::new(),
+        },
+    }
+}
+
+fn shape(frames: i64) -> Operation {
+    Operation::AddSolidClip {
+        track: SHAPE,
+        timeline_start: TimeCode(60),
+        duration: TimeCode(frames),
+        color: SolidColor { r: 9, g: 9, b: 9 },
+    }
+}
+
+fn shaped(by: Option<TrackId>) -> Operation {
+    Operation::SetClipTrackMatte {
+        clip: ClipId(1),
+        matte: by.map(|track| TrackMatte {
+            track,
+            channel: MatteChannel::Alpha,
+            invert: false,
+        }),
+    }
+}
+
+impl Bench {
+    fn apply(&mut self, operations: Vec<Operation>) {
+        self.app.send_operations(operations);
+        self.settle();
+    }
+
+    /// Clip 1 is shaped by clip 5, on a track of its own.
+    fn with_matte() -> Self {
+        let mut bench = Self::new();
+        bench.apply(vec![shape_track(), shape(60), shaped(Some(SHAPE))]);
+        bench
+    }
+
+    fn copy_clip_1(&mut self) {
+        self.choose(&[1]);
+        self.press(egui::Event::Copy);
+        assert!(self.holds());
+    }
+
+    fn holds(&self) -> bool {
+        self.app.clip_clipboard.held.is_some()
+    }
+}
+
+/// Another shape on a track with the id of the first one.
+fn other_shape() -> Vec<Operation> {
+    vec![
+        shaped(None),
+        Operation::RemoveTrack { track: SHAPE },
+        shape_track(),
+        shape(7),
+        shaped(Some(SHAPE)),
+    ]
+}
+
+#[test]
+fn copied_clips_are_let_go_when_another_track_takes_the_id_of_their_matte() {
+    let mut bench = Bench::with_matte();
+    bench.copy_clip_1();
+    bench.apply(other_shape());
+    assert!(!bench.holds(), "done");
+    let before = bench.real().clone();
+    bench.press(paste());
+    assert_eq!(bench.real(), &before);
+    assert_eq!(bench.app.status, "No clips copied.");
+
+    bench.copy_clip_1();
+    bench.app.undo();
+    bench.settle();
+    assert!(!bench.holds(), "undone");
+    bench.copy_clip_1();
+    bench.app.redo();
+    bench.settle();
+    assert!(!bench.holds(), "redone");
+}
+
+#[test]
+fn editing_and_undoing_elsewhere_keeps_the_copied_clips() {
+    let mut bench = Bench::with_matte();
+    bench.copy_clip_1();
+    bench.apply(vec![Operation::SetSolidColor {
+        clip: ClipId(5),
+        color: SolidColor { r: 1, g: 2, b: 3 },
+    }]);
+    assert!(bench.holds(), "the matte can be edited");
+    bench.at(239);
+    bench.press(paste());
+    bench.apply(vec![Operation::DeleteClip { clip: ClipId(3) }]);
+    for _ in 0..2 {
+        bench.app.undo();
+        bench.settle();
+        assert!(bench.holds(), "undoing a paste or a delete");
+    }
+    bench.app.redo();
+    bench.settle();
+    assert!(bench.holds(), "or redoing it");
+
+    bench.app.ripple_mode = true;
+    bench.choose(&[1]);
+    bench.press(egui::Event::Cut);
+    bench.app.undo();
+    bench.settle();
+    assert!(bench.holds(), "a cut that closed the gap, undone");
 }
 
 #[test]

@@ -938,6 +938,66 @@ fn manual_value_discrete_edits_are_ordered_and_bounded() {
     );
 }
 
+/// A studio view can put another version of the project in the same session,
+/// where the same track id may be another shape.
+#[test]
+fn copied_clips_are_let_go_when_a_studio_view_changes_what_they_use() {
+    let track = |id| Track {
+        name: None,
+        id: TrackId(id),
+        kind: TrackKind::Video,
+        sync_lock: true,
+        clips: vec![],
+    };
+    let solid = |id| Operation::AddSolidClip {
+        track: TrackId(id),
+        timeline_start: TimeCode(0),
+        duration: TimeCode(100),
+        color: SolidColor { r: 0, g: 0, b: 0 },
+    };
+    let mut document = Document {
+        tracks: vec![track(1), track(2)],
+        ..Document::default()
+    };
+    let matte = Operation::SetClipTrackMatte {
+        clip: ClipId(1),
+        matte: Some(TrackMatte {
+            track: TrackId(2),
+            channel: MatteChannel::Alpha,
+            invert: false,
+        }),
+    };
+    kinewright_core::apply_batch(&mut document, &[solid(1), solid(2), matte]).unwrap();
+    let mut f = Fixture::with_document(document);
+    f.app.focused_mut().selected_clip = Some(ClipId(1));
+    assert!(f.app.copy_selected_clips(&f.ctx));
+
+    let install = |f: &mut Fixture, change: Option<Operation>| {
+        let session = f.app.focused_mut();
+        let mut document = Document::clone(&session.document);
+        if let Some(change) = change {
+            change.apply(&mut document).unwrap();
+        }
+        // No event follows, so only the paste itself can notice.
+        let (_, events) = crossbeam_channel::unbounded();
+        session.ja1.as_mut().unwrap().view = Some(PreparedView {
+            core: session.core.clone(),
+            events,
+            document: Arc::new(document),
+            revision: session.revision,
+        });
+        session.install_ja1_view();
+        f.app.paste_clips_at_playhead(ThreePointMode::Overwrite);
+        f.app.status.clone()
+    };
+    assert_ne!(install(&mut f, None), "No clips copied.");
+    let other = Operation::SetSolidColor {
+        clip: ClipId(2),
+        color: SolidColor { r: 9, g: 0, b: 0 },
+    };
+    assert_eq!(install(&mut f, Some(other)), "No clips copied.");
+}
+
 #[test]
 fn a_duplicate_dropped_by_a_full_queue_can_be_made_again() {
     let mut f = Fixture::new();

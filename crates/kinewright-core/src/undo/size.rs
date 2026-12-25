@@ -183,7 +183,8 @@ pub(super) fn reservation(
         O::PasteClips {
             mode: crate::ThreePointMode::Overwrite,
             clips,
-        } => overwrite_fan_out(timeline, paste::coverage(timeline, clips))?,
+            remove,
+        } => overwrite_fan_out(timeline, paste::coverage(timeline, clips, remove))?,
         O::SetProjectFormat {
             resolution,
             keep_shapes: true,

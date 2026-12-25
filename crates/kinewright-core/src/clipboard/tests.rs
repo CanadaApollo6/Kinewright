@@ -4,10 +4,11 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::{
-    AssetId, AutomationCurve, BlendMode, ColorDescription, Command, Effect, EffectId, FreezeFrame,
-    Keyframe, KeyframeInterpolation, MAIN_TIMELINE, Marker, MarkerId, MatteChannel, MediaAsset,
-    MediaKind, MediaSourceFingerprint, MotionFollower, MotionSample, MotionTarget, MotionTrack,
-    ParamValue, SolidColor, Title, TrackMatte, TrackMotion, Transition,
+    AssetId, AudioBus, AudioBusId, AutomationCurve, BlendMode, ColorDescription, Command, Effect,
+    EffectId, FreezeFrame, Keyframe, KeyframeInterpolation, LutAsset, LutAssetKind, LutAssetSource,
+    MAIN_TIMELINE, Marker, MarkerId, MatteChannel, MediaAsset, MediaKind, MediaSourceFingerprint,
+    MotionFollower, MotionSample, MotionTarget, MotionTrack, ParamValue, SolidColor, Title,
+    TrackMatte, TrackMotion, Transition,
     undo::{History, RetentionPolicy, RoleBounds},
 };
 
@@ -559,6 +560,11 @@ fn a_matte_follows_the_track_that_shapes_the_copy() {
         Err(PasteError::MatteNotCopied)
     );
     document.composites[0].tracks[0].id = V2;
+    assert_eq!(
+        alone.check_project(&document),
+        Err(PasteError::MatteNotCopied),
+        "a track of a shot is not the one they were copied beside"
+    );
     let shot = document.opened_at(SHOT).unwrap();
     assert_eq!(
         alone.paste(&shot, TimeCode(300), ThreePointMode::Overwrite),
@@ -654,11 +660,8 @@ fn copies_are_refused_where_they_would_mean_something_else() {
     );
 }
 
-/// A copy keeps the movement as keyframes and is not followed any more, and
-/// markers stay where they are.
-#[test]
-fn a_copy_of_a_clip_that_follows_a_track_moves_on_its_own() {
-    let curve = keys(&[(0, 100), (19, 150)]);
+/// Clip 2 follows a track that was made from clip 1, by `curve`.
+fn followed(curve: &AutomationCurve) -> Document {
     let mut follower = solid(2, 0, 20);
     follower.effects = vec![effect(
         "transform",
@@ -680,6 +683,7 @@ fn a_copy_of_a_clip_that_follows_a_track_moves_on_its_own() {
         confidence: 10_000,
         held: false,
         pose_carried: false,
+        recovered: false,
     };
     document.motion_tracks.insert(
         "Subject".to_owned(),
@@ -704,6 +708,15 @@ fn a_copy_of_a_clip_that_follows_a_track_moves_on_its_own() {
         },
     );
     document.validate().unwrap();
+    document
+}
+
+/// A copy keeps the movement as keyframes and is not followed any more, and
+/// markers stay where they are.
+#[test]
+fn a_copy_of_a_clip_that_follows_a_track_moves_on_its_own() {
+    let curve = keys(&[(0, 100), (19, 150)]);
+    let mut document = followed(&curve);
     let (tracks, markers) = (document.motion_tracks.clone(), document.markers.clone());
     let copied = copy(&document, &[1, 2]);
     let plan = paste(&mut document, &copied, 100, ThreePointMode::Overwrite);
@@ -778,6 +791,7 @@ fn a_paste_that_reuses_an_id_is_refused_and_changes_nothing() {
             .into_iter()
             .map(|(track, clip)| PastedClip { track, clip })
             .collect(),
+        remove: Vec::new(),
     };
     for (refused, error) in [
         (
@@ -810,4 +824,592 @@ fn a_paste_that_reuses_an_id_is_refused_and_changes_nothing() {
     }
     let overlapping = clips(vec![(V1, solid(2, 50, 20)), (V1, solid(3, 60, 20))]);
     assert!(overlapping.apply(&mut document.clone()).is_err());
+}
+
+fn done(operations: Vec<Operation>) -> JournalCommand {
+    JournalCommand::DoBatch(operations)
+}
+
+fn matte(track: TrackId) -> TrackMatte {
+    TrackMatte {
+        track,
+        channel: MatteChannel::Alpha,
+        invert: false,
+    }
+}
+
+/// Clip 1 is shaped by the track of clip 2.
+fn shaped() -> Document {
+    let mut clip = solid(1, 0, 20);
+    clip.track_matte = Some(matte(V2));
+    project(vec![clip], vec![solid(2, 0, 20)], Vec::new())
+}
+
+fn add_solid(track: TrackId, at: i64, frames: i64) -> Operation {
+    Operation::AddSolidClip {
+        track,
+        timeline_start: TimeCode(at),
+        duration: TimeCode(frames),
+        color: SolidColor { r: 200, g: 0, b: 0 },
+    }
+}
+
+fn add_track(id: TrackId) -> Operation {
+    Operation::AddTrack {
+        track: track(id, TrackKind::Video, Vec::new()),
+    }
+}
+
+/// The batch that puts another shape on a new track with the id of the old one.
+fn other_shape() -> Vec<Operation> {
+    vec![
+        Operation::DeleteClip { clip: ClipId(1) },
+        Operation::RemoveTrack { track: V2 },
+        add_track(V2),
+        add_solid(V2, 0, 5),
+    ]
+}
+
+fn after(before: &Document, operations: &[Operation]) -> Document {
+    let mut after = before.clone();
+    crate::apply_batch(&mut after, operations).unwrap();
+    after
+}
+
+#[test]
+fn a_matte_track_whose_id_is_given_out_again_is_not_the_one_that_was_copied() {
+    let before = shaped();
+    let batch = other_shape();
+    let changed = after(&before, &batch);
+    let copied = copy(&before, &[1]);
+    assert_eq!(copied.check_project(&changed), Ok(()), "the id is there");
+    let coalesced = JournalCommand::DoBatchCoalesced {
+        operations: batch.clone(),
+        coalesce_key: "drag".to_owned(),
+    };
+    for change in [
+        Some(done(batch.clone())),
+        Some(coalesced),
+        // The same change arriving some other way.
+        Some(JournalCommand::Undo),
+        Some(JournalCommand::Redo),
+        None,
+    ] {
+        assert!(
+            !copied.same_after(&before, &changed, change.as_ref()),
+            "{change:?}"
+        );
+    }
+
+    // The same inside a shot.
+    let mut inside = before.clone();
+    let shot = &mut inside.composites[0];
+    shot.tracks = std::mem::take(&mut inside.tracks);
+    inside.tracks = vec![track(TrackId(9), TrackKind::Video, Vec::new())];
+    inside.duration = TimeCode::ZERO;
+    inside.composites[0].duration = TimeCode(20);
+    inside.validate().unwrap();
+    let copied = copy(&inside.opened_at(SHOT).unwrap(), &[1]);
+    let batch: Vec<_> = batch.into_iter().map(|edit| edit.inside(SHOT)).collect();
+    let changed = after(&inside, &batch);
+    for change in [Some(done(batch)), Some(JournalCommand::Undo), None] {
+        assert!(
+            !copied.same_after(&inside, &changed, change.as_ref()),
+            "{change:?}"
+        );
+    }
+    let gone = [Operation::RemoveComposite { composite: SHOT }];
+    let changed = after(&inside, &gone);
+    assert!(!copied.same_after(&inside, &changed, Some(&done(gone.to_vec()))));
+}
+
+#[test]
+fn a_shape_that_only_exists_in_a_shot_is_not_the_one_that_was_copied() {
+    let before = shaped();
+    let copied = copy(&before, &[1]);
+    let mut moved = before.clone();
+    moved.tracks[0].clips.clear();
+    let shape = moved.tracks.remove(1);
+    moved.composites[0].tracks = vec![shape];
+    assert!(!copied.same_after(&before, &moved, None));
+    assert!(!copied.same_after(&before, &moved, Some(&done(Vec::new()))));
+}
+
+#[test]
+fn editing_the_matte_or_anything_else_keeps_what_was_copied() {
+    let mut before = shaped();
+    let mut spare = before.composites[0].clone();
+    spare.id = OUTER;
+    spare.name = "Spare".to_owned();
+    spare.tracks = Vec::new();
+    spare.duration = TimeCode::ZERO;
+    before.composites.push(spare);
+    let copied = copy(&before, &[1]);
+    let red = SolidColor { r: 200, g: 0, b: 0 };
+    for operations in [
+        vec![Operation::SetSolidColor {
+            clip: ClipId(2),
+            color: red,
+        }],
+        vec![Operation::SplitClip {
+            clip: ClipId(2),
+            at: TimeCode(5),
+        }],
+        vec![
+            Operation::DeleteClip { clip: ClipId(2) },
+            add_solid(V2, 3, 9),
+        ],
+        vec![Operation::DeleteClip { clip: ClipId(1) }],
+        vec![Operation::RemoveTrack { track: A1 }],
+        vec![Operation::RemoveComposite { composite: OUTER }],
+        vec![add_solid(TrackId(9), 300, 9).inside(SHOT)],
+    ] {
+        let changed = after(&before, &operations);
+        assert!(
+            copied.same_after(&before, &changed, Some(&done(operations.clone()))),
+            "{operations:?}"
+        );
+    }
+
+    // Undoing what has nothing to do with the shape keeps it too, and so does
+    // a ripple that only moved it.
+    for operations in [
+        vec![Operation::DeleteClip { clip: ClipId(1) }],
+        vec![add_solid(V1, 50, 9)],
+        vec![Operation::RemoveTrack { track: A1 }],
+        vec![Operation::RippleInsertGap {
+            track: V1,
+            at: TimeCode::ZERO,
+            duration: TimeCode(30),
+        }],
+    ] {
+        let changed = after(&before, &operations);
+        assert!(
+            copied.same_after(&changed, &before, Some(&JournalCommand::Undo)),
+            "{operations:?}"
+        );
+    }
+}
+
+/// Clips 1, 2 and 3 use a media file, a look and a shot.
+fn with_things() -> Document {
+    let mut look = solid(2, 50, 20);
+    look.effects = vec![effect(
+        "creative_look",
+        &[(LUT_ASSET_ID_PARAMETER, 1)],
+        None,
+    )];
+    let shown = Clip::showing(
+        ClipId(3),
+        ClipContent::Composite(SHOT),
+        TimeCode::ZERO..TimeCode(50),
+        TimeCode(100),
+    );
+    let mut document = project(Vec::new(), Vec::new(), vec![sound(1, 0, 20)]);
+    document.lut_assets.push(LutAsset {
+        id: LutAssetId(1),
+        sha256: "a".repeat(64),
+        title: "Look".to_owned(),
+        kind: LutAssetKind::Cube3d,
+        size: 33,
+        byte_len: 100,
+        domain_min_millionths: [0; 3],
+        domain_max_millionths: [1_000_000; 3],
+        source: LutAssetSource::Builtin {
+            name: "look".to_owned(),
+        },
+    });
+    document.tracks[0].clips = vec![look, shown];
+    document.composites[0].tracks[0].clips = vec![{
+        let mut clip = sound(900, 0, 200);
+        clip.asset = AssetId(2);
+        clip.source_range = TimeCode::ZERO..TimeCode(160);
+        clip
+    }];
+    document
+}
+
+#[test]
+fn media_a_look_or_a_shot_with_the_same_id_is_compared_by_what_it_is() {
+    let before = with_things();
+    let [media, look, shot] = [1, 2, 3].map(|clip| copy(&before, &[clip]));
+    let changed = |change: fn(&mut Document)| {
+        let mut document = before.clone();
+        change(&mut document);
+        [&media, &look, &shot].map(|copied| {
+            let undone = copied.same_after(&before, &document, Some(&JournalCommand::Undo));
+            assert_eq!(undone, copied.same_after(&before, &document, None));
+            undone
+        })
+    };
+    assert_eq!(changed(|_| ()), [true, true, true]);
+    assert_eq!(
+        changed(|document| document.media_pool[0].path = "/other.mov".into()),
+        [false, true, true]
+    );
+    assert_eq!(
+        changed(|document| document.media_pool[1].path = "/other.mov".into()),
+        [true, true, false],
+        "media inside the shot"
+    );
+    assert_eq!(
+        changed(|document| {
+            document.media_pool[0].name = "Renamed".to_owned();
+            document.media_pool[0]
+                .color_description
+                .confidence_basis_points = 5;
+            document.media_pool[0].source_fingerprint = MediaSourceFingerprint {
+                content_sha256: Some("b".repeat(64)),
+                byte_len: Some(9),
+            };
+        }),
+        [true, true, true],
+        "what is known about a file is not the file"
+    );
+    assert_eq!(
+        changed(|document| document.lut_assets[0].sha256 = "c".repeat(64)),
+        [true, false, true]
+    );
+    assert_eq!(
+        changed(|document| {
+            let clips = &mut document.composites[0].tracks[0].clips;
+            *clips = vec![solid(900, 0, 200)];
+        }),
+        [true, true, false]
+    );
+    assert_eq!(
+        changed(|document| {
+            let shot = &mut document.composites[0];
+            shot.name = "Renamed".to_owned();
+            shot.tracks[0].name = Some("Renamed".to_owned());
+            shot.markers.clear();
+        }),
+        [true, true, true]
+    );
+}
+
+#[test]
+fn a_file_that_was_moved_or_is_offline_is_still_the_same_file() {
+    let mut before = with_things();
+    let media = copy(&before, &[1]);
+    let same = |before: &Document, after: &Document| media.same_after(before, after, None);
+    before.media_pool[0].source_fingerprint = MediaSourceFingerprint {
+        content_sha256: Some("b".repeat(64)),
+        byte_len: Some(9),
+    };
+    let mut moved = before.clone();
+    moved.media_pool[0].path = "/moved/1.mov".into();
+    assert!(same(&before, &moved));
+
+    let offline = |locator: &str| {
+        let mut document = with_things();
+        document.media_pool[0].path = std::path::PathBuf::new();
+        document.media_pool[0].remote_locator = Some(crate::RemoteLocator::new(locator.to_owned()));
+        document
+    };
+    assert!(same(&offline("file://a/1.mov"), &offline("file://a/1.mov")));
+    assert!(!same(
+        &offline("file://a/1.mov"),
+        &offline("file://a/2.mov")
+    ));
+}
+
+#[test]
+fn removing_a_look_or_shot_lets_go_even_when_its_id_comes_back() {
+    let before = with_things();
+    let [media, look, shot] = [1, 2, 3].map(|clip| copy(&before, &[clip]));
+    let lets_go = |operation: Operation| {
+        let change = done(vec![operation]);
+        [&media, &look, &shot].map(|copied| !copied.same_after(&before, &before, Some(&change)))
+    };
+    let lut_asset = LutAssetId(1);
+    assert_eq!(
+        lets_go(Operation::RemoveLutAsset { lut_asset }),
+        [false, true, false]
+    );
+    assert_eq!(
+        lets_go(Operation::RemoveComposite { composite: SHOT }),
+        [false, false, true]
+    );
+    assert_eq!(
+        lets_go(Operation::RemoveComposite { composite: OUTER }),
+        [false, false, false]
+    );
+}
+
+/// The shape of a shape is part of it.
+#[test]
+fn a_matte_is_compared_with_everything_that_shapes_it() {
+    let mut before = shaped();
+    before.tracks[1].clips[0].track_matte = Some(matte(TrackId(10)));
+    let deepest = track(TrackId(10), TrackKind::Video, vec![solid(3, 0, 20)]);
+    before.tracks.push(deepest);
+    before.validate().unwrap();
+    let copied = copy(&before, &[1]);
+    let mut changed = before.clone();
+    changed.tracks[3].clips = vec![solid(3, 0, 5)];
+    assert!(!copied.same_after(&before, &changed, None));
+    let mut elsewhere = before.clone();
+    elsewhere.tracks[0].clips.push(solid(4, 90, 5));
+    assert!(copied.same_after(&before, &elsewhere, None));
+}
+
+#[test]
+fn clips_that_need_nothing_are_never_let_go() {
+    let before = shaped();
+    let copied = copy(&before, &[1, 2]);
+    assert!(copied.stands_alone());
+    let changed = after(&before, &other_shape());
+    let empty = Document::default();
+    for (document, change) in [
+        (&changed, Some(done(other_shape()))),
+        (&changed, Some(JournalCommand::Undo)),
+        (&empty, None),
+    ] {
+        assert!(copied.same_after(&before, document, change.as_ref()));
+    }
+}
+
+/// Take `clips` off `document` and paste them at `at`, as one operation.
+fn plan_move(document: &Document, clips: &[u64], at: i64, mode: ThreePointMode) -> PastePlan {
+    copy(document, clips)
+        .paste(document, TimeCode(at), mode)
+        .unwrap()
+        .removing(&clips.iter().copied().map(ClipId).collect())
+}
+
+fn moved(document: &Document, clips: &[u64], at: i64, mode: ThreePointMode) -> Document {
+    let plan = plan_move(document, clips, at, mode);
+    let moved = after(document, &plan.operations);
+    moved.validate().unwrap();
+    assert!(clips.iter().all(|clip| moved.clip(ClipId(*clip)).is_none()));
+    assert!(plan.clips.iter().all(|clip| moved.clip(*clip).is_some()));
+    moved
+}
+
+/// What the same move gives when every clip is deleted first.
+fn deleted_then_pasted(
+    document: &Document,
+    clips: &[u64],
+    at: i64,
+    mode: ThreePointMode,
+) -> Result<Document, crate::BatchError> {
+    let mut operations: Vec<_> = (clips.iter())
+        .map(|clip| Operation::DeleteClip {
+            clip: ClipId(*clip),
+        })
+        .collect();
+    let plan = copy(document, clips).paste(document, TimeCode(at), mode);
+    operations.extend(plan.unwrap().operations);
+    let mut after = document.clone();
+    crate::apply_batch(&mut after, &operations).map(|()| after)
+}
+
+/// Sounds 1 and 2 fill 0..100. Track, bus and master all have keys at 0 and 80.
+fn automated() -> Document {
+    let mut document = project(
+        Vec::new(),
+        Vec::new(),
+        vec![sound(1, 0, 50), sound(2, 50, 50)],
+    );
+    let curve = Some(keys(&[(0, 0), (80, -30)]));
+    let mix = &mut document.audio_mix;
+    mix.tracks = vec![crate::TrackMix {
+        gain_curve: curve.clone(),
+        pan_curve: curve.clone(),
+        ..crate::TrackMix::neutral(A1)
+    }];
+    mix.buses = vec![AudioBus {
+        id: AudioBusId(1),
+        name: "Bus".to_owned(),
+        tracks: vec![A1],
+        gain_tenth_db: 0,
+        gain_curve: curve.clone(),
+        effects: Vec::new(),
+        ducking_sidechain_tracks: Vec::new(),
+    }];
+    mix.master.gain_curve = curve;
+    document.validate().unwrap();
+    document
+}
+
+#[test]
+fn moving_clips_keeps_the_automation_past_where_they_were() {
+    let document = automated();
+    for mode in [ThreePointMode::Overwrite, ThreePointMode::Insert] {
+        for (clips, at, duration) in [
+            (vec![2], 100, 150),
+            (vec![1, 2], 100, 200),
+            // Onto itself.
+            (vec![2], 50, 100),
+            (vec![1, 2], 0, 100),
+        ] {
+            let after = moved(&document, &clips, at, mode);
+            let case = format!("{clips:?} at {at}, {mode:?}");
+            assert_eq!(after.duration, TimeCode(duration), "{case}");
+            assert_eq!(after.audio_mix.buses, document.audio_mix.buses, "{case}");
+            assert_eq!(after.audio_mix.master, document.audio_mix.master, "{case}");
+            // An insert moves the keys of its own track that come after it.
+            if mode == ThreePointMode::Overwrite || at == 100 {
+                assert_eq!(after.audio_mix.tracks, document.audio_mix.tracks, "{case}");
+            }
+        }
+    }
+}
+
+/// Sound 2 leaves a gap behind, so the timeline ends sooner: 40 frames go in
+/// front of 50. The keys of the track move first and are cut to fit after.
+#[test]
+fn a_move_that_shortens_the_timeline_fits_the_automation_to_its_new_end() {
+    let mut document = automated();
+    document.tracks[2].clips = vec![sound(1, 0, 50), sound(2, 60, 40)];
+    let curve = keys(&[(0, 0), (95, -300)]);
+    document.audio_mix.tracks[0].gain_curve = Some(curve.clone());
+    document.audio_mix.master.gain_curve = Some(curve.clone());
+    document.validate().unwrap();
+    let after = moved(&document, &[2], 0, ThreePointMode::Insert);
+    let end = TimeCode(90);
+    assert_eq!(after.duration, end);
+    assert_eq!(
+        after.audio_mix.master.gain_curve,
+        Some(crate::clamp_project_curve(&curve, end))
+    );
+    let mut later = curve;
+    for key in &mut later.keyframes {
+        key.at.0 += 40;
+    }
+    assert_eq!(
+        after.audio_mix.tracks[0].gain_curve,
+        Some(crate::clamp_project_curve(&later, end))
+    );
+}
+
+proptest! {
+    #[test]
+    fn a_move_is_a_delete_and_a_paste(
+        lower in prop::collection::vec((any_clip(), 0_i64..30), 1..4),
+        upper in prop::collection::vec((any_clip(), 0_i64..30), 0..3),
+        chosen in prop::collection::vec(any::<bool>(), 7),
+        linked in any::<bool>(),
+        insert in any::<bool>(),
+        at in 0_i64..900,
+    ) {
+        let probe = project(Vec::new(), Vec::new(), Vec::new());
+        let mut id = 0;
+        let mut row = |clips: Vec<(Clip, i64)>| {
+            let mut from = 0;
+            clips.into_iter().map(|(mut clip, gap)| {
+                id += 1;
+                clip.id = ClipId(id);
+                clip.link = linked.then_some(LinkId(1 + id % 2));
+                clip.timeline_start = TimeCode(from + gap);
+                from = probe.clip_end(&clip).unwrap().0;
+                clip
+            }).collect::<Vec<_>>()
+        };
+        let (lower, upper) = (row(lower), row(upper));
+        let document = project(lower, upper, vec![sound(20, 0, 60), sound(21, 90, 60)]);
+        let mut ids: Vec<u64> = document.tracks.iter().flat_map(|track| &track.clips)
+            .zip(&chosen).filter(|(_, chosen)| **chosen).map(|(clip, _)| clip.id.0).collect();
+        if ids.is_empty() { ids.push(1); }
+        let mode = if insert { ThreePointMode::Insert } else { ThreePointMode::Overwrite };
+        let plan = plan_move(&document, &ids, at, mode);
+        let mut one = document.clone();
+        let one = crate::apply_batch(&mut one, &plan.operations).map(|()| one);
+        prop_assert_eq!(
+            one.map_err(|_| ()),
+            deleted_then_pasted(&document, &ids, at, mode).map_err(|_| ())
+        );
+    }
+}
+
+#[test]
+fn a_move_settles_links_and_motion_tracks_as_deleting_does() {
+    let mut document = followed(&keys(&[(0, 100), (19, 150)]));
+    for track in &mut document.tracks[..2] {
+        track.clips[0].link = Some(LinkId(1));
+    }
+    for clips in [vec![1], vec![2], vec![1, 2]] {
+        for mode in [ThreePointMode::Overwrite, ThreePointMode::Insert] {
+            let after = moved(&document, &clips, 10, mode);
+            assert_eq!(
+                Ok(&after),
+                deleted_then_pasted(&document, &clips, 10, mode).as_ref()
+            );
+            let subject = &after.motion_tracks["Subject"];
+            assert_eq!(subject.source_clip.is_none(), clips.contains(&1));
+            assert_eq!(subject.followers.is_empty(), clips.contains(&2));
+        }
+    }
+    let both = moved(&document, &[1, 2], 100, ThreePointMode::Overwrite);
+    let links: Vec<_> = (both.tracks.iter().flat_map(|track| &track.clips))
+        .map(|clip| clip.link)
+        .collect();
+    assert_eq!(links, [Some(LinkId(2)); 2]);
+}
+
+#[test]
+fn undo_and_redo_of_a_move_give_back_the_exact_project() {
+    let document = automated();
+    for mode in [ThreePointMode::Overwrite, ThreePointMode::Insert] {
+        for (clips, at) in [(vec![2], 100), (vec![1, 2], 20), (vec![1], 0)] {
+            let plan = plan_move(&document, &clips, at, mode);
+            let stored = serde_json::to_string(&plan.operations).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Vec<Operation>>(&stored).unwrap(),
+                plan.operations
+            );
+            let mut history = History::new(
+                document.clone(),
+                RetentionPolicy::Fold,
+                RoleBounds::ORDINARY,
+            )
+            .unwrap();
+            history.execute(Command::DoBatch(plan.operations)).unwrap();
+            let after = Document::clone(history.document());
+            assert_eq!(after, moved(&document, &clips, at, mode));
+            history.execute(Command::Undo).unwrap();
+            assert_eq!(history.document().as_ref(), &document);
+            history.execute(Command::Redo).unwrap();
+            assert_eq!(history.document().as_ref(), &after);
+        }
+    }
+}
+
+#[test]
+fn a_paste_that_removes_nothing_is_stored_without_the_field() {
+    let document = project(vec![solid(1, 0, 20)], Vec::new(), Vec::new());
+    let plan = copy(&document, &[1]).paste(&document, TimeCode(50), ThreePointMode::Overwrite);
+    let stored = serde_json::to_value(&plan.unwrap().operations[0]).unwrap();
+    assert!(stored["PasteClips"].get("remove").is_none(), "{stored}");
+    assert!(serde_json::from_value::<Operation>(stored).is_ok());
+}
+
+#[test]
+fn a_move_refuses_a_clip_that_is_not_there_or_is_named_twice() {
+    let document = project(vec![solid(1, 0, 20)], Vec::new(), Vec::new());
+    let refused = |clips: &[u64]| {
+        let plan = copy(&document, &[1]).paste(&document, TimeCode(50), ThreePointMode::Overwrite);
+        let mut operation = plan.unwrap().operations.remove(0);
+        let Operation::PasteClips { remove, .. } = &mut operation else {
+            panic!("the paste itself");
+        };
+        remove.extend(clips.iter().copied().map(ClipId));
+        let mut after = document.clone();
+        let error = operation.apply(&mut after).unwrap_err();
+        assert_eq!(after, document);
+        error
+    };
+    assert_eq!(refused(&[1, 99]), OpError::MissingClip(ClipId(99)));
+    // Clip 900 is inside the shot.
+    assert_eq!(refused(&[900]), OpError::MissingClip(ClipId(900)));
+    assert_eq!(refused(&[1, 1]), OpError::DuplicateClipSelection(ClipId(1)));
+}
+
+#[test]
+fn a_move_does_not_count_its_own_originals_as_covered() {
+    let document = project(vec![solid(1, 0, 20), solid(2, 20, 20)], Vec::new(), vec![]);
+    let plan = plan_move(&document, &[1], 10, ThreePointMode::Overwrite);
+    let covered: Vec<_> = plan.overlaps(&document).unwrap().into_keys().collect();
+    assert_eq!(covered, [ClipId(2)]);
 }

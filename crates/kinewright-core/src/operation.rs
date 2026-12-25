@@ -576,6 +576,9 @@ pub enum Operation {
     PasteClips {
         mode: ThreePointMode,
         clips: Vec<PastedClip>,
+        /// Clips of this timeline to take off it first, which makes it a move.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remove: Vec<ClipId>,
     },
     /// Set the picture size and frame rate of the whole project, also when it
     /// is applied inside a shot. Shots that had the project's old size or rate
@@ -1927,7 +1930,11 @@ fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<(), OpError> 
             doc.enter(previous)?;
             Ok(())
         }
-        Operation::PasteClips { mode, clips } => paste::apply(doc, *mode, clips),
+        Operation::PasteClips {
+            mode,
+            clips,
+            remove,
+        } => paste::apply(doc, *mode, clips, remove),
         Operation::SetProjectFormat {
             resolution,
             fps,
@@ -3960,11 +3967,13 @@ fn ripple_insert_for_tracks(
         }
     }
     fill(doc)?;
-    doc.recompute_duration()?;
-    let project_duration = doc.duration;
+    // A paste that also removes clips can end sooner than before. Keys move
+    // first, so that none is cut off at the place it leaves.
+    let project_duration = doc.clips_end()?;
     ripple_track_automation(doc, &rippled, |curve| {
         ripple_insert_curve(curve, at, duration, project_duration)
     });
+    doc.recompute_duration()?;
     shift_markers_right(&mut doc.markers, at, duration)?;
     Ok(())
 }

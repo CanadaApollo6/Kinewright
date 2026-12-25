@@ -2602,6 +2602,14 @@ impl KinewrightMcp {
             Operation::DeleteClip { clip } | Operation::RippleDeleteClip { clip } => Some(format!(
                 "The agent wants to delete clip {clip}. This edit can be undone."
             )),
+            Operation::PasteClips { remove, .. } if !remove.is_empty() => {
+                let clips: Vec<_> = remove.iter().map(ToString::to_string).collect();
+                Some(format!(
+                    "The agent wants to delete clip{} {}. This edit can be undone.",
+                    if clips.len() == 1 { "" } else { "s" },
+                    clips.join(", ")
+                ))
+            }
             Operation::RemoveTrack { track } => {
                 let track = document
                     .tracks
@@ -6259,6 +6267,9 @@ fn plan_removal_counts(
         match operation.edit() {
             Operation::DeleteClip { .. } | Operation::RippleDeleteClip { .. } => {
                 removed_clips = removed_clips.saturating_add(1);
+            }
+            Operation::PasteClips { remove, .. } => {
+                removed_clips = removed_clips.saturating_add(remove.len());
             }
             Operation::RemoveTrack { track } => {
                 let existing = timeline
@@ -17622,7 +17633,7 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (511_249, 5_660),
+            (511_342, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
@@ -17630,7 +17641,7 @@ mod tests {
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 141_602,
+            registry_metrics.description_bytes, 141_695,
             "registry={registry_metrics:?}"
         );
         assert_eq!(

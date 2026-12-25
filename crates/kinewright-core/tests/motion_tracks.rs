@@ -87,6 +87,7 @@ fn track() -> MotionTrack {
                 confidence: 10_000,
                 held: false,
                 pose_carried: false,
+                recovered: false,
             })
             .collect(),
         followers: vec![follower(
@@ -211,6 +212,12 @@ fn malformed_records_are_rejected_before_reference_pruning() {
         |track| track.samples[1].confidence = 10_001,
         |track| track.samples[1].held = true,
         |track| track.samples[1].pose_carried = true,
+        |track| track.samples[0].recovered = true,
+        |track| {
+            track.samples[1].center = track.samples[0].center;
+            track.samples[1].held = true;
+            track.samples[1].recovered = true;
+        },
         |track| {
             track.corrections.push(MotionCorrection {
                 frame: TimeCode(7),
@@ -521,6 +528,7 @@ fn serde_defaults_pose_carried_and_omits_empty_track_maps() {
     let mut raw = serde_json::to_value(&operation).unwrap();
     let sample = &mut raw["SetMotionTrack"]["track"]["samples"][0];
     assert!(sample.get("pose_carried").is_none());
+    assert!(sample.get("recovered").is_none());
     assert_eq!(
         serde_json::from_value::<Operation>(raw.clone()).unwrap(),
         operation

@@ -2207,13 +2207,13 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "motion_track",
-            "List or inspect named subject tracks. Save a track_graphic pass with its first follower. Attach a graphic using recorded channels or centre an existing mask or active zero-based matte window without decoding. Correct replaces the correction list and retracks all followers together. Detach keeps keys. Remove only unused tracks. Edits return prepared_edit_plan. Review held_frames and carried_pose_frames before committing.",
+            "List or inspect named subject tracks. Save a track_graphic pass with its first follower. Attach a graphic using recorded channels or centre an existing mask or active zero-based matte window without decoding. Correct replaces the correction list and retracks all followers together. Detach keeps keys. Remove only unused tracks. Edits return prepared_edit_plan. Review held_frames, recovered_frames and carried_pose_frames before committing.",
             schema_object::<super::tracked_graphics::shared::tools::Request>(),
         )
         .with_annotations(read_only()),
         Tool::new(
             "track_graphic",
-            "Attach a title, composite shot or graphic to a moving subject. Place the graphic first. Pick a source region in output coordinates on the graphic's first frame. Track the isolated source across the graphic. Position is the default. Select motion to also scale or rotate the graphic and its offset around the subject. Prepares editable transform keys. Review held frames and use corrections to reseed after occlusion or drift. Scale and rotation need a fixed graphic anchor. Check carried_pose_frames for corrections that kept the previous size and angle. Preview with get_review_range before committing.",
+            "Attach a title, composite shot or graphic to a moving subject. Place the graphic first. Pick a source region in output coordinates on the graphic's first frame. Track the isolated source across the graphic. Position is the default. Select motion to also scale or rotate the graphic and its offset around the subject. Prepares editable transform keys. A lost subject holds until it is clearly found again. Review held_frames and recovered_frames and use corrections to reseed after occlusion or drift. Scale and rotation need a fixed graphic anchor. Check carried_pose_frames for corrections that kept the previous size and angle. Preview with get_review_range before committing.",
             schema_object::<super::tracked_graphics::TrackGraphicArgs>(),
         )
         .with_annotations(read_only()),

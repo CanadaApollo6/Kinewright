@@ -13,9 +13,10 @@ use std::{
 use thiserror::Error;
 
 use crate::{
-    Clip, ClipContent, ClipId, CompositeId, Document, LUT_ASSET_ID_PARAMETER, LinkId, LutAssetId,
-    OpError, Operation, PastedClip, Rational, ThreePointMode, TimeCode, Track, TrackId, TrackKind,
-    is_lut_color_node, operation::paste::coverage,
+    AssetId, Clip, ClipContent, ClipId, CompositeId, Document, JournalCommand,
+    LUT_ASSET_ID_PARAMETER, LinkId, LutAssetId, OpError, Operation, PastedClip, Rational,
+    ThreePointMode, TimeCode, Timeline, Track, TrackId, TrackKind, is_lut_color_node,
+    operation::paste::coverage,
 };
 
 /// Why clips could not be copied or pasted.
@@ -91,6 +92,19 @@ pub struct PastePlan {
 }
 
 impl PastePlan {
+    /// This plan, also taking `clips` off the timeline it was planned on, in
+    /// the same operation. Deleting them first would shorten the timeline and
+    /// cut the automation past its new end.
+    #[must_use]
+    pub fn removing(mut self, clips: &BTreeSet<ClipId>) -> Self {
+        for operation in &mut self.operations {
+            if let Operation::PasteClips { remove, .. } = operation {
+                remove.extend(clips);
+            }
+        }
+        self
+    }
+
     /// The clips on the timeline `document` is open at that lie under the new
     /// ones, and the frames they share, in time order.
     ///
@@ -101,8 +115,8 @@ impl PastePlan {
         document: &Document,
     ) -> Result<BTreeMap<ClipId, Vec<Range<TimeCode>>>, OpError> {
         for operation in &self.operations {
-            if let Operation::PasteClips { clips, .. } = operation {
-                return coverage(document.timeline(), clips);
+            if let Operation::PasteClips { clips, remove, .. } = operation {
+                return coverage(document.timeline(), clips, remove);
             }
         }
         Ok(BTreeMap::new())
@@ -232,12 +246,107 @@ impl CopiedClips {
                 return Err(PasteError::MissingLook);
             }
             if let Some(matte) = self.matte_left_behind(clip)
-                && !shows_pictures(document.every_track(), matte)
+                && video_track(document, self.timeline, matte).is_none()
             {
                 return Err(PasteError::MatteNotCopied);
             }
         }
         Ok(())
+    }
+
+    /// Whether the clips still mean what was copied, now that `change` took the
+    /// project from `before` to `after`. Ids are given out again, so finding one
+    /// in the project is not enough.
+    ///
+    /// Editing something the clips use keeps them. Taking it out of the project
+    /// does not, even when the same edit gives its id to something new. A change
+    /// that does not list its edits, such as an undo, keeps them only when what
+    /// they use is the same on both sides.
+    #[must_use]
+    pub fn same_after(
+        &self,
+        before: &Document,
+        after: &Document,
+        change: Option<&JournalCommand>,
+    ) -> bool {
+        self.check_project(after).is_ok()
+            && match change {
+                Some(JournalCommand::Do(operation)) => !self.loses_to(operation),
+                Some(
+                    JournalCommand::DoBatch(operations)
+                    | JournalCommand::DoBatchCoalesced { operations, .. },
+                ) => !operations.iter().any(|operation| self.loses_to(operation)),
+                Some(JournalCommand::Undo | JournalCommand::Redo) | None => {
+                    self.uses_the_same(before, after)
+                }
+            }
+    }
+
+    /// Whether `operation` takes something the clips use out of the project.
+    /// No operation removes media.
+    fn loses_to(&self, operation: &Operation) -> bool {
+        let left_behind = |id: Option<TrackId>| {
+            (self.clips().filter_map(|clip| self.matte_left_behind(clip)))
+                .any(|track| id.is_none_or(|id| id == track))
+        };
+        match operation.edit() {
+            Operation::RemoveTrack { track } => left_behind(Some(*track)),
+            Operation::RemoveLutAsset { lut_asset } => {
+                self.clips().flat_map(looks).any(|look| look == *lut_asset)
+            }
+            Operation::RemoveComposite { composite } => {
+                self.clips()
+                    .any(|clip| clip.content.composite() == Some(*composite))
+                    || (*composite == self.timeline && left_behind(None))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the media, looks, shots and left-behind matte tracks the clips
+    /// use, and everything those use in turn, are the same in two projects.
+    fn uses_the_same(&self, before: &Document, after: &Document) -> bool {
+        let mut mattes: Vec<_> = self
+            .clips()
+            .filter_map(|clip| self.matte_left_behind(clip))
+            .collect();
+        let mut clips: Vec<_> = self.clips().collect();
+        let (mut seen_mattes, mut seen_shots) = (BTreeSet::new(), BTreeSet::new());
+        while let Some(id) = mattes.pop() {
+            if !seen_mattes.insert(id) {
+                continue;
+            }
+            let (Some(old), Some(new)) = (
+                video_track(before, self.timeline, id),
+                video_track(after, self.timeline, id),
+            ) else {
+                return false;
+            };
+            if !same_shape(old, new) {
+                return false;
+            }
+            mattes.extend((new.clips.iter()).filter_map(|clip| Some(clip.track_matte?.track)));
+            clips.extend(&new.clips);
+        }
+        while let Some(clip) = clips.pop() {
+            if (clip.content.references_asset() && !same_file(before, after, clip.asset))
+                || looks(clip).any(|look| !same_look(before, after, look))
+            {
+                return false;
+            }
+            if let Some(shot) = clip.content.composite()
+                && seen_shots.insert(shot)
+            {
+                let (Some(old), Some(new)) = (timeline(before, shot), timeline(after, shot)) else {
+                    return false;
+                };
+                if !same_shot(old, new) {
+                    return false;
+                }
+                clips.extend(new.tracks.iter().flat_map(|track| &track.clips));
+            }
+        }
+        true
     }
 
     /// Plan pasting on the timeline `document` is open at, with the first clip
@@ -317,6 +426,7 @@ impl CopiedClips {
         operations.push(Operation::PasteClips {
             mode,
             clips: pasted,
+            remove: Vec::new(),
         });
         Ok(PastePlan {
             operations,
@@ -327,7 +437,8 @@ impl CopiedClips {
     }
 
     /// Point a copy's matte at the track its shape went to. A shape that was
-    /// not copied is only there on the clip's own timeline.
+    /// not copied is only there on the clip's own timeline, where
+    /// [`Self::check_project`] found it.
     fn follow_matte(
         &self,
         clip: &mut Clip,
@@ -339,9 +450,7 @@ impl CopiedClips {
         };
         if let Some(track) = landed.get(&matte.track) {
             matte.track = *track;
-        } else if document.timeline_id() != self.timeline
-            || !shows_pictures(document.tracks.iter(), matte.track)
-        {
+        } else if document.timeline_id() != self.timeline {
             return Err(PasteError::MatteNotCopied);
         }
         Ok(())
@@ -383,9 +492,57 @@ impl CopiedClips {
     }
 }
 
-/// Whether `id` is one of `tracks` and a video track.
-fn shows_pictures<'a>(mut tracks: impl Iterator<Item = &'a Track>, id: TrackId) -> bool {
-    tracks.any(|track| track.id == id && track.kind == TrackKind::Video)
+/// One timeline of a project, whichever it is open at.
+fn timeline(document: &Document, id: CompositeId) -> Option<Timeline<'_>> {
+    document.timelines().find(|timeline| timeline.id == id)
+}
+
+fn video_track(document: &Document, on: CompositeId, id: TrackId) -> Option<&Track> {
+    (timeline(document, on)?.tracks.iter())
+        .find(|track| track.id == id && track.kind == TrackKind::Video)
+}
+
+/// Whether two states of a matte track show the same clips. Where they start
+/// does not matter: a ripple moves them, and a paste reads the matte elsewhere.
+fn same_shape(old: &Track, new: &Track) -> bool {
+    old.clips.len() == new.clips.len()
+        && old.clips.iter().zip(&new.clips).all(|(old, new)| {
+            old == new
+                || Clip {
+                    timeline_start: new.timeline_start,
+                    ..old.clone()
+                } == *new
+        })
+}
+
+/// Whether two states of a shot look and sound the same, going by the ids of
+/// what they show.
+fn same_shot(old: Timeline<'_>, new: Timeline<'_>) -> bool {
+    old.fps == new.fps
+        && old.resolution == new.resolution
+        && old.audio_mix == new.audio_mix
+        && old.tracks.len() == new.tracks.len()
+        && old
+            .tracks
+            .iter()
+            .zip(new.tracks)
+            .all(|(old, new)| old.id == new.id && old.kind == new.kind && old.clips == new.clips)
+}
+
+/// Whether media `id` is one file in both projects: at the same place, or known
+/// to have the same contents.
+fn same_file(before: &Document, after: &Document, id: AssetId) -> bool {
+    let (Some(old), Some(new)) = (before.asset(id), after.asset(id)) else {
+        return false;
+    };
+    old.display_location() == new.display_location()
+        || (old.source_fingerprint.is_verified()
+            && old.source_fingerprint == new.source_fingerprint)
+}
+
+fn same_look(before: &Document, after: &Document, id: LutAssetId) -> bool {
+    let contents = |document: &Document| document.lut_asset(id).map(|look| look.sha256.clone());
+    contents(before).is_some_and(|old| contents(after) == Some(old))
 }
 
 /// The looks a clip's effects use, at any time.
