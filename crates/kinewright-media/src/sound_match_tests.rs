@@ -110,9 +110,13 @@ fn silence_and_very_short_recordings_are_refused() {
 
 #[allow(clippy::cast_precision_loss, reason = "a short fixture")]
 #[allow(clippy::cast_possible_truncation, reason = "a sample")]
-fn made_of(seconds: usize, sound: impl Fn(f64) -> f64) -> Rises {
-    let samples = (0..seconds * 8_000).map(|sample| sound(sample as f64 / 8_000.0) as f32);
+fn tenths_of(tenths: usize, sound: impl Fn(f64) -> f64) -> Rises {
+    let samples = (0..tenths * 800).map(|sample| sound(sample as f64 / 8_000.0) as f32);
     Rises::of_samples(&samples.collect::<Vec<_>>())
+}
+
+fn made_of(seconds: usize, sound: impl Fn(f64) -> f64) -> Rises {
+    tenths_of(seconds * 10, sound)
 }
 
 /// Every pair that is not refused, each recording with itself included.
@@ -175,6 +179,13 @@ fn constant_tones_are_refused() {
     }
     let taken = taken_pairs(&rippling);
     assert!(taken.is_empty(), "{} taken: {taken:#?}", taken.len());
+    // So short that they can only lie on top of each other.
+    for hertz in [60.0, 120.0] {
+        for tenths in [31, 32] {
+            let hum = tenths_of(tenths, |at| 0.3 * (TAU * hertz * at).sin());
+            assert_eq!(compare(&hum, &hum), SoundMatch::Unclear, "{hertz} {tenths}");
+        }
+    }
     // One switched on during both recordings is a single event, not a match.
     let begun = |start: f64| {
         let hum = hum(50.0, 0.4, 0.0);

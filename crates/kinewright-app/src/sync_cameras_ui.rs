@@ -546,8 +546,16 @@ fn check(ui: &mut egui::Ui, document: &Document, rows: &mut [Row], height: f32) 
         });
 }
 
+/// The furthest apart two recordings can start, a day in frames. Further out,
+/// a recording would only stretch the timeline past anything the editor draws.
+fn offset_limit(document: &Document) -> i64 {
+    let fps = document.fps;
+    24 * 60 * 60 * i64::from(fps.numerator()) / i64::from(fps.denominator().max(1))
+}
+
 fn check_row(ui: &mut egui::Ui, document: &Document, row: &mut Row) {
     let id = row.asset.0;
+    let limit = offset_limit(document);
     let name = document
         .asset(row.asset)
         .map_or("Missing recording", |asset| asset.name.as_str());
@@ -568,7 +576,11 @@ fn check_row(ui: &mut egui::Ui, document: &Document, row: &mut Row) {
             ui.spacing_mut().item_spacing.x = space::HALF;
             for (label, by, key) in [("−", -1, "sync_earlier"), ("+", 1, "sync_later")] {
                 if by > 0 {
-                    let frames = ui.add(egui::DragValue::new(&mut row.offset).suffix(" frames"));
+                    let frames = ui.add(
+                        egui::DragValue::new(&mut row.offset)
+                            .range(-limit..=limit)
+                            .suffix(" frames"),
+                    );
                     record_keyed_rect("sync_offset", id, frames.rect);
                 }
                 let nudge = ui
@@ -580,7 +592,7 @@ fn check_row(ui: &mut egui::Ui, document: &Document, row: &mut Row) {
                     });
                 record_keyed_rect(key, id, nudge.rect);
                 if nudge.clicked() {
-                    row.offset = row.offset.saturating_add(by);
+                    row.offset = row.offset.saturating_add(by).clamp(-limit, limit);
                 }
             }
             ui.colored_label(color::TEXT_MUTED, seconds(document, row.offset));

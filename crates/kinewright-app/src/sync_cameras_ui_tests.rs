@@ -512,10 +512,10 @@ fn a_relinked_camera_loses_its_old_picture() {
 }
 
 #[test]
-fn a_huge_typed_offset_is_shown_and_not_a_crash() {
+fn a_huge_typed_offset_stops_at_a_day() {
     for (matched, typed, kept) in [
-        (1_000, "-9999999999999999999", i64::MIN),
-        (-1_000, "9999999999999999999", i64::MAX),
+        (1_000, "-9999999999999999999", -2_592_000),
+        (-1_000, "9999999999999999999", 2_592_000),
     ] {
         let mut bench = Bench::new(recorded());
         measured(&mut bench, SoundMatch::Matched(offset(matched)));
@@ -529,6 +529,19 @@ fn a_huge_typed_offset_is_shown_and_not_a_crash() {
         };
         bench.frame(vec![egui::Event::Text(typed.into())], egui::Modifiers::NONE);
         bench.frame(vec![key(egui::Key::Enter)], egui::Modifiers::NONE);
+        bench.frame(Vec::new(), egui::Modifiers::NONE);
+        let Stage::Check(rows) = &bench.app.multicam.dialog.as_ref().unwrap().stage else {
+            panic!("the rows are shown");
+        };
+        assert_eq!(rows[1].offset, kept);
+        bench.click(
+            if kept < 0 {
+                "sync_earlier:2"
+            } else {
+                "sync_later:2"
+            },
+            egui::Modifiers::NONE,
+        );
         bench.frame(Vec::new(), egui::Modifiers::NONE);
         let Stage::Check(rows) = &bench.app.multicam.dialog.as_ref().unwrap().stage else {
             panic!("the rows are shown");

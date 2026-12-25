@@ -411,8 +411,12 @@ impl Places {
         let length = |index: usize| count_f64(self.shared(index).0.len());
         let fit = |index: usize| self.strengths[index] / length(index).max(1.0).sqrt();
         let (best_length, best_fit) = (length(best), fit(best));
-        let rival = (0..self.strengths.len())
-            .filter(|index| index.abs_diff(best) > SAME_PLACE)
+        let others = || (0..self.strengths.len()).filter(|index| index.abs_diff(best) > SAME_PLACE);
+        // With no other place to compare, nothing says that this one is clear.
+        if !others().any(|index| self.shared(index).0.len() >= LEAST_OVERLAP) {
+            return None;
+        }
+        let rival = others()
             .map(|index| {
                 let share = self.strengths[index] / strength;
                 let fits = fit(index) / best_fit;
