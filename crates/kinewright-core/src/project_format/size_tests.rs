@@ -665,8 +665,9 @@ fn a_matte_that_follows_another_parent_is_looked_at() {
                 ..crate::ParentLink::default()
             }))
         };
-        document.tracks[0].clips[0].parent = link(3);
-        document.tracks[1].clips[0].parent = parent.and_then(link);
+        for (track, parent) in [(0, Some(3)), (1, parent)] {
+            document.tracks[track].clips[0].parent = parent.and_then(link);
+        }
         document.validate().unwrap();
         let found = checks(&document, PORTRAIT);
         assert_eq!(found.contains(&(1, FormatCheck::TrackMatte)), expected);

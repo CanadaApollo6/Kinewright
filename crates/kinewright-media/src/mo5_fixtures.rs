@@ -507,12 +507,13 @@ fn mo5_a_matted_frame_exports_as_it_previews() {
     ];
     let mut document = document(clips);
     document.fps = kinewright_core::Rational::new(10, 1).expect("a frame rate");
-    exports_as_it_previews(&mut r, &grouped(&document, 1, &[2, 3]), 12);
+    exports_as_it_previews(&mut r, &grouped(&document, 1, &[2, 3]), 0);
 }
 
-/// Every frame, before and after the encoder, which may put a pixel off by
-/// `most`. The document has no sound.
-pub(crate) fn exports_as_it_previews(r: &mut FrameRenderer, document: &Document, most: u8) {
+/// Every frame, before and after the encoder. A file keeps colour at half the
+/// size, so along hard edges a pixel may have the colour of one within `reach`.
+/// The document has no sound.
+pub(crate) fn exports_as_it_previews(r: &mut FrameRenderer, document: &Document, reach: usize) {
     let (scale, strategy) = (RenderScale::FullResolution, DecodeStrategy::Seek);
     let mut previews = Vec::new();
     for at in 0..document.duration.0 {
@@ -574,10 +575,28 @@ pub(crate) fn exports_as_it_previews(r: &mut FrameRenderer, document: &Document,
                 .zip(&*preview.rgba)
                 .map(|(a, e)| a.abs_diff(*e))
         };
-        let worst = codes().max().unwrap_or(0);
+        let [width, height] = [preview.width, preview.height].map(|side| side as usize);
+        let near = |index: usize| {
+            let (x, y, channel) = (index / 4 % width, index / 4 / width, index % 4);
+            (y.saturating_sub(reach)..(y + reach + 1).min(height))
+                .flat_map(move |y| {
+                    (x.saturating_sub(reach)..(x + reach + 1).min(width))
+                        .map(move |x| (y * width + x) * 4 + channel)
+                })
+                .map(|at| preview.rgba[at])
+        };
+        let off = |(index, got): (usize, u8)| {
+            let (low, high) =
+                near(index).fold((u8::MAX, 0), |(low, high), it| (low.min(it), high.max(it)));
+            low.saturating_sub(got).max(got.saturating_sub(high))
+        };
+        let worst = (film.rgba.iter().copied().enumerate())
+            .map(off)
+            .max()
+            .unwrap_or(0);
         let total: u64 = codes().map(u64::from).sum();
         println!("MO5_EXPORT at={at};worst={worst};total={total}");
-        assert!(worst <= most, "frame {at} is off by {worst}");
+        assert!(worst <= 12, "frame {at} is off by {worst}");
         assert!(
             total <= film.rgba.len() as u64,
             "frame {at} is off by {total} in all"

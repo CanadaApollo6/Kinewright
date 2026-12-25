@@ -167,8 +167,7 @@ fn an_arm_of_three_layers_swings_from_the_shoulder() {
         }
     }
     arm.fps = kinewright_core::Rational::new(10, 1).expect("a frame rate");
-    // The file keeps colour at half the size, which shows along hard edges.
-    exports_as_it_previews(&mut r, &arm, 128);
+    exports_as_it_previews(&mut r, &arm, 2);
 
     if let Some(directory) = std::env::var_os("KINEWRIGHT_ARM_FRAMES") {
         arm.resolution = (1920, 1080);

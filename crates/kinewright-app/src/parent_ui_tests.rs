@@ -54,8 +54,10 @@ fn follow(clip: ClipId, parent: Option<ClipId>, keep_at: Option<i64>) -> Operati
 
 /// An arm turned a quarter, a hand and a title, each on its own track.
 fn document() -> Document {
-    let mut document = Document::default();
-    document.resolution = (1600, 900);
+    let mut document = Document {
+        resolution: (1600, 900),
+        ..Document::default()
+    };
     let words = Operation::AddTitle {
         track: TrackId(3),
         at: TimeCode(0),

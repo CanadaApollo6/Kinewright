@@ -113,7 +113,11 @@ async fn an_agent_links_layers_and_the_child_goes_along() {
     let refused = prepare_plan(&client, 2, json!([delete])).await;
     assert_eq!(refused.is_error, Some(true), "{refused:?}");
     let mut both = link(2, None, Some(11));
-    both.as_array_mut().unwrap().push(delete);
+    // The controller goes with its track.
+    let track = query_document(&core).tracks[0].id.0;
+    both.as_array_mut()
+        .unwrap()
+        .push(json!({"op": "remove_track", "track": track}));
     tokio::join!(
         mo3_commit(&client, 2, both),
         resolve_plan_confirmation(server.confirmations(), true),
