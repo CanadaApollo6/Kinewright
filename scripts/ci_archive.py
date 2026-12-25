@@ -50,6 +50,23 @@ def fetch_locked(features):
         print("Locked workspace dependencies are cached; build without an index refresh.", flush=True)
 
 
+def selection(tier):
+    """Cargo arguments naming the test binaries this tier runs.
+
+    The slow tier runs only manifest tests, and ci_shards.inventory() refuses an archive
+    that lacks one of them. Building the other test binaries would only cost time.
+    """
+    if tier != "slow":
+        return ["--workspace"]
+    entries = st.read_manifest()
+    packages = sorted({st.crate_of(path) for _, _, path, _ in entries})
+    # Tests in src/ belong to a library or binary target; the rest name their own target.
+    targets = sorted({binary for binary, _, path, _ in entries if path.split("/")[2] == "tests"})
+    return [*(arg for package in packages for arg in ("--package", package)), "--lib", "--bins",
+            *(arg for target in targets for arg in ("--test", target)),
+            "--features", st.feature_list(entries)]
+
+
 def build(tier, count):
     directory = ROOT / "ci-artifacts"
     directory.mkdir(exist_ok=True)
@@ -57,13 +74,14 @@ def build(tier, count):
     features = ["--features", st.feature_list(st.read_manifest())] if tier == "slow" else []
     fetch_locked(features)
     config = archive_config(tier)
-    run(["cargo", "nextest", "archive", *config, "--timings", "--frozen", "--workspace", *features,
+    selected = selection(tier)
+    run(["cargo", "nextest", "archive", *config, "--timings", "--frozen", *selected,
          "--archive-file", str(archive)])
     with archive.open("rb") as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
     (directory / "tests.sha256").write_text(digest + "\n")
-    listing = subprocess.check_output(["cargo", "nextest", "list", *config, "--frozen", "--workspace",
-                                       *features, "--message-format", "json"], cwd=ROOT, text=True)
+    listing = subprocess.check_output(["cargo", "nextest", "list", *config, "--frozen", *selected,
+                                       "--message-format", "json"], cwd=ROOT, text=True)
     compiled = json.loads(listing)
     ci_shards.save(directory / "compiled-list.json", compiled)
     data = ci_shards.plan(compiled, tier, count)
