@@ -41,7 +41,7 @@ every complete take of every script line. It picks one take per line and passes 
 | `takes_found` | At least one clean take. `more_takes_possible` appears if a recording was not searched. |
 | `only_uncertain_takes` | The words were spoken, but every take has a reason not to use it unread. |
 | `no_complete_take` | Every recording was searched to the end and no complete take exists. This does not prove that the line was never spoken, because recognition can be wrong. |
-| `search_incomplete` | A limit was reached or a recording has no transcript. The line is not missing. Search fewer `lines`, or transcribe the named asset. |
+| `search_incomplete` | A limit was reached, for this line or for one beside it, or a recording has no transcript. The line is not missing. Search fewer `lines`, or transcribe the named asset. |
 | `needs_answer` | The line contains text that may be a cue or speech. |
 
 Clean takes are in `takes`, the others in `uncertain_takes` with their `reasons`: `cut_from_longer_sentence` (see
@@ -73,10 +73,21 @@ A take is clean only when its numbers are certain and nothing of its sentence is
 these must stand at each edge:
 
 - **The start or end of the recording.**
-- **A sentence end in the transcript:** `.`, `!` or `?`, and then no small letter. An ellipsis does not count. Neither does
-  a full stop that may belong to an abbreviation ("Dr.", "p.m."), a single letter ("J.") or a number ("5. Players", "3. 5").
-- **The script's neighbouring line:** the next line after the take, or the line before it in front. The whole line must be
-  there, with certain numbers and at least three words. A number counts as one word.
+- **A sentence end in the transcript.** Only one shape counts: a word, one `.` or some `!` and `?`, a space, at most one
+  opening quotation mark or bracket, and then a number or a word without a small first letter. A closing quotation mark or
+  bracket, a comma, a dash or a second full stop makes it unsure.
+- **A take of the script's neighbouring line:** the next line after the take, or the line before it in front. That take must
+  be whole, with certain numbers, and closed on its own far side. So lines read one after another without punctuation are all
+  clean, and one extra word at the start or end of such a run makes all of them uncertain. A line of fewer than three words
+  can stand there by chance, so it counts only between two other lines of the script. A number counts as one word.
+
+A full stop is unsure after:
+
+- a single letter, or a form with one inside ("J.", "p.m.", "Ph.D.");
+- a number that opens the sentence or comes before a digit ("5. Players", "3. 5");
+- an abbreviation from a list of common English ones, or any other short form without a vowel ("Dr.", "Blvd."). In a joined
+  word the last part counts, as in "Ex-Dr.";
+- a measure or day that is also a word, such as "sec", when it has a capital, and a measure or "no" beside a number.
 
 Every other take is cut from a longer sentence. The tool does not judge whether the missing words matter. It gives up to 12 of
 them on each cut side, as `before.left_out` and `after.left_out`, and the agent decides.
@@ -87,8 +98,21 @@ them on each cut side, as `before.left_out` and `after.left_out`, and the agent 
 | "He paid $50." | "He paid $50 to a friend." | Cut, `after.left_out` is "to a friend." |
 
 A pause proves nothing. Nor does a repeated start: "We won, we won ten" is a false start, but "half of half of the crowd
-left" is a quarter. Without punctuation, few takes are clean. The abbreviations are a list of common English ones, and
-a missing one before a capital is read as a sentence end. Japanese and Chinese full stops are not read.
+left" is a quarter. An uncertain take can be whole: `"The crowd left." Then it rained.` has a closing quotation mark, so the
+agent has to read it.
+
+These can still be called clean while words are missing:
+
+- An abbreviation outside the list, before a capital.
+- A sentence with a question or exclamation mark in the middle and no other sign: "The crowd left? I asked."
+- One sentence of a longer quotation: `He never said, "It rained. The crowd left."`
+
+Japanese and Chinese full stops are not read. The script itself is split into lines with a shorter list, so "He played in the
+SEC. The scouts noticed." is two lines.
+
+A search of some `lines` gives each of them the same takes as a search of the whole script. It reads on outwards while a
+neighbouring line can still show that a take is not cut. If the limit stops it first, the line has the state
+`search_incomplete`.
 
 ### Numbers
 
@@ -172,9 +196,18 @@ phrases, each with its value, and compares every line with every recording: 160,
 `KINEWRIGHT_NUMBER_ROUNDS`. No certain number may pair two values or cover part of a phrase. Sixty ordinary sentences with
 numbers measure the cost of this caution: 59 are clean takes.
 
-A second generator puts any words, numbers and pauses around a line and knows where each sentence ends. In 10,000 recordings no
-take with an open edge is clean, and every take between two sentence ends is as good as the line alone. In a synthetic
-session of ten lines with false starts, repeats and asides, 8 lines have a clean take with punctuation and none
+A second generator invents whole sessions and knows which sentence every word belongs to: lines read in order, words of the same
+sentence around them, quotations and brackets with marks inside, trailing dots, joined abbreviations, title case and
+capitals. The normal suite reads 1,000 recordings, and `KINEWRIGHT_NUMBER_ROUNDS` reads more. No clean take may leave out part
+of a sentence, no surely whole take may be missed, and a search of some lines must agree with a search of all of them. In
+100,000 recordings with 360,319 takes, the rules of round 4 called 38,254 cut takes clean and these rules none.
+
+The caution costs whole takes that come out uncertain. With marks it is 2.4% (1.5% before), and without marks 88% (72%
+before), because words between two lines then leave every line beside them open. When the speaker only reads lines in order
+without marks it is 37% (35% before). Those runs start or end with a line of one or two words, or hold an unclear number.
+
+
+In a synthetic session of ten lines with false starts, repeats and asides, 8 lines have a clean take with punctuation and none
 without it. That reply is 7 KiB and shows the words around every take.
 `chosen_script_takes_become_a_cut_in_script_order` goes from a script to a committed cut through the real MCP server.
 

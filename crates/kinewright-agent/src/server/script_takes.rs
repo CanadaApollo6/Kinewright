@@ -410,7 +410,7 @@ impl Report<'_> {
         if state == LineState::TakesFound && !(found.complete && self.every_source) {
             entry["more_takes_possible"] = json!(true);
         }
-        let mut earlier = self.wanted.start..line;
+        let mut earlier = 0..line;
         if let Some(same) = earlier.find(|&at| self.script.lines[at].text == written.text) {
             entry["same_text_as_line"] = json!(same + 1);
         }

@@ -316,8 +316,32 @@ fn a_cursor_ends_when_the_words_change_and_a_line_range_keeps_its_numbers() {
     assert_eq!(body["summary"]["takes_found"], 1);
     assert_eq!(body["lines"].as_array().unwrap().len(), 1);
     assert_eq!(body["lines"][0]["takes"][0]["heard"], "row 2 is full");
+    // The whole run is cut in front of line 2, whichever lines are asked for.
+    let cut = [heard(1, "if row 1 is full row 2 is full")];
+    for lines in [None, Some(LineRange { first: 3, last: 3 })] {
+        request.lines = lines;
+        let (_, body) = ask(&request, &cut).unwrap();
+        assert_eq!(body["summary"]["takes_found"], 0);
+    }
     request.lines = Some(LineRange { first: 3, last: 41 });
     assert!(ask(&request, &[heard(1, "Row 1 is full.")]).is_err());
+}
+
+#[test]
+fn a_repeated_line_names_the_first_one_for_any_part_of_the_script() {
+    let mut request = request("The crowd left.\nWe won ten.\nThe crowd left.\nThe crowd left.");
+    let statuses = [heard(1, "The crowd left. We won ten. The crowd left.")];
+    let mut same = |lines: Option<LineRange>| {
+        request.lines = lines;
+        let (_, body) = ask(&request, &statuses).unwrap();
+        let lines = body["lines"].as_array().unwrap().iter();
+        lines
+            .map(|line| line["same_text_as_line"].as_u64())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(same(None), [None, None, Some(1), Some(1)]);
+    let part = same(Some(LineRange { first: 2, last: 4 }));
+    assert_eq!(part, [None, Some(1), Some(1)]);
 }
 
 #[test]
