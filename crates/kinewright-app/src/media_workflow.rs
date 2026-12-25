@@ -957,7 +957,7 @@ pub(crate) fn media_asset_requires_refresh(
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
     let mut value = bytes as f64;
     let mut unit = 0;

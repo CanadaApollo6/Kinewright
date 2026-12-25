@@ -154,6 +154,8 @@ pub(crate) struct ExportOutcome {
     pub(crate) result: Result<ExportReport, MediaError>,
     pub(crate) verification: Option<ExportVerification>,
     pub(crate) audio_verification: Option<ExportAudioVerification>,
+    /// What an export of one clip with its transparency wrote.
+    pub(crate) transparent: Option<kinewright_core::TransparentExportReport>,
 }
 
 pub(crate) struct ExportJob {
@@ -162,7 +164,9 @@ pub(crate) struct ExportJob {
     pub(crate) progress_rx: crossbeam_channel::Receiver<ExportProgress>,
     pub(crate) result_rx: mpsc::Receiver<ExportOutcome>,
     pub(crate) progress: ExportProgress,
-    worker: crate::joined_thread::JoinedThread<()>,
+    pub(crate) worker: crate::joined_thread::JoinedThread<()>,
+    /// One clip with its transparency, which has a dialog of its own.
+    pub(crate) transparent: bool,
 }
 
 impl ExportJob {
@@ -177,6 +181,7 @@ impl ExportJob {
             project,
             cancellation,
             worker: crate::joined_thread::JoinedThread::new(worker),
+            transparent: false,
             progress_rx: crossbeam_channel::never(),
             result_rx,
             progress: ExportProgress {
@@ -1884,6 +1889,7 @@ impl KinewrightApp {
                     result,
                     verification,
                     audio_verification,
+                    transparent: None,
                 });
             });
         let worker = match spawn {
@@ -1907,6 +1913,7 @@ impl KinewrightApp {
                 completed_frames: 0,
                 total_frames: 0,
             },
+            transparent: false,
         });
     }
 
@@ -1972,6 +1979,7 @@ impl KinewrightApp {
                         result: Err(MediaError::Backend("export worker stopped".to_owned())),
                         verification: None,
                         audio_verification: None,
+                        transparent: None,
                     });
                 }
                 Err(mpsc::TryRecvError::Empty) => {
@@ -1979,11 +1987,20 @@ impl KinewrightApp {
                 }
             }
         }
+        if self.export_job.as_ref().is_some_and(|job| job.transparent)
+            && let Some(outcome) = completed.take()
+        {
+            if let Some(job) = self.export_job.take() {
+                self.retirement.export(job);
+            }
+            self.finish_transparent_export(outcome);
+        }
         if let Some(ExportOutcome {
             path,
             result,
             verification,
             audio_verification,
+            ..
         }) = completed
         {
             if let Some(job) = self.export_job.take() {
