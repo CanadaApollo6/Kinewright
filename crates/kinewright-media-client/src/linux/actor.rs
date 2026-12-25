@@ -313,7 +313,9 @@ impl Actor {
                     .circuit
                     .record(identity, Health::of(&result), now)
                     .paused;
-                Self::answer(&job.pending, result, None);
+                // Cleanup still needs the source, so only the answer leaves here.
+                let result = Self::report(&job.pending, result, None);
+                let _ = job.pending.reply.send(result);
                 if paused {
                     self.queue.clear_for_pause(&self.status, now);
                 }
@@ -374,11 +376,15 @@ impl Actor {
                     self.queue.continue_with(request, &self.status, now);
                     continue;
                 }
-                Self::answer(&request, result, timing);
+                Self::answer(request, result, timing);
             }
         }
     }
-    fn answer(request: &Pending, mut result: Outcome, completed: Option<ProbeTiming>) {
+    fn answer(request: Pending, result: Outcome, completed: Option<ProbeTiming>) {
+        let result = Self::report(&request, result, completed);
+        request.finish(result);
+    }
+    fn report(request: &Pending, mut result: Outcome, completed: Option<ProbeTiming>) -> Outcome {
         match &mut result {
             Err(Failure::ProbeTimedOut(timing)) => {
                 timing.add(request.earlier_timing);
@@ -392,7 +398,7 @@ impl Actor {
             }
             Err(_) => {}
         }
-        let _ = request.reply.send(result);
+        result
     }
     fn restart(&mut self) {
         if let Some(finished) = self.expired_handshake()
@@ -467,14 +473,14 @@ impl Actor {
                 break;
             };
             if let Some(error) = item.admission_refusal(self.closed) {
-                let _ = item.reply.send(Err(error));
+                item.finish(Err(error));
                 continue;
             }
             item.record_handshake(self.supervisor_handshake);
             let control = match &self.controller {
                 Ok(control) => control,
                 Err(error) => {
-                    Self::answer(&item, Err(supervisor_failure(*error)), None);
+                    Self::answer(item, Err(supervisor_failure(*error)), None);
                     continue;
                 }
             };
@@ -483,11 +489,11 @@ impl Actor {
                 item.request.explicit_retry,
                 now,
             ) {
-                let _ = item.reply.send(Err(Failure::Sandbox(Error::ResourceLimit)));
+                item.finish(Err(Failure::Sandbox(Error::ResourceLimit)));
                 continue;
             }
             let Some(next) = self.generation.checked_add(1) else {
-                let _ = item.reply.send(Err(Failure::Sandbox(Error::ResourceLimit)));
+                item.finish(Err(Failure::Sandbox(Error::ResourceLimit)));
                 continue;
             };
             self.generation = next;
@@ -562,7 +568,7 @@ impl Actor {
                 if recorded.paused {
                     self.queue.clear_for_pause(&self.status, failed_at);
                 }
-                let _ = item.reply.send(result);
+                item.finish(result);
             }
         }
     }
@@ -631,6 +637,7 @@ impl Actor {
             Ok(Command::Probe(request, reply, queued)) => {
                 if self.closed {
                     self.status.pending.fetch_sub(1, Ordering::AcqRel);
+                    drop(request);
                     let _ = reply.send(Err(Failure::Sandbox(Error::Cancelled)));
                 } else {
                     self.queue.offer(
@@ -705,6 +712,19 @@ mod ms_t10_tests {
     }
 
     fn settle_cleanup(armed_timeout: bool, unproven: bool, failure: Option<Error>) -> Outcome {
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        let source = Input(std::fs::File::open("/dev/null").unwrap());
+        settle_source(Box::new(source), reply, armed_timeout, unproven, failure);
+        result.try_recv().unwrap()
+    }
+
+    fn settle_source(
+        source: Box<dyn super::super::Source>,
+        reply: SyncSender<Outcome>,
+        armed_timeout: bool,
+        unproven: bool,
+        failure: Option<Error>,
+    ) {
         let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
         let mut actor = Actor::new(
             Config::new(
@@ -715,12 +735,11 @@ mod ms_t10_tests {
             receiver,
             Arc::default(),
         );
-        let (reply, result) = std::sync::mpsc::sync_channel(1);
         let queued = Instant::now();
         let (running, finish_cleanup) = worker::cleanup_fixture(unproven, failure);
         let pending = Pending {
             request: Request {
-                source: Box::new(Input(std::fs::File::open("/dev/null").unwrap())),
+                source,
                 video: None,
                 audio: None,
                 cancel: Arc::default(),
@@ -754,7 +773,46 @@ mod ms_t10_tests {
         actor.settle(completed + TICK * 2);
         assert_eq!(actor.unproven, usize::from(unproven));
         assert_eq!(actor.cleanup_failure, unproven.then_some(Error::Crashed));
-        result.try_recv().unwrap()
+    }
+
+    /// Reports, as it is dropped, whether the caller had its answer by then.
+    struct AnsweredFirst {
+        input: Input,
+        result: Receiver<Outcome>,
+        answered: SyncSender<bool>,
+    }
+    impl super::super::Source for AnsweredFirst {
+        fn file(&self) -> &std::fs::File {
+            self.input.file()
+        }
+        fn identity(&self) -> [u8; 32] {
+            self.input.identity()
+        }
+        fn check(&self) -> Result<(), kinewright_core::MediaError> {
+            self.input.check()
+        }
+    }
+    impl Drop for AnsweredFirst {
+        fn drop(&mut self) {
+            let _ = self.answered.send(self.result.try_recv().is_ok());
+        }
+    }
+
+    /// The caller may close the source's store as soon as it is answered. A
+    /// source still held here would keep that store, and its folder, alive.
+    #[test]
+    fn the_source_is_released_before_its_caller_is_answered() {
+        for (armed_timeout, failure) in [(false, None), (true, None)] {
+            let (reply, result) = std::sync::mpsc::sync_channel(1);
+            let (answered, released) = std::sync::mpsc::sync_channel(1);
+            let source = AnsweredFirst {
+                input: Input(std::fs::File::open("/dev/null").unwrap()),
+                result,
+                answered,
+            };
+            settle_source(Box::new(source), reply, armed_timeout, false, failure);
+            assert_eq!(released.try_recv(), Ok(false), "timed out: {armed_timeout}");
+        }
     }
 
     #[test]
