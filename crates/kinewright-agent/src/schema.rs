@@ -848,6 +848,9 @@ fn effect_documentation() -> String {
         if effect.name == "mask" {
             documentation.push_str(MASK_WINDOW_DOCUMENTATION);
         }
+        if effect.name == "chroma_key" {
+            documentation.push_str(SCREEN_KEY_DOCUMENTATION);
+        }
         if effect.name == PARAMETRIC_EQ_EFFECT_NAME {
             documentation.push_str("; ");
             documentation.push_str(&audio_parametric_eq_pattern_documentation(
@@ -875,6 +878,13 @@ const MASK_WINDOW_DOCUMENTATION: &str = "; window_count=0..=4, neutral 0. 0 draw
 1 to 4 draws window{j}_* for j=0..=3 instead, with the suffixes, ranges and neutrals of matte_window{j}_*, \
 joined by combine_token=0..=1, 0 union 1 intersection. invert turns the whole mask round. \
 Only a clip's last enabled mask is drawn";
+
+/// Which of a key's parameters belong to which way of keying.
+const SCREEN_KEY_DOCUMENTATION: &str = "; key_* is an 8-bit BT.709 colour. method_token 0 keys by distance \
+from it with threshold, softness and spill. 1 takes a lit green, blue or red screen out with the screen_* \
+parameters and suits every new key: set key_* to the screen's own colour in the picture. removal is how much \
+screen light a pixel may hold before it is gone, softness the width of the edge, spill how much screen light \
+is taken off the subject, balance the tint left there. Neither set touches the other's";
 
 fn is_mask_window_parameter(parameter: &EffectParameterDescriptor) -> bool {
     parameter.uniform == EffectUniform::MaskWindow
