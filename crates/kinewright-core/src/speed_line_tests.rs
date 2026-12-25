@@ -262,6 +262,24 @@ fn a_part_turned_round_keeps_its_length_and_plays_on() {
     assert_eq!(turned[1], (90, 0, 0), "{turned:?}");
 }
 
+/// A curve that went back past where it is now leaves a wider range behind.
+#[test]
+fn a_line_that_is_level_again_opens_on_the_picture_it_did() {
+    let document = plain();
+    let mut line = line(&document);
+    line.add_point(TimeCode(100));
+    line.set_speed(TimeCode(200), -15_000);
+    let edited = drawn(&document, &line);
+    assert_eq!(shown(&edited, PICTURE).last(), Some(&101));
+    let mut read = SpeedLine::of(&edited, edited.clip(PICTURE).unwrap()).unwrap();
+    assert!(read.remove_point(1));
+    let level = drawn(&edited, &read);
+    for clip in [PICTURE, SOUND] {
+        assert!(level.clip(clip).unwrap().plays_in_real_time());
+        assert_eq!(shown(&level, clip), shown(&document, clip));
+    }
+}
+
 #[test]
 fn a_ramp_is_centred_on_its_moment() {
     let document = plain();

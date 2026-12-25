@@ -846,10 +846,10 @@ impl SpeedLine {
         let duration = match constant {
             Some(speed) => {
                 let mut level = primary.clone();
+                if let Some(range) = self.moved_range(primary, &remap)? {
+                    level.source_range = range;
+                }
                 level.time_remap = None;
-                level.source_range = remap
-                    .source_range(self.end.map(|end| TimeCode(end / MILLI_FRAMES)))
-                    .map_err(|reason| refused(primary, reason))?;
                 document.clip_duration_at_speed(&level, speed)?
             }
             None => remap.duration,
@@ -864,27 +864,46 @@ impl SpeedLine {
             ) {
                 continue;
             }
-            changes.push(if let Some(speed_percent) = constant {
-                Operation::SetClipSpeed {
+            let line = Self::of(document, member)?;
+            let remap = if id == clip {
+                remap.clone()
+            } else {
+                let later = primary.timeline_start.0 - member.timeline_start.0;
+                line.following(&remap, (start, self.rate), later, grown)
+            };
+            // One speed plays the clip's range, so a curve that left it wider
+            // first gives way to a level one.
+            if constant.is_none() || line.moved_range(member, &remap)?.is_some() {
+                changes.push(Operation::SetClipTimeRemap { clip: id, remap });
+            }
+            if let Some(speed_percent) = constant {
+                changes.push(Operation::SetClipSpeed {
                     clip: id,
                     speed_percent,
-                }
-            } else if id == clip {
-                Operation::SetClipTimeRemap {
-                    clip,
-                    remap: remap.clone(),
-                }
-            } else {
-                let line = Self::of(document, member)?;
-                let later = primary.timeline_start.0 - member.timeline_start.0;
-                Operation::SetClipTimeRemap {
-                    clip: id,
-                    remap: line.following(&remap, (start, self.rate), later, grown),
-                }
-            });
+                });
+            }
         }
         let gap = room(document, &changes, grown)?;
         Ok(gap.into_iter().chain(changes).collect())
+    }
+
+    /// The range `remap` plays, when it is not the one `clip`'s curve leaves.
+    fn moved_range(
+        &self,
+        clip: &Clip,
+        remap: &TimeRemap,
+    ) -> Result<Option<std::ops::Range<TimeCode>>, OpError> {
+        if clip.time_remap.is_none() {
+            return Ok(None);
+        }
+        let range = remap
+            .source_range(self.end.map(|end| TimeCode(end / MILLI_FRAMES)))
+            .map_err(|reason| refused(clip, reason))?;
+        // A place is rounded to a thousandth, which can add a frame at an end.
+        let near = |a: TimeCode, b: TimeCode| (a.0 - b.0).abs() <= 1;
+        let same =
+            near(range.start, clip.source_range.start) && near(range.end, clip.source_range.end);
+        Ok((!same).then_some(range))
     }
 
     /// `leader` for a linked clip whose line is `self` and which starts

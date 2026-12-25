@@ -88,8 +88,8 @@ pub(super) struct Ghost {
 #[derive(Default, Debug)]
 pub(super) struct Plan {
     pub(super) operations: Vec<Operation>,
-    guide: Option<i64>,
-    ghost: Option<Ghost>,
+    pub(super) guide: Option<i64>,
+    pub(super) ghost: Option<Ghost>,
     pub(super) refusal: Option<String>,
     pub(super) readout: Option<Readout>,
 }
