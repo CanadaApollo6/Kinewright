@@ -325,8 +325,11 @@ fn dynamic_overlay(clip: &Clip) -> bool {
             .iter()
             .any(|fx| fx.enabled_curve.is_some() || !fx.keyframes.is_empty())
         || matches!(&clip.content, ClipContent::Title(title) if title.fade_in_frames.0 > 1
-            || title.fade_out_frames.0 > 1
-            || title.words_revealed_curve.is_some())
+        || title.fade_out_frames.0 > 1
+        || title.words_revealed_curve.is_some()
+        || title.lettering.as_ref().is_some_and(|held| {
+            held.entrance.is_some() || held.exit.is_some() || held.spacing_curve.is_some()
+        }))
 }
 
 /// The text, pixels and rectangle of an overlay on the raster it is drawn at,

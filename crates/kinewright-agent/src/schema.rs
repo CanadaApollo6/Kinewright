@@ -5,9 +5,10 @@ use kinewright_core::{
     COLOR_CURVE_MIN_POINTS, COLOR_CURVE_WHITE_BASIS_POINTS, ColorCurveChannel, EFFECT_DESCRIPTORS,
     EffectParameterDescriptor, LUT_ASSET_ID_PARAMETER, LUT_INPUT_ENCODING_PARAMETER,
     MATTE_HUE_WIDTH_DISABLE_CENTIDEGREES, MATTE_MIX_BASIS_POINTS_MAX, MATTE_PARAMETER_COUNT,
-    MATTE_WINDOW_LIMIT, Operation, TITLE_PARAMETER_DESCRIPTORS, TRACK_AUTOMATION_PARAMETERS,
-    TRANSITION_DESCRIPTORS, TimelineRevision, is_lut_color_node, is_matte_capable_color_node,
-    is_matte_parameter, is_noise_profile_parameter, matte_parameters, matte_window_parameters,
+    MATTE_WINDOW_LIMIT, Operation, Rational, TITLE_PARAMETER_DESCRIPTORS,
+    TRACK_AUTOMATION_PARAMETERS, TRANSITION_DESCRIPTORS, TextMovePreset, TimelineRevision,
+    is_lut_color_node, is_matte_capable_color_node, is_matte_parameter, is_noise_profile_parameter,
+    matte_parameters, matte_window_parameters,
 };
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Map, Value};
@@ -346,6 +347,7 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::RemoveLutAsset { .. } => "remove_lut_asset",
         Operation::SetTitleParam { .. } => "set_title_param",
         Operation::SetTitleRevealCurve { .. } => "set_title_reveal_curve",
+        Operation::SetTitleAnimation { .. } => "set_title_animation",
         Operation::SetClipAudio { .. } => "set_clip_audio",
         Operation::SetClipGainEnvelope { .. } => "set_clip_gain_envelope",
         Operation::AddTransition { .. } => "add_transition",
@@ -636,7 +638,7 @@ fn operation_tool(
             }
             description.push_str(parameter.name);
         }
-        description.push_str(". Use alignment (left, center or right) for each line's horizontal anchor and position for vertical placement. words_revealed counts whole words (256 shows all). Reveal keys override the count.");
+        description.push_str(". Use alignment (left, center or right) for each line's horizontal anchor and position for vertical placement. words_revealed counts whole words (256 shows all). Reveal keys override the count. letter_spacing is thousandths of the font size, -200..=1000; its keys override it.");
     }
     if matches!(variant.as_str(), "AddTransition" | "RemoveTransition") {
         write!(description, " {}", transition_documentation())
@@ -743,6 +745,7 @@ fn operation_tool(
         "SetTitleRevealCurve" => description.push_str(
             " Titles only. Key values count words shown from the first, 0..=256; a value past the last word shows the whole title. Frames are clip-local, strictly ordered, and may lie outside the clip. null clears the curve. plan_motion preset typewriter writes this for you.",
         ),
+        "SetTitleAnimation" => description.push_str(&title_animation_documentation()),
         "ClearEffectKeyframes" => description.push_str(
             " Removes automation from one registered parameter and restores its static parameter value.",
         ),
@@ -1098,6 +1101,31 @@ bypass=0..=1, neutral 0. Prefer plan_color_curves, which accepts [[x, y], ...] l
     )
 }
 
+/// The rules of a text move and the ready-made ones, as Core has them.
+fn title_animation_documentation() -> String {
+    let mut out = String::from(
+        " Titles only. Sets one of entrance, exit and letter_spacing; null removes it. A move plays the text one unit (letter, word or line) after another. An entrance starts with the clip and an exit ends with it, through trims and new words, and both play faster when they do not fit. offsets say where a unit comes from or goes to: x and y in hundredths of the font size, down is positive. An exit plays easing backwards. Ready-made entrances at 30 fps, as unit, delay_hundredths, length_frames, offsets, easing (scale the two times for other rates; for an exit negate x, y and rotation):",
+    );
+    let fps = Rational::new(30, 1).unwrap_or_default();
+    for preset in TextMovePreset::ALL {
+        let ready = preset.entrance(fps);
+        let json = |value: Result<String, _>| value.unwrap_or_default();
+        let _ = write!(
+            out,
+            " {} {} {} {} {} {};",
+            preset.name(),
+            json(serde_json::to_string(&ready.unit)),
+            ready.delay_hundredths,
+            ready.length_frames,
+            json(serde_json::to_string(&ready.offsets)),
+            json(serde_json::to_string(&ready.easing)),
+        );
+    }
+    out.pop();
+    out.push('.');
+    out
+}
+
 fn transition_documentation() -> String {
     let mut documentation = String::from("Supported transitions: ");
     for (index, transition) in TRANSITION_DESCRIPTORS.iter().enumerate() {
@@ -1197,6 +1225,7 @@ mod tests {
                 "remove_lut_asset",
                 "set_title_param",
                 "set_title_reveal_curve",
+                "set_title_animation",
                 "set_clip_audio",
                 // AU4 §4.3: declared immediately after `SetClipAudio`.
                 "set_clip_gain_envelope",

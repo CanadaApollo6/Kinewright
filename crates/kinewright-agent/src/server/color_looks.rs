@@ -982,10 +982,12 @@ impl KinewrightMcp {
                         ),
                     }));
                 };
-                // The resolver has already picked the word count for this frame.
+                // The resolver has already picked the words and letters for
+                // this frame.
                 let expected_title = kinewright_core::Title {
                     words_revealed: title_layer.title.words_revealed,
                     words_revealed_curve: None,
+                    lettering: title_layer.title.lettering.clone(),
                     ..document_title.clone()
                 };
                 if expected_title != title_layer.title {

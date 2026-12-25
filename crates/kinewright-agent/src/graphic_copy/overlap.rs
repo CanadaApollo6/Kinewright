@@ -70,6 +70,7 @@ pub(super) fn text_overlaps(
                     let replacement = Title {
                         text: text.to_owned(),
                         words_revealed_curve: None,
+                        lettering: title.lettering.clone(),
                         ..*title
                     };
                     text_area(document, clip, &replacement, at)?

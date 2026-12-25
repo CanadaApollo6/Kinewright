@@ -621,7 +621,7 @@ fn render_title(title: &Title) -> String {
         count => format!(" words_revealed={count}"),
     };
     format!(
-        "text={:?} font_size_token={} color_token={} position={}{alignment} scrim={} fade_in_frames={} fade_out_frames={}{words}{}",
+        "text={:?} font_size_token={} color_token={} position={}{alignment} scrim={} fade_in_frames={} fade_out_frames={}{words}{}{}",
         title.text,
         title.font_size_token,
         title.color_token,
@@ -633,7 +633,38 @@ fn render_title(title: &Title) -> String {
             " words_revealed_curve=",
             title.words_revealed_curve.as_deref()
         ),
+        render_lettering(title),
     )
+}
+
+/// Letter spacing and moves in the names that `set_title_param` and
+/// `set_title_animation` take. A plain title prints nothing.
+fn render_lettering(title: &Title) -> String {
+    let Some(lettering) = title.lettering.as_deref() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    if lettering.spacing != 0 {
+        let _ = write!(out, " letter_spacing={}", lettering.spacing);
+    }
+    out.push_str(&render_named_curve(
+        " letter_spacing_curve=",
+        lettering.spacing_curve.as_ref(),
+    ));
+    for (name, text_move, hidden) in [
+        ("entrance", &lettering.entrance, lettering.hidden_before.0),
+        ("exit", &lettering.exit, lettering.hidden_after.0),
+    ] {
+        if let Some(text_move) = text_move {
+            // The same JSON the operation takes, so it can be sent back.
+            let json = serde_json::to_string(text_move).unwrap_or_default();
+            let _ = write!(out, " {name}={json}");
+            if hidden > 0 {
+                let _ = write!(out, " {name}_frames_cut={hidden}");
+            }
+        }
+    }
+    out
 }
 
 /// AU4 §4.1 rule 78: the envelope joins the existing audio suffix, and its
@@ -2690,6 +2721,30 @@ assets:
             "{info}"
         );
         assert!(info.contains(keys), "{info}");
+    }
+
+    #[test]
+    fn a_title_s_letters_are_shown_as_they_are_set() {
+        let mut title = Title {
+            text: "Maya Chen".to_owned(),
+            ..Title::default()
+        };
+        assert!(!render_title(&title).contains("entrance"));
+        let fps = kinewright_core::Rational::new(30, 1).unwrap();
+        let entrance = kinewright_core::TextMovePreset::Fade.entrance(fps);
+        title.lettering = Some(Box::new(kinewright_core::Lettering {
+            spacing: 120,
+            entrance: Some(entrance),
+            hidden_before: TimeCode(4),
+            ..Default::default()
+        }));
+        let shown = render_title(&title);
+        assert!(shown.contains(" letter_spacing=120 entrance={"), "{shown}");
+        assert!(shown.ends_with("} entrance_frames_cut=4"), "{shown}");
+        let (_, after) = shown.split_once("entrance=").unwrap();
+        let mut json = serde_json::Deserializer::from_str(after).into_iter();
+        let read: kinewright_core::TextMove = json.next().unwrap().unwrap();
+        assert_eq!(read, entrance, "an agent can send back what it reads");
     }
 
     /// A name is the person's text, so it cannot add a field of its own.

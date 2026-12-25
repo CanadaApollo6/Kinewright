@@ -4,11 +4,11 @@
 //! shot, and everything after it keeps its distance from the end. The work grows
 //! with the number of layers and keys, never with the number of frames.
 
-use std::{collections::BTreeMap, ops::Range};
+use std::{borrow::Cow, collections::BTreeMap, ops::Range};
 
 use kinewright_core::{
     AutomationCurve, Clip, ClipContent, ClipId, CompositeShot, Effect, KeyframeInterpolation,
-    Marker, MotionTiming, ProtectedFrames, TimeCode, TrackKind,
+    Marker, MotionTiming, ProtectedFrames, TimeCode, Title, TrackKind,
 };
 
 use super::{Field, changes_by_layer, check_layer, layers};
@@ -253,7 +253,8 @@ pub(super) fn still_part(
         if layer.end() > duration {
             return Err(format!("Layer {} ends after the shot.", clip.id));
         }
-        let mut moves = layer.moves();
+        let title = titled(clip, changes.get(&clip.id).copied());
+        let mut moves = layer.moves(title.as_deref());
         if longest_gap(&mut moves, duration).is_none() {
             return Err(format!(
                 "Layer {} moves from the first frame to the last, so this graphic has no still part to make longer or shorter. Keep {duration} frames.",
@@ -261,7 +262,9 @@ pub(super) fn still_part(
             ));
         }
         busy.append(&mut moves);
-        layer.add_incomplete_title(duration, changes.get(&clip.id).copied(), &mut busy);
+        if let Some(title) = &title {
+            layer.add_incomplete_title(duration, title, &mut busy);
+        }
     }
     longest_gap(&mut busy, duration).ok_or_else(|| {
         format!(
@@ -331,14 +334,14 @@ impl<'a> Layer<'a> {
 
     /// Where the layer changes. Its start, its end and each key split a still
     /// part, so whatever moves with the ending is never inside one.
-    fn moves(&self) -> Vec<Range<i64>> {
+    fn moves(&self, title: Option<&Title>) -> Vec<Range<i64>> {
         let mut spans = vec![self.span(0, 0), self.span(self.length, self.length)];
         if let Some(transition) = &self.clip.transition_in
             && transition.duration.0 > 1
         {
             spans.push(self.moving(0, transition.duration.0 - 1));
         }
-        if let ClipContent::Title(title) = &self.clip.content {
+        if let Some(title) = title {
             // The renderer shows a fade of one frame as no fade.
             if title.fade_in_frames.0 > 1 {
                 spans.push(self.moving(0, title.fade_in_frames.0 - 1));
@@ -348,6 +351,14 @@ impl<'a> Layer<'a> {
                     self.length.saturating_sub(title.fade_out_frames.0),
                     self.length,
                 ));
+            }
+            // More letters take longer to arrive and to leave.
+            match title.text_at_rest(TimeCode(self.length)) {
+                Some(rest) => {
+                    spans.push(self.span(0, *rest.start()));
+                    spans.push(self.span(rest.end() + 1, self.length));
+                }
+                None => spans.push(self.span(0, self.length)),
             }
         }
         for curve in curves(self.clip) {
@@ -373,15 +384,7 @@ impl<'a> Layer<'a> {
 
     /// Add the frames where a title is missing, switched off or without some of
     /// its words. A title that is never switched on does not count.
-    fn add_incomplete_title(
-        &self,
-        duration: i64,
-        change: Option<&Field>,
-        spans: &mut Vec<Range<i64>>,
-    ) {
-        let ClipContent::Title(title) = &self.clip.content else {
-            return;
-        };
+    fn add_incomplete_title(&self, duration: i64, title: &Title, spans: &mut Vec<Range<i64>>) {
         let switch = self.clip.enabled_curve.as_deref();
         let last = TimeCode(self.length - 1);
         let ever_on = self.clip.is_enabled_at(TimeCode::ZERO)
@@ -395,18 +398,6 @@ impl<'a> Layer<'a> {
         if !ever_on {
             return;
         }
-        // A pause that showed the full original name may show only the
-        // first word of its replacement. Use the same refit as the edit.
-        let mut edited;
-        let title = if let Some(Field::Text { value, .. }) = change
-            && *value != title.text
-        {
-            edited = title.clone();
-            edited.set_text(value.clone());
-            &edited
-        } else {
-            title
-        };
         spans.extend([0..self.start, self.end()..duration]);
         let words = i64::try_from(title.word_count()).unwrap_or(i64::MAX);
         let reveal = title.words_revealed_curve.as_deref();
@@ -422,6 +413,21 @@ impl<'a> Layer<'a> {
                     .map(|piece| self.span(piece.from, piece.to)),
             );
         }
+    }
+}
+
+/// The title of a layer with the copy's words in place. A pause that showed the
+/// full original name may show only the first word of its replacement, so this
+/// uses the same refit as the edit.
+fn titled<'a>(clip: &'a Clip, change: Option<&Field>) -> Option<Cow<'a, Title>> {
+    let title = clip.content.title()?;
+    match change {
+        Some(Field::Text { value, .. }) if *value != title.text => {
+            let mut edited = title.clone();
+            edited.set_text(value.clone());
+            Some(Cow::Owned(edited))
+        }
+        _ => Some(Cow::Borrowed(title)),
     }
 }
 
@@ -467,22 +473,25 @@ fn pieces(curve: &AutomationCurve) -> impl Iterator<Item = Piece> {
 
 /// Every curve that a copied layer keeps, on or off.
 fn curves(clip: &Clip) -> impl Iterator<Item = &AutomationCurve> {
-    let words = match &clip.content {
-        ClipContent::Title(title) => title.words_revealed_curve.as_deref(),
-        _ => None,
-    };
+    let title = clip.content.title();
+    let words = title.and_then(|title| title.words_revealed_curve.as_deref());
+    let spacing = title.and_then(|title| title.lettering.as_ref()?.spacing_curve.as_ref());
     clip.effects
         .iter()
         .flat_map(|effect| effect.keyframes.values().chain(&effect.enabled_curve))
         .chain(clip.enabled_curve.as_deref())
         .chain(words)
+        .chain(spacing)
 }
 
 /// The same curves as [`curves`], to change.
 fn curves_mut(clip: &mut Clip) -> impl Iterator<Item = &mut AutomationCurve> {
-    let words = match &mut clip.content {
-        ClipContent::Title(title) => title.words_revealed_curve.as_deref_mut(),
-        _ => None,
+    let (words, spacing) = match &mut clip.content {
+        ClipContent::Title(title) => (
+            title.words_revealed_curve.as_deref_mut(),
+            (title.lettering.as_mut()).and_then(|lettering| lettering.spacing_curve.as_mut()),
+        ),
+        _ => (None, None),
     };
     clip.effects
         .iter_mut()
@@ -494,4 +503,5 @@ fn curves_mut(clip: &mut Clip) -> impl Iterator<Item = &mut AutomationCurve> {
         })
         .chain(clip.enabled_curve.as_deref_mut())
         .chain(words)
+        .chain(spacing)
 }
