@@ -58,6 +58,7 @@ mod title;
 mod track_matte;
 mod transcript_edit;
 mod transition;
+mod transparent_export;
 pub mod undo;
 
 pub use agent::{
@@ -346,4 +347,8 @@ pub use transcript_edit::{
 pub use transition::{
     TRANSITION_DESCRIPTORS, TransitionAxis, TransitionDescriptor, TransitionShading,
     transition_descriptor,
+};
+pub use transparent_export::{
+    IsolatedClip, IsolationError, IsolationNote, TRANSPARENT_EXPORT_BIT_DEPTH,
+    TransparentExportReport, isolate_clip,
 };

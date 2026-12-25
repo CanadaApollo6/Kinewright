@@ -47,12 +47,15 @@ use crate::{
 
 mod owned;
 mod review;
+mod transparent;
 pub(crate) use owned::export_owned_document;
 pub use owned::{
     OwnedExport, OwnedExportCleanup, OwnedExportCommitGate, OwnedExportError, OwnedExportReceipt,
     OwnedExportTarget,
 };
 pub(crate) use review::review_range;
+pub use transparent::check_transparent_export_folder;
+pub(crate) use transparent::export_transparent;
 
 pub(crate) enum ExportSource<'a> {
     Legacy(LegacyRenderContext),

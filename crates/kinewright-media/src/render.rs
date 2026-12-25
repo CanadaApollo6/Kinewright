@@ -2435,6 +2435,7 @@ pub(crate) struct StagedDeliveryLayers {
     layers: Vec<(usize, DecodedLayer)>,
 }
 
+mod isolated;
 mod staged_shots;
 pub(crate) use staged_shots::FrameTarget;
 

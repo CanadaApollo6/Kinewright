@@ -1286,6 +1286,25 @@ struct Raster {
     shot_slot: Option<u64>,
 }
 
+impl Raster {
+    /// A frame of its own, not inside a shot.
+    const fn frame(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            shot_slot: None,
+        }
+    }
+}
+
+/// What a frame's layers are drawn onto.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ground {
+    Black,
+    /// Nothing, so the frame keeps its transparency.
+    Transparent,
+}
+
 /// What one draw reads besides its own uniforms.
 struct LayerBindings<'a> {
     /// MO2 R18: an adjustment's source, the snapshot of the layers below it;
@@ -1994,6 +2013,19 @@ impl Compositor {
         library: Option<&LutLibrary>,
         matte_debug: Option<MatteDebugSelection>,
     ) -> Result<(HeldTexture, FrameResources, wgpu::CommandEncoder), MediaError> {
+        self.composite_on(Ground::Black, width, height, layers, library, matte_debug)
+    }
+
+    /// [`Self::composite`] on a stated [`Ground`].
+    fn composite_on<F: CompositorInput>(
+        &self,
+        ground: Ground,
+        width: u32,
+        height: u32,
+        layers: &[CompositorLayer<'_, F>],
+        library: Option<&LutLibrary>,
+        matte_debug: Option<MatteDebugSelection>,
+    ) -> Result<(HeldTexture, FrameResources, wgpu::CommandEncoder), MediaError> {
         if width == 0 || height == 0 {
             return Err(MediaError::Backend(
                 "compositor output resolution must be non-zero".to_owned(),
@@ -2018,7 +2050,12 @@ impl Compositor {
         let output = self.gpu.charge_texture(output);
         self.sweep_retired();
         let mut frame = FrameResources::default();
-        let staged = self.stage_frame(width, height, layers, library, matte_debug, &mut frame);
+        // A transparent frame is drawn as a composite shot is.
+        let raster = Raster {
+            shot_slot: (ground == Ground::Transparent).then_some(0),
+            ..Raster::frame(width, height)
+        };
+        let staged = self.stage_frame(raster, layers, library, matte_debug, &mut frame);
         let (steps, shots) = match staged {
             Ok(staged) => staged,
             Err(error) => {
@@ -2053,7 +2090,11 @@ impl Compositor {
         } else {
             steps
         };
-        self.encode_raster(&mut encoder, &frame, &output, wgpu::Color::BLACK, steps);
+        let clear = match ground {
+            Ground::Black => wgpu::Color::BLACK,
+            Ground::Transparent => wgpu::Color::TRANSPARENT,
+        };
+        self.encode_raster(&mut encoder, &frame, &output, clear, steps);
         Ok((output, frame, encoder))
     }
 
@@ -2131,8 +2172,7 @@ impl Compositor {
     /// an all-`Normal` frame, drawn in order.
     fn stage_frame<F: CompositorInput>(
         &self,
-        width: u32,
-        height: u32,
+        raster: Raster,
         layers: &[CompositorLayer<'_, F>],
         library: Option<&LutLibrary>,
         matte_debug: Option<MatteDebugSelection>,
@@ -2162,11 +2202,6 @@ impl Compositor {
                 .or(frame.pooled_flags.as_ref())
                 .unwrap_or(&self.dummy_validity),
             shots: Vec::new(),
-        };
-        let raster = Raster {
-            width,
-            height,
-            shot_slot: None,
         };
         let steps = self.stage_layers(raster, layers, library, matte_debug, &mut staging)?;
         let shots = staging.shots;
@@ -3659,8 +3694,30 @@ impl Compositor {
         layers: &[CompositorLayer<'_, F>],
         library: Option<&LutLibrary>,
     ) -> Result<LinearRgbaImage, MediaError> {
+        self.render_linear(Ground::Black, resolution, layers, library)
+    }
+
+    /// [`Self::render_working_with_luts`] on nothing instead of black.
+    /// Red, green and blue come multiplied by alpha.
+    pub(crate) fn render_transparent<F: CompositorInput>(
+        &self,
+        resolution: (u32, u32),
+        layers: &[CompositorLayer<'_, F>],
+        library: Option<&LutLibrary>,
+    ) -> Result<LinearRgbaImage, MediaError> {
+        self.render_linear(Ground::Transparent, resolution, layers, library)
+    }
+
+    fn render_linear<F: CompositorInput>(
+        &self,
+        ground: Ground,
+        resolution: (u32, u32),
+        layers: &[CompositorLayer<'_, F>],
+        library: Option<&LutLibrary>,
+    ) -> Result<LinearRgbaImage, MediaError> {
         let (width, height) = resolution;
-        let (output, mut frame, encoder) = self.composite(width, height, layers, library, None)?;
+        let (output, mut frame, encoder) =
+            self.composite_on(ground, width, height, layers, library, None)?;
         let mut values = Vec::with_capacity(
             usize::try_from(width)
                 .unwrap_or_default()
@@ -6128,7 +6185,7 @@ mod tests {
             let layers = stack.map(layer);
             let mut staged = FrameResources::default();
             let (steps, _) = compositor
-                .stage_frame(4, 4, &layers, None, None, &mut staged)
+                .stage_frame(Raster::frame(4, 4), &layers, None, None, &mut staged)
                 .unwrap();
             assert_eq!(steps.capacity() > 0, scheduled, "{stack:?}: schedule");
             assert_eq!(staged.snapshots.capacity() > 0, scheduled);
