@@ -310,7 +310,9 @@ pub use scopes::{
     ScopeStatisticsDelta, SignedDelta, VectorscopeDensity, compare_scope_evidence, compare_scopes,
     matte_scoped_frame, measure_scope, measure_scopes,
 };
-pub use sound_match::{SoundMatch, SoundOffset, sound_match_reference};
+pub use sound_match::{
+    LONGEST_SOUND_MATCH_HOURS, SoundMatch, SoundOffset, sound_match_reference, sound_match_too_long,
+};
 pub use time::{
     FrameRounding, Rational, TimeCode, TimeMappingError,
     covering_source_range_for_project_duration, longest_coverable_project_tile, map_frames,

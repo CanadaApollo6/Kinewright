@@ -8,6 +8,10 @@ fn heard(event: &Event, recorder: &Recorder) -> Rises {
     Rises::of_samples(&event.recorded_by(recorder, SAMPLE_RATE))
 }
 
+fn compare(ours: &Rises, theirs: &Rises) -> SoundMatch {
+    super::compare(ours, theirs, &ExportCancellation::default()).unwrap()
+}
+
 fn milliseconds_off(found: SoundMatch, expected_seconds: f64) -> f64 {
     let SoundMatch::Matched(offset) = found else {
         panic!("expected a match, got {found:?}");
@@ -102,4 +106,142 @@ fn silence_and_very_short_recordings_are_refused() {
     assert_eq!(compare(&ours, &short), SoundMatch::TooShort);
     let nothing = Rises::of_samples(&[]);
     assert_eq!(compare(&ours, &nothing), SoundMatch::TooShort);
+}
+
+#[allow(clippy::cast_precision_loss, reason = "a short fixture")]
+#[allow(clippy::cast_possible_truncation, reason = "a sample")]
+fn made_of(seconds: usize, sound: impl Fn(f64) -> f64) -> Rises {
+    let samples = (0..seconds * 8_000).map(|sample| sound(sample as f64 / 8_000.0) as f32);
+    Rises::of_samples(&samples.collect::<Vec<_>>())
+}
+
+#[test]
+fn constant_tones_are_refused() {
+    let hum = |hertz: f64, level: f64, phase: f64| {
+        move |at: f64| {
+            level
+                * ((TAU * hertz * at + phase).sin()
+                    + 0.4 * (TAU * 3.0 * hertz * at).sin()
+                    + 0.2 * (TAU * 11.0 * hertz * at + phase).sin())
+        }
+    };
+    // Plain tones and mains hum, against each other and themselves.
+    let mut tones = Vec::new();
+    for hertz in [50.0, 100.0, 250.0, 440.0, 1_000.0, 2_700.0] {
+        for phase in [0.0, 1.1] {
+            let plain = move |at: f64| 0.3 * (TAU * hertz * at + phase).sin();
+            tones.push((format!("{hertz} Hz plain"), made_of(24, plain)));
+        }
+        tones.push((format!("{hertz} Hz hum"), made_of(16, hum(hertz, 0.4, 0.7))));
+        // Short enough to be judged by a single stretch.
+        tones.push((
+            format!("{hertz} Hz short"),
+            made_of(8, hum(hertz, 0.4, 0.2)),
+        ));
+    }
+    let mut taken = Vec::new();
+    for (index, (ours, first)) in tones.iter().enumerate() {
+        for (theirs, second) in &tones[index..] {
+            let found = compare(first, second);
+            if found != SoundMatch::Unclear {
+                taken.push(format!("{ours} with {theirs}: {found:?}"));
+            }
+        }
+    }
+    assert!(taken.is_empty(), "{} taken: {taken:#?}", taken.len());
+    // One switched on during both recordings is a single event, not a match.
+    let begun = |start: f64| {
+        let hum = hum(50.0, 0.4, 0.0);
+        move |at: f64| if at < start { 0.0 } else { hum(at) }
+    };
+    let found = compare(&made_of(30, begun(12.0)), &made_of(20, begun(5.0)));
+    assert_eq!(found, SoundMatch::Unclear);
+}
+
+#[test]
+fn a_loop_is_refused_however_much_of_it_is_shared() {
+    let event = Event::talk(5, 20.0);
+    let once = event.recorded_by(&Recorder::new(0.0, 16.0), SAMPLE_RATE);
+    let piece = |start: usize, seconds: usize| {
+        let samples = once.iter().copied().cycle();
+        let samples = samples.skip(start * 8_000).take(seconds * 8_000);
+        Rises::of_samples(&samples.collect::<Vec<_>>())
+    };
+    for (start, seconds) in [(16, 36), (16, 24), (5, 36), (0, 60)] {
+        assert_eq!(
+            compare(&piece(0, 36), &piece(start, seconds)),
+            SoundMatch::Unclear,
+            "{seconds} s from {start} s"
+        );
+    }
+}
+
+#[test]
+fn a_short_overlap_is_right_or_refused() {
+    let event = Event::talk(6, 90.0);
+    let ours = heard(&event, &Recorder::new(0.0, 40.0));
+    for shared in [0.5, 1.0, 2.0, 2.9, 4.0, 6.0, 10.0] {
+        let start = 40.0 - shared;
+        let found = compare(&ours, &heard(&event, &Recorder::new(start, 40.0)));
+        println!("{shared} s shared: {found:?}");
+        if matches!(found, SoundMatch::Matched(_)) {
+            assert!(milliseconds_off(found, start).abs() <= 6.0, "{shared} s");
+        } else {
+            assert_eq!(found, SoundMatch::Unclear, "{shared} s");
+            assert!(shared < 10.0, "ten seconds is plenty");
+        }
+    }
+}
+
+#[test]
+fn silence_with_a_little_noise_is_refused() {
+    let quiet = Event::talk(9, 0.05);
+    let ours = heard(&quiet, &Recorder::new(1.0, 40.0));
+    let theirs = heard(&quiet, &Recorder::new(3.0, 30.0));
+    assert_eq!(compare(&ours, &theirs), SoundMatch::Unclear);
+}
+
+/// Cancelling is noticed after decoding too, in both ways of matching.
+#[test]
+fn a_cancelled_match_stops_between_its_steps() {
+    let event = Event::talk(11, 40.0);
+    let ours = heard(&event, &Recorder::new(0.0, 40.0));
+    let cancelled = ExportCancellation::default();
+    cancelled.cancel();
+    let stopped = |found| matches!(found, Err(MediaError::Cancelled));
+    assert!(stopped(super::compare(&ours, &ours, &cancelled)));
+    assert!(matches!(
+        creeping(&ours.coarse, &ours.coarse, &cancelled),
+        Err(MediaError::Cancelled)
+    ));
+}
+
+/// The transforms are only a faster way to work out these sums.
+#[test]
+fn the_fast_sums_equal_the_plain_ones() {
+    let event = Event::talk(12, 130.0);
+    let long = heard(&event, &Recorder::new(0.0, 120.0)).coarse;
+    let short = heard(&event, &Recorder::new(31.0, 14.0)).coarse;
+    let plain = |places: &Places, other: &[f64], index: usize| {
+        let (ours, theirs) = places.shared(index);
+        let (ours, theirs) = (&long[ours], &other[theirs]);
+        let sum = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+        strength(
+            sum(ours, theirs),
+            sum(ours, ours),
+            sum(theirs, theirs),
+            ours.len(),
+        )
+    };
+    let whole = Places::whole(&long, &short, &ExportCancellation::default()).unwrap();
+    for index in (LEAST_OVERLAP..whole.strengths.len() - LEAST_OVERLAP).step_by(311) {
+        assert!((whole.strengths[index] - plain(&whole, &short, index)).abs() < 1.0e-6);
+    }
+    let piece = &short[100..100 + PIECE];
+    let places = Blocks::of(&long).unwrap().places(piece);
+    assert_eq!(places.strengths.len(), long.len() - PIECE + 1);
+    // Both sides of where one block ends and the next begins.
+    for index in (0..places.strengths.len()).step_by(233).chain(7_185..7_200) {
+        assert!((places.strengths[index] - plain(&places, piece, index)).abs() < 1.0e-6);
+    }
 }

@@ -4,6 +4,10 @@ use serde::Serialize;
 
 use crate::{AssetId, MediaAsset, Rational, TimeCode, TrackKind};
 
+/// The longest recording that is matched. It bounds the time and memory a match
+/// can take.
+pub const LONGEST_SOUND_MATCH_HOURS: i64 = 5;
+
 /// A measured place on the reference recording's clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct SoundOffset {
@@ -43,6 +47,8 @@ pub enum SoundMatch {
     NoSound,
     /// Too little sound to tell a match from chance.
     TooShort,
+    /// Past [`LONGEST_SOUND_MATCH_HOURS`].
+    TooLong,
 }
 
 impl SoundMatch {
@@ -51,10 +57,11 @@ impl SoundMatch {
     pub const fn refusal(self) -> Option<&'static str> {
         match self {
             Self::Matched(_) => None,
-            Self::Drifts(_) => Some("The clocks run apart, so one offset cannot hold throughout."),
+            Self::Drifts(_) => Some("The clocks run apart."),
             Self::Unclear => Some("No clear match in the sound."),
             Self::NoSound => Some("This recording has no sound."),
             Self::TooShort => Some("There is too little sound to match."),
+            Self::TooLong => Some("Longer than 5 hours."),
         }
     }
 
@@ -63,25 +70,32 @@ impl SoundMatch {
     pub const fn offset(self) -> Option<SoundOffset> {
         match self {
             Self::Matched(offset) | Self::Drifts(offset) => Some(offset),
-            Self::Unclear | Self::NoSound | Self::TooShort => None,
+            Self::Unclear | Self::NoSound | Self::TooShort | Self::TooLong => None,
         }
     }
 }
 
+fn microseconds(asset: &MediaAsset) -> i128 {
+    i128::from(asset.duration.0) * i128::from(asset.fps.denominator()) * 1_000_000
+        / i128::from(asset.fps.numerator().max(1))
+}
+
+#[must_use]
+pub fn sound_match_too_long(asset: &MediaAsset) -> bool {
+    microseconds(asset) > i128::from(LONGEST_SOUND_MATCH_HOURS) * 3_600 * 1_000_000
+}
+
 /// The recording to measure the others against: the longest one with sound,
-/// which has the best chance of overlapping them all.
+/// which has the best chance of overlapping them all. One past the limit is
+/// only the reference when there is no other.
 #[must_use]
 pub fn sound_match_reference<'a>(
     assets: impl IntoIterator<Item = &'a MediaAsset>,
 ) -> Option<AssetId> {
-    let length = |asset: &MediaAsset| {
-        i128::from(asset.duration.0) * i128::from(asset.fps.denominator()) * 1_000_000
-            / i128::from(asset.fps.numerator().max(1))
-    };
+    let rank = |asset: &MediaAsset| (!sound_match_too_long(asset), microseconds(asset));
     let mut best: Option<&MediaAsset> = None;
     for asset in assets {
-        if asset.kind.supports(TrackKind::Audio)
-            && best.is_none_or(|best| length(asset) > length(best))
+        if asset.kind.supports(TrackKind::Audio) && best.is_none_or(|best| rank(asset) > rank(best))
         {
             best = Some(asset);
         }
@@ -110,5 +124,31 @@ mod tests {
         assert_eq!(frames(-49_000, 30, 1), -1);
         assert_eq!(frames(-51_000, 30, 1), -2);
         assert_eq!(frames(1_001_000, 30_000, 1_001), 30);
+    }
+
+    #[test]
+    fn a_recording_past_the_limit_is_not_the_reference() {
+        let asset = |id, hours: i64| MediaAsset {
+            remote_locator: None,
+            id: AssetId(id),
+            path: format!("{id}.wav").into(),
+            name: format!("{id}"),
+            duration: TimeCode(hours * 3_600 * 25),
+            fps: Rational::new(25, 1).unwrap(),
+            kind: crate::MediaKind::Audio,
+            resolution: None,
+            source_fingerprint: crate::MediaSourceFingerprint::unknown(),
+            color_description: crate::ColorDescription::default(),
+            assumed_from: None,
+        };
+        let limit = LONGEST_SOUND_MATCH_HOURS;
+        assert!(!sound_match_too_long(&asset(1, limit)));
+        assert!(sound_match_too_long(&asset(1, limit + 1)));
+        let reference = |assets: &[MediaAsset]| sound_match_reference(assets);
+        assert_eq!(
+            reference(&[asset(1, 1), asset(2, limit + 1), asset(3, 2)]),
+            Some(AssetId(3))
+        );
+        assert_eq!(reference(&[asset(2, limit + 1)]), Some(AssetId(2)));
     }
 }

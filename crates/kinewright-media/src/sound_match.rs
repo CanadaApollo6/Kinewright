@@ -9,10 +9,16 @@
 //!
 //! The same sound always gives the same answer. A best place that is not well
 //! clear of the next best is refused, which is what repeated music and
-//! unrelated recordings look like.
+//! unrelated recordings look like. So is one that rests on a single event.
+//!
+//! Time and memory are bounded by the length limit in the core. The largest
+//! transform holds two whole recordings, a hundred steps a second.
+
+use std::ops::Range;
 
 use kinewright_core::{
     ExportCancellation, MediaAsset, MediaError, SoundMatch, SoundOffset, TrackKind,
+    sound_match_too_long,
 };
 
 use crate::{
@@ -27,6 +33,11 @@ const STEP_MICROSECONDS: i64 = 2_000;
 /// Fine steps in one coarse step, 10 ms. Also how long a rise is measured over.
 const COARSE_STEPS: usize = 5;
 const COARSE_PER_SECOND: usize = 100;
+/// The start of every recording is an event of its own, as the sound cuts in and
+/// the filters settle. This many fine steps are left out: a quarter second.
+const SETTLING: usize = 125;
+/// Rises that vary less than this are the ripple of a steady tone.
+const LEAST_SPREAD: f64 = 0.05;
 /// Centres of the bands that rises are measured in, in hertz.
 const BANDS: [f64; 4] = [250.0, 600.0, 1_300.0, 2_700.0];
 
@@ -36,6 +47,8 @@ const LEAST_OVERLAP: usize = 3 * COARSE_PER_SECOND;
 const LEAST_STRENGTH: f64 = 8.0;
 /// The next best place may reach at most this share of the best one.
 const RIVAL_SHARE: f64 = 0.75;
+/// The share of a match that must lie away from its strongest moment.
+const LEAST_REST: f64 = 0.25;
 /// Places this close to the best are the same match, in coarse steps.
 const SAME_PLACE: usize = COARSE_PER_SECOND / 4;
 
@@ -55,6 +68,8 @@ const MOST_DRIFT_MICROSECONDS: i64 = 60_000;
 /// Pieces matched one by one when the whole has no clear place, in coarse steps.
 const PIECE: usize = 10 * COARSE_PER_SECOND;
 const MOST_PIECES: usize = 16;
+/// The reference is transformed in blocks of this many coarse steps for them.
+const BLOCK: usize = 8_192;
 /// Clocks further apart than 1% are not two clocks at one event.
 const MOST_SLOPE: f64 = 0.01;
 
@@ -64,17 +79,25 @@ pub(crate) fn match_recordings(
     others: &[MediaAsset],
     cancellation: &ExportCancellation,
 ) -> Result<Vec<SoundMatch>, MediaError> {
-    let against = Rises::decode(reference, cancellation)?;
+    let against = match Rises::decode(reference, cancellation)? {
+        Ok(against) => against,
+        Err(refusal) => return Ok(vec![refusal; others.len()]),
+    };
     others
         .iter()
-        .map(|other| {
-            let other = Rises::decode(other, cancellation)?;
-            Ok(match (&against, &other) {
-                (Some(against), Some(other)) => compare(against, other),
-                _ => SoundMatch::NoSound,
-            })
+        .map(|other| match Rises::decode(other, cancellation)? {
+            Ok(other) => compare(&against, &other, cancellation),
+            Err(refusal) => Ok(refusal),
         })
         .collect()
+}
+
+fn go_on(cancellation: &ExportCancellation) -> Result<(), MediaError> {
+    if cancellation.is_cancelled() {
+        Err(MediaError::Cancelled)
+    } else {
+        Ok(())
+    }
 }
 
 /// How sharply a recording's sound rises, step by step.
@@ -84,44 +107,51 @@ struct Rises {
 }
 
 impl Rises {
-    /// `None` when the recording has no sound.
+    /// The inner error says why the recording cannot be matched.
     fn decode(
         asset: &MediaAsset,
         cancellation: &ExportCancellation,
-    ) -> Result<Option<Self>, MediaError> {
+    ) -> Result<Result<Self, SoundMatch>, MediaError> {
         if !asset.kind.supports(TrackKind::Audio) {
-            return Ok(None);
+            return Ok(Err(SoundMatch::NoSound));
+        }
+        if sound_match_too_long(asset) {
+            return Ok(Err(SoundMatch::TooLong));
         }
         let end = crate::clock::frame_to_samples(asset.duration, SAMPLE_RATE, asset.fps);
         let mut decoder = AudioDecoder::open(&asset.path, SAMPLE_RATE, 1, 0, end)?;
-        let mut energy = BandEnergy::new();
+        let mut energy = BandEnergy::new(usize::try_from(end).unwrap_or(0) / STEP_SAMPLES + 1);
         while let Some(chunk) = decoder.next_chunk()? {
-            if cancellation.is_cancelled() {
-                return Err(MediaError::Cancelled);
-            }
+            go_on(cancellation)?;
             energy.extend(&chunk);
         }
-        Ok(Some(Self::of(&energy.steps)))
+        go_on(cancellation)?;
+        Ok(Ok(Self::of(energy.steps)))
     }
 
     #[cfg(test)]
     fn of_samples(samples: &[f32]) -> Self {
-        let mut energy = BandEnergy::new();
+        let mut energy = BandEnergy::new(samples.len() / STEP_SAMPLES);
         energy.extend(samples);
-        Self::of(&energy.steps)
+        Self::of(energy.steps)
     }
 
-    fn of(bands: &[Vec<f32>; BANDS.len()]) -> Self {
+    fn of(bands: [Vec<f32>; BANDS.len()]) -> Self {
         let mut fine = vec![0.0_f32; bands[0].len()];
         for band in bands {
             // The middle level is roughly the room's own noise. Rises that
             // stay under it are noise and count for little.
             let mut sorted = band.clone();
-            sorted.sort_unstable_by(f32::total_cmp);
-            let middle = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+            let half = sorted.len() / 2;
+            let middle = if sorted.is_empty() {
+                0.0
+            } else {
+                *sorted.select_nth_unstable_by(half, f32::total_cmp).1
+            };
+            drop(sorted);
             let floor = middle * steps_f32(COARSE_STEPS) + 1.0e-9;
             let window = |end: usize| band[end - COARSE_STEPS..end].iter().sum::<f32>() + floor;
-            for end in 2 * COARSE_STEPS..=band.len() {
+            for end in SETTLING..=band.len() {
                 let rise = (window(end) / window(end - COARSE_STEPS)).ln();
                 fine[end - 1] += rise.max(0.0);
             }
@@ -148,12 +178,14 @@ struct BandEnergy {
 }
 
 impl BandEnergy {
-    fn new() -> Self {
+    /// Room for this many fine steps, so that a long recording is not copied
+    /// over and over as it grows.
+    fn new(steps: usize) -> Self {
         Self {
             filters: BANDS.map(Bandpass::new),
             sums: [0.0; BANDS.len()],
             count: 0,
-            steps: std::array::from_fn(|_| Vec::new()),
+            steps: std::array::from_fn(|_| Vec::with_capacity(steps)),
         }
     }
 
@@ -226,6 +258,9 @@ fn evened(values: &[f64]) -> Vec<f64> {
     let spread = (centred.iter().map(|value| value * value).sum::<f64>()
         / count_f64(centred.len().max(1)))
     .sqrt();
+    if spread < LEAST_SPREAD {
+        return vec![0.0; values.len()];
+    }
     centred
         .into_iter()
         .map(|value| value.clamp(-6.0 * spread, 6.0 * spread))
@@ -257,81 +292,119 @@ const fn steps_f32(count: usize) -> f32 {
 
 /// How well one recording matches the other at every place it could go.
 struct Places {
-    /// The strength at each place. Index 0 puts the end of `other` at the
-    /// start of `reference`.
+    /// The strength at each place, in steps of the reference.
     strengths: Vec<f64>,
     /// The index that starts both recordings together.
     together: usize,
+    /// The lengths of the reference and the other.
+    lengths: (usize, usize),
+}
+
+/// Running sums of the squares, to tell how much sound any stretch has.
+fn power(values: &[f64]) -> Vec<f64> {
+    running_sum(values.iter().map(|value| value * value))
+}
+
+/// Chance gives a correlation of about one over the square root of the length,
+/// so this counts in multiples of chance.
+fn strength(product: f64, ours: f64, theirs: f64, shared: usize) -> f64 {
+    let scale = (ours * theirs).sqrt();
+    if scale <= f64::EPSILON {
+        return 0.0;
+    }
+    product / scale * count_f64(shared).sqrt()
 }
 
 impl Places {
-    fn measure(reference: &[f64], other: &[f64]) -> Self {
-        let places = reference.len() + other.len() - 1;
-        let size = places.next_power_of_two();
-        // Reversing one recording turns a convolution into a correlation.
-        let mut left = vec![Complex::default(); size];
-        let mut right = vec![Complex::default(); size];
-        for (slot, value) in left.iter_mut().zip(reference) {
+    /// Every place where the two share enough sound. Index 0 puts the end of
+    /// `other` at the start of `reference`.
+    fn whole(
+        reference: &[f64],
+        other: &[f64],
+        cancellation: &ExportCancellation,
+    ) -> Result<Self, MediaError> {
+        let size = (reference.len() + other.len() - 1).next_power_of_two();
+        // Two real signals fit in one complex transform. Reversing one of them
+        // turns the convolution into a correlation.
+        let mut both = vec![Complex::default(); size];
+        for (slot, value) in both.iter_mut().zip(reference) {
             slot.re = *value;
         }
-        for (slot, value) in right.iter_mut().zip(other.iter().rev()) {
-            slot.re = *value;
+        for (slot, value) in both.iter_mut().zip(other.iter().rev()) {
+            slot.im = *value;
         }
-        forward_fft(&mut left);
-        forward_fft(&mut right);
-        for (left, right) in left.iter_mut().zip(&right) {
-            *left = Complex::new(
-                left.re * right.re - left.im * right.im,
-                left.re * right.im + left.im * right.re,
-            );
+        go_on(cancellation)?;
+        forward_fft(&mut both);
+        go_on(cancellation)?;
+        for low in 0..=size / 2 {
+            let high = (size - low) % size;
+            let (a, b) = (both[low], both[high]);
+            // The product of the two transforms is (a² − conj(b)²) / 4i.
+            let re = a.re * a.re - a.im * a.im - b.re * b.re + b.im * b.im;
+            let im = 2.0 * (a.re * a.im + b.re * b.im);
+            both[low] = Complex::new(im / 4.0, -re / 4.0);
+            both[high] = Complex::new(im / 4.0, re / 4.0);
         }
-        inverse_fft(&mut left);
-        let power = |values: &[f64]| running_sum(values.iter().map(|value| value * value));
+        inverse_fft(&mut both);
+        go_on(cancellation)?;
         let (reference_power, other_power) = (power(reference), power(other));
-        let together = other.len() - 1;
-        let strengths = (0..places)
+        let mut places = Self {
+            strengths: Vec::new(),
+            together: other.len() - 1,
+            lengths: (reference.len(), other.len()),
+        };
+        places.strengths = (0..reference.len() + other.len() - 1)
             .map(|index| {
-                let from = index.saturating_sub(together);
-                let to = (index + 1).min(reference.len());
-                if to - from < LEAST_OVERLAP {
+                let (ours, theirs) = places.shared(index);
+                if ours.len() < LEAST_OVERLAP {
                     return 0.0;
                 }
-                let skipped = together - index.min(together);
-                let theirs = other_power[skipped + to - from] - other_power[skipped];
-                let ours = reference_power[to] - reference_power[from];
-                let scale = (ours * theirs).sqrt();
-                if scale <= f64::EPSILON {
-                    return 0.0;
-                }
-                // Chance gives a correlation of about one over the square root
-                // of the length, so this counts in multiples of chance.
-                left[index].re / scale * count_f64(to - from).sqrt()
+                strength(
+                    both[index].re,
+                    reference_power[ours.end] - reference_power[ours.start],
+                    other_power[theirs.end] - other_power[theirs.start],
+                    ours.len(),
+                )
             })
             .collect();
-        Self {
-            strengths,
-            together,
-        }
+        Ok(places)
     }
 
-    /// The best place, and how good the next best one is beside it.
-    fn best(&self) -> Option<(usize, f64, f64)> {
-        let best = (0..self.strengths.len())
-            .max_by(|a, b| self.strengths[*a].total_cmp(&self.strengths[*b]))?;
-        let rival = self
-            .strengths
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| index.abs_diff(best) > SAME_PLACE)
-            .map(|(_, strength)| *strength)
-            .fold(0.0, f64::max);
-        Some((best, self.strengths[best], rival))
+    /// What the two share at a place, in steps of each.
+    fn shared(&self, index: usize) -> (Range<usize>, Range<usize>) {
+        let from = index.saturating_sub(self.together);
+        let to = (index + self.lengths.1 - self.together).min(self.lengths.0);
+        let skipped = self.together.saturating_sub(index);
+        (from..to, skipped..skipped + to - from)
     }
 
     /// The best place when it is clear, and how far it stands above the next.
-    fn clear(&self) -> Option<(usize, u16)> {
-        let (place, strength, rival) = self.best()?;
-        if strength < LEAST_STRENGTH || rival > RIVAL_SHARE * strength {
+    fn clear(&self, reference: &[f64], other: &[f64]) -> Option<(usize, u16)> {
+        let best = (0..self.strengths.len())
+            .max_by(|a, b| self.strengths[*a].total_cmp(&self.strengths[*b]))?;
+        let strength = self.strengths[best];
+        if strength < LEAST_STRENGTH {
+            return None;
+        }
+        // A longer overlap makes a place stronger, not a better fit. So a place
+        // strong enough to count is also compared by how well it fits, or one
+        // round of a loop would lose to two.
+        let fit = |index: usize| {
+            self.strengths[index] / count_f64(self.shared(index).0.len().max(1)).sqrt()
+        };
+        let best_fit = fit(best);
+        let rival = (0..self.strengths.len())
+            .filter(|index| index.abs_diff(best) > SAME_PLACE)
+            .map(|index| {
+                let share = self.strengths[index] / strength;
+                if self.strengths[index] < LEAST_STRENGTH {
+                    share
+                } else {
+                    share.max(fit(index) / best_fit)
+                }
+            })
+            .fold(0.0, f64::max);
+        if rival > RIVAL_SHARE || !self.has_two_events(best, reference, other) {
             return None;
         }
         #[allow(
@@ -339,90 +412,215 @@ impl Places {
             clippy::cast_sign_loss,
             reason = "a share of 0 to 1 in basis points"
         )]
-        let confidence_basis_points =
-            ((1.0 - rival / strength).clamp(0.0, 1.0) * 10_000.0).round() as u16;
-        Some((place, confidence_basis_points))
+        let confidence_basis_points = ((1.0 - rival) * 10_000.0).round() as u16;
+        Some((best, confidence_basis_points))
+    }
+
+    /// Whether the match holds without its strongest moment. One bang fits any
+    /// other bang.
+    fn has_two_events(&self, index: usize, reference: &[f64], other: &[f64]) -> bool {
+        let (ours, theirs) = self.shared(index);
+        let shared = || {
+            let pairs = reference[ours.clone()].iter().zip(&other[theirs.clone()]);
+            pairs.map(|(a, b)| a * b).enumerate()
+        };
+        let Some((strongest, _)) = shared().max_by(|a, b| a.1.total_cmp(&b.1)) else {
+            return false;
+        };
+        let (mut all, mut rest) = (0.0, 0.0);
+        for (step, product) in shared() {
+            all += product;
+            if step.abs_diff(strongest) > SAME_PLACE {
+                rest += product;
+            }
+        }
+        rest >= LEAST_REST * all
     }
 }
 
-fn compare(reference: &Rises, other: &Rises) -> SoundMatch {
-    if reference.coarse.len() < LEAST_OVERLAP || other.coarse.len() < LEAST_OVERLAP {
-        return SoundMatch::TooShort;
+/// The reference, transformed once in overlapping blocks, to try many short
+/// pieces against.
+struct Blocks<'a> {
+    reference: &'a [f64],
+    power: Vec<f64>,
+    spectra: Vec<Vec<Complex>>,
+}
+
+impl<'a> Blocks<'a> {
+    /// `None` when the reference is shorter than a piece.
+    fn of(reference: &'a [f64]) -> Option<Self> {
+        let last = reference.len().checked_sub(PIECE)?;
+        let spectra = (0..=last)
+            .step_by(BLOCK - PIECE + 1)
+            .map(|from| {
+                let mut block = vec![Complex::default(); BLOCK];
+                for (slot, value) in block.iter_mut().zip(&reference[from..]) {
+                    slot.re = *value;
+                }
+                forward_fft(&mut block);
+                block
+            })
+            .collect();
+        Some(Self {
+            reference,
+            power: power(reference),
+            spectra,
+        })
     }
-    steady(reference, other)
-        .or_else(|| creeping(&reference.coarse, &other.coarse))
-        .unwrap_or(SoundMatch::Unclear)
+
+    /// Every place where the whole piece lies inside the reference.
+    fn places(&self, piece: &[f64]) -> Places {
+        let count = self.reference.len() - PIECE + 1;
+        let theirs = piece.iter().map(|value| value * value).sum();
+        let mut turned = vec![Complex::default(); BLOCK];
+        for (slot, value) in turned.iter_mut().zip(piece.iter().rev()) {
+            slot.re = *value;
+        }
+        forward_fft(&mut turned);
+        let mut strengths = Vec::with_capacity(count);
+        for spectrum in &self.spectra {
+            let mut block: Vec<_> = spectrum
+                .iter()
+                .zip(&turned)
+                .map(|(a, b)| Complex::new(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re))
+                .collect();
+            inverse_fft(&mut block);
+            for product in &block[PIECE - 1..] {
+                let at = strengths.len();
+                if at == count {
+                    break;
+                }
+                let ours = self.power[at + PIECE] - self.power[at];
+                strengths.push(strength(product.re, ours, theirs, PIECE));
+            }
+        }
+        Places {
+            strengths,
+            together: 0,
+            lengths: (self.reference.len(), PIECE),
+        }
+    }
+}
+
+fn compare(
+    reference: &Rises,
+    other: &Rises,
+    cancellation: &ExportCancellation,
+) -> Result<SoundMatch, MediaError> {
+    if reference.coarse.len() < LEAST_OVERLAP || other.coarse.len() < LEAST_OVERLAP {
+        return Ok(SoundMatch::TooShort);
+    }
+    if let Some(found) = steady(reference, other, cancellation)? {
+        return Ok(found);
+    }
+    let found = creeping(&reference.coarse, &other.coarse, cancellation)?;
+    Ok(found.unwrap_or(SoundMatch::Unclear))
 }
 
 /// Match the two as wholes. `None` when no single place is clear.
-fn steady(reference: &Rises, other: &Rises) -> Option<SoundMatch> {
-    let places = Places::measure(&reference.coarse, &other.coarse);
-    let (place, confidence_basis_points) = places.clear()?;
+fn steady(
+    reference: &Rises,
+    other: &Rises,
+    cancellation: &ExportCancellation,
+) -> Result<Option<SoundMatch>, MediaError> {
+    let places = Places::whole(&reference.coarse, &other.coarse, cancellation)?;
+    let Some((place, confidence_basis_points)) = places.clear(&reference.coarse, &other.coarse)
+    else {
+        return Ok(None);
+    };
     let steps = |coarse: usize| i64::try_from(coarse * COARSE_STEPS).unwrap_or(i64::MAX);
     let offset = steps(place) - steps(places.together);
     let shared =
         offset.max(0)..steps(reference.coarse.len()).min(offset + steps(other.coarse.len()));
-    let (offset_microseconds, drift_microseconds) =
-        follow(&reference.fine, &other.fine, offset, &shared)?;
+    drop(places);
+    go_on(cancellation)?;
+    let Some((offset_microseconds, drift_microseconds)) =
+        follow(&reference.fine, &other.fine, offset, &shared)
+    else {
+        return Ok(None);
+    };
     let found = SoundOffset {
         offset_microseconds,
         confidence_basis_points,
         overlap_milliseconds: (shared.end - shared.start) * STEP_MICROSECONDS / 1_000,
         drift_microseconds,
     };
-    Some(if drift_microseconds.abs() > MOST_DRIFT_MICROSECONDS {
-        SoundMatch::Drifts(found)
-    } else {
-        SoundMatch::Matched(found)
-    })
+    Ok(Some(
+        if drift_microseconds.abs() > MOST_DRIFT_MICROSECONDS {
+            SoundMatch::Drifts(found)
+        } else {
+            SoundMatch::Matched(found)
+        },
+    ))
 }
 
 /// Tell recordings whose clocks run apart from unrelated ones. The drift smears
 /// a whole recording over many places, while a short piece still has one, and
 /// the pieces of a drifting recording lie on a line. This only ever refuses, so
 /// the coarse steps are fine enough.
-fn creeping(reference: &[f64], other: &[f64]) -> Option<SoundMatch> {
+fn creeping(
+    reference: &[f64],
+    other: &[f64],
+    cancellation: &ExportCancellation,
+) -> Result<Option<SoundMatch>, MediaError> {
     let count = (other.len() / PIECE).min(MOST_PIECES);
-    let mut sure = Vec::new();
-    let points = (0..count)
-        .filter_map(|index| {
-            let start = (other.len() - PIECE) * index / (count - 1).max(1);
-            let places = Places::measure(reference, &other[start..start + PIECE]);
-            let (place, confidence) = places.clear()?;
-            sure.push(confidence);
-            let steps = |coarse: usize| i64::try_from(coarse * COARSE_STEPS).ok();
-            let at = steps(place)? - steps(places.together)?;
-            let offset = at - steps(start)?;
-            Some((microseconds(at + steps(PIECE / 2)?), microseconds(offset)))
-        })
-        .collect::<Vec<_>>();
-    if points.len() < 3 {
-        return None;
+    if count < 3 {
+        return Ok(None);
     }
-    let slope = slope(&points)?;
-    let end = microseconds(i64::try_from(reference.len() * COARSE_STEPS).ok()?);
-    let length = microseconds(i64::try_from(other.len() * COARSE_STEPS).ok()?);
-    let start = level(&points, slope, 0.0)?;
-    let shared = start.max(0.0)..end.min(start + length);
-    let middle = f64::midpoint(shared.start, shared.end);
+    let Some(blocks) = Blocks::of(reference) else {
+        return Ok(None);
+    };
+    let mut sure = Vec::new();
+    let mut points = Vec::new();
+    for index in 0..count {
+        go_on(cancellation)?;
+        let start = (other.len() - PIECE) * index / (count - 1);
+        let piece = &other[start..start + PIECE];
+        let Some((place, confidence)) = blocks.places(piece).clear(reference, piece) else {
+            continue;
+        };
+        sure.push(confidence);
+        points.push((
+            coarse_microseconds(place + PIECE / 2),
+            coarse_microseconds(place) - coarse_microseconds(start),
+        ));
+    }
+    sure.sort_unstable();
+    let Some(confidence) = sure.get(sure.len() / 2).filter(|_| sure.len() >= 3) else {
+        return Ok(None);
+    };
+    let ends = (reference.len(), other.len());
+    Ok(drifting(&points, ends, *confidence).map(SoundMatch::Drifts))
+}
+
+/// The drift that pieces on one line show, when it is more than one offset can
+/// cover.
+fn drifting(points: &[(f64, f64)], ends: (usize, usize), confidence: u16) -> Option<SoundOffset> {
+    let slope = slope(points)?;
+    let start = level(points, slope, 0.0)?;
+    let shared =
+        start.max(0.0)..coarse_microseconds(ends.0).min(start + coarse_microseconds(ends.1));
     let drift = slope * (shared.end - shared.start);
-    let at_middle = level(&points, slope, middle)?;
+    let at_middle = level(points, slope, f64::midpoint(shared.start, shared.end))?;
     if slope.abs() > MOST_SLOPE
         || drift.abs() <= microseconds(MOST_DRIFT_MICROSECONDS / STEP_MICROSECONDS)
     {
         return None;
     }
-    sure.sort_unstable();
     #[allow(
         clippy::cast_possible_truncation,
         reason = "microseconds within a recording"
     )]
-    Some(SoundMatch::Drifts(SoundOffset {
+    Some(SoundOffset {
         offset_microseconds: at_middle.round() as i64,
-        confidence_basis_points: sure[sure.len() / 2],
+        confidence_basis_points: confidence,
         overlap_milliseconds: ((shared.end - shared.start) / 1_000.0).round() as i64,
         drift_microseconds: drift.round() as i64,
-    }))
+    })
+}
+
+fn coarse_microseconds(coarse: usize) -> f64 {
+    count_f64(coarse * COARSE_STEPS) * microseconds(1)
 }
 
 /// The usual change in offset from one point to a later one.
@@ -461,7 +659,7 @@ fn follow(
     reference: &[f32],
     other: &[f32],
     offset: i64,
-    shared: &std::ops::Range<i64>,
+    shared: &Range<i64>,
 ) -> Option<(i64, i64)> {
     let second = i64::try_from(COARSE_PER_SECOND * COARSE_STEPS).ok()?;
     let length = shared.end - shared.start;
@@ -513,7 +711,7 @@ fn match_stretch(
     reference: &[f32],
     other: &[f32],
     offset: i64,
-    stretch: std::ops::Range<i64>,
+    stretch: Range<i64>,
 ) -> Option<i64> {
     let ours =
         &reference[usize::try_from(stretch.start).ok()?..usize::try_from(stretch.end).ok()?];
