@@ -167,7 +167,9 @@ fn an_arm_of_three_layers_swings_from_the_shoulder() {
         }
     }
     arm.fps = kinewright_core::Rational::new(10, 1).expect("a frame rate");
-    exports_as_it_previews(&mut r, &arm, 2);
+    // Compression rings beside hard edges in strong colours. A layer in another
+    // place would be off by the difference of two colours, 90 or more.
+    exports_as_it_previews(&mut r, &arm, 2, 40);
 
     if let Some(directory) = std::env::var_os("KINEWRIGHT_ARM_FRAMES") {
         arm.resolution = (1920, 1080);

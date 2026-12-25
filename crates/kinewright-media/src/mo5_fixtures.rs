@@ -507,13 +507,18 @@ fn mo5_a_matted_frame_exports_as_it_previews() {
     ];
     let mut document = document(clips);
     document.fps = kinewright_core::Rational::new(10, 1).expect("a frame rate");
-    exports_as_it_previews(&mut r, &grouped(&document, 1, &[2, 3]), 0);
+    exports_as_it_previews(&mut r, &grouped(&document, 1, &[2, 3]), 0, 12);
 }
 
 /// Every frame, before and after the encoder. A file keeps colour at half the
 /// size, so along hard edges a pixel may have the colour of one within `reach`.
-/// The document has no sound.
-pub(crate) fn exports_as_it_previews(r: &mut FrameRenderer, document: &Document, reach: usize) {
+/// It may be off by `most` from that. The document has no sound.
+pub(crate) fn exports_as_it_previews(
+    r: &mut FrameRenderer,
+    document: &Document,
+    reach: usize,
+    most: u8,
+) {
     let (scale, strategy) = (RenderScale::FullResolution, DecodeStrategy::Seek);
     let mut previews = Vec::new();
     for at in 0..document.duration.0 {
@@ -596,7 +601,7 @@ pub(crate) fn exports_as_it_previews(r: &mut FrameRenderer, document: &Document,
             .unwrap_or(0);
         let total: u64 = codes().map(u64::from).sum();
         println!("MO5_EXPORT at={at};worst={worst};total={total}");
-        assert!(worst <= 12, "frame {at} is off by {worst}");
+        assert!(worst <= most, "frame {at} is off by {worst}");
         assert!(
             total <= film.rgba.len() as u64,
             "frame {at} is off by {total} in all"
