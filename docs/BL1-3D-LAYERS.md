@@ -172,14 +172,15 @@ scene's cameras, because a crafted file can attack Blender as soon as it is open
 | Network and desktop | `--unshare-net` | Also cuts off X11 and D-Bus sockets without a file, and Kinewright's own local agent server |
 | Processes | `--unshare-pid`, `--unshare-ipc`, `--die-with-parent`, `--new-session` | A forked script dies with the job and cannot type into a terminal |
 | Environment | `--clearenv`, then only what Blender needs | No display, sound or login addresses leak in |
-| Devices | A minimal `/dev` and the GPU's render nodes. No sound, camera or display devices | Drawing only |
+| Devices | A minimal `/dev` and the GPU's drawing devices (`/dev/dri/renderD*`, and NVIDIA's own `/dev/nvidia*`). No sound, camera or display devices | Drawing only |
 | Limits | The scope sets `MemoryMax`, `MemorySwapMax=0`, `TasksMax`, `RuntimeMaxSec` and `OOMPolicy=kill` | A stuck or greedy render ends by itself |
 | Cancel | Stop the whole scope, then check that it is gone | Killing only the first process is not enough |
 
-**What comes out is hostile too.** A script can leave a link to one of your files where a frame should be. Kinewright
-opens each expected frame by name without following links, refuses anything that is not a regular file of a sensible
-size, and moves verified frames to its own store. Only then do they take the same import path as any downloaded
-picture. After a cancel, a retry gets a new empty folder and the number of the first missing frame.
+**What comes out is hostile too.** A script can leave a link to one of your files where a frame should be. Once the
+scope is gone, Kinewright opens each expected frame by name without following links, refuses anything that is not a
+regular file of a sensible size, and moves verified frames to its own store. Only then do they take the same import
+path as any downloaded picture. After a cancel, a retry gets a new empty folder and the number of the first missing
+frame.
 
 I ran these settings on 2026-12-25 as an ordinary user, with a Python script in place of Blender and no GPU devices.
 The script could not reach the home folder, the login's runtime folder, the internet, local ports, the X11 socket or
