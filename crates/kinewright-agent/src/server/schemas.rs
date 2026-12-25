@@ -313,6 +313,9 @@ pub(super) struct TrackMaskArgs {
     pub(super) clip_id: ClipId,
     /// Stable mask effect id on the clip.
     pub(super) effect_id: EffectId,
+    /// Which window to follow, `0..=3`. Required when the mask holds windows.
+    #[serde(default)]
+    pub(super) window_index: Option<u8>,
     /// First clip-local frame to track. Defaults to zero.
     #[serde(default)]
     pub(super) start_local_frame: Option<TimeCode>,
@@ -2193,13 +2196,13 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "track_mask_region",
-            "Track an existing bounded mask region through one media clip using deterministic sequential template matching on isolated compositor frames. Returns confidence observations plus revision-gated SetEffectKeyframes operations for the mask center; it never silently mutates the timeline. The tracking template is the stored region rescaled onto the composite, so mask width_percent x layer scale and height_percent x layer scale must each be in 1..=75 at every sampled frame.",
+            "Track an existing bounded mask region through one media clip using deterministic sequential template matching on isolated compositor frames. Returns confidence observations plus revision-gated SetEffectKeyframes operations for the mask center; it never silently mutates the timeline. When the mask holds windows, window_index names the one to follow; its centre is then smoothed and low-confidence samples are dropped and reported, as track_matte_window does. The tracking template is the stored region rescaled onto the composite, so mask width_percent x layer scale and height_percent x layer scale must each be in 1..=75 at every sampled frame.",
             schema_object::<TrackMaskArgs>(),
         )
         .with_annotations(read_only()),
         Tool::new(
             "inspect_grade_matte",
-            "Measure one colour node's matte coverage at one exact project frame: covered/full/partial pixel counts, covered_basis_points, a 16-bucket coverage histogram, the tightest bounding box, the coverage-weighted centroid, the resolved 47 matte integers, active/inactive_reason, full renderer provenance, and a PNG of the coverage itself. This is the Matte (this correction), not the Mask (layer alpha) - the two never interact. Read-only; it mutates nothing. A node that is inactive, carries no matte, or that this build cannot proof fails typed rather than returning a blank frame.",
+            "Measure one colour node's matte coverage at one exact project frame: covered/full/partial pixel counts, covered_basis_points, a 16-bucket coverage histogram, the tightest bounding box, the coverage-weighted centroid, the resolved 47 matte integers, active/inactive_reason, full renderer provenance, and a PNG of the coverage itself. A mask or chroma_key effect id measures that layer alpha instead: 255 is kept, 0 is removed. Read-only. A node that is inactive, carries no matte, or that this build cannot proof fails typed rather than returning a blank frame.",
             schema_object::<InspectGradeMatteArgs>(),
         )
         .with_annotations(read_only()),
@@ -2219,7 +2222,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "motion_track",
-            "List or inspect named subject tracks. Save a track_graphic pass with its first follower. Attach a graphic using recorded channels or centre an existing mask or active zero-based matte window without decoding. Correct replaces the correction list and retracks all followers together. Detach keeps keys. Remove only unused tracks. Edits return prepared_edit_plan. Review held_frames, recovered_frames and carried_pose_frames before committing.",
+            "List or inspect named subject tracks. Save a track_graphic pass with its first follower. Attach a graphic using recorded channels or centre an existing mask, or one active zero-based window of a mask (mask_window) or colour node (matte_window), without decoding. Correct replaces the correction list and retracks all followers together. Detach keeps keys. Remove only unused tracks. Edits return prepared_edit_plan. Review held_frames, recovered_frames and carried_pose_frames before committing.",
             schema_object::<super::tracked_graphics::shared::tools::Request>(),
         )
         .with_annotations(read_only()),

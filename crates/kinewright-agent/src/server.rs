@@ -9704,8 +9704,7 @@ mod tests {
         assert_eq!(details["resolved_matte"]["matte_enabled"], 1);
     }
 
-    /// CC5 §2.1: `technical_lut` carries no matte, and the layer `mask` effect
-    /// is a compositing alpha operation, not a colour node.
+    /// CC5 §2.1: `technical_lut` carries no matte, and a crop has none to show.
     #[test]
     fn inspect_grade_matte_refuses_nodes_that_cannot_carry_a_matte() {
         let (service, _core) = matte_service_with(
@@ -9716,7 +9715,7 @@ mod tests {
                     enabled: true,
                     enabled_curve: None,
                     id: EffectId(2),
-                    name: "mask".to_owned(),
+                    name: "crop".to_owned(),
                     parameters: BTreeMap::new(),
                     keyframes: BTreeMap::new(),
                 },
@@ -9734,7 +9733,7 @@ mod tests {
             ],
         );
 
-        let mask = service
+        let crop = service
             .inspect_grade_matte(&InspectGradeMatteArgs {
                 expected_revision: None,
                 clip_id: ClipId(1),
@@ -9743,14 +9742,8 @@ mod tests {
                 include_image: None,
             })
             .unwrap();
-        let structured = mask.structured_content.unwrap();
+        let structured = crop.structured_content.unwrap();
         assert_eq!(structured["code"], "matte_effect_not_a_color_node");
-        assert!(
-            structured["details"]["recovery_action"]
-                .as_str()
-                .unwrap()
-                .contains("compositing alpha operation")
-        );
 
         let technical = service
             .inspect_grade_matte(&InspectGradeMatteArgs {
@@ -9768,6 +9761,59 @@ mod tests {
             structured["details"]["allowed"],
             json!(crate::color_status::MATTE_CAPABLE_NODE_NAMES)
         );
+    }
+
+    /// A mask and a key are measured like a correction's matte, and say that
+    /// they shape the layer's alpha.
+    #[test]
+    fn inspect_grade_matte_measures_masks_and_keys() {
+        let effect = |id, name: &str, parameters: &[(&str, i64)]| Effect {
+            enabled: true,
+            enabled_curve: None,
+            id: EffectId(id),
+            name: name.to_owned(),
+            parameters: parameters
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), ParamValue::Integer(*value)))
+                .collect(),
+            keyframes: BTreeMap::new(),
+        };
+        let (service, _core) = matte_service_with(
+            Some(matte_coverage_raster(
+                4,
+                2,
+                |x, _| if x < 2 { 255 } else { 0 },
+            )),
+            BTreeMap::new(),
+            vec![
+                effect(2, "mask", &[("window_count", 2), ("window1_invert", 1)]),
+                effect(3, "chroma_key", &[]),
+            ],
+        );
+        for (id, kind, name, value) in [
+            (2, "mask", "window1_invert", 1),
+            (3, "chroma_key", "key_green", 255),
+        ] {
+            let result = service
+                .inspect_grade_matte(&InspectGradeMatteArgs {
+                    expected_revision: None,
+                    clip_id: ClipId(1),
+                    effect_id: EffectId(id),
+                    timecode: TimeCode(10),
+                    include_image: Some(false),
+                })
+                .unwrap();
+            let structured = result.structured_content.unwrap();
+            assert_eq!(structured["kind"], kind, "{structured}");
+            assert_eq!(structured["resolved_matte_parameters"][name], value);
+            assert!(
+                structured["surface"]
+                    .as_str()
+                    .unwrap()
+                    .contains("layer alpha")
+            );
+            assert!(structured["statistics"]["total_pixel_count"].is_number());
+        }
     }
 
     /// MO1 R4: a disabled node has no coverage to inspect, even though it
@@ -10342,12 +10388,70 @@ mod tests {
         TrackMaskArgs {
             clip_id: ClipId(1),
             effect_id: EffectId(1),
+            window_index: None,
             start_local_frame: Some(TimeCode(0)),
             end_local_frame: Some(TimeCode(41)),
             step_frames: Some(10),
             search_radius_percent: Some(5),
             max_width: Some(320),
         }
+    }
+
+    /// A window of a mask is tracked in basis points and smoothed like a
+    /// colour window, and the mask asks which window is meant.
+    #[test]
+    fn track_mask_region_follows_the_named_window() {
+        let frames = (0..60)
+            .map(|frame| {
+                (
+                    TimeCode(frame),
+                    transform_box_frame([140 + frame * 4 / 5, 90], 5),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut mask = tracking_mask_effect([10, 10], [100, 100]);
+        for (name, value) in [
+            ("window_count", 2),
+            ("window1_center_x_basis_points", 4_400),
+            ("window1_half_width_basis_points", 300),
+            ("window1_half_height_basis_points", 550),
+        ] {
+            mask.parameters
+                .insert(name.to_owned(), ParamValue::Integer(value));
+        }
+        let (service, _core) = transform_track_service(vec![mask], frames);
+
+        let unnamed = service.track_mask_region(&mask_tracking_args()).unwrap();
+        assert_eq!(unnamed.is_error, Some(true));
+        let text = format!("{unnamed:?}");
+        assert!(text.contains("window_index"), "{text}");
+
+        let args = |window_index| TrackMaskArgs {
+            window_index: Some(window_index),
+            ..mask_tracking_args()
+        };
+        let hidden = service.track_mask_region(&args(2)).unwrap();
+        let hidden = hidden.structured_content.unwrap();
+        assert_eq!(hidden["code"], "matte_window_not_active");
+
+        let result = service.track_mask_region(&args(1)).unwrap();
+        let structured = result.structured_content.clone().unwrap();
+        assert_ne!(result.is_error, Some(true), "refused: {structured}");
+        assert_eq!(structured["kind"], "mask");
+        assert_eq!(
+            structured["parameters"],
+            json!([
+                "window1_center_x_basis_points",
+                "window1_center_y_basis_points"
+            ])
+        );
+        let centres = curve_values(&structured, "window1_center_x_basis_points");
+        assert_eq!(centres.len(), TRANSFORM_TRACK_SAMPLES.len());
+        for (centre, frame) in centres.iter().zip(TRANSFORM_TRACK_SAMPLES) {
+            let subject = (140 * 2 + frame * 8 / 5 + 1) * 10_000 / 640;
+            assert!((centre - subject).abs() <= 260, "{centre} for {subject}");
+        }
+        assert!(structured["prepared_edit_plan"]["plan_id"].is_number());
     }
 
     /// CC5 §5.2 (a): at the identity transform the written mask centres are the
@@ -17751,15 +17855,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (520_548, 5_660),
+            (522_720, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 346_904,
+            registry_metrics.input_schema_bytes, 347_368,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 144_445,
+            registry_metrics.description_bytes, 146_153,
             "registry={registry_metrics:?}"
         );
         assert_eq!(

@@ -138,7 +138,8 @@ impl Request {
                             && link.effect == *effect
                             && *window
                                 == match link.target {
-                                    super::MotionTarget::MatteWindow { window } => Some(window),
+                                    super::MotionTarget::MatteWindow { window }
+                                    | super::MotionTarget::MaskWindow { window } => Some(window),
                                     _ => None,
                                 }
                     })
