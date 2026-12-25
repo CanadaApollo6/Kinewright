@@ -300,10 +300,10 @@ what the same layers do on paper, and it is not corrected.
 
 ### In the editor
 
-Choose a clip under **Parent** in the Inspector. The list leaves out clips that would make a
-loop or too long a chain. The child stays where it is at the playhead, and its clip on the
-timeline says "Parent: *name*". **Reset offset** puts the child where its own values alone
-place it.
+Choose a clip under **Parent** in the Inspector. The list leaves out clips that would
+make a loop or too long a chain. The child stays where it is at the playhead, and its
+clip on the timeline says "Parent:" with the track and name of that clip. **Reset
+offset** puts the child where its own values alone place it.
 
 Dragging a child in the viewer follows the pointer, also under a turned or scaled parent.
 The outline, the corner handles and the matte windows are drawn where the parents carry

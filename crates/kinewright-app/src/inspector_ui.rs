@@ -1504,7 +1504,11 @@ impl KinewrightApp {
             ClipContent::Solid(color) => Some(color),
             _ => None,
         };
-        let kind = solid.map_or("Adjustment", |_| "Solid");
+        let kind = match solid {
+            Some(_) if crate::parent_ui::is_controller(clip) => "Controller",
+            Some(_) => "Solid",
+            None => "Adjustment",
+        };
         ui.label(egui::RichText::new(kind).font(theme::semibold(type_size::BODY)));
         let duration = document.clip_duration(clip).unwrap_or(TimeCode::ZERO);
         data_row(ui, "Duration", &frame_readout(duration, document.fps));

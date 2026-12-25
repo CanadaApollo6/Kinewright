@@ -241,7 +241,7 @@ fn a_layer_shows_the_name_of_what_it_follows_beside_its_matte() {
     follow(HAND, Some(ClipId(3)), Some(0))
         .apply(&mut document)
         .unwrap();
-    assert_eq!(paint(&document).0, ["Parent: Name"]);
+    assert_eq!(paint(&document).0, ["Parent: V3 \u{b7} Name"]);
     let matte = Operation::SetClipTrackMatte {
         clip: HAND,
         matte: Some(kinewright_core::TrackMatte {
@@ -252,7 +252,7 @@ fn a_layer_shows_the_name_of_what_it_follows_beside_its_matte() {
     };
     matte.apply(&mut document).unwrap();
     let (text, rects) = paint(&document);
-    assert_eq!(text, ["Matte: Arm", "Parent: Name"]);
+    assert_eq!(text, ["Matte: Arm", "Parent: V3 \u{b7} Name"]);
     assert!(rects[1].1.right() < rects[0].1.left(), "{rects:?}");
     assert!(
         rects[1].1.left() > 90.0,
@@ -294,7 +294,10 @@ fn deleting_a_parent_lets_its_layers_go_where_they_are_in_one_step() {
         assert!(after.clip(ARM).is_none());
         assert_eq!(parent(&after, HAND), None);
         assert_eq!(parent(&after, ClipId(3)), Some(HAND), "the rest is kept");
-        assert_eq!(project.app.status, "1 layer no longer follows Solid");
+        assert_eq!(
+            project.app.status,
+            "1 layer no longer follows Arm \u{b7} Solid"
+        );
         if !ripple {
             for (clip, before) in [HAND, ClipId(3)].into_iter().zip(before) {
                 for (now, then) in seen(&after, clip, 60).into_iter().zip(before) {

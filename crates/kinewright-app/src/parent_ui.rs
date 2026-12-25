@@ -128,6 +128,10 @@ pub(crate) fn paint_clip_badge(
     clip: &Clip,
     mut rect: egui::Rect,
 ) {
+    // No room for words, so the parent is not looked up.
+    if rect.width() < 48.0 {
+        return;
+    }
     let Some(parent) = clip.parent_clip().and_then(|id| document.clip(id)) else {
         return;
     };
@@ -136,7 +140,7 @@ pub(crate) fn paint_clip_badge(
         let right = rect.right().min(painter.clip_rect().right());
         rect.max.x = right - rect.width() / 2.0;
     }
-    let text = format!("Parent: {}", clip_name(document, parent));
+    let text = format!("Parent: {}", placed_name(document, parent));
     crate::track_matte_ui::paint_badge(painter, rect, text, ("clip_parent_badge", clip.id.0));
 }
 
@@ -358,7 +362,7 @@ pub(crate) fn notice(before: &Document, after: &Document) -> Option<String> {
             let name = (before.timelines())
                 .flat_map(|timeline| timeline.video_clips())
                 .find(|clip| clip.id == **parent)
-                .map_or_else(|| "a clip".to_owned(), |clip| clip_name(before, clip));
+                .map_or_else(|| "a clip".to_owned(), |clip| placed_name(before, clip));
             let verb = if **count == 1 { "follows" } else { "follow" };
             said.push(format!("{} no longer {verb} {name}", layers(**count)));
         }
