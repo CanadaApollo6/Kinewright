@@ -127,6 +127,54 @@ async fn an_agent_reads_and_changes_the_project_format() {
     server.shutdown();
 }
 
+/// A new size and the old one again in one plan: asked, because the clips do
+/// not come back with the size.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_size_and_back_in_one_plan_is_asked_too() {
+    let original = two_cards();
+    let ((width, height), fps) = (original.resolution, original.fps);
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let core = Core::for_test(original).unwrap();
+    let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+    let confirmations = server.confirmations();
+    mo3_commit(
+        &client,
+        0,
+        json!([{"op": "make_composite", "composite": 1, "name": "card", "clips": [2]}]),
+    )
+    .await;
+    let before = query_document(&core);
+    let size = |width: u32, height: u32| {
+        json!({
+            "op": "set_project_format",
+            "resolution": [width, height],
+            "fps": {"numerator": fps.numerator(), "denominator": fps.denominator()},
+        })
+    };
+    let prepared = prepare_plan(&client, 1, json!([size(90, 160), size(width, height)])).await;
+    let shown = prepared.structured_content.as_ref().unwrap();
+    assert_eq!(
+        shown["preview"]["size_change"]["resized_composites"],
+        json!({"total": 1, "listed": [1]})
+    );
+    let ask = format!(
+        "changes the project from {width}x{height} at {fps} fps to 90x160 at {fps} fps and back",
+        fps = fps.numerator()
+    );
+    let (refused, ()) = tokio::join!(
+        client.call_tool(commit_request(1, &prepared)),
+        answer(&confirmations, &ask, false),
+    );
+    assert_eq!(refused.unwrap().is_error, Some(true));
+    assert_eq!(query_document(&core), before);
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
 /// Wait for the question, check that it says `sentence`, and answer it.
 async fn answer(broker: &kinewright_agent::ConfirmationBroker, sentence: &str, yes: bool) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);

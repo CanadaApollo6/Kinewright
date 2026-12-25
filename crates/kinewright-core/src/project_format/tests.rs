@@ -157,7 +157,7 @@ fn a_new_size_says_what_it_does_and_does_only_that() {
                 size: [[1920, 1080], [1080, 1920]],
                 moves: false,
             }],
-            titles: 1,
+            titles: vec![(MAIN_TIMELINE, ClipId(5))],
             checks: BTreeSet::new(),
         }
     );
@@ -172,7 +172,7 @@ fn a_new_size_says_what_it_does_and_does_only_that() {
     // Four times the pixels in the same shape stretches nothing.
     let larger = size_change(&document, (3840, 2160), true);
     assert_eq!(larger.stretched, [], "nor does it crop anything");
-    assert_eq!(larger.titles, 0);
+    assert_eq!(larger.titles, []);
     assert_eq!(larger.placed[0].position, [[480, -16], [960, -32]]);
     assert_eq!(
         size_change(&document, (1920, 1080), true),

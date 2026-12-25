@@ -1,85 +1,173 @@
 //! What a prepared change of the project's format does, for the preview, and
 //! what the person is asked before one.
 
-use kinewright_core::{Document, Operation, Rational, size_change};
+use std::collections::{BTreeMap, BTreeSet};
+
+use kinewright_core::{ClipId, CompositeId, Document, Operation, PlacedLayer, Rational};
+use kinewright_core::{FormatCheck, size_change};
 use serde_json::{Value, json};
 
 /// The most entries of one list. `total` counts them all.
 const LISTED: usize = 100;
 
-/// What the whole plan does to the project as it is now, by giving it the size
-/// it ends with. `None` when that is the size it has. Clip and composite ids
-/// are the project's; lengths are pixels, before and after.
+/// What the new picture sizes of a plan do, each to the project as the steps
+/// before it leave it. `None` when no step changes the size. A clip is listed
+/// once for each thing that happens to it. Clip and composite ids are the
+/// project's; lengths are pixels, before the first change and after the last.
 pub(crate) fn preview(before: &Document, operations: &[Operation]) -> Option<Value> {
-    let mut size = before.resolution;
-    let mut keep_shapes = false;
-    for operation in operations {
+    let last = operations.iter().rposition(sets_format)?;
+    let mut document = before.clone();
+    let mut done = Done::default();
+    for operation in &operations[..=last] {
         if let Operation::SetProjectFormat {
             resolution,
-            keep_shapes: keep,
+            keep_shapes,
             ..
         } = operation.edit()
-            && *resolution != size
+            && *resolution != document.resolution
         {
-            (size, keep_shapes) = (*resolution, *keep);
+            done.resize(&document, *resolution, *keep_shapes);
         }
+        operation.apply_to_unpublished(&mut document).ok()?;
     }
-    if size == before.resolution {
-        return None;
+    done.sizes.then(|| done.told())
+}
+
+fn sets_format(operation: &Operation) -> bool {
+    matches!(operation.edit(), Operation::SetProjectFormat { .. })
+}
+
+/// Entries in the order they came, each once.
+#[derive(Default)]
+struct Once<T>(Vec<T>, BTreeSet<T>);
+
+impl<T: Copy + Ord> Once<T> {
+    fn extend(&mut self, entries: impl IntoIterator<Item = T>) {
+        let new = entries.into_iter().filter(|entry| self.1.insert(*entry));
+        self.0.extend(new);
     }
-    let change = size_change(before, size, keep_shapes);
-    let stretched = change.stretched.iter().map(|(_, clip)| json!(clip));
-    let moved = change.placed.iter().map(|layer| {
-        json!({
-            "clip": layer.clip,
-            "position": layer.position,
-            "size": layer.size,
-            "moves": layer.moves,
-        })
-    });
-    let checks =
-        (change.checks.iter()).map(|(_, clip, check)| json!({"clip": clip, "check": check}));
-    let shapes = if keep_shapes {
-        "cropped_or_fitted_clips"
-    } else {
-        "stretched_clips"
-    };
-    Some(json!({
-        shapes: list(stretched),
-        "moved_layers": list(moved),
-        "to_check": list(checks),
-        "titles_laid_out_again": change.titles,
-        "resized_composites": list(change.shots.iter().map(|shot| json!(shot))),
-        "kept_composites": list(change.other_shots.iter().map(|shot| json!(shot))),
-    }))
+}
+
+/// What the changes of size so far did.
+#[derive(Default)]
+struct Done {
+    sizes: bool,
+    /// `None` until a step does that to clips.
+    kept: Option<Once<ClipId>>,
+    stretched: Option<Once<ClipId>>,
+    moved: Vec<PlacedLayer>,
+    /// Where each clip is in `moved`.
+    places: BTreeMap<ClipId, usize>,
+    checks: BTreeSet<(CompositeId, ClipId, FormatCheck)>,
+    titles: BTreeSet<ClipId>,
+    resized: Once<CompositeId>,
+    others: Once<CompositeId>,
+}
+
+impl Done {
+    fn resize(&mut self, document: &Document, to: (u32, u32), keep_shapes: bool) {
+        let change = size_change(document, to, keep_shapes);
+        self.sizes = true;
+        let shapes = if keep_shapes {
+            &mut self.kept
+        } else {
+            &mut self.stretched
+        };
+        let clips = change.stretched.into_iter().map(|(_, clip)| clip);
+        shapes.get_or_insert_default().extend(clips);
+        for layer in change.placed {
+            if let Some(&place) = self.places.get(&layer.clip) {
+                let first = &mut self.moved[place];
+                first.position[1] = layer.position[1];
+                first.size[1] = layer.size[1];
+                first.moves |= layer.moves;
+            } else {
+                self.places.insert(layer.clip, self.moved.len());
+                self.moved.push(layer);
+            }
+        }
+        self.checks.extend(change.checks);
+        self.titles
+            .extend(change.titles.into_iter().map(|(_, clip)| clip));
+        self.resized.extend(change.shots);
+        self.others.extend(change.other_shots);
+    }
+
+    fn told(self) -> Value {
+        let moved: Vec<_> = (self.moved.iter())
+            .filter(|layer| {
+                layer.position[0] != layer.position[1] || layer.size[0] != layer.size[1]
+            })
+            .map(|layer| {
+                json!({
+                    "clip": layer.clip,
+                    "position": layer.position,
+                    "size": layer.size,
+                    "moves": layer.moves,
+                })
+            })
+            .collect();
+        let checks =
+            (self.checks.iter()).map(|(_, clip, check)| json!({"clip": clip, "check": check}));
+        let resized = &self.resized.1;
+        let kept: Vec<_> = (self.others.0.iter())
+            .filter(|shot| !resized.contains(shot))
+            .collect();
+        let mut told = json!({
+            "moved_layers": list(moved.into_iter()),
+            "to_check": list(checks),
+            "titles_laid_out_again": self.titles.len(),
+            "resized_composites": list(self.resized.0.iter().map(|shot| json!(shot))),
+            "kept_composites": list(kept.iter().map(|shot| json!(shot))),
+        });
+        for (shapes, clips) in [
+            ("cropped_or_fitted_clips", self.kept),
+            ("stretched_clips", self.stretched),
+        ] {
+            if let Some(clips) = clips {
+                told[shapes] = list(clips.0.iter().map(|clip| json!(clip)));
+            }
+        }
+        told
+    }
 }
 
 fn list(entries: impl ExactSizeIterator<Item = Value>) -> Value {
     json!({"total": entries.len(), "listed": entries.take(LISTED).collect::<Vec<_>>()})
 }
 
-/// The old and the new format, when the edits give a project with clips another
-/// one. `None` too when they do not apply.
+/// The old and the new format, when any of the edits changes the one of a
+/// project with clips. What it did to them stays when a later edit changes it
+/// back. `None` too when the edits do not apply: Core applies them the same
+/// way, and refuses them all.
 pub(crate) fn changed(before: &Document, operations: &[Operation]) -> Option<String> {
-    let sets_format =
-        |operation: &Operation| matches!(operation.edit(), Operation::SetProjectFormat { .. });
     if !operations.iter().any(sets_format) {
         return None;
     }
+    let old = (before.resolution, before.fps);
     let mut document = before.clone();
+    let mut away = None;
     let mut asks = false;
     for operation in operations {
         let format = (document.resolution, document.fps);
         let has_clips = sets_format(operation) && document.every_clip().next().is_some();
-        operation.apply(&mut document).ok()?;
-        asks |= has_clips && format != (document.resolution, document.fps);
+        operation.apply_to_unpublished(&mut document).ok()?;
+        let new = (document.resolution, document.fps);
+        asks |= has_clips && format != new;
+        if new != old {
+            away.get_or_insert(new);
+        }
     }
-    let [old, new] = [before, &document].map(|document| label(document.resolution, document.fps));
-    let changes = before.resolution != document.resolution || before.fps != document.fps;
-    (asks && changes).then(|| format!("from {old} to {new}"))
+    let new = (document.resolution, document.fps);
+    let (to, back) = if new == old {
+        (away?, " and back")
+    } else {
+        (new, "")
+    };
+    asks.then(|| format!("from {} to {}{back}", label(old), label(to)))
 }
 
-fn label((width, height): (u32, u32), fps: Rational) -> String {
+fn label(((width, height), fps): ((u32, u32), Rational)) -> String {
     let rate = f64::from(fps.numerator()) / f64::from(fps.denominator());
     let rate = format!("{rate:.3}");
     let rate = rate.trim_end_matches('0').trim_end_matches('.');

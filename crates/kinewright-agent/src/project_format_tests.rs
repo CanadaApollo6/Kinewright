@@ -1,12 +1,14 @@
 use kinewright_core::{
-    AssetId, Clip, ClipContent, ClipId, ColorDescription, CompositeId, FormatCheck, MediaAsset,
-    MediaKind, MediaSourceFingerprint, TimeCode, Title, Track, TrackId, TrackKind,
+    AssetId, Clip, ClipContent, ClipId, ColorDescription, CompositeId, Effect, EffectId,
+    FormatCheck, Marker, MarkerId, MediaAsset, MediaKind, MediaSourceFingerprint, ParamValue,
+    TimeCode, Title, Track, TrackId, TrackKind,
 };
 
 use super::*;
 
 const WIDE: (u32, u32) = (1920, 1080);
 const TALL: (u32, u32) = (1080, 1920);
+const BACK: &str = "from 1920x1080 at 30 fps to 1080x1920 at 30 fps and back";
 
 /// Wide footage under a title.
 fn project() -> Document {
@@ -57,29 +59,125 @@ fn format(resolution: (u32, u32), keep_shapes: bool) -> Operation {
 }
 
 #[test]
-fn the_preview_is_of_the_size_the_plan_ends_with() {
+fn a_plan_with_one_new_size_says_what_that_does() {
     let document = project();
     let direct = preview(&document, &[format(TALL, true)]).unwrap();
     assert_eq!(
         direct["cropped_or_fitted_clips"],
         json!({"total": 1, "listed": [1]})
     );
+    assert_eq!(direct.get("stretched_clips"), None);
     assert_eq!(direct["titles_laid_out_again"], 1);
     for operations in [
         vec![format(WIDE, false), format(TALL, true)],
-        vec![format((640, 640), false), format(TALL, true)],
         vec![format(TALL, true), format(TALL, false)],
-        vec![format(TALL, true).inside(CompositeId(1))],
     ] {
         assert_eq!(preview(&document, &operations).as_ref(), Some(&direct));
     }
     for operations in [
         vec![],
         vec![format(WIDE, true)],
-        vec![format(TALL, true), format(WIDE, true)],
         vec![Operation::DeleteClip { clip: ClipId(1) }],
     ] {
         assert_eq!(preview(&document, &operations), None);
+    }
+}
+
+fn effect(id: u64, name: &str, parameters: &[(&str, i64)]) -> Effect {
+    Effect {
+        id: EffectId(id),
+        name: name.to_owned(),
+        parameters: (parameters.iter())
+            .map(|(name, value)| ((*name).to_owned(), ParamValue::Integer(*value)))
+            .collect(),
+        keyframes: std::collections::BTreeMap::new(),
+        enabled: true,
+        enabled_curve: None,
+    }
+}
+
+/// Clip 1 is masked footage, and clip 2 a title off the centre.
+fn masked() -> Document {
+    let mut document = project();
+    document.tracks[0].clips[0].effects = vec![effect(1, "mask", &[("center_x_percent", 70)])];
+    document.tracks[1].clips[0].effects = vec![effect(1, "transform", &[("x_percent", 25)])];
+    document.validate().unwrap();
+    document
+}
+
+/// The first step crops the footage and slides its mask, and the second only
+/// stretches it.
+#[test]
+fn each_new_size_in_a_plan_is_told_once() {
+    let one = json!({"total": 1, "listed": [1]});
+    let mask = json!({"total": 1, "listed": [{"clip": 1, "check": "mask"}]});
+    let square = (1080, 1080);
+    let seen = preview(&masked(), &[format(TALL, true), format(square, false)]).unwrap();
+    assert_eq!(seen["cropped_or_fitted_clips"], one);
+    assert_eq!(seen["stretched_clips"], one);
+    assert_eq!(seen["to_check"], mask);
+    assert_eq!(seen["titles_laid_out_again"], 1);
+    assert_eq!(
+        seen["moved_layers"],
+        json!({"total": 1, "listed": [{
+            "clip": 2,
+            "position": [[480, 0], [270, 0]],
+            "size": [[1920, 1080], [1080, 1080]],
+            "moves": false,
+        }]})
+    );
+
+    // Back again: the crop stays, and the title is where it was.
+    let seen = preview(&masked(), &[format(TALL, true), format(WIDE, false)]).unwrap();
+    assert_eq!(seen["cropped_or_fitted_clips"], one);
+    assert_eq!(seen["stretched_clips"], one);
+    assert_eq!(seen["to_check"], mask);
+    assert_eq!(seen["moved_layers"], json!({"total": 0, "listed": []}));
+}
+
+#[test]
+fn a_clip_added_earlier_in_the_plan_counts() {
+    let mut document = project();
+    for track in &mut document.tracks {
+        track.clips.clear();
+    }
+    document.duration = TimeCode::ZERO;
+    let add = Operation::AddClip {
+        track: TrackId(1),
+        asset: AssetId(1),
+        at: TimeCode::ZERO,
+        source: TimeCode::ZERO..TimeCode(30),
+    };
+    let seen = preview(&document, &[add, format(TALL, true)]).unwrap();
+    assert_eq!(seen["cropped_or_fitted_clips"]["total"], 1);
+}
+
+/// A shot that is kept by the first step and resized by the second is resized.
+#[test]
+fn a_shot_is_listed_as_resized_or_kept() {
+    let mut document = project();
+    let make = Operation::MakeComposite {
+        composite: CompositeId(1),
+        name: "Card".to_owned(),
+        clips: vec![ClipId(2)],
+    };
+    make.apply(&mut document).unwrap();
+    let (one, none) = (
+        json!({"total": 1, "listed": [1]}),
+        json!({"total": 0, "listed": []}),
+    );
+    let square = (1080, 1080);
+    document.composites[0].resolution = square;
+    let there = preview(&document, &[format(square, false)]).unwrap();
+    assert_eq!(there["resized_composites"], none);
+    assert_eq!(there["kept_composites"], one);
+    for first in [
+        format(square, false),
+        format(square, false).inside(CompositeId(1)),
+    ] {
+        let back = preview(&document, &[first, format(WIDE, false)]).unwrap();
+        assert_eq!(back["resized_composites"], one);
+        assert_eq!(back["kept_composites"], none);
     }
 }
 
@@ -98,6 +196,14 @@ fn the_person_is_told_the_old_and_the_new_format() {
     let document = project();
     let to_tall = "from 1920x1080 at 30 fps to 1080x1920 at 30 fps";
     let delete = |clip| Operation::DeleteClip { clip: ClipId(clip) };
+    let marker = || Operation::AddMarker {
+        marker: Marker {
+            id: MarkerId(1),
+            position: TimeCode(4),
+            label: String::new(),
+            color_token: 0,
+        },
+    };
     for (operations, expected) in [
         (vec![format(TALL, true)], Some(to_tall)),
         (
@@ -106,7 +212,17 @@ fn the_person_is_told_the_old_and_the_new_format() {
         ),
         (vec![delete(1), format(TALL, true)], Some(to_tall)),
         (vec![format(WIDE, true)], None),
-        (vec![format(TALL, true), format(WIDE, true)], None),
+        // What the first step did to the clips stays.
+        (vec![format(TALL, true), format(WIDE, true)], Some(BACK)),
+        (
+            vec![format(TALL, true), delete(1), delete(2), format(WIDE, true)],
+            Some(BACK),
+        ),
+        (vec![marker(), format(TALL, true)], Some(to_tall)),
+        (
+            vec![delete(1), delete(2), format(TALL, true), format(WIDE, true)],
+            None,
+        ),
         // Nothing is left to change by then.
         (vec![delete(1), delete(2), format(TALL, true)], None),
         // It does not apply.
@@ -132,7 +248,12 @@ fn the_person_is_told_the_old_and_the_new_format() {
     assert_eq!(shot.every_clip().count(), 2);
     let inside = format(TALL, true).inside(CompositeId(1));
     for operation in [format(TALL, true), inside] {
-        assert_eq!(changed(&shot, &[operation]).as_deref(), Some(to_tall));
+        assert_eq!(
+            changed(&shot, std::slice::from_ref(&operation)).as_deref(),
+            Some(to_tall)
+        );
+        let back = [operation, format(WIDE, false)];
+        assert_eq!(changed(&shot, &back).as_deref(), Some(BACK));
     }
     let film = Operation::SetProjectFormat {
         resolution: WIDE,

@@ -69,7 +69,7 @@ pub struct SizeChange {
     pub stretched: Vec<(CompositeId, ClipId)>,
     pub placed: Vec<PlacedLayer>,
     /// Titles and captions that are laid out again in a frame of another shape.
-    pub titles: usize,
+    pub titles: Vec<(CompositeId, ClipId)>,
     /// Clips with something that may no longer be where it was on the picture.
     pub checks: BTreeSet<(CompositeId, ClipId, FormatCheck)>,
 }
@@ -104,7 +104,9 @@ pub fn size_change(document: &Document, to: (u32, u32), keep_shapes: bool) -> Si
         if remedy.is_some() {
             change.stretched.push(layer.key());
         }
-        change.titles += usize::from(layer.reshaped() && layer.clip.content.title().is_some());
+        if layer.reshaped() && layer.clip.content.title().is_some() {
+            change.titles.push(layer.key());
+        }
         let mut clip = layer.clip.clone();
         if let Some(Ok(remedy)) = remedy.filter(|_| keep_shapes) {
             remedy.apply(&mut clip);

@@ -299,7 +299,7 @@ pub struct EditPlanPreview {
     pub before_duration_frames: i64,
     pub after_duration_frames: i64,
     pub destructive_operations: Vec<String>,
-    /// What a new picture size does, for a plan that ends with one.
+    /// What new picture sizes do, for a plan that has any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_change: Option<Value>,
 }

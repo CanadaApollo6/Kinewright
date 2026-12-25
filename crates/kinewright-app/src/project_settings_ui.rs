@@ -383,7 +383,7 @@ fn show_change(ui: &mut egui::Ui, from: (u32, u32), checked: &Checked, draft: &m
     egui::Grid::new("project-size-change").show(ui, |ui| {
         for (label, count) in [
             (shapes, change.stretched.len()),
-            ("Titles laid out again", change.titles),
+            ("Titles laid out again", change.titles.len()),
             ("Composite shots resized", change.shots.len()),
             ("Composite shots kept", change.other_shots.len()),
         ] {

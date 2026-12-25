@@ -440,7 +440,7 @@ fn nested_shots_follow_at_every_depth() {
         (CompositeId(3), ClipId(22)),
     ];
     assert_eq!(change.stretched, cropped);
-    assert_eq!(change.titles, 1);
+    assert_eq!(change.titles.len(), 1);
 
     let after = applied(&document, &format(PORTRAIT, 30, true));
     let sizes: Vec<_> = after

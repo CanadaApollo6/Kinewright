@@ -16249,6 +16249,55 @@ mod tests {
         }
     }
 
+    /// Every way in asks about a format that is changed and changed back.
+    #[test]
+    fn a_project_format_changed_and_changed_back_waits_for_the_person() {
+        let (core, playback, analysis) = fixture();
+        let service = |broker: &ConfirmationBroker| {
+            let (playback, analysis) = (playback.clone(), analysis.clone());
+            KinewrightMcp::new(core.clone(), playback, analysis, broker.clone())
+        };
+        let before = service(&ConfirmationBroker::default())
+            .snapshot()
+            .unwrap()
+            .1;
+        let format = |size: (u32, u32), keep_shapes| {
+            json!({
+                "op": "set_project_format",
+                "resolution": [size.0, size.1],
+                "fps": before.fps,
+                "keep_shapes": keep_shapes,
+            })
+        };
+        let plan = json!({
+            "expected_revision": 0,
+            "operations": [format((90, 160), true), format(before.resolution, false)],
+        });
+        let planner = service(&ConfirmationBroker::default());
+        for way in ["apply_edit_plan", "commit_edit_plan"] {
+            let broker = ConfirmationBroker::with_timeout(Duration::from_secs(5));
+            let mut asked = service(&broker);
+            let mut arguments = plan.clone();
+            if way == "commit_edit_plan" {
+                let prepare = CallToolRequestParams::new("prepare_edit_plan")
+                    .with_arguments(plan.as_object().unwrap().clone());
+                let prepared = planner.call_blocking(prepare).unwrap();
+                let prepared = prepared.structured_content.unwrap();
+                arguments = json!({"expected_revision": 0, "plan_id": prepared["plan_id"]});
+                asked.prepared_plans = Arc::clone(&planner.prepared_plans);
+            }
+            let request = CallToolRequestParams::new(way)
+                .with_arguments(arguments.as_object().unwrap().clone());
+            let result = invoke_in_background(asked, request);
+            let request = wait_for_request(&broker);
+            assert!(request.description.contains(" and back"), "{request:?}");
+            assert!(broker.reject(request.id, "keep it"));
+            let result = result.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(result.unwrap().is_error, Some(true), "{way}");
+        }
+        assert_eq!(planner.snapshot().unwrap().1, before);
+    }
+
     #[test]
     fn removing_a_nonempty_track_requires_confirmation() {
         let (core, playback, analysis) = fixture();
