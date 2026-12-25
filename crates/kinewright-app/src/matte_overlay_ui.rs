@@ -133,6 +133,8 @@ pub(crate) struct LayerTransform {
     pub(crate) scale: f64,
     pub(crate) offset_x: f64,
     pub(crate) offset_y: f64,
+    /// What the clip's parents do after that, from `Placement::shares`.
+    pub(crate) carrier: [f64; 6],
 }
 
 impl LayerTransform {
@@ -141,6 +143,7 @@ impl LayerTransform {
         scale: 1.0,
         offset_x: 0.0,
         offset_y: 0.0,
+        carrier: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
     };
 
     /// Layer uv → composited-frame uv (CC5 §5.2).
@@ -150,10 +153,19 @@ impl LayerTransform {
     /// so the downward-positive `v` axis already absorbs the shader's negation
     /// and **both** axes carry the same sign here. A positive `y_percent` moves
     /// the picture down the viewer, which is what this says.
+    #[allow(
+        clippy::many_single_char_names,
+        reason = "the four parts of a matrix and the two of a point"
+    )]
     fn layer_to_composite(self, layer: (f64, f64)) -> (f64, f64) {
+        let own = (
+            (layer.0 - 0.5).mul_add(self.scale, self.offset_x / 2.0),
+            (layer.1 - 0.5).mul_add(self.scale, self.offset_y / 2.0),
+        );
+        let [a, b, x, c, d, y] = self.carrier;
         (
-            (layer.0 - 0.5).mul_add(self.scale, self.offset_x / 2.0) + 0.5,
-            (layer.1 - 0.5).mul_add(self.scale, self.offset_y / 2.0) + 0.5,
+            a * own.0 + b * own.1 + x + 0.5,
+            c * own.0 + d * own.1 + y + 0.5,
         )
     }
 
@@ -164,13 +176,24 @@ impl LayerTransform {
     /// `scale_percent` at 1, so the compositor cannot produce one; returning
     /// the composite unchanged keeps a hostile document out of `NaN`
     /// arithmetic instead of poisoning every hit test.
+    #[allow(
+        clippy::many_single_char_names,
+        reason = "the four parts of a matrix and the two of a point"
+    )]
     fn composite_to_layer(self, composite: (f64, f64)) -> (f64, f64) {
-        if self.scale <= 0.0 {
+        let [a, b, x, c, d, y] = self.carrier;
+        let area = a * d - b * c;
+        if self.scale <= 0.0 || area <= 0.0 {
             return composite;
         }
+        let seen = (composite.0 - 0.5 - x, composite.1 - 0.5 - y);
+        let own = (
+            (d * seen.0 - b * seen.1) / area,
+            (a * seen.1 - c * seen.0) / area,
+        );
         (
-            (composite.0 - 0.5 - self.offset_x / 2.0) / self.scale + 0.5,
-            (composite.1 - 0.5 - self.offset_y / 2.0) / self.scale + 0.5,
+            (own.0 - self.offset_x / 2.0) / self.scale + 0.5,
+            (own.1 - self.offset_y / 2.0) / self.scale + 0.5,
         )
     }
 }
@@ -1203,6 +1226,7 @@ mod tests {
             scale: scale_percent as f64 / 100.0,
             offset_x: x_percent as f64 / 50.0,
             offset_y: y_percent as f64 / 50.0,
+            ..LayerTransform::IDENTITY
         };
         MatteFrame::new(ASPECT, image_rect, transform)
     }
@@ -1513,6 +1537,12 @@ mod tests {
             scale: 1.0,
             offset_x: 0.0,
             offset_y: 1.0,
+            ..LayerTransform::IDENTITY
+        };
+        // Half the size, a quarter turn and a shift, on a 16:9 frame.
+        let carried = LayerTransform {
+            carrier: [0.0, -0.281_25, 0.1, 0.888_888_888_888_888_8, 0.0, -0.2],
+            ..down
         };
         let composited = down.layer_to_composite((0.5, 0.5));
         assert!(
@@ -1522,10 +1552,12 @@ mod tests {
         for transform in [
             LayerTransform::IDENTITY,
             down,
+            carried,
             LayerTransform {
                 scale: 0.5,
                 offset_x: 0.5,
                 offset_y: -0.2,
+                ..LayerTransform::IDENTITY
             },
         ] {
             for layer in [(0.0, 0.0), (0.25, 0.75), (1.0, 1.0)] {

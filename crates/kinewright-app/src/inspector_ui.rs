@@ -5564,6 +5564,8 @@ fn clip_enable_header(
         Some(TrackKind::Video) => {
             blend_and_solo_row(ui, clip, pending);
             crate::track_matte_ui::section(ui, document, clip, pending);
+            let playhead = TimeCode(clip.timeline_start.0.saturating_add(playhead_local));
+            crate::parent_ui::section(ui, document, clip, playhead, pending);
         }
         Some(TrackKind::Audio) => hidden_motion_controls(ui, clip, pending),
         None => {}
@@ -6640,6 +6642,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         });
         assert_eq!(
@@ -6696,6 +6699,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
         assert_eq!(
             add_effect_operation(&clip, &descriptor),
@@ -6738,6 +6742,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
 
         let Operation::InsertEffect { effect, index, .. } = add_effect_operation(&clip, descriptor)
@@ -7060,6 +7065,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
         let Operation::AddEffect { effect, .. } = add_effect_operation(&clip, descriptor) else {
             panic!("expected add effect operation");
@@ -7093,6 +7099,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
         let mut freeze = media.clone();
         freeze.content = ClipContent::Freeze(kinewright_core::FreezeFrame {
@@ -8598,6 +8605,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         }
     }
 
@@ -10718,6 +10726,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             });
         }
         Document {
@@ -13442,6 +13451,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             }],
             fps: Rational::new(30, 1).expect("valid fps"),

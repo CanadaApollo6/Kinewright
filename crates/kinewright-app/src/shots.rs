@@ -604,6 +604,12 @@ pub(crate) fn refusal(document: &Document, error: &OpError) -> String {
         OpError::InvalidTrackMatte { reason, .. } => {
             format!("That track matte cannot be used: {reason}.")
         }
+        OpError::InvalidClipParent { reason, .. } => {
+            format!("That parent cannot be used: {reason}.")
+        }
+        OpError::MissingClipParent { .. } => {
+            "Another layer follows a clip that would go. Clear its parent first.".to_owned()
+        }
         other => other.to_string(),
     }
 }

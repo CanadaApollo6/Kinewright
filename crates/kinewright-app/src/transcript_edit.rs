@@ -429,10 +429,21 @@ fn push_operation(
     operations: &mut Vec<Operation>,
     operation: Operation,
 ) -> Result<(), String> {
-    operation
-        .apply(working)
-        .map_err(|error| format!("Could not plan transcript edit: {error}"))?;
-    operations.push(operation);
+    // Layers that follow a clip the cut takes away stay where it starts.
+    let at = match &operation {
+        Operation::DeleteClip { clip } | Operation::RippleDeleteClip { clip } => {
+            working.clip(*clip).map(|clip| clip.timeline_start)
+        }
+        _ => None,
+    };
+    for operation in
+        crate::parent_ui::letting_go(working, at.unwrap_or(TimeCode::ZERO), vec![operation])
+    {
+        operation
+            .apply(working)
+            .map_err(|error| format!("Could not plan transcript edit: {error}"))?;
+        operations.push(operation);
+    }
     Ok(())
 }
 
@@ -468,6 +479,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         }
     }
 

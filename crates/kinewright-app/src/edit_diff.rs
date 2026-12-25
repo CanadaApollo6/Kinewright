@@ -153,6 +153,12 @@ pub(crate) fn changed_project_spans(old: &Document, new: &Document) -> Vec<Chang
         }
     }
 
+    for id in crate::parent_ui::carried_anew(old, new) {
+        if let Some(entry) = new_clips.get(&id) {
+            push(entry.clip.timeline_start.0, entry.end, ChangeKinds::EFFECTS);
+        }
+    }
+
     cover_mix_edits(old, new, &mut |from, to| push(from, to, ChangeKinds::MIX));
 
     raw.sort_by_key(|span| (span.start.0, span.end.0));
@@ -226,6 +232,7 @@ fn classify_clip_delta(
         || old.transition_in != new.transition_in
         || old.blend_mode != new.blend_mode
         || old.track_matte != new.track_matte
+        || old.parent != new.parent
         || old.enabled != new.enabled
         || old.enabled_curve != new.enabled_curve
     {
@@ -663,6 +670,7 @@ fn clip_content_equal(left: &Clip, right: &Clip) -> bool {
         && left.audio_gain_curve == right.audio_gain_curve
         && left.blend_mode == right.blend_mode
         && left.track_matte == right.track_matte
+        && left.parent == right.parent
         && left.enabled == right.enabled
         && left.enabled_curve == right.enabled_curve
 }
@@ -839,6 +847,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             })
             .collect();
         Document {

@@ -3059,6 +3059,17 @@ impl KinewrightApp {
             ));
             return;
         }
+        let session = self.focused();
+        let mut planned =
+            crate::parent_ui::letting_go(session.view(), session.position, vec![operation]);
+        let Some(operation) = planned.pop() else {
+            return;
+        };
+        if !planned.is_empty() {
+            planned.push(operation);
+            self.send_operation_values(planned, false);
+            return;
+        }
         // The operation names the narrowest subject the refusal is about, but
         // a stopped actor is not that operation's problem — it is the whole
         // document's, and a second stopped send must not open a second
@@ -3702,6 +3713,8 @@ impl KinewrightApp {
         if self.refuse_ja1_manual_edit() {
             return;
         }
+        let session = self.focused();
+        let operations = crate::parent_ui::letting_go(session.view(), session.position, operations);
         let count = operations.len();
         if count == 0 {
             return;
@@ -4136,6 +4149,9 @@ impl KinewrightApp {
                     }
                     self.queue_media_status_checks_for_project(project_index);
                     if project_index == self.focused_project {
+                        let edited = !stepped_out
+                            && (last_op.is_some()
+                                || matches!(journal_command, Some(JournalCommand::DoBatch(_))));
                         if stepped_out {
                             // Said above, and it matters more than the edit.
                         } else if let Some(operation) = last_op {
@@ -4160,6 +4176,11 @@ impl KinewrightApp {
                                 }
                                 _ => {}
                             }
+                        }
+                        if edited
+                            && let Some(notice) = crate::parent_ui::notice(&previous_document, &doc)
+                        {
+                            self.status = notice;
                         }
                     }
                 }
@@ -5482,6 +5503,10 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
         Operation::SetClipTrackMatte { clip, matte } => match matte {
             Some(matte) => format!("Shaped clip {clip} by track {}", matte.track),
             None => format!("Removed the track matte from clip {clip}"),
+        },
+        Operation::SetClipParent { clip, parent, .. } => match parent {
+            Some(parent) => format!("Clip {clip} follows clip {parent}"),
+            None => format!("Clip {clip} follows no other"),
         },
     }
 }
@@ -6913,6 +6938,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             }],
             fps: Rational::new(30, 1).unwrap(),
