@@ -39,7 +39,7 @@ every complete take of every script line. It picks one take per line and passes 
 | Line state | Meaning |
 | --- | --- |
 | `takes_found` | At least one complete take. `more_takes_possible` appears if a recording was not searched. |
-| `number_uncertain` | The words match, but a number in the line or in the recording is not clear, or the take holds only part of a longer number. See [Numbers](#numbers). These are in `uncertain_takes`. |
+| `number_uncertain` | The words match, but a number in the line or in the recording is not clear, or the take holds only part of a longer amount. See [Numbers](#numbers). These are in `uncertain_takes`. |
 | `no_complete_take` | Every recording was searched to the end and no complete take exists. This does not prove that the line was never spoken, because recognition can be wrong. |
 | `search_incomplete` | A limit was reached or a recording has no transcript. The line is not missing. Search fewer `lines`, or transcribe the named asset. |
 | `needs_answer` | The line contains text that may be a cue or speech. |
@@ -74,7 +74,7 @@ the grammar does not know gives `number_uncertain` or no take, and not a clean o
 | Form | Examples |
 | --- | --- |
 | Digits, with groups of three and one decimal point | `104`, `1,012`, `4.5`, `.5` |
-| Spoken cardinal, with "and" only before its last part | "one hundred and four", "twenty-five", "four point five" |
+| Spoken cardinal, with "and" only before its last part | "one hundred and four", "twenty-five hundred", "four point five" |
 | One scale word after digits or a decimal | `1.5 million`, "one point five million" |
 | One sign before a cardinal, "plus" after it, or "about" or "number" before any form | `-5`, "minus five", "negative five", `100+`, "about 70,000", `#1` |
 | One currency sign before, or one unit after | `$5` and "five dollars", `18%` and "eighteen percent" |
@@ -88,11 +88,34 @@ the grammar does not know gives `number_uncertain` or no take, and not a clean o
 | Rough counts | "a couple hundred", "half a dozen", "tens of thousands" |
 | A list of these with commas or "and" | "third and 8", "1, 2, and 3" |
 
-The full grammar is at the top of `crates/kinewright-core/src/script_takes/numbers.rs`. Some results of it:
+The full grammar is at the top of `crates/kinewright-core/src/script_takes/numbers.rs`.
+
+**The edges of a take.** A cut can leave out words that change an amount without being part of its phrase. An amount is a
+number, fraction, scale, unit or measure such as "cups", and "a" counts as one. A take is uncertain when the nearest words
+on both sides of one of its edges, in the same sentence and past hesitations and linking words such as "and", "of" and
+"to", belong to amounts. It is also uncertain when the words left out change what follows them.
+
+| Script line | Sentence in the recording | Why it is uncertain |
+| --- | --- | --- |
+| "$1 million is enough." | "A quarter of a million dollars is enough." | An amount on both sides |
+| "A second later." | "Half a second later." | An amount on both sides |
+| "It took two hours." | "It took two hours and 30 minutes." | An amount on both sides |
+| "50 people came." | "Over 50 people came." | A linking word right before an amount |
+| "The players left." | "Two of the players left." | A share of what follows |
+| "We ate a loaf." | "We ate a loaf and a half." | "And a half" belongs to what stands before it |
+
+Apart from a share and "and a half", a line that starts and ends with ordinary words is not affected by numbers beside it:
+"We won ten and the crowd went wild" gives a clean take of "The crowd went wild." A count of things is not checked either,
+so "Ten players left" gives a clean take of "Players left." The list of measures is in `edges.rs`. A comma between two
+amounts with units, as in "half, a second later", is punctuation and is not compared.
+
+Some results of these rules:
 
 - The same value in digits and in words matches: `104` is "one hundred and four". A year in two parts matches only the same
   words, because "twenty twenty-four" can also be a price or a time. `2.0` and `2` differ.
 - Two numbers that could be one are uncertain: "one twenty", "one thousand, five", "one hundred and two thousand".
+- A comma before a fraction starts a new item, so "2, and 1/2" is not "2 and 1/2". "One million twenty-five hundred" is
+  uncertain too, because a scale is only followed by a number below 1,000.
 - "Twenty first" without a hyphen is uncertain, because it may be 20 first downs. So is "twenty-second", which may be a time,
   and "two hundred-yard games", which may be two games of 100 yards.
 - The text between two words is kept until it is classified. Sentence ends, commas, colons, semicolons, brackets, quotation
@@ -127,19 +150,21 @@ repeats and 50 lines that were never spoken. The search found exactly the 1,324 
 
 | Work | Median | Range |
 | --- | --- | --- |
-| Read the script | 7.0 ms | 6.9 to 7.3 ms |
-| Search every line, 286,360 comparisons | 24.1 ms | 23.2 to 31.0 ms |
-| Explain 16 lines without a take | 134 ms | 133 to 136 ms |
-| Slowest input, stopped by the limit at 67 of 1,000 lines | 1.32 s | 1.32 to 1.36 s |
-| One line of 10,000 "um" against the same, stopped by the limit | 470 ms | 468 to 477 ms |
+| Read the script | 7.0 ms | 7.0 to 7.3 ms |
+| Search every line, 286,360 comparisons | 28.1 ms | 27.6 to 28.6 ms |
+| Explain 16 lines without a take | 151 ms | 151 to 151 ms |
+| Slowest input, stopped by the limit at 67 of 1,000 lines | 1.38 s | 1.37 to 1.39 s |
+| One line of 10,000 "um" against the same, stopped by the limit | 485 ms | 480 to 490 ms |
 
-Peak memory was 11 MiB for the whole process with the realistic input, about 6 MiB above its start, and 19 MiB with the
+Peak memory was 12 MiB for the whole process with the realistic input, about 7 MiB above its start, and 20 MiB with the
 slowest input. The search limit is lower than the 200 million in §12 because every page repeats the search.
 
 Tests cover ten hand-labelled synthetic recordings, 6,000 random cases against a separate brute-force matcher that also
 knows joined words and contractions, and 6,000 random numbers in digits and in words. A generator writes random number
 phrases, each with its value, and compares every line with every recording: 160,000 pairs in the normal suite, and more with
-`KINEWRIGHT_NUMBER_ROUNDS`. No clean take may pair two values or cover part of a phrase. Sixty ordinary sentences with
+`KINEWRIGHT_NUMBER_ROUNDS`. No clean take may pair two values or cover part of a phrase. A second generator cuts lines out
+of longer sentences and knows which words say each amount. It checks that no clean take holds part of an amount, and that
+the clauses without a number stay clean. Sixty ordinary sentences with
 numbers measure the cost of this caution: 59 are clean takes, as before it. The other one, "fifty-fifty" heard as "50-50",
 never matched. Every reported place is also checked to be a real piece of the script.
 `chosen_script_takes_become_a_cut_in_script_order` goes from a script to a committed cut through the real MCP server.

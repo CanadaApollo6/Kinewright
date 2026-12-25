@@ -10,21 +10,21 @@ use super::{
     *,
 };
 
-struct Random(u64);
+pub(super) struct Random(u64);
 
 impl Random {
-    fn below(&mut self, limit: usize) -> usize {
+    pub(super) fn below(&mut self, limit: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         usize::try_from(self.0 % limit as u64).unwrap()
     }
 
-    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+    pub(super) fn pick<T: Copy>(&mut self, items: &[T]) -> T {
         items[self.below(items.len())]
     }
 
-    fn one_in(&mut self, times: usize) -> bool {
+    pub(super) fn one_in(&mut self, times: usize) -> bool {
         self.below(times) == 0
     }
 }
@@ -400,7 +400,9 @@ fn is_one_number(left: &str, right: &str) -> bool {
         && words.all(small)
         && (small(&last) || PARTS.iter().any(|(part, ..)| part.ends_with(&last)))
         || (round && right.contains(" point "))
-        || PARTS.iter().any(|(part, ..)| *part == right)
+        || PARTS
+            .iter()
+            .any(|(part, ..)| *part == right.replace("1 ", "one "))
 }
 
 fn list(random: &mut Random) -> Said {
@@ -468,7 +470,11 @@ fn compare(random: &mut Random, size: usize, counts: &mut Counts) {
             .map(|_| {
                 let Said { value, text } = phrase(random);
                 let length = value.contains(" times ") && value.ends_with('-');
-                let (before, after) = if length { LENGTH } else { random.pick(&FRAMES) };
+                let (before, mut after) = if length { LENGTH } else { random.pick(&FRAMES) };
+                // "Nineteen twenty-yard rows" is never the time 19:20.
+                if value.contains(':') && after == LENGTH.1 {
+                    after = "";
+                }
                 said(
                     format!("{before}{value}").replace("about ", "~"),
                     format!("It was {before}{text}{after}."),
@@ -545,11 +551,18 @@ fn cut(random: &mut Random, counts: &mut Counts) {
 
 /// `KINEWRIGHT_NUMBER_ROUNDS` runs more than the usual round, and
 /// `KINEWRIGHT_NUMBER_SEED` other phrases.
-#[test]
-fn a_clean_take_never_changes_or_cuts_a_number() {
+pub(super) fn settings() -> (u64, Random) {
     let setting = |name: &str| std::env::var(name).ok()?.parse::<u64>().ok();
     let rounds = setting("KINEWRIGHT_NUMBER_ROUNDS").unwrap_or(1);
-    let mut random = Random(setting("KINEWRIGHT_NUMBER_SEED").unwrap_or(0x5eed));
+    (
+        rounds,
+        Random(setting("KINEWRIGHT_NUMBER_SEED").unwrap_or(0x5eed)),
+    )
+}
+
+#[test]
+fn a_clean_take_never_changes_or_cuts_a_number() {
+    let (rounds, mut random) = settings();
     let mut counts = Counts::default();
     for _ in 0..rounds {
         compare(&mut random, 400, &mut counts);

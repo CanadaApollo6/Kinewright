@@ -5,6 +5,16 @@
 //! when all of it fits this grammar. Anything else is unclear, and a take that
 //! touches an unclear phrase, or cuts any phrase, is never a clean one.
 //!
+//! A cut can also leave out words that change an amount without being part of
+//! its phrase. An amount is a number, fraction, scale, unit or measure, and "a"
+//! counts as one. So a take is not clean either when the nearest words on both
+//! sides of one of its edges, past hesitations and linking words such as "and",
+//! "of" and "to", belong to amounts: "half | a second", "a dollar | and 50
+//! cents". The same holds when the words left out change what follows them, as
+//! in "over | 50", "two of | the players", "half | the crowd" and "a loaf | and
+//! a half". `edges` has this rule. Otherwise a take that starts and ends with
+//! ordinary words is not affected by the numbers beside it.
+//!
 //! ```text
 //! phrase   = item { ( "," | "and" | ", and" ) item }
 //! item     = [ about | "number" | "#" | sign ] core [ unit ]
@@ -16,6 +26,7 @@
 //!          | [ "a" ] ( few | couple | several ) [ "of" ] ( scale+ | "dozen" )
 //!          | "a dozen" | "half a" ( scale | "dozen" ) | loose [ "of" loose ]
 //! cardinal = [ currency ] digits [ scale ]            1,012  $1.5 million
+//!          | 11..99 "hundred" [ 1..99 ]                twenty-five hundred
 //!          | words below 1000 with falling scales     one hundred and four
 //!          | words "point" digit words                four point five
 //! ordinal  = 21st | first | twenty-first
@@ -29,7 +40,7 @@
 //! "And" inside a spoken cardinal comes only before its last part below 100,
 //! and no scale follows that part: "one hundred and two thousand" may be two
 //! numbers. For the same reason two items in a list are refused when the
-//! second could continue the first, as in "one thousand, five".
+//! second could continue the first, as in "one thousand, five" and "2, and 1/2".
 
 use std::ops::Range;
 
@@ -415,7 +426,8 @@ fn longest(lexemes: &[Lexeme], at: usize) -> Option<(String, Cardinal, usize)> {
     } else {
         first
     };
-    let Some(scale) = scale_after(lexemes, next - 1).filter(|_| first > 0) else {
+    // "Twenty-five hundred" stands alone: no scale before or after it.
+    let Some(scale) = scale_after(lexemes, next - 1).filter(|_| (1..1_000).contains(&first)) else {
         let (value, after) = spoken_fraction(lexemes, &first.to_string(), next);
         if after > next
             && !and
@@ -450,7 +462,7 @@ fn longest(lexemes: &[Lexeme], at: usize) -> Option<(String, Cardinal, usize)> {
         };
         let zeros = scale_after(lexemes, after - 1).unwrap_or(0);
         let part = value * 10_u64.pow(zeros);
-        if part == 0 || part >= 10_u64.pow(end) || (joined && part >= 100) {
+        if value >= 1_000 || part == 0 || part >= 10_u64.pow(end) || (joined && part >= 100) {
             break;
         }
         let Some(sum) = total.checked_add(part) else {
@@ -602,7 +614,11 @@ fn counts(tokens: &[Token]) -> Vec<bool> {
         let many = matches!(next, Some(Class::Scale | Class::Dozen | Class::Loose));
         counts[at] = match class {
             Class::Word => false,
-            Class::And | Class::Point | Class::About => next.is_some(),
+            Class::And => next.is_some(),
+            // "He turned around and two men waved" is not about two.
+            Class::Point | Class::About => {
+                tokens[at].stop <= Stop::Space && next.is_some_and(|next| *next != Class::And)
+            }
             Class::Oh => next.is_some_and(Class::is_number),
             Class::A => {
                 matches!(next, Some(Class::Scale | Class::Dozen | Class::Quantity))
@@ -705,6 +721,7 @@ fn core(tokens: &[Token], at: usize) -> Option<(Item, usize)> {
     };
     // A count that names no exact number. Nothing may follow it in a list.
     let vague = Item {
+        cardinal: true,
         edges: Edges {
             room: u64::MAX,
             ..Edges::default()
@@ -755,6 +772,7 @@ fn core(tokens: &[Token], at: usize) -> Option<(Item, usize)> {
             (vague, from + scales + dozen)
         }
         (Loose, Some(Of)) if after(2) == Some(&Loose) => (Item::default(), at + 3),
+        (Figure(written), _) if written.contains('/') => (fraction, at + 1),
         (Loose | Figure(_), _) => (Item::default(), at + 1),
         _ => return None,
     })

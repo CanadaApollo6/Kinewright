@@ -9,6 +9,7 @@
 use std::{collections::HashMap, ops::Range};
 
 use super::{
+    edges::OpenEdges,
     numbers::{Phrase, phrases},
     words::{Token, joined},
 };
@@ -41,7 +42,7 @@ pub struct Take {
     /// Indices of the recognized words, without a gap.
     pub words: Range<usize>,
     /// A number in the take is unclear, or the take holds only part of a longer
-    /// one. The words are complete, the value is not certain.
+    /// amount. The words are complete, the value is not certain.
     pub uncertain_number: bool,
 }
 
@@ -61,6 +62,7 @@ pub(super) struct Stream {
     pub(super) pairs: Vec<u32>,
     pub(super) triples: Vec<u32>,
     phrases: Vec<Phrase>,
+    open: OpenEdges,
 }
 
 impl Stream {
@@ -78,6 +80,7 @@ impl Stream {
             .collect();
         Self {
             phrases: phrases(&tokens),
+            open: OpenEdges::new(&tokens),
             tokens,
             ids: numbers,
             pairs: Vec::new(),
@@ -101,8 +104,8 @@ impl Stream {
         (self.pairs, self.triples) = (find(2), find(3));
     }
 
-    /// Whether these heard tokens hold the same whole numbers as this line, and
-    /// every one of them is clear.
+    /// Whether these heard tokens hold the same whole numbers as this line, every
+    /// one of them is clear, and no amount runs on past them.
     fn same_numbers(&self, heard: &Self, tokens: &Range<usize>) -> bool {
         let first = heard
             .phrases
@@ -118,6 +121,8 @@ impl Stream {
                     && spoken.value == written.value
             })
         }) && spoken.next().is_none()
+            && !heard.open.starts[tokens.start]
+            && !heard.open.ends[tokens.end]
     }
 }
 

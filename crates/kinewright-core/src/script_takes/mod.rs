@@ -5,6 +5,7 @@
 //! frames. For a line without a take, [`TakeSearch::near_misses`] explains the
 //! closest attempts. Nothing here reads media, stores a result or picks a take.
 
+mod edges;
 mod nearest;
 mod numbers;
 mod script;
