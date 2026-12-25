@@ -123,6 +123,40 @@ fn shot_track(document: &Document) -> TrackId {
 }
 
 #[test]
+fn a_folded_shot_keeps_its_field_selection_across_a_reset() {
+    use kinewright_core::{TemplateField, TemplateFields};
+
+    let mut story = with_shot();
+    let composite = CompositeId(1);
+    let clip = story.document().composite(composite).unwrap().tracks[0].clips[0].id;
+    let named = TemplateFields::Selected(vec![TemplateField {
+        clip,
+        name: "Accent colour".into(),
+    }]);
+    let mut previous = TemplateFields::All;
+    for fields in [named, TemplateFields::Selected(vec![]), TemplateFields::All] {
+        story.run(Operation::SetTemplateFields {
+            composite,
+            fields: fields.clone(),
+        });
+        let baseline = story.owner.history().baseline();
+        assert_eq!(
+            baseline.composite(composite).unwrap().template_fields,
+            previous
+        );
+        assert_eq!(
+            story
+                .document()
+                .composite(composite)
+                .unwrap()
+                .template_fields,
+            fields
+        );
+        previous = fields;
+    }
+}
+
+#[test]
 fn a_title_only_inside_a_shot_keeps_its_font() {
     let mut story = with_shot();
     let first_track = TrackId(500);

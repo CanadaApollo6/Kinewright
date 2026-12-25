@@ -2732,7 +2732,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
     let operations = kinewright_agent::operation_tools().unwrap();
     assert_eq!(
         registry.len(),
-        170,
+        171,
         "AU1 adds set_track_mix and get_audio_levels; AU2 Part A adds no tool; \
          AU2 Part B adds set_audio_master, set_pan_law and get_audio_spectrum; \
          AU3 Part A adds get_audio_qc; AU3 Part B adds none; \
@@ -2749,11 +2749,11 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
          MO2 Part A generates set_clip_blend_mode, add_adjustment_clip, add_solid_clip and set_solid_color; \
          MO2 Part B adds preview_solo; IX1 adds two inspectors; \
          MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range, track_graphic and motion_track; \
-         MO6 adds set_title_reveal_curve and plan_graphic_copy"
+         MO6 adds set_title_reveal_curve, plan_graphic_copy and set_template_fields"
     );
     assert_eq!(
         operations.len(),
-        72,
+        73,
         "AU2 Part B generates two more mutators; neither part of AU3 generates one; \
          AU4 Part A generates two more; AU4 Part B generates none; \
          AU5 Part A generates none, because it adds no Operation variant; \
@@ -2763,7 +2763,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
          MO1 A4b adds SetEffectEnabled, SetClipEnabled and SetClipEnabledCurve; \
          MO1 A4c adds CopyClipAttributes; \
          MO2 Part A adds SetClipBlendMode, AddAdjustmentClip, AddSolidClip and SetSolidColor; \
-         MO3 adds the seven composite shot operations; MO6 adds SetTitleRevealCurve"
+         MO3 adds the seven composite shot operations; MO6 adds SetTitleRevealCurve and SetTemplateFields"
     );
     for name in [
         "set_track_mix",
@@ -2880,7 +2880,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (170, 496_476, 330_165, 138_431),
+        (171, 500_334, 333_042, 139_234),
         "registry={registry_metrics:?}"
     );
 
@@ -10808,15 +10808,15 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
     let operations = kinewright_agent::operation_tools().unwrap();
     assert_eq!(
         registry.len(),
-        170,
+        171,
         "IN1 adds two capabilities, IN2 Part A adds propose_fix, MO1 A4a/b/c add six mutators, MO1 Part C adds plan_motion, MO2 Part A adds four mutators, MO2 Part B adds preview_solo; IX1 adds two inspectors; \
          MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range, track_graphic and motion_track; \
-         MO6 adds set_title_reveal_curve and plan_graphic_copy"
+         MO6 adds set_title_reveal_curve, plan_graphic_copy and set_template_fields"
     );
     assert_eq!(
         operations.len(),
-        72,
-        "MO2 Part A adds four Operation variants, MO3 seven and MO6 one"
+        73,
+        "MO2 Part A adds four Operation variants, MO3 seven and MO6 two"
     );
     assert_eq!(registry.len() - operations.len(), 98);
     // MO2 R25/R30 (review 1 S1): the registry byte trio beside the counts.
@@ -10828,7 +10828,7 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (170, 496_476, 330_165, 138_431),
+        (171, 500_334, 333_042, 139_234),
         "registry={registry_metrics:?}"
     );
     let state = registry
@@ -12967,6 +12967,146 @@ async fn graphic_copy_prepares_independent_words_and_color_on_the_inspected_revi
     );
     core.request(Command::Undo).unwrap();
     assert_eq!(query_document(&core), original);
+
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
+/// MO6: an agent names the editable layers of a shot, reads them back, and
+/// copies keep them. A layer left out is fixed.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines)]
+async fn template_fields_are_named_inspected_enforced_and_kept_by_copies() {
+    use kinewright_core::{ClipContent, CompositeId, TemplateField, TemplateFields, Title};
+
+    let title = |text: &str| {
+        ClipContent::Title(Title {
+            text: text.into(),
+            ..Title::default()
+        })
+    };
+    let document = mo2_solo_stack(
+        Document {
+            duration: TimeCode(12),
+            ..Document::default()
+        },
+        vec![
+            mo2_solo_solid(1, [200, 20, 20], 12),
+            mo2_solo_clip(2, title("Original name"), 12),
+            mo2_solo_clip(3, title("Studio logo"), 12),
+        ],
+    );
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let core = Core::for_test(document).unwrap();
+    let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+    let fields_of = |id: u64| {
+        query_document(&core)
+            .composite(CompositeId(id))
+            .unwrap()
+            .template_fields
+            .clone()
+    };
+    mo3_commit(
+        &client,
+        0,
+        json!([{"op":"make_composite","composite":1,"name":"Guest","clips":[1,2,3]}]),
+    )
+    .await;
+    let (inside, _) = mo3_open_shot(&client, json!({"composite":1})).await;
+    assert!(inside.contains("template_fields=all"), "{inside}");
+
+    let configure = |fields: serde_json::Value| json!([{"op":"set_template_fields","composite":1,"fields":fields}]);
+    for refused in [
+        json!([{"op":"set_template_fields","composite":1}]),
+        configure(json!({"selected":[{"clip":2,"name":"Speaker"},{"clip":3,"name":"speaker"}]})),
+        configure(json!({"selected":[{"clip":99,"name":"Speaker"}]})),
+    ] {
+        let result = prepare_plan(&client, 1, refused.clone()).await;
+        assert_eq!(result.is_error, Some(true), "{refused}");
+    }
+    let applied = mo3_commit(
+        &client,
+        1,
+        configure(json!({"selected":[
+            {"clip":2,"name":"Speaker"},{"clip":1,"name":"Accent colour"}
+        ]})),
+    )
+    .await;
+    assert!(applied.contains("set_template_fields"), "{applied}");
+    let named = |speaker, accent| {
+        TemplateFields::Selected(
+            [(speaker, "Speaker"), (accent, "Accent colour")]
+                .map(|(clip, name)| TemplateField {
+                    clip,
+                    name: name.into(),
+                })
+                .into(),
+        )
+    };
+    let source = named(ClipId(2), ClipId(1));
+    assert_eq!(fields_of(1), source);
+    let (inside, _) = mo3_open_shot(&client, json!({"composite":1})).await;
+    assert!(
+        inside.contains(
+            "template_fields=2\n  field clip=2 text name=\"Speaker\"\n  field clip=1 color name=\"Accent colour\"\n"
+        ),
+        "{inside}"
+    );
+    assert!(inside.contains("Studio logo"), "{inside}");
+
+    let copy = |fields: serde_json::Value| json!({"expected_revision":2,"composite":1,"name":"Guest two","at":25,"fields":fields});
+    let hidden = copy(json!([{"clip":3,"text":"Other logo"}]));
+    let refused = invoke_capability(&client, "plan_graphic_copy", hidden).await;
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+    let speaker = copy(json!([{"clip":2,"text":"Robin Wu"}]));
+    let prepared = invoke_capability(&client, "plan_graphic_copy", speaker).await;
+    assert_eq!(prepared.is_error, Some(false), "{prepared:?}");
+    let body = prepared.structured_content.unwrap();
+    au5_commit_prepared(&client, &body).await;
+    let copied = body["placement"]["composite"].as_u64().unwrap();
+    let after = query_document(&core);
+    let layer = |wanted: &dyn Fn(&ClipContent) -> bool| {
+        after
+            .composite(CompositeId(copied))
+            .unwrap()
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .find(|clip| wanted(&clip.content))
+            .unwrap()
+            .id
+    };
+    let copied_speaker =
+        layer(&|content| matches!(content, ClipContent::Title(title) if title.text == "Robin Wu"));
+    let copied_accent = layer(&|content| matches!(content, ClipContent::Solid(_)));
+    layer(&|content| matches!(content, ClipContent::Title(title) if title.text == "Studio logo"));
+    assert_ne!(copied_speaker, ClipId(2));
+    assert_eq!(fields_of(copied), named(copied_speaker, copied_accent));
+    assert_eq!(fields_of(1), source);
+
+    // An edit made after the plan was prepared leaves the fields alone.
+    let stale = prepare_plan(&client, 3, configure(json!("all"))).await;
+    assert_eq!(stale.is_error, Some(false), "{stale:?}");
+    mo3_commit(
+        &client,
+        3,
+        json!([{"op":"rename_composite","composite":1,"name":"Host"}]),
+    )
+    .await;
+    let committed = client.call_tool(commit_request(3, &stale)).await.unwrap();
+    assert_eq!(committed.is_error, Some(true), "{committed:?}");
+    let late = prepare_plan(&client, 3, configure(json!("all"))).await;
+    assert_eq!(late.is_error, Some(true), "{late:?}");
+    assert_eq!(fields_of(1), source);
+
+    mo3_commit(&client, 4, configure(json!("all"))).await;
+    assert_eq!(fields_of(1), TemplateFields::All);
+    core.request(Command::Undo).unwrap();
+    assert_eq!(fields_of(1), source);
 
     client.cancel().await.unwrap();
     server.shutdown();

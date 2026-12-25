@@ -2085,13 +2085,13 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "get_composite_shot",
-            "Open one composite shot (a nested timeline that clips can show) and return what is inside it, exactly as get_timeline_state reports the main timeline, with its timeline_revision, plus a PNG of the shot on its own when timecode is given. Every frame, track id and clip id is the shot's own. get_timeline_state lists the shots. Edit inside one with an in_composite operation in prepare_edit_plan; create, place and unpack shots with make_composite, add_composite, add_composite_clip and break_composite. Read-only.",
+            "Open one composite shot (a nested timeline that clips can show) and return what is inside it, exactly as get_timeline_state reports the main timeline, with its timeline_revision, plus a PNG of the shot on its own when timecode is given. Every frame, track id and clip id is the shot's own. template_fields is all, or the named title texts and solid colors plan_graphic_copy can change; set it with set_template_fields. get_timeline_state lists the shots. Edit inside one with an in_composite operation in prepare_edit_plan; create, place and unpack shots with make_composite, add_composite, add_composite_clip and break_composite. Read-only.",
             schema_object::<CompositeShotArgs>(),
         )
         .with_annotations(read_only()),
         Tool::new(
             "plan_graphic_copy",
-            "Use a title shot as a template for an independent lower third or graphic. Use get_composite_shot to find the original clip ids. Include only the text and solid colors to change. The shot may contain titles, solids and adjustment layers. Places a full-length copy at a main timeline frame, using the top video track if free or adding one. Review the prepared_edit_plan before commit_edit_plan. The original and other copies stay unchanged.",
+            "Use a title shot as a template for an independent lower third or graphic. Use get_composite_shot to find the original clip ids. Include only the text and solid colors to change, from its template_fields. The shot may contain titles, solids and adjustment layers. Places a full-length copy at a main timeline frame, using the top video track if free or adding one. Review the prepared_edit_plan before commit_edit_plan. The original and other copies stay unchanged.",
             schema_object::<super::graphic_copies::Request>(),
         )
         .with_annotations(read_only()),

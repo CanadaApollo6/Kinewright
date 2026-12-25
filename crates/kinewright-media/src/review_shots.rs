@@ -180,6 +180,7 @@ mod tests {
             composites: vec![CompositeShot {
                 id: CompositeId(1),
                 name: "Slow".into(),
+                template_fields: kinewright_core::TemplateFields::All,
                 tracks: vec![on_track(2, placed(2, ClipContent::Media, 0..20, 2))],
                 markers: Vec::new(),
                 audio_mix: kinewright_core::AudioMix::default(),

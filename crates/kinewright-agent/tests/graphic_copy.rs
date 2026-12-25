@@ -8,8 +8,8 @@ use std::sync::Arc;
 use kinewright_agent::graphic_copy::{Field, Plan, fields, plan};
 use kinewright_core::{
     Analysis, ClipId, Command, CompositeId, Document, Event, Export, ExportCancellation,
-    ExportSettings, Operation, ParamValue, SolidColor, TimeCode, Title, TitlePosition, Track,
-    TrackId, TrackKind, apply_batch,
+    ExportSettings, Operation, ParamValue, SolidColor, TemplateField, TemplateFields, TimeCode,
+    Title, TitlePosition, Track, TrackId, TrackKind, apply_batch,
 };
 use kinewright_media::{
     FfmpegMediaEngine,
@@ -21,6 +21,8 @@ use serde_json::json;
 const SHOT: CompositeId = CompositeId(1);
 const BAR: ClipId = ClipId(2);
 const NAME: ClipId = ClipId(3);
+/// A grey strip along the top that the author keeps fixed.
+const STRIP: ClipId = ClipId(4);
 const LENGTH: i64 = 16;
 /// Where the source shot, the first copy and the second copy start.
 const STARTS: [i64; 3] = [0, 20, 40];
@@ -41,8 +43,20 @@ fn video_track(id: u64) -> Operation {
     }
 }
 
+fn choose_fields() -> Operation {
+    let fields = [(NAME, "Speaker"), (BAR, "Accent")].map(|(clip, name)| TemplateField {
+        clip,
+        name: name.into(),
+    });
+    Operation::SetTemplateFields {
+        composite: SHOT,
+        fields: TemplateFields::Selected(fields.into()),
+    }
+}
+
 /// A dark plate with the source shot over its first frames. In the shot a bar
-/// slides in from the left while the name appears word by word.
+/// slides in from the left while the name appears word by word. Only the name
+/// and the bar are template fields.
 fn project() -> Document {
     let mut document = Document {
         resolution: (320, 180),
@@ -55,6 +69,10 @@ fn project() -> Document {
             {"at": 0, "value": -8000, "interpolation": "linear"},
             {"at": 8, "value": 0, "interpolation": "linear"}
         ]}}
+    });
+    let along_the_top = json!({
+        "id": 2, "name": "transform",
+        "parameters": {"scale_y_percent": 10, "y_percent": -40}
     });
     let reveal = json!({"keyframes": [
         {"at": 0, "value": 1, "interpolation": "linear"},
@@ -98,6 +116,23 @@ fn project() -> Document {
             },
         }
         .inside(SHOT),
+        video_track(5).inside(SHOT),
+        Operation::AddSolidClip {
+            track: TrackId(5),
+            timeline_start: TimeCode::ZERO,
+            duration: TimeCode(LENGTH),
+            color: SolidColor {
+                r: 120,
+                g: 120,
+                b: 120,
+            },
+        }
+        .inside(SHOT),
+        Operation::AddEffect {
+            clip: STRIP,
+            effect: serde_json::from_value(along_the_top).unwrap(),
+        }
+        .inside(SHOT),
         Operation::AddEffect {
             clip: BAR,
             effect: serde_json::from_value(slide).unwrap(),
@@ -108,6 +143,7 @@ fn project() -> Document {
             curve: Some(serde_json::from_value(reveal).unwrap()),
         }
         .inside(SHOT),
+        choose_fields(),
         Operation::AddCompositeClip {
             track: TrackId(2),
             composite: SHOT,
@@ -251,9 +287,13 @@ fn copies_of_a_lower_third_play_their_own_words_colour_and_animation() {
     for start in STARTS {
         assert!(frame(&media, &two, start + LENGTH) == empty, "{start} ends");
         assert!(start == 0 || frame(&media, &two, start - 1) == empty);
+        let middle = (18 * 320 + 160) * 4;
+        let shown = frame(&media, &two, start);
+        assert!(shown[middle] > empty[middle] + 40, "the strip is missing");
     }
 
-    // Opening one use and editing it leaves the others as they were.
+    // Opening one use and editing it leaves the others as they were. The copy
+    // offers only the author's fields, so its strip stays grey.
     let steady = STARTS.map(|start| frame(&media, &two, start + 12));
     let restyled = fields(&two, first.composite)
         .unwrap()

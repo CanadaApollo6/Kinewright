@@ -8,7 +8,7 @@ use thiserror::Error;
 
 use crate::composite::{
     Timeline, add_composite, add_composite_clip, break_composite, make_composite, remove_composite,
-    rename_composite, validate_composites,
+    rename_composite, set_template_fields, validate_composites,
 };
 use crate::{
     AUDIO_BUS_GAIN_MAX, AUDIO_BUS_GAIN_MIN, AUDIO_MASTER_GAIN_MAX, AUDIO_MASTER_GAIN_MIN, AssetId,
@@ -513,6 +513,14 @@ pub enum Operation {
     RenameComposite {
         composite: CompositeId,
         name: String,
+    },
+    /// Choose and name the title texts and solid colours that can be changed
+    /// when a composite shot is copied as a template. This replaces the whole
+    /// choice, in the order given, and changes no layer.
+    SetTemplateFields {
+        composite: CompositeId,
+        /// `"all"` offers every title and solid. `{"selected": []}` offers none.
+        fields: crate::TemplateFields,
     },
     /// Remove a composite shot. Refused while any clip shows it.
     RemoveComposite {
@@ -1156,6 +1164,11 @@ pub enum OpError {
     CompositeContainsItself(CompositeId),
     #[error("composite shots can be nested at most {limit} deep")]
     CompositeTooDeep { limit: usize },
+    #[error("composite shot {composite} cannot use these template fields: {reason}")]
+    InvalidTemplateFields {
+        composite: CompositeId,
+        reason: String,
+    },
     #[error("composite shot {0} is still used; delete the clips that show it first")]
     CompositeInUse(CompositeId),
     #[error("clip {0} does not show a composite shot")]
@@ -1515,6 +1528,7 @@ pub enum BatchError {
 fn apply_unchecked(operation: &Operation, doc: &mut Document) -> Result<(), OpError> {
     apply_edit(operation, doc)?;
     crate::motion_track::drop_dangling_links(doc);
+    crate::composite::drop_missing_template_fields(doc);
     Ok(())
 }
 
@@ -1808,6 +1822,9 @@ fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<(), OpError> 
         }
         Operation::AddComposite { composite, name } => add_composite(doc, *composite, name),
         Operation::RenameComposite { composite, name } => rename_composite(doc, *composite, name),
+        Operation::SetTemplateFields { composite, fields } => {
+            set_template_fields(doc, *composite, fields)
+        }
         Operation::RemoveComposite { composite } => remove_composite(doc, *composite),
         Operation::AddCompositeClip {
             track,
@@ -3222,6 +3239,7 @@ pub(crate) fn clear_track_range(
         delete_clip(doc, clip)?;
     }
     crate::motion_track::drop_dangling_links(doc);
+    crate::composite::drop_missing_template_fields(doc);
     Ok(())
 }
 
@@ -6504,6 +6522,7 @@ impl OpError {
             | Self::EffectUnsupportedOnAdjustment { .. }
             | Self::TransitionUnsupportedOnAdjustment { .. }
             | Self::InvalidCompositeName { .. }
+            | Self::InvalidTemplateFields { .. }
             | Self::NestedInComposite { .. } => IncidentFamily::Malformed,
             Self::DuplicateAsset { .. }
             | Self::DuplicateBin { .. }
@@ -6756,6 +6775,7 @@ impl Operation {
             | Self::SetMarkerParam { .. }
             | Self::AddComposite { .. }
             | Self::RenameComposite { .. }
+            | Self::SetTemplateFields { .. }
             | Self::RemoveComposite { .. }
             | Self::MakeComposite { .. }
             | Self::BreakComposite { .. } => IncidentSubject::Project,
@@ -6889,7 +6909,7 @@ mod tests {
     /// another fails here instead of cancelling out against another move
     /// (review-2 S4, review-1 N2). It is transcribed from
     /// `docs/IN1B-ERROR-MIGRATION.md`'s Appendix A, not from the accessor.
-    const APPENDIX_A: [(&str, &str); 185] = [
+    const APPENDIX_A: [(&str, &str); 186] = [
         ("InvalidMotionTrack", "Malformed"),
         ("MissingMotionTrack", "Missing"),
         ("MotionTrackInUse", "Structure"),
@@ -7065,6 +7085,7 @@ mod tests {
         ("CompositeTooManyLayers", "Bounds"),
         ("CompositeTooManyClips", "Bounds"),
         ("InvalidCompositeName", "Malformed"),
+        ("InvalidTemplateFields", "Malformed"),
         ("NestedInComposite", "Malformed"),
         ("DuplicateComposite", "Duplicate"),
         ("NotACompositeClip", "Placement"),
@@ -7084,7 +7105,7 @@ mod tests {
     /// Read off `Operation`'s own declaration — which id fields the variant
     /// carries — rather than off the accessor, so a variant that answers with
     /// the wrong kind fails here (review-2 S4).
-    const OPERATION_SUBJECTS: [(&str, &str); 77] = [
+    const OPERATION_SUBJECTS: [(&str, &str); 78] = [
         ("SetMotionTrack", "Project"),
         ("AddAsset", "Asset"),
         ("RelinkAsset", "Asset"),
@@ -7157,6 +7178,7 @@ mod tests {
         ("SetSolidColor", "Clip"),
         ("AddComposite", "Project"),
         ("RenameComposite", "Project"),
+        ("SetTemplateFields", "Project"),
         ("RemoveComposite", "Project"),
         ("AddCompositeClip", "Track"),
         ("MakeComposite", "Project"),
@@ -7190,10 +7212,10 @@ mod tests {
             .collect();
         assert_eq!(
             declared.len(),
-            185,
-            "Appendix A names 185 distinct variants"
+            186,
+            "Appendix A names 186 distinct variants"
         );
-        assert_eq!(implemented.len(), 185, "the accessor names 185 variants");
+        assert_eq!(implemented.len(), 186, "the accessor names 186 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),
@@ -7421,8 +7443,8 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 77, "`Operation` has 77 distinct variants");
-        assert_eq!(implemented.len(), 77, "the accessor covers every variant");
+        assert_eq!(declared.len(), 78, "`Operation` has 78 distinct variants");
+        assert_eq!(implemented.len(), 78, "the accessor covers every variant");
         for (variant, kind) in &declared {
             assert_eq!(
                 implemented.get(variant),

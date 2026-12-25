@@ -55,6 +55,7 @@ mod studio_feedback;
 mod studio_review;
 mod studio_run_view;
 mod studio_voice;
+mod template_fields_ui;
 mod theme;
 mod timeline_ui;
 mod transcript_edit;

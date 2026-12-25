@@ -4,7 +4,7 @@ use eframe::egui;
 use kinewright_agent::graphic_copy::{self, Field, Plan};
 use kinewright_core::{
     COMPOSITE_NAME_MAX_BYTES, ClipContent, ClipId, Command, CompositeId, CompositeShot, Document,
-    Event, IncidentSubject, MAIN_TIMELINE, TimeCode, TimelineRevision,
+    Event, IncidentSubject, MAIN_TIMELINE, Operation, TemplateFields, TimeCode, TimelineRevision,
 };
 
 use kinewright_project::operation_actor::Notification;
@@ -12,6 +12,7 @@ use kinewright_project::operation_actor::Notification;
 use crate::{
     app::KinewrightApp,
     mixer_ui::{record_keyed_rect, record_strip_rect},
+    project::ProjectSession,
     sound_cue_ui::moment,
     studio::Mode,
     theme::{self, color, space},
@@ -49,10 +50,21 @@ enum Action {
 }
 
 impl KinewrightApp {
-    pub(crate) fn graphic_copy_button(&mut self, ui: &mut egui::Ui, shot: &CompositeShot) {
+    pub(crate) fn template_buttons(&mut self, ui: &mut egui::Ui, shot: &CompositeShot) {
         if !has_title(shot) {
+            if shot.template_fields != TemplateFields::All {
+                self.template_fields_button(ui, shot);
+            }
             return;
         }
+        ui.horizontal_wrapped(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            self.graphic_copy_button(ui, shot);
+            self.template_fields_button(ui, shot);
+        });
+    }
+
+    fn graphic_copy_button(&mut self, ui: &mut egui::Ui, shot: &CompositeShot) {
         let blocked = self.graphic_copy_block();
         let mut button = ui
             .add_enabled(
@@ -101,6 +113,8 @@ impl KinewrightApp {
     fn graphic_copy_block(&self) -> Option<String> {
         if let Some(reason) = self.manual_edit_refusal() {
             Some(reason)
+        } else if self.template_fields_dialog.is_some() {
+            Some("Save or cancel the template fields first.".to_owned())
         } else if self.focused().open_timeline() != MAIN_TIMELINE {
             Some("Step out to the main timeline to place a copy there.".to_owned())
         } else if self.edit_loop.is_some() {
@@ -139,13 +153,12 @@ impl KinewrightApp {
             }
             "Another edit came first, so the copy was not placed. Check it and place it again."
                 .clone_into(&mut self.status);
-        } else if session
-            .ja1
-            .as_ref()
-            .is_some_and(|attachment| attachment.read_only() && !attachment.manual_edits_pending())
-        {
-            // Host recovery can drop an unaccepted edit without a final reply.
+        } else if reply_lost(session) {
             dialog.sent = None;
+        }
+        if self.template_fields_dialog.is_some() {
+            self.graphic_copy_dialog = Some(dialog);
+            return;
         }
         let blocked = self.graphic_copy_block();
         let mut action = Action::Stay;
@@ -193,19 +206,37 @@ impl KinewrightApp {
 }
 
 impl GraphicCopyDialog {
+    /// A fixed copy has only a name to keep when the author opens up fields.
+    pub(crate) fn refresh_fixed_copy(
+        &mut self,
+        session: u64,
+        original: &CompositeShot,
+        fields: TemplateFields,
+        document: &Document,
+    ) {
+        if self.session == session
+            && self.sent.is_none()
+            && self.fields.as_ref().is_ok_and(Vec::is_empty)
+            && self.template == *original
+        {
+            self.template.template_fields = fields;
+            self.fields = graphic_copy::fields(document, original.id);
+            self.planned = None;
+        }
+    }
+
     pub(crate) fn observe_reply(&mut self, session: u64, reply: &Notification) {
-        if self.session != session || crate::manual_edits::is_backpressure(reply) {
+        if self.session != session {
             return;
         }
-        self.sent.take_if(|sent| match reply {
-            Ok(Event::BatchRejected { operations, .. }) => matches!(
-                operations.first(),
-                Some(kinewright_core::Operation::AddComposite { composite, name })
-                    if sent.composite == *composite && sent.name == *name
-            ),
-            Ok(Event::MutationRefused { token, .. }) => token.is_none(),
-            Err(refusal) => refusal.token.is_none(),
-            _ => false,
+        self.sent.take_if(|sent| {
+            refuses(reply, |operation| {
+                matches!(
+                    operation,
+                    Operation::AddComposite { composite, name }
+                        if sent.composite == *composite && sent.name == *name
+                )
+            })
         });
     }
 
@@ -310,42 +341,61 @@ impl GraphicCopyDialog {
         ));
         ui.add_space(space::TWO);
         theme::apply_input_visuals(ui);
-        ui.label("Name of the copy");
-        let name = ui.add(
-            egui::TextEdit::singleline(&mut self.name)
-                .id_salt("graphic-copy-name")
-                .desired_width(f32::INFINITY),
-        );
+        let name_label = ui.label("Name of the copy");
+        let name = ui
+            .add(
+                egui::TextEdit::singleline(&mut self.name)
+                    .id_salt("graphic-copy-name")
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(name_label.id);
         record_strip_rect("graphic_copy_name", name.rect);
         let mut changed = name.changed();
+        if fields.is_empty() {
+            ui.add_space(space::TWO);
+            ui.label(
+                "Every layer in this shot is fixed, so the copy will look the same. To let words \
+                 or colours change, choose Template fields… on the shot.",
+            );
+        }
         for field in fields {
             ui.add_space(space::TWO);
             let (Field::Text { clip, .. } | Field::Color { clip, .. }) = field;
-            let label = layer_label(&self.template, *clip);
-            ui.add(egui::Label::new(label).truncate());
+            let label = field_label(&self.template, *clip);
+            let label = ui.add(egui::Label::new(label).truncate());
             changed |= match field {
                 Field::Text { clip, value } => {
-                    let text = ui.add(
-                        egui::TextEdit::multiline(value)
-                            .id_salt(("graphic-copy-text", clip.0))
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("Title text"),
-                    );
+                    let text = ui
+                        .add(
+                            egui::TextEdit::multiline(value)
+                                .id_salt(("graphic-copy-text", clip.0))
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Title text"),
+                        )
+                        .labelled_by(label.id);
                     record_keyed_rect("graphic_copy_text", clip.0, text.rect);
                     text.changed()
                 }
-                Field::Color { clip, value } => color_field(ui, *clip, value),
+                Field::Color { clip, value } => color_field(ui, *clip, value, label.id),
             };
         }
         changed
     }
 }
 
-fn color_field(ui: &mut egui::Ui, clip: ClipId, value: &mut kinewright_core::SolidColor) -> bool {
+fn color_field(
+    ui: &mut egui::Ui,
+    clip: ClipId,
+    value: &mut kinewright_core::SolidColor,
+    label: egui::Id,
+) -> bool {
     ui.horizontal(|ui| {
         let mut rgb = [value.r, value.g, value.b];
-        let mut changed = ui.color_edit_button_srgb(&mut rgb).changed();
+        let mut changed = ui
+            .color_edit_button_srgb(&mut rgb)
+            .labelled_by(label)
+            .changed();
         for (channel, (kind, prefix, name)) in rgb.iter_mut().zip([
             ("graphic_copy_red", "R ", "Red"),
             ("graphic_copy_green", "G ", "Green"),
@@ -353,6 +403,7 @@ fn color_field(ui: &mut egui::Ui, clip: ClipId, value: &mut kinewright_core::Sol
         ]) {
             let field = ui
                 .add(egui::DragValue::new(channel).range(0..=255).prefix(prefix))
+                .labelled_by(label)
                 .on_hover_text(format!("{name}, 0–255"));
             record_keyed_rect(kind, clip.0, field.rect);
             changed |= field.changed();
@@ -370,7 +421,39 @@ fn has_title(shot: &CompositeShot) -> bool {
         .any(|clip| matches!(clip.content, ClipContent::Title(_)))
 }
 
-fn layer_label(template: &CompositeShot, clip: ClipId) -> String {
+/// Whether `reply` turns down a batch this window sent, and no later reply will
+/// accept it. `ours` recognises the first edit of that batch.
+pub(crate) fn refuses(reply: &Notification, ours: impl Fn(&Operation) -> bool) -> bool {
+    if crate::manual_edits::is_backpressure(reply) {
+        return false;
+    }
+    match reply {
+        Ok(Event::BatchRejected { operations, .. }) => operations.first().is_some_and(ours),
+        Ok(Event::MutationRefused { token, .. }) => token.is_none(),
+        Err(refusal) => refusal.token.is_none(),
+        _ => false,
+    }
+}
+
+/// Host recovery can drop an unaccepted edit without a final reply.
+pub(crate) fn reply_lost(session: &ProjectSession) -> bool {
+    session
+        .ja1
+        .as_ref()
+        .is_some_and(|attachment| attachment.read_only() && !attachment.manual_edits_pending())
+}
+
+/// The name the shot's author gave a layer, or a description of the layer.
+fn field_label(template: &CompositeShot, clip: ClipId) -> String {
+    if let TemplateFields::Selected(selected) = &template.template_fields
+        && let Some(field) = selected.iter().find(|field| field.clip == clip)
+    {
+        return field.name.clone();
+    }
+    layer_label(template, clip)
+}
+
+pub(crate) fn layer_label(template: &CompositeShot, clip: ClipId) -> String {
     template
         .tracks
         .iter()
@@ -431,4 +514,4 @@ fn copy_name(document: &Document, template: &str) -> String {
 
 #[cfg(test)]
 #[path = "graphic_copy_ui_tests.rs"]
-mod tests;
+pub(crate) mod tests;

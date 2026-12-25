@@ -196,13 +196,42 @@ fn copy(document: &Document, name: &str, changes: &[Field]) -> Result<Plan, Stri
     plan(document, CARD, name, TimeCode(100), None, changes)
 }
 
-/// Edit the stored template and check that both entry points refuse it.
+/// Edit the stored template and check that every entry point refuses it.
 fn refusal(edit: impl FnOnce(&mut Document)) -> String {
     let mut document = project();
     edit(&mut document);
     let refused = copy(&document, "Copy", &[]).unwrap_err();
     assert_eq!(fields(&document, CARD).unwrap_err(), refused);
+    assert_eq!(all_fields(&document, CARD).unwrap_err(), refused);
     refused
+}
+
+fn choose(document: &mut Document, chosen: &[(ClipId, &str)]) {
+    Operation::SetTemplateFields {
+        composite: CARD,
+        fields: selected(chosen),
+    }
+    .apply(document)
+    .unwrap();
+}
+
+fn selected(chosen: &[(ClipId, &str)]) -> TemplateFields {
+    TemplateFields::Selected(
+        chosen
+            .iter()
+            .map(|(clip, name)| TemplateField {
+                clip: *clip,
+                name: (*name).to_owned(),
+            })
+            .collect(),
+    )
+}
+
+fn field_edits(plan: &Plan) -> usize {
+    plan.operations
+        .iter()
+        .filter(|step| matches!(step.edit(), Operation::SetTemplateFields { .. }))
+        .count()
 }
 
 fn layer(document: &mut Document, id: ClipId) -> &mut Clip {
@@ -250,6 +279,8 @@ fn an_unchanged_copy_looks_exactly_like_the_original() {
         let made = after.composite(plan.composite).unwrap();
         let original = document.composite(CARD).unwrap();
         assert_eq!(made.name, "Copy");
+        assert_eq!(field_edits(&plan), 0);
+        assert_eq!(made.template_fields, TemplateFields::All);
         assert_eq!(made.markers, original.markers);
         assert_eq!(
             (made.fps, made.resolution, made.duration),
@@ -297,6 +328,95 @@ fn new_words_and_colours_change_only_the_copy() {
     title.text = "Rear Admiral Grace Hopper".to_owned();
     title.words_revealed_curve = Some(Box::new(curve(&[(0, 0), (10, 4)])));
     assert_eq!(look(&after, plan.composite), expected);
+}
+
+#[test]
+fn the_author_chooses_which_fields_a_copy_offers() {
+    let mut document = project();
+    let every = fields(&document, CARD).unwrap();
+    choose(&mut document, &[(ROLE, "Job"), (BAR, "Accent")]);
+    let offered = [
+        title_text(ROLE, "Analyst"),
+        Field::Color {
+            clip: BAR,
+            value: TEAL,
+        },
+    ];
+    assert_eq!(fields(&document, CARD).unwrap(), offered);
+    assert_eq!(all_fields(&document, CARD).unwrap(), every);
+
+    copy(&document, "Copy", &offered).unwrap();
+    // Even the value it already has is refused for a fixed layer.
+    let fixed = title_text(PERSON, "Ada Lovelace");
+    let refused = copy(&document, "Copy", &[fixed]).unwrap_err();
+    assert!(refused.contains("Layer 2 is fixed"), "{refused}");
+
+    Operation::SetTemplateFields {
+        composite: CARD,
+        fields: TemplateFields::All,
+    }
+    .apply(&mut document)
+    .unwrap();
+    assert_eq!(fields(&document, CARD).unwrap(), every);
+}
+
+#[test]
+fn copies_and_their_copies_keep_the_chosen_fields() {
+    let mut document = project();
+    choose(&mut document, &[(ROLE, "Job"), (BAR, "Accent")]);
+    let mut source = CARD;
+    for (name, job, at) in [("First", "One", 100), ("Second", "Two", 200)] {
+        let Field::Text { clip: role, .. } = fields(&document, source).unwrap()[0] else {
+            panic!("the job is a title");
+        };
+        let change = title_text(role, job);
+        let plan = plan(&document, source, name, TimeCode(at), None, &[change]).unwrap();
+        assert_eq!(field_edits(&plan), 1);
+        let after = applied(&document, &plan);
+        after.validate().unwrap();
+        assert_eq!(after.composite(source), document.composite(source));
+
+        let made = after.composite(plan.composite).unwrap();
+        let (bar, role) = (made.tracks[0].clips[0].id, made.tracks[1].clips[1].id);
+        assert_eq!(
+            made.template_fields,
+            selected(&[(role, "Job"), (bar, "Accent")])
+        );
+        assert_eq!(
+            fields(&after, plan.composite).unwrap(),
+            [
+                title_text(role, job),
+                Field::Color {
+                    clip: bar,
+                    value: TEAL
+                },
+            ]
+        );
+        document = after;
+        source = plan.composite;
+    }
+}
+
+#[test]
+fn a_template_with_no_fields_allows_only_identical_copies() {
+    let mut document = project();
+    choose(&mut document, &[]);
+    let mut source = CARD;
+    for (name, at) in [("First", 100), ("Second", 200)] {
+        assert!(fields(&document, source).unwrap().is_empty());
+        for change in all_fields(&document, source).unwrap() {
+            let refused = plan(&document, source, name, TimeCode(at), None, &[change]).unwrap_err();
+            assert!(refused.contains("is fixed"), "{refused}");
+        }
+        let plan = plan(&document, source, name, TimeCode(at), None, &[]).unwrap();
+        document = applied(&document, &plan);
+        assert_eq!(look(&document, plan.composite), look(&document, CARD));
+        source = plan.composite;
+        assert_eq!(
+            document.composite(source).unwrap().template_fields,
+            selected(&[])
+        );
+    }
 }
 
 #[test]

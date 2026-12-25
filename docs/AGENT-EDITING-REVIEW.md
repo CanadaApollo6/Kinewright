@@ -348,8 +348,8 @@ renumbers the windows that follow it.
 Moving, trimming or removing the source stops reuse, even if the trim falls
 outside the tracked range. Changing the source's speed, framing, enabled
 state or incoming transition also stops reuse. For a nested source shot,
-even renaming the shot, adding a marker or changing its audio mix counts
-as an edit. Undo the change or track the subject again. You can relink
+changing its template fields, name, markers or audio mix also counts as
+an edit. Undo the change or track the subject again. You can relink
 verified media to the same file contents at a different path.
 
 To delete a track, detach all its targets first.
@@ -415,6 +415,24 @@ tracks, layers, effects and markers combined. Copies keep the visible
 length of each trimmed layer and start its source range at zero. Empty
 audio tracks, mix settings and unused motion paths stay with the original.
 
+#### Choose what changes for each guest
+
+On the shot's card, choose **Template fields…**. Check the name and role
+titles, label them **Speaker** and **Role**, and uncheck the colour bar
+to keep the same colour for each guest. Choose **Save**. The next time
+you choose **Use as template…**, only those two text boxes appear.
+Each new shot gets its own copy of the field list.
+
+You can still edit any layer by opening the shot. Deleting a layer removes
+its field. Splitting one leaves the field on the first piece. If you
+overwrite the start of a layer, the remaining piece loses its field.
+
+Clear all the checkboxes to offer an unchanged copy. To offer every title
+and solid again, choose **Reset** and then **Save**.
+
+Older versions of Kinewright cannot open projects with custom field lists.
+Keep an earlier copy if someone on the team uses an older build.
+
 #### Make a copy as an agent
 
 Find the shot in `get_timeline_state`, then read its layer IDs with
@@ -441,6 +459,25 @@ to require a particular free video track. Review the returned placement
 and `prepared_edit_plan`, then pass its `plan_id` and `expected_revision`
 to `commit_edit_plan`. After committing, use the new shot ID in
 `placement.composite` to inspect the copy.
+
+`get_composite_shot` reports `template_fields=all` or the number of
+editable fields followed by their layer IDs, kinds and names. For a
+configured shot, pass only listed IDs to `plan_graphic_copy`.
+
+To let editors change just the guest's name, include this operation in
+`prepare_edit_plan` and commit it before preparing the copy.
+
+```json
+{
+  "op": "set_template_fields",
+  "composite": 1,
+  "fields": {"selected": [{"clip": 2, "name": "Speaker"}]}
+}
+```
+
+The list replaces the previous one in display order. Use
+`{"selected": []}` to keep every layer fixed or `"all"` to reset.
+Each name must be unique in the shot, with at most 128 UTF-8 bytes.
 
 ### Reuse animation
 

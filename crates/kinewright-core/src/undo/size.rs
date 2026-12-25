@@ -180,6 +180,7 @@ pub(super) fn reservation(
         | O::SetTitleParam { .. }
         | O::SetTitleRevealCurve { .. }
         | O::SetMarkerParam { .. }
+        | O::SetTemplateFields { .. }
         | O::SetAudioMaster { .. } => DocumentBound {
             encoded: encoded.saturating_mul(4).saturating_add(256),
             // Replacements own their complete new payload. BTreeMap insertion

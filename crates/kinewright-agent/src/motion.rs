@@ -1838,6 +1838,7 @@ mod tests {
                 document.composites.push(CompositeShot {
                     id: CompositeId(1),
                     name: "Shot".to_owned(),
+                    template_fields: kinewright_core::TemplateFields::All,
                     tracks: Vec::new(),
                     markers: Vec::new(),
                     audio_mix: AudioMix::default(),

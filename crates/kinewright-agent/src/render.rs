@@ -10,9 +10,9 @@ use kinewright_core::{
     AssetId, AssetTranscript, AutomationCurve, ClipContent, ClipId, Document, Effect,
     FrameRounding, LinkId, MAIN_TIMELINE, NOISE_PROFILE_BAND_COUNT, NOISE_PROFILE_PARAMETER_NAMES,
     PROFILE_BAND_NEUTRAL_TENTH_DB, PanLaw, ParamValue, Rational, SceneStatus, SilenceSpan,
-    SilenceStatus, TRACK_AUTOMATION_PARAMETERS, TimeCode, TimelineSceneChange, TimelineSilenceSpan,
-    Title, TrackKind, TranscriptStatus, is_noise_profile_parameter, map_frames_with_rounding,
-    map_source_range_to_project,
+    SilenceStatus, TRACK_AUTOMATION_PARAMETERS, TemplateFields, TimeCode, TimelineSceneChange,
+    TimelineSilenceSpan, Title, TrackKind, TranscriptStatus, is_noise_profile_parameter,
+    map_frames_with_rounding, map_source_range_to_project,
 };
 
 use crate::shrink_silence_span_for_cutting_with_transcript;
@@ -38,6 +38,7 @@ pub fn render_timeline_state(document: &Document) -> String {
     );
     if let Some(open) = &document.opened {
         let _ = writeln!(output, "inside composite {} {:?}", open.id, open.name);
+        render_template_fields(&mut output, document, &open.template_fields);
     }
     let clip_count = document
         .tracks
@@ -315,6 +316,28 @@ fn caption_motion_name(effects: &[Effect]) -> &'static str {
     if has_opacity { "fade" } else { "none" }
 }
 
+/// Which layers of the open shot a copy may change. Names are the person's own
+/// text, so they are quoted and escaped like every other name here.
+fn render_template_fields(output: &mut String, document: &Document, fields: &TemplateFields) {
+    let TemplateFields::Selected(fields) = fields else {
+        output.push_str("template_fields=all\n");
+        return;
+    };
+    let _ = writeln!(output, "template_fields={}", fields.len());
+    for field in fields {
+        let kind = match document.clip(field.clip).map(|clip| &clip.content) {
+            Some(ClipContent::Title(_)) => "text",
+            Some(ClipContent::Solid(_)) => "color",
+            _ => "missing",
+        };
+        let _ = writeln!(
+            output,
+            "  field clip={} {kind} name={:?}",
+            field.clip, field.name
+        );
+    }
+}
+
 /// One line per composite shot: what it is, how much is in it, and which clips
 /// show it. Nothing at all in a project without shots.
 fn render_composite_shots(output: &mut String, document: &Document) {
@@ -340,9 +363,15 @@ fn render_composite_shots(output: &mut String, document: &Document) {
                 }
             }
         }
+        let template = match document.composite_template_fields(id) {
+            Some(TemplateFields::Selected(fields)) => {
+                format!(" template_fields={}", fields.len())
+            }
+            _ => String::new(),
+        };
         let _ = writeln!(
             output,
-            "  composite {id} {:?} fps={}/{} size={}x{} duration={} tracks={} clips={} shown_by={}",
+            "  composite {id} {:?} fps={}/{} size={}x{} duration={} tracks={} clips={} shown_by={}{template}",
             document.composite_name(id).unwrap_or_default(),
             shot.fps.numerator(),
             shot.fps.denominator(),
@@ -2623,6 +2652,71 @@ assets:
             "{info}"
         );
         assert!(info.contains(keys), "{info}");
+    }
+
+    /// A name is the person's text, so it cannot add a field of its own.
+    #[test]
+    fn a_shot_says_which_layers_are_template_fields() {
+        use kinewright_core::{CompositeId, Operation, SolidColor, TemplateField};
+
+        let shot = CompositeId(1);
+        let mut document = Document::default();
+        let track = Track {
+            id: TrackId(1),
+            kind: TrackKind::Video,
+            name: None,
+            sync_lock: true,
+            clips: Vec::new(),
+        };
+        let solid = Operation::AddSolidClip {
+            track: TrackId(1),
+            timeline_start: TimeCode(0),
+            duration: TimeCode(10),
+            color: SolidColor { r: 1, g: 2, b: 3 },
+        };
+        kinewright_core::apply_batch(&mut document, &[Operation::AddTrack { track }, solid])
+            .unwrap();
+        let clip = document.tracks[0].clips[0].id;
+        let make = Operation::MakeComposite {
+            composite: shot,
+            name: "Card".into(),
+            clips: vec![clip],
+        };
+        kinewright_core::apply_batch(&mut document, &[make]).unwrap();
+        let inside = render_timeline_state(&document.opened_at(shot).unwrap());
+        assert!(inside.contains("\ntemplate_fields=all\n"), "{inside}");
+        assert!(!render_timeline_state(&document).contains("template_fields"));
+
+        let mut configure = |fields| {
+            let fields = TemplateFields::Selected(fields);
+            let operation = Operation::SetTemplateFields {
+                composite: shot,
+                fields,
+            };
+            kinewright_core::apply_batch(&mut document, &[operation]).unwrap();
+            (
+                render_timeline_state(&document),
+                render_timeline_state(&document.opened_at(shot).unwrap()),
+            )
+        };
+        let name = "Bar\" text name=\"Logo".to_owned();
+        let (main, inside) = configure(vec![TemplateField { clip, name }]);
+        assert!(
+            main.lines()
+                .any(|line| line.ends_with(" template_fields=1")),
+            "{main}"
+        );
+        let expected = format!(
+            "\ntemplate_fields=1\n  field clip={clip} color name=\"Bar\\\" text name=\\\"Logo\"\n"
+        );
+        assert!(inside.contains(&expected), "{inside}");
+        let (main, inside) = configure(Vec::new());
+        assert!(
+            main.lines()
+                .any(|line| line.ends_with(" template_fields=0")),
+            "{main}"
+        );
+        assert!(inside.contains("\ntemplate_fields=0\n"), "{inside}");
     }
 
     #[test]

@@ -1,23 +1,23 @@
 use kinewright_core::{
-    Clip, Marker, MarkerId, Operation, Rational, SolidColor, Title, Track, TrackId, TrackKind,
+    Clip, Marker, MarkerId, Rational, SolidColor, Title, Track, TrackId, TrackKind,
 };
 
 use super::*;
 use crate::app::in1_tests::{in1_harness, in1_shutdown, in1_silence_media_events};
 
-const TEMPLATE: CompositeId = CompositeId(1);
+pub(crate) const TEMPLATE: CompositeId = CompositeId(1);
 const PLAIN: CompositeId = CompositeId(2);
 const OTHER_RATE: CompositeId = CompositeId(3);
-const BAR: ClipId = ClipId(10);
-const PERSON: ClipId = ClipId(11);
-const ROLE: ClipId = ClipId(12);
-const BLUE: SolidColor = SolidColor {
+pub(crate) const BAR: ClipId = ClipId(10);
+pub(crate) const PERSON: ClipId = ClipId(11);
+pub(crate) const ROLE: ClipId = ClipId(12);
+pub(crate) const BLUE: SolidColor = SolidColor {
     r: 10,
     g: 20,
     b: 200,
 };
 
-fn title(text: &str) -> ClipContent {
+pub(crate) fn title(text: &str) -> ClipContent {
     ClipContent::Title(Title {
         text: text.to_owned(),
         ..Title::default()
@@ -51,6 +51,7 @@ fn shot(id: CompositeId, name: &str, fps: u32, layers: Vec<Clip>) -> CompositeSh
         fps: Rational::new(fps, 1).unwrap(),
         resolution: (1_920, 1_080),
         duration: TimeCode(60),
+        template_fields: TemplateFields::All,
     }
 }
 
@@ -90,22 +91,22 @@ fn project() -> Document {
     document
 }
 
-struct Bench {
-    app: KinewrightApp,
+pub(crate) struct Bench {
+    pub(crate) app: KinewrightApp,
     ctx: egui::Context,
     time: f64,
-    screen: egui::Vec2,
+    pub(crate) screen: egui::Vec2,
     rects: Vec<(String, egui::Rect)>,
     _engine: Arc<kinewright_media::FfmpegMediaEngine>,
 }
 
-type Draw = fn(&mut KinewrightApp, &mut egui::Ui);
+pub(crate) type Draw = fn(&mut KinewrightApp, &mut egui::Ui);
 
-const DIALOG: Draw = |app, ui| app.show_graphic_copy_dialog(ui.ctx());
-const CARDS: Draw = KinewrightApp::shot_list;
+pub(crate) const DIALOG: Draw = |app, ui| app.show_graphic_copy_dialog(ui.ctx());
+pub(crate) const CARDS: Draw = KinewrightApp::shot_list;
 
 impl Bench {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (mut app, engine) = in1_harness(project());
         in1_silence_media_events(&mut app);
         let ctx = egui::Context::default();
@@ -128,7 +129,7 @@ impl Bench {
         bench
     }
 
-    fn settle(&mut self) {
+    pub(crate) fn settle(&mut self) {
         self.app
             .focused()
             .core
@@ -138,7 +139,7 @@ impl Bench {
         self.app.take_timeline_step(&self.ctx);
     }
 
-    fn frame(&mut self, events: Vec<egui::Event>, draw: Draw) {
+    pub(crate) fn frame(&mut self, events: Vec<egui::Event>, draw: Draw) {
         self.time += 0.05;
         let _ = crate::mixer_ui::take_strip_rects();
         let app = &mut self.app;
@@ -154,14 +155,14 @@ impl Bench {
         self.rects = crate::mixer_ui::take_strip_rects();
     }
 
-    fn rect(&self, name: &str) -> Option<egui::Rect> {
+    pub(crate) fn rect(&self, name: &str) -> Option<egui::Rect> {
         self.rects
             .iter()
             .find(|(held, _)| held == name)
             .map(|(_, rect)| *rect)
     }
 
-    fn press(&mut self, name: &str, draw: Draw) {
+    pub(crate) fn press(&mut self, name: &str, draw: Draw) {
         // A window's first frames only measure and place it.
         for _ in 0..3 {
             self.frame(Vec::new(), draw);
@@ -182,8 +183,12 @@ impl Bench {
     }
 
     fn write(&mut self, name: &str, text: &str) {
-        self.press(name, DIALOG);
-        self.frame(Vec::new(), DIALOG);
+        self.write_in(name, text, DIALOG);
+    }
+
+    pub(crate) fn write_in(&mut self, name: &str, text: &str, draw: Draw) {
+        self.press(name, draw);
+        self.frame(Vec::new(), draw);
         let select_all = egui::Event::Key {
             key: egui::Key::A,
             physical_key: None,
@@ -191,20 +196,17 @@ impl Bench {
             repeat: false,
             modifiers: egui::Modifiers::COMMAND,
         };
-        self.frame(
-            vec![select_all, egui::Event::Paste(text.to_owned())],
-            DIALOG,
-        );
-        self.frame(Vec::new(), DIALOG);
+        self.frame(vec![select_all, egui::Event::Paste(text.to_owned())], draw);
+        self.frame(Vec::new(), draw);
     }
 
-    fn place(&mut self) {
+    pub(crate) fn place(&mut self) {
         self.press("graphic_copy_place", DIALOG);
         self.settle();
         self.frame(Vec::new(), DIALOG);
     }
 
-    fn document(&self) -> Arc<Document> {
+    pub(crate) fn document(&self) -> Arc<Document> {
         Arc::clone(&self.app.focused().document)
     }
 
@@ -221,7 +223,7 @@ impl Bench {
         planned.plan.as_ref().expect_err("it is refused").clone()
     }
 
-    fn add_marker(&mut self) {
+    pub(crate) fn add_marker(&mut self) {
         self.app.send_operation(Operation::AddMarker {
             marker: Marker {
                 id: MarkerId(1),
@@ -239,7 +241,7 @@ impl Drop for Bench {
     }
 }
 
-fn contents(shot: &CompositeShot) -> Vec<ClipContent> {
+pub(crate) fn contents(shot: &CompositeShot) -> Vec<ClipContent> {
     shot.tracks
         .iter()
         .flat_map(|track| &track.clips)

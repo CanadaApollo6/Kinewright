@@ -87,6 +87,7 @@ operation_names! {
     AddAdjustmentClip => "add_adjustment_clip", AddSolidClip => "add_solid_clip",
     SetSolidColor => "set_solid_color",
     AddComposite => "add_composite", RenameComposite => "rename_composite",
+    SetTemplateFields => "set_template_fields",
     RemoveComposite => "remove_composite", AddCompositeClip => "add_composite_clip",
     MakeComposite => "make_composite", BreakComposite => "break_composite",
     InComposite => "in_composite",
@@ -878,6 +879,11 @@ impl TaskPolicy {
                 self.object(&format!("composite:{composite}"))?;
                 self.fields(&["composite.name"])?;
             }
+            Operation::SetTemplateFields { composite, .. } => {
+                self.allow(Domain::Editorial)?;
+                self.object(&format!("composite:{composite}"))?;
+                self.fields(&["composite.template_fields"])?;
+            }
             Operation::AddCompositeClip {
                 track, composite, ..
             } => {
@@ -978,11 +984,13 @@ impl TaskPolicy {
             let (Some(left), Some(right)) = (before.composite(id), after.composite(id)) else {
                 continue;
             };
-            let renamed = CompositeShot {
+            // Its name and template fields are in no picture.
+            let relabelled = CompositeShot {
                 name: right.name.clone(),
+                template_fields: right.template_fields.clone(),
                 ..left.clone()
             };
-            if renamed != *right {
+            if relabelled != *right {
                 let (left, right) = shot_pair(before, after, id)?;
                 next.push((id, audio_changed(&left, &right)));
             }
@@ -1562,7 +1570,7 @@ const FIELDS: &[(&str, &[&str])] = &[
             "assumed_from",
         ],
     ),
-    ("composite", &["id", "name"]),
+    ("composite", &["id", "name", "template_fields"]),
     ("marker", &["id", "position", "label", "color_token"]),
     ("bin", &["id", "name", "parent", "assets"]),
     ("string_out", &["id", "name", "selects"]),
@@ -1754,10 +1762,18 @@ fn timeline_objects(document: &Document) -> Result<Objects, String> {
         .collect();
     root.insert("composites".into(), ids(shots.keys().map(|id| id.0)));
     for (id, name) in shots {
-        let value = Map::from_iter([
+        let mut value = Map::from_iter([
             ("id".to_owned(), Value::from(id.0)),
             ("name".to_owned(), Value::from(name)),
         ]);
+        if let Some(fields @ kinewright_core::TemplateFields::Selected(_)) =
+            document.composite_template_fields(id)
+        {
+            value.insert(
+                "template_fields".to_owned(),
+                serde_json::to_value(fields).map_err(|error| error.to_string())?,
+            );
+        }
         put(&mut objects, format!("composite:{id}"), value)?;
     }
     put(&mut objects, "document".into(), root)?;
@@ -1941,7 +1957,7 @@ mod tests {
     use super::*;
     use kinewright_core::{
         AssetId, AudioBus, ColorDescription, MediaAsset, MediaKind, MediaSourceFingerprint,
-        ParamValue, Rational, TimeCode,
+        ParamValue, Rational, TemplateFields, TimeCode,
     };
     use kinewright_project::bundle_records::{ObjectRef, RecordKind};
 
@@ -2297,6 +2313,10 @@ mod tests {
                 composite: SHOT,
                 name: "x".into(),
             },
+            Operation::SetTemplateFields {
+                composite: SHOT,
+                fields: TemplateFields::Selected(vec![]),
+            },
             Operation::InComposite {
                 composite: SHOT,
                 operation: Box::new(audio(2, -40).inside(SHOT)),
@@ -2309,6 +2329,59 @@ mod tests {
                 "{operation:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_older_scope_can_add_and_remove_a_plain_shot_but_not_delete_a_field_list() {
+        let mut document = fixture();
+        let mut editor = policy(&document, Role::Editor);
+        editor.scope.objects.insert(format!("composite:{SHOT}"));
+        editor.scope.operations.remove("set_template_fields");
+        editor.scope.fields.remove("composite.template_fields");
+        let add = Operation::AddComposite {
+            composite: SHOT,
+            name: "Card".into(),
+        };
+        let remove = Operation::RemoveComposite { composite: SHOT };
+        editor
+            .validate_batch(&document, &[add.clone(), remove.clone()])
+            .unwrap();
+
+        apply_batch(
+            &mut document,
+            &[
+                add,
+                Operation::SetTemplateFields {
+                    composite: SHOT,
+                    fields: TemplateFields::Selected(vec![]),
+                },
+            ],
+        )
+        .unwrap();
+        let reason = editor.validate_batch(&document, &[remove]).unwrap_err();
+        assert!(
+            reason.contains("field outside scope: composite.template_fields"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn template_fields_need_the_shot_and_its_fields_but_no_showing_clips() {
+        let (document, mut policy) = shot_fixture(Role::Editor);
+        policy.scope.objects = BTreeSet::from([format!("composite:{SHOT}")]);
+        policy.scope.tracks.clear();
+        policy.scope.fields = BTreeSet::from(["composite.template_fields".to_owned()]);
+        let edit = [Operation::SetTemplateFields {
+            composite: SHOT,
+            fields: TemplateFields::Selected(Vec::new()),
+        }];
+        policy.validate_batch(&document, &edit).unwrap();
+
+        let mut unnamed = policy.clone();
+        unnamed.scope.fields.clear();
+        assert!(unnamed.validate_batch(&document, &edit).is_err());
+        policy.scope.objects.clear();
+        assert!(policy.validate_batch(&document, &edit).is_err());
     }
 
     #[test]
@@ -2536,6 +2609,7 @@ mod tests {
         };
         let mut allowed = policy(&document, Role::Editor);
         allowed.scope.objects.insert("composite:1".into());
+        allowed.scope.fields.remove("composite.template_fields");
         // Ids Core gives out: the shot's track, and the clip that shows it.
         for track in 4..=8 {
             allowed.scope.objects.insert(format!("track:{track}"));
@@ -2625,6 +2699,11 @@ mod tests {
             name: "ground".into(),
         };
         narrowed.validate_batch(&document, &[rename]).unwrap();
+        let configure = [Operation::SetTemplateFields {
+            composite: SHOT,
+            fields: TemplateFields::Selected(vec![]),
+        }];
+        narrowed.validate_batch(&document, &configure).unwrap();
         // One shot further in, the outermost clip still changes.
         let outer = CompositeId(2);
         let nest = Operation::MakeComposite {

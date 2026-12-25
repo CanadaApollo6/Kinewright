@@ -216,6 +216,7 @@ mod tests {
         document.composites.push(CompositeShot {
             id: CompositeId(id),
             name: format!("Shot {id}"),
+            template_fields: kinewright_core::TemplateFields::All,
             tracks: std::mem::take(&mut document.tracks),
             markers: Vec::new(),
             audio_mix: std::mem::take(&mut document.audio_mix),
