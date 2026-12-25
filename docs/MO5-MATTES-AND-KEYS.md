@@ -103,3 +103,21 @@ the same code.
 
 The CPU comparison allows 0.001 on a scale where white is 1, and two steps of 255 once
 converted for the screen.
+
+Cost is measured by hand, because it depends on the machine:
+
+```bash
+cargo test --release -p kinewright-media --lib mo5_one_matte_plays -- --ignored --nocapture
+```
+
+On 2026-12-25 one matte in a four-track blend scene at 1920x1080, against the same layers
+without it, took 16,588,288 more bytes of graphics memory, which is one half-float picture.
+Time per frame, averaged over 120 frames of each:
+
+| | Without | With one matte |
+|---|---|---|
+| Laptop's Intel graphics | 21.2 ms | 20.5 ms |
+| Software renderer | 51.9 ms | 56.6 ms |
+
+Two rounds of the same picture differed by up to 1.6 ms on the Intel graphics and 6.6 ms
+in software, so no cost shows on the graphics chip and the software figure is rough.
