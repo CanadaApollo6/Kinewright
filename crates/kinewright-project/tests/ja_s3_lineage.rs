@@ -767,6 +767,70 @@ fn feedback_finds_a_held_frame_a_trimmed_shot_begins_with() {
     );
     assert_eq!(story.resolve(), (TemporalStatus::Unresolved, vec![]));
 }
+/// A clip shaped by another track, or shaping one, is still where it was. Which
+/// part of it shows is not known, so a drawing on it is not carried over.
+#[test]
+fn feedback_on_a_clip_with_a_matte_keeps_its_frame_but_not_its_drawing() {
+    let mut story = Commented::new("s3-track-matte");
+    let clip = story.clip;
+    let place = |story: &mut Commented| {
+        story
+            .bundle
+            .save_branch(&story.branch, &story.core)
+            .unwrap();
+        let request = request(&story.bundle, &story.comment, &story.branch);
+        let mapped = story.bundle.resolve_feedback(&request, None).unwrap();
+        let frames: Vec<_> = mapped.candidates.iter().map(|place| place.frame).collect();
+        (
+            mapped.resolution.temporal,
+            mapped.resolution.spatial,
+            frames,
+        )
+    };
+    let exact = (TemporalStatus::Exact, SpatialStatus::Exact, vec![8]);
+    assert_eq!(place(&mut story), exact);
+    let history = story.core.export_history().unwrap();
+    let track = history.history().document.next_track_id().unwrap();
+    apply(
+        &story.core,
+        Operation::AddTrack {
+            track: kinewright_core::Track {
+                id: track,
+                kind: kinewright_core::TrackKind::Video,
+                name: None,
+                sync_lock: true,
+                clips: vec![],
+            },
+        },
+    );
+    apply(
+        &story.core,
+        Operation::AddSolidClip {
+            track,
+            timeline_start: TimeCode(0),
+            duration: TimeCode(20),
+            color: kinewright_core::SolidColor { r: 9, g: 9, b: 9 },
+        },
+    );
+    let history = story.core.export_history().unwrap();
+    let tracks = &history.history().document.tracks;
+    let solid = tracks.last().unwrap().clips[0].id;
+    let matte = |clip, track| Operation::SetClipTrackMatte {
+        clip,
+        matte: Some(kinewright_core::TrackMatte {
+            track,
+            channel: kinewright_core::MatteChannel::Alpha,
+            invert: false,
+        }),
+    };
+    let unknown = (TemporalStatus::Exact, SpatialStatus::Unresolved, vec![8]);
+    for edit in [matte(clip, track), matte(solid, tracks[0].id)] {
+        apply(&story.core, edit);
+        assert_eq!(place(&mut story), unknown);
+        core_undo(&story.core);
+    }
+}
+
 fn core_undo(core: &Core) {
     core.request(Command::Undo).unwrap();
 }
