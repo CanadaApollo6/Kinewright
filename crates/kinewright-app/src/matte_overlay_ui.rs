@@ -172,29 +172,28 @@ impl LayerTransform {
     /// Composited-frame uv → layer uv: the exact inverse of
     /// [`Self::layer_to_composite`].
     ///
-    /// A non-positive scale has no inverse. The descriptor bounds
-    /// `scale_percent` at 1, so the compositor cannot produce one; returning
-    /// the composite unchanged keeps a hostile document out of `NaN`
-    /// arithmetic instead of poisoning every hit test.
+    /// `None` when the layer has no size on screen, so no point of the picture
+    /// belongs to it. The descriptor bounds `scale_percent` at 1, but a chain of
+    /// small parents rounds to nothing.
     #[allow(
         clippy::many_single_char_names,
         reason = "the four parts of a matrix and the two of a point"
     )]
-    fn composite_to_layer(self, composite: (f64, f64)) -> (f64, f64) {
+    fn composite_to_layer(self, composite: (f64, f64)) -> Option<(f64, f64)> {
         let [a, b, x, c, d, y] = self.carrier;
         let area = a * d - b * c;
         if self.scale <= 0.0 || area <= 0.0 {
-            return composite;
+            return None;
         }
         let seen = (composite.0 - 0.5 - x, composite.1 - 0.5 - y);
         let own = (
             (d * seen.0 - b * seen.1) / area,
             (a * seen.1 - c * seen.0) / area,
         );
-        (
+        Some((
             (own.0 - self.offset_x / 2.0) / self.scale + 0.5,
             (own.1 - self.offset_y / 2.0) / self.scale + 0.5,
-        )
+        ))
     }
 }
 
@@ -239,7 +238,7 @@ pub(crate) fn ja_letterbox_observation() -> serde_json::Value {
     let geometry = WindowGeometry::new(&window, frame);
     let screen = geometry.point((0.0, 0.0));
     // The inverse receives the independent landmark, not the forward result.
-    let uv = geometry.uv(pos2(60.0, 97.5));
+    let uv = (geometry.uv(pos2(60.0, 97.5))).expect("an unreframed layer has a size");
     serde_json::json!({"screen":[screen.x, screen.y],"uv":[uv.0, uv.1]})
 }
 
@@ -302,8 +301,8 @@ impl WindowGeometry {
     }
 
     /// The **layer** uv coordinate of a screen position, inverting the
-    /// letterbox and then the layer transform.
-    fn uv(&self, pointer: Pos2) -> (f64, f64) {
+    /// letterbox and then the layer transform. `None` for a layer with no size.
+    fn uv(&self, pointer: Pos2) -> Option<(f64, f64)> {
         let composite = (
             f64::from(pointer.x - self.origin.x) / self.width,
             f64::from(pointer.y - self.origin.y) / self.height,
@@ -313,39 +312,40 @@ impl WindowGeometry {
 
     /// The aspect-corrected offset `d` of a screen position from the window
     /// centre, before the window's own rotation.
-    fn field_delta(&self, pointer: Pos2) -> (f64, f64) {
-        let u = self.uv(pointer);
-        ((u.0 - self.centre_x) * self.aspect, u.1 - self.centre_y)
+    fn field_delta(&self, pointer: Pos2) -> Option<(f64, f64)> {
+        let u = self.uv(pointer)?;
+        Some(((u.0 - self.centre_x) * self.aspect, u.1 - self.centre_y))
     }
 
     /// The rotated field coordinate `q` of a screen position.
-    fn field_offset(&self, pointer: Pos2) -> (f64, f64) {
-        let d = self.field_delta(pointer);
-        (
+    fn field_offset(&self, pointer: Pos2) -> Option<(f64, f64)> {
+        let d = self.field_delta(pointer)?;
+        Some((
             d.0 * self.cos_theta + d.1 * self.sin_theta,
             -d.0 * self.sin_theta + d.1 * self.cos_theta,
-        )
+        ))
     }
 
-    /// The §2.3 distance field `D` at a screen position.
+    /// The §2.3 distance field `D` at a screen position, `None` for a layer
+    /// with no size.
     ///
     /// A degenerate half-extent — unreachable through the edit path, since the
     /// descriptor minimum is `1` — reports infinity rather than `NaN`, which
     /// mirrors the shader's defensive `w = 0`.
-    fn distance(&self, pointer: Pos2) -> f64 {
+    fn distance(&self, pointer: Pos2) -> Option<f64> {
+        let q = self.field_offset(pointer)?;
         if self.half_width <= 0.0 || self.half_height <= 0.0 {
-            return f64::INFINITY;
+            return Some(f64::INFINITY);
         }
-        let q = self.field_offset(pointer);
         let n = (
             q.0 / (self.half_width * self.aspect),
             q.1 / self.half_height,
         );
-        if self.ellipse {
+        Some(if self.ellipse {
             n.0.hypot(n.1)
         } else {
             n.0.abs().max(n.1.abs())
-        }
+        })
     }
 }
 
@@ -516,6 +516,7 @@ pub(crate) fn hit_test(
     selected: bool,
 ) -> Option<MatteHit> {
     let geometry = WindowGeometry::new(window, frame);
+    let distance = geometry.distance(pointer)?;
     if selected {
         if within_handle(pointer, rotation_handle_point(window, frame)) {
             return Some(MatteHit::Rotate);
@@ -529,7 +530,7 @@ pub(crate) fn hit_test(
             }
         }
     }
-    if within_handle(pointer, geometry.point((0.0, 0.0))) || geometry.distance(pointer) <= 1.0 {
+    if within_handle(pointer, geometry.point((0.0, 0.0))) || distance <= 1.0 {
         return Some(MatteHit::Move);
     }
     None
@@ -601,6 +602,7 @@ fn to_basis_points(value: f64, min: i64, max: i64) -> i64 {
 /// transform, and nothing else. Every result is rounded half away from zero and
 /// clamped to the CC5 §2.2 descriptor bounds, so an off-frame drag produces a
 /// legal off-frame centre (`-10000..=20000`) rather than a rejected operation.
+/// A layer with no size on screen keeps the window it had.
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
 pub(crate) fn drag_to_params(
@@ -613,13 +615,17 @@ pub(crate) fn drag_to_params(
     let mut next = drag.start;
     match drag.hit {
         MatteHit::Move => {
-            let from = geometry.uv(drag.start_pointer);
-            let to = geometry.uv(pointer);
+            let (Some(from), Some(to)) = (geometry.uv(drag.start_pointer), geometry.uv(pointer))
+            else {
+                return next;
+            };
             next.center_x_bp = shift_basis_points(drag.start.center_x_bp, to.0 - from.0);
             next.center_y_bp = shift_basis_points(drag.start.center_y_bp, to.1 - from.1);
         }
         MatteHit::Resize(handle) => {
-            let q = geometry.field_offset(pointer);
+            let Some(q) = geometry.field_offset(pointer) else {
+                return next;
+            };
             if handle.drives_width() {
                 next.half_width_bp = to_basis_points(
                     (q.0 / aspect).abs(),
@@ -636,7 +642,9 @@ pub(crate) fn drag_to_params(
             }
         }
         MatteHit::Rotate => {
-            let d = geometry.field_delta(pointer);
+            let Some(d) = geometry.field_delta(pointer) else {
+                return next;
+            };
             if d.0.hypot(d.1) > f64::EPSILON {
                 let degrees = d.0.atan2(-d.1).to_degrees();
                 #[allow(clippy::cast_possible_truncation)]
@@ -1561,12 +1569,45 @@ mod tests {
             },
         ] {
             for layer in [(0.0, 0.0), (0.25, 0.75), (1.0, 1.0)] {
-                let back = transform.composite_to_layer(transform.layer_to_composite(layer));
+                let back = (transform.composite_to_layer(transform.layer_to_composite(layer)))
+                    .expect("each has a size");
                 assert!(
                     (back.0 - layer.0).abs() < 1e-12 && (back.1 - layer.1).abs() < 1e-12,
                     "{transform:?} did not round-trip {layer:?}: {back:?}"
                 );
             }
+        }
+    }
+
+    /// Parents that leave the picture no size leave nothing to grab.
+    #[test]
+    fn a_window_carried_down_to_nothing_is_not_grabbed() {
+        let window = MatteWindowParams::NEUTRAL;
+        let gone = MatteFrame::new(
+            16.0 / 9.0,
+            frame().image_rect,
+            LayerTransform {
+                carrier: [0.0; 6],
+                ..LayerTransform::IDENTITY
+            },
+        );
+        let inside = pos2(40.0, 22.0);
+        assert_eq!(
+            hit_test(inside, &window, frame(), false),
+            Some(MatteHit::Move)
+        );
+        for selected in [false, true] {
+            assert_eq!(hit_test(inside, &window, gone, selected), None);
+            let middle = pos2(32.0, 18.0);
+            assert_eq!(hit_test(middle, &window, gone, selected), None);
+        }
+        for hit in [
+            MatteHit::Move,
+            MatteHit::Resize(MatteHandle::Right),
+            MatteHit::Rotate,
+        ] {
+            let held = drag(hit, window, inside);
+            assert_eq!(drag_to_params(&held, pos2(50.0, 30.0), gone), window);
         }
     }
 
