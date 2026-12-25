@@ -118,7 +118,7 @@ because their IDs mean something else in that project.
 Copied clips can use media, a look, a composite shot, or the track of a matte that was
 not copied. The copy is let go when one of these leaves the project, even if something
 new gets its ID. Editing one of them keeps the copy. Undoing or redoing such an edit
-lets it go.
+lets it go, and so does a new [picture size](#picture-size-and-frame-rate).
 
 `PasteClips` puts whole clips on their tracks as one operation, so 500 clips are checked
 once and undone once. It refuses IDs that are in use. It can also take clips off the same

@@ -991,6 +991,28 @@ fn editing_the_matte_or_anything_else_keeps_what_was_copied() {
     }
 }
 
+#[test]
+fn a_new_picture_size_lets_go_of_what_was_copied() {
+    let before = shaped();
+    let copied = copy(&before, &[1]);
+    let format = |resolution| {
+        vec![Operation::SetProjectFormat {
+            resolution,
+            fps: before.fps,
+            keep_shapes: true,
+        }]
+    };
+    let (width, height) = before.resolution;
+    let turned = format((height, width));
+    let changed = after(&before, &turned);
+    assert!(!copied.same_after(&before, &changed, Some(&done(turned))));
+    let copied_there = copy(&changed, &[1]);
+    assert!(!copied_there.same_after(&changed, &before, Some(&JournalCommand::Undo)));
+
+    let same = format((width, height));
+    assert!(copied.same_after(&before, &after(&before, &same), Some(&done(same))));
+}
+
 /// Clips 1, 2 and 3 use a media file, a look and a shot.
 fn with_things() -> Document {
     let mut look = solid(2, 50, 20);
