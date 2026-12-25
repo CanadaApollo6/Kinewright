@@ -128,7 +128,7 @@ fn layer_field(clip: &Clip) -> Option<Field> {
 /// other layer stays as it is. A layer the author kept fixed cannot be changed,
 /// and the copy offers the same fields as `source`. With no `track`, the copy
 /// goes on the topmost video track, or on a new one above it when that track is
-/// not free for the whole length.
+/// not free for the whole length or shapes a clip that plays then.
 ///
 /// With no `duration`, or the length `source` already has, the copy keeps every
 /// frame. Any other length adds or removes frames at the end of the still part
@@ -576,23 +576,13 @@ fn destination(
     let end = at
         .checked_add(duration)
         .ok_or("The copy would run past the last timeline frame.")?;
-    let is_free = |track: &Track| {
-        track.clips.iter().all(|clip| {
-            clip.timeline_start >= end
-                || document
-                    .clip_duration(clip)
-                    .ok()
-                    .and_then(|duration| clip.timeline_start.checked_add(duration))
-                    .is_some_and(|clip_end| clip_end <= at)
-        })
-    };
     let Some(id) = requested else {
         return Ok(document
             .tracks
             .iter()
             .rev()
             .find(|track| track.kind == TrackKind::Video)
-            .filter(|track| is_free(track))
+            .filter(|track| (document.timeline()).has_room_for_a_layer(track, &(at..end)))
             .map(|track| track.id));
     };
     let track = document
@@ -603,7 +593,15 @@ fn destination(
     if track.kind != TrackKind::Video {
         return Err(format!("Track {id} is not a video track."));
     }
-    if !is_free(track) {
+    let is_free = track.clips.iter().all(|clip| {
+        clip.timeline_start >= end
+            || document
+                .clip_duration(clip)
+                .ok()
+                .and_then(|duration| clip.timeline_start.checked_add(duration))
+                .is_some_and(|clip_end| clip_end <= at)
+    });
+    if !is_free {
         return Err(format!(
             "Track {id} already has a clip between frames {at} and {end}."
         ));

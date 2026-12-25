@@ -438,19 +438,11 @@ fn new_track(id: TrackId, kind: TrackKind) -> Operation {
     }
 }
 
-/// A track of `kind` with nothing across `span`: the topmost video track or
-/// the first audio track that is free.
+/// A track of `kind` with room across `span`: the topmost video track or the
+/// first audio track that has it.
 fn free_track(document: &Document, kind: TrackKind, span: &Range<TimeCode>) -> Option<TrackId> {
     let free = |track: &&Track| {
-        track.kind == kind
-            && track.clips.iter().all(|clip| {
-                let end = document
-                    .clip_duration(clip)
-                    .ok()
-                    .and_then(|duration| clip.timeline_start.checked_add(duration))
-                    .unwrap_or(clip.timeline_start);
-                end <= span.start || clip.timeline_start >= span.end
-            })
+        track.kind == kind && document.timeline().has_room_for_a_layer(track, span)
     };
     match kind {
         TrackKind::Video => document.tracks.iter().rev().find(free),

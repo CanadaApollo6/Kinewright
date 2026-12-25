@@ -588,7 +588,8 @@ compares text boxes on one still frame and skips the check entirely when
 `source_hold` is null.
 
 The copy goes on the top video track if it fits, or on a new track above
-it. Supply `track_id` to require a particular free video track. Review the
+it. A track that shapes another clip at that moment does not count, because
+it is not drawn. Supply `track_id` to require a particular free video track. Review the
 returned placement and `prepared_edit_plan`, then pass its `plan_id` and
 `expected_revision` to `commit_edit_plan`. After committing, use the new
 shot ID in `placement.composite` to inspect the copy.
