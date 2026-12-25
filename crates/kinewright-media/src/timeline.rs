@@ -7,6 +7,9 @@ use kinewright_core::{
     map_source_range_to_project, transition_descriptor,
 };
 
+use crate::timeline_matte::shaped_layers;
+pub use crate::timeline_matte::{TimelineMatte, TimelineMattedLayer};
+
 /// The source frame selected by a project-frame position on the first video track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimelineSource {
@@ -126,6 +129,8 @@ pub enum TimelineVisualLayer {
     Solid(TimelineSolidLayer),
     Adjustment(TimelineAdjustmentLayer),
     Composite(TimelineCompositeLayer),
+    /// MO5: any of the others, shaped by another track.
+    Matted(TimelineMattedLayer),
 }
 
 impl TimelineVisualLayer {
@@ -138,6 +143,7 @@ impl TimelineVisualLayer {
             Self::Solid(layer) => layer.clip,
             Self::Adjustment(layer) => layer.clip,
             Self::Composite(layer) => layer.clip,
+            Self::Matted(layer) => layer.layer.clip(),
         }
     }
 
@@ -150,6 +156,7 @@ impl TimelineVisualLayer {
             Self::Solid(layer) => &layer.effects,
             Self::Adjustment(layer) => &layer.effects,
             Self::Composite(layer) => &layer.effects,
+            Self::Matted(layer) => layer.layer.effects(),
         }
     }
 }
@@ -202,6 +209,9 @@ pub fn timeline_source_at(
 /// review-1 S2): an empty result does not mean an empty picture. The rendered stack is
 /// [`visual_layers_at`]; use it for anything that composites.
 ///
+/// Track mattes are not applied here either: a track in use as a matte is
+/// listed like any other, and so is a clip whose matte is empty.
+///
 /// # Errors
 ///
 /// Returns a media error when exact source/project frame mapping fails.
@@ -238,7 +248,8 @@ pub fn video_layers_at(
 }
 
 /// Resolve every active visual layer at a project frame in bottom-to-top track
-/// order, a composite shot's own layers included.
+/// order, a composite shot's own layers included. A track that shapes a clip at
+/// that frame is not a layer of its own; it is part of the clip's.
 ///
 /// # Errors
 ///
@@ -250,7 +261,6 @@ pub fn visual_layers_at(
     visual_layers_on(document.timeline(), project_at, 0)
 }
 
-#[allow(clippy::too_many_lines, reason = "one arm for each kind of clip")]
 fn visual_layers_on(
     timeline: Timeline<'_>,
     project_at: TimeCode,
@@ -259,108 +269,118 @@ fn visual_layers_on(
     if project_at < TimeCode::ZERO {
         return Ok(Vec::new());
     }
-    let mut layers = Vec::new();
+    let mut active = Vec::new();
     for track in timeline
         .tracks
         .iter()
         .filter(|track| track.kind == TrackKind::Video)
     {
-        let Some(clip) = active_clip_on_track(timeline, track, project_at)? else {
-            continue;
-        };
-        let effects = evaluated_effects(clip, project_at);
-        let transition = transition_render_params(clip, project_at);
-        let blend_mode = clip.blend_mode;
-        match &clip.content {
-            ClipContent::Media => {
-                let source = media_source_for_clip(timeline, track.id, clip, project_at)?;
-                layers.push(TimelineVisualLayer::Video(TimelineVideoLayer {
-                    source,
-                    effects,
-                    transition,
-                    blend_mode,
-                }));
-            }
-            ClipContent::Title(title) => {
-                let title = title
-                    .evaluated_at(TimeCode(project_at.0.saturating_sub(clip.timeline_start.0)));
-                let mut transition = transition;
-                transition.alpha *= title_alpha_on(timeline, clip, &title, project_at)?;
-                layers.push(TimelineVisualLayer::Title(TimelineTitleLayer {
-                    track: track.id,
-                    clip: clip.id,
-                    title,
-                    effects,
-                    transition,
-                    blend_mode,
-                }));
-            }
-            ClipContent::Freeze(freeze) => {
-                let duration = timeline
-                    .clip_duration(clip)
-                    .map_err(|error| MediaError::Backend(error.to_string()))?;
-                let timeline_end = clip.timeline_start.checked_add(duration).ok_or_else(|| {
-                    MediaError::Backend("timeline position overflowed".to_owned())
-                })?;
-                let source_end = freeze
-                    .source_frame
-                    .checked_add(TimeCode(1))
-                    .ok_or_else(|| MediaError::Backend("source position overflowed".to_owned()))?;
-                layers.push(TimelineVisualLayer::Video(TimelineVideoLayer {
-                    source: TimelineSource {
-                        track: track.id,
-                        clip: clip.id,
-                        asset: clip.asset,
-                        source_at: freeze.source_frame,
-                        source_end,
-                        timeline_end,
-                    },
-                    effects,
-                    transition,
-                    blend_mode,
-                }));
-            }
-            ClipContent::Solid(color) => {
-                layers.push(TimelineVisualLayer::Solid(TimelineSolidLayer {
-                    track: track.id,
-                    clip: clip.id,
-                    color: *color,
-                    effects,
-                    transition,
-                    blend_mode,
-                }));
-            }
-            ClipContent::Adjustment => {
-                layers.push(TimelineVisualLayer::Adjustment(TimelineAdjustmentLayer {
-                    track: track.id,
-                    clip: clip.id,
-                    effects,
-                    transition,
-                    blend_mode,
-                }));
-            }
-            ClipContent::Composite(composite) => {
-                if depth >= COMPOSITE_DEPTH_MAX {
-                    return Err(MediaError::Backend(format!(
-                        "composite shot {composite} is nested more than {COMPOSITE_DEPTH_MAX} deep"
-                    )));
-                }
-                let (shot, at) = shot_at_clip(timeline, clip, *composite, project_at)?;
-                layers.push(TimelineVisualLayer::Composite(TimelineCompositeLayer {
-                    track: track.id,
-                    clip: clip.id,
-                    composite: *composite,
-                    at,
-                    resolution: shot.resolution,
-                    layers: visual_layers_on(shot, at, depth + 1)?,
-                    effects,
-                    transition,
-                    blend_mode,
-                }));
-            }
+        if let Some(clip) = active_clip_on_track(timeline, track, project_at)? {
+            active.push((track.id, clip));
         }
     }
-    Ok(layers)
+    shaped_layers(&active, |track, clip| {
+        clip_layer(timeline, track, clip, project_at, depth)
+    })
+}
+
+/// What one clip shows at a frame, before any matte.
+#[allow(clippy::too_many_lines, reason = "one arm for each kind of clip")]
+fn clip_layer(
+    timeline: Timeline<'_>,
+    track: TrackId,
+    clip: &Clip,
+    project_at: TimeCode,
+    depth: usize,
+) -> Result<TimelineVisualLayer, MediaError> {
+    let effects = evaluated_effects(clip, project_at);
+    let transition = transition_render_params(clip, project_at);
+    let blend_mode = clip.blend_mode;
+    Ok(match &clip.content {
+        ClipContent::Media => {
+            let source = media_source_for_clip(timeline, track, clip, project_at)?;
+            TimelineVisualLayer::Video(TimelineVideoLayer {
+                source,
+                effects,
+                transition,
+                blend_mode,
+            })
+        }
+        ClipContent::Title(title) => {
+            let title =
+                title.evaluated_at(TimeCode(project_at.0.saturating_sub(clip.timeline_start.0)));
+            let mut transition = transition;
+            transition.alpha *= title_alpha_on(timeline, clip, &title, project_at)?;
+            TimelineVisualLayer::Title(TimelineTitleLayer {
+                track,
+                clip: clip.id,
+                title,
+                effects,
+                transition,
+                blend_mode,
+            })
+        }
+        ClipContent::Freeze(freeze) => {
+            let duration = timeline
+                .clip_duration(clip)
+                .map_err(|error| MediaError::Backend(error.to_string()))?;
+            let timeline_end = clip
+                .timeline_start
+                .checked_add(duration)
+                .ok_or_else(|| MediaError::Backend("timeline position overflowed".to_owned()))?;
+            let source_end = freeze
+                .source_frame
+                .checked_add(TimeCode(1))
+                .ok_or_else(|| MediaError::Backend("source position overflowed".to_owned()))?;
+            TimelineVisualLayer::Video(TimelineVideoLayer {
+                source: TimelineSource {
+                    track,
+                    clip: clip.id,
+                    asset: clip.asset,
+                    source_at: freeze.source_frame,
+                    source_end,
+                    timeline_end,
+                },
+                effects,
+                transition,
+                blend_mode,
+            })
+        }
+        ClipContent::Solid(color) => TimelineVisualLayer::Solid(TimelineSolidLayer {
+            track,
+            clip: clip.id,
+            color: *color,
+            effects,
+            transition,
+            blend_mode,
+        }),
+        ClipContent::Adjustment => TimelineVisualLayer::Adjustment(TimelineAdjustmentLayer {
+            track,
+            clip: clip.id,
+            effects,
+            transition,
+            blend_mode,
+        }),
+        ClipContent::Composite(composite) => {
+            if depth >= COMPOSITE_DEPTH_MAX {
+                return Err(MediaError::Backend(format!(
+                    "composite shot {composite} is nested more than {COMPOSITE_DEPTH_MAX} deep"
+                )));
+            }
+            let (shot, at) = shot_at_clip(timeline, clip, *composite, project_at)?;
+            TimelineVisualLayer::Composite(TimelineCompositeLayer {
+                track,
+                clip: clip.id,
+                composite: *composite,
+                at,
+                resolution: shot.resolution,
+                layers: visual_layers_on(shot, at, depth + 1)?,
+                effects,
+                transition,
+                blend_mode,
+            })
+        }
+    })
 }
 
 fn evaluated_effects(clip: &Clip, project_at: TimeCode) -> Vec<Effect> {
@@ -828,6 +848,7 @@ mod tests {
                         speed_percent: 100,
                         audio_gain_curve: None,
                         blend_mode: BlendMode::Normal,
+                        track_matte: None,
                     },
                     Clip {
                         enabled: true,
@@ -847,6 +868,7 @@ mod tests {
                         speed_percent: 100,
                         audio_gain_curve: None,
                         blend_mode: BlendMode::Normal,
+                        track_matte: None,
                     },
                 ],
             }],
@@ -1000,6 +1022,7 @@ mod tests {
                 speed_percent: 100,
                 audio_gain_curve: None,
                 blend_mode: BlendMode::Normal,
+                track_matte: None,
             }],
         });
 
@@ -1097,6 +1120,7 @@ mod tests {
                 speed_percent: 100,
                 audio_gain_curve: None,
                 blend_mode: BlendMode::Normal,
+                track_matte: None,
             }],
         });
         document.validate().unwrap();
@@ -1219,6 +1243,7 @@ mod tests {
                 speed_percent: 100,
                 audio_gain_curve: None,
                 blend_mode: BlendMode::Normal,
+                track_matte: None,
             }],
         }];
         document.duration = TimeCode(10);
@@ -1271,6 +1296,7 @@ mod tests {
                 speed_percent: 100,
                 audio_gain_curve: None,
                 blend_mode: BlendMode::Normal,
+                track_matte: None,
             }],
         }];
         document.duration = TimeCode(10);
@@ -1338,6 +1364,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: BlendMode::Normal,
+                    track_matte: None,
                 }],
             },
             Track {
@@ -1363,6 +1390,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: BlendMode::Normal,
+                    track_matte: None,
                 }],
             },
         ]);
@@ -1611,7 +1639,7 @@ mod tests {
     #[test]
     fn keyframed_clip_enable_cuts_layers_at_the_key_frame() {
         let mut document = fixture();
-        document.tracks[0].clips[0].enabled_curve = Some(hold_curve(&[(0, 1), (5, 0)]));
+        document.tracks[0].clips[0].enabled_curve = Some(Box::new(hold_curve(&[(0, 1), (5, 0)])));
         document.validate().unwrap();
 
         for at in 0..10 {
@@ -1630,7 +1658,7 @@ mod tests {
             );
         }
 
-        document.tracks[0].clips[0].enabled_curve = Some(hold_curve(&[(0, 0), (5, 1)]));
+        document.tracks[0].clips[0].enabled_curve = Some(Box::new(hold_curve(&[(0, 0), (5, 1)])));
         document.validate().unwrap();
         for at in 0..10 {
             assert_eq!(
@@ -1648,7 +1676,7 @@ mod tests {
     #[test]
     fn keyframed_clip_enable_cuts_offset_layers_at_the_local_key_frame() {
         let mut document = fixture();
-        document.tracks[0].clips[1].enabled_curve = Some(hold_curve(&[(0, 1), (5, 0)]));
+        document.tracks[0].clips[1].enabled_curve = Some(Box::new(hold_curve(&[(0, 1), (5, 0)])));
         document.validate().unwrap();
 
         for at in 15..25 {
@@ -1667,7 +1695,7 @@ mod tests {
             );
         }
 
-        document.tracks[0].clips[1].enabled_curve = Some(hold_curve(&[(0, 0), (5, 1)]));
+        document.tracks[0].clips[1].enabled_curve = Some(Box::new(hold_curve(&[(0, 0), (5, 1)])));
         document.validate().unwrap();
         for at in 15..25 {
             assert_eq!(
@@ -1685,7 +1713,8 @@ mod tests {
     #[test]
     fn keyframed_clip_enable_splits_offset_audio_into_enabled_runs() {
         let mut document = fixture();
-        document.tracks[0].clips[1].enabled_curve = Some(hold_curve(&[(0, 1), (4, 0), (7, 1)]));
+        document.tracks[0].clips[1].enabled_curve =
+            Some(Box::new(hold_curve(&[(0, 1), (4, 0), (7, 1)])));
         document.validate().unwrap();
 
         let segments = timeline_audio_segments(&document, TimeCode(15)..TimeCode(25)).unwrap();
@@ -1729,7 +1758,8 @@ mod tests {
     #[test]
     fn keyframed_clip_enable_splits_audio_into_enabled_runs() {
         let mut document = fixture();
-        document.tracks[0].clips[0].enabled_curve = Some(hold_curve(&[(0, 1), (4, 0), (7, 1)]));
+        document.tracks[0].clips[0].enabled_curve =
+            Some(Box::new(hold_curve(&[(0, 1), (4, 0), (7, 1)])));
         document.validate().unwrap();
 
         let segments = timeline_audio_segments(&document, TimeCode(0)..TimeCode(10)).unwrap();
@@ -1777,8 +1807,8 @@ mod tests {
         let expected = timeline_audio_segments(&plain, TimeCode(0)..TimeCode(25)).unwrap();
 
         let mut document = fixture();
-        document.tracks[0].clips[0].enabled_curve = Some(hold_curve(&[(0, 1)]));
-        document.tracks[0].clips[1].enabled_curve = Some(hold_curve(&[(0, 1)]));
+        document.tracks[0].clips[0].enabled_curve = Some(Box::new(hold_curve(&[(0, 1)])));
+        document.tracks[0].clips[1].enabled_curve = Some(Box::new(hold_curve(&[(0, 1)])));
         document.validate().unwrap();
         let actual = timeline_audio_segments(&document, TimeCode(0)..TimeCode(25)).unwrap();
         assert_eq!(actual, expected);

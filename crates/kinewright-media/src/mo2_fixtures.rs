@@ -40,11 +40,11 @@ use crate::{
 
 /// Even on both transition axes (midpoint shifts of 80 / 44 whole pixels),
 /// and quarter/half boundaries fall between pixel centres, never on one.
-const W: u32 = 160;
-const H: u32 = 88;
-const GREY: [u8; 3] = [0x80, 0x80, 0x80];
-const ORANGE: [u8; 3] = [0xF0, 0x90, 0x30];
-const BLUE: [u8; 3] = [0x30, 0x60, 0xF0];
+pub(crate) const W: u32 = 160;
+pub(crate) const H: u32 = 88;
+pub(crate) const GREY: [u8; 3] = [0x80, 0x80, 0x80];
+pub(crate) const ORANGE: [u8; 3] = [0xF0, 0x90, 0x30];
+pub(crate) const BLUE: [u8; 3] = [0x30, 0x60, 0xF0];
 /// Title colour token 2.
 const ACCENT: [u8; 3] = [0x42, 0xC7, 0xC9];
 
@@ -74,6 +74,7 @@ pub(crate) fn clip(
         speed_percent: 100,
         audio_gain_curve: None,
         blend_mode,
+        track_matte: None,
     }
 }
 
@@ -111,7 +112,7 @@ pub(crate) fn effect(id: u64, name: &str, parameters: &[(&str, i64)]) -> Effect 
     }
 }
 
-fn opacity(id: u64, percent: i64) -> Effect {
+pub(crate) fn opacity(id: u64, percent: i64) -> Effect {
     effect(id, "opacity", &[("percent", percent)])
 }
 
@@ -172,7 +173,7 @@ fn f16_key(value: f32) -> i32 {
 
 /// R27 working tolerances: unit domain max abs ≤ 1e-3; over-range relative
 /// ≤ 2^-10 and ≤ 4 f16 ULP.
-fn assert_r27(actual: &[f32], expected: &[f32], label: &str) {
+pub(crate) fn assert_r27(actual: &[f32], expected: &[f32], label: &str) {
     assert_r27_within(actual, expected, &[], label);
 }
 
@@ -221,7 +222,12 @@ fn assert_monitor(gpu: &FrameTexture, twin: &LinearRgbaImage, document: &Documen
 
 /// Both lanes for one frame: GPU ≡ twin within R27 (working and monitor),
 /// and the R9b opaque accumulator (alpha ≡ 1). Returns the GPU working raster.
-fn matched(r: &mut FrameRenderer, document: &Document, at: i64, label: &str) -> LinearRgbaImage {
+pub(crate) fn matched(
+    r: &mut FrameRenderer,
+    document: &Document,
+    at: i64,
+    label: &str,
+) -> LinearRgbaImage {
     let gpu = gpu(r, document, at).unwrap_or_else(|error| panic!("{label}: GPU {error}"));
     let twin = r
         .twin_working(document, TimeCode(at), document.resolution)
@@ -247,14 +253,14 @@ fn matched(r: &mut FrameRenderer, document: &Document, at: i64, label: &str) -> 
     gpu
 }
 
-fn px(image: &LinearRgbaImage, x: u32, y: u32) -> [f32; 3] {
+pub(crate) fn px(image: &LinearRgbaImage, x: u32, y: u32) -> [f32; 3] {
     let start = ((y * image.width + x) * 4) as usize;
     std::array::from_fn(|channel| image.pixels[start + channel])
 }
 
 /// The working value a display-coded opaque colour enters as (R3), via the
 /// shared generated-content conversion.
-fn working(rgb: [u8; 3]) -> [f32; 3] {
+pub(crate) fn working(rgb: [u8; 3]) -> [f32; 3] {
     let frame = WorkingFrame::from_display_frame(&FrameTexture {
         width: 1,
         height: 1,
@@ -273,7 +279,7 @@ fn mode_word(mode: BlendMode) -> u32 {
 }
 
 /// `α·B(S, D) + (1 − α)·D`, f16-stored (§3, R9b).
-fn blend3(mode: BlendMode, s: [f32; 3], d: [f32; 3], alpha: f32) -> [f32; 3] {
+pub(crate) fn blend3(mode: BlendMode, s: [f32; 3], d: [f32; 3], alpha: f32) -> [f32; 3] {
     let word = mode_word(mode);
     std::array::from_fn(|c| store(alpha * twin::blend(word, s[c], d[c]) + (1.0 - alpha) * d[c]))
 }
