@@ -1,7 +1,7 @@
 use super::{
     MIN_CONTRAST, Ordering, RgbaImage, Sample, TimeCode, TrackMotion, TrackingInput,
     TrackingProgress,
-    recovery::{Place, Recovery},
+    recovery::{Place, Recovery, running},
 };
 
 #[expect(
@@ -183,12 +183,12 @@ impl Patch {
     }
 
     /// The best nearby fit, starting from a rough place found across the whole picture.
-    fn settle(&self, image: &RgbaImage, rough: Pose) -> Place {
+    fn settle(&self, image: &RgbaImage, rough: Pose, reach: u32) -> Place {
         let pose = Search {
             patch: self,
             image,
             prior: rough,
-            radius: [CORRECTION_RADIUS; 2],
+            radius: [f64::from(reach).max(CORRECTION_RADIUS); 2],
             recovery: false,
         }
         .fit();
@@ -208,14 +208,27 @@ struct Seen {
 }
 
 impl Seen {
-    fn recovery(&self, patch: &Patch, motion: TrackMotion) -> Option<Recovery> {
+    fn recovery<'a>(
+        &self,
+        patch: &Patch,
+        motion: TrackMotion,
+        progress: &'a TrackingProgress,
+    ) -> Result<Option<Recovery<'a>>, String> {
         let (image, pose) = &self.seed;
         let half = patch.corners[3];
-        let mut recovery = Recovery::new(image, *pose, half, motion)?;
+        let scale = self
+            .last
+            .as_ref()
+            .map_or(pose.scale, |(_, last)| last.scale);
+        let Some(mut recovery) = Recovery::new(image, *pose, scale, half, motion, progress) else {
+            return Ok(None);
+        };
         for (image, pose) in std::iter::once(&self.seed).chain(&self.last) {
-            recovery.compare(image, *pose, |image, rough| patch.settle(image, rough));
+            recovery.compare(image, *pose, |image, rough, reach| {
+                patch.settle(image, rough, reach)
+            })?;
         }
-        Some(recovery)
+        Ok(Some(recovery))
     }
 }
 
@@ -350,6 +363,7 @@ fn sample_at(pose: Pose, frame: TimeCode, motion: TrackMotion, extent: Point) ->
         confidence: 10_000,
         pose_carried: false,
         held: false,
+        recovered: false,
         scale_basis_points: if motion.scale() {
             u32::try_from(rounded(pose.scale * 10_000.0)).unwrap()
         } else {
@@ -447,17 +461,15 @@ pub(super) fn track(
                 held: true,
                 ..judged(pose, confidence)
             });
-            let returned = was_held
-                .then(|| recovery.get_or_insert_with(|| seen.recovery(&patch, args.motion)))
-                .and_then(Option::as_mut)
-                .and_then(|recovery| {
-                    let settle = |image: &RgbaImage, rough| patch.settle(image, rough);
-                    recovery.observe(&image, pose, settle, |pose| {
-                        let (confidence, trusted) = patch.quality(&image, pose);
-                        trusted.then(|| judged(pose, confidence))
-                    })
-                });
-            if let Some((found, path)) = returned {
+            let settle = |image: &RgbaImage, rough, reach| patch.settle(image, rough, reach);
+            let start = || seen.recovery(&patch, args.motion, progress);
+            if was_held
+                && let Some(search) = running(&mut recovery, start)?
+                && let Some((found, path)) = search.observe(&image, pose, settle, |pose| {
+                    let (confidence, trusted) = patch.quality(&image, pose);
+                    trusted.then(|| judged(pose, confidence))
+                })?
+            {
                 pose = found;
                 samples.truncate(samples.len() - path.len());
                 samples.extend(path);

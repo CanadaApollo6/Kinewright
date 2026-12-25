@@ -27,7 +27,7 @@ mod recovery;
 pub mod shared;
 mod similarity;
 
-use recovery::{Place, Recovery};
+use recovery::{Place, Recovery, running};
 use similarity::Pose;
 
 const X: &str = "x_basis_points";
@@ -348,14 +348,13 @@ pub fn sample_count(
         .saturating_add(1 + extra)
 }
 
-/// Frames where the tracker found the subject by itself after losing it.
+/// Frames where a search of the whole picture found the subject after it was lost.
 #[must_use]
-pub fn recovered_frames(samples: &[Sample], corrections: &[Correction]) -> Vec<TimeCode> {
+pub fn recovered_frames(samples: &[Sample]) -> Vec<TimeCode> {
     samples
-        .windows(2)
-        .filter(|pair| pair[0].held && !pair[1].held && !pair[1].pose_carried)
-        .map(|pair| pair[1].frame)
-        .filter(|&frame| corrections.iter().all(|c| c.frame != frame))
+        .iter()
+        .filter(|sample| sample.recovered)
+        .map(|sample| sample.frame)
         .collect()
 }
 
@@ -541,7 +540,7 @@ impl Template {
         mean / f64::from(self.contrast)
     }
 
-    fn settle(&self, image: &RgbaImage, rough: Pose) -> Place {
+    fn settle(&self, image: &RgbaImage, rough: Pose, reach: u32) -> Place {
         let near = rough
             .center
             .map(|v| u32::try_from(similarity::rounded(v)).unwrap_or_default());
@@ -551,7 +550,7 @@ impl Template {
             self.origin,
             clamp_tracking_center(image, near, self.half),
             self.half,
-            Search::Correction,
+            Search::Nearby(reach),
         );
         Place {
             pose: Self::pose(found.center),
@@ -562,16 +561,16 @@ impl Template {
     /// Look for the subject across one more picture.
     fn search(
         &self,
-        recovery: &mut Recovery,
+        recovery: &mut Recovery<'_>,
         image: &RgbaImage,
         frame: TimeCode,
-    ) -> Option<([u32; 2], Vec<Sample>)> {
+    ) -> Result<Option<([u32; 2], Vec<Sample>)>, String> {
         let whole = |pose: Pose| {
             pose.center
                 .map(|v| u32::try_from(similarity::rounded(v)).unwrap_or_default())
         };
-        let settle = |image: &RgbaImage, rough| self.settle(image, rough);
-        let (pose, path) = recovery.observe(image, Self::pose(self.origin), settle, |pose| {
+        let settle = |image: &RgbaImage, rough, reach| self.settle(image, rough, reach);
+        let returned = recovery.observe(image, Self::pose(self.origin), settle, |pose| {
             let center = whole(pose);
             let (sad, count) = region_sad(&self.image, image, self.origin, center, self.half, 1);
             let found = TrackingMatch {
@@ -586,22 +585,32 @@ impl Template {
                 confidence: found.confidence_basis_points,
                 pose_carried: false,
                 held: false,
+                recovered: false,
             })
         })?;
-        Some((whole(pose), path))
+        Ok(returned.map(|(pose, path)| (whole(pose), path)))
     }
 
     /// Start looking for the subject everywhere after it was last seen at `center`.
-    fn recovery(&self, last: Option<&RgbaImage>, center: [u32; 2]) -> Option<Recovery> {
+    fn recovery<'a>(
+        &self,
+        last: Option<&RgbaImage>,
+        center: [u32; 2],
+        progress: &'a TrackingProgress,
+    ) -> Result<Option<Recovery<'a>>, String> {
         let half = self.half.map(f64::from);
         let origin = Self::pose(self.origin);
-        let mut recovery = Recovery::new(&self.image, origin, half, TrackMotion::Position)?;
-        let settle = |image: &RgbaImage, rough| self.settle(image, rough);
-        recovery.compare(&self.image, origin, settle);
+        let motion = TrackMotion::Position;
+        let Some(mut recovery) = Recovery::new(&self.image, origin, 1.0, half, motion, progress)
+        else {
+            return Ok(None);
+        };
+        let settle = |image: &RgbaImage, rough, reach| self.settle(image, rough, reach);
+        recovery.compare(&self.image, origin, settle)?;
         if let Some(image) = last {
-            recovery.compare(image, Self::pose(center), settle);
+            recovery.compare(image, Self::pose(center), settle)?;
         }
-        Some(recovery)
+        Ok(Some(recovery))
     }
 
     fn align_correction(&self, image: &RgbaImage, clicked: [u32; 2]) -> ([u32; 2], [i64; 2]) {
@@ -705,6 +714,7 @@ fn follow(
         confidence,
         pose_carried: false,
         held,
+        recovered: false,
     };
     let mut center = template.origin;
     let mut fraction = [0; 2];
@@ -761,18 +771,17 @@ fn follow(
                 found.confidence_basis_points,
                 held,
             ));
-            if held && was_held {
-                let returned = recovery
-                    .get_or_insert_with(|| template.recovery(last_seen.as_ref(), center))
-                    .as_mut()
-                    .and_then(|recovery| template.search(recovery, &image, frame));
-                if let Some((found, path)) = returned {
-                    center = found;
-                    fraction = template.subpixel(&image, center);
-                    samples.truncate(samples.len() - path.len());
-                    samples.extend(path);
-                    held = false;
-                }
+            let start = || template.recovery(last_seen.as_ref(), center, progress);
+            if held
+                && was_held
+                && let Some(search) = running(&mut recovery, start)?
+                && let Some((found, path)) = template.search(search, &image, frame)?
+            {
+                center = found;
+                fraction = template.subpixel(&image, center);
+                samples.truncate(samples.len() - path.len());
+                samples.extend(path);
+                held = false;
             }
             if !held {
                 last_seen = Some(image);
@@ -1156,7 +1165,7 @@ impl KinewrightMcp {
             .filter(|s| s.pose_carried)
             .map(|s| s.frame.0)
             .collect();
-        let recovered: Vec<_> = recovered_frames(&result.samples, &args.corrections)
+        let recovered: Vec<_> = recovered_frames(&result.samples)
             .into_iter()
             .map(|frame| frame.0)
             .collect();

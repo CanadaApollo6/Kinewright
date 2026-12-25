@@ -316,7 +316,7 @@ impl Controls {
         }
         let held = track.samples.iter().filter(|s| s.held).count();
         let carried = track.samples.iter().filter(|s| s.pose_carried).count();
-        let found = recovered_frames(&track.samples, &track.corrections).len();
+        let found = recovered_frames(&track.samples).len();
         if held + carried > 0 {
             ui.colored_label(
                 color::STATUS_WARNING,
@@ -493,7 +493,7 @@ impl Controls {
         });
         let found = self
             .shown_path()
-            .map(|(path, measured)| recovered_frames(&path.samples, measured));
+            .map(|(path, _)| recovered_frames(&path.samples));
         recovery_button(ui, &found.unwrap_or_default(), &mut self.saved.frame);
         if let Some(pose) = self
             .shown_path()
@@ -541,7 +541,7 @@ impl Controls {
             return;
         };
         paint_path(&painter, rect, &path.samples);
-        paint_recoveries(&painter, rect, &path.samples, measured);
+        paint_recoveries(&painter, rect, &path.samples);
         paint_corrections(&painter, rect, &self.saved.corrections);
         if let Some(mut pose) = path.pose_at(self.saved.frame) {
             if let Some(pick) = self
@@ -737,7 +737,7 @@ impl Controls {
             let samples = &corrected.plan.samples;
             let held = samples.iter().filter(|s| s.held).count();
             let carried = samples.iter().filter(|s| s.pose_carried).count();
-            let found = found_again(recovered_frames(samples, &corrected.key.corrections).len());
+            let found = found_again(recovered_frames(samples).len());
             let count = corrected.key.track.followers.len();
             ui.colored_label(
                 if held + carried > 0 {
@@ -1252,6 +1252,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut track = track_with_hold_and_carry(Vec::new());
         track.samples[2].pose_carried = false;
+        track.samples[2].recovered = true;
         let mut controls = saved_controls(track.clone(), &[]);
         assert!(click(&ctx, "motion_track_next_recovery", |ui| {
             controls.saved_path(ui, &track);

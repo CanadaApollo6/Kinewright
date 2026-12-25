@@ -3,7 +3,9 @@
 //! Every error here is the mean colour difference from the original patch divided by the patch's
 //! own contrast. Zero is identical and one is no better than a flat colour.
 
-use super::{RgbaImage, Sample, TrackMotion, similarity::Pose, similarity::rounded};
+use super::{
+    RgbaImage, Sample, TrackMotion, TrackingProgress, similarity::Pose, similarity::rounded,
+};
 
 /// The largest error a returning subject may have.
 const LIMIT: f64 = 0.40;
@@ -13,15 +15,20 @@ const MARGIN: f64 = 0.20;
 const CONFIRM: usize = 4;
 /// Smaller boxes hold too little detail to recognise across a whole picture.
 const SMALLEST_SIDE: f64 = 8.0;
+/// Pixels in the widest usual picture, 16:9. A taller one is searched in larger blocks.
+const WIDE_PICTURE: u32 = 384 * 216;
 /// Turns further apart than this count as different answers.
 const DISTINCT_DEGREES: f64 = 45.0;
 const TURNS: u8 = 30;
 const SCALES: [f64; 7] = [1.0, 0.8, 1.25, 0.65, 1.55, 0.5, 2.0];
 /// Places compared at full detail in each picture.
 const PLACES: usize = 6;
+/// The same, when the first ones all turn out to be the same place.
+const MOST_PLACES: usize = 48;
 /// Points that settle whether a place deserves a full look.
 const PROBE: usize = 16;
 
+#[derive(Clone, Copy)]
 pub(super) struct Place {
     pub pose: Pose,
     pub error: f64,
@@ -100,8 +107,20 @@ struct Layout {
     offsets: Vec<isize>,
 }
 
+/// The search for this gap, started on first use. There is none for a box without enough detail.
+pub(super) fn running<'a, 'b>(
+    recovery: &'b mut Option<Option<Recovery<'a>>>,
+    start: impl FnOnce() -> Result<Option<Recovery<'a>>, String>,
+) -> Result<Option<&'b mut Recovery<'a>>, String> {
+    if recovery.is_none() {
+        *recovery = Some(start()?);
+    }
+    Ok(recovery.as_mut().and_then(Option::as_mut))
+}
+
 /// One gap in a track, from the second lost sample until the subject is found.
-pub(super) struct Recovery {
+pub(super) struct Recovery<'a> {
+    progress: &'a TrackingProgress,
     motion: TrackMotion,
     half: [f64; 2],
     factor: u32,
@@ -116,19 +135,26 @@ pub(super) struct Recovery {
     trail: Vec<(Pose, Sample)>,
 }
 
-impl Recovery {
-    /// `half` is half the box in preview pixels at the subject's starting size.
+impl<'a> Recovery<'a> {
+    /// `half` is half the box in preview pixels at the subject's starting size, and `scale` is
+    /// its size when it was last seen.
     pub(super) fn new(
         seed: &RgbaImage,
         pose: Pose,
+        scale: f64,
         half: [f64; 2],
         motion: TrackMotion,
+        progress: &'a TrackingProgress,
     ) -> Option<Self> {
-        let side = 2.0 * half[0].min(half[1]) + 1.0;
-        if side < SMALLEST_SIDE {
+        let mut factor = rounded(shortest_side(half) / 6.0).clamp(2, 4);
+        // Search at most half as many blocks again as a wide picture has.
+        let most = WIDE_PICTURE * 3 / 2 / factor.unsigned_abs().pow(2);
+        while (seed.width / factor.unsigned_abs()) * (seed.height / factor.unsigned_abs()) > most {
+            factor += 1;
+        }
+        if !detailed(half, pose.scale.min(scale), factor) {
             return None;
         }
-        let factor = rounded(side / 6.0).clamp(2, 4);
         let blocks = half.map(|h| rounded(h / f64::from(factor)).clamp(1, 5));
         let axis = |i: usize| {
             let n = blocks[i];
@@ -157,6 +183,7 @@ impl Recovery {
         let ceiling: i32 = colors.iter().map(|&color| difference(color, mean)).sum();
         let probe = i32::try_from(PROBE).ok()?.min(count);
         Some(Self {
+            progress,
             motion,
             half,
             factor,
@@ -169,20 +196,25 @@ impl Recovery {
         })
     }
 
+    /// How far a place can be from the middle of the nearest block that was searched, counting
+    /// the pixels past the last whole block.
+    fn reach(&self) -> u32 {
+        (2 * self.factor - 1).max(self.factor + 2)
+    }
+
     /// Record how closely anything else resembled the subject in a picture that shows it.
     pub(super) fn compare(
         &mut self,
         image: &RgbaImage,
         subject: Pose,
-        refine: impl Fn(&RgbaImage, Pose) -> Place,
-    ) {
-        let other = self
-            .places(image, subject, refine)
-            .into_iter()
-            .find(|place| self.distinct(place.pose, subject));
-        self.rival = self
-            .rival
-            .min(other.map_or(f64::INFINITY, |place| place.error));
+        refine: impl Fn(&RgbaImage, Pose, u32) -> Place,
+    ) -> Result<(), String> {
+        if self.rival >= MARGIN
+            && let Some((_, other)) = self.rank(image, subject, Some(subject), refine)?
+        {
+            self.rival = self.rival.min(other);
+        }
+        Ok(())
     }
 
     /// Search one more picture. Returns the last pose and the samples from the frame where the
@@ -191,87 +223,125 @@ impl Recovery {
         &mut self,
         image: &RgbaImage,
         prior: Pose,
-        refine: impl Fn(&RgbaImage, Pose) -> Place,
+        refine: impl Fn(&RgbaImage, Pose, u32) -> Place,
         sample: impl FnOnce(Pose) -> Option<Sample>,
-    ) -> Option<(Pose, Vec<Sample>)> {
-        let last = self.trail.last().map_or(prior, |&(pose, _)| pose);
-        let found = self.winner(image, prior, refine).and_then(|mut pose| {
-            // Stay on the same turn, so a subject near half a revolution does not spin around.
-            pose.degrees -= 360.0 * ((pose.degrees - last.degrees) / 360.0).round();
-            Some((pose, sample(pose)?))
-        });
-        let Some((pose, sample)) = found else {
+    ) -> Result<Option<(Pose, Vec<Sample>)>, String> {
+        let Some(found) = self.winner(image, prior, refine)? else {
             self.trail.clear();
-            return None;
+            return Ok(None);
+        };
+        // Stay on the same turn, so a subject near half a revolution does not spin around.
+        let near = |last: Pose| Pose {
+            degrees: found.degrees - 360.0 * ((found.degrees - last.degrees) / 360.0).round(),
+            ..found
         };
         let reach = [image.width, image.height].map(|side| f64::from(side) * 0.1);
-        if !pose.follows(last, reach) {
+        let next = self
+            .trail
+            .last()
+            .map(|&(last, _)| (near(last), last))
+            .filter(|(pose, last)| pose.follows(*last, reach));
+        let pose = next.map_or_else(
+            || {
+                self.trail.clear();
+                near(prior)
+            },
+            |(pose, _)| pose,
+        );
+        let Some(sample) = sample(pose) else {
             self.trail.clear();
-        }
+            return Ok(None);
+        };
         self.trail.push((pose, sample));
-        (self.trail.len() == CONFIRM)
-            .then(|| (pose, self.trail.drain(..).map(|(_, s)| s).collect()))
+        if self.trail.len() < CONFIRM {
+            return Ok(None);
+        }
+        let mut path: Vec<_> = self.trail.drain(..).map(|(_, sample)| sample).collect();
+        path[0].recovered = true;
+        Ok(Some((pose, path)))
     }
 
     fn winner(
         &self,
         image: &RgbaImage,
         prior: Pose,
-        refine: impl Fn(&RgbaImage, Pose) -> Place,
-    ) -> Option<Pose> {
+        refine: impl Fn(&RgbaImage, Pose, u32) -> Place,
+    ) -> Result<Option<Pose>, String> {
         if self.rival < MARGIN {
-            return None;
+            return Ok(None);
         }
-        let places = self.places(image, prior, refine);
-        let best = places.first()?;
-        let next = places.get(1).map_or(f64::INFINITY, |place| place.error);
-        (best.error <= LIMIT && best.error + MARGIN <= next.min(self.rival)).then_some(best.pose)
+        let ranked = self.rank(image, prior, None, refine)?;
+        Ok(ranked.and_then(|(best, next)| {
+            (best.error <= LIMIT
+                && best.error + MARGIN <= next.min(self.rival)
+                && detailed(self.half, best.pose.scale, self.factor.cast_signed()))
+            .then_some(best.pose)
+        }))
     }
 
     fn distinct(&self, a: Pose, b: Pose) -> bool {
-        let scale = a.scale.min(b.scale);
+        let scale = a.scale.max(b.scale);
         let turn = (a.degrees - b.degrees).rem_euclid(360.0);
         (0..2).any(|i| (a.center[i] - b.center[i]).abs() > self.half[i] * scale)
             || (self.motion.rotation() && turn.min(360.0 - turn) > DISTINCT_DEGREES)
     }
 
-    /// Distinct places ordered by how closely they match at full detail.
-    fn places(
+    /// The subject's place, or the best one when that is unknown, and the error of the best other
+    /// place. That error is zero when no other place was found but some were left unchecked.
+    fn rank(
         &self,
         image: &RgbaImage,
         prior: Pose,
-        refine: impl Fn(&RgbaImage, Pose) -> Place,
-    ) -> Vec<Place> {
-        let mut rough = self.scan(&Small::new(image, self.factor), prior);
+        subject: Option<Pose>,
+        refine: impl Fn(&RgbaImage, Pose, u32) -> Place,
+    ) -> Result<Option<(Place, f64)>, String> {
+        let mut rough = self.scan(&Small::new(image, self.factor), prior)?;
         rough.sort_unstable_by_key(|&(sum, _)| sum);
-        let mut kept: Vec<Pose> = Vec::new();
+        let mut tried: Vec<Pose> = Vec::new();
+        let mut places: Vec<Place> = Vec::new();
+        let mut ranked: Option<(Place, f64)> = None;
         for (_, pose) in rough {
-            if kept.iter().all(|&other| self.distinct(pose, other)) {
-                kept.push(pose);
-                if kept.len() == PLACES {
+            if !tried.iter().all(|&other| self.distinct(pose, other)) {
+                continue;
+            }
+            if tried.len() >= PLACES
+                && let Some((best, next)) = ranked
+            {
+                if next.is_finite() || best.error > LIMIT {
                     break;
                 }
+                if tried.len() == MOST_PLACES {
+                    return Ok(Some((best, 0.0)));
+                }
             }
+            self.progress.check_cancelled()?;
+            tried.push(pose);
+            places.push(refine(image, pose, self.reach()));
+            ranked = self.compared(&places, subject);
         }
-        let mut places: Vec<_> = kept.into_iter().map(|pose| refine(image, pose)).collect();
-        places.sort_by(|a, b| a.error.total_cmp(&b.error));
-        let mut result: Vec<Place> = Vec::new();
-        for place in places {
-            if result
-                .iter()
-                .all(|other| self.distinct(place.pose, other.pose))
-            {
-                result.push(place);
-            }
-        }
-        result
+        Ok(ranked)
+    }
+
+    fn compared(&self, places: &[Place], subject: Option<Pose>) -> Option<(Place, f64)> {
+        let known = subject.map(|pose| Place { pose, error: 0.0 });
+        let best = known.or_else(|| {
+            let best = places.iter().min_by(|a, b| a.error.total_cmp(&b.error));
+            best.copied()
+        })?;
+        let next = places
+            .iter()
+            .filter(|place| self.distinct(place.pose, best.pose))
+            .map(|place| place.error)
+            .fold(f64::INFINITY, f64::min);
+        Some((best, next))
     }
 
     /// The best pose in every block of the picture, separately for each quarter of a turn.
-    fn scan(&self, small: &Small, prior: Pose) -> Vec<(i32, Pose)> {
+    fn scan(&self, small: &Small, prior: Pose) -> Result<Vec<(i32, Pose)>, String> {
         let area = small.width * small.height;
         let mut best = vec![(self.ceiling, prior); area * 4];
         for (sector, pose) in self.poses(prior) {
+            self.progress.check_cancelled()?;
             let Some(layout) = small.layout(&self.points, pose, f64::from(self.factor)) else {
                 continue;
             };
@@ -286,7 +356,8 @@ impl Recovery {
                 }
             }
         }
-        best.into_iter()
+        Ok(best
+            .into_iter()
             .zip(
                 (0..small.height)
                     .flat_map(|y| (0..small.width).map(move |x| [x, y]))
@@ -300,7 +371,7 @@ impl Recovery {
                 });
                 (sum, Pose { center, ..pose })
             })
-            .collect()
+            .collect())
     }
 
     /// Every size and angle the selected channels allow, with its quarter of a turn.
@@ -321,7 +392,10 @@ impl Recovery {
                     degrees: prior.degrees + turned,
                     ..prior
                 })
-                .filter(|pose| (0.1..=10.0).contains(&pose.scale))
+                .filter(|pose| {
+                    (0.1..=10.0).contains(&pose.scale)
+                        && detailed(self.half, pose.scale, self.factor.cast_signed())
+                })
                 .map(move |pose| (usize::from(turn * 4 / TURNS), pose))
         })
     }
@@ -347,6 +421,16 @@ impl Recovery {
     }
 }
 
+/// The shorter side of the box in preview pixels at its starting size.
+fn shortest_side(half: [f64; 2]) -> f64 {
+    2.0 * half[0].min(half[1]) + 1.0
+}
+
+/// Whether the box still has enough pixels and blocks at this size.
+fn detailed(half: [f64; 2], scale: f64, factor: i32) -> bool {
+    shortest_side(half) * scale >= SMALLEST_SIDE.max(2.0 * f64::from(factor))
+}
+
 /// The middle of a block, in pixels from its first pixel.
 fn middle(factor: u32) -> f64 {
     f64::from(factor - 1) / 2.0
@@ -355,3 +439,6 @@ fn middle(factor: u32) -> f64 {
 fn difference(a: [i32; 3], b: [i32; 3]) -> i32 {
     (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()
 }
+
+#[cfg(test)]
+mod tests;

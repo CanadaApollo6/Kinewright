@@ -661,7 +661,7 @@ impl Controls {
             }
         }
         if let Some(tracked) = self.review_track() {
-            let found = recovered_frames(&tracked.plan.samples, &tracked.args.corrections);
+            let found = recovered_frames(&tracked.plan.samples);
             recovery_button(ui, &found, &mut self.frame);
         }
         if let Some(tracked) = self.review_track()
@@ -773,12 +773,7 @@ impl Controls {
         let painter = ui.painter().with_clip_rect(rect);
         if let Some(tracked) = self.review_track() {
             paint_path(&painter, rect, &tracked.plan.samples);
-            paint_recoveries(
-                &painter,
-                rect,
-                &tracked.plan.samples,
-                &tracked.args.corrections,
-            );
+            paint_recoveries(&painter, rect, &tracked.plan.samples);
         }
         paint_corrections(&painter, rect, &self.corrections);
         if let Some(pose) = self.box_at() {
@@ -904,7 +899,7 @@ impl Controls {
             .iter()
             .filter(|sample| sample.held)
             .count();
-        let found = recovered_frames(&tracked.plan.samples, &tracked.args.corrections).len();
+        let found = recovered_frames(&tracked.plan.samples).len();
         ui.colored_label(
             color::ACCENT,
             format!(
@@ -1222,7 +1217,6 @@ fn sample_list(
     first: TimeCode,
     mut frame: TimeCode,
 ) -> TimeCode {
-    let found = recovered_frames(samples, corrections);
     ui.collapsing("Inspect samples", |ui| {
         egui::ScrollArea::vertical()
             .id_salt(salt)
@@ -1241,7 +1235,7 @@ fn sample_list(
                         "correction".into()
                     } else if corrected {
                         format!("correction · {confidence:.0}% match")
-                    } else if found.contains(&sample.frame) {
+                    } else if sample.recovered {
                         format!("found again · {confidence:.0}% match")
                     } else {
                         format!("confidence {confidence:.0}%")
@@ -1284,14 +1278,8 @@ fn paint_path(painter: &egui::Painter, rect: egui::Rect, samples: &[Sample]) {
     }
 }
 
-fn paint_recoveries(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    samples: &[Sample],
-    corrections: &[Correction],
-) {
-    let found = recovered_frames(samples, corrections);
-    for sample in samples.iter().filter(|s| found.contains(&s.frame)) {
+fn paint_recoveries(painter: &egui::Painter, rect: egui::Rect, samples: &[Sample]) {
+    for sample in samples.iter().filter(|s| s.recovered) {
         painter.circle_stroke(
             point(rect, sample.center),
             5.0,
@@ -1464,6 +1452,7 @@ mod tests {
             confidence: 9000,
             held,
             pose_carried,
+            recovered: false,
         }
     }
 
@@ -1496,6 +1485,7 @@ mod tests {
                 confidence: 10_000,
                 held: false,
                 pose_carried: false,
+                recovered: false,
             }],
             operations: vec![Operation::MoveClip {
                 clip: GRAPHIC,
@@ -1515,6 +1505,7 @@ mod tests {
             confidence: 9500,
             held: false,
             pose_carried: false,
+            recovered: false,
         });
         plan
     }
@@ -2008,21 +1999,21 @@ mod tests {
     fn next_recovery_visits_only_places_the_tracker_found_and_wraps() {
         let ctx = egui::Context::default();
         let mut controls = controls();
-        controls.corrections = vec![Correction {
-            frame: TimeCode(80),
-            center: [3000, 4000],
-        }];
         let mut plan = plan();
+        // The hold at 75 ends where the subject was, without a search.
         plan.samples = [
-            (50, false),
-            (60, true),
-            (70, false),
-            (75, true),
-            (80, false),
-            (90, true),
-            (100, false),
+            (50, false, false),
+            (60, true, false),
+            (70, false, true),
+            (75, true, false),
+            (80, false, false),
+            (90, true, false),
+            (100, false, true),
         ]
-        .map(|(frame, held)| sample(frame, held, false))
+        .map(|(frame, held, recovered)| Sample {
+            recovered,
+            ..sample(frame, held, false)
+        })
         .into();
         controls.tracked = Some(Tracked {
             args: controls.args(GRAPHIC).unwrap(),

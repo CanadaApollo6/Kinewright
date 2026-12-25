@@ -60,7 +60,7 @@ fn details(name: &str, path: &MotionTrack) -> serde_json::Value {
         "name":name, "source_clip":path.source_clip, "motion":path.motion, "center":path.center,
         "box_size":path.box_size, "step_frames":path.step_frames, "corrections":path.corrections,
         "samples":path.samples, "held_frames":frames(|s|s.held),
-        "recovered_frames":recovered_frames(&path.samples, &path.corrections),
+        "recovered_frames":recovered_frames(&path.samples),
         "carried_pose_frames":frames(|s|s.pose_carried),
         "followers":path.followers.iter().map(|f|json!({"clip":f.clip,"effect":f.effect,"target":super::target(f)})).collect::<Vec<_>>()
     })

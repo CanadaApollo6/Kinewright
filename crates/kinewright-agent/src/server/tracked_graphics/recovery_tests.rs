@@ -64,7 +64,7 @@ fn a_subject_returning_across_the_picture_is_found_without_a_click() {
     let (doc, media, args) = film(14, |i| leaves_and_returns(i, 8));
     let result = tracked(&doc, &media, &args);
     assert_eq!(held(&result.samples), [4, 5, 6, 7]);
-    assert_eq!(recovered_frames(&result.samples, &[]), [TimeCode(18)]);
+    assert_eq!(recovered_frames(&result.samples), [TimeCode(18)]);
     for (i, sample) in (0..).zip(&result.samples).filter(|(_, s)| !s.held) {
         let expected = point(leaves_and_returns(i, 8)[0].0);
         assert!(
@@ -134,14 +134,14 @@ fn a_correction_wins_over_a_recovery() {
     });
     let result = tracked(&doc, &media, &args);
     assert_eq!(
-        recovered_frames(&result.samples, &args.corrections),
+        recovered_frames(&result.samples),
         [TimeCode(18)]
     );
     assert!(result.samples[12].center[0].abs_diff(clicked[0]) < 27);
 
     args.corrections[0].frame = TimeCode(FIRST + 8);
     let result = tracked(&doc, &media, &args);
-    assert_eq!(recovered_frames(&result.samples, &args.corrections), []);
+    assert_eq!(recovered_frames(&result.samples), []);
     assert!(result.samples[8].center[0].abs_diff(clicked[0]) < 27);
 }
 
@@ -207,4 +207,112 @@ fn retracking_a_saved_path_finds_the_subject_and_moves_its_followers() {
     let moved = i64::from(point([290, 150])[0]) - i64::from(args.center[0]) - 50;
     assert!(x.value_at(TimeCode(8)).unwrap().abs_diff(moved) <= 13);
     assert_eq!(x.value_at(TimeCode(7)), x.value_at(TimeCode(3)));
+}
+
+/// The subject comes back upside down for three frames, then across the picture at its first angle.
+#[test]
+fn a_dropped_trail_does_not_carry_its_turn_into_the_next_one() {
+    let (mut doc, media, mut args) = film(14, |i| {
+        let mut cards = leaves_and_returns(i, 6);
+        match i {
+            6..9 => cards[0] = ([190 - i, 110], 166.0 + 16.0 * f64::from(i - 6), 1.0),
+            9.. => cards[0] = ([290 - i, 150], 3.0 * f64::from(i - 9), 1.0),
+            _ => {}
+        }
+        cards
+    });
+    args.motion = TrackMotion::PositionRotation;
+    place_on_subject(&mut doc);
+    let result = tracked(&doc, &media, &args);
+    assert_eq!(held(&result.samples), [4, 5, 6, 7, 8]);
+    for (i, sample) in (0..).zip(&result.samples[9..]) {
+        let expected = 300 * i;
+        assert!(
+            sample.rotation_centidegrees.abs_diff(expected) < 300,
+            "{sample:?}, expected {expected}"
+        );
+    }
+}
+
+/// The subject shrinks to `size` over eight frames, leaves, and `after` is shown from frame 12.
+fn shrinks_away(size: f64, after: Option<f64>) -> (Document, NoopMedia, TrackGraphicArgs) {
+    let (mut doc, media, mut args) = film(20, |i| {
+        if i < 8 {
+            let scale = size.powf(f64::from(i) / 7.0);
+            vec![([80 + 2 * i, 60 + i], 0.0, scale)]
+        } else if let (12.., Some(scale)) = (i, after) {
+            vec![([290 - 2 * (i - 12), 150], 0.0, scale)]
+        } else {
+            Vec::new()
+        }
+    });
+    args.motion = TrackMotion::PositionScale;
+    place_on_subject(&mut doc);
+    (doc, media, args)
+}
+
+#[test]
+fn a_shrunken_subject_is_not_matched_to_a_speck() {
+    // The box is 24 pixels high, so 10 when the subject leaves and 7 on the speck.
+    let (doc, media, args) = shrinks_away(0.4, Some(0.3));
+    let result = tracked(&doc, &media, &args);
+    assert_eq!(held(&result.samples), (8..20).collect::<Vec<_>>());
+
+    let (doc, media, args) = shrinks_away(0.4, Some(0.4));
+    let result = tracked(&doc, &media, &args);
+    assert_eq!(held(&result.samples), (8..12).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_subject_lost_as_a_speck_stays_held() {
+    let (doc, media, args) = shrinks_away(0.3, Some(0.4));
+    let result = tracked(&doc, &media, &args);
+    assert_eq!(held(&result.samples), (8..20).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_subject_returning_at_the_bottom_edge_of_a_wide_picture_is_found() {
+    let row = |i| if i < 4 { 60 + i } else { 151 };
+    let (doc, mut media, mut args) = film(14, |i| {
+        let mut cards = leaves_and_returns(i, 8);
+        for card in &mut cards {
+            card.0[1] = row(i);
+        }
+        cards
+    });
+    for image in media.thumbnail_frames.values_mut() {
+        image.height = 162;
+        image.pixels.truncate(384 * 162 * 4);
+    }
+    let y = |row: i32| u16::try_from((row * 10_000 + 5000) / 162).unwrap();
+    args.center[1] = y(60);
+    args.box_size = [1100, 1300];
+    let result = tracked(&doc, &media, &args);
+    assert_eq!(held(&result.samples), [4, 5, 6, 7]);
+    for sample in &result.samples[8..] {
+        assert!(sample.center[1].abs_diff(y(151)) <= 31, "{sample:?}");
+    }
+}
+
+#[test]
+fn only_a_search_of_the_whole_picture_counts_as_a_recovery() {
+    // Covered for one frame, then in view again where it was.
+    let (doc, media, args) = film(14, |i| match i {
+        6 => Vec::new(),
+        _ => vec![([80 + 2 * i, 60 + i], 0.0, 1.0)],
+    });
+    let result = tracked(&doc, &media, &args);
+    assert_eq!(held(&result.samples), [6]);
+    assert_eq!(recovered_frames(&result.samples), []);
+
+    // Back in the same place, but turned too far to follow without a search.
+    let (mut doc, media, mut args) = film(14, |i| match i {
+        4..7 => Vec::new(),
+        _ => vec![([80, 60], if i < 4 { 0.0 } else { 90.0 }, 1.0)],
+    });
+    args.motion = TrackMotion::PositionRotation;
+    place_on_subject(&mut doc);
+    let result = tracked(&doc, &media, &args);
+    assert_eq!(held(&result.samples), [4, 5, 6]);
+    assert_eq!(recovered_frames(&result.samples), [TimeCode(17)]);
 }

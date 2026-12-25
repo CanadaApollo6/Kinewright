@@ -339,6 +339,7 @@ mod tests {
             confidence: 10_000,
             held,
             pose_carried: false,
+            recovered: false,
         }
     }
 
