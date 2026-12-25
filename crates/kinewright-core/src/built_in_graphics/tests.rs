@@ -1,0 +1,292 @@
+use super::*;
+use crate::{ClipContent, Document, title_layout};
+
+const LONG: &str = "Featherstonehaugh-Adeyemi";
+const SIZES: [(u32, u32); 7] = [
+    (1_920, 1_080),
+    (1_080, 1_920),
+    (1_080, 1_080),
+    (3_840, 2_160),
+    (1_080, 1_350),
+    (640, 360),
+    (2_560, 1_080),
+];
+
+fn build(graphic: BuiltInGraphic, size: (u32, u32), fields: &[GraphicField]) -> BuiltGraphic {
+    graphic
+        .build(size, Rational::default(), fields)
+        .unwrap_or_else(|reason| panic!("{graphic:?} at {size:?}: {reason}"))
+}
+
+/// Every text field set to `text`.
+fn all_set_to(graphic: BuiltInGraphic, text: &str) -> Vec<GraphicField> {
+    let mut fields = graphic.fields();
+    for field in &mut fields {
+        if let GraphicValue::Text(value) = &mut field.value {
+            text.clone_into(value);
+        }
+    }
+    fields
+}
+
+fn document(shot: &CompositeShot) -> Document {
+    Document {
+        fps: shot.fps,
+        resolution: shot.resolution,
+        duration: shot.duration,
+        tracks: shot.tracks.clone(),
+        ..Document::default()
+    }
+}
+
+/// Where each layer rests, worked out from what it stores: the box around its
+/// text, or the whole solid.
+fn resting(shot: &CompositeShot, solids: bool) -> Vec<(String, [f64; 4])> {
+    let (width, height) = (f64::from(shot.resolution.0), f64::from(shot.resolution.1));
+    let mut boxes = Vec::new();
+    for track in &shot.tracks {
+        let clip = &track.clips[0];
+        let drawn = match &clip.content {
+            ClipContent::Title(title) if !solids => {
+                let bounds = title_layout(title, shot.resolution).unwrap().text_bounds;
+                [bounds.left, bounds.top, bounds.right, bounds.bottom].map(f64::from)
+            }
+            ClipContent::Solid(_) if solids => [0.0, 0.0, width, height],
+            _ => continue,
+        };
+        let middle = TimeCode(shot.duration.0 / 2 - clip.timeline_start.0);
+        let read = |name: &str, neutral: f64, whole: f64| {
+            let transform = clip.effects.iter().find(|e| e.name == "transform");
+            let value = transform.and_then(|transform| {
+                transform.keyframes.get(name).map_or_else(
+                    || match transform.parameters.get(name) {
+                        Some(crate::ParamValue::Integer(value)) => Some(*value),
+                        _ => None,
+                    },
+                    |curve| curve.value_at(middle),
+                )
+            });
+            #[allow(clippy::cast_precision_loss)]
+            value.map_or(neutral, |value| value as f64 / whole)
+        };
+        let scale = read("scale_fine_hundredths", 1.0, 10_000.0);
+        let place = |value: f64, axis: &str, extent: f64| {
+            let anchor = read(&format!("anchor_{axis}_basis_points"), 0.5, 10_000.0) * extent;
+            let scale = scale * read(&format!("scale_{axis}_percent"), 1.0, 100.0);
+            let offset = read(&format!("{axis}_basis_points"), 0.0, 10_000.0) * extent;
+            anchor + (value - anchor) * scale + offset
+        };
+        let [left, top, right, bottom] = drawn;
+        boxes.push((
+            track.name.clone().unwrap(),
+            [
+                place(left, "x", width),
+                place(top, "y", height),
+                place(right, "x", width),
+                place(bottom, "y", height),
+            ],
+        ));
+    }
+    boxes
+}
+
+fn resting_text(shot: &CompositeShot) -> Vec<(String, [f64; 4])> {
+    resting(shot, false)
+}
+
+#[test]
+fn text_rests_inside_its_panel_in_every_shape() {
+    for graphic in [
+        BuiltInGraphic::LowerThird,
+        BuiltInGraphic::Callout,
+        BuiltInGraphic::BigStatistic,
+    ] {
+        for size in SIZES {
+            for text in ["A", LONG, "A much longer line than anyone would plan for"] {
+                let shot = build(graphic, size, &all_set_to(graphic, text)).shot;
+                let solids = resting(&shot, true);
+                let (_, panel) = solids.iter().find(|(name, _)| name == "Panel").unwrap();
+                for (name, text_box) in resting_text(&shot) {
+                    assert!(
+                        text_box[0] > panel[0]
+                            && text_box[1] > panel[1]
+                            && text_box[2] < panel[2]
+                            && text_box[3] < panel[3],
+                        "{graphic:?} {size:?} {name} {text:?}: {text_box:?} in {panel:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_graphic_is_a_legal_timeline_with_named_fields() {
+    for graphic in BuiltInGraphic::ALL {
+        for size in SIZES {
+            let built = build(graphic, size, &graphic.fields());
+            document(&built.shot).validate().unwrap();
+            assert_eq!(
+                built.tight_text,
+                Vec::<String>::new(),
+                "{graphic:?} {size:?}"
+            );
+            let TemplateFields::Selected(fields) = &built.shot.template_fields else {
+                panic!("the fields are named");
+            };
+            built
+                .shot
+                .template_fields
+                .validate(built.shot.id, &built.shot.tracks)
+                .unwrap();
+            let names: Vec<_> = fields.iter().map(|field| field.name.clone()).collect();
+            let expected: Vec<_> = graphic.fields().into_iter().map(|f| f.name).collect();
+            assert_eq!(names, expected);
+        }
+    }
+}
+
+#[test]
+fn text_stays_in_the_safe_area_and_apart_in_every_shape() {
+    for graphic in BuiltInGraphic::ALL {
+        for size in SIZES {
+            for text in [
+                "A",
+                LONG,
+                "Two words",
+                "A much longer line than anyone would plan for",
+            ] {
+                let built = build(graphic, size, &all_set_to(graphic, text));
+                let (width, height) = (f64::from(size.0), f64::from(size.1));
+                let portrait = height >= width * 1.2;
+                let (left, right) = (width * 0.08, width * if portrait { 0.86 } else { 0.92 });
+                let (top, bottom) = if portrait {
+                    (height * 0.12, height * 0.8)
+                } else {
+                    (height * 0.08, height * 0.92)
+                };
+                let boxes = resting_text(&built.shot);
+                for (name, [l, t, r, b]) in &boxes {
+                    assert!(
+                        *l >= left - 2.0
+                            && *r <= right + 2.0
+                            && *t >= top - 2.0
+                            && *b <= bottom + 2.0,
+                        "{graphic:?} {size:?} {name} {text:?}: {l} {t} {r} {b}"
+                    );
+                }
+                for (index, (name, a)) in boxes.iter().enumerate() {
+                    for (other, b) in &boxes[index + 1..] {
+                        let across = a[2].min(b[2]) - a[0].max(b[0]);
+                        let down = a[3].min(b[3]) - a[1].max(b[1]);
+                        assert!(
+                            across <= 2.0 || down <= 2.0,
+                            "{graphic:?} {size:?} {text:?}: {name} and {other} overlap by {across}x{down}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_same_request_gives_the_same_shot() {
+    for graphic in BuiltInGraphic::ALL {
+        let fields = all_set_to(graphic, LONG);
+        let json = |size| serde_json::to_string(&build(graphic, size, &fields).shot).unwrap();
+        assert_eq!(json((1_080, 1_920)), json((1_080, 1_920)));
+        assert_ne!(json((1_080, 1_920)), json((1_920, 1_080)));
+    }
+}
+
+#[test]
+fn text_too_long_for_its_place_is_named_and_kept_whole() {
+    let mut fields = BuiltInGraphic::LowerThird.fields();
+    let long = "W".repeat(90);
+    fields[0].value = GraphicValue::Text(long.clone());
+    let built = build(BuiltInGraphic::LowerThird, (1_920, 1_080), &fields);
+    assert_eq!(built.tight_text, ["Name"]);
+    let title = built.shot.tracks[2].clips[0].content.title().unwrap();
+    assert_eq!(title.text, long);
+}
+
+#[test]
+fn blank_text_leaves_its_layer_out_and_closes_the_gap() {
+    let size = (1_920, 1_080);
+    let graphic = BuiltInGraphic::PlayerComparison;
+    let mut fields = graphic.fields();
+    let whole = build(graphic, size, &fields);
+    for field in &mut fields {
+        if field.name.starts_with("Row 3") {
+            field.value = GraphicValue::Text(" ".to_owned());
+        }
+    }
+    let shorter = build(graphic, size, &fields);
+    let names = |built: &BuiltGraphic| -> Vec<String> {
+        built
+            .shot
+            .tracks
+            .iter()
+            .filter_map(|t| t.name.clone())
+            .collect()
+    };
+    assert_eq!(names(&whole).len(), names(&shorter).len() + 4);
+    assert!(!names(&shorter).contains(&"Row 3 label".to_owned()));
+    let extent = |built: &BuiltGraphic| {
+        let boxes = resting_text(&built.shot);
+        boxes.iter().map(|b| b.1[3]).fold(0.0, f64::max)
+            - boxes.iter().map(|b| b.1[1]).fold(f64::MAX, f64::min)
+    };
+    assert!(extent(&shorter) + 80.0 < extent(&whole));
+}
+
+#[test]
+fn long_words_break_after_a_hyphen_before_they_shrink() {
+    let mut fields = BuiltInGraphic::PlayerComparison.fields();
+    fields[1].value = GraphicValue::Text(LONG.to_owned());
+    let built = build(BuiltInGraphic::PlayerComparison, (1_080, 1_920), &fields);
+    let name = built
+        .shot
+        .tracks
+        .iter()
+        .find(|track| track.name.as_deref() == Some("Left name"))
+        .unwrap();
+    assert_eq!(
+        name.clips[0].content.title().unwrap().text,
+        "Featherstonehaugh-\nAdeyemi"
+    );
+    assert_eq!(built.tight_text, Vec::<String>::new());
+}
+
+#[test]
+fn a_frame_too_small_for_text_and_foreign_fields_are_refused() {
+    let graphic = BuiltInGraphic::Callout;
+    assert!(
+        graphic
+            .build((100, 100), Rational::default(), &graphic.fields())
+            .is_err()
+    );
+    let foreign = BuiltInGraphic::EndCard.fields();
+    assert!(
+        graphic
+            .build((1_920, 1_080), Rational::default(), &foreign)
+            .is_err()
+    );
+}
+
+#[test]
+fn moves_take_the_same_time_at_every_frame_rate() {
+    for (rate, frames) in [(24, 120), (30, 150), (60, 300)] {
+        let fps = Rational::new(rate, 1).unwrap();
+        let graphic = BuiltInGraphic::LowerThird;
+        let shot = graphic
+            .build((1_920, 1_080), fps, &graphic.fields())
+            .unwrap()
+            .shot;
+        assert_eq!(shot.duration, TimeCode(frames));
+        let post = &shot.tracks[1].clips[0].effects[0].keyframes["scale_y_percent"];
+        let arrives = post.keyframes[1].at.0;
+        assert_eq!(arrives, (i64::from(rate) * 52 + 50) / 100);
+    }
+}
