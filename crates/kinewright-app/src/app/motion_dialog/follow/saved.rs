@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use eframe::egui;
 use kinewright_agent::tracked_graphics::{
-    self, Correction, GraphicPlan, Sample,
+    self, Correction, GraphicPlan, Sample, recovered_frames,
     shared::{self, Target},
 };
 use kinewright_core::{
@@ -11,9 +11,9 @@ use kinewright_core::{
 };
 
 use super::{
-    Controls, PreviewKey, Request, Staged, clip_label, correction_chips, insert_correction,
-    motion_channels, motion_details, normalized, paint_box, paint_corrections, paint_path,
-    sample_list,
+    Controls, PreviewKey, Request, Staged, clip_label, correction_chips, found_again,
+    insert_correction, motion_channels, motion_details, normalized, paint_box, paint_corrections,
+    paint_path, paint_recoveries, recovery_button, sample_list,
 };
 use crate::theme::color;
 
@@ -316,10 +316,14 @@ impl Controls {
         }
         let held = track.samples.iter().filter(|s| s.held).count();
         let carried = track.samples.iter().filter(|s| s.pose_carried).count();
+        let found = recovered_frames(&track.samples, &track.corrections).len();
         if held + carried > 0 {
             ui.colored_label(
                 color::STATUS_WARNING,
-                format!("Saved path · {held} held · {carried} with size and angle carried over"),
+                format!(
+                    "Saved path · {held} held{} · {carried} with size and angle carried over",
+                    found_again(found)
+                ),
             );
         }
     }
@@ -487,6 +491,10 @@ impl Controls {
             let scrub = ui.add(egui::Slider::new(&mut self.saved.frame.0, first.0..=last.0));
             crate::mixer_ui::record_strip_rect("motion_track_saved_frame", scrub.rect);
         });
+        let found = self
+            .shown_path()
+            .map(|(path, measured)| recovered_frames(&path.samples, measured));
+        recovery_button(ui, &found.unwrap_or_default(), &mut self.saved.frame);
         if let Some(pose) = self
             .shown_path()
             .and_then(|(path, _)| path.pose_at(self.saved.frame))
@@ -533,6 +541,7 @@ impl Controls {
             return;
         };
         paint_path(&painter, rect, &path.samples);
+        paint_recoveries(&painter, rect, &path.samples, measured);
         paint_corrections(&painter, rect, &self.saved.corrections);
         if let Some(mut pose) = path.pose_at(self.saved.frame) {
             if let Some(pick) = self
@@ -728,6 +737,7 @@ impl Controls {
             let samples = &corrected.plan.samples;
             let held = samples.iter().filter(|s| s.held).count();
             let carried = samples.iter().filter(|s| s.pose_carried).count();
+            let found = found_again(recovered_frames(samples, &corrected.key.corrections).len());
             let count = corrected.key.track.followers.len();
             ui.colored_label(
                 if held + carried > 0 {
@@ -736,7 +746,7 @@ impl Controls {
                     color::STATUS_SUCCESS
                 },
                 format!(
-                    "Correction ready · {count} linked target{} · {held} held · {carried} carried over · one undo step",
+                    "Correction ready · {count} linked target{} · {held} held{found} · {carried} carried over · one undo step",
                     plural(count)
                 ),
             );
@@ -1235,6 +1245,18 @@ mod tests {
             click_panel(&ctx, &mut controls, "motion_track_attach"),
             Some(Intent::Attach { .. })
         ));
+    }
+
+    #[test]
+    fn a_saved_path_jumps_to_the_place_where_the_subject_was_found_again() {
+        let ctx = egui::Context::default();
+        let mut track = track_with_hold_and_carry(Vec::new());
+        track.samples[2].pose_carried = false;
+        let mut controls = saved_controls(track.clone(), &[]);
+        assert!(click(&ctx, "motion_track_next_recovery", |ui| {
+            controls.saved_path(ui, &track);
+        }));
+        assert_eq!(controls.saved.frame, TimeCode(150));
     }
 
     #[test]

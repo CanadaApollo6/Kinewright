@@ -1,4 +1,8 @@
-use super::{MIN_CONTRAST, Ordering, RgbaImage, Sample, TimeCode, TrackingInput, TrackingProgress};
+use super::{
+    MIN_CONTRAST, Ordering, RgbaImage, Sample, TimeCode, TrackMotion, TrackingInput,
+    TrackingProgress,
+    recovery::{Place, Recovery},
+};
 
 #[expect(
     clippy::cast_possible_truncation,
@@ -11,19 +15,22 @@ pub(super) fn rounded(value: f64) -> i32 {
 const CORRECTION_RADIUS: f64 = 6.0;
 const SEARCH_STEP: f64 = 1.5;
 const PIXEL_EPSILON: f64 = 1e-9;
+/// The largest turn and change of size between samples.
+const MAX_TURN: f64 = 20.0;
+const ZOOM: std::ops::RangeInclusive<f64> = 0.75..=4.0 / 3.0;
 
 type Point = [f64; 2];
 type Rgb = [f64; 3];
 
 #[derive(Clone, Copy)]
-struct Pose {
-    center: Point,
-    scale: f64,
-    degrees: f64,
+pub(super) struct Pose {
+    pub center: Point,
+    pub scale: f64,
+    pub degrees: f64,
 }
 
 impl Pose {
-    fn project(self) -> impl Fn(Point) -> Point {
+    pub(super) fn project(self) -> impl Fn(Point) -> Point {
         let (sin, cos) = self.degrees.to_radians().sin_cos();
         let (a, b) = (self.scale * cos, self.scale * sin);
         move |[x, y]| {
@@ -36,6 +43,13 @@ impl Pose {
 
     fn within(self, center: Point, radius: Point) -> bool {
         (0..2).all(|i| (self.center[i] - center[i]).abs() <= radius[i] + PIXEL_EPSILON)
+    }
+
+    /// Whether the tracker could have moved here from the previous sample.
+    pub(super) fn follows(self, previous: Self, radius: Point) -> bool {
+        self.within(previous.center, radius)
+            && (self.degrees - previous.degrees).abs() <= MAX_TURN
+            && ZOOM.contains(&(self.scale / previous.scale))
     }
 
     fn moved(mut self, axis: usize, delta: f64) -> Self {
@@ -90,6 +104,7 @@ struct Patch {
     corners: [Point; 4],
     points: Vec<Point>,
     colors: Vec<Rgb>,
+    detail: f64,
     threshold: f64,
 }
 
@@ -106,6 +121,7 @@ impl Patch {
             corners: [[-x, -y], [-x, y], [x, -y], [x, y]],
             points,
             colors: Vec::new(),
+            detail: 0.0,
             threshold: 0.0,
         }
     }
@@ -128,6 +144,7 @@ impl Patch {
                 "Too little detail at frame {frame}. Choose a feature with distinct edges."
             ));
         }
+        self.detail = detail;
         self.threshold = 10_000.0 - (detail * 17.0).min(1500.0);
         Ok(())
     }
@@ -164,6 +181,42 @@ impl Patch {
         let trusted = score >= self.threshold && contrast(&colors) >= f64::from(MIN_CONTRAST);
         (u16::try_from(rounded(score)).unwrap_or_default(), trusted)
     }
+
+    /// The best nearby fit, starting from a rough place found across the whole picture.
+    fn settle(&self, image: &RgbaImage, rough: Pose) -> Place {
+        let pose = Search {
+            patch: self,
+            image,
+            prior: rough,
+            radius: [CORRECTION_RADIUS; 2],
+            recovery: false,
+        }
+        .fit();
+        let cost = self.cost(image, pose, 1, f64::INFINITY);
+        let detail = f64::from(u32::try_from(self.colors.len()).unwrap()) * 3.0 * self.detail;
+        Place {
+            pose,
+            error: cost / detail,
+        }
+    }
+}
+
+/// The last pictures that showed the subject, for judging a match after it was lost.
+struct Seen {
+    seed: (RgbaImage, Pose),
+    last: Option<(RgbaImage, Pose)>,
+}
+
+impl Seen {
+    fn recovery(&self, patch: &Patch, motion: TrackMotion) -> Option<Recovery> {
+        let (image, pose) = &self.seed;
+        let half = patch.corners[3];
+        let mut recovery = Recovery::new(image, *pose, half, motion)?;
+        for (image, pose) in std::iter::once(&self.seed).chain(&self.last) {
+            recovery.compare(image, *pose, |image, rough| patch.settle(image, rough));
+        }
+        Some(recovery)
+    }
 }
 
 struct Search<'a> {
@@ -179,7 +232,7 @@ impl Search<'_> {
         let (turn, zoom) = if self.recovery {
             (180.0, 0.5..=2.0)
         } else {
-            (20.0, 0.75..=4.0 / 3.0)
+            (MAX_TURN, ZOOM)
         };
         pose.within(self.prior.center, self.radius)
             && (pose.degrees - self.prior.degrees).abs() <= turn
@@ -288,8 +341,30 @@ impl Search<'_> {
     }
 }
 
+fn sample_at(pose: Pose, frame: TimeCode, motion: TrackMotion, extent: Point) -> Sample {
+    Sample {
+        frame,
+        center: [0, 1].map(|i| {
+            u16::try_from(rounded((pose.center[i] + 0.5) * 10_000.0 / extent[i])).unwrap()
+        }),
+        confidence: 10_000,
+        pose_carried: false,
+        held: false,
+        scale_basis_points: if motion.scale() {
+            u32::try_from(rounded(pose.scale * 10_000.0)).unwrap()
+        } else {
+            10_000
+        },
+        rotation_centidegrees: if motion.rotation() {
+            rounded(pose.degrees * 100.0)
+        } else {
+            0
+        },
+    }
+}
+
 pub(super) fn track(
-    initial: &RgbaImage,
+    initial: RgbaImage,
     args: &TrackingInput<'_>,
     frames: &[TimeCode],
     progress: &TrackingProgress,
@@ -310,70 +385,86 @@ pub(super) fn track(
         scale: 1.0,
         degrees: 0.0,
     };
-    patch.seed(initial, pose, frames[0])?;
+    patch.seed(&initial, pose, frames[0])?;
+    let mut seen = Seen {
+        seed: (initial, pose),
+        last: None,
+    };
+    let mut recovery = None;
     let mut samples = Vec::with_capacity(frames.len());
-    let mut held = false;
-    for &frame in frames {
-        let mut confidence = 10_000;
-        let mut pose_carried = false;
-        if frame != frames[0] {
-            let image = image_at(frame)?;
-            if [image.width, image.height] != dimensions {
-                return Err("Tracking image dimensions changed during the analysis.".into());
+    samples.push(sample_at(pose, frames[0], args.motion, extent));
+    progress.completed.store(1, Ordering::Relaxed);
+    for &frame in &frames[1..] {
+        let image = image_at(frame)?;
+        if [image.width, image.height] != dimensions {
+            return Err("Tracking image dimensions changed during the analysis.".into());
+        }
+        let was_held = samples.last().is_some_and(|sample| sample.held);
+        let correction = args.corrections.iter().find(|c| c.frame == frame);
+        let mut prior = pose;
+        let radius = if let Some(c) = correction {
+            prior.center = project(c.center);
+            [CORRECTION_RADIUS + SEARCH_STEP; 2]
+        } else {
+            extent.map(|d| d * 0.1)
+        };
+        let found = Search {
+            patch: &patch,
+            image: &image,
+            prior,
+            radius,
+            recovery: was_held && correction.is_some(),
+        }
+        .fit();
+        let (confidence, trusted) = patch.quality(&image, found);
+        let judged = |pose, confidence| Sample {
+            confidence,
+            ..sample_at(pose, frame, args.motion, extent)
+        };
+        if correction.is_some() {
+            let pose_carried = !trusted || !found.within(prior.center, [CORRECTION_RADIUS; 2]);
+            pose = if pose_carried { prior } else { found };
+            if !was_held {
+                pose.center = prior.center;
             }
-            let correction = args.corrections.iter().find(|c| c.frame == frame);
-            let mut prior = pose;
-            let radius = if let Some(c) = correction {
-                prior.center = project(c.center);
-                [CORRECTION_RADIUS + SEARCH_STEP; 2]
-            } else {
-                extent.map(|d| d * 0.1)
+            patch.seed(&image, pose, frame)?;
+            seen = Seen {
+                seed: (image, pose),
+                last: None,
             };
-            let found = Search {
-                patch: &patch,
-                image: &image,
-                prior,
-                radius,
-                recovery: held && correction.is_some(),
-            }
-            .fit();
-            let (score, trusted) = patch.quality(&image, found);
-            confidence = score;
-            if correction.is_some() {
-                pose_carried = !trusted || !found.within(prior.center, [CORRECTION_RADIUS; 2]);
-                pose = if pose_carried { prior } else { found };
-                if !held {
-                    pose.center = prior.center;
-                }
-                patch.seed(&image, pose, frame)?;
-                held = false;
-            } else {
-                if trusted {
-                    pose = found;
-                }
-                held = !trusted;
+            recovery = None;
+            samples.push(Sample {
+                pose_carried,
+                ..judged(pose, confidence)
+            });
+        } else if trusted {
+            pose = found;
+            seen.last = Some((image, pose));
+            recovery = None;
+            samples.push(judged(pose, confidence));
+        } else {
+            samples.push(Sample {
+                held: true,
+                ..judged(pose, confidence)
+            });
+            let returned = was_held
+                .then(|| recovery.get_or_insert_with(|| seen.recovery(&patch, args.motion)))
+                .and_then(Option::as_mut)
+                .and_then(|recovery| {
+                    let settle = |image: &RgbaImage, rough| patch.settle(image, rough);
+                    recovery.observe(&image, pose, settle, |pose| {
+                        let (confidence, trusted) = patch.quality(&image, pose);
+                        trusted.then(|| judged(pose, confidence))
+                    })
+                });
+            if let Some((found, path)) = returned {
+                pose = found;
+                samples.truncate(samples.len() - path.len());
+                samples.extend(path);
+                seen.last = Some((image, pose));
+                recovery = None;
             }
         }
-        let center = [0, 1].map(|i| {
-            u16::try_from(rounded((pose.center[i] + 0.5) * 10_000.0 / extent[i])).unwrap()
-        });
-        samples.push(Sample {
-            frame,
-            center,
-            confidence,
-            pose_carried,
-            held,
-            scale_basis_points: if args.motion.scale() {
-                u32::try_from(rounded(pose.scale * 10_000.0)).unwrap()
-            } else {
-                10_000
-            },
-            rotation_centidegrees: if args.motion.rotation() {
-                rounded(pose.degrees * 100.0)
-            } else {
-                0
-            },
-        });
         progress.completed.store(samples.len(), Ordering::Relaxed);
     }
     Ok(samples)

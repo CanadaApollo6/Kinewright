@@ -200,8 +200,10 @@ that change framing above both layers so they move together.
 4. Scrub **Project frame** or choose **Next held frame**. Yellow marks samples where
    the selected channels hold their last trusted values. To correct drift, centre
    the box on the **same feature** and choose **Track again**. Your click
-   sets the new centre. If the subject disappeared, click it on the first
-   frame where it returns. Only after a held sample can the centre snap
+   sets the new centre. If the subject disappeared, the tracker looks for it
+   by itself. Choose **Next recovery** to check each place where it was
+   [found again](#when-the-subject-disappears). If it stays held, click the
+   subject on the first frame where it returns. Only after a held sample can the centre snap
    to a nearby match. Position tracking looks within roughly 1% of the
    picture on each axis. With **Scale** or **Rotation** on, the centre
    can snap up to six preview pixels on either axis. If it snaps to the
@@ -218,8 +220,8 @@ that change framing above both layers so they move together.
    or `rotation_centidegrees`.
 
 The tracker matches the original patch until a correction supplies a new
-one. It searches within 10% of the picture width and height around the last
-trusted centre. It estimates positions between pixels on a 384-pixel-wide
+one. While it can see the subject, it searches within 10% of the picture width
+and height around the last trusted centre. It estimates positions between pixels on a 384-pixel-wide
 preview. Check slow moves at delivery size, where small errors become more
 visible.
 
@@ -257,6 +259,34 @@ By default, the project saves only the keys. To reuse the path and
 corrections, [save a motion track](#share-a-motion-track) before applying.
 The 120 samples include the first and last frames and up to 16 corrections.
 
+#### When the subject disappears
+
+If the subject goes behind something, the graphic holds its last trusted
+position. From the next sample on, the tracker searches the whole picture for
+the original patch. With **Scale** or **Rotation** on, it also tries other sizes
+and angles.
+
+It leaves the hold only when four samples in a row show the same clear match.
+The match must be close to the original patch and clearly better than any other
+place in the picture. It must also be clearly better than anything else that was
+visible while the subject was still in view. The graphic stays put across the
+gap and moves on the frame where the subject returns. The gap gets no invented
+motion.
+
+Holding is safer than flying to the wrong thing, so the tracker keeps holding when:
+
+- something that looks alike was in the picture with the subject
+- two places match about equally well, or the pattern repeats
+- the subject returns for fewer than four samples, for example near the end
+- the subject returns partly hidden, cut off by the edge or in different light
+- the box is less than about 8 pixels wide or tall on the 384-pixel preview
+- **Rotation** is on and the feature looks the same at several angles
+
+Click the subject in those cases. An identical object that arrives while the
+subject is hidden can still fool it, so check every recovery. If one is wrong,
+add a correction on that frame at the place where the graphic was holding. Add
+another where the real subject returns. A correction always wins from its frame.
+
 #### Track a graphic as an agent
 
 Invoke `track_graphic` at the current revision. For example, clip 2 starts
@@ -283,7 +313,9 @@ and height. Omit `motion` for `position` or choose `position_scale`,
 `rotation_centidegrees` (9000 is 90° clockwise). Unselected channels
 report 10000 and 0 respectively.
 
-Omit `corrections` on a first pass. Check `held_frames`. After corrections,
+Omit `corrections` on a first pass. Check `held_frames`. `recovered_frames` lists
+each frame where the tracker found the subject by itself after a hold. Look at
+those frames before committing. After corrections,
 check `carried_pose_frames` for clicks that kept the previous size and angle.
 Those samples have `pose_carried: true`. Review motion across the gap with
 `get_review_range`, `compare_motion` and the returned
@@ -307,8 +339,8 @@ saves the path, starting box and corrections.
    first choose **Replace all keys, including outside the overlap**.
    This replaces the entire curves for the selected channels.
 4. To fix drift, choose **Edit corrections** and click the subject on a
-   later frame. Select **Re-track** and review the path, held frames and any
-   warnings. **Apply correction** updates the path and all linked targets.
+   later frame. Select **Re-track** and review the path, held frames, recoveries
+   and any warnings. **Apply correction** updates the path and all linked targets.
    One undo restores them together. Before switching tracks or attaching
    another target, apply the correction or choose **Restore saved** to
    discard the draft.
@@ -390,8 +422,9 @@ For a mask, use `{"kind":"mask","effect":5}`. For the first colour window,
 use `{"kind":"matte_window","effect":6,"window":0}`. Window indices start at
 zero. Choose the actual effect ID on the selected clip.
 
-Use `correct` with the complete replacement `corrections` list. Check
-`held_frames` and `carried_pose_frames` before committing. Use `detach` with
+Use `correct` with the complete replacement `corrections` list. It searches for a
+lost subject in the same way as a new track. Check `held_frames`,
+`recovered_frames` and `carried_pose_frames` before committing. Use `detach` with
 `clip`, `effect` and, for a colour window, `window`. Use `remove` for an
 unused track. Each of these actions also takes `name` and `expected_revision`.
 
