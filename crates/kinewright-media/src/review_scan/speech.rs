@@ -257,7 +257,7 @@ fn profile(
             rate,
             1,
             start..end,
-            &certified,
+            Some(&certified),
             cancellation,
         )?;
         let mut taken = 0_u64;

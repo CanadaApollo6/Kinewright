@@ -306,9 +306,11 @@ impl KinewrightApp {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                self.synced_cameras_list(ui);
                 for (asset, status) in assets {
                     let source_state = source_display_state(status.as_ref());
-                    let selected = self.focused_mut().selected_asset == Some(asset.id);
+                    let selected = self.focused_mut().selected_asset == Some(asset.id)
+                        || self.multicam.picked(asset.id);
                     let response = theme::card_frame(selected).show(ui, |ui| {
                         let width = ui.available_width().max(120.0);
                         let height = (width * 9.0 / 16.0).clamp(72.0, 126.0);
@@ -429,7 +431,9 @@ impl KinewrightApp {
                         ui.make_persistent_id(("media-card", asset.id.0)),
                         egui::Sense::click(),
                     );
-                    if card_response.clicked() || response.inner.clicked() {
+                    if (card_response.clicked() || response.inner.clicked())
+                        && !self.pick_for_sync(asset.id, ui.input(|input| input.modifiers.ctrl))
+                    {
                         self.select_source_asset(asset.id);
                     }
                     ui.add_space(space::ONE);

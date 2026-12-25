@@ -7,6 +7,7 @@ pub use attachment::{ActorIdentity, AttachmentState, CoreMutationRefusal};
 mod audible;
 pub use audible::{AudibleClockError, AudibleSpan, ExactMicros, audible_span};
 mod agent;
+mod angles;
 /// AU6 §2's scenario authority: the five audio workflows' documents,
 /// operations, budgets and pins.
 ///
@@ -47,6 +48,7 @@ pub mod output_review;
 mod qa;
 mod replay_budget;
 mod scopes;
+mod sound_match;
 mod time;
 mod title;
 mod track_matte;
@@ -58,6 +60,10 @@ pub use agent::{
     AgentDriver, AgentError, AgentEvent, AgentSession, AgentUsage, AuthenticationStatus, HarnessId,
     HarnessInfo, RuntimeRequest, RuntimeRequestBinding, RuntimeRequestKind, RuntimeResponse,
     RuntimeResponseControl, SessionConfig,
+};
+pub use angles::{
+    Angle, AngleChange, AngleCut, AngleCutPlan, AngleError, AngleSwitch, AnglesAt, angles_at,
+    place_synced_set, plan_angle_cuts, plan_angle_switch,
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use au6_scenarios::{
@@ -276,8 +282,8 @@ pub use model::{
     SyncGroup, SyncGroupId, SyncGroupMember, TRACK_AUTOMATION_PARAMETERS, TRACK_MIX_GAIN_MAX,
     TRACK_MIX_GAIN_MIN, TRACK_MIX_PAN_MAX, TRACK_MIX_PAN_MIN, Track, TrackId, TrackKind, TrackMix,
     Transition, chain_lookahead_milliseconds, clip_effective_fps, deserialize_format_version,
-    envelope_coalesce_key, project_format_version, track_automation_coalesce_key,
-    validate_lut_asset,
+    envelope_coalesce_key, project_format_version, sync_offset_limit,
+    track_automation_coalesce_key, validate_lut_asset,
 };
 pub use model::{clip_support_fields, document_support_fields, operation_support_fields};
 pub use motion_timing::{MOTION_EFFECT_NAMES, MotionTiming, ProtectedFrames};
@@ -306,6 +312,9 @@ pub use scopes::{
     ScopeRasterResolution, ScopeRequest, ScopeResolution, ScopeStage, ScopeStatistics,
     ScopeStatisticsDelta, SignedDelta, VectorscopeDensity, compare_scope_evidence, compare_scopes,
     matte_scoped_frame, measure_scope, measure_scopes,
+};
+pub use sound_match::{
+    LONGEST_SOUND_MATCH_HOURS, SoundMatch, SoundOffset, sound_match_reference, sound_match_too_long,
 };
 pub use time::{
     FrameRounding, Rational, TimeCode, TimeMappingError,

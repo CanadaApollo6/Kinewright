@@ -1,3 +1,4 @@
+mod angle_strip;
 mod app;
 mod built_in_graphics_ui;
 mod captions;
@@ -57,6 +58,7 @@ mod studio_review;
 mod studio_review_ranges;
 mod studio_run_view;
 mod studio_voice;
+mod sync_cameras_ui;
 mod template_fields_ui;
 mod theme;
 mod timeline_ui;

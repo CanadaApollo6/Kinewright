@@ -2160,6 +2160,16 @@ impl Analysis for SessionMedia {
         LoudnessMeter::measure(&samples, 48_000, 2)
     }
 
+    fn match_sound(
+        &self,
+        reference: &MediaAsset,
+        others: &[MediaAsset],
+        cancellation: &ExportCancellation,
+    ) -> Result<Vec<kinewright_core::SoundMatch>, MediaError> {
+        let _access = self.locator_access()?;
+        crate::sound_match::match_recordings(reference, others, cancellation)
+    }
+
     fn timeline_loudness(&self, document: &Document) -> Result<AudioLoudness, MediaError> {
         let _access = self.locator_access()?;
         let settings = ExportSettings {

@@ -13,7 +13,7 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-pub const INSPECTOR_TOOL_NAMES: [&str; 98] = [
+pub const INSPECTOR_TOOL_NAMES: [&str; 99] = [
     "get_timeline_state",
     // IN1 §6.1 rule 1: two internal capabilities, reached only through
     // `invoke_capability` and never added to `COMPACT_TOOL_NAMES`.
@@ -122,6 +122,7 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 98] = [
     "cancel_analysis",
     "apply_edit_plan",
     "import_media",
+    "plan_angle_cuts",
 ];
 
 /// Operation variants deliberately absent from the generated mutator tools.

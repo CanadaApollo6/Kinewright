@@ -2254,6 +2254,12 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
                 .idempotent(false)
                 .open_world(true),
         ),
+        Tool::new(
+            "plan_angle_cuts",
+            "Plan cuts between the synced cameras of a sync group that is already on the main timeline. Each cut names a frame and an angle, and shows that camera from there to the next cut; whole_shot changes the camera of the shot already there and adds no cut. Sync comes from the uncut sound under the pictures, which is never changed. Effects, their keys and the transition into a shot are kept. Refused, naming the cut, where the camera was not recording, inside a transition, or where a shot plays its own sound. Returns each switch with its exact start, end and source frame, notes on anything moved or left behind, and an opaque prepared_edit_plan preview; the timeline is unchanged until commit_edit_plan.",
+            schema_object::<super::angle_cuts::Request>(),
+        )
+        .with_annotations(read_only()),
     ]
 }
 
