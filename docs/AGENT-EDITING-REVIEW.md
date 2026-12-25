@@ -105,6 +105,39 @@ The answer lists the new clip IDs, any tracks it adds, and the clips it replaces
 (`replaced_clips`) or cuts into (`shortened_clips`). Commit `prepared_edit_plan` with
 `commit_edit_plan`.
 
+## Picture size and frame rate
+
+`get_timeline_state` starts with the project's size and rate. `set_project_format` changes
+them, on its own or in a prepared plan:
+
+```json
+{
+  "op": "set_project_format",
+  "resolution": [1080, 1920],
+  "fps": {"numerator": 30, "denominator": 1},
+  "keep_shapes": true
+}
+```
+
+Send both values, and repeat the one that stays. Without `keep_shapes`, footage is stretched
+over a frame of another shape. The preview of the prepared plan has a `size_change` with the
+clips this crops or stretches, the layers that move with their place and size in pixels
+before and after, and what `to_check` afterwards. It is left out when no step changes the
+size. Each list has a `total` and at most 100 entries.
+
+A plan can change the size more than once. Each step is then compared with the project as
+the steps before it leave it, so clips the plan adds count too. A clip is listed once for
+each thing that happens to it: one that is cropped by a first step and stretched by a second
+is in both `cropped_or_fitted_clips` and `stretched_clips`. A moved layer has its place
+before the first change and after the last.
+
+When the project has clips, the person is asked before the format changes, with the old and
+the new one named. They are asked as well about a plan that changes the format and changes it
+back, because crops and new shot sizes stay. The rate is refused, with the reason,
+while the project has clips or anything else that counts frames. See
+[what a new size does](M13-EDITING-ERGONOMICS.md#picture-size-and-frame-rate). Studio tasks
+cannot change the format, and an investigator cannot propose it.
+
 ## Loop an edit point
 
 In the desktop editor, park the playhead near a cut and press

@@ -42,6 +42,7 @@ mod performance;
 mod presenter;
 mod preview_ui;
 mod project;
+mod project_settings_ui;
 mod recording;
 mod recovery;
 mod retirement;

@@ -261,7 +261,8 @@ impl CopiedClips {
     /// Editing something the clips use keeps them. Taking it out of the project
     /// does not, even when the same edit gives its id to something new. A change
     /// that does not list its edits, such as an undo, keeps them only when what
-    /// they use is the same on both sides.
+    /// they use is the same on both sides. A new picture size lets them go: a
+    /// clip is cropped and placed for the frame it was copied from.
     #[must_use]
     pub fn same_after(
         &self,
@@ -269,7 +270,12 @@ impl CopiedClips {
         after: &Document,
         change: Option<&JournalCommand>,
     ) -> bool {
-        self.check_project(after).is_ok()
+        let size = |document: &Document| timeline(document, self.timeline).map(|it| it.resolution);
+        let resized = size(before)
+            .zip(size(after))
+            .is_some_and(|(old, new)| old != new);
+        !resized
+            && self.check_project(after).is_ok()
             && match change {
                 Some(JournalCommand::Do(operation)) => !self.loses_to(operation),
                 Some(

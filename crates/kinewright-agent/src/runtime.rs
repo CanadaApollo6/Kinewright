@@ -236,7 +236,8 @@ pub(crate) fn first_sentence(description: &str) -> String {
 /// with no confirmation at all. A named predicate is what stops the two lists
 /// drifting apart again. `RemoveComposite` is the eighth, and an edit inside a
 /// composite shot is as destructive as the same edit outside one. A paste is
-/// destructive when it also removes clips.
+/// destructive when it also removes clips. A new project format is too: it
+/// removes nothing, but it rewrites clips across the whole project.
 #[must_use]
 pub fn is_destructive_operation(operation: &Operation) -> bool {
     matches!(
@@ -253,6 +254,7 @@ pub fn is_destructive_operation(operation: &Operation) -> bool {
             | Operation::RemoveAudioBus { .. }
             | Operation::RemoveComposite { .. }
             | Operation::SetMotionTrack { track: None, .. }
+            | Operation::SetProjectFormat { .. }
     )
 }
 
@@ -298,6 +300,9 @@ pub struct EditPlanPreview {
     pub before_duration_frames: i64,
     pub after_duration_frames: i64,
     pub destructive_operations: Vec<String>,
+    /// What new picture sizes do, for a plan that has any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_change: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -436,6 +441,7 @@ fn plan_preview(
             .filter(|operation| is_destructive_operation(operation))
             .map(|operation| crate::schema::operation_tool_name(operation.edit()).to_owned())
             .collect(),
+        size_change: crate::project_format::preview(before, operations),
     }
 }
 

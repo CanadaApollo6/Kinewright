@@ -1000,6 +1000,11 @@ impl Heap for Operation {
                 clips,
                 remove,
             } => sum([clips.measured(layout), remove.measured(layout)]),
+            Self::SetProjectFormat {
+                resolution: _,
+                fps,
+                keep_shapes: _,
+            } => fps.measured(layout),
         }
     }
 }
