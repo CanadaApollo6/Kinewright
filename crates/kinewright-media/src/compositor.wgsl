@@ -868,7 +868,9 @@ fn blend_transparent(
 // the display-coded luma of the matte's colour, and counts only as far as the
 // matte is there.
 fn track_matte(position: vec2<f32>, by_luma: bool, invert: bool) -> f32 {
-    let texel = textureLoad(matte_texture, vec2<i32>(position), 0);
+    // An empty matte is one clear texel, so stay inside the picture that is bound.
+    let last = vec2<i32>(textureDimensions(matte_texture)) - vec2<i32>(1);
+    let texel = textureLoad(matte_texture, clamp(vec2<i32>(position), vec2<i32>(0), last), 0);
     var kept = clamp(texel.a, 0.0, 1.0);
     if by_luma && texel.a > 0.0 {
         let color = texel.rgb / texel.a;
