@@ -94,7 +94,10 @@ fn a_clip_comes_with_its_matte_and_what_shapes_that_and_nothing_else() {
     let source = isolate(&document, 5);
     assert_eq!(kept(&source), [5, 7]);
     let clips = vec![ClipId(2)];
-    assert_eq!(source.notes, [IsolationNote::ShapesOtherClips { clips }]);
+    assert_eq!(
+        source.notes,
+        [IsolationNote::ShapesOtherClips { clips, more: false }]
+    );
     // Clip 3 is not shaped, and clip 6 plays while nothing uses its track.
     assert_eq!(kept(&isolate(&document, 3)), [3]);
     assert_eq!(isolate(&document, 6).notes, []);
@@ -129,7 +132,8 @@ fn what_needs_the_picture_below_is_refused_or_noted() {
             IsolationNote::PushMovesClipOnly,
             // The one that starts where the clip ends does not touch it.
             IsolationNote::AdjustmentsLeftOut {
-                clips: vec![ClipId(4)]
+                clips: vec![ClipId(4)],
+                more: false,
             },
         ]
     );
@@ -223,4 +227,226 @@ fn a_note_names_twenty_clips_and_says_there_are_more() {
     let text = isolate(&document, 1).notes[0].text();
     assert!(text.starts_with("Own picture of the track matte for clips 11, 12,"));
     assert!(text.ends_with(" 30…"), "{text}");
+
+    // Twenty in all, so there are no more.
+    document.tracks[0].clips.truncate(20);
+    document.duration = TimeCode(500);
+    let text = isolate(&document, 1).notes[0].text();
+    assert!(text.ends_with(" 30"), "{text}");
+}
+
+fn sample(frame: i64) -> MotionSample {
+    MotionSample {
+        frame: TimeCode(frame),
+        center: [5_000; 2],
+        scale_basis_points: 10_000,
+        rotation_centidegrees: 0,
+        confidence: 10_000,
+        held: false,
+        pose_carried: false,
+        recovered: false,
+    }
+}
+
+/// Track `source` on the open timeline, and let `follower` follow it.
+fn follow(document: &mut Document, name: &str, source: u64, follower: u64) {
+    let effect = Effect {
+        id: EffectId(follower),
+        name: "transform".to_owned(),
+        parameters: std::collections::BTreeMap::new(),
+        keyframes: std::collections::BTreeMap::new(),
+        enabled: true,
+        enabled_curve: None,
+    };
+    let clip = ClipId(follower);
+    let track = MotionTrack {
+        timeline: document.timeline_id(),
+        source_clip: Some(ClipId(source)),
+        source_signature: "b".repeat(64),
+        center: [5_000; 2],
+        box_size: [1_000; 2],
+        step_frames: 10,
+        corrections: Vec::new(),
+        motion: TrackMotion::Position,
+        samples: vec![sample(0), sample(10)],
+        followers: vec![MotionFollower {
+            clip,
+            effect: EffectId(follower),
+            target: MotionTarget::Graphic {
+                motion: TrackMotion::Position,
+            },
+            signature: "a".repeat(64),
+        }],
+    };
+    apply(document, &Operation::AddEffect { clip, effect });
+    let operation = Operation::SetMotionTrack {
+        name: name.to_owned(),
+        track: Some(Box::new(track)),
+    };
+    apply(document, &operation);
+}
+
+/// Three layers on the main timeline and three in a shot. On each, the second
+/// follows the first and the third has nothing to do with them.
+fn tracked_project() -> Document {
+    let layer: &[(i64, i64)] = &[(0, 40)];
+    let mut document = project(&[layer; 6]);
+    follow(&mut document, "In the shot", 4, 5);
+    let shot = Operation::MakeComposite {
+        composite: CompositeId(1),
+        name: "Card".to_owned(),
+        clips: [4, 5, 6].map(ClipId).to_vec(),
+    };
+    apply(&mut document, &shot);
+    follow(&mut document, "On the main timeline", 1, 2);
+    assert_eq!(document.motion_tracks.len(), 2);
+    document
+}
+
+#[test]
+fn a_clip_that_is_tracked_or_follows_a_track_can_be_exported() {
+    let document = tracked_project();
+    for id in 1..=6 {
+        let isolated = isolate(&document, id);
+        assert_eq!(kept(&isolated), [id]);
+        let clip = isolated.document.clip(ClipId(id)).unwrap();
+        // The motion it follows is on the clip, as keys of its own.
+        assert_eq!(clip.effects.len(), usize::from(id == 2 || id == 5));
+    }
+}
+
+/// Every part of a project that names a clip, a track or a frame of the
+/// timeline, with something in it.
+#[test]
+fn nothing_kept_refers_to_what_was_left_out() {
+    let mut document = tracked_project();
+    let shot = document.composites[0].id;
+    let named = |id, name: &str| TemplateField {
+        clip: ClipId(id),
+        name: name.to_owned(),
+    };
+    apply(
+        &mut document,
+        &Operation::SetTemplateFields {
+            composite: shot,
+            fields: TemplateFields::Selected(vec![named(4, "Plate"), named(6, "Colour")]),
+        },
+    );
+    add_track(&mut document, TrackId(90), TrackKind::Audio);
+    document.markers.push(Marker {
+        id: MarkerId(1),
+        position: TimeCode(39),
+        label: "Late".to_owned(),
+        color_token: 0,
+    });
+    document.audio_mix.buses.push(AudioBus {
+        id: AudioBusId(1),
+        name: "Music".to_owned(),
+        tracks: vec![TrackId(90)],
+        gain_tenth_db: 0,
+        gain_curve: None,
+        effects: Vec::new(),
+        ducking_sidechain_tracks: vec![TrackId(90)],
+    });
+    for id in [1, 2] {
+        clip_mut(&mut document, id).link = Some(LinkId(5));
+    }
+    // Media that was never here needs the import that says so.
+    let mut remote: MediaAsset = serde_json::from_value(serde_json::json!({
+        "id": 1, "path": "", "name": "remote.mp4", "duration": 100, "fps": document.fps,
+        "kind": "Video", "resolution": [64, 36], "color_description": ColorDescription::default(),
+    }))
+    .unwrap();
+    remote.remote_locator = Some(RemoteLocator::new(
+        "https://example.invalid/a.mp4".to_owned(),
+    ));
+    document.media_pool.push(remote);
+    document.catalog.bins.push(MediaBin {
+        id: BinId(1),
+        name: "Away".to_owned(),
+        parent: None,
+        assets: vec![AssetId(1)],
+    });
+    document.imported_from.push(ImportRecord {
+        format: InterchangeFormat::Otio,
+        format_version: "1".to_owned(),
+        source_name: "cut.otio".to_owned(),
+        source_sha256: "a".repeat(64),
+        start_offset_frames: 0,
+        items: 1,
+        exact: 1,
+        approximated: 0,
+        dropped: 0,
+        media: MediaCounts {
+            assets: 1,
+            offline: 1,
+            remote: 1,
+            ..MediaCounts::default()
+        },
+        estimated_assets: vec![AssetId(1)..AssetId(2)],
+        retimed_source_end_drift_frames: None,
+        rows: Vec::new(),
+        omitted_codes: Vec::new(),
+    });
+    document.validate().unwrap();
+    let shown = (document.tracks.iter().flat_map(|track| &track.clips))
+        .find(|clip| matches!(clip.content, ClipContent::Composite(_)))
+        .unwrap()
+        .id;
+    for id in [1, 2, 3, 4, 5, 6, shown.0] {
+        let isolated = isolate(&document, id);
+        assert_eq!(kept(&isolated), [id]);
+        // Another timeline comes along only when the clip shows it.
+        let shots = isolated.document.composites.iter().map(|shot| shot.id);
+        let expected = if id == shown.0 {
+            vec![shot]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(shots.collect::<Vec<_>>(), expected, "clip {id}");
+    }
+    // The shot itself comes along as it is, with the fields it offers.
+    let whole = isolate(&document, shown.0);
+    assert_eq!(whole.document.composites, document.composites);
+}
+
+#[test]
+fn a_shot_keeps_its_own_frame_rate() {
+    let mut document = tracked_project();
+    let shot = &mut document.composites[0];
+    shot.fps = Rational::new(12, 1).unwrap();
+    shot.resolution = (320, 180);
+    // Its 40 frames last 100 of the project's.
+    document.duration = TimeCode(100);
+    document.validate().unwrap();
+    assert_ne!(document.fps, document.composites[0].fps);
+    let inner = isolate(&document, 5);
+    assert_eq!(inner.document.fps, document.composites[0].fps);
+    assert_eq!(inner.document.resolution, (320, 180));
+    assert_eq!(inner.range, TimeCode(0)..TimeCode(40));
+    // The clip that shows it runs on the project's frames.
+    let shown = (document.tracks.iter().flat_map(|track| &track.clips))
+        .find(|clip| matches!(clip.content, ClipContent::Composite(_)))
+        .unwrap();
+    let whole = isolate(&document, shown.id.0);
+    assert_eq!(whole.document.fps, document.fps);
+    let length = document.clip_duration(shown).unwrap();
+    assert_eq!(whole.range, TimeCode(0)..length);
+    assert_ne!(length, TimeCode(40));
+}
+
+/// A port without a media grant says so for every export it could be asked for.
+#[test]
+fn media_without_a_grant_refuses_an_export_with_transparency() {
+    let isolated = isolate(&project(&[&[(0, 4)]]), 1);
+    let refused = RefusedMedia.export_transparent(
+        &isolated,
+        std::path::Path::new("card"),
+        ExportCancellation::default(),
+        crossbeam_channel::unbounded().0,
+    );
+    assert!(
+        matches!(refused, Err(MediaError::MediaAdmissionRequired)),
+        "{refused:?}"
+    );
 }

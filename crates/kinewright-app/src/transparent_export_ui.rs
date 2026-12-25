@@ -407,14 +407,14 @@ fn refusal(error: &IsolationError) -> String {
 }
 
 fn note_label(document: &Document, note: &IsolationNote) -> String {
-    let names = |clips: &[ClipId]| {
+    let names = |clips: &[ClipId], more: bool| {
         let mut names: Vec<_> = document
             .every_clip()
             .filter(|clip| clips.contains(&clip.id))
             .take(NAMED)
             .map(|clip| format!("{} {}", clip_label(document, clip), clip.id))
             .collect();
-        if clips.len() > NAMED {
+        if more || clips.len() > NAMED {
             names.push("\u{2026}".to_owned());
         }
         names.join(", ")
@@ -424,11 +424,11 @@ fn note_label(document: &Document, note: &IsolationNote) -> String {
             format!("Blend mode not applied: {}", blend_label(*blend_mode))
         }
         IsolationNote::PushMovesClipOnly => "Push moves this clip only".to_owned(),
-        IsolationNote::AdjustmentsLeftOut { clips } => {
-            format!("Not applied: {}", names(clips))
+        IsolationNote::AdjustmentsLeftOut { clips, more } => {
+            format!("Not applied: {}", names(clips, *more))
         }
-        IsolationNote::ShapesOtherClips { clips } => {
-            format!("Track matte for {}", names(clips))
+        IsolationNote::ShapesOtherClips { clips, more } => {
+            format!("Track matte for {}", names(clips, *more))
         }
     }
 }

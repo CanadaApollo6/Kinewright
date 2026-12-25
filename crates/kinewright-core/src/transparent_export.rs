@@ -1,15 +1,19 @@
 //! One clip on its own, for an export that keeps its transparency: which clips
 //! come along, and what the picture around it can no longer do to it.
 
-use std::{collections::BTreeSet, ops::Range, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    sync::Arc,
+};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    BlendMode, Clip, ClipContent, ClipId, Document, OpError, Rational, TimeCode, TrackId,
-    TrackKind, TransitionShading, transition_descriptor,
+    AudioMix, BlendMode, Clip, ClipContent, ClipId, CompositeId, Document, MediaCatalog, OpError,
+    Rational, TimeCode, TrackId, TrackKind, TransitionShading, transition_descriptor,
 };
 
 /// Bits in each red, green, blue and alpha sample of the files.
@@ -21,7 +25,9 @@ const NAMED_CLIPS: usize = 20;
 /// A project cut down to one clip and what shapes it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IsolatedClip {
-    /// The timeline the clip is on, without the other clips and without sound.
+    /// The timeline the clip is on, as a main timeline, without the other clips
+    /// and without sound. It keeps the project's whole media pool, so an export
+    /// can stay away from where that media belongs.
     pub document: Arc<Document>,
     pub clip: ClipId,
     /// The clip's frames on that timeline.
@@ -39,26 +45,30 @@ pub enum IsolationNote {
     /// The transition moves the clip, and has no picture below to move.
     PushMovesClipOnly,
     /// Adjustment clips above it that are not applied. At most 20 are listed.
-    AdjustmentsLeftOut { clips: Vec<ClipId> },
+    AdjustmentsLeftOut {
+        clips: Vec<ClipId>,
+        /// There are more than the ones listed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
+    },
     /// The clip shapes these. The files hold its picture, not theirs. At most
     /// 20 are listed.
-    ShapesOtherClips { clips: Vec<ClipId> },
+    ShapesOtherClips {
+        clips: Vec<ClipId>,
+        /// There are more than the ones listed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
+    },
 }
 
 impl IsolationNote {
     /// The note as a short line.
     #[must_use]
     pub fn text(&self) -> String {
-        let names = |clips: &[ClipId]| {
+        let names = |clips: &[ClipId], more: bool| {
             let ids: Vec<_> = clips.iter().map(ToString::to_string).collect();
-            let (word, more) = (
-                if clips.len() == 1 { "clip" } else { "clips" },
-                if clips.len() == NAMED_CLIPS {
-                    "…"
-                } else {
-                    ""
-                },
-            );
+            let word = if clips.len() == 1 { "clip" } else { "clips" };
+            let more = if more { "…" } else { "" };
             format!("{word} {}{more}", ids.join(", "))
         };
         match self {
@@ -67,11 +77,11 @@ impl IsolationNote {
                 format!("Blend mode not applied: {mode}")
             }
             Self::PushMovesClipOnly => "Push moves this clip only".to_owned(),
-            Self::AdjustmentsLeftOut { clips } => {
-                format!("Adjustments not applied: {}", names(clips))
+            Self::AdjustmentsLeftOut { clips, more } => {
+                format!("Adjustments not applied: {}", names(clips, *more))
             }
-            Self::ShapesOtherClips { clips } => {
-                format!("Own picture of the track matte for {}", names(clips))
+            Self::ShapesOtherClips { clips, more } => {
+                format!("Own picture of the track matte for {}", names(clips, *more))
             }
         }
     }
@@ -181,8 +191,7 @@ pub fn isolate_clip(document: &Document, id: ClipId) -> Result<IsolatedClip, Iso
         }
         document.tracks[track].clips = clips;
     }
-    document.audio_mix = crate::AudioMix::default();
-    crate::composite::drop_missing_template_fields(&mut document);
+    let mut document = only_the_picture(document);
     document.recompute_duration().map_err(project)?;
     document.validate().map_err(project)?;
     Ok(IsolatedClip {
@@ -191,6 +200,46 @@ pub fn isolate_clip(document: &Document, id: ClipId) -> Result<IsolatedClip, Iso
         range,
         notes,
     })
+}
+
+/// The open timeline of `project` as a project of its own, with what its
+/// picture needs and nothing else.
+///
+/// Everything else in a project names clips, tracks or frames that may be gone
+/// by now, and would then be refused. Every field is written out, without
+/// `..`, so a new one does not compile until someone decides which it is.
+fn only_the_picture(project: Document) -> Document {
+    let shots = shots_shown(&project);
+    let mut composites = project.composites;
+    composites.retain(|shot| shots.contains(&shot.id));
+    Document {
+        tracks: project.tracks,
+        media_pool: project.media_pool,
+        // Media that was never here is refused without the import it came from.
+        imported_from: project.imported_from,
+        color_context: project.color_context,
+        lut_assets: project.lut_assets,
+        composites,
+        fps: project.fps,
+        resolution: project.resolution,
+        duration: project.duration,
+        // The motion a clip follows is on the clip, as keys of its own.
+        motion_tracks: BTreeMap::new(),
+        markers: Vec::new(),
+        catalog: MediaCatalog::default(),
+        audio_mix: AudioMix::default(),
+        investigator: None,
+        opened: None,
+    }
+}
+
+/// The shots the open timeline shows, directly or inside one another.
+fn shots_shown(document: &Document) -> BTreeSet<CompositeId> {
+    let clips = document.reachable_tracks().into_iter();
+    clips
+        .flat_map(|track| &track.clips)
+        .filter_map(|clip| clip.content.composite())
+        .collect()
 }
 
 fn meets(document: &Document, clip: &Clip, range: &Range<TimeCode>) -> Result<bool, OpError> {
@@ -263,13 +312,20 @@ fn notes(
             }
         }
     }
-    adjustments.truncate(NAMED_CLIPS);
-    shaped.truncate(NAMED_CLIPS);
     if !adjustments.is_empty() {
-        notes.push(IsolationNote::AdjustmentsLeftOut { clips: adjustments });
+        let (clips, more) = named(adjustments);
+        notes.push(IsolationNote::AdjustmentsLeftOut { clips, more });
     }
     if !shaped.is_empty() {
-        notes.push(IsolationNote::ShapesOtherClips { clips: shaped });
+        let (clips, more) = named(shaped);
+        notes.push(IsolationNote::ShapesOtherClips { clips, more });
     }
     Ok(notes)
+}
+
+/// The clips a note lists, and whether there are more.
+fn named(mut clips: Vec<ClipId>) -> (Vec<ClipId>, bool) {
+    let more = clips.len() > NAMED_CLIPS;
+    clips.truncate(NAMED_CLIPS);
+    (clips, more)
 }

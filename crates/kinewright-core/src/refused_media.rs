@@ -111,4 +111,13 @@ impl Export for RefusedMedia {
     ) -> Result<ExportReport, MediaError> {
         Err(MediaError::MediaAdmissionRequired)
     }
+    fn export_transparent(
+        &self,
+        _: &crate::IsolatedClip,
+        _: &Path,
+        _: crate::ExportCancellation,
+        _: ProgressSink,
+    ) -> Result<crate::TransparentExportReport, MediaError> {
+        Err(MediaError::MediaAdmissionRequired)
+    }
 }
