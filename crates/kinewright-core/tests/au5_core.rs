@@ -1321,6 +1321,7 @@ fn gap_corpus_tracks() -> Vec<Track> {
         audio_gain_curve: None,
         speed_percent: 100,
         blend_mode: kinewright_core::BlendMode::Normal,
+        track_matte: None,
     };
     vec![
         Track {
@@ -1373,6 +1374,7 @@ fn gap_corpus_tracks() -> Vec<Track> {
                     audio_gain_curve: None,
                     speed_percent: 100,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 },
                 media_clip(7, AssetId(2), 20, 0..10),
             ],

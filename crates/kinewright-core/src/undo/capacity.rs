@@ -94,6 +94,7 @@ inline!(
     ColorDescription,
     ColorContext,
     BlendMode,
+    crate::TrackMatte,
     PanLaw,
     LutAssetKind,
     SolidColor,
@@ -320,7 +321,8 @@ fields!(Clip {
     speed_percent,
     enabled,
     enabled_curve,
-    blend_mode
+    blend_mode,
+    track_matte
 });
 fields!(Track {
     id,
@@ -955,6 +957,9 @@ impl Heap for Operation {
                 duration.measured(layout),
                 color.measured(layout),
             ]),
+            Self::SetClipTrackMatte { clip, matte } => {
+                sum([clip.measured(layout), matte.measured(layout)])
+            }
             Self::SetSolidColor { clip, color } => {
                 sum([clip.measured(layout), color.measured(layout)])
             }

@@ -66,6 +66,8 @@ Code that asks what an operation does should look at `operation.edit()`, which u
   outside. Otherwise each track's mix moves into the shot with it.
 - It refuses, saying why, when music that ducks under a voice would be separated from
   that voice. Choose both or neither.
+- A clip and the clips that shape it as a [track matte](MO5-MATTES-AND-KEYS.md#editing-around-a-matte)
+  go in together, or it refuses.
 - A bus with a compressor that also serves tracks you left out reacts slightly
   differently once the mix has moved inside, because it no longer hears them.
 
@@ -73,7 +75,8 @@ Code that asks what an operation does should look at `operation.edit()`, which u
 
 - It refuses, saying why, when copies could not reproduce the clip: an effect, a speed
   change, a blend mode or a volume of its own, an edge that cuts through a fade inside,
-  audio buses inside, or a frame rate or size that differs from the timeline's.
+  audio buses inside, a track matte of its own, or a frame rate or size that differs from
+  the timeline's.
 - Blend modes and adjustments inside the shot reach what lies below once it is broken.
 - Level automation is cut at the clip's edge, to within 0.1 dB.
 - Where the clip ran past the shot's contents, nothing is left.

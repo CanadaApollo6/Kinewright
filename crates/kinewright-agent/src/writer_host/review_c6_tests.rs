@@ -53,6 +53,7 @@ fn s5_c6_solid_clip(
         enabled: true,
         enabled_curve: None,
         blend_mode: kinewright_core::BlendMode::Normal,
+        track_matte: None,
     }
 }
 
@@ -81,6 +82,7 @@ fn s5_c6_title_clip(
         enabled: true,
         enabled_curve: None,
         blend_mode: kinewright_core::BlendMode::Normal,
+        track_matte: None,
     }
 }
 

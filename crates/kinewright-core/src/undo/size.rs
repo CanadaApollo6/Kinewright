@@ -245,6 +245,7 @@ pub(super) fn reservation(
         | O::SetClipAudio { .. }
         | O::SetClipSpeed { .. }
         | O::SetClipBlendMode { .. }
+        | O::SetClipTrackMatte { .. }
         | O::SetSolidColor { .. }
         | O::SetAssetColorDescription { .. }
         | O::SetColorContext { .. }

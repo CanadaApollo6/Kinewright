@@ -561,6 +561,15 @@ pub enum Operation {
         /// Any operation except another `InComposite`.
         operation: Box<Operation>,
     },
+    /// Shape a clip's picture by what another video track of its timeline
+    /// shows, or clear that with `null`. The matte track is not drawn on its
+    /// own while the clip is on screen.
+    SetClipTrackMatte {
+        clip: ClipId,
+        #[serde(deserialize_with = "deserialize_required_matte")]
+        #[schemars(required, with = "RequiredNullableMatte")]
+        matte: Option<crate::TrackMatte>,
+    },
     /// Put whole clips on tracks in one edit. Each has its new id, place and
     /// link already chosen. `overwrite` replaces what they land on. `insert`
     /// first opens one gap, from the first clip's start to the last one's end.
@@ -606,6 +615,31 @@ where
     D: serde::Deserializer<'de>,
 {
     Option::<AutomationCurve>::deserialize(deserializer)
+}
+
+/// [`RequiredNullableCurve`] for a track matte.
+pub(crate) struct RequiredNullableMatte;
+
+impl schemars::JsonSchema for RequiredNullableMatte {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "NullableTrackMatte".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "anyOf": [generator.subschema_for::<crate::TrackMatte>(), {"type": "null"}]
+        })
+    }
+}
+
+/// `matte` must be written out: omitting it is an error rather than a clear.
+fn deserialize_required_matte<'de, D>(
+    deserializer: D,
+) -> Result<Option<crate::TrackMatte>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<crate::TrackMatte>::deserialize(deserializer)
 }
 
 pub trait ApplyOp {
@@ -1194,6 +1228,10 @@ pub enum OpError {
     CompositeNotBreakable { clip: ClipId, reason: &'static str },
     #[error("InComposite cannot contain another InComposite; name the inner shot directly")]
     NestedInComposite,
+    #[error("clip {clip} cannot use that track matte: {reason}")]
+    InvalidTrackMatte { clip: ClipId, reason: &'static str },
+    #[error("track {track} is the matte for clip {clip}; clear that clip's track matte first")]
+    TrackMatteInUse { track: TrackId, clip: ClipId },
     #[error("link id space is exhausted")]
     LinkIdExhausted,
     #[error("link operation requires at least {minimum} clip(s)")]
@@ -1829,6 +1867,7 @@ fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<(), OpError> 
                 _ => Err(OpError::SolidColorOnNonSolidClip(*clip)),
             }
         }
+        Operation::SetClipTrackMatte { clip, matte } => crate::track_matte::set(doc, *clip, *matte),
         Operation::AddComposite { composite, name } => add_composite(doc, *composite, name),
         Operation::RenameComposite { composite, name } => rename_composite(doc, *composite, name),
         Operation::SetTemplateFields { composite, fields } => {
@@ -1921,6 +1960,7 @@ fn add_generated_clip(
         speed_percent: 100,
         audio_gain_curve: None,
         blend_mode: BlendMode::Normal,
+        track_matte: None,
     });
     doc.tracks[track_index]
         .clips
@@ -1945,6 +1985,7 @@ fn remove_track(doc: &mut Document, track_id: TrackId) -> Result<(), OpError> {
         .iter()
         .position(|track| track.id == track_id)
         .ok_or(OpError::MissingTrack(track_id))?;
+    crate::track_matte::check_unused(doc.timeline(), track_id)?;
     doc.tracks.remove(index);
     for bus in &mut doc.audio_mix.buses {
         bus.tracks.retain(|track| *track != track_id);
@@ -2623,6 +2664,7 @@ fn add_clip(
         speed_percent: 100,
         audio_gain_curve: None,
         blend_mode: BlendMode::Normal,
+        track_matte: None,
     };
     doc.tracks[track_index].clips.push(clip);
     doc.tracks[track_index]
@@ -2672,6 +2714,7 @@ fn add_title(
         speed_percent: 100,
         audio_gain_curve: None,
         blend_mode: BlendMode::Normal,
+        track_matte: None,
     });
     doc.tracks[track_index]
         .clips
@@ -2723,6 +2766,7 @@ fn add_freeze_frame(
         speed_percent: 100,
         audio_gain_curve: None,
         blend_mode: BlendMode::Normal,
+        track_matte: None,
     });
     doc.tracks[track_index]
         .clips
@@ -2913,6 +2957,9 @@ fn move_clip(
     clip.timeline_start = to;
     // On an audio track the sound is all there is of it.
     clip.picture_only &= doc.tracks[target_track_index].kind == TrackKind::Video;
+    if doc.tracks[target_track_index].kind != TrackKind::Video {
+        clip.track_matte = None;
+    }
     let changed_kind = doc.tracks[source_track_index].kind != doc.tracks[target_track_index].kind;
     let link = clip.link;
     doc.tracks[target_track_index].clips.push(clip);
@@ -3544,7 +3591,10 @@ fn rebase_clip_automation(clip: &mut Clip, delta_local: TimeCode, new_duration: 
         }
     }
     if let Some(curve) = &clip.enabled_curve {
-        clip.enabled_curve = Some(crate::rebase_clip_curve_keep_outside(curve, delta_local));
+        clip.enabled_curve = Some(Box::new(crate::rebase_clip_curve_keep_outside(
+            curve,
+            delta_local,
+        )));
     }
     if let ClipContent::Title(title) = &mut clip.content
         && let Some(curve) = title.words_revealed_curve.as_deref_mut()
@@ -4680,7 +4730,7 @@ fn set_clip_enabled_curve(
     if let Some(curve) = curve {
         validate_clip_enabled_curve(clip_id, curve)?;
     }
-    doc.tracks[track_index].clips[clip_index].enabled_curve = curve.cloned();
+    doc.tracks[track_index].clips[clip_index].enabled_curve = curve.cloned().map(Box::new);
     Ok(())
 }
 
@@ -4969,7 +5019,7 @@ fn set_clip_audio(
     Ok(())
 }
 
-fn find_clip(doc: &Document, id: ClipId) -> Result<(usize, usize), OpError> {
+pub(crate) fn find_clip(doc: &Document, id: ClipId) -> Result<(usize, usize), OpError> {
     doc.tracks
         .iter()
         .enumerate()
@@ -5773,6 +5823,9 @@ pub(crate) fn validate_document(doc: &Document) -> Result<(), OpError> {
     }
 
     validate_catalog(doc)?;
+    for timeline in doc.timelines() {
+        crate::track_matte::validate(timeline)?;
+    }
     validate_composites(doc)?;
 
     let mut track_ids = HashSet::new();
@@ -6623,7 +6676,9 @@ impl OpError {
             | Self::CompositeInUse { .. }
             | Self::CompositeNotMakeable { .. }
             | Self::LinkAcrossTimelines { .. }
-            | Self::CompositeNotBreakable { .. } => IncidentFamily::Structure,
+            | Self::CompositeNotBreakable { .. }
+            | Self::InvalidTrackMatte { .. }
+            | Self::TrackMatteInUse { .. } => IncidentFamily::Structure,
             Self::SourceFingerprintIncomplete { .. }
             | Self::InvalidSourceFingerprintHash { .. }
             | Self::InvalidSourceFingerprintByteLength { .. }
@@ -6747,7 +6802,8 @@ impl Operation {
             | Self::RemoveTransition { clip }
             | Self::SetClipSpeed { clip, .. }
             | Self::SetClipBlendMode { clip, .. }
-            | Self::SetSolidColor { clip, .. } => IncidentSubject::Clip(*clip),
+            | Self::SetSolidColor { clip, .. }
+            | Self::SetClipTrackMatte { clip, .. } => IncidentSubject::Clip(*clip),
             // A roll edit addresses two adjacent clips; the left one is the
             // edit's own anchor and is the subject both sides dedup on.
             Self::RollEdit { left_clip, .. } => IncidentSubject::Clip(*left_clip),
@@ -6934,7 +6990,7 @@ mod tests {
     /// another fails here instead of cancelling out against another move
     /// (review-2 S4, review-1 N2). It is transcribed from
     /// `docs/IN1B-ERROR-MIGRATION.md`'s Appendix A, not from the accessor.
-    const APPENDIX_A: [(&str, &str); 186] = [
+    const APPENDIX_A: [(&str, &str); 188] = [
         ("InvalidMotionTrack", "Malformed"),
         ("MissingMotionTrack", "Missing"),
         ("MotionTrackInUse", "Structure"),
@@ -7118,6 +7174,8 @@ mod tests {
         ("CompositeContainsItself", "Structure"),
         ("CompositeInUse", "Structure"),
         ("CompositeNotBreakable", "Structure"),
+        ("InvalidTrackMatte", "Structure"),
+        ("TrackMatteInUse", "Structure"),
         ("CompositeNotMakeable", "Structure"),
         ("LinkAcrossTimelines", "Structure"),
         ("TrackIdExhausted", "Internal"),
@@ -7209,6 +7267,7 @@ mod tests {
         ("MakeComposite", "Project"),
         ("BreakComposite", "Project"),
         ("InComposite", "Inner"),
+        ("SetClipTrackMatte", "Clip"),
         ("PasteClips", "Project"),
     ];
 
@@ -7238,10 +7297,10 @@ mod tests {
             .collect();
         assert_eq!(
             declared.len(),
-            186,
-            "Appendix A names 186 distinct variants"
+            188,
+            "Appendix A names 188 distinct variants"
         );
-        assert_eq!(implemented.len(), 186, "the accessor names 186 variants");
+        assert_eq!(implemented.len(), 188, "the accessor names 188 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),

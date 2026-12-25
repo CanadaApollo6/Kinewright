@@ -17,11 +17,11 @@
 #![allow(clippy::manual_midpoint)]
 
 use half::f16;
-use kinewright_core::{Effect, LinearRgbaImage, MediaError, ParamValue};
+use kinewright_core::{Effect, LinearRgbaImage, MatteChannel, MediaError, ParamValue};
 
 use super::{
     Compositor, CompositorInput, CompositorLayer, LayerMode, LayerParams, LayerRole, LutLibrary,
-    blend_word, legacy_stage_active, params_for,
+    MatteSource, blend_word, legacy_stage_active, params_for,
 };
 use crate::color_pipeline::{
     apply_color_nodes_at, decode_bt709, encode_bt709, resolve_color_nodes_with,
@@ -355,7 +355,7 @@ pub(crate) fn render_working<F: CompositorInput>(
     layers: &[CompositorLayer<'_, F>],
     library: Option<&LutLibrary>,
 ) -> Result<LinearRgbaImage, MediaError> {
-    render_sampled(resolution, layers, library, None)
+    render_sampled(resolution, layers, library, None, 1.0)
 }
 
 /// ME9: per value, the largest departure from the exact twin over the four
@@ -373,6 +373,11 @@ pub(crate) fn subtexel_envelope<F: CompositorInput>(
     layers: &[CompositorLayer<'_, F>],
     library: Option<&LutLibrary>,
 ) -> Result<Vec<f32>, MediaError> {
+    if layers.iter().any(|layer| layer.frame.matte().is_some()) {
+        return Err(MediaError::Backend(
+            "ME9 envelope: a track matte is a second sampling the corners do not bound".into(),
+        ));
+    }
     let resampled = |layer: &CompositorLayer<'_, F>| {
         let p = params_for(layer.effects, layer.transition);
         let blit = Compositor::is_pixel_exact_blit(layer, &p, resolution.0, resolution.1);
@@ -406,10 +411,10 @@ pub(crate) fn subtexel_envelope<F: CompositorInput>(
             "ME9 envelope: the four shared corners bound only one resampled top layer".into(),
         ));
     }
-    let exact = render_sampled(resolution, layers, library, None)?.pixels;
+    let exact = render_sampled(resolution, layers, library, None, 1.0)?.pixels;
     let mut envelope = vec![0.0_f32; exact.len()];
     for corner in [[false, false], [false, true], [true, false], [true, true]] {
-        let quantized = render_sampled(resolution, layers, library, Some(corner))?.pixels;
+        let quantized = render_sampled(resolution, layers, library, Some(corner), 1.0)?.pixels;
         for ((slack, q), e) in envelope.iter_mut().zip(quantized).zip(&exact) {
             *slack = slack.max((q - e).abs());
         }
@@ -417,12 +422,39 @@ pub(crate) fn subtexel_envelope<F: CompositorInput>(
     Ok(envelope)
 }
 
+/// MO5: how much of a layer each pixel of its track matte leaves, from the
+/// matte's picture drawn over nothing.
+fn matte_kept<F: CompositorInput>(
+    matte: &MatteSource<'_, F>,
+    resolution: (u32, u32),
+    library: Option<&LutLibrary>,
+    subtexel: Subtexel,
+) -> Result<Vec<f32>, MediaError> {
+    let picture = render_sampled(resolution, matte.layer.as_slice(), library, subtexel, 0.0)?;
+    let kept = picture
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|[r, g, b, a]| {
+            let mut kept = a.clamp(0.0, 1.0);
+            if matte.channel == MatteChannel::Luma && *a > 0.0 {
+                kept *= luma([r, g, b].map(|v| encode_bt709(v / a).clamp(0.0, 1.0)));
+            }
+            if matte.invert { 1.0 - kept } else { kept }
+        });
+    Ok(kept.collect())
+}
+
+/// `ground` is the alpha the raster starts from: 1 for the black frame, 0 for
+/// a picture of its own, where every layer is a `Normal` one.
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn render_sampled<F: CompositorInput>(
     resolution: (u32, u32),
     layers: &[CompositorLayer<'_, F>],
     library: Option<&LutLibrary>,
     subtexel: Subtexel,
+    ground: f32,
 ) -> Result<LinearRgbaImage, MediaError> {
     let (width, height) = (resolution.0 as usize, resolution.1 as usize);
     let (w, h) = (width as f32, height as f32);
@@ -432,11 +464,14 @@ fn render_sampled<F: CompositorInput>(
             ((i / width) as f32 + 0.5) / h,
         ]
     };
-    let mut accumulator = vec![[0.0, 0.0, 0.0, 1.0]; width * height];
+    let mut accumulator = vec![[0.0, 0.0, 0.0, ground]; width * height];
     let mut flagged = None;
     let empty = LutLibrary::default();
     for (index, layer) in layers.iter().enumerate() {
         let cube = legacy_cube(layer.effects)?;
+        let kept = (layer.frame.matte())
+            .map(|matte| matte_kept(&matte, resolution, library, subtexel))
+            .transpose()?;
         let d0 = Texture {
             width,
             height,
@@ -506,6 +541,7 @@ fn render_sampled<F: CompositorInput>(
                 [i % width, i / width],
                 [w, h],
             );
+            let alpha = alpha * kept.as_ref().map_or(1.0, |kept| kept[i]);
             let below = *texel;
             let over = |s: f32, d: f32| alpha * s + (1.0 - alpha) * d;
             let blended = if mode == 0 {

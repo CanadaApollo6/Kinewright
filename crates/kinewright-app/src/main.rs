@@ -59,6 +59,7 @@ mod studio_voice;
 mod template_fields_ui;
 mod theme;
 mod timeline_ui;
+mod track_matte_ui;
 mod transcript_edit;
 mod transcript_ui;
 mod transport;
