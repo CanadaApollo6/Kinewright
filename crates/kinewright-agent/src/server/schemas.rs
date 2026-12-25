@@ -2249,6 +2249,12 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         dialogue_dispatch::transcript_tool(),
         Tool::new(
+            "get_script_takes",
+            "Find every complete take of each script line in transcribed recordings, with exact source ranges. Case and punctuation do not matter, and 18% equals eighteen percent. A different number, unit, name or negation is never a take. Lines may be recorded in any order, and a long pause does not split a take. Each line has a state: takes_found (at least one clean take), only_uncertain_takes, no_complete_take, search_incomplete (not missing, search fewer lines) or needs_answer (classify its unclear text with passages). Clean takes are in takes. Those in uncertain_takes have reasons: cut_from_longer_sentence (the speaker said more in that sentence: read before.left_out and after.left_out, and use the take only if the line still says the same without them) or number_uncertain (listen to the number). Facts are measured, not ratings. Items in near_misses_not_usable only explain what differs. All positions are source frames. Next, choose one take per line and give each asset_id and source_range in script order to plan_dialogue_assembly. That planner shortens silence and removes fillers, so set remove_fillers to false if the script itself says um. Read-only.",
+            schema_object::<super::script_takes::Request>(),
+        )
+        .with_annotations(read_only()),
+        Tool::new(
             "import_media",
             "Probe a media path, then add the resulting asset metadata through Operation::AddAsset when expected_revision still matches.",
             schema_object::<ImportMediaArgs>(),

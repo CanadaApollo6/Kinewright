@@ -51,6 +51,7 @@ mod project_format;
 mod qa;
 mod replay_budget;
 mod scopes;
+pub mod script_takes;
 mod sound_match;
 mod time;
 mod title;
