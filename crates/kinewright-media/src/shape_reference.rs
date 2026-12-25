@@ -135,7 +135,7 @@ fn corner_edge(shape: &ShapeParams, p: Point) -> NearestEdge {
         dot(relative(index), [-y, x])
     };
     let along = |index: usize| corner(index)[2] + at(index).clamp(0.0, length(index));
-    let share = |apart: f64, a: usize, b: usize| {
+    let nearer = |apart: f64, a: usize, b: usize| {
         let turn = away(normal(b), normal(a));
         (0.5 + apart / footprint(shape, turn)).clamp(0.5, 1.0)
     };
@@ -153,7 +153,7 @@ fn corner_edge(shape: &ShapeParams, p: Point) -> NearestEdge {
             along: along(side),
             stretch: 1.0,
             other: along(next),
-            share: share(plane - second, side, next),
+            share: nearer(plane - second, side, next),
         };
     }
     let turning = if at(side) < 0.0 {
@@ -184,48 +184,48 @@ fn corner_edge(shape: &ShapeParams, p: Point) -> NearestEdge {
         along: end - arc + radius * turn,
         stretch: if radius > 0.0 { distance / radius } else { 1.0 },
         other: along(further),
-        share: share(apart, previous, turning),
+        share: nearer(apart, previous, turning),
     }
 }
 
 fn ellipse_edge(shape: &ShapeParams, p: Point) -> NearestEdge {
-    let [a, b, ..] = shape.measure.map(f64::from);
+    let [wide, high, ..] = shape.measure.map(f64::from);
     let q = p.map(f64::abs);
-    let spread = a * a - b * b;
+    let spread = wide * wide - high * high;
     let mut t = [std::f64::consts::FRAC_1_SQRT_2; 2];
     for _ in 0..6 {
-        let centre = [spread * t[0].powi(3) / a, -spread * t[1].powi(3) / b];
-        let radius = (a * t[0] - centre[0]).hypot(b * t[1] - centre[1]);
+        let centre = [spread * t[0].powi(3) / wide, -spread * t[1].powi(3) / high];
+        let radius = (wide * t[0] - centre[0]).hypot(high * t[1] - centre[1]);
         let toward = away(centre, q);
         let ratio = radius / toward[0].hypot(toward[1]).max(1.0e-20);
         let next = [
-            ((toward[0] * ratio + centre[0]) / a).clamp(0.0, 1.0),
-            ((toward[1] * ratio + centre[1]) / b).clamp(0.0, 1.0),
+            ((toward[0] * ratio + centre[0]) / wide).clamp(0.0, 1.0),
+            ((toward[1] * ratio + centre[1]) / high).clamp(0.0, 1.0),
         ];
         let length = next[0].hypot(next[1]);
         if length > 1.0e-6 {
             t = next.map(|v| v / length);
         }
     }
-    let short = away([a * t[0], b * t[1]], q);
-    let along = [-a * t[1], b * t[0]];
-    let steep = dot(along, along) + dot(short, [a * t[0], b * t[1]]);
+    let short = away([wide * t[0], high * t[1]], q);
+    let along = [-wide * t[1], high * t[0]];
+    let steep = dot(along, along) + dot(short, [wide * t[0], high * t[1]]);
     if steep > 1.0e-12 {
-        let step = dot(short, along) / steep;
-        let next = [t[0] - t[1] * step, t[1] + t[0] * step].map(|v| v.max(0.0));
+        let by = dot(short, along) / steep;
+        let next = [t[0] - t[1] * by, t[1] + t[0] * by].map(|v| v.max(0.0));
         t = next.map(|v| v / next[0].hypot(next[1]));
     }
-    let gap = away([a * t[0], b * t[1]], q);
+    let gap = away([wide * t[0], high * t[1]], q);
     let gap = gap[0].hypot(gap[1]);
-    let inside = (q[0] / a).powi(2) + (q[1] / b).powi(2) < 1.0;
+    let inside = (q[0] / wide).powi(2) + (q[1] / high).powi(2) < 1.0;
     let distance = if inside { -gap } else { gap };
     let turned = p.map(|v| if v < 0.0 { -1.0 } else { 1.0 });
-    let slope = [t[0] / a, t[1] / b];
+    let slope = [t[0] / wide, t[1] / high];
     let steep = slope[0].hypot(slope[1]).max(1.0e-20);
     let normal = [slope[0] / steep * turned[0], slope[1] / steep * turned[1]];
     let angle = (t[0] * turned[0]).atan2(-t[1] * turned[1]).rem_euclid(TAU);
-    let speed = (a * t[1]).hypot(b * t[0]);
-    let bend = speed.powi(3) / (a * b);
+    let speed = (wide * t[1]).hypot(high * t[0]);
+    let bend = speed.powi(3) / (wide * high);
     NearestEdge::at(
         distance,
         normal,

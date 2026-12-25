@@ -30,6 +30,9 @@ const RED: [u8; 3] = [226, 52, 44];
 const NAVY: [u8; 3] = [18, 42, 82];
 const SAND: [u8; 3] = [236, 190, 96];
 
+/// An effect, its parameter, and each key's frame and stored value.
+type Keys = (&'static str, &'static str, Vec<(i64, i64)>);
+
 /// A shape as a person would describe it, in pixels of the frame.
 struct Drawing {
     kind: ShapeKind,
@@ -39,8 +42,7 @@ struct Drawing {
     fill: [u8; 3],
     outline: ([u8; 3], i64),
     turn: i64,
-    /// Keys by effect and parameter, each a frame and a stored value.
-    keys: Vec<(&'static str, &'static str, Vec<(i64, i64)>)>,
+    keys: Vec<Keys>,
 }
 
 impl Drawing {

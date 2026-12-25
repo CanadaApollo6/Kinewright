@@ -5,7 +5,7 @@ use super::*;
 const ARROW: ClipId = ClipId(1);
 const CARD_BACK: ClipId = ClipId(2);
 
-fn shape(track: u64, shape: ShapeKind, look: serde_json::Value) -> Operation {
+fn shape(track: u64, shape: ShapeKind, look: &serde_json::Value) -> Operation {
     let effect = serde_json::json!({
         "id": 1, "name": "shape", "parameters": look["parameters"], "keyframes": look["keyframes"],
     });
@@ -38,8 +38,8 @@ fn project() -> Document {
     let inside = [
         lane(2, TrackKind::Video, "Back"),
         lane(3, TrackKind::Video, "Arrow"),
-        shape(3, ShapeKind::ARROW, drawn),
-        shape(2, ShapeKind::Rectangle, back),
+        shape(3, ShapeKind::ARROW, &drawn),
+        shape(2, ShapeKind::Rectangle, &back),
     ];
     let shot = Operation::AddComposite {
         composite: CARD,

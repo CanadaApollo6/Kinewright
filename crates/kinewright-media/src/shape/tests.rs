@@ -172,17 +172,17 @@ fn a_rectangle_covers_exactly_its_pixels() {
     let look = look(&[size[0], size[1], border]);
     let frame = document(vec![plate(), shape(2, ShapeKind::Rectangle, look, vec![])]);
     let image = matched(&mut r, &frame, 4, "a square");
-    let (left, top, side) = (W / 2 - H / 4, H / 4, H / 2);
+    let (left, top, across) = (W / 2 - H / 4, H / 4, H / 2);
     for (inset, color) in [(0, BLUE), (3, BLUE), (5, ORANGE)] {
         assert_r27(
             &px(&image, left + inset, H / 2),
             &linear(color),
             "from the left",
         );
-        let below = px(&image, W / 2, top + side - 1 - inset);
+        let below = px(&image, W / 2, top + across - 1 - inset);
         assert_r27(&below, &linear(color), "from below");
     }
-    for (x, y) in [(left - 1, H / 2), (W / 2, top - 1), (left + side, top)] {
+    for (x, y) in [(left - 1, H / 2), (W / 2, top - 1), (left + across, top)] {
         assert_r27(&px(&image, x, y), &linear(GREY), "outside");
     }
 }
@@ -413,14 +413,14 @@ fn walk(kind: ShapeKind, size: [f64; 2], radius: f64) -> Vec<([f64; 2], f64)> {
                     corner[0] + radius * turn.sin(),
                     corner[1] - radius * turn.cos(),
                 ];
-                let side = (0..half).map(move |step| {
+                let straight = (0..half).map(move |step| {
                     [0, 1].map(|axis| from[axis] + (to[axis] - from[axis]) * ratio(step))
                 });
                 let arc = (0..half).map(move |step| {
                     let (sin, cos) = (turn + FRAC_PI_2 * ratio(step)).sin_cos();
                     [corner[0] + radius * sin, corner[1] - radius * cos]
                 });
-                side.chain(arc)
+                straight.chain(arc)
             };
             let (x, y) = (w - radius, h - radius);
             part([x, -y], 0.0, [-x, -h])
@@ -433,9 +433,9 @@ fn walk(kind: ShapeKind, size: [f64; 2], radius: f64) -> Vec<([f64; 2], f64)> {
             let corners = [[0.0, -h], [w, 0.0], [0.0, h], [-w, 0.0]];
             (0..STEPS)
                 .map(|step| {
-                    let side = (step * 4 / STEPS) as usize;
+                    let from = (step * 4 / STEPS) as usize;
                     let at = share(step) * 4.0 - f64::from(step * 4 / STEPS);
-                    let (from, to) = (corners[side], corners[(side + 1) % 4]);
+                    let (from, to) = (corners[from], corners[(from + 1) % 4]);
                     [0, 1].map(|axis| from[axis] + (to[axis] - from[axis]) * at)
                 })
                 .collect()

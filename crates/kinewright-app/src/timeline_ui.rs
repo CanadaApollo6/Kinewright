@@ -3617,16 +3617,11 @@ fn paint_generated_clip(
     selected: bool,
     dragging: bool,
 ) {
+    let raised = [color::SURFACE_RAISED, color::SURFACE_ACTIVE][usize::from(dragging || hovered)];
     let (fill, label) = match content {
         ClipContent::Solid(color) => (egui::Color32::from_rgb(color.r, color.g, color.b), "Solid"),
-        _ => {
-            let label = match content {
-                ClipContent::Shape(kind) => kind.label(),
-                _ => "Adjustment",
-            };
-            let raised = [color::SURFACE_RAISED, color::SURFACE_ACTIVE];
-            (raised[usize::from(dragging || hovered)], label)
-        }
+        ClipContent::Shape(kind) => (raised, kind.label()),
+        _ => (raised, "Adjustment"),
     };
     painter.rect_filled(rect, radius::SM, fill);
     let text_color = if fill.intensity() > 0.5 {
