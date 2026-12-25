@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_shards as cs
 import ci_archive as ca
 import ci_display_inputs as di
+import ci_timings as ct
 import slow_tests as st
 
 
@@ -38,7 +39,7 @@ def log(binary, names):
 
 
 class Sharding(unittest.TestCase):
-    def test_project_slow_cases_are_isolated_but_fast_keeps_one_batch(self):
+    def test_project_slow_cases_have_own_processes_but_fast_keeps_one_batch(self):
         entries = [entry for entry in st.read_manifest() if entry[0] == "kinewright_project"]
         self.assertEqual(len(entries), 16)
         names = [entry[1] for entry in entries]
@@ -58,7 +59,11 @@ class Sharding(unittest.TestCase):
         slow_units = [unit for shard in slow["shards"] for unit in shard]
         self.assertEqual(len(slow_units), len(names), "PROJECT_SLOW_TESTS_HAVE_SEPARATE_PROCESSES")
         self.assertEqual(sorted(unit["tests"][0] for unit in slow_units), sorted(names))
-        self.assertTrue(all(unit["isolated"] and not unit["full"] for unit in slow_units))
+        self.assertFalse(any(unit["full"] for unit in slow_units))
+        for unit in slow_units:
+            self.assertEqual(unit["isolated"], not unit["tests"][0].startswith(cs.FOUR_THREAD_PREFIX),
+                             "FOUR_THREAD_TESTS_RUN_ALONE")
+        self.assertTrue(any(not unit["isolated"] for unit in slow_units), "FOUR_THREAD_PREFIX_MATCHES_TESTS")
         self.assertTrue(all(len(unit["tests"]) == 1 and unit["timeout_seconds"] == 600 for unit in slow_units))
         self.assertGreater(sum(bool(shard) for shard in slow["shards"]), 1)
 
@@ -77,7 +82,7 @@ class Sharding(unittest.TestCase):
                 project = [(i, unit) for i, shard in enumerate(data["shards"]) for unit in shard
                            if data["suites"][unit["suite"]]["label"] == "kinewright_project"]
                 self.assertEqual(len(project), 16)
-                self.assertTrue(all(len(unit["tests"]) == 1 and unit["isolated"] for _, unit in project))
+                self.assertTrue(all(len(unit["tests"]) == 1 and not unit["full"] for _, unit in project))
                 self.assertGreater(len({index for index, _ in project}), 1, "PROJECT_CORPUS_USES_MULTIPLE_SHARDS")
                 self.assertTrue(all(0 < unit["estimate"] < 600 for _, unit in project))
                 self.assertTrue(all(unit["timeout_seconds"] == 600 for _, unit in project))
@@ -87,6 +92,14 @@ class Sharding(unittest.TestCase):
                        if data["suites"][unit["suite"]]["label"] == "kinewright_app"]
                 self.assertEqual(len(app), 1)
                 self.assertFalse(app[0]["isolated"], "APP_TEST_ORDER_STAYS_IN_ONE_PROCESS")
+
+    def test_display_estimates_include_the_measured_fixture_preparation(self):
+        name = cs.DISPLAY_PARITY_PREFIX + "talk_recut_matches_ten_frames_exactly"
+        measured = {"unit_seconds": {"linux": {"fast": {"kinewright_media": {name: 11}}}},
+                    "preparation_seconds": {"linux": {name: 200}}}
+        with mock.patch.object(st, "host_os", return_value="linux"), mock.patch.object(cs, "load", return_value=measured):
+            self.assertEqual(cs.weights("fast")[0]["kinewright_media", name], 211)
+            self.assertEqual(cs.weights("slow")[0].get(("kinewright_media", name)), None)
 
     def test_app_batch_finishes_before_slow_project_processes_on_its_runner(self):
         entries = [("kinewright_app", "app", "source", "any"),
@@ -142,9 +155,28 @@ class Sharding(unittest.TestCase):
             for name in ("kinewright_app", "mcp_server"):
                 batch = [u for u in units if data["suites"][u["suite"]]["label"] == name]
                 self.assertEqual(len(batch), 1)
-                self.assertTrue(batch[0]["full"])
+                self.assertFalse(batch[0]["isolated"])
+                self.assertEqual(batch[0]["full"], name == "mcp_server")
                 self.assertEqual(len(batch[0]["tests"]), 2)
             self.assertEqual(data, cs.plan(listing(), "fast", count))
+
+    def test_app_parts_are_contiguous_batches_that_keep_modules_together(self):
+        names = ["app::tests::a", "ja1_attachment::manual_value_tests::b", "ja1_attachment::tests::c",
+                 "ja1_attachment::tests::d", "recovery::tests::e", "retirement::tests::f",
+                 "studio_feedback::g", "studio_voice::tests::h", "visual_cache::tests::i"]
+        suites = {"kinewright_app": {"binary-path": "/target/debug/deps/kinewright_app-0123456789abcdef",
+                                     "cwd": "/repo", "testcases": {n: {"ignored": n.endswith("e")} for n in names}}}
+        data = cs.plan({"rust-suites": suites}, "fast", 6)
+        units = sorted((u for shard in data["shards"] for u in shard), key=lambda u: u["tests"])
+        self.assertEqual([u["tests"] for u in units], [names[:2], names[2:5], names[5:7], names[7:]])
+        self.assertFalse(any(u["isolated"] or u["full"] for u in units), "APP_PARTS_RUN_ALONE_ON_A_RUNNER")
+        self.assertEqual(sum(bool(shard) for shard in data["shards"]), 4)
+        with mock.patch.object(st, "host_os", return_value="windows"):
+            whole = [u for shard in cs.plan({"rust-suites": suites}, "fast", 6)["shards"] for u in shard]
+        self.assertEqual([(u["tests"], u["full"]) for u in whole], [(names, True)])
+        timed = cs.load(st.ROOT / "ci" / "test-timings.json")["batch_seconds"]["linux"]["fast"]
+        self.assertEqual({key for key in timed if key.startswith("kinewright_app")},
+                         {cs.app_part(names[i]) for i in (0, 2, 5, 7)}, "EVERY_APP_PART_HAS_A_MEASURED_TIME")
 
     def test_control_family_and_compiler_probe_are_exclusive_without_dropping_names(self):
         data = listing()
@@ -410,6 +442,20 @@ class Sharding(unittest.TestCase):
                 with self.assertRaises((ValueError, st.UnparsableLog, FileNotFoundError)):
                     self.check(root, paths)
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux loader paths")
+    def test_graphics_drivers_and_the_libraries_they_link_are_read_ahead(self):
+        library = str(Path(sys.executable).resolve())
+        with tempfile.TemporaryDirectory(prefix="kinewright-ci-selftest-") as directory, \
+             contextlib.redirect_stdout(io.StringIO()):
+            root = Path(directory)
+            self.assertEqual(cs.warm_graphics_driver(root), [])
+            for name, path in (("a", library), ("b", "/missing/driver.so")):
+                (root / f"{name}.json").write_text(json.dumps({"ICD": {"library_path": path}}))
+            files = cs.warm_graphics_driver(root)
+        self.assertIn(library, files)
+        self.assertTrue(any("libc.so" in f for f in files), files)
+        self.assertFalse(any("missing" in f for f in files))
+
     def test_parallel_failure_drains_and_records_other_started_tests(self):
         for raises in (False, True):
             with self.subTest(raises=raises), tempfile.TemporaryDirectory(prefix="kinewright-ci-selftest-") as directory:
@@ -529,7 +575,76 @@ class Sharding(unittest.TestCase):
             self.assertEqual(result["runs"][1]["code"], 0)
 
 
+class Timings(unittest.TestCase):
+    APP = [("kinewright_app", [name], 40, {}) for name in ("app::a", *(cut + "::b" for cut in cs.APP_CUTS))]
+    LONG = cs.FOUR_THREAD_PREFIX + "seeds_01_04"
+    SHOW = "display::tests::i5_production_workload_a"
+
+    def run_directory(self, temp, name, tiers, code=0):
+        """Write the artifacts of one run: {tier: [(label, tests, seconds, unit fields)]}, one shard each tier."""
+        for tier, units in tiers.items():
+            app = [test for label, tests, _, _ in units if label == "kinewright_app" for test in tests]
+            suites = [{"label": label, "tests": app if label == "kinewright_app" else tests, "ignored": []}
+                      for label, tests, _, _ in units]
+            plan = {"suites": suites, "shards": [[{"suite": i, "tests": unit[1], "isolated": False, **unit[3]}
+                                                 for i, unit in enumerate(units)]]}
+            runs = [{"code": code, "seconds": seconds} for _, _, seconds, _ in units]
+            for path, data in ((f"metadata-ubuntu-24.04-{tier}/ci-plan.json", plan),
+                               (f"results-ubuntu-24.04-{tier}-0/shard-0.json", {"completed": True, "runs": runs})):
+                (temp / name / path).parent.mkdir(parents=True)
+                cs.save(temp / name / path, data)
+        return temp / name
+
+    def table(self):
+        return {"unit_seconds": {"linux": {}, "windows": "kept"}, "batch_seconds": {"linux": {}},
+                "preparation_seconds": {"linux": {self.SHOW: 200.0}}}
+
+    def test_refresh_takes_medians_and_keeps_preparation_times_that_no_run_measured(self):
+        with tempfile.TemporaryDirectory(prefix="kinewright-timings-") as temp:
+            fast = [("kinewright_media", [self.SHOW], 7, {"display": True}), ("mcp_server", ["a", "b"], 30, {})]
+            whole = [("kinewright_app", [name for _, [name], _, _ in self.APP], 387, {})]
+            slow = lambda seconds, **unit: [("kinewright_project", [self.LONG], seconds, unit), ("mcp_server", ["c", "d"], 9, {})]
+            runs = [self.run_directory(Path(temp), "1", {"fast": fast + self.APP, "slow": slow(100)}),
+                    self.run_directory(Path(temp), "2", {"fast": fast + whole}),
+                    self.run_directory(Path(temp), "3", {"slow": slow(400, isolated=True)})]
+            table = self.table()
+            ct.refresh(table, runs)
+            self.assertEqual(table["unit_seconds"]["linux"]["slow"], {"kinewright_project": {self.LONG: 100}},
+                             "SHARED_RUNNER_SAMPLES_ARE_SKIPPED")
+            self.assertEqual(table["unit_seconds"]["windows"], "kept")
+            self.assertEqual(table["batch_seconds"]["linux"], {
+                "fast": {"mcp_server": 30, **{cs.app_part(name): 40 for _, [name], _, _ in self.APP}},
+                "slow": {"mcp_server": 9}}, "UNCUT_APP_SAMPLES_ARE_SKIPPED")
+            self.assertEqual(table["preparation_seconds"]["linux"], {self.SHOW: 200.0})
+            (runs[1] / "results-ubuntu-24.04-fast-0" / "display-prepare.log").write_text(
+                "copy finished in 3s\ntest result: ok. 1 passed; 0 failed; finished in 150.25s\n")
+            ct.refresh(table, runs)
+            self.assertEqual(table["preparation_seconds"]["linux"], {self.SHOW: 150.25})
+
+    def test_refresh_refuses_runs_that_would_erase_entries_or_that_failed(self):
+        fast, slow = [("mcp_server", ["a"], 30, {}), *self.APP], [("kinewright_project", [self.LONG], 100, {}), ("mcp_server", ["c"], 9, {})]
+        shared = [("kinewright_project", [self.LONG], 400, {"isolated": True}), ("mcp_server", ["c"], 9, {})]
+        for tiers, code, message in (({"fast": fast}, 0, "slow tier"), ({"fast": fast[:3], "slow": slow}, 0, "APP_CUTS"), ({"fast": fast, "slow": shared}, 0, "whole runner"),
+                                     ({"fast": fast, "slow": slow}, 101, "did not pass")):
+            with self.subTest(message), tempfile.TemporaryDirectory(prefix="kinewright-timings-") as temp:
+                table = self.table()
+                with self.assertRaisesRegex(ValueError, message):
+                    ct.refresh(table, [self.run_directory(Path(temp), "1", tiers, code)])
+                self.assertEqual(table, self.table())
+
+
 class ArchiveEnvironment(unittest.TestCase):
+    def test_slow_archive_selects_every_manifest_binary_and_fast_keeps_the_workspace(self):
+        self.assertEqual(ca.selection("fast"), ["--workspace"])
+        chosen = ca.selection("slow")
+        value = lambda flag: {chosen[i + 1] for i, argument in enumerate(chosen) if argument == flag}
+        self.assertTrue({"--lib", "--bins"} <= set(chosen))
+        for binary, _, path, _ in st.read_manifest():
+            self.assertIn(st.crate_of(path), value("--package"))
+            self.assertTrue((st.ROOT / path).parts[-2] != "tests" or binary in value("--test"), (binary, path))
+        for name in value("--test"):
+            self.assertTrue(any(st.ROOT.glob(f"crates/*/tests/{name}*")), name)
+
     def test_compiler_inputs_survive_restore_and_target_tmp_exists(self):
         with tempfile.TemporaryDirectory(prefix="kinewright-ci-archive-") as directory:
             root = Path(directory)

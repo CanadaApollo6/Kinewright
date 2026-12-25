@@ -295,10 +295,13 @@ fn te15_fix_counting_child(name: &str) -> bool {
     // The media oracle keeps B2a's bound. The foreign-grant matrix runs five
     // independent fixtures, each with the ordinary counting-witness budget.
     // This changes no scripted-case, provider, token or admission limit.
+    // The budget only stops a hung child. A hosted runner that shares its cores
+    // between four tests has needed 45 s for a child that takes 21 s elsewhere.
+    let ordinary = 90;
     let seconds = match name {
         "te15_b2b_merge_replay_same_final_document" => 900,
-        "tests::te15_b21_grant_cannot_cover_foreign_run_tracks_or_missing_classes" => 5 * 45,
-        _ => 45,
+        "tests::te15_b21_grant_cannot_cover_foreign_run_tracks_or_missing_classes" => 5 * ordinary,
+        _ => ordinary,
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
     let status = loop {
