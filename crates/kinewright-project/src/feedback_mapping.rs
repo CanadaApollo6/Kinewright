@@ -9,8 +9,8 @@ use crate::{
     },
 };
 use kinewright_core::{
-    Clip, ClipContent, ClipId, CompositeId, Document, FrameRounding, MAIN_TIMELINE, Rational,
-    TimeCode, Timeline, TrackKind, map_frames_with_rounding,
+    Clip, ClipContent, ClipId, CompositeId, Document, MAIN_TIMELINE, Rational, TimeCode, Timeline,
+    TrackKind,
 };
 use kinewright_media::{
     TimelineVideoLayer, TimelineVisualLayer, video_layers_at, visual_layers_at,
@@ -254,22 +254,9 @@ impl ProjectBundle {
                 {
                     continue;
                 }
-                let effective = kinewright_core::clip_effective_fps(asset.fps, clip)
-                    .map_err(|e| BundleError::Corrupt(e.to_string()))?;
-                let offset = old_layer
-                    .source
-                    .source_at
-                    .checked_sub(clip.source_range.start)
-                    .ok_or(BundleError::Capacity("feedback source offset"))?;
-                let Some(shown) = shown_frames(
-                    clip,
-                    offset..TimeCode(offset.0.saturating_add(1)),
-                    effective,
-                    timeline.fps,
-                )?
-                else {
-                    continue;
-                };
+                let at = old_layer.source.source_at;
+                let wanted = at..TimeCode(at.0.saturating_add(1));
+                let shown = shown_frames(clip, &wanted, asset.fps, timeline.fps)?;
                 let frames = main_frames(&candidate, timeline, shown)?;
                 if frames.is_empty() {
                     // The shot holding the clip is not in the film, or skips
@@ -406,23 +393,23 @@ fn shown_footage(
     Ok(footage)
 }
 
-/// The frames of its own timeline on which a clip shows `source` frames, counted
-/// from its first. A slowed clip holds each of them for several, and a faster
-/// one skips some, which leaves the range empty.
+/// Every run of frames of its own timeline on which a clip shows the `wanted`
+/// frames of its source. One that never changes speed has a single run, empty
+/// when it skips them. One that does can show them more than once.
 fn shown_frames(
     clip: &Clip,
-    source: Range<TimeCode>,
+    wanted: &Range<TimeCode>,
     from: Rational,
     to: Rational,
-) -> Result<Option<Range<TimeCode>>, BundleError> {
-    let at = |source| {
-        map_frames_with_rounding(source, from, to, FrameRounding::Ceil)
-            .map(|offset| clip.timeline_start.checked_add(offset))
-            .map_err(|error| BundleError::Corrupt(error.to_string()))
-    };
-    Ok(at(source.start)?
-        .zip(at(source.end)?)
-        .map(|(start, end)| start..end))
+) -> Result<Vec<Range<TimeCode>>, BundleError> {
+    let runs = kinewright_core::clip_time_map(from, clip)
+        .and_then(|map| map.showing(&clip.source_range, wanted, to))
+        .map_err(|error| BundleError::Corrupt(error.to_string()))?;
+    let at = |local| clip.timeline_start.checked_add(local);
+    Ok(runs
+        .into_iter()
+        .filter_map(|run| Some(at(run.start)?..at(run.end)?))
+        .collect())
 }
 
 /// The first main timeline frame of every place some frames of a timeline are
@@ -430,11 +417,14 @@ fn shown_frames(
 fn main_frames(
     document: &Document,
     timeline: Timeline<'_>,
-    shown: Range<TimeCode>,
+    shown: Vec<Range<TimeCode>>,
 ) -> Result<Vec<TimeCode>, BundleError> {
-    let mut seen: BTreeSet<(CompositeId, TimeCode, TimeCode)> =
-        BTreeSet::from([(timeline.id, shown.start, shown.end)]);
-    let mut next = vec![(timeline.id, timeline.fps, shown)];
+    let mut seen: BTreeSet<(CompositeId, TimeCode, TimeCode)> = (shown.iter())
+        .map(|shown| (timeline.id, shown.start, shown.end))
+        .collect();
+    let mut next = (shown.into_iter().rev())
+        .map(|shown| (timeline.id, timeline.fps, shown))
+        .collect::<Vec<_>>();
     let mut frames = Vec::new();
     while let Some((id, fps, shown)) = next.pop() {
         if id == MAIN_TIMELINE {
@@ -449,18 +439,13 @@ fn main_frames(
                 if clip.content != ClipContent::Composite(id) || start >= end {
                     continue;
                 }
-                let first = clip.source_range.start;
-                let fps = kinewright_core::clip_effective_fps(fps, clip)
-                    .map_err(|error| BundleError::Corrupt(error.to_string()))?;
-                let local = TimeCode(start.0 - first.0)..TimeCode(end.0 - first.0);
-                let Some(shown) = shown_frames(clip, local, fps, outer.fps)? else {
-                    continue;
-                };
-                if !shown.is_empty() && seen.insert((outer.id, shown.start, shown.end)) {
-                    if seen.len() > MAX_CANDIDATES {
-                        return Err(BundleError::Capacity("feedback mapping candidates"));
+                for shown in shown_frames(clip, &(start..end), fps, outer.fps)? {
+                    if !shown.is_empty() && seen.insert((outer.id, shown.start, shown.end)) {
+                        if seen.len() > MAX_CANDIDATES {
+                            return Err(BundleError::Capacity("feedback mapping candidates"));
+                        }
+                        next.push((outer.id, outer.fps, shown));
                     }
-                    next.push((outer.id, outer.fps, shown));
                 }
             }
         }
