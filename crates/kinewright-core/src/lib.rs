@@ -280,8 +280,8 @@ pub use model::{
     SyncGroup, SyncGroupId, SyncGroupMember, TRACK_AUTOMATION_PARAMETERS, TRACK_MIX_GAIN_MAX,
     TRACK_MIX_GAIN_MIN, TRACK_MIX_PAN_MAX, TRACK_MIX_PAN_MIN, Track, TrackId, TrackKind, TrackMix,
     Transition, chain_lookahead_milliseconds, clip_effective_fps, deserialize_format_version,
-    envelope_coalesce_key, project_format_version, track_automation_coalesce_key,
-    validate_lut_asset,
+    envelope_coalesce_key, project_format_version, sync_offset_limit,
+    track_automation_coalesce_key, validate_lut_asset,
 };
 pub use model::{clip_support_fields, document_support_fields, operation_support_fields};
 pub use motion_timing::{MOTION_EFFECT_NAMES, MotionTiming, ProtectedFrames};

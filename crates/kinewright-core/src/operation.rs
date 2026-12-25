@@ -938,6 +938,8 @@ pub enum OpError {
     DuplicateSyncGroupAsset { group: SyncGroupId, asset: AssetId },
     #[error("sync group {group} has an empty angle name for asset {asset}")]
     EmptySyncAngle { group: SyncGroupId, asset: AssetId },
+    #[error("asset {asset} starts more than a day from the zero point of sync group {group}")]
+    SyncOffsetTooFar { group: SyncGroupId, asset: AssetId },
     #[error("audio bus {0} occurs more than once")]
     DuplicateAudioBus(AudioBusId),
     #[error("audio bus {0} does not exist")]
@@ -6405,8 +6407,12 @@ fn validate_catalog(doc: &Document) -> Result<(), OpError> {
             validate_source_range(asset, &select.source)?;
         }
     }
+    validate_sync_groups(doc)
+}
 
+fn validate_sync_groups(doc: &Document) -> Result<(), OpError> {
     let mut sync_group_ids = HashSet::new();
+    let offsets = crate::sync_offset_limit(doc.fps);
     for group in &doc.catalog.sync_groups {
         if !sync_group_ids.insert(group.id) {
             return Err(OpError::DuplicateSyncGroup(group.id));
@@ -6427,6 +6433,12 @@ fn validate_catalog(doc: &Document) -> Result<(), OpError> {
             }
             if member.angle_name.trim().is_empty() {
                 return Err(OpError::EmptySyncAngle {
+                    group: group.id,
+                    asset: member.asset,
+                });
+            }
+            if !(-offsets.0..=offsets.0).contains(&member.offset.0) {
+                return Err(OpError::SyncOffsetTooFar {
                     group: group.id,
                     asset: member.asset,
                 });
@@ -6544,6 +6556,7 @@ impl OpError {
             | Self::TrackMixGainOutOfRange { .. }
             | Self::TrackMixPanOutOfRange { .. }
             | Self::ClipSpeedOutOfRange { .. }
+            | Self::SyncOffsetTooFar { .. }
             | Self::ColorConfidenceOutOfRange { .. }
             | Self::CompositeTooManyLayers { .. }
             | Self::CompositeTooManyClips { .. }
@@ -6975,7 +6988,7 @@ mod tests {
     /// another fails here instead of cancelling out against another move
     /// (review-2 S4, review-1 N2). It is transcribed from
     /// `docs/IN1B-ERROR-MIGRATION.md`'s Appendix A, not from the accessor.
-    const APPENDIX_A: [(&str, &str); 188] = [
+    const APPENDIX_A: [(&str, &str); 189] = [
         ("InvalidMotionTrack", "Malformed"),
         ("MissingMotionTrack", "Missing"),
         ("MotionTrackInUse", "Structure"),
@@ -7022,6 +7035,7 @@ mod tests {
         ("InvalidStringOut", "Malformed"),
         ("InvalidSyncGroup", "Malformed"),
         ("EmptySyncAngle", "Malformed"),
+        ("SyncOffsetTooFar", "Bounds"),
         ("InvalidAudioBus", "Malformed"),
         ("InvalidSourceRange", "Malformed"),
         ("InvalidThreePointSelection", "Malformed"),
@@ -7281,10 +7295,10 @@ mod tests {
             .collect();
         assert_eq!(
             declared.len(),
-            188,
-            "Appendix A names 188 distinct variants"
+            189,
+            "Appendix A names 189 distinct variants"
         );
-        assert_eq!(implemented.len(), 188, "the accessor names 188 variants");
+        assert_eq!(implemented.len(), 189, "the accessor names 189 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),

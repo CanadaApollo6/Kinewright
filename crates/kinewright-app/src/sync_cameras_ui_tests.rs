@@ -547,6 +547,9 @@ fn a_huge_typed_offset_stops_at_a_day() {
             panic!("the rows are shown");
         };
         assert_eq!(rows[1].offset, kept);
+        bench.click("sync_save", egui::Modifiers::NONE);
+        let saved = &bench.document().catalog.sync_groups[0].members[1];
+        assert_eq!((saved.asset, saved.offset), (CLOSE, TimeCode(kept)));
     }
 }
 

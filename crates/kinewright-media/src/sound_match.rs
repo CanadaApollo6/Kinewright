@@ -126,7 +126,15 @@ impl Rises {
             return Ok(Err(SoundMatch::TooLong));
         }
         let end = crate::clock::frame_to_samples(asset.duration, SAMPLE_RATE, asset.fps);
-        let mut decoder = AudioDecoder::open(&asset.path, SAMPLE_RATE, 1, 0, end)?;
+        go_on(cancellation)?;
+        let mut decoder = AudioDecoder::open_cancellable(
+            &asset.path,
+            SAMPLE_RATE,
+            1,
+            0..end,
+            None,
+            cancellation,
+        )?;
         let mut energy = BandEnergy::new(usize::try_from(end).unwrap_or(0) / STEP_SAMPLES + 1);
         // Missing or repeated timestamps can hide the end from the decoder. The
         // end is within the length limit, so stopping there holds to both.

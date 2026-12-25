@@ -5610,17 +5610,17 @@ impl AudioDecoder {
         let range = target_sample..end_sample;
         Self::open_with(path, output_rate, output_channels, range, &options)
     }
-    /// A read of a certified source that `cancellation` can stop.
+    /// A read that `cancellation` can stop.
     pub(crate) fn open_cancellable(
         path: &Path,
         output_rate: u32,
         output_channels: u16,
         range: std::ops::Range<u64>,
-        source: &crate::owned_io::CertifiedSource,
+        source: Option<&crate::owned_io::CertifiedSource>,
         cancellation: &ExportCancellation,
     ) -> Result<Self, MediaError> {
         let options = ReadOptions {
-            source: Some(source),
+            source,
             cancel: Some(cancellation.shared_signal()),
             ..ReadOptions::default()
         };

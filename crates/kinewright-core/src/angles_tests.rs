@@ -686,3 +686,45 @@ fn a_cut_inside_the_opening_transition_is_refused_at_every_frame() {
         }
     }
 }
+
+/// Such an offset would drop the camera from the strip, or stretch the
+/// timeline past what the editor can draw.
+#[test]
+fn an_offset_of_more_than_a_day_is_refused() {
+    for (fps, day) in [
+        (rate(30, 1), 2_592_000),
+        (rate(30_000, 1_001), 2_589_410),
+        (rate(24, 1), 2_073_600),
+    ] {
+        let document = synced(fps, [(fps, 1_800, 0), (fps, 900, 300), (fps, 2_000, -12)]);
+        let moved = |offset| {
+            let mut group = document.catalog.sync_groups[0].clone();
+            group.members[2].offset = TimeCode(offset);
+            group
+        };
+        for offset in [-day, day] {
+            let mut document = document.clone();
+            Operation::UpsertSyncGroup {
+                sync_group: moved(offset),
+            }
+            .apply(&mut document)
+            .unwrap();
+            place_synced_set(&document, GROUP, CLOSE, RECORDER, TimeCode::ZERO).unwrap();
+        }
+        for offset in [-day - 1, day + 1, 18_000_000_000, i64::MIN, i64::MAX] {
+            let refused = OpError::SyncOffsetTooFar {
+                group: GROUP,
+                asset: CLOSE,
+            };
+            let mut edited = document.clone();
+            let sent = Operation::UpsertSyncGroup {
+                sync_group: moved(offset),
+            };
+            assert_eq!(sent.apply(&mut edited), Err(refused.clone()), "{offset}");
+            assert_eq!(edited, document);
+            // A saved project is held to the same limit when it is opened.
+            edited.catalog.sync_groups[0] = moved(offset);
+            assert_eq!(edited.validate(), Err(refused), "{offset}");
+        }
+    }
+}

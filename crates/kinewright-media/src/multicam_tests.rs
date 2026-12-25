@@ -2,9 +2,10 @@
 //! the timeline, switch ten times, and read the frame numbers off the picture.
 
 use kinewright_core::{
-    AngleChange, AssetId, Document, ExportCancellation, FrameRounding, MediaAsset, MediaKind,
-    Operation, Rational, SoundMatch, SyncGroup, SyncGroupId, SyncGroupMember, TimeCode, TrackKind,
-    angles_at, apply_batch, map_frames_with_rounding, place_synced_set, plan_angle_switch,
+    AngleChange, AssetId, Document, ExportCancellation, FrameRounding, MediaAsset, MediaError,
+    MediaKind, Operation, Rational, SoundMatch, SyncGroup, SyncGroupId, SyncGroupMember, TimeCode,
+    TrackKind, angles_at, apply_batch, map_frames_with_rounding, place_synced_set,
+    plan_angle_switch,
 };
 
 use crate::{
@@ -329,4 +330,28 @@ fn a_file_that_plays_past_its_stated_end_is_heard_up_to_it() {
     let long = recording(6 * 3_600 * 30);
     let found = match_recordings(&long, std::slice::from_ref(&short), &cancellation).unwrap();
     assert_eq!(found, [SoundMatch::TooLong]);
+}
+
+/// The recording is not there, so opening it first would end another way.
+#[test]
+fn a_cancelled_match_opens_no_recording() {
+    let gone = [MediaAsset {
+        remote_locator: None,
+        id: AssetId(1),
+        path: "no-such-recording.wav".into(),
+        name: "recording".into(),
+        duration: TimeCode(300),
+        fps: rate(30, 1),
+        kind: MediaKind::Audio,
+        resolution: None,
+        source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
+        color_description: kinewright_core::ColorDescription::default(),
+        assumed_from: None,
+    }];
+    let cancellation = ExportCancellation::default();
+    let missing = match_recordings(&gone[0], &gone, &cancellation).unwrap_err();
+    assert!(!matches!(missing, MediaError::Cancelled), "{missing}");
+    cancellation.cancel();
+    let stopped = match_recordings(&gone[0], &gone, &cancellation).unwrap_err();
+    assert!(matches!(stopped, MediaError::Cancelled), "{stopped}");
 }

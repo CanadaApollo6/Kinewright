@@ -11,7 +11,7 @@ use eframe::egui;
 use kinewright_core::{
     AssetId, Command, Document, ExportCancellation, IncidentSubject, MAIN_TIMELINE, MediaAsset,
     MediaError, MediaKind, Operation, SoundMatch, SyncGroup, SyncGroupId, SyncGroupMember,
-    TimeCode, TrackKind, place_synced_set, sound_match_reference,
+    TimeCode, TrackKind, place_synced_set, sound_match_reference, sync_offset_limit,
 };
 
 use crate::{
@@ -546,16 +546,9 @@ fn check(ui: &mut egui::Ui, document: &Document, rows: &mut [Row], height: f32) 
         });
 }
 
-/// The furthest apart two recordings can start, a day in frames. Further out,
-/// a recording would only stretch the timeline past anything the editor draws.
-fn offset_limit(document: &Document) -> i64 {
-    let fps = document.fps;
-    24 * 60 * 60 * i64::from(fps.numerator()) / i64::from(fps.denominator().max(1))
-}
-
 fn check_row(ui: &mut egui::Ui, document: &Document, row: &mut Row) {
     let id = row.asset.0;
-    let limit = offset_limit(document);
+    let limit = sync_offset_limit(document.fps).0;
     let name = document
         .asset(row.asset)
         .map_or("Missing recording", |asset| asset.name.as_str());
