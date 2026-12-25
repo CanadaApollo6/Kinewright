@@ -98,7 +98,7 @@ fn the_start_of_a_longer_number_is_never_a_clean_take() {
         ],
     );
     let script = plain("We saw twenty.");
-    assert_eq!(clean_takes(&script, "We saw twenty seconds of it"), 1);
+    assert_eq!(clean_takes(&script, "We saw twenty rows of it"), 1);
     let script = plain("First row.");
     assert_eq!(clean_takes(&script, "The hall. First row."), 1);
     assert_eq!(clean_takes(&script, "We saw one hundred. First row."), 1);
@@ -361,6 +361,27 @@ fn lines_after_the_last_allowed_take_cost_little() {
     };
     let (few, many) = (time(1), time(1_998));
     assert!(many < few * 3, "{few:?} and {many:?}");
+}
+
+/// Four times the cues may take about four times as long, not sixteen.
+#[test]
+fn many_cues_are_placed_in_one_pass() {
+    let time = |text: &str| {
+        let read = || {
+            let start = thread_time();
+            let script = parse_script(text, ScriptFormat::Markdown, &[]).unwrap();
+            assert!(script.cues.len() >= 5_000);
+            thread_time().saturating_sub(start)
+        };
+        (0..3).map(|_| read()).min().unwrap()
+    };
+    let shapes: [&dyn Fn(usize) -> String; 2] = [&|times| ".\n\n".repeat(times), &|times| {
+        "word ".repeat(times) + &"[pause] ".repeat(times)
+    }];
+    for shape in shapes {
+        let (few, many) = (time(&shape(5_000)), time(&shape(20_000)));
+        assert!(many < few * 9, "{few:?} and {many:?}");
+    }
 }
 
 /// Markup that opens again and again and never closes.

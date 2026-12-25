@@ -119,7 +119,8 @@ pub fn parse_script(
         list: None,
     };
     reader.read();
-    let script = reader.script;
+    let mut script = reader.script;
+    script.cues.sort_by_key(|cue| cue.span.start);
     if script.lines.len() > SCRIPT_MAX_LINES {
         return Err(ScriptError::TooManyLines);
     }
@@ -549,18 +550,25 @@ impl Reader<'_> {
             self.script.lines.push(line);
             lines.push(range);
         }
+        // The cues come in the order of the text, so its words are counted once.
+        let space = |at: usize| speech.text[at].1.is_whitespace();
+        let (mut index, mut next, mut words) = (0, 0, 0);
         for (at, mut cue) in speech.cues {
-            let index = lines.partition_point(|range| range.end <= at);
-            let index = lines.len().checked_sub(1).map(|last| index.min(last));
-            cue.line = first_line + index.unwrap_or(0);
-            cue.word = index.map_or(0, |index| {
-                let start = lines[index].start;
-                let before = &speech.text[start..at.clamp(start, lines[index].end)];
-                plain(before).split_whitespace().count()
-            });
+            while index + 1 < lines.len() && lines[index].end <= at {
+                index += 1;
+                words = 0;
+            }
+            if let Some(line) = lines.get(index) {
+                next = line.start.max(next);
+                while next < at.min(line.end) {
+                    words += usize::from(!space(next) && (next == line.start || space(next - 1)));
+                    next += 1;
+                }
+            }
+            cue.line = first_line + index;
+            cue.word = words;
             self.script.cues.push(cue);
         }
-        self.script.cues.sort_by_key(|cue| cue.span.start);
         if self.script.lines.len() > first_line {
             self.beat += 1;
         }
