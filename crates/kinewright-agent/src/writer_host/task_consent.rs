@@ -1211,6 +1211,7 @@ mod tests {
             "remove_lut_asset",
             // Decided by the edit it wraps, never by its own name.
             "in_composite",
+            "set_project_format",
         ];
         for name in crate::orchestration::policy::OPERATION_NAMES {
             assert_ne!(

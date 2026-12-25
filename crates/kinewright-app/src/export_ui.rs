@@ -24,6 +24,7 @@ use crate::{
     color_ui::{color_pipeline_summary, managed_sdr_reset_needed},
     error_ui::{WorkerError, worker_error_observation},
     icons::Icon,
+    mixer_ui::record_strip_rect,
     theme::{self, color, size, space},
 };
 
@@ -51,6 +52,8 @@ pub(crate) struct ExportDialog {
     pub(crate) height: u32,
     pub(crate) fps_numerator: u32,
     pub(crate) fps_denominator: u32,
+    /// The project's size and rate when the ones above were taken from it.
+    pub(crate) project_format: ((u32, u32), Rational),
     pub(crate) delivery_aspect: Option<DeliveryAspect>,
     pub(crate) focus_x_percent: u8,
     pub(crate) focus_y_percent: u8,
@@ -1347,6 +1350,7 @@ fn export_dialog_body(
         audio_verification,
         audio_report,
     } = cx;
+    let (project_size, _) = dialog.project_format;
     let mut requests = Vec::new();
     ui.label(theme::caps_label("DELIVERABLE", color::TEXT_MUTED));
     ui.label(
@@ -1424,19 +1428,21 @@ fn export_dialog_body(
     let before_aspect = dialog.delivery_aspect;
     ui.horizontal(|ui| {
         ui.label("Delivery");
-        egui::ComboBox::from_id_salt("export-delivery-aspect")
+        let delivery = egui::ComboBox::from_id_salt("export-delivery-aspect")
             .selected_text(
                 dialog
                     .delivery_aspect
                     .map_or("Master", DeliveryAspect::as_str),
             )
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut dialog.delivery_aspect, None, "Master");
+                let master = ui.selectable_value(&mut dialog.delivery_aspect, None, "Master");
+                record_strip_rect("export_delivery_master", master.rect);
                 for aspect in DeliveryAspect::ALL {
                     ui.selectable_value(&mut dialog.delivery_aspect, Some(aspect), aspect.as_str());
                 }
             });
-        if dialog.delivery_aspect.is_some() {
+        record_strip_rect("export_delivery", delivery.response.rect);
+        if (dialog.delivery_aspect).is_some_and(|aspect| !aspect.has_shape_of(project_size)) {
             ui.label("Focal point");
             ui.add(
                 egui::DragValue::new(&mut dialog.focus_x_percent)
@@ -1450,10 +1456,9 @@ fn export_dialog_body(
             );
         }
     });
-    if dialog.delivery_aspect != before_aspect
-        && let Some(aspect) = dialog.delivery_aspect
-    {
-        (dialog.width, dialog.height) = aspect.resolution();
+    if dialog.delivery_aspect != before_aspect {
+        (dialog.width, dialog.height) =
+            (dialog.delivery_aspect).map_or(project_size, DeliveryAspect::resolution);
     }
     ui.horizontal_wrapped(|ui| {
         ui.label("Delivery depth");
@@ -1579,16 +1584,37 @@ fn export_dialog_body(
     requests
 }
 
+impl ExportDialog {
+    fn take_size(&mut self, size: (u32, u32)) {
+        self.project_format.0 = size;
+        (self.width, self.height) = self
+            .delivery_aspect
+            .map_or(size, DeliveryAspect::resolution);
+    }
+
+    fn take_rate(&mut self, rate: Rational) {
+        self.project_format.1 = rate;
+        (self.fps_numerator, self.fps_denominator) = (rate.numerator(), rate.denominator());
+    }
+
+    /// Take what changed in the project since, and keep what was typed for the
+    /// rest.
+    fn follow(&mut self, document: &Document) {
+        let (size, rate) = self.project_format;
+        if size != document.resolution {
+            self.take_size(document.resolution);
+        }
+        if rate != document.fps {
+            self.take_rate(document.fps);
+        }
+    }
+}
+
 impl KinewrightApp {
     pub(crate) fn open_export_dialog(&mut self) {
-        let resolution = self.export_dialog.delivery_aspect.map_or(
-            self.focused().document.resolution,
-            DeliveryAspect::resolution,
-        );
-        self.export_dialog.width = resolution.0;
-        self.export_dialog.height = resolution.1;
-        self.export_dialog.fps_numerator = self.focused().document.fps.numerator();
-        self.export_dialog.fps_denominator = self.focused().document.fps.denominator();
+        let document = Arc::clone(&self.focused().document);
+        self.export_dialog.take_size(document.resolution);
+        self.export_dialog.take_rate(document.fps);
         if let Some(project_path) = &self.focused().project_path {
             self.export_dialog.output = project_path.with_extension("mp4").display().to_string();
         }
@@ -2028,6 +2054,8 @@ impl KinewrightApp {
         let project_color_pipeline = color_pipeline_summary(&self.focused().document.color_context);
         let color_pipeline_reset_needed =
             managed_sdr_reset_needed(&self.focused().document.color_context);
+        let document = Arc::clone(&self.focused().document);
+        self.export_dialog.follow(&document);
         self.lock_frame_size_to_delivery_aspect();
         let conformance = self.cached_export_conformance();
         let conformance_ready = conformance
@@ -3771,6 +3799,7 @@ mod tests {
             height: document.resolution.1,
             fps_numerator: document.fps.numerator(),
             fps_denominator: document.fps.denominator(),
+            project_format: (document.resolution, document.fps),
             delivery_aspect: None,
             focus_x_percent: 50,
             focus_y_percent: 50,

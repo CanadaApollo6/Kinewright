@@ -598,6 +598,22 @@ impl Clip {
             self.enabled
         }
     }
+
+    /// Maximal contiguous clip-local runs of `[start, end)` where
+    /// [`Clip::is_enabled_at`] holds (MO1 R5).
+    ///
+    /// The same frames as asking for each one, found without doing so.
+    #[must_use]
+    pub fn enabled_runs(&self, start: TimeCode, end: TimeCode) -> Vec<(TimeCode, TimeCode)> {
+        if start >= end {
+            return Vec::new();
+        }
+        match &self.enabled_curve {
+            Some(curve) => crate::enabled_runs::enabled_runs(curve, start, end),
+            None if self.enabled => vec![(start, end)],
+            None => Vec::new(),
+        }
+    }
 }
 
 /// Return the frame rate at which a clip consumes its source, honoring its

@@ -62,6 +62,7 @@ hold for an edit and when a project is opened:
 | Make a composite shot | a clip and the clips that shape it go in together; choosing only one side is refused, unless the shot takes the place of the whole matte |
 | Break a composite shot | mattes inside follow their tracks to the new ones; refused when the shot's own clip has a matte |
 | Copy a graphic | the copy's mattes name the copy's tracks |
+| Change the picture size | the clip and its matte stay in register, or the clip is listed [to check](M13-EDITING-ERGONOMICS.md#to-check) |
 
 Removing a track is refused instead of clearing the matte, because clearing would make
 hidden footage appear with nothing to say why.

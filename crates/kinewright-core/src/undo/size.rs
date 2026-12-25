@@ -106,6 +106,24 @@ fn overwrite_fan_out(
     Ok((live, encoded))
 }
 
+/// A crop is one more effect on every clip that would be stretched. It is
+/// measured like the document will be, so the two cannot differ.
+fn crop_fan_out(document: &Document, resolution: (u32, u32)) -> Result<(u64, u64), Error> {
+    let crop = crate::project_format::largest_crop();
+    let owned = crop.measured(capacity::Allocation::ReplaySafe)?;
+    let saved = encoded_bytes(&crop)?.saturating_add(1);
+    let (mut live, mut encoded) = (0_u64, 0_u64);
+    for clip in crate::project_format::clips_that_grow(document, resolution) {
+        // A first effect also gives the list a block of its own.
+        let block = if clip.effects.is_empty() { 16 } else { 0 };
+        live = (live.saturating_add(array_growth(&clip.effects)))
+            .saturating_add(block)
+            .saturating_add(owned);
+        encoded = encoded.saturating_add(saved);
+    }
+    Ok((live, encoded))
+}
+
 /// Breaking a shot apart gives every track it lands on the mix of the track
 /// that played it, automation and all.
 fn break_fan_out(
@@ -173,6 +191,11 @@ pub(super) fn reservation(
             clips,
             remove,
         } => overwrite_fan_out(timeline, paste::coverage(timeline, clips, remove))?,
+        O::SetProjectFormat {
+            resolution,
+            keep_shapes: true,
+            ..
+        } => crop_fan_out(document, *resolution)?,
         _ => (0, 0),
     };
     let copied = copied.saturating_add(fan_live);
@@ -272,6 +295,7 @@ pub(super) fn reservation(
         | O::MoveClip { .. }
         | O::OverwriteMove { .. }
         | O::PasteClips { .. }
+        | O::SetProjectFormat { .. }
         | O::ThreePointEdit { .. }
         | O::PatchedThreePointEdit { .. }
         | O::SlipClip { .. }
@@ -363,5 +387,172 @@ mod tests {
             enclosing_growth >= 4 * std::mem::size_of::<crate::Clip>() as u64,
             "FULL_TRACK_ARRAY_GROWTH"
         );
+    }
+
+    use crate::{Clip, ClipContent, ClipId, Command, Effect, EffectId, ParamValue, TimeCode};
+
+    /// `count` clips of wide footage, 256 on a track, with these effects.
+    fn footage(count: u64, effects: &[Effect]) -> Document {
+        let cases: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/support/history_operation_cases.json"
+        ))
+        .unwrap();
+        let mut document: Document =
+            serde_json::from_value(cases["SetProjectFormat"]["document"].clone()).unwrap();
+        let track = document.tracks[0].clone();
+        document.tracks.clear();
+        for first in (0..count).step_by(256) {
+            let mut track = track.clone();
+            track.id = crate::TrackId(first / 256 + 1);
+            track.clips = (first..count.min(first + 256))
+                .map(|index| {
+                    let at = i64::try_from(index % 256).unwrap();
+                    let span = TimeCode::ZERO..TimeCode(1);
+                    let id = ClipId(index + 1);
+                    let mut clip = Clip::showing(id, ClipContent::Media, span, TimeCode(at));
+                    clip.asset = crate::AssetId(1);
+                    clip.effects = effects.to_vec();
+                    clip
+                })
+                .collect();
+            document.tracks.push(track);
+        }
+        document.recompute_duration().unwrap();
+        capacity::padded_baseline(&document)
+    }
+
+    fn effect(id: u64, name: &str, parameters: &[(&str, i64)]) -> Effect {
+        Effect {
+            id: EffectId(id),
+            name: name.to_owned(),
+            parameters: (parameters.iter())
+                .map(|(name, value)| ((*name).to_owned(), ParamValue::Integer(*value)))
+                .collect(),
+            keyframes: std::collections::BTreeMap::new(),
+            enabled: true,
+            enabled_curve: None,
+        }
+    }
+
+    fn portrait() -> O {
+        O::SetProjectFormat {
+            resolution: (1080, 1920),
+            fps: crate::Rational::new(30, 1).unwrap(),
+            keep_shapes: true,
+        }
+    }
+
+    /// What replay measures more of afterwards, in memory and saved.
+    fn growth(document: &Document) -> (u64, u64) {
+        let size = |document: &Document| {
+            let bound = DocumentBound::charge(document).unwrap();
+            (bound.live, bound.encoded)
+        };
+        let mut after = capacity::copy_document(document);
+        portrait().apply(&mut after).unwrap();
+        let (before, after) = (size(document), size(&after));
+        // A crop that takes the new shape can be shorter to save.
+        (after.0 - before.0, after.1.saturating_sub(before.1))
+    }
+
+    /// Plain clips take exactly what is reserved, so that a crop that grows is
+    /// noticed here, and so is a reservation that is too large.
+    #[test]
+    fn crops_are_reserved_as_replay_measures_them() {
+        for count in [1, 128, 2_816] {
+            let document = footage(count, &[]);
+            let (live, encoded) = crop_fan_out(&document, (1080, 1920)).unwrap();
+            let measured = growth(&document);
+            assert_eq!(live, measured.0, "{count} clips");
+            assert!(
+                encoded >= measured.1,
+                "{count} clips: {encoded} {measured:?}"
+            );
+            assert!(
+                encoded < measured.1 * 2,
+                "{count} clips: {encoded} {measured:?}"
+            );
+        }
+        let blur = |id| effect(id, "opacity", &[("percent", 50)]);
+        for (what, effects) in [
+            ("room for one more", vec![blur(1)]),
+            ("a full list", (1..=4).map(blur).collect()),
+            (
+                "a crop to change",
+                vec![effect(
+                    1,
+                    "reframe",
+                    &[("target_aspect_basis_points", 17_778)],
+                )],
+            ),
+            ("a crop without a shape", vec![effect(1, "reframe", &[])]),
+            (
+                "a width of its own",
+                vec![effect(1, "transform", &[("scale_x_percent", 50)])],
+            ),
+        ] {
+            let document = footage(300, &effects);
+            let (live, encoded) = crop_fan_out(&document, (1080, 1920)).unwrap();
+            let measured = growth(&document);
+            assert!(live >= measured.0, "{what}: {live} {measured:?}");
+            assert!(encoded >= measured.1, "{what}: {encoded} {measured:?}");
+        }
+        // A larger frame of the same shape crops nothing.
+        let document = footage(3, &[]);
+        assert_eq!(crop_fan_out(&document, (3840, 2160)).unwrap(), (0, 0));
+    }
+
+    /// A still that is scaled with the one that shapes it can take two numbers
+    /// it did not store.
+    #[test]
+    fn a_fit_takes_no_more_than_a_crop() {
+        let mut document = footage(257, &[]);
+        document.media_pool[0].resolution = Some((1200, 900));
+        let (x, y, fine) = crate::scale_to_frame_fit((1200, 900), document.resolution);
+        let fit = [
+            ("scale_x_percent", x),
+            ("scale_y_percent", y),
+            ("scale_fine_hundredths", fine),
+        ];
+        document.tracks[0].clips[0].effects = vec![effect(1, "transform", &fit[..1])];
+        document.tracks[1].clips[0].effects = vec![effect(1, "transform", &fit)];
+        document.tracks[0].clips[0].track_matte = Some(crate::TrackMatte {
+            track: crate::TrackId(2),
+            channel: crate::MatteChannel::Alpha,
+            invert: false,
+        });
+        document.tracks[0].clips.truncate(1);
+        document.tracks[0].clips.shrink_to_fit();
+        document.recompute_duration().unwrap();
+        let document = capacity::padded_baseline(&document);
+        let mut after = document.clone();
+        portrait().apply(&mut after).unwrap();
+        let stored = |document: &Document| document.tracks[0].clips[0].effects[0].parameters.len();
+        assert_eq!((stored(&document), stored(&after)), (1, 3));
+        let (live, encoded) = crop_fan_out(&document, (1080, 1920)).unwrap();
+        let measured = growth(&document);
+        assert!(live >= measured.0 && encoded >= measured.1, "{measured:?}");
+    }
+
+    /// The running bound covers the document, and a crop on every clip that
+    /// would pass the limit is refused instead of kept and never opened again.
+    #[test]
+    fn a_new_size_never_leaves_a_document_that_cannot_be_opened() {
+        use super::super::{History, RetentionPolicy};
+        for (count, fits) in [(1, true), (128, true), (2_816, true), (3_072, false)] {
+            let mut history = History::new(
+                footage(count, &[]),
+                RetentionPolicy::Fold,
+                RoleBounds::ORDINARY,
+            )
+            .unwrap();
+            let before = history.document().clone();
+            let result = history.execute(Command::Do(portrait()));
+            assert_eq!(result.is_ok(), fits, "{count} clips: {:?}", result.err());
+            let live = capacity::replay_document_bytes(history.document()).unwrap();
+            assert!(history.document_bound().decoded >= live, "{count} clips");
+            assert!(live <= RoleBounds::ORDINARY.document_live_bytes);
+            assert_eq!(*history.document() == before, !fits);
+        }
     }
 }

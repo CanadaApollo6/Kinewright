@@ -51,7 +51,7 @@ fn assert_pixel_close(actual: &[u8], expected: [u8; 4], tolerance: u8) {
     }
 }
 
-fn transform_effect(id: u64, parameters: &[(&str, i64)]) -> Effect {
+pub(crate) fn transform_effect(id: u64, parameters: &[(&str, i64)]) -> Effect {
     Effect {
         enabled: true,
         enabled_curve: None,
@@ -237,7 +237,7 @@ fn render_frame(document: &Document, at: TimeCode) -> FrameTexture {
 /// Stage a still document: an `Image` asset under a `Freeze` clip spanning
 /// `span_frames` project frames (R8/MR21: the clip's `source_range` spans
 /// the hold; `source_frame` 0 samples the still's one frame).
-fn mo1_still_document(
+pub(crate) fn mo1_still_document(
     media: &GeneratedMedia,
     span_frames: i64,
     resolution: (u32, u32),
