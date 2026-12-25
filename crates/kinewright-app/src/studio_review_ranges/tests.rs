@@ -3,6 +3,8 @@ use kinewright_core::{Clip, MAIN_TIMELINE, Rational, Title, Track, TrackId, Trac
 use super::*;
 use crate::app::in1_tests::{in1_harness, in1_shutdown, in1_silence_media_events};
 
+mod studio_tests;
+
 const MAIN: ClipId = ClipId(10);
 const INNER: ClipId = ClipId(20);
 const NAME: ClipId = ClipId(30);
