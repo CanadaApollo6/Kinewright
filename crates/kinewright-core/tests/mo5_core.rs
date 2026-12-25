@@ -232,6 +232,21 @@ fn a_chain_of_mattes_has_a_limit() {
         edit(&mut document, &matte(last, last + 1)),
         Err(OpError::InvalidTrackMatte { .. })
     ));
+
+    // What a person is offered stays within it, from either end of a chain.
+    let mut parted = document.clone();
+    edit(&mut parted, &clear(4)).unwrap();
+    for document in [document, parted] {
+        for clip in 1..=last + 1 {
+            let offered: Vec<u64> = (document.timeline().matte_choices(ClipId(clip)).iter())
+                .map(|track| track.id.0)
+                .collect();
+            let accepted: Vec<u64> = (1..=last + 1)
+                .filter(|track| edit(&mut document.clone(), &matte(clip, *track)).is_ok())
+                .collect();
+            assert_eq!(offered, accepted, "clip {clip}");
+        }
+    }
 }
 
 #[test]
@@ -414,7 +429,7 @@ fn a_shot_with_a_matte_of_its_own_is_not_broken_apart() {
         name: "shot".into(),
         clips: vec![ClipId(1)],
     };
-    edit(&mut document, &make).unwrap();
+    edit(&mut document, &group).unwrap();
     edit(&mut document, &matte(3, 2)).unwrap();
     assert_eq!(drawn(&document, 5), ["1[2]"]);
     let apart = Operation::BreakComposite {

@@ -81,7 +81,8 @@ impl Timeline<'_> {
     }
 
     /// The tracks a clip here could use as its matte, in track order: every
-    /// other video track that the clip's own does not shape in turn.
+    /// other video track that the clip's own does not shape in turn, and that
+    /// leaves no more than [`TRACK_MATTE_DEPTH_MAX`] mattes in a row.
     #[must_use]
     pub fn matte_choices(&self, clip: ClipId) -> Vec<&Track> {
         let Some(own) = (self.tracks.iter())
@@ -90,20 +91,19 @@ impl Timeline<'_> {
         else {
             return Vec::new();
         };
-        // Everything the clip's own track shapes, directly or through others.
-        let mut shaped = BTreeSet::from([own.id]);
-        let mut next = vec![own.id];
-        while let Some(matte) = next.pop() {
-            for track in self.tracks {
-                let uses = (track.clips.iter())
-                    .any(|other| other.id != clip && other.matte_track() == Some(matte));
-                if uses && shaped.insert(track.id) {
-                    next.push(track.id);
-                }
+        // Which track shapes which, and the other way round. The clip's own
+        // matte is about to be replaced, so it does not count.
+        let mut shapes = BTreeSet::new();
+        for track in self.tracks {
+            for other in track.clips.iter().filter(|other| other.id != clip) {
+                shapes.extend(other.matte_track().map(|matte| (matte, track.id)));
             }
         }
+        let shaped_by = shapes.iter().map(|(matte, user)| (*user, *matte)).collect();
+        let (above, users) = follow(own.id, &shapes);
         (self.tracks.iter())
-            .filter(|track| track.kind == TrackKind::Video && !shaped.contains(&track.id))
+            .filter(|track| track.kind == TrackKind::Video && !users.contains(&track.id))
+            .filter(|track| above + 1 + follow(track.id, &shaped_by).0 <= TRACK_MATTE_DEPTH_MAX)
             .collect()
     }
 
@@ -114,6 +114,26 @@ impl Timeline<'_> {
             .ok_or(OpError::TimeOverflow)?;
         Ok(clip.timeline_start..end)
     }
+}
+
+/// The most `links` in a row from `start`, and every track they reach, `start`
+/// included. It stops one past the limit, so a loop cannot hold it.
+fn follow(start: TrackId, links: &BTreeSet<(TrackId, TrackId)>) -> (usize, BTreeSet<TrackId>) {
+    let mut reached = BTreeSet::from([start]);
+    let mut ends = reached.clone();
+    let mut steps = 0;
+    while steps <= TRACK_MATTE_DEPTH_MAX {
+        ends = (links.iter())
+            .filter(|(from, _)| ends.contains(from))
+            .map(|(_, to)| *to)
+            .collect();
+        if ends.is_empty() {
+            break;
+        }
+        steps += 1;
+        reached.extend(&ends);
+    }
+    (steps, reached)
 }
 
 pub(crate) fn set(
