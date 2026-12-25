@@ -1,10 +1,12 @@
 name: CI
 
 # Both tiers preserve ci/slow-tests.txt and ci/ignored-tests.txt on each OS.
-#   fast  every push and pull request that changes more than documentation:
+#   fast  every push and pull request that changes more than documentation, once
+#         per tested tree (scripts/ci_scope.py):
 #         archived libtest partitions with slow tests skipped, clippy and fmt.
 #   slow  the tests that each take a minute or more (end-to-end scenarios, loudness
-#         measurement, wire-limit probes): a push to main, a manual run, or a push
+#         measurement, wire-limit probes): a push to main whose tree no branch
+#         run has already passed, a manual run, or a push
 #         whose head commit message contains `[slow-tier]`.
 # A push that changes only documentation runs nothing. release.yml is not
 # affected: it triggers on `v*` tags only, which paths-ignore does not filter.
@@ -30,13 +32,39 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  # A pull request run defers to the push run of the same commit when both would
+  # test the same tree. A merge to main defers to the branch run that already passed
+  # both tiers on the same tree. Every other event tests its commit.
+  scope:
+    name: Choose the run that tests this commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.scope.outputs.run || 'true' }}
+      summary: ${{ steps.scope.outputs.summary }}
+    steps:
+      - if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        uses: actions/checkout@v4
+      - if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ci_scope.py
+
   # Builds the project's minimal FFmpeg profiles from verified source once and
   # publishes their fingerprints; every job that needs FFmpeg restores them by key.
   minimal-ffmpeg:
+    needs: scope
+    if: needs.scope.outputs.run == 'true'
     uses: ./.github/workflows/ffmpeg.yml
 
   pf1-wrapper:
     name: Linux PF1 wrapper witnesses
+    needs: scope
+    if: needs.scope.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -64,6 +92,8 @@ jobs:
 
   lint:
     name: Formatting and CI accounting witnesses
+    needs: scope
+    if: needs.scope.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -89,6 +119,7 @@ jobs:
           session python scripts/nemo_speech_selftest.py
           session python scripts/cohere_v2_selftest.py
           session python scripts/ci_shards_selftest.py
+          session python scripts/ci_scope_selftest.py
           session python scripts/ms2_client_boundary.py
           session python scripts/ms2_client_boundary_selftest.py
           session python scripts/ci_linux_deps_selftest.py
@@ -251,16 +282,22 @@ jobs:
           nice -n 19 python3 -I -c 'from pathlib import Path; assert "test result: ok. 2 passed; 0 failed; 0 ignored;" in Path("cohere-recognition.log").read_text()'
 
   result:
-    name: CI result
+    # A run that tested nothing must never report a passing `CI result`.
+    name: ${{ needs.scope.outputs.run == 'false' && 'CI result is on another run' || 'CI result' }}
     if: always()
-    needs: [minimal-ffmpeg, pf1-wrapper, lint, checks, linux, linux-slow, recognition-slow]
+    needs: [scope, minimal-ffmpeg, pf1-wrapper, lint, checks, linux, linux-slow, recognition-slow]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
       RESULTS: ${{ toJSON(needs) }}
       SLOW_EXPECTED: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || contains(github.event.head_commit.message, '[slow-tier]'))) }}
     steps:
+      - if: needs.scope.outputs.run == 'false'
+        env:
+          SUMMARY: ${{ needs.scope.outputs.summary }}
+        run: echo "$SUMMARY"
       - name: Require every scheduled job
+        if: needs.scope.outputs.run != 'false'
         run: |
           python - <<'PYTHON'
           import json, os
