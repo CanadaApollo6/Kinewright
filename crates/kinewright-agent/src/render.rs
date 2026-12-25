@@ -953,7 +953,7 @@ pub(crate) fn render_transcript_page(
     Ok((output, next))
 }
 
-fn transcript_snapshot(
+pub(crate) fn transcript_snapshot(
     statuses: &[(AssetId, TranscriptStatus)],
     range: Option<&Range<TimeCode>>,
 ) -> String {

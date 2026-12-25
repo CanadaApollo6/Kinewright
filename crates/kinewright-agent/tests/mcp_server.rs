@@ -13608,3 +13608,6 @@ mod review_range;
 
 #[path = "mcp_server/tracked_graphics.rs"]
 mod tracked_graphics;
+
+#[path = "mcp_server/script_takes.rs"]
+mod script_takes;
