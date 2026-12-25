@@ -41,9 +41,8 @@ pub(crate) struct GraphicPicker {
 impl KinewrightApp {
     pub(crate) fn add_graphic_button(&mut self, ui: &mut egui::Ui) {
         let blocked = self.graphic_placement_block("add a graphic");
-        let mut button = ui
-            .add_enabled(blocked.is_none(), egui::Button::new("Add graphic…").small())
-            .on_hover_text("Add a ready-made animated title, label or statistic");
+        let mut button =
+            ui.add_enabled(blocked.is_none(), egui::Button::new("Add graphic…").small());
         if let Some(reason) = blocked {
             button = button.on_disabled_hover_text(reason);
         }
@@ -73,8 +72,6 @@ impl KinewrightApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label("Choose one, then fill in its words, colours and length.");
-                ui.add_space(space::TWO);
                 if let Some(reason) = &blocked {
                     ui.colored_label(color::STATUS_WARNING, reason);
                 }
@@ -182,13 +179,6 @@ impl GraphicPicker {
                                 .font(theme::semibold(type_size::BODY)),
                         )
                         .selectable(false),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(graphic.summary()).color(color::TEXT_MUTED),
-                        )
-                        .selectable(false)
-                        .wrap(),
                     );
                 });
             })

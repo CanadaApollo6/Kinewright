@@ -208,7 +208,7 @@ impl KinewrightApp {
                 .is_some_and(|shot| shot.name == sent.name);
             if placed {
                 self.status = if dialog.built_in.is_some() {
-                    format!("Added “{}”. Open it to change its layers.", sent.name)
+                    format!("Added “{}”.", sent.name)
                 } else {
                     format!(
                         "Placed “{}”. Open it to make changes. “{}” is unchanged.",
@@ -602,27 +602,14 @@ impl GraphicCopyDialog {
         self.paste.move_focus = true;
     }
 
-    fn intro(&self) -> String {
-        match self.built_in {
-            Some(_) => "Adds a composite shot, so you can open it and change any layer later. \
-                        Clear a text field to leave it out."
-                .to_owned(),
-            None => format!(
-                "Makes a separate shot from “{}”. The original and everywhere it is used stay \
-                 as they are.",
-                self.template.name
-            ),
-        }
-    }
-
     fn controls(&mut self, ui: &mut egui::Ui) -> bool {
-        let intro = self.intro();
         let reveal_edit = std::mem::take(&mut self.reveal_edit);
         let Ok(fields) = &mut self.fields else {
             return false;
         };
-        ui.label(intro);
-        ui.add_space(space::TWO);
+        if self.built_in.is_none() {
+            explain_copy(ui, &self.template);
+        }
         if let TemplateFields::Selected(selected) = &self.template.template_fields
             && !selected.is_empty()
         {
@@ -716,6 +703,14 @@ impl GraphicCopyDialog {
         }
         changed
     }
+}
+
+fn explain_copy(ui: &mut egui::Ui, template: &CompositeShot) {
+    ui.label(format!(
+        "Makes a separate shot from “{}”. The original and everywhere it is used stay as they are.",
+        template.name
+    ));
+    ui.add_space(space::TWO);
 }
 
 /// Two of the template's own field names, laid out like the rows to paste.
