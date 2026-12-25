@@ -23,6 +23,7 @@ mod grid;
 mod judge;
 mod picture;
 mod plan;
+mod ranges;
 mod reader;
 mod sound;
 mod speech;

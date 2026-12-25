@@ -1587,25 +1587,37 @@ fn mo3_a_shot_is_mapped_at_every_place_it_is_shown() {
     assert!(!record.av_landmarks.is_determined());
 }
 
-/// A title in a shot is judged for delivery like any other, but is never
-/// reported as checked on the output.
+/// A title in a shot is judged for delivery like any other, and is expected
+/// on the output at each place the shot is shown.
 #[test]
-fn mo3_text_inside_a_shot_is_listed_and_left_unresolved() {
-    let (document, _) = shot_document();
+fn mo3_text_inside_a_shot_is_expected_where_the_shot_puts_it() {
+    let (mut document, shown) = shot_document();
     let manifest = manifest(&document);
     let record = derive(&document, &manifest, &[], &annotations()).unwrap();
     let frames = |start, end| times(TimeCode(start)..TimeCode(end), document.fps).unwrap();
     let titles: Vec<_> = record.overlays.titles.known().collect();
     assert_eq!(titles.len(), 2);
-    for (title, output) in titles.iter().zip([frames(60, 90), frames(120, 140)]) {
+    let tracks = &document.composites[0].tracks;
+    let text = (tracks.iter().flat_map(|track| &track.clips))
+        .find_map(|clip| match &clip.content {
+            ClipContent::Title(title) => Some(title),
+            _ => None,
+        })
+        .unwrap();
+    let bounds = kinewright_core::title_layout(text, settings(&document).resolution)
+        .unwrap()
+        .visual_bounds;
+    let places = [frames(60, 90), frames(120, 140)].into_iter().zip(shown);
+    for (title, (output, through)) in titles.iter().zip(places) {
         assert_eq!(title.element, ClipId(3));
+        assert_eq!(title.through, [through]);
         assert_eq!(title.text, OverlayText::Expected("Take 2".into()));
         assert_eq!(title.cue, output);
         assert_eq!(title.visible.len(), 1);
         assert_eq!(title.visible[0].output, output);
-        assert_eq!(title.visible[0].bounds, Err(OverlayUnknown::InsideShot));
+        assert_eq!(title.visible[0].bounds, Ok(bounds));
     }
-    assert!(!record.overlays.is_resolved());
+    assert!(record.overlays.is_resolved());
     assert!(
         delivery_eligibility(&record).contains(&DeliveryException::Element {
             element: ClipId(3),
@@ -1618,6 +1630,23 @@ fn mo3_text_inside_a_shot_is_listed_and_left_unresolved() {
     let record = derive(&document, &manifest, &[], &declared).unwrap();
     assert!(record.overlays.titles.known().all(|title| title.sourced));
     assert!(record.overlays.annotated_off_output.is_empty());
+
+    // Under a blend mode its place is known but its pixels are not: only the
+    // use that has it is unresolved.
+    (document
+        .tracks
+        .iter_mut()
+        .flat_map(|track| &mut track.clips))
+    .find(|clip| clip.id == shown[1])
+    .unwrap()
+    .blend_mode = kinewright_core::BlendMode::Screen;
+    let record = derive(&document, &manifest, &[], &annotations()).unwrap();
+    let bounds: Vec<_> = (record.overlays.titles.known())
+        .map(|title| title.visible[0].bounds)
+        .collect();
+    assert!(bounds[0].is_ok());
+    assert_eq!(bounds[1], Err(OverlayUnknown::BlendMode));
+    assert!(!record.overlays.is_resolved());
 }
 
 /// Nothing hidden or silent inside a shot is expected on the output.

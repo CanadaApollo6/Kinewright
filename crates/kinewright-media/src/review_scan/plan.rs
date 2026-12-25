@@ -272,7 +272,7 @@ fn uncomparable_shot(levels: &[ShotLevel<'_>]) -> Option<&'static str> {
 
 /// The project frames on which a composite shot draws something.
 fn shot_frames(document: &Document) -> Option<Vec<Range<i64>>> {
-    let runs = crate::shot_picture_runs(document, |_| Ok::<_, MediaError>(())).ok()?;
+    let runs = crate::shot_picture_runs(document, None, |_| Ok::<_, MediaError>(())).ok()?;
     let mut frames: Vec<Range<i64>> = Vec::new();
     // Runs come in order of their first frame.
     for run in runs {

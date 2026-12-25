@@ -3593,6 +3593,16 @@ impl Compositor {
 }
 
 impl LayerParams {
+    /// The left, right, top and bottom crop, as fractions of the layer.
+    pub(crate) const fn crop_insets(&self) -> [f32; 4] {
+        [
+            self.crop_left,
+            self.crop_right,
+            self.crop_top,
+            self.crop_bottom,
+        ]
+    }
+
     fn as_bytes(self) -> [u8; UNIFORM_BYTES] {
         let values = [
             self.brightness,

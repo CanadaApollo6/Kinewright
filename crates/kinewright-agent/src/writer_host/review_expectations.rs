@@ -108,7 +108,10 @@ pub fn derive_review_expectations(
     let duration = document.duration;
     let output_frames =
         map_frames_with_rounding(duration, document.fps, settings.fps, FrameRounding::Ceil)?;
-    let shots = kinewright_media::shot_picture_runs(document, |units| work.charge(units))?;
+    let shots =
+        kinewright_media::shot_picture_runs(document, Some(settings.resolution), |units| {
+            work.charge(units)
+        })?;
     let evidence = timing::derive(input, &shots, &mut work)?;
     let overlays = overlays::derive(input, annotations, &shots, &mut work)?;
     let intended_pauses = intended_pauses(document, annotations)?;

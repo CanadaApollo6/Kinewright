@@ -1,6 +1,8 @@
 //! Frozen inputs to output review. Time intervals are half-open.
 mod decisions;
+mod ranges;
 pub use decisions::*;
+pub use ranges::*;
 
 use crate::{AssetId, ClipId, ExactMicros, Rational, TimeCode, TitlePixelBounds, TrackId};
 use serde::{Deserialize, Serialize};
@@ -199,7 +201,34 @@ pub enum OverlayUnknown {
     UpperLayerGeometry,
     NotVisible,
     /// Drawn inside a composite shot, where output bounds are not followed.
+    /// Only records from before those bounds were followed say this.
     InsideShot,
+    /// Inside a composite shot: the graphic, a clip around it or a layer above
+    /// it blends other than normally.
+    BlendMode,
+    /// Inside a composite shot, below an adjustment layer.
+    AdjustmentLayer,
+    /// Inside a composite shot, under a mask, key, reframe or unknown effect.
+    MaskOrKey,
+}
+
+impl OverlayUnknown {
+    /// The reason in words for a person, to follow "not checked:".
+    #[must_use]
+    pub const fn words(self) -> &'static str {
+        match self {
+            Self::OpaqueCard => "the words on an image card are not read",
+            Self::ImageNotPinned => "the image was not kept with this version",
+            Self::TextLayoutUnavailable => "its text could not be laid out",
+            Self::GeometryUnavailable => "an effect changes its shape",
+            Self::UpperLayerGeometry => "a layer above moves or reshapes it",
+            Self::NotVisible => "none of it is ever visible",
+            Self::InsideShot => "it is inside a composite shot",
+            Self::BlendMode => "it is under a blend mode",
+            Self::AdjustmentLayer => "it is under an adjustment layer",
+            Self::MaskOrKey => "it is under a mask, key or reframe",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +254,10 @@ pub struct OverlayBoundsRun {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewOverlay {
     pub element: ClipId,
+    /// The clips that show it, when it is inside a composite shot: the one on
+    /// the main timeline first, then one for each shot inside that shot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub through: Vec<ClipId>,
     pub kind: OverlayKind,
     /// Half-open authored cue, before visibility trims. Caption agreement uses this range.
     /// Inside a composite shot it runs from the first frame shown to the last.
@@ -237,6 +270,15 @@ pub struct ReviewOverlay {
     /// False means the author has not declared the element sourced, with the
     /// editorial audit row providing the other control.
     pub sourced: bool,
+}
+
+impl ReviewOverlay {
+    /// The clips from the main timeline to the element, inclusive. One shot
+    /// used twice gives two overlays of one element and different paths.
+    #[must_use]
+    pub fn clip_path(&self) -> Vec<ClipId> {
+        self.through.iter().copied().chain([self.element]).collect()
+    }
 }
 
 /// Author declarations about a clip with no visible output.

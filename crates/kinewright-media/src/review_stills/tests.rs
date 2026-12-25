@@ -14,6 +14,8 @@ use kinewright_core::{
     title_layout,
 };
 
+mod shot_tests;
+
 use super::*;
 use crate::{
     LutLibrary,
@@ -78,6 +80,7 @@ fn sample_expectations(
         ReviewInventory::Present {
             first: ReviewOverlay {
                 element: ClipId(2),
+                through: Vec::new(),
                 kind: OverlayKind::Caption,
                 cue: t(s)..t(e),
                 visible: vec![OverlayBoundsRun {
@@ -353,6 +356,7 @@ fn s5_c6_decode_stills_page_emits_decoded_and_reference_stills_with_bound_pts() 
     expectations.overlays.captions = ReviewInventory::Present {
         first: ReviewOverlay {
             element: ClipId(2),
+            through: Vec::new(),
             kind: OverlayKind::Caption,
             cue: t(2)..t(8),
             visible: vec![OverlayBoundsRun {

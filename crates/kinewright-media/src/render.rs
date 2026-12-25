@@ -2377,6 +2377,9 @@ pub(crate) struct StagedDeliveryLayers {
     layers: Vec<(usize, DecodedLayer)>,
 }
 
+mod staged_shots;
+pub(crate) use staged_shots::FrameTarget;
+
 /// One staged overlay clip layer with its document track order for outside-cue timing probes.
 pub(crate) struct StagedClipLayer {
     track_order: usize,

@@ -28,6 +28,8 @@ use crate::{
     test_support::{TempDirectory, run_ffmpeg},
 };
 
+mod shot_tests;
+
 const RESOLUTION: (u32, u32) = (480, 270);
 const STAGING_BYTES: u64 = 16 << 20;
 
@@ -261,6 +263,7 @@ fn derive_overlay_expectations_at_raster(
                 ..ExactMicros::frames(end, fps).unwrap();
             let entry = ReviewOverlay {
                 element: clip.id,
+                through: Vec::new(),
                 kind,
                 cue,
                 visible,

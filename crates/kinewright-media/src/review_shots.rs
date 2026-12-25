@@ -2,8 +2,12 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use kinewright_core::{AssetId, ClipId, Document, MediaError, TimeCode, TrackKind};
+use kinewright_core::{
+    AssetId, ClipId, Document, MediaError, TimeCode, TitlePixelBounds, TrackKind,
+    output_review::OverlayUnknown,
+};
 
+use crate::review_shot_bounds::ShotOverlayPlacer;
 use crate::timeline::{TimelineVisualLayer, visual_layers_at};
 
 /// What one clip inside a shot draws. An adjustment draws nothing of its own.
@@ -26,6 +30,18 @@ pub struct ShotPictureRun {
     pub clip_path: Vec<ClipId>,
     pub project: Range<TimeCode>,
     pub picture: ShotPicture,
+    /// Where a title or image card is seen on the output, from first frame to
+    /// last. Frames that show none of it are left out. Empty for any other
+    /// picture, and when no output raster was given.
+    pub placed: Vec<ShotOverlayRun>,
+}
+
+/// Project frames on which a graphic inside a shot keeps the same place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShotOverlayRun {
+    pub project: Range<TimeCode>,
+    /// The output pixels it may touch, or why they cannot be known.
+    pub bounds: Result<TitlePixelBounds, OverlayUnknown>,
 }
 
 /// Every stretch drawn inside a composite shot on the main timeline, ordered
@@ -34,22 +50,26 @@ pub struct ShotPictureRun {
 /// Each frame is resolved by [`visual_layers_at`], as an export resolves it,
 /// so trims, speeds, frame rates, enable curves and the end of a shot's
 /// contents need no second reading here. `charge` is told of the work before
-/// each frame and may stop it.
+/// each frame and may stop it. With the raster of an export, each graphic is
+/// also placed on it.
 ///
 /// # Errors
 /// Returns what `charge` returns, or a media error when a frame cannot be
 /// resolved.
 pub fn shot_picture_runs<E: From<MediaError>>(
     document: &Document,
+    export: Option<(u32, u32)>,
     mut charge: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Vec<ShotPictureRun>, E> {
+    let mut placer = export.map(|raster| ShotOverlayPlacer::new(document, raster));
     let mut runs: Vec<ShotPictureRun> = Vec::new();
     let mut latest: BTreeMap<Vec<ClipId>, usize> = BTreeMap::new();
     for frames in frames_with_shots(document)? {
         for at in (frames.start.0..frames.end.0).map(TimeCode) {
             charge(1 + document.tracks.len())?;
             let mut drawn = Vec::new();
-            for layer in visual_layers_at(document, at)? {
+            let layers = visual_layers_at(document, at)?;
+            for layer in &layers {
                 if let TimelineVisualLayer::Composite(shot) = layer {
                     collect(&shot.layers, &mut vec![shot.clip], &mut drawn);
                 }
@@ -57,11 +77,23 @@ pub fn shot_picture_runs<E: From<MediaError>>(
             charge(drawn.len())?;
             let next = TimeCode(at.0 + 1);
             for (clip_path, picture) in drawn {
+                let bounds = match &mut placer {
+                    Some(placer) => {
+                        charge(clip_path.len())?;
+                        placer.place(&layers, &clip_path, at)
+                    }
+                    None => None,
+                };
+                let overlay = bounds.map(|bounds| ShotOverlayRun {
+                    project: at..next,
+                    bounds,
+                });
                 if let Some(run) = (latest.get(&clip_path))
                     .map(|&index| &mut runs[index])
                     .filter(|run| run.project.end == at)
                 {
                     run.project.end = next;
+                    extend(&mut run.placed, overlay);
                     if let (
                         ShotPicture::Media { source, .. },
                         ShotPicture::Media { source: frame, .. },
@@ -76,12 +108,23 @@ pub fn shot_picture_runs<E: From<MediaError>>(
                         clip_path,
                         project: at..next,
                         picture,
+                        placed: overlay.into_iter().collect(),
                     });
                 }
             }
         }
     }
     Ok(runs)
+}
+
+fn extend(runs: &mut Vec<ShotOverlayRun>, next: Option<ShotOverlayRun>) {
+    let Some(next) = next else { return };
+    match runs.last_mut() {
+        Some(last) if last.bounds == next.bounds && last.project.end == next.project.start => {
+            last.project.end = next.project.end;
+        }
+        _ => runs.push(next),
+    }
 }
 
 /// The project frames under a clip that shows a shot, merged and in order.
@@ -207,8 +250,9 @@ mod tests {
             ..Document::default()
         };
         document.validate().unwrap();
-        let runs =
-            |document: &Document| shot_picture_runs(document, |_| Ok::<_, MediaError>(())).unwrap();
+        let runs = |document: &Document| {
+            shot_picture_runs(document, None, |_| Ok::<_, MediaError>(())).unwrap()
+        };
         assert_eq!(
             runs(&document),
             [ShotPictureRun {
@@ -218,10 +262,11 @@ mod tests {
                     asset: AssetId(1),
                     source: TimeCode(0)..TimeCode(19),
                 },
+                placed: Vec::new(),
             }]
         );
         assert!(
-            shot_picture_runs(&document, |_| Err(MediaError::Cancelled)).is_err(),
+            shot_picture_runs(&document, None, |_| Err(MediaError::Cancelled)).is_err(),
             "the caller can stop the walk"
         );
         document.composites[0].tracks[0].clips[0].enabled = false;
