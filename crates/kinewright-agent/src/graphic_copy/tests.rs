@@ -230,6 +230,71 @@ fn selected(chosen: &[(ClipId, &str)]) -> TemplateFields {
     )
 }
 
+#[test]
+fn two_columns_fill_named_fields_without_resetting_other_edits() {
+    let mut doc = project();
+    choose(
+        &mut doc,
+        &[(PERSON, "Player"), (BAR, "Accent"), (ROLE, "Yards")],
+    );
+    let mut draft = fields(&doc, CARD).unwrap();
+    draft[0] = title_text(PERSON, "Brock Bowers");
+    let rows = "yards\t1,194\r\nACCENT\t#c80000\r\n";
+    assert_eq!(
+        fill_from_table(&doc.composites[0], &mut draft, rows).unwrap(),
+        2
+    );
+    assert_eq!(
+        draft,
+        [
+            title_text(PERSON, "Brock Bowers"),
+            Field::Color {
+                clip: BAR,
+                value: RED
+            },
+            title_text(ROLE, "1,194"),
+        ]
+    );
+    let placed = copy(&doc, "First", &draft).unwrap();
+    let next = applied(&doc, &placed);
+    let mut second = fields(&next, placed.composite).unwrap();
+    let shot = next.composite(placed.composite).unwrap();
+    fill_from_table(shot, &mut second, "Player\tGeorge Kittle\nYards\t1,106").unwrap();
+    assert_ne!(second[0].clip(), PERSON);
+    assert_eq!(second[0], title_text(second[0].clip(), "George Kittle"));
+}
+
+#[test]
+fn a_bad_row_leaves_the_whole_draft_untouched() {
+    let mut doc = project();
+    let mut draft = fields(&doc, CARD).unwrap();
+    assert!(fill_from_table(&doc.composites[0], &mut draft, "Layer 2\tAda").is_err());
+    choose(&mut doc, &[(PERSON, "Player"), (BAR, "Accent")]);
+    let before = fields(&doc, CARD).unwrap();
+    for bad in [
+        "player\tDuplicate",
+        "\t",
+        "Role\tFixed",
+        "Accent\t#000",
+        "Accent\t#+12345",
+        "Accent\t#12é45",
+        "Missing tab",
+        "Accent\t#ff0000\textra",
+        "Accent\t",
+    ] {
+        let mut draft = before.clone();
+        let rows = format!("Player\tNew name\n{bad}");
+        let err = fill_from_table(&doc.composites[0], &mut draft, &rows).unwrap_err();
+        assert!(err.starts_with("Row 2"), "{err}");
+        assert_eq!(draft, before, "{bad:?}");
+    }
+    let mut draft = before.clone();
+    let rows = format!("Accent\t#123456\nPlayer\t{}", "a".repeat(513));
+    assert!(fill_from_table(&doc.composites[0], &mut draft, &rows).is_err());
+    assert_eq!(draft, before);
+    assert!(fill_from_table(&doc.composites[0], &mut draft, "").is_err());
+}
+
 fn field_edits(plan: &Plan) -> usize {
     plan.operations
         .iter()

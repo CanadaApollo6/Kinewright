@@ -2230,7 +2230,7 @@ impl KinewrightMcp {
                 self.composite_shot(&args)
             }
             "plan_graphic_copy" => {
-                self.plan_graphic_copy(&decode_args("plan_graphic_copy", arguments)?)
+                self.plan_graphic_copy(decode_args("plan_graphic_copy", arguments)?)
             }
             "plan_source_program_edit" => {
                 let args: SourceProgramEditArgs =
@@ -17609,15 +17609,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (500_488, 5_660),
+            (500_939, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 333_182,
+            registry_metrics.input_schema_bytes, 333_529,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 139_248,
+            registry_metrics.description_bytes, 139_352,
             "registry={registry_metrics:?}"
         );
         assert_eq!(

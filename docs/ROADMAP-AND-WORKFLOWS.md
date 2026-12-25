@@ -4,9 +4,14 @@ Updated 2026-12-24. The [product brief](PRODUCT-BRIEF-2026-10.md) describes
 the videos Riel wants to make. The [development priorities](#development-priorities)
 below set the order of work. The milestone documents record what each change tested.
 
-**Current workflow** · [Track a graphic](AGENT-EDITING-REVIEW.md#track-a-graphic)
+**Current workflow** · [Fill a graphic from a spreadsheet](AGENT-EDITING-REVIEW.md#fill-a-copy-from-a-spreadsheet).
+Two columns update the named fields of one copy. An agent can use those
+same names even after the copy gets new layer IDs.
+
+**Up next** · [Track a graphic](AGENT-EDITING-REVIEW.md#track-a-graphic)
 and [share its motion](AGENT-EDITING-REVIEW.md#share-a-motion-track)
-with other graphics, masks and colour windows.
+with other graphics, masks and colour windows. Check whether the track
+picks up the subject again when it comes back into view.
 
 A local check on one 118-frame FaceOcc2 camera clip followed two titles
 through a partial occlusion against busy shelves. One correction at frame
@@ -90,6 +95,18 @@ templates. Keep the text and layout editable as well.
 - Build a branded comparison of two NFL tight ends. Reuse the animation for a new
   pair of players with different names, statistics and screen time. Keep the text,
   timing and graphics editable inside Kinewright.
+  A portrait practice edit used the NFL's 2024 regular-season
+  [receptions](https://www.nfl.com/stats/player-stats/category/receiving/2024/reg/all/receivingreceptions/desc)
+  and [receiving yards](https://www.nfl.com/stats/player-stats/category/receiving/2024/reg/all/receivingyards/desc)
+  tables. Ten fields changed from Bowers and McBride to Kittle and Kelce.
+  Pasting the values in the editor and choosing **Append to timeline**
+  produced the same project file as an agent sending the fields in reverse
+  order by name. The second card started at frame 240, immediately after
+  the first. One undo restored the original file.
+  In the 435-frame H.264 export, the second card kept the 28-frame entrance
+  and 12-frame exit. Only the hold shortened, from 200 to 155 frames.
+  The practice design still needs a check with MockingBoard artwork and
+  Songbird data on a phone.
 
 Keep investigating long-form playback stalls, intermittent audio gaps during loop
 capture and the 144-sample seek discrepancy observed on a WebM with uneven Opus
@@ -249,7 +266,7 @@ This table says what exists and what each track could do next. The
 | Audio | Track, bus and master mixing, parametric EQ, dynamics, loudness metering and delivery, clip envelopes and automation, noise, hum and click repair, room tone | Riel's listening sessions, outdoor audio repair for job A |
 | Media and interchange | Verified source identity, relink, scoped cache clearing, hostile-media policy, sandboxed decoding, OTIO and FCPXML import | Proxies and hardware decoding. More formats are parked |
 | Delivery and performance | Shared preview/export path, H.264/AAC export queue and profiles, decoded checks of the written file | Talk-playback holds (PF1-H item H-T), other codecs when a video needs one |
-| Creator workflows | Captions, titles, named template fields, transcript operations, reframing | Styled cards, publish kit |
+| Creator workflows | Captions, titles, named template fields, two-column paste, transcript operations, reframing | Branded cards with Songbird data, publish kit |
 | Agent and Studio | Compact seven-tool runtime, plans bound to a revision, agent branches, typed incidents and investigator sessions, Studio with versions, pointing and sealed review (Linux) | Person separation (JA-2), take choice (JA-4), code clips (AW2), task-scoped capability packs |
 | Multicam | Sync groups and angle-planning primitives | Cut between synced angles |
 

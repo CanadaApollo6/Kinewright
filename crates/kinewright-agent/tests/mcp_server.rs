@@ -2880,7 +2880,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (171, 500_488, 333_182, 139_248),
+        (171, 500_939, 333_529, 139_352),
         "registry={registry_metrics:?}"
     );
 
@@ -10828,7 +10828,7 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (171, 500_488, 333_182, 139_248),
+        (171, 500_939, 333_529, 139_352),
         "registry={registry_metrics:?}"
     );
     let state = registry
@@ -13158,12 +13158,8 @@ async fn graphic_copy_bounds_the_overlapping_pairs_it_lists() {
     server.shutdown();
 }
 
-/// MO6: an agent names the editable layers of a shot, reads them back, and
-/// copies keep them. A layer left out is fixed.
-#[tokio::test(flavor = "multi_thread")]
-#[allow(clippy::too_many_lines)]
-async fn template_fields_are_named_inspected_enforced_and_kept_by_copies() {
-    use kinewright_core::{ClipContent, CompositeId, TemplateField, TemplateFields, Title};
+async fn guest_graphic() -> (Core, McpServer, RunningService<RoleClient, ()>) {
+    use kinewright_core::{ClipContent, Title};
 
     let title = |text: &str| {
         ClipContent::Title(Title {
@@ -13191,6 +13187,17 @@ async fn template_fields_are_named_inspected_enforced_and_kept_by_copies() {
         ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
             .await
             .unwrap();
+    (core, server, client)
+}
+
+/// MO6: an agent names the editable layers of a shot, reads them back, and
+/// copies keep them. A layer left out is fixed.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines)]
+async fn template_fields_are_named_inspected_enforced_and_kept_by_copies() {
+    use kinewright_core::{ClipContent, CompositeId, TemplateField, TemplateFields};
+
+    let (core, server, client) = guest_graphic().await;
     let fields_of = |id: u64| {
         query_document(&core)
             .composite(CompositeId(id))
@@ -13305,6 +13312,208 @@ async fn template_fields_are_named_inspected_enforced_and_kept_by_copies() {
     assert_eq!(fields_of(1), TemplateFields::All);
     core.request(Command::Undo).unwrap();
     assert_eq!(fields_of(1), source);
+
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
+/// Shot 1 at revision 1: a solid as clip 1 and titles as clips 2 and 3. Its
+/// author offers clip 2 as Speaker and clip 1 as Accent, and keeps clip 3 fixed.
+async fn speaker_and_accent_template() -> (Core, McpServer, RunningService<RoleClient, ()>) {
+    let (core, server, client) = guest_graphic().await;
+    mo3_commit(
+        &client,
+        0,
+        json!([
+            {"op":"make_composite","composite":1,"name":"Guest","clips":[1,2,3]},
+            {"op":"set_template_fields","composite":1,"fields":{"selected":[
+                {"clip":2,"name":"Speaker"},{"clip":1,"name":"Accent"}
+            ]}}
+        ]),
+    )
+    .await;
+    (core, server, client)
+}
+
+/// The titles and the solid colors of a shot, each from the bottom track up.
+fn shot_words_and_colors(document: &Document, shot: u64) -> (Vec<String>, Vec<[u8; 3]>) {
+    use kinewright_core::{ClipContent, CompositeId};
+
+    let (mut words, mut colors) = (Vec::new(), Vec::new());
+    let shot = document.composite(CompositeId(shot)).unwrap();
+    for clip in shot.tracks.iter().flat_map(|track| &track.clips) {
+        match &clip.content {
+            ClipContent::Title(title) => words.push(title.text.clone()),
+            ClipContent::Solid(color) => colors.push([color.r, color.g, color.b]),
+            other => panic!("unexpected layer {other:?}"),
+        }
+    }
+    (words, colors)
+}
+
+/// An entry of the wrong shape fails to decode and any other bad entry is
+/// refused by the planner. Neither may change the project.
+async fn assert_graphic_copy_refused(
+    core: &Core,
+    client: &RunningService<RoleClient, ()>,
+    arguments: &serde_json::Value,
+) {
+    let before = query_document(core);
+    let call = json!({"name": "plan_graphic_copy", "arguments": arguments});
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("invoke_capability")
+                .with_arguments(call.as_object().unwrap().clone()),
+        )
+        .await;
+    match result {
+        Ok(result) => assert_eq!(result.is_error, Some(true), "{arguments}: {result:?}"),
+        Err(rmcp::ServiceError::McpError(error)) => assert_eq!(
+            error.code,
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            "{arguments}: {error:?}"
+        ),
+        Err(error) => panic!("{arguments}: {error:?}"),
+    }
+    assert_eq!(query_document(core), before, "{arguments}");
+}
+
+/// MO6: the names an author gave the fields work on the template and on a copy
+/// of a copy, where every layer has a new id.
+#[tokio::test(flavor = "multi_thread")]
+async fn graphic_copies_take_authored_field_names_after_layers_are_renumbered() {
+    use kinewright_core::{CompositeId, TemplateFields};
+
+    let (core, server, client) = speaker_and_accent_template().await;
+    let field_clip = |shot: u64, wanted: &str| {
+        let document = query_document(&core);
+        let TemplateFields::Selected(fields) = &document
+            .composite(CompositeId(shot))
+            .unwrap()
+            .template_fields
+        else {
+            panic!("shot {shot} has no named fields");
+        };
+        fields
+            .iter()
+            .find(|field| field.name == wanted)
+            .unwrap()
+            .clip
+    };
+    let original = query_document(&core);
+
+    let first = json!({
+        "expected_revision":1,"composite":1,"name":"Guest two","at":25,
+        "fields":[{"name":"ACCENT","color":{"r":1,"g":2,"b":3}},{"name":"speaker","text":"Ada"}]
+    });
+    let prepared = invoke_capability(&client, "plan_graphic_copy", first).await;
+    assert_eq!(prepared.is_error, Some(false), "{prepared:?}");
+    assert_eq!(query_document(&core), original);
+    let body = prepared.structured_content.unwrap();
+    au5_commit_prepared(&client, &body).await;
+    let copy = body["placement"]["composite"].as_u64().unwrap();
+    let copied = query_document(&core);
+    assert_eq!(
+        shot_words_and_colors(&copied, copy),
+        (
+            vec!["Ada".to_owned(), "Studio logo".to_owned()],
+            vec![[1, 2, 3]]
+        )
+    );
+    assert_eq!(
+        copied.composite(CompositeId(1)),
+        original.composite(CompositeId(1))
+    );
+
+    // Copy the copy with the same name for one layer and the new id for another.
+    let accent = field_clip(copy, "Accent");
+    assert_ne!(field_clip(copy, "Speaker"), ClipId(2));
+    assert_ne!(accent, ClipId(1));
+    let mut second = json!({
+        "expected_revision":1,"composite":copy,"name":"Guest three","at":40,
+        "fields":[{"name":"Speaker","text":"Grace"},{"clip":accent,"color":{"r":4,"g":5,"b":6}}]
+    });
+    // Only the revision is wrong here.
+    assert_graphic_copy_refused(&core, &client, &second).await;
+    second["expected_revision"] = json!(2);
+    let prepared = invoke_capability(&client, "plan_graphic_copy", second).await;
+    assert_eq!(prepared.is_error, Some(false), "{prepared:?}");
+    assert_eq!(query_document(&core), copied);
+    let body = prepared.structured_content.unwrap();
+    au5_commit_prepared(&client, &body).await;
+    let copy_of_copy = body["placement"]["composite"].as_u64().unwrap();
+    let after = query_document(&core);
+    assert_eq!(
+        shot_words_and_colors(&after, copy_of_copy),
+        (
+            vec!["Grace".to_owned(), "Studio logo".to_owned()],
+            vec![[4, 5, 6]]
+        )
+    );
+    assert_ne!(
+        field_clip(copy_of_copy, "Speaker"),
+        field_clip(copy, "Speaker")
+    );
+    for source in [1, copy] {
+        assert_eq!(
+            after.composite(CompositeId(source)),
+            copied.composite(CompositeId(source))
+        );
+    }
+
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
+/// MO6: a name reaches only the field its author gave that name, and one entry
+/// means one layer and one value.
+#[tokio::test(flavor = "multi_thread")]
+async fn graphic_copies_refuse_field_names_that_do_not_pick_one_authored_field() {
+    let (core, server, client) = speaker_and_accent_template().await;
+    let copy = |revision: u64, fields: serde_json::Value| json!({"expected_revision":revision,"composite":1,"name":"Guest two","at":25,"fields":fields});
+    let color = json!({"r":1,"g":2,"b":3});
+
+    let bad_name = copy(
+        1,
+        json!([{"name":"Speaker","text":"Ada"},{"name":"Score","text":"2"}]),
+    );
+    let refused = invoke_capability(&client, "plan_graphic_copy", bad_name).await;
+    assert_eq!(refused.is_error, Some(true));
+    assert!(au6_error_text(&refused).contains("fields[1]"));
+    for fields in [
+        // A label made up for a fixed layer.
+        json!([{"name":"Layer 3","text":"Ada"}]),
+        // The Kelvin sign is a k only when Unicode case is folded.
+        json!([{"name":"Spea\u{212a}er","text":"Ada"}]),
+        // The wrong kind of value.
+        json!([{"name":"Speaker","color":color}]),
+        json!([{"name":"Accent","text":"Ada"}]),
+        // The same layer twice.
+        json!([{"name":"Speaker","text":"Ada"},{"clip":2,"text":"Grace"}]),
+        json!([{"name":"Speaker","text":"Ada"},{"name":"SPEAKER","text":"Grace"}]),
+        // Two selectors, even when they agree, or two values.
+        json!([{"clip":2,"name":"Speaker","text":"Ada"}]),
+        json!([{"name":"Speaker","text":"Ada","color":color}]),
+    ] {
+        assert_graphic_copy_refused(&core, &client, &copy(1, fields)).await;
+    }
+
+    // The same request with a good name is accepted, so the fields were at fault.
+    let speaker = json!([{"name":"Speaker","text":"Ada"}]);
+    let accepted = invoke_capability(&client, "plan_graphic_copy", copy(1, speaker.clone())).await;
+    assert_eq!(accepted.is_error, Some(false), "{accepted:?}");
+
+    // Without a list from the author there are no names, though ids still work.
+    mo3_commit(
+        &client,
+        1,
+        json!([{"op":"set_template_fields","composite":1,"fields":"all"}]),
+    )
+    .await;
+    assert_graphic_copy_refused(&core, &client, &copy(2, speaker)).await;
+    let by_clip = copy(2, json!([{"clip":2,"text":"Ada"}]));
+    let accepted = invoke_capability(&client, "plan_graphic_copy", by_clip).await;
+    assert_eq!(accepted.is_error, Some(false), "{accepted:?}");
 
     client.cancel().await.unwrap();
     server.shutdown();

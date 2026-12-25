@@ -401,7 +401,9 @@ Group the name, role and colour bar into a [composite shot](MO3-COMPOSITE-SHOTS.
 Keep that shot for the first guest. To add the next guest, move the playhead
 on the main timeline and choose **Use as template…** on the shot's card in
 the media bin. Name the copy, change the titles and solid colours, and
-check the start and track.
+check the start and track. To put cards back to back, select **Append to
+timeline**. The copy starts after the last frame of the project. Pressing
+**End** alone puts the playhead on that last frame.
 
 To give the next guest more or less screen time, set **Length in frames**.
 The copy keeps the timing of the entrance and exit. Only the still part
@@ -459,11 +461,33 @@ title and solid again, choose **Reset** and then **Save**.
 Older versions of Kinewright cannot open projects with custom field lists.
 Keep an earlier copy if someone on the team uses an older build.
 
+#### Fill a copy from a spreadsheet
+
+In **Use as template…**, choose **Paste from a spreadsheet…**. This
+button appears once the shot has named fields. Copy two columns without
+a header and paste them with **Ctrl+V**. For example, to replace a
+guest's name and role, copy these two rows from your sheet.
+
+| Field name | New value |
+| --- | --- |
+| Speaker | Robin Wu |
+| Role | Producer |
+
+Use one row per field and leave out blank rows. Names ignore differences
+between uppercase and lowercase ASCII letters. Keep each value on one line, with no tabs in
+the value. For a colour field, paste a value such as `#14526B`.
+
+Choose **Fill fields** to review the draft. Rows can come in any order.
+Omit a row to keep what you already typed. An empty text cell clears
+that title. If a row fails, correct it and try again. None of the rows
+take effect until they all pass. **Cancel paste** returns to your draft.
+Choose **Place copy** to add the graphic in one undo step.
+
 #### Make a copy as an agent
 
-Find the shot in `get_timeline_state`, then read its layer IDs with
+Find the shot in `get_timeline_state`, then read its fields with
 `get_composite_shot`. Call `plan_graphic_copy` through `invoke_capability`.
-For example, if shot 1 has a title on clip 2 and a solid on clip 1, these
+For example, if shot 1 offers a title named Speaker and a solid on clip 1, these
 arguments prepare a 100-frame copy for a new guest at frame 150.
 
 ```json
@@ -474,13 +498,16 @@ arguments prepare a 100-frame copy for a new guest at frame 150.
   "at": 150,
   "duration": 100,
   "fields": [
-    {"clip": 2, "text": "Robin Wu"},
+    {"name": "Speaker", "text": "Robin Wu"},
     {"clip": 1, "color": {"r": 12, "g": 23, "b": 34}}
   ]
 }
 ```
 
-Omit any field to keep its original value. Without `duration`, the copy
+Use either `name` or `clip` for each change and set each field once.
+Names follow the shot's field list even when a copy has new layer IDs.
+If `template_fields=all`, use clip IDs. Omit any field to keep its
+original value. Without `duration`, the copy
 keeps the original length. To change it, pass the total frame count as
 `duration`. The returned `source_hold` uses the new words and the original
 frame numbers from `start` up to, but excluding, `end_exclusive`.
@@ -505,7 +532,7 @@ shot ID in `placement.composite` to inspect the copy.
 
 `get_composite_shot` reports `template_fields=all` or the number of
 editable fields followed by their layer IDs, kinds and names. For a
-configured shot, pass only listed IDs to `plan_graphic_copy`.
+configured shot, pass only listed names or IDs to `plan_graphic_copy`.
 
 To let editors change just the guest's name, include this operation in
 `prepare_edit_plan` and commit it before preparing the copy.
