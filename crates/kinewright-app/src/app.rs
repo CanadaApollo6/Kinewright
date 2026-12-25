@@ -843,6 +843,7 @@ impl KinewrightApp {
                 height: resolution.1,
                 fps_numerator: fps.numerator(),
                 fps_denominator: fps.denominator(),
+                project_format: (resolution, fps),
                 delivery_aspect: None,
                 focus_x_percent: 50,
                 focus_y_percent: 50,
@@ -4133,7 +4134,7 @@ impl KinewrightApp {
                         if stepped_out {
                             // Said above, and it matters more than the edit.
                         } else if let Some(operation) = last_op {
-                            self.status = operation_status(&operation);
+                            self.status = edit_status(&operation, &previous_document, &doc);
                         } else {
                             match journal_command {
                                 Some(JournalCommand::DoBatch(operations)) => {
@@ -4142,7 +4143,7 @@ impl KinewrightApp {
                                             edit @ (Operation::SetMotionTrack { .. }
                                             | Operation::PasteClips { .. }
                                             | Operation::SetProjectFormat { .. }),
-                                        ) => operation_status(edit),
+                                        ) => edit_status(edit, &previous_document, &doc),
                                         _ => format!("Applied {} linked edits", operations.len()),
                                     };
                                 }
@@ -5170,6 +5171,17 @@ pub(crate) fn operation_variant_name(operation: &Operation) -> String {
     rendered.split([' ', '(']).next().unwrap_or("").to_owned()
 }
 
+/// What an edit did, where that takes more than the edit to say.
+fn edit_status(operation: &Operation, before: &Document, after: &Document) -> String {
+    match operation.edit() {
+        Operation::SetProjectFormat { .. } => {
+            let rate = (before.fps != after.fps).then_some(after.fps);
+            crate::project_settings_ui::format_status(after.resolution, rate)
+        }
+        _ => operation_status(operation),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn operation_status(operation: &Operation) -> String {
     match operation {
@@ -5296,12 +5308,9 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
         Operation::PasteClips { clips, .. } => {
             format!("Pasted {} clip{}", clips.len(), plural_s(clips.len()))
         }
-        Operation::SetProjectFormat { resolution, .. } => {
-            format!(
-                "The project is now {} \u{d7} {}",
-                resolution.0, resolution.1
-            )
-        }
+        Operation::SetProjectFormat {
+            resolution, fps, ..
+        } => crate::project_settings_ui::format_status(*resolution, Some(*fps)),
         Operation::MoveClip { clip, to, .. } => format!("Moved clip {clip} to frame {to}"),
         Operation::ThreePointEdit { mode, asset, .. } => {
             format!("Applied {mode:?} three-point edit from asset {asset}")
@@ -7623,6 +7632,7 @@ pub(crate) mod in1_tests {
                 height: 180,
                 fps_numerator: 25,
                 fps_denominator: 1,
+                project_format: ((320, 180), Rational::new(25, 1).unwrap()),
                 delivery_aspect: None,
                 focus_x_percent: 50,
                 focus_y_percent: 50,
@@ -13011,6 +13021,7 @@ mod in2b_tests {
                 height: 180,
                 fps_numerator: 25,
                 fps_denominator: 1,
+                project_format: ((320, 180), Rational::new(25, 1).unwrap()),
                 delivery_aspect: None,
                 focus_x_percent: 50,
                 focus_y_percent: 50,

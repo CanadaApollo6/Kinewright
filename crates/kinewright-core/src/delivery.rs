@@ -313,6 +313,14 @@ impl DeliveryAspect {
             Self::Square => (1080, 1080),
         }
     }
+
+    /// Whether a picture of this size has the delivery's shape already, so that
+    /// nothing is cropped and there is no focal point to choose.
+    #[must_use]
+    pub fn has_shape_of(self, (width, height): (u32, u32)) -> bool {
+        let own = self.resolution();
+        u64::from(width) * u64::from(own.1) == u64::from(height) * u64::from(own.0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -704,9 +712,7 @@ pub fn document_for_delivery_variant(
     }
     let resolution = variant.aspect.resolution();
     let (width, height) = resolution;
-    if u64::from(document.resolution.0) * u64::from(height)
-        == u64::from(document.resolution.1) * u64::from(width)
-    {
+    if variant.aspect.has_shape_of(document.resolution) {
         return Ok(at_another_size(document, resolution));
     }
     let aspect_basis_points = u64::from(width)

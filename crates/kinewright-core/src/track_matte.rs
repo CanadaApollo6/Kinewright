@@ -107,7 +107,7 @@ impl Timeline<'_> {
             .collect()
     }
 
-    pub(crate) fn clip_span(&self, clip: &Clip) -> Result<Range<TimeCode>, OpError> {
+    fn clip_span(&self, clip: &Clip) -> Result<Range<TimeCode>, OpError> {
         let end = clip
             .timeline_start
             .checked_add(self.clip_duration(clip)?)

@@ -598,6 +598,41 @@ impl Clip {
             self.enabled
         }
     }
+
+    /// Maximal contiguous clip-local runs of `[start, end)` where
+    /// [`Clip::is_enabled_at`] holds (MO1 R5).
+    ///
+    /// Per-frame evaluation is the exact semantics: the ≥ 1 test resolves every
+    /// frame of an enable curve, including mid-ramp frames. Static clips need
+    /// no frame walk.
+    #[must_use]
+    pub fn enabled_runs(&self, start: TimeCode, end: TimeCode) -> Vec<(TimeCode, TimeCode)> {
+        if start >= end {
+            return Vec::new();
+        }
+        if self.enabled_curve.is_none() {
+            return if self.enabled {
+                vec![(start, end)]
+            } else {
+                Vec::new()
+            };
+        }
+        let mut runs = Vec::new();
+        let mut cursor = start.0;
+        while cursor < end.0 {
+            if !self.is_enabled_at(TimeCode(cursor)) {
+                cursor += 1;
+                continue;
+            }
+            let run_start = cursor;
+            cursor += 1;
+            while cursor < end.0 && self.is_enabled_at(TimeCode(cursor)) {
+                cursor += 1;
+            }
+            runs.push((TimeCode(run_start), TimeCode(cursor)));
+        }
+        runs
+    }
 }
 
 /// Return the frame rate at which a clip consumes its source, honoring its

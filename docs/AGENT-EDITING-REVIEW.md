@@ -122,11 +122,13 @@ them, on its own or in a prepared plan:
 Send both values, and repeat the one that stays. Without `keep_shapes`, footage is stretched
 over a frame of another shape. The preview of the prepared plan has a `size_change` with the
 clips this crops or stretches, the layers that move with their place and size in pixels
-before and after, and what `to_check` afterwards. Each list has a `total` and at most 100
-entries. The rate is refused, with the reason, while the project has
-clips or anything else that counts frames. See
+before and after, and what `to_check` afterwards. It compares the project before the plan
+with the size the plan ends with, and is left out when that is the same. Each list has a
+`total` and at most 100 entries. When the project has clips, the person is asked before the
+format changes, with the old and the new one named. The rate is refused, with the reason,
+while the project has clips or anything else that counts frames. See
 [what a new size does](M13-EDITING-ERGONOMICS.md#picture-size-and-frame-rate). Studio tasks
-cannot change the format.
+cannot change the format, and an investigator cannot propose it.
 
 ## Loop an edit point
 

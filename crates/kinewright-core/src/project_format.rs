@@ -6,6 +6,7 @@
 mod size;
 
 pub use size::{FormatCheck, PlacedLayer, SizeChange, size_change};
+pub(crate) use size::{clips_that_grow, largest_crop};
 
 use crate::{Document, MAIN_TIMELINE, OpError, Rational};
 
@@ -97,6 +98,8 @@ pub(crate) fn set(
     Ok(())
 }
 
+#[cfg(test)]
+mod matte_tests;
 #[cfg(test)]
 mod size_tests;
 #[cfg(test)]

@@ -11,9 +11,9 @@ use crate::{
     MotionTrack, SolidColor, TimeCode, Title, TrackId, TrackMatte, TrackMotion,
 };
 
-const WIDE: (u32, u32) = (1920, 1080);
+pub(super) const WIDE: (u32, u32) = (1920, 1080);
 
-fn at_start(id: u64, content: ClipContent, asset: u64, effects: Vec<Effect>) -> Clip {
+pub(super) fn at_start(id: u64, content: ClipContent, asset: u64, effects: Vec<Effect>) -> Clip {
     let mut clip = clip(id, content, asset);
     clip.timeline_start = TimeCode::ZERO;
     clip.effects = effects;
@@ -23,7 +23,7 @@ fn at_start(id: u64, content: ClipContent, asset: u64, effects: Vec<Effect>) -> 
     clip
 }
 
-fn media(id: u64, asset: u64, effects: Vec<Effect>) -> Clip {
+pub(super) fn media(id: u64, asset: u64, effects: Vec<Effect>) -> Clip {
     at_start(id, ClipContent::Media, asset, effects)
 }
 
@@ -32,7 +32,7 @@ fn solid(id: u64, effects: Vec<Effect>) -> Clip {
     at_start(id, ClipContent::Solid(grey), 0, effects)
 }
 
-fn fit(picture: (u32, u32), frame: (u32, u32)) -> Effect {
+pub(super) fn fit(picture: (u32, u32), frame: (u32, u32)) -> Effect {
     let (x, y, fine) = crate::scale_to_frame_fit(picture, frame);
     effect(
         "transform",
@@ -44,7 +44,7 @@ fn fit(picture: (u32, u32), frame: (u32, u32)) -> Effect {
     )
 }
 
-fn keyed(mut effect: Effect, name: &str, values: [i64; 2]) -> Effect {
+pub(super) fn keyed(mut effect: Effect, name: &str, values: [i64; 2]) -> Effect {
     let key = |at, value| Keyframe {
         at: TimeCode(at),
         value,
@@ -62,11 +62,11 @@ fn keyed(mut effect: Effect, name: &str, values: [i64; 2]) -> Effect {
 
 /// One clip on each track, all on screen together. Assets: 1 and 2 are wide, 3
 /// is a 4:3 still, 4 a square one and 5 is tall.
-fn stack(clips: Vec<Clip>) -> Document {
+pub(super) fn stack(clips: Vec<Clip>) -> Document {
     with_shots(clips, Vec::new())
 }
 
-fn with_shots(clips: Vec<Clip>, composites: Vec<CompositeShot>) -> Document {
+pub(super) fn with_shots(clips: Vec<Clip>, composites: Vec<CompositeShot>) -> Document {
     let mut document = Document {
         tracks: (1..)
             .zip(clips)
@@ -92,7 +92,7 @@ fn with_shots(clips: Vec<Clip>, composites: Vec<CompositeShot>) -> Document {
 }
 
 /// Clip 1 takes its shape from the track above it.
-fn shaped(mut clip: Clip, matte: Clip) -> Document {
+pub(super) fn shaped(mut clip: Clip, matte: Clip) -> Document {
     clip.track_matte = Some(TrackMatte {
         track: TrackId(2),
         channel: MatteChannel::Luma,
@@ -101,7 +101,7 @@ fn shaped(mut clip: Clip, matte: Clip) -> Document {
     stack(vec![clip, matte])
 }
 
-fn checks(document: &Document, to: (u32, u32)) -> Vec<(u64, FormatCheck)> {
+pub(super) fn checks(document: &Document, to: (u32, u32)) -> Vec<(u64, FormatCheck)> {
     checks_when(document, to, true)
 }
 
@@ -479,4 +479,112 @@ fn a_change_is_the_projects_from_inside_a_shot() {
     document.enter(CompositeId(1)).unwrap();
     assert_eq!(size_change(&document, PORTRAIT, true), expected);
     assert_eq!(expected.checks, BTreeSet::new());
+}
+
+/// The count can come from keys alone, and keys replace a stored one.
+#[test]
+fn a_window_that_keys_switch_on_is_listed() {
+    let window = |stored: &[(&str, i64)], counts: [i64; 2]| {
+        let mut parameters = vec![("matte_enabled", 1)];
+        parameters.extend(stored);
+        let mut held = effect("primary_correction", &parameters);
+        held = keyed(held, "matte_window_count", counts);
+        for curve in held.keyframes.values_mut() {
+            for key in &mut curve.keyframes {
+                key.interpolation = KeyframeInterpolation::Hold;
+            }
+        }
+        held
+    };
+    let turned = ("matte_window0_rotation_centidegrees", 3_000);
+    let listed = [(1, FormatCheck::PowerWindow)];
+    for (stored, counts, kept, stretched) in [
+        (vec![], [0, 1], &listed[..], &[][..]),
+        (vec![turned], [0, 1], &listed, &listed),
+        (
+            vec![turned, ("matte_window_count", 0)],
+            [0, 2],
+            &listed,
+            &listed,
+        ),
+        (vec![turned, ("matte_window_count", 1)], [0, 0], &[], &[]),
+    ] {
+        let document = stack(vec![media(1, 1, vec![window(&stored, counts)])]);
+        assert_eq!(checks_when(&document, PORTRAIT, true), kept, "{counts:?}");
+        assert_eq!(
+            checks_when(&document, PORTRAIT, false),
+            stretched,
+            "{counts:?}"
+        );
+    }
+}
+
+/// A frame too small for the text cannot be drawn at all, whatever its shape.
+/// The size is still allowed.
+#[test]
+fn a_title_with_no_room_is_listed() {
+    let title = |id| {
+        let title = Title {
+            text: "Four words of text".to_owned(),
+            ..Title::default()
+        };
+        at_start(id, ClipContent::Title(title), 0, Vec::new())
+    };
+    let nested = at_start(2, ClipContent::Composite(CompositeId(1)), 0, vec![]);
+    // The title in the shot stays in the frame it was in.
+    let shots = vec![shot(1, (640, 360), vec![title(20)])];
+    let document = with_shots(vec![title(1), nested], shots);
+    let fits = [(1, FormatCheck::TitleFit)];
+    for (size, expected) in [
+        ((16, 16), &fits[..]),
+        ((16, 120), &fits),
+        ((64, 36), &fits),
+        (PORTRAIT, &[]),
+        ((3840, 2160), &[]),
+    ] {
+        for keep in [true, false] {
+            assert_eq!(checks_when(&document, size, keep), expected, "{size:?}");
+        }
+        applied(&document, &format(size, 30, true));
+    }
+}
+
+/// Fitted with its partner, the still would be thinner than can be stored. It
+/// stays as it is, instead of taking the shape of the frame.
+#[test]
+fn a_still_too_thin_to_fit_again_is_left_alone() {
+    let sliver = || {
+        effect(
+            "transform",
+            &[
+                ("scale_x_percent", 100),
+                ("scale_y_percent", 1),
+                ("scale_fine_hundredths", 100),
+            ],
+        )
+    };
+    let mut document = shaped(media(1, 3, vec![sliver()]), media(2, 3, vec![sliver()]));
+    document.resolution = (8192, 16);
+    let after = applied(&document, &format((16, 8192), 30, true));
+    assert_eq!(after.tracks, document.tracks);
+}
+
+/// Effect numbers can be anything, so the last one may have none after it.
+#[test]
+fn a_crop_gets_a_number_that_is_free() {
+    let ids = |held: &[u64]| {
+        let blur = |id: &u64| Effect {
+            id: EffectId(*id),
+            ..effect("opacity", &[("percent", 50)])
+        };
+        let mut clip = media(1, 1, vec![]);
+        clip.effects = held.iter().map(blur).collect();
+        let after = applied(&stack(vec![clip]), &format(PORTRAIT, 30, true));
+        let effects = &after.clip(ClipId(1)).unwrap().effects;
+        effects.last().unwrap().id.0
+    };
+    assert_eq!(ids(&[]), 1);
+    assert_eq!(ids(&[1, 7]), 8);
+    assert_eq!(ids(&[u64::MAX]), 1);
+    assert_eq!(ids(&[1, 2, 4, u64::MAX]), 3);
 }

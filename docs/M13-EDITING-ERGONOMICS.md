@@ -147,14 +147,17 @@ it does to this project.
 - **Stills** that have the fit they were imported with are fitted again and shown whole.
 - **Track mattes.** A clip and what shapes it stay in register. Because the crop enlarges
   footage, a still that shapes it, or is shaped by it, is scaled by as much instead of
-  being fitted again. It can then be larger than the frame, like the footage.
+  being fitted again. It can then be larger than the frame, like the footage. This holds
+  while both are on screen: a clip that is switched off, or off by its keys, neither
+  shapes nor is shaped.
 - **Titles and captions** are laid out again in the new frame.
 - **Composite shots** that have the project's old size take the new one at every depth,
   saved graphics included. Shots of another size keep it, and a resized shot inside one of
   them is cropped to the shape it had there.
 - **Preview, Studio and export** read the size from the project. The export dialog starts
-  from it. A delivery preset of the project's own shape now exports the picture as it
-  previews. Before, it replaced the crops of a project that already had that shape.
+  from it, and follows a new size or rate while it is open. A delivery preset of the
+  project's own shape now exports the picture as it previews, so it has no focal point.
+  Before, it replaced the crops of a project that already had that shape.
 
 A size of the same shape, such as 3840x2160 for 1920x1080, only changes the number of
 pixels.
@@ -162,7 +165,8 @@ pixels.
 ### To check
 
 Some things cannot follow by themselves. The dialog names each layer that has one under
-**To check**, and an agent gets the same list.
+**To check**, and an agent gets the same list. Each table shows the first 100 layers and
+how many more there are.
 
 | Listed as | When |
 |---|---|
@@ -170,6 +174,7 @@ Some things cannot follow by themselves. The dialog names each layer that has on
 | Mask | a mask on footage that is cropped, or on a title, colour, adjustment or resized shot |
 | Power window | the same for a colour window, and a turned window on anything that takes another shape |
 | Track matte | a clip and its matte that did not move as one: they have different places, crops or keys, or the matte is a title, a colour or a resized shot |
+| Text does not fit | a title or caption with more text than the new frame has room for. Preview and export cannot draw it until the text is shorter or the frame larger |
 | Motion track | every layer that follows a track, or the tracked clip if none does, at any new size. A track belongs to the size it was made at, so track the subject again |
 
 Colour keys work on the colour alone and need no check.

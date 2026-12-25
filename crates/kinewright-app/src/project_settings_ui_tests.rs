@@ -169,22 +169,84 @@ fn the_frame_rate_is_free_on_an_empty_timeline() {
     assert!(bench.shows("30 frames per second"));
     bench.press("project_frame_rate", SETTINGS);
     bench.frame(Vec::new(), SETTINGS);
-    assert!(bench.shows("23.976 frames per second"));
-    let film = Rational::new(24_000, 1_001).unwrap();
-    bench.app.project_settings.as_mut().unwrap().draft.fps = film;
-    bench.frame(vec![escape()], SETTINGS);
+    bench.press("project_rate_23_976", SETTINGS);
     apply(&mut bench);
+    let film = Rational::new(24_000, 1_001).unwrap();
     assert_eq!(bench.document().fps, film, "{}", bench.app.status);
+    assert_eq!(
+        bench.app.status,
+        "The project is now 1920 \u{d7} 1080, 23.976 frames per second"
+    );
 }
 
-fn escape() -> egui::Event {
-    egui::Event::Key {
-        key: egui::Key::Escape,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers::NONE,
+/// More layers than are listed: the rest are counted, and nothing is worded
+/// again while the dialog only repaints.
+#[test]
+fn a_long_list_ends_with_how_many_more_there_are() {
+    let mut document = with_footage();
+    let moved = document.tracks.last().unwrap().clips[1].clone();
+    let mask = Effect {
+        name: "mask".to_owned(),
+        parameters: BTreeMap::new(),
+        id: EffectId(2),
+        ..moved.effects[0].clone()
+    };
+    document.tracks.last_mut().unwrap().clips.pop();
+    let clips = (0..250).map(|index| {
+        let mut clip = moved.clone();
+        clip.id = ClipId(1_000 + index);
+        clip.timeline_start = TimeCode(200 + 60 * i64::try_from(index).unwrap());
+        clip.effects.push(mask.clone());
+        clip
+    });
+    document.tracks.last_mut().unwrap().clips.extend(clips);
+    document.duration = TimeCode(200 + 60 * 250);
+    let mut bench = open(document);
+    bench.screen.y = 9_000.0;
+    bench.press("project_portrait", SETTINGS);
+    bench.frame(Vec::new(), SETTINGS);
+    let dialog = bench.app.project_settings.as_ref().unwrap();
+    let checked = dialog.checked.as_ref().unwrap();
+    assert_eq!(
+        (checked.to_check.listed.len(), checked.to_check.more),
+        (100, 150)
+    );
+    let placed = checked.change.placed.len();
+    assert!(placed >= 250, "{placed}");
+    assert_eq!(
+        (checked.placed.listed.len(), checked.placed.more),
+        (100, placed - 100)
+    );
+    let words = checked.placed.listed.as_ptr();
+    // The list scrolls, so only its first rows are painted.
+    assert!(bench.shows("Colour 1000"));
+    bench.frame(Vec::new(), SETTINGS);
+    let dialog = bench.app.project_settings.as_ref().unwrap();
+    let again = dialog.checked.as_ref().unwrap();
+    assert_eq!(again.placed.listed.as_ptr(), words, "worded once");
+    let checks: Draw = |app, ui| {
+        let dialog = app.project_settings.as_ref().unwrap();
+        let checked = dialog.checked.as_ref().unwrap();
+        table(ui, "test", None, &checked.to_check);
+    };
+    bench.frame(Vec::new(), checks);
+    bench.frame(Vec::new(), checks);
+    assert!(bench.shows("Colour 1099") && !bench.shows("Colour 1100"));
+    assert!(bench.shows("and 150 more"));
+}
+
+#[test]
+fn a_title_that_cannot_be_drawn_is_named() {
+    let mut document = with_footage();
+    let title = &mut document.composites[0].tracks[1].clips[0];
+    title.content = crate::graphic_copy_ui::tests::title("Jane Doe of the Featherstonehaugh trust");
+    let mut bench = open(document);
+    for (field, side) in [("project_width", "64"), ("project_height", "36")] {
+        bench.write_in(field, side, SETTINGS);
     }
+    bench.frame(Vec::new(), SETTINGS);
+    assert!(bench.shows("To check"));
+    assert!(bench.shows("Text does not fit"));
 }
 
 #[test]
@@ -228,4 +290,117 @@ fn a_mask_that_slips_is_named() {
     bench.frame(Vec::new(), SETTINGS);
     assert!(bench.shows("Clips stretched"));
     assert!(!bench.shows("To check"));
+}
+
+const EXPORT: Draw = |app, ui| app.show_export_dialog(ui.ctx());
+
+/// Open the dialog and scroll to where the delivery is chosen.
+fn open_export(bench: &mut Bench) {
+    bench.app.open_export_dialog();
+    for _ in 0..4 {
+        bench.frame(Vec::new(), EXPORT);
+    }
+    let delivery = bench.rect("export_delivery").unwrap().center();
+    let view = egui::pos2(delivery.x, 250.0);
+    bench.frame(vec![egui::Event::PointerMoved(view)], EXPORT);
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, view.y - delivery.y),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    };
+    bench.frame(vec![wheel], EXPORT);
+    for _ in 0..30 {
+        bench.frame(Vec::new(), EXPORT);
+    }
+    assert!(bench.shows("Delivery"), "the choice is in view");
+}
+
+fn send(bench: &mut Bench, resolution: (u32, u32), fps: Rational) {
+    bench.app.send_operation(Operation::SetProjectFormat {
+        resolution,
+        fps,
+        keep_shapes: true,
+    });
+    bench.settle();
+    bench.frame(Vec::new(), EXPORT);
+}
+
+/// What the export dialog would write: its size and its rate.
+fn master(bench: &Bench) -> ((u32, u32), (u32, u32)) {
+    let dialog = &bench.app.export_dialog;
+    (
+        (dialog.width, dialog.height),
+        (dialog.fps_numerator, dialog.fps_denominator),
+    )
+}
+
+#[test]
+fn an_open_export_dialog_follows_the_projects_format() {
+    let mut bench = Bench::on(with_footage());
+    bench.app.open_export_dialog();
+    bench.frame(Vec::new(), EXPORT);
+    let rate = Rational::new(30, 1).unwrap();
+    assert_eq!(master(&bench), ((1_920, 1_080), (30, 1)));
+    // What is typed stays while the project keeps its format.
+    bench.app.export_dialog.width = 1_280;
+    bench.app.export_dialog.fps_numerator = 15;
+    bench.frame(Vec::new(), EXPORT);
+    assert_eq!(master(&bench), ((1_280, 1_080), (15, 1)));
+    send(&mut bench, (1_080, 1_920), rate);
+    assert_eq!(master(&bench), ((1_080, 1_920), (15, 1)));
+    bench.app.undo();
+    bench.settle();
+    bench.frame(Vec::new(), EXPORT);
+    assert_eq!(master(&bench), ((1_920, 1_080), (15, 1)));
+
+    let mut bench = Bench::on(Document {
+        fps: rate,
+        ..Document::default()
+    });
+    bench.app.open_export_dialog();
+    let film = Rational::new(24_000, 1_001).unwrap();
+    let size = bench.document().resolution;
+    send(&mut bench, size, film);
+    assert_eq!(master(&bench), (size, (24_000, 1_001)));
+}
+
+/// Nothing is cropped for a delivery of the project's own shape.
+#[test]
+fn a_focal_point_is_offered_only_where_something_is_cropped() {
+    use kinewright_core::DeliveryAspect::{Square, Vertical, Widescreen};
+    let mut bench = Bench::on(with_footage());
+    open_export(&mut bench);
+    let rate = Rational::new(30, 1).unwrap();
+    for (size, own) in [
+        ((1_920, 1_080), Widescreen),
+        ((1_080, 1_920), Vertical),
+        ((720, 720), Square),
+    ] {
+        send(&mut bench, size, rate);
+        for aspect in [None, Some(Widescreen), Some(Vertical), Some(Square)] {
+            bench.app.export_dialog.delivery_aspect = aspect;
+            for _ in 0..3 {
+                bench.frame(Vec::new(), EXPORT);
+            }
+            assert!(bench.shows("Delivery"));
+            let offered = aspect.is_some_and(|aspect| aspect != own);
+            assert_eq!(bench.shows("Focal point"), offered, "{size:?} {aspect:?}");
+        }
+        bench.app.export_dialog.delivery_aspect = None;
+    }
+}
+
+/// Going back to Master writes the project's size again, not the delivery's.
+#[test]
+fn master_takes_the_projects_size_back_from_a_delivery() {
+    let mut bench = Bench::on(with_footage());
+    open_export(&mut bench);
+    bench.app.export_dialog.delivery_aspect = Some(kinewright_core::DeliveryAspect::Vertical);
+    bench.frame(Vec::new(), EXPORT);
+    assert_eq!(master(&bench).0, (1_080, 1_920));
+    bench.press("export_delivery", EXPORT);
+    bench.press("export_delivery_master", EXPORT);
+    assert_eq!(bench.app.export_dialog.delivery_aspect, None);
+    assert_eq!(master(&bench).0, (1_920, 1_080));
 }

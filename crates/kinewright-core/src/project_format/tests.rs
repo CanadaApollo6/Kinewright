@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::*;
 use crate::{
     AssetId, Clip, ClipContent, ClipId, ColorDescription, Command, CompositeId, CompositeShot,
-    Effect, EffectId, Marker, MarkerId, MediaAsset, MediaKind, MediaSourceFingerprint, Operation,
-    ParamValue, SolidColor, TemplateFields, TimeCode, Title, Track, TrackId, TrackKind,
+    Effect, EffectId, Marker, MarkerId, MediaAsset, MediaKind, MediaSourceFingerprint,
+    MotionSample, MotionTrack, Operation, ParamValue, SolidColor, SyncGroup, SyncGroupId,
+    SyncGroupMember, TemplateFields, TimeCode, Title, Track, TrackId, TrackKind, TrackMotion,
     undo::{History, RetentionPolicy, RoleBounds},
 };
 
@@ -323,30 +324,8 @@ fn sizes_the_renderer_or_encoder_cannot_take_are_refused() {
     applied(&odd, &format((853, 479), 30, false));
 }
 
-#[test]
-fn the_frame_rate_changes_only_while_nothing_counts_frames() {
-    let mut empty = Document {
-        fps: fps(30),
-        composites: vec![
-            shot(1, (1920, 1080), Vec::new()),
-            shot(2, (64, 36), Vec::new()),
-        ],
-        ..Document::default()
-    };
-    empty.composites[1].fps = fps(12);
-    let film = Rational::new(24_000, 1_001).unwrap();
-    let after = applied(
-        &empty,
-        &Operation::SetProjectFormat {
-            resolution: empty.resolution,
-            fps: film,
-            keep_shapes: false,
-        },
-    );
-    assert_eq!(after.fps, film);
-    assert_eq!(after.composites[0].fps, film, "it had the project's rate");
-    assert_eq!(after.composites[1].fps, fps(12));
-
+/// `empty` with one thing in it that is stored in frames.
+fn counting_frames(empty: &Document) -> Vec<(&'static str, Document)> {
     let mut cases = Vec::new();
     let mut with = |holds, change: &dyn Fn(&mut Document)| {
         let mut document = empty.clone();
@@ -371,7 +350,75 @@ fn the_frame_rate_changes_only_while_nothing_counts_frames() {
         document.composites[0].duration = TimeCode(150);
     });
     with("markers", &|document| document.markers.push(marker.clone()));
-    for (holds, document) in cases {
+    with("markers", &|document| {
+        document.composites[1].markers.push(marker.clone());
+    });
+    with("motion tracks", &|document| {
+        let sample = |frame| MotionSample {
+            frame: TimeCode(frame),
+            center: [5_000; 2],
+            scale_basis_points: 10_000,
+            rotation_centidegrees: 0,
+            confidence: 9_000,
+            held: false,
+            pose_carried: false,
+            recovered: false,
+        };
+        let path = MotionTrack {
+            timeline: MAIN_TIMELINE,
+            source_clip: None,
+            source_signature: "0".repeat(64),
+            center: [5_000; 2],
+            box_size: [1_000; 2],
+            step_frames: 1,
+            corrections: Vec::new(),
+            motion: TrackMotion::Position,
+            samples: vec![sample(0), sample(1)],
+            followers: Vec::new(),
+        };
+        document.motion_tracks.insert("face".to_owned(), path);
+    });
+    with("synchronized angles", &|document| {
+        document.media_pool = vec![asset(1, None), asset(2, None)];
+        let member = |asset| SyncGroupMember {
+            asset: AssetId(asset),
+            offset: TimeCode::ZERO,
+            angle_name: format!("Angle {asset}"),
+        };
+        document.catalog.sync_groups.push(SyncGroup {
+            id: SyncGroupId(1),
+            name: "Interview".to_owned(),
+            members: vec![member(1), member(2)],
+        });
+    });
+    cases
+}
+
+#[test]
+fn the_frame_rate_changes_only_while_nothing_counts_frames() {
+    let mut empty = Document {
+        fps: fps(30),
+        composites: vec![
+            shot(1, (1920, 1080), Vec::new()),
+            shot(2, (64, 36), Vec::new()),
+        ],
+        ..Document::default()
+    };
+    empty.composites[1].fps = fps(12);
+    let film = Rational::new(24_000, 1_001).unwrap();
+    let after = applied(
+        &empty,
+        &Operation::SetProjectFormat {
+            resolution: empty.resolution,
+            fps: film,
+            keep_shapes: false,
+        },
+    );
+    assert_eq!(after.fps, film);
+    assert_eq!(after.composites[0].fps, film, "it had the project's rate");
+    assert_eq!(after.composites[1].fps, fps(12));
+
+    for (holds, document) in counting_frames(&empty) {
         document.validate().unwrap();
         let mut after = document.clone();
         assert_eq!(

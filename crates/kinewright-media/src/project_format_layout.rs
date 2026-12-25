@@ -4,9 +4,10 @@
 use std::fmt::Write as _;
 
 use kinewright_core::{
-    AssetId, BlendMode, Clip, ClipContent, ClipId, Document, ExportCancellation, ExportSettings,
-    FrameTexture, FreezeFrame, MatteChannel, Operation, Rational, SizeChange, TimeCode, Track,
-    TrackId, TrackKind, TrackMatte, scale_to_frame_fit, size_change,
+    AssetId, AutomationCurve, BlendMode, Clip, ClipContent, ClipId, CompositeId, Document,
+    ExportCancellation, ExportSettings, FormatCheck, FrameTexture, FreezeFrame, Keyframe,
+    KeyframeInterpolation, MatteChannel, Operation, Rational, SizeChange, TimeCode, Track, TrackId,
+    TrackKind, TrackMatte, scale_to_frame_fit, size_change,
 };
 
 use crate::{
@@ -170,6 +171,7 @@ fn shown(document: &Document) -> [FrameTexture; 2] {
     exported.tracks.truncate(1);
     exported.tracks[0].clips = vec![clip];
     exported.media_pool = vec![asset];
+    exported.composites.clear();
     [preview, frame(&exported)]
 }
 
@@ -333,4 +335,148 @@ fn a_matte_and_its_footage_stay_in_register() {
     let [preview, _] = shown(&apart);
     let blue = (preview.rgba.as_chunks::<4>().0.iter()).any(|[r, g, b, _]| is_blue([*r, *g, *b]));
     assert!(blue, "the test sees a matte that slipped");
+}
+
+/// Off from the start, and on at the last frame.
+fn off_until_the_end(mut clip: Clip) -> Clip {
+    let key = |at, value| Keyframe {
+        at: TimeCode(at),
+        value,
+        interpolation: KeyframeInterpolation::Hold,
+        tangent_in: 0,
+        tangent_out: 0,
+    };
+    clip.enabled_curve = Some(Box::new(AutomationCurve {
+        motion: None,
+        keyframes: vec![key(0, 0), key(8, 1)],
+    }));
+    clip
+}
+
+fn shaped_by_the_next(mut clip: Clip) -> Clip {
+    clip.track_matte = Some(TrackMatte {
+        track: TrackId(2),
+        channel: MatteChannel::Luma,
+        invert: false,
+    });
+    clip
+}
+
+/// Footage that is switched off takes no shape from the still above it, so the
+/// still is on screen itself, and is shown whole like any other. Switched on,
+/// the footage is cut out by it and nothing of the still is seen.
+#[test]
+fn a_still_above_hidden_footage_is_shown_whole() {
+    if fixture_gpu_or_skip().is_none() {
+        return;
+    }
+    let footage = drawing(WIDE, &[([0, 0, 1920, 1080], "0x00b000")], true);
+    let photo = drawing((1200, 900), &[([0, 0, 1200, 900], "0x1010e0")], false);
+    let hidden = |mut clip: Clip| {
+        clip.enabled = false;
+        clip
+    };
+    for hide in [hidden, off_until_the_end] {
+        let wide = project(vec![
+            (hide(shaped_by_the_next(film(1))), Some(&footage)),
+            (
+                if hide(film(1)).enabled_curve.is_some() {
+                    // The two are never on together.
+                    let mut still = still(2, &[]);
+                    still.source_range.end = TimeCode(8);
+                    still
+                } else {
+                    still(2, &[])
+                },
+                Some(&photo),
+            ),
+        ]);
+        let (tall, change) = made_tall(&wide);
+        assert_eq!(change.checks.len(), 0);
+        let still = (change.placed.iter()).find(|layer| layer.clip == ClipId(2));
+        let still = still.expect("the still is listed");
+        assert_eq!(still.size, [[1440, 1080], [1080, 810]], "whole in both");
+        for (index, project) in [&wide, &tall].into_iter().enumerate() {
+            for (frame, how) in shown(project).iter().zip(["preview", "export"]) {
+                let announced = box_at(still.position[index], still.size[index]);
+                is_near(extent(frame, is_blue), announced, how);
+            }
+        }
+    }
+}
+
+/// A square shot keeps its size and shows one that turns tall, cut out by a
+/// still that stays where it was. What the still cuts out is another part of
+/// the shot then, so the matte is to check, and nothing says the still moved.
+#[test]
+fn a_matte_on_a_resized_shot_in_one_that_stays_is_to_check() {
+    if fixture_gpu_or_skip().is_none() {
+        return;
+    }
+    // The still lets through 533 to 711 of the wide shot's width. Cropped about
+    // its middle for the tall one, that is 825 to 881.
+    let footage = drawing(
+        WIDE,
+        &[
+            ([0, 0, 1920, 1080], "0x1010e0"),
+            ([500, 0, 240, 1080], "0x00b000"),
+        ],
+        true,
+    );
+    let cutout = drawing((1080, 1080), &[([300, 440, 100, 200], "white")], false);
+    let mut document = project(vec![
+        (film(1), Some(&footage)),
+        (
+            clip(
+                2,
+                ClipContent::Freeze(FreezeFrame {
+                    source_frame: TimeCode::ZERO,
+                }),
+                BlendMode::Normal,
+                Vec::new(),
+            ),
+            Some(&cutout),
+        ),
+    ]);
+    let make = |composite, clips: Vec<u64>| Operation::MakeComposite {
+        composite: CompositeId(composite),
+        name: format!("Shot {composite}"),
+        clips: clips.into_iter().map(ClipId).collect(),
+    };
+    make(1, vec![1])
+        .apply(&mut document)
+        .expect("the inner shot");
+    let nested = &mut document.tracks[0].clips[0];
+    *nested = shaped_by_the_next(nested.clone());
+    let nested = nested.id;
+    make(2, vec![nested.0, 2])
+        .apply(&mut document)
+        .expect("the outer shot");
+    let outer = (document.composites.iter_mut()).find(|shot| shot.id == CompositeId(2));
+    outer.expect("the outer shot").resolution = (1080, 1080);
+    document.validate().expect("a valid project");
+
+    let (tall, change) = made_tall(&document);
+    let listed: Vec<_> = change.checks.iter().copied().collect();
+    let slipped = (CompositeId(2), nested, FormatCheck::TrackMatte);
+    assert_eq!(listed, [slipped]);
+    assert!(change.placed.iter().all(|layer| layer.clip != ClipId(2)));
+    let still = |document: &Document| {
+        let held = document.every_clip().find(|clip| clip.id == ClipId(2));
+        held.cloned().expect("the still is there")
+    };
+    assert_eq!(still(&tall), still(&document));
+
+    let [before, _] = shown(&document);
+    let [after, _] = shown(&tall);
+    let count = |frame: &FrameTexture, passes: fn([u8; 3]) -> bool| {
+        (frame.rgba.as_chunks::<4>().0.iter())
+            .filter(|[r, g, b, _]| passes([*r, *g, *b]))
+            .count()
+    };
+    assert!(count(&before, is_green) > 0 && count(&before, is_blue) == 0);
+    assert!(
+        count(&after, is_blue) > 0,
+        "the still cuts out another part"
+    );
 }

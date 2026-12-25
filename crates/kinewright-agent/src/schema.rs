@@ -570,6 +570,7 @@ fn operation_tool(
                 | "remove_audio_bus"
                 | "remove_composite"
                 | "in_composite"
+                | "set_project_format"
         ))
         .idempotent(matches!(
             name.as_str(),
@@ -785,7 +786,7 @@ fn operation_tool(
             " matte.track is another video track of the same timeline. At each frame the clip shows where that track's picture is opaque (channel alpha, the default) or bright (luma), or the opposite with invert. The track's own effects, transform, keys and mask count. Where the track is empty the clip is hidden, or whole when inverted. The track is not drawn on its own while a visible clip uses it; its sound still plays. A track cannot shape itself, directly or through other mattes, and cannot be removed while in use.",
         ),
         "SetProjectFormat" => description.push_str(
-            " get_timeline_state shows the current size and fps. Send both, repeating the one that stays. Sides are even, from 16 to 8192. Composite shots that had the old size follow; others keep theirs. Positions and scales stay the same share of the frame. Footage is stretched over a frame of another shape unless keep_shapes is true, which crops it. preview.size_change of the prepared plan lists the clips this stretches or crops, the layers that move, and what to check afterwards. The rate changes only while the project has no clips, markers, motion tracks or synchronized angles. Ask the person before changing the format of a project with clips.",
+            " get_timeline_state shows the current size and fps. Send both, repeating the one that stays. Sides are even, from 16 to 8192. Composite shots that had the old size follow; others keep theirs. Positions and scales stay the same share of the frame. Footage is stretched over a frame of another shape unless keep_shapes is true, which crops it. preview.size_change of the prepared plan lists the clips this stretches or crops, the layers that move, and what to check afterwards. The rate changes only while the project has no clips, markers, motion tracks or synchronized angles. The person is asked before the format of a project with clips changes.",
         ),
         _ => {}
     }

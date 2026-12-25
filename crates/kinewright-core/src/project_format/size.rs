@@ -4,13 +4,17 @@
 //! turns and moves it by shares of that frame. So a frame of another shape
 //! stretches footage unless it is cropped, and moves placed layers with it.
 
+mod mattes;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::composite::Timeline;
 use crate::{
     Clip, ClipContent, ClipId, CompositeId, Document, Effect, EffectId, MAIN_TIMELINE, ParamValue,
-    TimeCode, Track, TrackKind, matte_window_parameter_names,
+    TimeCode, Track, TrackKind, is_matte_capable_color_node, matte_window_parameter_names,
+    title_layout,
 };
+use mattes::{MattePair, matte_groups, matte_pairs};
 
 const SHAPE: &str = "target_aspect_basis_points";
 const FIT: [&str; 3] = [
@@ -48,6 +52,9 @@ pub enum FormatCheck {
     PowerWindow,
     MotionTrack,
     TrackMatte,
+    /// A title with more text than the frame has room for, which cannot be
+    /// drawn.
+    TitleFit,
 }
 
 /// What a new picture size changes.
@@ -80,8 +87,9 @@ pub fn size_change(document: &Document, to: (u32, u32), keep_shapes: bool) -> Si
     if document.resolution == to {
         return SizeChange::default();
     }
-    let layers = resized_layers(document, to);
-    let remedies = remedies(&layers);
+    let layers = changed_layers(document, to);
+    let mattes = matte_pairs(&layers);
+    let remedies = remedies(&layers, &mattes);
     let mut change = SizeChange::default();
     for shot in &document.composites {
         if shot.resolution == document.resolution {
@@ -101,17 +109,19 @@ pub fn size_change(document: &Document, to: (u32, u32), keep_shapes: bool) -> Si
         if let Some(Ok(remedy)) = remedy.filter(|_| keep_shapes) {
             remedy.apply(&mut clip);
         }
-        change.placed.extend(layer.placed(&clip));
+        if layer.resized() {
+            change.placed.extend(layer.placed(&clip));
+        }
         let cannot_crop = keep_shapes && matches!(remedy, Some(Err(_)));
         for check in layer.checks(&clip, cannot_crop) {
             change.checks.insert((layer.timeline.id, clip.id, check));
         }
         after.push(clip);
     }
-    for (user, matte) in matte_pairs(&layers) {
-        let (a, b) = (&layers[user], &layers[matte]);
-        if !in_register((a, &after[user]), (b, &after[matte])) {
-            (change.checks).insert((a.timeline.id, a.clip.id, FormatCheck::TrackMatte));
+    for pair in mattes {
+        if !pair.in_register(&layers, &after) {
+            let (timeline, clip) = layers[pair.user].key();
+            (change.checks).insert((timeline, clip, FormatCheck::TrackMatte));
         }
     }
     track_checks(document, &layers, &mut change.checks);
@@ -121,7 +131,8 @@ pub fn size_change(document: &Document, to: (u32, u32), keep_shapes: bool) -> Si
 /// Crop or fit again what a frame of size `to` would stretch. `document` is at
 /// its main timeline.
 pub(super) fn keep_shapes(document: &mut Document, to: (u32, u32)) {
-    let remedies = remedies(&resized_layers(document, to));
+    let layers = changed_layers(document, to);
+    let remedies = remedies(&layers, &matte_pairs(&layers));
     let main = std::iter::once((MAIN_TIMELINE, &mut document.tracks));
     let shots = (document.composites.iter_mut()).map(|shot| (shot.id, &mut shot.tracks));
     for (timeline, tracks) in main.chain(shots) {
@@ -135,7 +146,7 @@ pub(super) fn keep_shapes(document: &mut Document, to: (u32, u32)) {
 
 type Key = (CompositeId, ClipId);
 
-/// A clip on a video track whose frame or picture takes another size.
+/// A clip on a video track.
 struct Layer<'a> {
     timeline: Timeline<'a>,
     track: &'a Track,
@@ -146,21 +157,27 @@ struct Layer<'a> {
     picture: [(u32, u32); 2],
 }
 
-fn resized_layers(document: &Document, to: (u32, u32)) -> Vec<Layer<'_>> {
-    let resized = |size| {
+fn every_layer(document: &Document, to: (u32, u32)) -> impl Iterator<Item = Layer<'_>> {
+    (document.timelines()).flat_map(move |timeline| layers_on(document, timeline, to))
+}
+
+fn layers_on<'a>(
+    document: &'a Document,
+    timeline: Timeline<'a>,
+    to: (u32, u32),
+) -> impl Iterator<Item = Layer<'a>> {
+    let resized = move |size| {
         if size == document.resolution {
             to
         } else {
             size
         }
     };
-    let mut layers = Vec::new();
-    for timeline in document.timelines() {
-        let frame = [timeline.resolution, resized(timeline.resolution)];
-        let clips = (timeline.tracks.iter())
-            .filter(|track| track.kind == TrackKind::Video)
-            .flat_map(|track| track.clips.iter().map(move |clip| (track, clip)));
-        for (track, clip) in clips {
+    let frame = [timeline.resolution, resized(timeline.resolution)];
+    (timeline.tracks.iter())
+        .filter(|track| track.kind == TrackKind::Video)
+        .flat_map(|track| track.clips.iter().map(move |clip| (track, clip)))
+        .map(move |(track, clip)| {
             let picture = match clip.content {
                 ClipContent::Composite(shot) => document
                     .composite_timeline(shot)
@@ -175,23 +192,65 @@ fn resized_layers(document: &Document, to: (u32, u32)) -> Vec<Layer<'_>> {
                 // Drawn anew in whatever frame it is in.
                 _ => frame,
             };
-            if frame[0] != frame[1] || picture[0] != picture[1] {
-                layers.push(Layer {
-                    timeline,
-                    track,
-                    clip,
-                    frame,
-                    picture,
-                });
+            Layer {
+                timeline,
+                track,
+                clip,
+                frame,
+                picture,
             }
+        })
+}
+
+/// The layers whose frame or picture takes another size. In a timeline with
+/// track mattes, the others are there too, because one may shape the other.
+fn changed_layers(document: &Document, to: (u32, u32)) -> Vec<Layer<'_>> {
+    let mut changed = Vec::new();
+    for timeline in document.timelines() {
+        let layers: Vec<_> = layers_on(document, timeline, to).collect();
+        if layers.iter().any(Layer::resized) {
+            let shapes = layers.iter().any(|layer| layer.clip.track_matte.is_some());
+            changed.extend((layers.into_iter()).filter(|layer| shapes || layer.resized()));
         }
     }
-    layers
+    changed
+}
+
+/// The clips a new size may add something to, found without copying any. None
+/// takes more than [`largest_crop`].
+pub(crate) fn clips_that_grow(document: &Document, to: (u32, u32)) -> impl Iterator<Item = &Clip> {
+    every_layer(document, to)
+        .filter(|layer| {
+            layer.resized()
+                && (matches!(layer.remedy(), Some(Ok(Remedy::Crop(_))))
+                    || own_scale(layer.clip).is_some())
+        })
+        .map(|layer| layer.clip)
+}
+
+/// A crop as long as one can be, saved or in memory.
+pub(crate) fn largest_crop() -> Effect {
+    crop(EffectId(u64::MAX), *CROP_SHAPES.end())
+}
+
+fn crop(id: EffectId, shape: i64) -> Effect {
+    Effect {
+        id,
+        name: "reframe".to_owned(),
+        parameters: BTreeMap::from([(SHAPE.to_owned(), ParamValue::Integer(shape))]),
+        keyframes: BTreeMap::new(),
+        enabled: true,
+        enabled_curve: None,
+    }
 }
 
 impl Layer<'_> {
     fn key(&self) -> Key {
         (self.timeline.id, self.clip.id)
+    }
+
+    fn resized(&self) -> bool {
+        self.frame[0] != self.frame[1] || self.picture[0] != self.picture[1]
     }
 
     /// Whether its frame or its picture takes another shape.
@@ -290,10 +349,25 @@ impl Layer<'_> {
         self.picture[0] != self.picture[1]
     }
 
-    /// Areas set on the layer that no longer cover the same part of it.
+    /// Whether what it shows moves inside it: text, or the layers of a shot.
+    fn redrawn_inside(&self) -> bool {
+        self.redrawn()
+            && matches!(
+                self.clip.content,
+                ClipContent::Title(_) | ClipContent::Composite(_)
+            )
+    }
+
+    /// Text that has no room, and areas set on the layer that no longer cover
+    /// the same part of it.
     fn checks(&self, after: &Clip, cannot_crop: bool) -> Vec<FormatCheck> {
+        let mut checks = Vec::new();
+        let title = self.clip.content.title().filter(|_| self.resized());
+        if title.is_some_and(|title| title_layout(title, self.frame[1]).is_none()) {
+            checks.push(FormatCheck::TitleFit);
+        }
         if !self.reshaped() {
-            return Vec::new();
+            return checks;
         }
         let crops = |clip: &Clip| View::of(clip, TimeCode::ZERO).crop;
         let shifted = self.redrawn() || crops(self.clip) != crops(after);
@@ -305,7 +379,6 @@ impl Layer<'_> {
                 && (!effect.keyframes.is_empty()
                     || (effect.parameters.values()).any(|value| *value != ParamValue::Integer(0)))
         };
-        let mut checks = Vec::new();
         if cannot_crop || (shifted && uses(&edges)) {
             checks.push(FormatCheck::Crop);
         }
@@ -334,37 +407,40 @@ struct CannotCrop;
 
 impl Remedy {
     fn apply(self, clip: &mut Clip) {
-        let crop = match self {
+        let shape = match self {
             Self::Fit(index, fit) => {
                 let fit = (FIT.iter().zip(fit))
                     .map(|(name, value)| ((*name).to_owned(), ParamValue::Integer(value)));
                 clip.effects[index].parameters.extend(fit);
                 return;
             }
-            Self::Crop(shape) => (SHAPE.to_owned(), ParamValue::Integer(shape)),
+            Self::Crop(shape) => shape,
         };
         // The last one counts.
         let held =
             (clip.effects.iter_mut()).rfind(|effect| effect.name == "reframe" && may_apply(effect));
         if let Some(held) = held {
-            held.parameters.extend([crop]);
+            (held.parameters).insert(SHAPE.to_owned(), ParamValue::Integer(shape));
             return;
         }
-        let last = clip.effects.iter().map(|effect| effect.id.0).max();
-        clip.effects.push(Effect {
-            id: EffectId(last.unwrap_or(0).saturating_add(1)),
-            name: "reframe".to_owned(),
-            parameters: BTreeMap::from([crop]),
-            keyframes: BTreeMap::new(),
-            enabled: true,
-            enabled_curve: None,
-        });
+        clip.effects.push(crop(unused_id(&clip.effects), shape));
     }
 }
 
-fn remedies(layers: &[Layer<'_>]) -> BTreeMap<Key, Result<Remedy, CannotCrop>> {
+/// One past the last, or the first gap when there is nothing past it.
+fn unused_id(effects: &[Effect]) -> EffectId {
+    let used: BTreeSet<_> = effects.iter().map(|effect| effect.id.0).collect();
+    let next = used.last().map_or(Some(1), |last| last.checked_add(1));
+    let id = next.or_else(|| (1..u64::MAX).find(|id| !used.contains(id)));
+    EffectId(id.unwrap_or(u64::MAX))
+}
+
+fn remedies(
+    layers: &[Layer<'_>],
+    mattes: &[MattePair],
+) -> BTreeMap<Key, Result<Remedy, CannotCrop>> {
     let mut remedies: Vec<_> = layers.iter().map(Layer::remedy).collect();
-    for group in matte_groups(&matte_pairs(layers)) {
+    for group in matte_groups(mattes) {
         keep_together(layers, &group, &mut remedies);
     }
     (layers.iter().zip(remedies))
@@ -384,7 +460,7 @@ fn keep_together(
     let mut stills = Vec::new();
     for &index in group {
         let layer = &layers[index];
-        if layer.redrawn() || !layer.clip.content.references_asset() {
+        if !layer.resized() || layer.redrawn() || !layer.clip.content.references_asset() {
             continue;
         }
         let mut after = layer.clip.clone();
@@ -425,7 +501,7 @@ fn keep_together(
 /// The transform that gives a clip a width and height of its own, and these as
 /// shares of the frame. `None` for a clip that is scaled evenly, or by keys.
 fn own_scale(clip: &Clip) -> Option<(usize, [f64; 2])> {
-    if View::of(clip, TimeCode::ZERO).crop.is_some() {
+    if (clip.effects.iter()).any(|effect| effect.name == "reframe" && may_apply(effect)) {
         return None;
     }
     (clip.effects.iter().enumerate())
@@ -447,6 +523,10 @@ fn fit_of(scale: [f64; 2]) -> Option<[i64; 3]> {
     let [Ok(width), Ok(height)] = sides else {
         return None;
     };
+    // Too thin to keep its shape.
+    if width == 0 || height == 0 {
+        return None;
+    }
     let (x, y, fine) = crate::scale_to_frame_fit((width, height), (WHOLE, WHOLE));
     let fine = rounded(real(fine) * scale[0].max(scale[1]));
     FINE_SCALES.contains(&fine).then_some([x, y, fine])
@@ -465,109 +545,6 @@ fn fitted(clip: &Clip, picture: (u32, u32), frame: (u32, u32)) -> Option<usize> 
     })
 }
 
-/// The clips that shape others, as pairs of a clip and what shapes it, where
-/// both are on screen together.
-fn matte_pairs(layers: &[Layer<'_>]) -> Vec<(usize, usize)> {
-    if layers.iter().all(|layer| layer.clip.track_matte.is_none()) {
-        return Vec::new();
-    }
-    let mut on_track = BTreeMap::<_, Vec<_>>::new();
-    for (index, layer) in layers.iter().enumerate() {
-        if let Ok(span) = layer.timeline.clip_span(layer.clip) {
-            let track = (layer.timeline.id, layer.track.id);
-            on_track.entry(track).or_default().push((index, span));
-        }
-    }
-    let mut pairs = Vec::new();
-    for ((timeline, _), clips) in &on_track {
-        for (user, span) in clips {
-            let Some(matte) = layers[*user].clip.track_matte else {
-                continue;
-            };
-            let shapes = on_track.get(&(*timeline, matte.track));
-            pairs.extend(
-                (shapes.into_iter().flatten())
-                    .filter(|(_, other)| other.start < span.end && span.start < other.end)
-                    .map(|(matte, _)| (*user, *matte)),
-            );
-        }
-    }
-    pairs
-}
-
-fn matte_groups(pairs: &[(usize, usize)]) -> Vec<BTreeSet<usize>> {
-    let mut groups: Vec<BTreeSet<usize>> = Vec::new();
-    for (user, matte) in pairs {
-        let (mut joined, rest) = (groups.into_iter())
-            .partition::<Vec<_>, _>(|group| group.contains(user) || group.contains(matte));
-        let mut group = joined.pop().unwrap_or_default();
-        group.extend(joined.into_iter().flatten());
-        group.extend([*user, *matte]);
-        groups = rest;
-        groups.push(group);
-    }
-    groups
-}
-
-/// Whether a matte still covers the same part of the clip it shapes. Each layer
-/// comes with its clip as it will be.
-fn in_register(user: (&Layer<'_>, &Clip), matte: (&Layer<'_>, &Clip)) -> bool {
-    if !user.0.reshaped() && !matte.0.reshaped() {
-        return true;
-    }
-    if user.0.redrawn_inside() || matte.0.redrawn_inside() {
-        return false;
-    }
-    let between = |at: TimeCode, size: usize| {
-        let map = |(layer, after): (&Layer<'_>, &Clip)| {
-            let clip = if size == 0 { layer.clip } else { after };
-            layer.map(clip, TimeCode(at.0 - clip.timeline_start.0), size)
-        };
-        Some(map(matte).inverse()?.after(map(user)))
-    };
-    sample_frames(user.0, matte.0).into_iter().all(
-        |at| matches!((between(at, 0), between(at, 1)), (Some(old), Some(new)) if old.is_near(new)),
-    )
-}
-
-impl Layer<'_> {
-    /// Whether what it shows moves inside it: text, or the layers of a shot.
-    fn redrawn_inside(&self) -> bool {
-        self.redrawn()
-            && matches!(
-                self.clip.content,
-                ClipContent::Title(_) | ClipContent::Composite(_)
-            )
-    }
-}
-
-/// The frames both clips are on screen at which either has a key, and the ones
-/// halfway between.
-fn sample_frames(a: &Layer<'_>, b: &Layer<'_>) -> BTreeSet<TimeCode> {
-    let spans = [a, b].map(|layer| layer.timeline.clip_span(layer.clip).unwrap_or_default());
-    let start = spans[0].start.max(spans[1].start);
-    let end = spans[0].end.min(spans[1].end);
-    let mut frames = BTreeSet::from([start]);
-    for layer in [a, b] {
-        let effects = (layer.clip.effects.iter())
-            .filter(|effect| matches!(effect.name.as_str(), "transform" | "reframe"));
-        for curve in
-            effects.flat_map(|effect| effect.keyframes.values().chain(&effect.enabled_curve))
-        {
-            frames.extend(
-                (curve.keyframes.iter())
-                    .map(|key| TimeCode(layer.clip.timeline_start.0.saturating_add(key.at.0)))
-                    .filter(|at| (start..end).contains(at)),
-            );
-        }
-    }
-    let between = (frames.iter().zip(frames.iter().skip(1)))
-        .map(|(a, b)| TimeCode(a.0 + (b.0 - a.0) / 2))
-        .collect::<Vec<_>>();
-    frames.extend(between);
-    frames
-}
-
 /// A motion track is tied to the frame it was made in, so its layers no longer
 /// follow it.
 fn track_checks(
@@ -575,7 +552,10 @@ fn track_checks(
     layers: &[Layer<'_>],
     checks: &mut BTreeSet<(CompositeId, ClipId, FormatCheck)>,
 ) {
-    let resized: BTreeSet<_> = layers.iter().map(Layer::key).collect();
+    let resized: BTreeSet<_> = (layers.iter())
+        .filter(|layer| layer.resized())
+        .map(Layer::key)
+        .collect();
     for track in document.motion_tracks.values() {
         let followers = track.followers.iter().map(|follower| follower.clip);
         let clips: BTreeSet<_> = followers.chain(track.source_clip).collect();
@@ -612,15 +592,22 @@ fn has_window(effect: &Effect, turned: bool) -> bool {
         effect.keyframes.contains_key(name)
             || (effect.static_integer_parameter(name)).is_some_and(|value| value != 0)
     };
-    set("matte_enabled")
-        && (0..crate::MATTE_WINDOW_LIMIT).any(|window| {
-            u8::try_from(window).is_ok_and(|window| effect.has_stored_matte_window(window))
-                && (!turned
-                    || matte_window_parameter_names(window).is_some_and(|names| {
-                        names
-                            .iter()
-                            .any(|n| n.ends_with("rotation_centidegrees") && set(n))
-                    }))
+    // Keys replace the stored count.
+    let count = "matte_window_count";
+    let keys = effect.keyframes.get(count);
+    let windows = keys
+        .and_then(|curve| curve.keyframes.iter().map(|key| key.value).max())
+        .or_else(|| effect.static_integer_parameter(count));
+    let windows = windows.map_or(0, |count| usize::try_from(count).unwrap_or(0));
+    is_matte_capable_color_node(&effect.name)
+        && set("matte_enabled")
+        && (0..windows.min(crate::MATTE_WINDOW_LIMIT)).any(|window| {
+            !turned
+                || matte_window_parameter_names(window).is_some_and(|names| {
+                    names
+                        .iter()
+                        .any(|n| n.ends_with("rotation_centidegrees") && set(n))
+                })
         })
 }
 

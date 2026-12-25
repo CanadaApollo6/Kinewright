@@ -1,29 +1,33 @@
-//! What a prepared change of the project's picture size does, for the preview.
+//! What a prepared change of the project's format does, for the preview, and
+//! what the person is asked before one.
 
-use kinewright_core::{Document, Operation, apply_batch, size_change};
+use kinewright_core::{Document, Operation, Rational, size_change};
 use serde_json::{Value, json};
 
 /// The most entries of one list. `total` counts them all.
 const LISTED: usize = 100;
 
-/// `None` when no operation changes the size. Clip and composite ids are the
-/// project's; lengths are pixels, before and after.
+/// What the whole plan does to the project as it is now, by giving it the size
+/// it ends with. `None` when that is the size it has. Clip and composite ids
+/// are the project's; lengths are pixels, before and after.
 pub(crate) fn preview(before: &Document, operations: &[Operation]) -> Option<Value> {
-    let (index, to, keep_shapes) =
-        (operations.iter().enumerate()).find_map(|(index, operation)| match operation.edit() {
-            Operation::SetProjectFormat {
-                resolution,
-                keep_shapes,
-                ..
-            } => Some((index, *resolution, *keep_shapes)),
-            _ => None,
-        })?;
-    let mut document = before.clone();
-    // An empty batch is an error.
-    if index > 0 {
-        apply_batch(&mut document, &operations[..index]).ok()?;
+    let mut size = before.resolution;
+    let mut keep_shapes = false;
+    for operation in operations {
+        if let Operation::SetProjectFormat {
+            resolution,
+            keep_shapes: keep,
+            ..
+        } = operation.edit()
+            && *resolution != size
+        {
+            (size, keep_shapes) = (*resolution, *keep);
+        }
     }
-    let change = size_change(&document, to, keep_shapes);
+    if size == before.resolution {
+        return None;
+    }
+    let change = size_change(before, size, keep_shapes);
     let stretched = change.stretched.iter().map(|(_, clip)| json!(clip));
     let moved = change.placed.iter().map(|layer| {
         json!({
@@ -53,3 +57,35 @@ pub(crate) fn preview(before: &Document, operations: &[Operation]) -> Option<Val
 fn list(entries: impl ExactSizeIterator<Item = Value>) -> Value {
     json!({"total": entries.len(), "listed": entries.take(LISTED).collect::<Vec<_>>()})
 }
+
+/// The old and the new format, when the edits give a project with clips another
+/// one. `None` too when they do not apply.
+pub(crate) fn changed(before: &Document, operations: &[Operation]) -> Option<String> {
+    let sets_format =
+        |operation: &Operation| matches!(operation.edit(), Operation::SetProjectFormat { .. });
+    if !operations.iter().any(sets_format) {
+        return None;
+    }
+    let mut document = before.clone();
+    let mut asks = false;
+    for operation in operations {
+        let format = (document.resolution, document.fps);
+        let has_clips = sets_format(operation) && document.every_clip().next().is_some();
+        operation.apply(&mut document).ok()?;
+        asks |= has_clips && format != (document.resolution, document.fps);
+    }
+    let [old, new] = [before, &document].map(|document| label(document.resolution, document.fps));
+    let changes = before.resolution != document.resolution || before.fps != document.fps;
+    (asks && changes).then(|| format!("from {old} to {new}"))
+}
+
+fn label((width, height): (u32, u32), fps: Rational) -> String {
+    let rate = f64::from(fps.numerator()) / f64::from(fps.denominator());
+    let rate = format!("{rate:.3}");
+    let rate = rate.trim_end_matches('0').trim_end_matches('.');
+    format!("{width}x{height} at {rate} fps")
+}
+
+#[cfg(test)]
+#[path = "project_format_tests.rs"]
+mod tests;

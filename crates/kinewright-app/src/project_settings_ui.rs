@@ -1,11 +1,14 @@
 //! The Project settings dialog: the project's picture size and frame rate, and
 //! what a new size would do to the project.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use eframe::egui;
 use kinewright_core::{
-    ClipContent, ClipId, Command, CompositeId, Document, FormatCheck, IncidentSubject,
+    Clip, ClipContent, ClipId, Command, CompositeId, Document, FormatCheck, IncidentSubject,
     MAIN_TIMELINE, Operation, PROJECT_SIDE_RANGE, Rational, SizeChange, TimelineRevision,
     frame_rate_use, size_change,
 };
@@ -25,20 +28,22 @@ const SIZES: [(&str, &str, (u32, u32)); 4] = [
     ("project_portrait", "Portrait", (1_080, 1_920)),
     ("project_square", "Square", (1_080, 1_080)),
 ];
-const RATES: [(u32, u32); 11] = [
-    (12, 1),
-    (24_000, 1_001),
-    (24, 1),
-    (25, 1),
-    (30_000, 1_001),
-    (30, 1),
-    (48, 1),
-    (50, 1),
-    (60_000, 1_001),
-    (60, 1),
-    (120, 1),
+const RATES: [(u32, u32, &str); 11] = [
+    (12, 1, "project_rate_12"),
+    (24_000, 1_001, "project_rate_23_976"),
+    (24, 1, "project_rate_24"),
+    (25, 1, "project_rate_25"),
+    (30_000, 1_001, "project_rate_29_97"),
+    (30, 1, "project_rate_30"),
+    (48, 1, "project_rate_48"),
+    (50, 1, "project_rate_50"),
+    (60_000, 1_001, "project_rate_59_94"),
+    (60, 1, "project_rate_60"),
+    (120, 1, "project_rate_120"),
 ];
 const FIXED_HEIGHT: f32 = 330.0;
+/// The most rows of one table.
+const LISTED: usize = 100;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Format {
@@ -66,7 +71,24 @@ struct Checked {
     revision: TimelineRevision,
     draft: Format,
     change: SizeChange,
+    to_check: Rows<2>,
+    placed: Rows<3>,
     refused: Option<String>,
+}
+
+/// The rows of a table, worded once, and how many more there are.
+struct Rows<const N: usize> {
+    listed: Vec<[String; N]>,
+    more: usize,
+}
+
+impl<const N: usize> Rows<N> {
+    fn of<T>(entries: impl ExactSizeIterator<Item = T>, row: impl Fn(T) -> [String; N]) -> Self {
+        Self {
+            more: entries.len().saturating_sub(LISTED),
+            listed: entries.take(LISTED).map(row).collect(),
+        }
+    }
 }
 
 pub(crate) struct ProjectSettingsDialog {
@@ -175,15 +197,22 @@ impl ProjectSettingsDialog {
         let draft = self.draft;
         self.checked
             .take_if(|checked| checked.revision != revision || checked.draft != draft);
-        self.checked.get_or_insert_with(|| Checked {
-            revision,
-            draft,
-            change: size_change(document, draft.resolution, draft.keep_shapes),
-            refused: draft
-                .operation()
-                .apply(&mut document.clone())
-                .err()
-                .map(|error| error.to_string()),
+        self.checked.get_or_insert_with(|| {
+            let change = size_change(document, draft.resolution, draft.keep_shapes);
+            let clips: HashMap<_, _> = document.every_clip().map(|clip| (clip.id, clip)).collect();
+            let name = |timeline, id| layer_name(document, timeline, id, clips.get(&id).copied());
+            Checked {
+                revision,
+                draft,
+                to_check: check_rows(&change, &name),
+                placed: placed_rows(&change, &name),
+                change,
+                refused: draft
+                    .operation()
+                    .apply(&mut document.clone())
+                    .err()
+                    .map(|error| error.to_string()),
+            }
         })
     }
 
@@ -216,7 +245,7 @@ impl ProjectSettingsDialog {
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.add_enabled_ui(!waiting, |ui| {
-                        show_change(ui, document, &checked.change, &mut draft);
+                        show_change(ui, document.resolution, checked, &mut draft);
                     });
                 });
             ui.separator();
@@ -290,14 +319,18 @@ impl ProjectSettingsDialog {
         let in_use = frame_rate_use(document);
         let rates = RATES
             .into_iter()
-            .filter_map(|(frames, seconds)| Rational::new(frames, seconds).ok())
+            .filter_map(|(frames, seconds, name)| {
+                Some((Rational::new(frames, seconds).ok()?, name))
+            })
             .collect::<Vec<_>>();
         let rate = ui.add_enabled_ui(in_use.is_none(), |ui| {
             egui::ComboBox::from_id_salt("project-frame-rate")
                 .selected_text(rate_label(self.draft.fps))
                 .show_ui(ui, |ui| {
-                    for rate in rates {
-                        ui.selectable_value(&mut self.draft.fps, rate, rate_label(rate));
+                    for (rate, name) in rates {
+                        let label = rate_label(rate);
+                        let choice = ui.selectable_value(&mut self.draft.fps, rate, label);
+                        record_strip_rect(name, choice.rect);
                     }
                 });
         });
@@ -324,8 +357,15 @@ fn rate_label(rate: Rational) -> String {
     format!("{frames} frames per second")
 }
 
-fn show_change(ui: &mut egui::Ui, document: &Document, change: &SizeChange, draft: &mut Format) {
-    let (from, to) = (document.resolution, draft.resolution);
+/// Where the project is now. `rate` when that is new too.
+pub(crate) fn format_status(size: (u32, u32), rate: Option<Rational>) -> String {
+    let rate = rate.map_or(String::new(), |rate| format!(", {}", rate_label(rate)));
+    format!("The project is now {}{rate}", size_label(size))
+}
+
+fn show_change(ui: &mut egui::Ui, from: (u32, u32), checked: &Checked, draft: &mut Format) {
+    let change = &checked.change;
+    let to = draft.resolution;
     section(ui, &format!("{} → {}", size_label(from), size_label(to)));
     if !change.stretched.is_empty() {
         let keep = ui.checkbox(&mut draft.keep_shapes, "Crop instead of stretching");
@@ -350,57 +390,62 @@ fn show_change(ui: &mut egui::Ui, document: &Document, change: &SizeChange, draf
             }
         }
     });
-    if !change.checks.is_empty() {
+    if !checked.to_check.listed.is_empty() {
         section(ui, "To check");
-        let mut layers = BTreeMap::<_, Vec<_>>::new();
-        for (timeline, clip, check) in &change.checks {
-            let checks = layers.entry((*timeline, *clip)).or_default();
-            checks.push(check_label(*check));
-        }
-        table(ui, "project-checks", &[], |row| {
-            for ((timeline, clip), checks) in layers {
-                row(&[layer_name(document, timeline, clip), checks.join(", ")]);
-            }
-        });
+        table(ui, "project-checks", None, &checked.to_check);
     }
-    if !change.placed.is_empty() {
+    if !checked.placed.listed.is_empty() {
         section(ui, "Layers that move");
         let heads = ["Layer", "Position", "Size"];
-        table(ui, "project-placed-layers", &heads, |row| {
-            for layer in &change.placed {
-                let [old, new] = layer.position.map(|[x, y]| format!("{x}, {y}"));
-                let keys = if layer.moves { " (first key)" } else { "" };
-                let [old_size, new_size] =
-                    (layer.size).map(|[width, height]| format!("{width} \u{d7} {height}"));
-                row(&[
-                    layer_name(document, layer.timeline, layer.clip),
-                    format!("{old} → {new} px{keys}"),
-                    format!("{old_size} → {new_size}"),
-                ]);
-            }
-        });
+        table(ui, "project-placed-layers", Some(heads), &checked.placed);
     }
 }
 
-fn table(
-    ui: &mut egui::Ui,
-    id: &str,
-    heads: &[&str],
-    rows: impl FnOnce(&mut dyn FnMut(&[String])),
-) {
+type Name<'a> = &'a dyn Fn(CompositeId, ClipId) -> String;
+
+fn check_rows(change: &SizeChange, name: Name<'_>) -> Rows<2> {
+    let mut layers = BTreeMap::<_, Vec<_>>::new();
+    for (timeline, clip, check) in &change.checks {
+        let checks = layers.entry((*timeline, *clip)).or_default();
+        checks.push(check_label(*check));
+    }
+    Rows::of(layers.into_iter(), |((timeline, clip), checks)| {
+        [name(timeline, clip), checks.join(", ")]
+    })
+}
+
+fn placed_rows(change: &SizeChange, name: Name<'_>) -> Rows<3> {
+    Rows::of(change.placed.iter(), |layer| {
+        let [old, new] = layer.position.map(|[x, y]| format!("{x}, {y}"));
+        let keys = if layer.moves { " (first key)" } else { "" };
+        let [old_size, new_size] =
+            (layer.size).map(|[width, height]| format!("{width} \u{d7} {height}"));
+        [
+            name(layer.timeline, layer.clip),
+            format!("{old} → {new} px{keys}"),
+            format!("{old_size} → {new_size}"),
+        ]
+    })
+}
+
+fn table<const N: usize>(ui: &mut egui::Ui, id: &str, heads: Option<[&str; N]>, rows: &Rows<N>) {
     egui::Grid::new(id).striped(true).show(ui, |ui| {
-        for head in heads {
-            ui.strong(*head);
-        }
-        if !heads.is_empty() {
+        if let Some(heads) = heads {
+            for head in heads {
+                ui.strong(head);
+            }
             ui.end_row();
         }
-        rows(&mut |cells| {
-            for cell in cells {
+        for row in &rows.listed {
+            for cell in row {
                 ui.label(cell);
             }
             ui.end_row();
-        });
+        }
+        if rows.more > 0 {
+            ui.label(format!("and {} more", rows.more));
+            ui.end_row();
+        }
     });
 }
 
@@ -411,13 +456,19 @@ fn check_label(check: FormatCheck) -> &'static str {
         FormatCheck::PowerWindow => "Power window",
         FormatCheck::MotionTrack => "Motion track",
         FormatCheck::TrackMatte => "Track matte",
+        FormatCheck::TitleFit => "Text does not fit",
     }
 }
 
 /// What a layer shows, its number, and the shot it is in.
-fn layer_name(document: &Document, timeline: CompositeId, id: ClipId) -> String {
+fn layer_name(
+    document: &Document,
+    timeline: CompositeId,
+    id: ClipId,
+    clip: Option<&Clip>,
+) -> String {
     const LONGEST: usize = 24;
-    let Some(clip) = document.every_clip().find(|clip| clip.id == id) else {
+    let Some(clip) = clip else {
         return format!("Clip {id}");
     };
     let mut name = match &clip.content {
