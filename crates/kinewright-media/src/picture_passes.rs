@@ -625,18 +625,16 @@ impl super::Compositor {
     ) {
         let pipelines = self.picture_pipelines.get(&self.gpu.device);
         for pass in &frame.pictures[job].0 {
-            let (target, load) = match pass {
-                PicturePass::Layer { target, .. } => {
-                    (target, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT))
-                }
-                PicturePass::Filter { filter, target, .. } if filter.blend().is_some() => {
-                    (target, wgpu::LoadOp::Load)
-                }
-                PicturePass::Filter { target, .. } => {
-                    (target, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT))
-                }
+            let (target, adds) = match pass {
+                PicturePass::Layer { target, .. } => (target, false),
+                PicturePass::Filter { filter, target, .. } => (target, filter.blend().is_some()),
             };
-            let mut encoded = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let load = if adds {
+                wgpu::LoadOp::Load
+            } else {
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            };
+            let mut drawing = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Kinewright picture effect pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
@@ -654,20 +652,20 @@ impl super::Compositor {
             });
             match pass {
                 PicturePass::Layer { index, lit, .. } => {
-                    encoded.set_pipeline(if *lit {
+                    drawing.set_pipeline(if *lit {
                         self.lit_pipeline()
                     } else {
                         &self.pipeline
                     });
-                    encoded.set_bind_group(0, &frame.layers[*index].bind_group, &[]);
-                    encoded.draw(0..4, 0..1);
+                    drawing.set_bind_group(0, &frame.layers[*index].bind_group, &[]);
+                    drawing.draw(0..4, 0..1);
                 }
                 PicturePass::Filter {
                     filter, bindings, ..
                 } => {
-                    encoded.set_pipeline(&pipelines.filters[*filter as usize]);
-                    encoded.set_bind_group(0, bindings, &[]);
-                    encoded.draw(0..3, 0..1);
+                    drawing.set_pipeline(&pipelines.filters[*filter as usize]);
+                    drawing.set_bind_group(0, bindings, &[]);
+                    drawing.draw(0..3, 0..1);
                 }
             }
         }
@@ -1034,12 +1032,12 @@ impl Stages<'_, '_, '_> {
             if source.clear_outside {
                 around[axis] += f64::from(MOST_TAPS);
             }
-            let place = if axis == last {
+            let onto = if axis == last {
                 Place::Blurred(slot)
             } else {
                 Place::Across
             };
-            let target = self.plane(place, length, around, &plane, [1.0; 2]);
+            let target = self.plane(onto, length, around, &plane, [1.0; 2]);
             let mut pass = Pass::reading(&plane, target.origin, [1.0; 2]);
             pass.axis[axis] = 1.0;
             (pass.taps, pass.weights) = gaussian(axes[axis].1);
@@ -1205,10 +1203,10 @@ impl Canvas {
             ratio((self.size.1, self.size.0)),
         ]);
         LayerParams {
-            scale_x,
-            scale_y,
             offset_x,
             offset_y,
+            scale_x,
+            scale_y,
             frame_aspect,
             ..params
         }
@@ -1261,16 +1259,16 @@ impl Canvas {
             f64::from(params.offset_y) + anchor[1] - anchored[1],
         ]);
         LayerParams {
-            scale_x,
-            scale_y,
-            anchor_x,
-            anchor_y,
             offset_x,
             offset_y,
             mask_center_x,
             mask_center_y,
             mask_width,
             mask_height,
+            scale_x,
+            scale_y,
+            anchor_x,
+            anchor_y,
             ..params
         }
     }

@@ -105,3 +105,28 @@ compare the two on software Vulkan.
 
 A shadow with less than one pixel of softness is moved by straight interpolation, in the
 renderer and the reference alike.
+
+## Cost
+
+Milliseconds added to one 1920x1080 frame by one effect on a title, the median of 11 frames
+in a release build. The frame without it takes 35 ms on software Vulkan and 26 ms on the
+laptop's integrated GPU (Intel RPL-P), reading the picture back included. Other builds were
+running, so differences of a few milliseconds mean little.
+
+| Radius or softness | Blur | Blur, faded edges | Glow | Shadow |
+|---|---|---|---|---|
+| Software, 50 | 187 | 224 | 201 | 198 |
+| Software, 200 | 51 | 61 | 62 | 71 |
+| Software, 1000 | 48 | 70 | 47 | 41 |
+| Software, 2500 | 41 | 103 | 46 | 41 |
+| GPU, 50 | 6 | 11 | 9 | 8 |
+| GPU, 200 | 0.3 | 0.9 | 2 | 2 |
+| GPU, 1000 | 6 | 8 | 6 | 5 |
+| GPU, 2500 | 2 | 7 | 4 | 4 |
+
+The dearest radius is a small one, just before the first halving, because all of it is done
+at full size. To measure again, with `KINEWRIGHT_PICTURE_BENCH_HARDWARE=1` for the GPU:
+
+```bash
+cargo test --release -p kinewright-media --lib cost_of_each_effect -- --ignored --nocapture
+```
