@@ -13,6 +13,7 @@ use kinewright_core::{
 };
 
 use super::{ExclusionReason, ReviewScanInputs};
+use crate::review_stills::clips_with_mattes;
 
 /// Output clock on the expected frame grid.
 #[derive(Debug, Clone, Copy)]
@@ -272,7 +273,7 @@ fn uncomparable_shot(levels: &[ShotLevel<'_>]) -> Option<&'static str> {
 
 /// The project frames on which a composite shot draws something.
 fn shot_frames(document: &Document) -> Option<Vec<Range<i64>>> {
-    let runs = crate::shot_picture_runs(document, |_| Ok::<_, MediaError>(())).ok()?;
+    let runs = crate::shot_picture_runs(document, None, |_| Ok::<_, MediaError>(())).ok()?;
     let mut frames: Vec<Range<i64>> = Vec::new();
     // Runs come in order of their first frame.
     for run in runs {
@@ -403,6 +404,7 @@ impl<'a> Plan<'a> {
         let expectations: &'a ReviewExpectations = inputs.expectations;
         let document: &'a Document = inputs.document;
         let clock = Clock::new(expectations.output_fps);
+        let with_mattes = clips_with_mattes(document);
         let video = expectations
             .segments
             .iter()
@@ -420,7 +422,8 @@ impl<'a> Plan<'a> {
                     Some((_, clip))
                         if clip.effects.iter().any(|effect| {
                             live(effect) && !kinewright_core::is_audio_effect(&effect.name)
-                        }) || clip.blend_mode != BlendMode::Normal =>
+                        }) || clip.blend_mode != BlendMode::Normal
+                            || with_mattes.contains(&clip.id) =>
                     {
                         Some(ExclusionReason::Effect)
                     }

@@ -687,7 +687,7 @@ fn the_length_note_names_the_last_frame_that_changes() {
         })
     };
     assert!(note(14, 58, 27).contains("frames 14–57"));
-    assert!(note(0, 1, 1).contains("frame 0."));
+    assert!(note(0, 1, 1).contains("frame 0 ·"));
 }
 
 #[test]
@@ -1453,4 +1453,48 @@ fn a_copy_gets_the_first_free_name_that_fits() {
     let name = copy_name(&document, &long);
     assert!(name.len() <= COMPOSITE_NAME_MAX_BYTES);
     assert!(name.ends_with("é copy"), "{name}");
+}
+
+#[test]
+fn a_built_in_graphic_laid_out_for_another_frame_size_is_refused() {
+    let mut bench = Bench::new();
+    bench
+        .app
+        .open_built_in_dialog(kinewright_core::BuiltInGraphic::Callout);
+    let mut document = (*bench.document()).clone();
+    assert!(bench.dialog().make_plan(&document, TimeCode(0)).is_ok());
+    document.resolution = (1_080, 1_920);
+    let reason = bench.dialog().make_plan(&document, TimeCode(0));
+    assert!(reason.unwrap_err().contains("frame size or rate changed"));
+}
+
+#[test]
+fn clearing_the_last_row_to_arrive_shortens_the_least_length() {
+    let mut bench = Bench::new();
+    bench
+        .app
+        .open_built_in_dialog(kinewright_core::BuiltInGraphic::PlayerComparison);
+    let least = |bench: &Bench| bench.dialog().hold.as_ref().unwrap().minimum_duration;
+    let whole = least(&bench);
+    // The label and both values of row 5.
+    for field in 21..=23 {
+        let name = format!("graphic_copy_text:{field}");
+        bench.fill(&name, "x");
+        let backspace = egui::Event::Key {
+            key: egui::Key::Backspace,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        bench.frame(vec![backspace], DIALOG);
+        bench.frame(Vec::new(), DIALOG);
+    }
+    let fields = bench.dialog().fields.as_ref().unwrap();
+    let is_blank = |field: &&Field| matches!(field, Field::Text { value, .. } if value.is_empty());
+    assert_eq!(fields.iter().filter(is_blank).count(), 3);
+    let shorter = least(&bench);
+    assert!(shorter < whole, "{shorter} of {whole}");
+    bench.fill("graphic_copy_length", &shorter.to_string());
+    assert!(bench.dialog().planned.as_ref().unwrap().plan.is_ok());
 }

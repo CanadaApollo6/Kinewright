@@ -1273,6 +1273,7 @@ fn snapshot_door_caps_against_a_large_realistic_session() {
                         speed_percent: 100,
                         audio_gain_curve: None,
                         blend_mode: kinewright_core::BlendMode::Normal,
+                        track_matte: None,
                     }
                 })
                 .collect(),

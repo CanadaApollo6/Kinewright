@@ -20,7 +20,7 @@ use kinewright_core::{
     map_frames_with_rounding,
     output_review::{
         OverlayKind, OverlayPixels, OverlayText, OverlayUnknown, ReviewExpectations, ReviewOverlay,
-        ReviewRowResult,
+        ReviewRowResult, ReviewedRange,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -32,8 +32,15 @@ use crate::{
     owned_io::PlaybackInputs,
     render::{DecodeStrategy, FrameRenderer, RenderScale},
     review_output::ReviewOutputTiming,
+    review_stills::{TRACK_MATTE_REASON, clips_with_mattes},
     timeline::{title_alpha, transition_render_params},
 };
+
+mod probe_frames;
+mod ranges;
+mod shots;
+
+use probe_frames::most_visible;
 
 /// Cap on findings retained in one [`OverlayVerificationReport`].
 pub const MAX_OVERLAY_FINDINGS: usize = 64;
@@ -242,6 +249,15 @@ pub enum OverlayElementStatus {
 #[serde(deny_unknown_fields)]
 pub struct OverlayElementSummary {
     pub element: ClipId,
+    /// The clips that show the element, when it is inside a composite shot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub through: Vec<ClipId>,
+    /// Output frames from the first it is expected on to past the last.
+    #[serde(default, skip_serializing_if = "Range::is_empty")]
+    pub frames: Range<u64>,
+    /// Output frames from the first problem to past the last.
+    #[serde(default, skip_serializing_if = "Range::is_empty")]
+    pub problem_frames: Range<u64>,
     pub kind: OverlayKind,
     pub status: OverlayElementStatus,
     pub expected_frames: u64,
@@ -308,12 +324,22 @@ pub enum OverlayFindingKind {
         with_injected_rms_tenths: u16,
         ref_rms_tenths: u16,
     },
+    /// The reviewed version itself draws another layer over the graphic.
+    HiddenUnderLayer {
+        /// The clips from the main timeline to the layer on top.
+        by: Vec<ClipId>,
+        hidden_frames: u64,
+        expected_frames: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OverlayFinding {
     pub element: Option<ClipId>,
+    /// The clips that show the element, when it is inside a composite shot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub through: Vec<ClipId>,
     pub overlay_kind: Option<OverlayKind>,
     pub frame_index: Option<u64>,
     pub pts: Option<i64>,
@@ -336,6 +362,10 @@ pub struct OverlayVerificationReport {
     pub findings_truncated: bool,
     pub findings: Vec<OverlayFinding>,
     pub overlays: Vec<OverlayElementSummary>,
+    /// Every graphic expected in the export, when it is on screen and what
+    /// this check says about it, in words for a person.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<ReviewedRange>,
 }
 
 impl OverlayVerificationReport {
@@ -356,6 +386,7 @@ impl OverlayVerificationReport {
                 findings_truncated: false,
                 findings: Vec::new(),
                 overlays: Vec::new(),
+                ranges: Vec::new(),
             },
             cap,
         )
@@ -387,8 +418,30 @@ pub(crate) type DecodedCardCache = BTreeMap<([u8; 32], u64), (u32, u32, Arc<Vec<
 /// Returns [`MediaError::Cancelled`] when `cancellation` fires or [`MediaError::Backend`] when
 /// `config` fails validation. Stream, timing, or expectation gaps that prevent deciding are
 /// reported in the returned report as [`ReviewRowResult::Unknown`] (never [`ReviewRowResult::Pass`]).
-#[allow(clippy::too_many_lines)]
 pub fn verify_review_overlays(
+    artifact_file: File,
+    artifact_timing: &ReviewOutputTiming,
+    expectations: &ReviewExpectations,
+    inputs: &Arc<PlaybackInputs>,
+    gpu: GpuContext,
+    config: &OverlayVerificationConfig,
+    cancellation: &ExportCancellation,
+) -> Result<OverlayVerificationReport, MediaError> {
+    let mut report = compare_overlays(
+        artifact_file,
+        artifact_timing,
+        expectations,
+        inputs,
+        gpu,
+        config,
+        cancellation,
+    )?;
+    report.ranges = ranges::of(&report, expectations, inputs.document());
+    Ok(report)
+}
+
+#[allow(clippy::too_many_lines)]
+fn compare_overlays(
     artifact_file: File,
     artifact_timing: &ReviewOutputTiming,
     expectations: &ReviewExpectations,
@@ -413,6 +466,7 @@ pub fn verify_review_overlays(
             finding_cap,
             OverlayFinding {
                 element: None,
+                through: Vec::new(),
                 overlay_kind: None,
                 frame_index: None,
                 pts: None,
@@ -430,6 +484,7 @@ pub fn verify_review_overlays(
             finding_cap,
             OverlayFinding {
                 element: None,
+                through: Vec::new(),
                 overlay_kind: None,
                 frame_index: None,
                 pts: None,
@@ -449,6 +504,7 @@ pub fn verify_review_overlays(
             finding_cap,
             OverlayFinding {
                 element: None,
+                through: Vec::new(),
                 overlay_kind: None,
                 frame_index: None,
                 pts: None,
@@ -473,6 +529,7 @@ pub fn verify_review_overlays(
                 finding_cap,
                 OverlayFinding {
                     element: None,
+                    through: Vec::new(),
                     overlay_kind: None,
                     frame_index: None,
                     pts: None,
@@ -494,21 +551,39 @@ pub fn verify_review_overlays(
 
     // Prepare lightweight per-overlay schedules ONLY (zero per-element raster buffers: Opus B1).
     let mut schedules: Vec<OverlaySchedule> = Vec::with_capacity(all_overlays.len());
+    let mut any_unknown_element = false;
+    let with_mattes = clips_with_mattes(frozen_document);
     for overlay in all_overlays {
-        match build_overlay_schedule(
-            overlay,
-            expectations,
-            frozen_document,
-            total_output_frames,
-            config.min_support_pixels,
-        ) {
+        // MO5: a track matte on the overlay or on a clip around it leaves only
+        // this overlay unchecked, not the others.
+        let matted = (overlay.clip_path().iter()).any(|clip| with_mattes.contains(clip));
+        let schedule = if matted {
+            Err(Unscheduled::Because(TRACK_MATTE_REASON.to_owned()))
+        } else {
+            build_overlay_schedule(
+                overlay,
+                expectations,
+                frozen_document,
+                total_output_frames,
+                config.min_support_pixels,
+                cancellation,
+            )
+        };
+        match schedule {
             Ok(schedule) => schedules.push(schedule),
-            Err(reason) => {
-                unresolved = true;
+            Err(Unscheduled::Cancelled) => return Err(MediaError::Cancelled),
+            Err(Unscheduled::Because(reason)) => {
+                // One graphic with a matte or in a shot that nobody can check
+                // leaves the row unknown, and the others are still worth
+                // checking.
+                let only_this_one = matted || !overlay.through.is_empty();
+                unresolved |= !only_this_one;
+                any_unknown_element |= only_this_one;
                 report.push_finding(
                     finding_cap,
                     OverlayFinding {
                         element: Some(overlay.element),
+                        through: overlay.through.clone(),
                         overlay_kind: Some(overlay.kind),
                         frame_index: None,
                         pts: None,
@@ -517,6 +592,9 @@ pub fn verify_review_overlays(
                 );
                 report.overlays.push(OverlayElementSummary {
                     element: overlay.element,
+                    through: overlay.through.clone(),
+                    frames: shots::expected_frames(overlay, expectations, total_output_frames),
+                    problem_frames: 0..0,
                     kind: overlay.kind,
                     status: OverlayElementStatus::Unknown,
                     expected_frames: 0,
@@ -557,6 +635,7 @@ pub fn verify_review_overlays(
                 finding_cap,
                 OverlayFinding {
                     element: None,
+                    through: Vec::new(),
                     overlay_kind: None,
                     frame_index: None,
                     pts: None,
@@ -574,6 +653,7 @@ pub fn verify_review_overlays(
             finding_cap,
             OverlayFinding {
                 element: None,
+                through: Vec::new(),
                 overlay_kind: None,
                 frame_index: None,
                 pts: None,
@@ -644,6 +724,7 @@ pub fn verify_review_overlays(
                     finding_cap,
                     OverlayFinding {
                         element: None,
+                        through: Vec::new(),
                         overlay_kind: None,
                         frame_index: Some(next_idx),
                         pts: None,
@@ -665,6 +746,7 @@ pub fn verify_review_overlays(
                 finding_cap,
                 OverlayFinding {
                     element: None,
+                    through: Vec::new(),
                     overlay_kind: None,
                     frame_index: Some(frame_idx),
                     pts: Some(pts),
@@ -684,6 +766,7 @@ pub fn verify_review_overlays(
                     finding_cap,
                     OverlayFinding {
                         element: None,
+                        through: Vec::new(),
                         overlay_kind: None,
                         frame_index: Some(frame_idx),
                         pts: Some(pts),
@@ -701,6 +784,7 @@ pub fn verify_review_overlays(
                     finding_cap,
                     OverlayFinding {
                         element: None,
+                        through: Vec::new(),
                         overlay_kind: None,
                         frame_index: Some(frame_idx),
                         pts: Some(pts),
@@ -727,6 +811,7 @@ pub fn verify_review_overlays(
                     finding_cap,
                     OverlayFinding {
                         element: None,
+                        through: Vec::new(),
                         overlay_kind: None,
                         frame_index: Some(frame_idx),
                         pts: Some(pts),
@@ -737,7 +822,7 @@ pub fn verify_review_overlays(
             }
         };
 
-        let staged = match renderer.stage_delivery_layers(
+        let mut staged = match renderer.stage_delivery_layers(
             frozen_document,
             project_at,
             expectations.raster,
@@ -752,6 +837,7 @@ pub fn verify_review_overlays(
                     finding_cap,
                     OverlayFinding {
                         element: None,
+                        through: Vec::new(),
                         overlay_kind: None,
                         frame_index: Some(frame_idx),
                         pts: Some(pts),
@@ -780,6 +866,7 @@ pub fn verify_review_overlays(
                     finding_cap,
                     OverlayFinding {
                         element: None,
+                        through: Vec::new(),
                         overlay_kind: None,
                         frame_index: Some(frame_idx),
                         pts: Some(pts),
@@ -831,13 +918,22 @@ pub fn verify_review_overlays(
                     return Err(MediaError::Cancelled);
                 }
                 let schedule = &schedules[sched_idx];
-                let without_delivery = match renderer.render_staged_delivery(
-                    frozen_document,
-                    project_at,
-                    expectations.raster,
-                    &staged,
-                    Some(schedule.element),
-                ) {
+                let without = if schedule.through.is_empty() {
+                    renderer.render_staged_delivery(
+                        frozen_document,
+                        project_at,
+                        expectations.raster,
+                        &staged,
+                        Some(schedule.element),
+                    )
+                } else {
+                    renderer.render_without_shot_layer(
+                        (frozen_document, project_at, expectations.raster),
+                        &mut staged,
+                        &schedule.path(),
+                    )
+                };
+                let without_delivery = match without {
                     Ok(frame) => frame,
                     Err(MediaError::Cancelled) => return Err(MediaError::Cancelled),
                     Err(error) => {
@@ -846,6 +942,7 @@ pub fn verify_review_overlays(
                             finding_cap,
                             OverlayFinding {
                                 element: Some(schedule.element),
+                                through: schedule.through.clone(),
                                 overlay_kind: Some(schedule.kind),
                                 frame_index: Some(frame_idx),
                                 pts: Some(pts),
@@ -874,6 +971,51 @@ pub fn verify_review_overlays(
                 let state = &mut states[sched_idx];
                 match outcome {
                     InRangeOutcome::NotMeasurable => {
+                        if !schedule.through.is_empty() {
+                            let looked = state.cover.look(
+                                &mut renderer,
+                                (frozen_document, project_at, expectations.raster),
+                                &mut staged,
+                                &schedule.path(),
+                                cancellation,
+                                |with, without| {
+                                    !matches!(
+                                        compare_in_range_frame(
+                                            decoded_slice,
+                                            with,
+                                            without,
+                                            expectations.raster,
+                                            bounds,
+                                            frame_noise,
+                                            config,
+                                        ),
+                                        InRangeOutcome::NotMeasurable
+                                    )
+                                },
+                            );
+                            match looked {
+                                Ok(()) => {}
+                                Err(MediaError::Cancelled) => return Err(MediaError::Cancelled),
+                                Err(error) => {
+                                    state.render_unknown = true;
+                                    report.push_finding(
+                                        finding_cap,
+                                        OverlayFinding {
+                                            element: Some(schedule.element),
+                                            through: schedule.through.clone(),
+                                            overlay_kind: Some(schedule.kind),
+                                            frame_index: Some(frame_idx),
+                                            pts: Some(pts),
+                                            detail: OverlayFindingKind::StreamUnreadable {
+                                                reason: format!(
+                                                    "uncovered compositor render failed: {error}"
+                                                ),
+                                            },
+                                        },
+                                    );
+                                }
+                            }
+                        }
                         state.unmeasurable_frames = state.unmeasurable_frames.saturating_add(1);
                         report.unmeasurable_frames = report.unmeasurable_frames.saturating_add(1);
                     }
@@ -885,7 +1027,7 @@ pub fn verify_review_overlays(
                     }
                     InRangeOutcome::Failed(metrics) => {
                         state.measurable_frames = state.measurable_frames.saturating_add(1);
-                        state.failed_frames = state.failed_frames.saturating_add(1);
+                        state.record_failure(frame_idx);
                         state.record_metrics(metrics);
                         report.checked_frames = report.checked_frames.saturating_add(1);
                         hard_failed = true;
@@ -893,6 +1035,7 @@ pub fn verify_review_overlays(
                             finding_cap,
                             OverlayFinding {
                                 element: Some(schedule.element),
+                                through: schedule.through.clone(),
                                 overlay_kind: Some(schedule.kind),
                                 frame_index: Some(frame_idx),
                                 pts: Some(pts),
@@ -935,6 +1078,7 @@ pub fn verify_review_overlays(
                             finding_cap,
                             OverlayFinding {
                                 element: Some(schedule.element),
+                                through: schedule.through.clone(),
                                 overlay_kind: Some(schedule.kind),
                                 frame_index: Some(frame_idx),
                                 pts: Some(pts),
@@ -964,6 +1108,7 @@ pub fn verify_review_overlays(
                             finding_cap,
                             OverlayFinding {
                                 element: Some(schedule.element),
+                                through: schedule.through.clone(),
                                 overlay_kind: Some(schedule.kind),
                                 frame_index: Some(frame_idx),
                                 pts: Some(pts),
@@ -977,15 +1122,25 @@ pub fn verify_review_overlays(
                         continue;
                     }
                 };
-                let injected = match renderer.stage_single_clip_for_boundary(
-                    frozen_document,
-                    schedule.element,
-                    vis_project_at,
-                    place_project_at,
-                    expectations.raster,
-                    RenderScale::FullResolution,
-                    DecodeStrategy::Seek,
-                ) {
+                let staged_probe = if schedule.through.is_empty() {
+                    renderer.stage_single_clip_for_boundary(
+                        frozen_document,
+                        schedule.element,
+                        vis_project_at,
+                        place_project_at,
+                        expectations.raster,
+                        RenderScale::FullResolution,
+                        DecodeStrategy::Seek,
+                    )
+                } else {
+                    renderer.stage_shot_layer_for_boundary(
+                        frozen_document,
+                        &schedule.path(),
+                        (vis_project_at, place_project_at),
+                        expectations.raster,
+                    )
+                };
+                let injected = match staged_probe {
                     Ok(Some(layer)) => layer,
                     Ok(None) => {
                         let state = &mut states[probe.schedule_index];
@@ -997,6 +1152,7 @@ pub fn verify_review_overlays(
                             finding_cap,
                             OverlayFinding {
                                 element: Some(schedule.element),
+                                through: schedule.through.clone(),
                                 overlay_kind: Some(schedule.kind),
                                 frame_index: Some(frame_idx),
                                 pts: Some(pts),
@@ -1019,6 +1175,7 @@ pub fn verify_review_overlays(
                             finding_cap,
                             OverlayFinding {
                                 element: Some(schedule.element),
+                                through: schedule.through.clone(),
                                 overlay_kind: Some(schedule.kind),
                                 frame_index: Some(frame_idx),
                                 pts: Some(pts),
@@ -1032,13 +1189,22 @@ pub fn verify_review_overlays(
                         continue;
                     }
                 };
-                let with_injected = match renderer.render_staged_delivery_with_injected(
-                    frozen_document,
-                    project_at,
-                    expectations.raster,
-                    &staged,
-                    &injected,
-                ) {
+                let probe_render = if schedule.through.is_empty() {
+                    renderer.render_staged_delivery_with_injected(
+                        frozen_document,
+                        project_at,
+                        expectations.raster,
+                        &staged,
+                        &injected,
+                    )
+                } else {
+                    renderer.render_with_shot_layer_injected(
+                        (frozen_document, project_at, expectations.raster),
+                        &staged,
+                        &injected,
+                    )
+                };
+                let with_injected = match probe_render {
                     Ok(frame) => frame,
                     Err(MediaError::Cancelled) => return Err(MediaError::Cancelled),
                     Err(error) => {
@@ -1052,6 +1218,7 @@ pub fn verify_review_overlays(
                             finding_cap,
                             OverlayFinding {
                                 element: Some(schedule.element),
+                                through: schedule.through.clone(),
                                 overlay_kind: Some(schedule.kind),
                                 frame_index: Some(frame_idx),
                                 pts: Some(pts),
@@ -1087,6 +1254,7 @@ pub fn verify_review_overlays(
                             finding_cap,
                             OverlayFinding {
                                 element: Some(schedule.element),
+                                through: schedule.through.clone(),
                                 overlay_kind: Some(schedule.kind),
                                 frame_index: Some(frame_idx),
                                 pts: Some(pts),
@@ -1109,7 +1277,7 @@ pub fn verify_review_overlays(
                     } => {
                         state.boundary_checked_frames =
                             state.boundary_checked_frames.saturating_add(1);
-                        state.failed_frames = state.failed_frames.saturating_add(1);
+                        state.record_failure(frame_idx);
                         state.worst_boundary_without_rms =
                             state.worst_boundary_without_rms.max(without_rms);
                         report.boundary_checked_frames =
@@ -1119,6 +1287,7 @@ pub fn verify_review_overlays(
                             finding_cap,
                             OverlayFinding {
                                 element: Some(schedule.element),
+                                through: schedule.through.clone(),
                                 overlay_kind: Some(schedule.kind),
                                 frame_index: Some(frame_idx),
                                 pts: Some(pts),
@@ -1137,7 +1306,7 @@ pub fn verify_review_overlays(
                     } => {
                         state.boundary_checked_frames =
                             state.boundary_checked_frames.saturating_add(1);
-                        state.failed_frames = state.failed_frames.saturating_add(1);
+                        state.record_failure(frame_idx);
                         state.worst_boundary_without_rms =
                             state.worst_boundary_without_rms.max(without_rms);
                         report.boundary_checked_frames =
@@ -1147,6 +1316,7 @@ pub fn verify_review_overlays(
                             finding_cap,
                             OverlayFinding {
                                 element: Some(schedule.element),
+                                through: schedule.through.clone(),
                                 overlay_kind: Some(schedule.kind),
                                 frame_index: Some(frame_idx),
                                 pts: Some(pts),
@@ -1169,6 +1339,7 @@ pub fn verify_review_overlays(
             finding_cap,
             OverlayFinding {
                 element: None,
+                through: Vec::new(),
                 overlay_kind: None,
                 frame_index: Some(observed_frames),
                 pts: None,
@@ -1180,7 +1351,6 @@ pub fn verify_review_overlays(
         );
     }
 
-    let mut any_unknown_element = false;
     for (schedule, state) in schedules.iter().zip(states.iter()) {
         let expected_extremes = schedule.extreme_buckets.len() as u64;
         let measured_extremes = state.measured_extreme_buckets.len() as u64;
@@ -1200,16 +1370,38 @@ pub fn verify_review_overlays(
         let element_status = if state.failed_frames > 0 {
             OverlayElementStatus::Failed
         } else if stream_unknown
+            || state.render_unknown
             || state.measurable_frames + state.unmeasurable_frames < schedule.expected_frames
         {
             any_unknown_element = true;
             OverlayElementStatus::Unknown
+        } else if !sufficient_measurability
+            && let Some(by) = state.cover.explains(state.unmeasurable_frames)
+        {
+            hard_failed = true;
+            report.push_finding(
+                finding_cap,
+                OverlayFinding {
+                    element: Some(schedule.element),
+                    through: schedule.through.clone(),
+                    overlay_kind: Some(schedule.kind),
+                    frame_index: Some(schedule.frames().start),
+                    pts: None,
+                    detail: OverlayFindingKind::HiddenUnderLayer {
+                        by,
+                        hidden_frames: state.cover.frames(),
+                        expected_frames: schedule.expected_frames,
+                    },
+                },
+            );
+            OverlayElementStatus::Failed
         } else if !sufficient_measurability {
             any_unknown_element = true;
             report.push_finding(
                 finding_cap,
                 OverlayFinding {
                     element: Some(schedule.element),
+                    through: schedule.through.clone(),
                     overlay_kind: Some(schedule.kind),
                     frame_index: None,
                     pts: None,
@@ -1229,6 +1421,7 @@ pub fn verify_review_overlays(
                     finding_cap,
                     OverlayFinding {
                         element: Some(schedule.element),
+                        through: schedule.through.clone(),
                         overlay_kind: Some(schedule.kind),
                         frame_index: None,
                         pts: None,
@@ -1251,6 +1444,9 @@ pub fn verify_review_overlays(
             .saturating_add(measured_extremes);
         report.overlays.push(OverlayElementSummary {
             element: schedule.element,
+            through: schedule.through.clone(),
+            frames: schedule.frames(),
+            problem_frames: state.problem_frames.clone(),
             kind: schedule.kind,
             status: element_status,
             expected_frames: schedule.expected_frames,
@@ -1357,6 +1553,8 @@ struct BoundaryProbe {
 
 struct OverlaySchedule {
     element: ClipId,
+    /// The clips that show it, when it is inside a composite shot.
+    through: Vec<ClipId>,
     kind: OverlayKind,
     runs: Vec<FrameBoundsRun>,
     expected_frames: u64,
@@ -1366,7 +1564,26 @@ struct OverlaySchedule {
     boundary_probes: Vec<BoundaryProbe>,
 }
 
+impl OverlaySchedule {
+    fn path(&self) -> Vec<ClipId> {
+        self.through.iter().copied().chain([self.element]).collect()
+    }
+
+    /// From the first frame it is expected on to past the last.
+    fn frames(&self) -> Range<u64> {
+        let start = self.runs.iter().map(|run| run.frames.start).min();
+        let end = self.runs.iter().map(|run| run.frames.end).max();
+        start.unwrap_or(0)..end.unwrap_or(0)
+    }
+}
+
 struct OverlayRunState {
+    /// The output frames from the first failure to past the last.
+    problem_frames: Range<u64>,
+    /// What hides a graphic inside a composite shot.
+    cover: shots::Cover,
+    /// A frame that would show what hides this graphic could not be drawn.
+    render_unknown: bool,
     measurable_frames: u64,
     unmeasurable_frames: u64,
     boundary_checked_frames: u64,
@@ -1383,6 +1600,9 @@ struct OverlayRunState {
 impl OverlayRunState {
     fn new(_schedule: &OverlaySchedule) -> Self {
         Self {
+            problem_frames: 0..0,
+            cover: shots::Cover::default(),
+            render_unknown: false,
             measurable_frames: 0,
             unmeasurable_frames: 0,
             boundary_checked_frames: 0,
@@ -1394,6 +1614,16 @@ impl OverlayRunState {
             worst_tile_rms: 0.0,
             worst_boundary_without_rms: 0.0,
             measured_extreme_buckets: BTreeSet::new(),
+        }
+    }
+
+    fn record_failure(&mut self, frame: u64) {
+        self.failed_frames = self.failed_frames.saturating_add(1);
+        if self.problem_frames.is_empty() {
+            self.problem_frames = frame..frame + 1;
+        } else {
+            self.problem_frames.start = self.problem_frames.start.min(frame);
+            self.problem_frames.end = self.problem_frames.end.max(frame + 1);
         }
     }
 
@@ -1430,13 +1660,33 @@ fn find_clip(document: &Document, id: ClipId) -> Option<&Clip> {
         .find(|clip| clip.id == id)
 }
 
+/// Why an overlay has no schedule.
+#[derive(Debug, PartialEq, Eq)]
+enum Unscheduled {
+    Cancelled,
+    Because(String),
+}
+
+impl From<String> for Unscheduled {
+    fn from(reason: String) -> Self {
+        Self::Because(reason)
+    }
+}
+
+impl From<&str> for Unscheduled {
+    fn from(reason: &str) -> Self {
+        Self::Because(reason.into())
+    }
+}
+
 fn build_overlay_schedule(
     overlay: &ReviewOverlay,
     expectations: &ReviewExpectations,
     frozen_document: &Document,
     total_output_frames: u64,
     min_support_pixels: usize,
-) -> Result<OverlaySchedule, String> {
+    cancellation: &ExportCancellation,
+) -> Result<OverlaySchedule, Unscheduled> {
     if overlay.visible.is_empty() {
         return Err("overlay has no visible runs".into());
     }
@@ -1444,11 +1694,17 @@ fn build_overlay_schedule(
         return Err(INSIDE_SHOT.into());
     }
 
-    let Some(clip) = find_clip(frozen_document, overlay.element) else {
+    let found = if overlay.through.is_empty() {
+        find_clip(frozen_document, overlay.element)
+    } else {
+        shots::clip_on_path(frozen_document, &overlay.clip_path())
+    };
+    let Some(clip) = found else {
         return Err(format!(
             "overlay clip {} is missing from frozen document",
             overlay.element
-        ));
+        )
+        .into());
     };
 
     match &overlay.pixels {
@@ -1466,7 +1722,8 @@ fn build_overlay_schedule(
                 return Err(format!(
                     "frozen document title text disagrees with expectation record on clip {}",
                     overlay.element
-                ));
+                )
+                .into());
             }
         }
         OverlayPixels::PinnedImage { .. } => {
@@ -1478,7 +1735,7 @@ fn build_overlay_schedule(
             }
         }
         OverlayPixels::Unknown(reason) => {
-            return Err(format!("overlay pixels unresolved: {reason:?}"));
+            return Err(format!("overlay pixels unresolved: {reason:?}").into());
         }
     }
 
@@ -1487,7 +1744,8 @@ fn build_overlay_schedule(
     for run in &overlay.visible {
         let bounds = match run.bounds {
             Ok(bounds) => bounds,
-            Err(reason) => return Err(format!("overlay bounds unresolved: {reason:?}")),
+            Err(reason) if !overlay.through.is_empty() => return Err(reason.words().into()),
+            Err(reason) => return Err(format!("overlay bounds unresolved: {reason:?}").into()),
         };
         let frames =
             output_span_to_frames(&run.output, expectations.output_fps, total_output_frames)
@@ -1505,9 +1763,7 @@ fn build_overlay_schedule(
         {
             return Err("overlay bounds extend outside output raster".into());
         }
-        for frame in frames.clone() {
-            visible_frame_set.insert(frame);
-        }
+        visible_frame_set.extend(frames.clone());
         runs.push(FrameBoundsRun { frames, bounds });
     }
     if runs.is_empty() {
@@ -1517,17 +1773,18 @@ fn build_overlay_schedule(
     let expected_frames = visible_frame_set.len() as u64;
     let extreme_buckets = compute_extreme_buckets(&runs);
     let boundary_probes = compute_boundary_probes(
-        clip,
+        (clip, &overlay.through),
         expectations,
         frozen_document,
-        &runs,
-        &visible_frame_set,
+        (&runs, &visible_frame_set),
         total_output_frames,
         min_support_pixels,
+        cancellation,
     )?;
 
     Ok(OverlaySchedule {
         element: overlay.element,
+        through: overlay.through.clone(),
         kind: overlay.kind,
         runs,
         expected_frames,
@@ -1547,7 +1804,14 @@ fn overlay_visibility_score(
             .map_err(|error| format!("overlay title alpha evaluation failed: {error}"))?;
     }
     let local = TimeCode(project_at.0.saturating_sub(clip.timeline_start.0));
-    let params = params_for_at(&clip.effects, transition, Some(local));
+    Ok(params_visibility(&params_for_at(
+        &clip.effects,
+        transition,
+        Some(local),
+    )))
+}
+
+fn params_visibility(params: &LayerParams) -> f32 {
     let coverage = if params.coverage_on > 0.5 {
         if params.coverage_on < 1.5 {
             params.coverage_edge.clamp(0.0, 1.0)
@@ -1557,7 +1821,7 @@ fn overlay_visibility_score(
     } else {
         1.0
     };
-    Ok(params.opacity.clamp(0.0, 1.0) * coverage)
+    params.opacity.clamp(0.0, 1.0) * coverage
 }
 
 fn bounds_area(bounds: TitlePixelBounds) -> usize {
@@ -1651,14 +1915,14 @@ fn push_boundary_edge_probes(
 }
 
 fn compute_boundary_probes(
-    clip: &Clip,
+    (clip, through): (&Clip, &[ClipId]),
     expectations: &ReviewExpectations,
     frozen_document: &Document,
-    runs: &[FrameBoundsRun],
-    visible_frames: &BTreeSet<u64>,
+    (runs, visible_frames): (&[FrameBoundsRun], &BTreeSet<u64>),
     total_output_frames: u64,
     min_support_pixels: usize,
-) -> Result<Vec<BoundaryProbe>, String> {
+    cancellation: &ExportCancellation,
+) -> Result<Vec<BoundaryProbe>, Unscheduled> {
     // Merge contiguous visible runs into cue spans so we probe just before each cue's start
     // and just after each cue's end.
     let mut sorted_indices: Vec<usize> = (0..runs.len()).collect();
@@ -1689,22 +1953,18 @@ fn compute_boundary_probes(
     for (start, end, start_bounds, end_bounds) in spans {
         // Select the overlay's maximum-opacity (most visible) in-cue frame so fading or sliding
         // cues are still fully measurable at their boundaries.
-        let mut best_start_vis = start;
-        let mut best_start_score = -1.0_f32;
-        let mut best_end_vis = end.saturating_sub(1);
-        let mut best_end_score = -1.0_f32;
-        for frame in start..end {
+        let (best_start_vis, best_end_vis) = most_visible(start..end, |frame| {
+            // A graphic in a shot takes the whole document to look at.
+            if cancellation.is_cancelled() {
+                return Err(Unscheduled::Cancelled);
+            }
             let project_at = output_frame_to_project_at(frame, expectations, frozen_document)?;
-            let score = overlay_visibility_score(frozen_document, clip, project_at)?;
-            if score > best_start_score + 1e-4 {
-                best_start_score = score;
-                best_start_vis = frame;
-            }
-            if score >= best_end_score - 1e-4 {
-                best_end_score = score;
-                best_end_vis = frame;
-            }
-        }
+            Ok(if through.is_empty() {
+                overlay_visibility_score(frozen_document, clip, project_at)?
+            } else {
+                shots::visibility_score(frozen_document, through, clip.id, project_at)?
+            })
+        })?;
         let best_start_bounds = bounds_at(best_start_vis).unwrap_or(start_bounds);
         let best_end_bounds = bounds_at(best_end_vis).unwrap_or(end_bounds);
 

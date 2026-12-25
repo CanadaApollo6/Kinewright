@@ -164,9 +164,9 @@ fn annotated(
 }
 
 /// The captions, titles and cards drawn inside composite shots, once for each
-/// place one is drawn. Their text counts towards delivery like any other, but
-/// where they land on the output is not followed, so their pixels stay
-/// unchecked and the overlay row cannot pass.
+/// place one is drawn. Each has the time and the output pixels of that place,
+/// or the reason they cannot be known, which keeps the overlay row from
+/// passing.
 fn shot_overlays(
     input: &ReviewExpectationInput<'_>,
     shots: &[ShotPictureRun],
@@ -201,27 +201,25 @@ fn shot_overlays(
         let Some((clip, kind, annotation)) = path.last().and_then(|id| elements.get(id)) else {
             continue;
         };
-        let mut visible = Vec::new();
-        for run in &runs {
-            let output = output_frames(run.project.clone(), document.fps, input.settings.fps)?;
-            if !output.is_empty() {
-                visible.push(OverlayBoundsRun {
-                    output: times(output, input.settings.fps)?,
-                    bounds: Err(OverlayUnknown::InsideShot),
-                });
-            }
-        }
-        let (Some(first), Some(last), false) = (runs.first(), runs.last(), visible.is_empty())
-        else {
+        let Some(first) = runs.first() else { continue };
+        let shown = first.project.start..runs.last().map_or(first.project.end, |it| it.project.end);
+        let (text, pixels, _) = base(input, clip, first.raster);
+        let visible = shot_bounds(input, &runs)?;
+        if visible.is_empty() {
             continue;
-        };
+        }
         bound("elements", overlays.len() + 1, MAX_REVIEW_ELEMENTS)?;
-        on_output.insert(clip.id);
-        let (text, pixels, _) = base(input, clip);
+        if visible
+            .iter()
+            .any(|run| run.bounds != Err(OverlayUnknown::NotVisible))
+        {
+            on_output.insert(clip.id);
+        }
         overlays.push(ReviewOverlay {
             element: clip.id,
+            through: path[..path.len() - 1].to_vec(),
             kind: *kind,
-            cue: times(first.project.start..last.project.end, document.fps)?,
+            cue: times(shown, document.fps)?,
             visible,
             text,
             pixels,
@@ -234,6 +232,47 @@ fn shot_overlays(
         }
     }
     Ok(overlays)
+}
+
+/// Where one graphic is seen on the output, on the output's clock. A graphic
+/// that is drawn but never seen keeps its time, as one on the main timeline
+/// does.
+fn shot_bounds(
+    input: &ReviewExpectationInput<'_>,
+    runs: &[&ShotPictureRun],
+) -> Result<Vec<OverlayBoundsRun>, ReviewExpectationError> {
+    let rate = input.settings.fps;
+    let on_output = |project: &Range<TimeCode>| {
+        output_frames(project.clone(), input.document.fps, rate)
+            .map(|it| (!it.is_empty()).then_some(it))
+    };
+    let mut visible: Vec<OverlayBoundsRun> = Vec::new();
+    for placed in runs.iter().flat_map(|run| &run.placed) {
+        if let Some(output) = on_output(&placed.project)? {
+            let output = times(output, rate)?;
+            // A graphic whose track matte is empty for a while has several runs.
+            match visible.last_mut() {
+                Some(last) if last.bounds == placed.bounds && last.output.end == output.start => {
+                    last.output.end = output.end;
+                }
+                _ => visible.push(OverlayBoundsRun {
+                    output,
+                    bounds: placed.bounds,
+                }),
+            }
+        }
+    }
+    if visible.is_empty() {
+        for run in runs {
+            if let Some(output) = on_output(&run.project)? {
+                visible.push(OverlayBoundsRun {
+                    output: times(output, rate)?,
+                    bounds: Err(OverlayUnknown::NotVisible),
+                });
+            }
+        }
+    }
+    Ok(visible)
 }
 
 fn retain_off_output(annotation: OffOutputAnnotation, output: &mut Vec<OffOutputAnnotation>) {
@@ -290,15 +329,17 @@ fn dynamic_overlay(clip: &Clip) -> bool {
             || title.words_revealed_curve.is_some())
 }
 
+/// The text, pixels and rectangle of an overlay on the raster it is drawn at,
+/// which inside a shot is not that of the export.
 fn base(
     input: &ReviewExpectationInput<'_>,
     clip: &Clip,
+    raster: (u32, u32),
 ) -> (
     OverlayText,
     OverlayPixels,
     Result<TitlePixelBounds, OverlayUnknown>,
 ) {
-    let raster = input.settings.resolution;
     if let ClipContent::Title(title) = &clip.content {
         return match title_layout(title, raster) {
             Some(layout) => (
@@ -346,7 +387,7 @@ fn overlay(
 ) -> Result<Option<ReviewOverlay>, ReviewExpectationError> {
     let clip = plan.clip;
     let frames = &plan.frames;
-    let (text, pixels, base) = base(input, clip);
+    let (text, pixels, base) = base(input, clip, input.settings.resolution);
     let document = input.document;
     let rate = input.settings.fps;
     let cue = times(clip.timeline_start..clip_end(document, clip)?, document.fps)?;
@@ -418,6 +459,7 @@ fn overlay(
     }
     Ok(Some(ReviewOverlay {
         element: clip.id,
+        through: Vec::new(),
         kind: plan.kind,
         cue,
         visible,

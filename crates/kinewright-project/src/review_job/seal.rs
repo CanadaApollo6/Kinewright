@@ -8,10 +8,11 @@
 use std::collections::BTreeMap;
 
 use kinewright_core::{
-    ExportSettings,
+    COMPOSITE_DEPTH_MAX, ClipId, ExportSettings,
     output_review::{
-        CoverageProfileId, DeliveryException, RequiredReviewRow, ReviewCutIdentity,
-        ReviewRowResult, SealedReviewOutcome, delivery_eligibility,
+        CoverageProfileId, DeliveryException, MAX_REVIEWED_RANGES, RequiredReviewRow,
+        ReviewCutIdentity, ReviewRowResult, ReviewedRange, SealedReviewOutcome,
+        delivery_eligibility, reviewed_range_text,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -85,6 +86,9 @@ pub struct ReviewReceipt {
     pub key_sha256: String,
     pub rows: BTreeMap<RequiredReviewRow, ReviewRowResult>,
     pub outcome: ReviewOutcome,
+    /// What each check looked at and what it left, as the rows recorded it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ranges: BTreeMap<RequiredReviewRow, Vec<ReviewedRange>>,
 }
 
 /// A finding that stopped a seal, linked to the version and, where it has one,
@@ -96,6 +100,19 @@ pub struct ReviewFinding {
     pub row: Option<RequiredReviewRow>,
     pub output: Option<AudioRange>,
     pub note: String,
+    /// The clip on the main timeline, each shot's clip inside it and the layer
+    /// the finding is about, in that order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clips: Vec<ClipId>,
+}
+
+/// Whether ranges may stand beside a row with this result: none of them may
+/// tell of a problem the row does not have.
+pub(super) fn valid_ranges(ranges: &[ReviewedRange], row: ReviewRowResult) -> bool {
+    ranges.len() <= MAX_REVIEWED_RANGES
+        && ranges
+            .iter()
+            .all(|range| range.is_valid() && !(row == ReviewRowResult::Pass && range.blocks()))
 }
 
 impl ReviewFinding {
@@ -104,6 +121,7 @@ impl ReviewFinding {
             && findings.iter().all(|finding| {
                 !finding.note.is_empty()
                     && finding.note.len() <= MAX_REVIEW_FINDING_NOTE
+                    && finding.clips.len() <= COMPOSITE_DEPTH_MAX + 2
                     && finding
                         .output
                         .as_ref()
@@ -150,6 +168,11 @@ record!(
                 .any(|row| v.rows.get(row) != Some(&ReviewRowResult::Pass))
         {
             return Err(BundleError::Corrupt("review receipt binding".into()));
+        }
+        if v.ranges.iter().any(|(row, ranges)| {
+            !required.contains(row) || !valid_ranges(ranges, ReviewRowResult::Pass)
+        }) {
+            return Err(BundleError::Corrupt("review receipt ranges".into()));
         }
         if let SealedReviewOutcome::ReviewedFactsNotChecked { exceptions } = &v.outcome
             && (exceptions.is_empty() || exceptions.len() > MAX_RECEIPT_EXCEPTIONS)
@@ -202,6 +225,7 @@ fn finding(version: &VersionId, row: Option<RequiredReviewRow>, note: &str) -> R
         row,
         output: None,
         note: note.chars().take(MAX_REVIEW_FINDING_NOTE / 4).collect(),
+        clips: Vec::new(),
     }
 }
 
@@ -242,8 +266,39 @@ fn row_findings(
                 (ReviewRowResult::Unrun, None) => "This check did not run.",
             },
         };
-        findings.push(finding(version, Some(row), note));
+        let located = findings.len();
+        if let Some(report) = checks.rows.get(&row)
+            && checks.reviewer_attempt.as_ref() == Some(&report.attempt)
+        {
+            findings.extend(range_findings(version, row, &report.ranges));
+        }
+        if findings.len() == located {
+            findings.push(finding(version, Some(row), note));
+        }
     }
+}
+
+/// One finding for each stretch of the export that keeps a row from passing.
+/// The first ones are enough to start from and leave room for other rows.
+fn range_findings(
+    version: &VersionId,
+    row: RequiredReviewRow,
+    ranges: &[ReviewedRange],
+) -> impl Iterator<Item = ReviewFinding> {
+    let blocking = ranges.iter().filter(|range| range.blocks());
+    blocking.take(MAX_REVIEW_FINDINGS / 2).map(move |range| {
+        let joined = format!("{}: {}.", range.what, range.reason);
+        ReviewFinding {
+            version: version.clone(),
+            row: Some(row),
+            output: Some(AudioRange {
+                start_micros: range.start_micros,
+                end_micros: range.end_micros,
+            }),
+            note: reviewed_range_text(&joined, MAX_REVIEW_FINDING_NOTE),
+            clips: range.clips.clone(),
+        }
+    })
 }
 
 impl ProjectBundle {
@@ -561,6 +616,7 @@ impl ProjectBundle {
                                 .chars()
                                 .take(MAX_REVIEW_FINDING_NOTE / 4)
                                 .collect(),
+                            clips: Vec::new(),
                         });
                     }
                 }
@@ -745,6 +801,10 @@ impl ProjectBundle {
         let receipt = ReviewReceipt {
             token: token.clone(),
             command: command.clone(),
+            ranges: (checks.rows.iter())
+                .filter(|(_, report)| !report.ranges.is_empty())
+                .map(|(&row, report)| (row, report.ranges.clone()))
+                .collect(),
             key_sha256: key.sha256()?,
             rows: request
                 .profile

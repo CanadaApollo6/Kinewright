@@ -85,7 +85,7 @@ pub fn project_text_box(
 }
 
 #[derive(Clone, Copy)]
-enum Extent {
+pub(crate) enum Extent {
     Review,
     Layout,
 }
@@ -155,7 +155,7 @@ fn reshaping_transition_frames(clip: &Clip) -> Option<i64> {
     reshapes.then_some(transition.duration.0 - 1)
 }
 
-fn effect_parameters_reshape(
+pub(crate) fn effect_parameters_reshape(
     effect: &Effect,
     local: Option<TimeCode>,
     include_transforms: bool,
@@ -218,7 +218,7 @@ fn effect_parameters_reshape(
     })
 }
 
-fn project(
+pub(crate) fn project(
     bounds: TitlePixelBounds,
     raster: (u32, u32),
     mut params: LayerParams,
@@ -436,6 +436,7 @@ mod tests {
             enabled: true,
             enabled_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         };
         assert!(review_layer_can_reshape_below(&clip));
         assert!(review_layer_reshapes_below_at(&clip, TimeCode(10)));

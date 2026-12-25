@@ -28,6 +28,8 @@ use crate::{
     test_support::{TempDirectory, run_ffmpeg},
 };
 
+mod shot_tests;
+
 const RESOLUTION: (u32, u32) = (480, 270);
 const STAGING_BYTES: u64 = 16 << 20;
 
@@ -121,6 +123,7 @@ fn solid_clip(id: u64, duration: i64, color: SolidColor) -> Clip {
         enabled: true,
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
+        track_matte: None,
     }
 }
 
@@ -143,6 +146,7 @@ fn title_clip(id: u64, start: i64, duration: i64, title: Title) -> Clip {
         enabled: true,
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
+        track_matte: None,
     }
 }
 
@@ -261,6 +265,7 @@ fn derive_overlay_expectations_at_raster(
                 ..ExactMicros::frames(end, fps).unwrap();
             let entry = ReviewOverlay {
                 element: clip.id,
+                through: Vec::new(),
                 kind,
                 cue,
                 visible,
@@ -808,6 +813,7 @@ fn s5_c6_unresolved_expectations_block_and_pinned_card_verifies_pixels() {
         enabled: true,
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
+        track_matte: None,
     };
 
     let doc_a = document_with(
@@ -963,6 +969,7 @@ fn s5_c6_fix1_bright_busy_backgrounds_grade_ten_bit_and_scaled_raster() {
         enabled: true,
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
+        track_matte: None,
     };
     let social = title_clip(2, 1, 5, CaptionPreset::Social.title("Bright white scene"));
     let minimal = title_clip(3, 6, 5, CaptionPreset::Minimal.title("Busy striped shirt"));
@@ -997,6 +1004,7 @@ fn s5_c6_fix1_bright_busy_backgrounds_grade_ten_bit_and_scaled_raster() {
         enabled: true,
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
+        track_matte: None,
     };
     // Keep grade on upper track covering frames 0..12.
     grade_clip.enabled = true;
@@ -1277,6 +1285,7 @@ fn s5_c6_fix1_translucent_partial_opacity_and_tiny_unmeasurable_overlays() {
         enabled: true,
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
+        track_matte: None,
     };
     let doc_wm = document_with(
         vec![
@@ -1601,6 +1610,87 @@ fn s5_c6_fix1_translucent_partial_opacity_and_tiny_unmeasurable_overlays() {
             .findings
             .iter()
             .any(|f| matches!(f.detail, OverlayFindingKind::UnmeasurableOverlay { .. }))
+    );
+}
+
+/// MO5: a title that only gives another clip its shape is not on the output as
+/// itself. It is left unchecked for that reason, and a plain title beside it is
+/// still checked. The same goes for one that starts and ends inside the
+/// timeline, and for one that is itself on screen part of the time.
+#[test]
+fn mo5_a_title_used_as_a_matte_is_left_unchecked_and_says_why() {
+    // How long the shaped clip is, then the first frame and length of its matte.
+    for (index, spans) in [(5, 0, 5), (5, 1, 3), (1, 0, 5)].into_iter().enumerate() {
+        check_title_used_as_a_matte(&format!("mo5-title-matte-{index}"), spans);
+    }
+}
+
+fn check_title_used_as_a_matte(name: &str, (shaped, start, length): (i64, i64, i64)) {
+    let dir = TempDirectory::new(name);
+    let track = |id: u64, clip: Clip| Track {
+        id: TrackId(id),
+        kind: TrackKind::Video,
+        name: None,
+        sync_lock: false,
+        clips: vec![clip],
+    };
+    let color = |r, g, b| SolidColor { r, g, b };
+    let mut shaped = solid_clip(2, shaped, color(230, 170, 40));
+    shaped.track_matte = Some(kinewright_core::TrackMatte {
+        track: TrackId(3),
+        channel: kinewright_core::MatteChannel::Alpha,
+        invert: false,
+    });
+    let mut plain = CaptionPreset::Clean.title("On screen");
+    plain.position = TitlePosition::LowerThird;
+    let mut letters = CaptionPreset::Clean.title("LETTERS");
+    letters.position = TitlePosition::Center;
+    let document = document_with(
+        vec![
+            track(1, solid_clip(1, 5, color(24, 40, 64))),
+            track(2, shaped),
+            track(3, title_clip(3, start, length, letters)),
+            track(4, title_clip(4, 0, 5, plain)),
+        ],
+        Vec::new(),
+        5,
+    );
+    document.validate().unwrap();
+    let expectations = derive_overlay_expectations_for_test(&document, &BTreeMap::new());
+    let (file, timing) = encode_doc(&document, BTreeMap::new(), &dir.path("matte.mp4"));
+    let report = verify_review_overlays(
+        file,
+        &timing,
+        &expectations,
+        &admit_inputs(&document, BTreeMap::new()),
+        fallback_gpu().context(),
+        &OverlayVerificationConfig::default(),
+        &ExportCancellation::default(),
+    )
+    .unwrap();
+    assert_eq!(report.row_result, ReviewRowResult::Unknown, "{report:?}");
+    let status = |id| {
+        let of = report.overlays.iter().find(|one| one.element == ClipId(id));
+        of.map(|one| one.status)
+    };
+    assert_eq!(status(3), Some(OverlayElementStatus::Unknown), "{report:?}");
+    assert_eq!(status(4), Some(OverlayElementStatus::Passed), "{report:?}");
+    let [finding] = &report.findings[..] else {
+        panic!("one finding: {report:?}");
+    };
+    assert_eq!(finding.element, Some(ClipId(3)));
+    let range = (report.ranges.iter()).find(|range| range.clips == [ClipId(3)]);
+    assert_eq!(
+        range.map(|range| (range.result, range.reason.as_str())),
+        Some((
+            ReviewRowResult::Unknown,
+            "a track matte changes how it looks"
+        ))
+    );
+    assert!(
+        matches!(&finding.detail, OverlayFindingKind::UnresolvedExpectation { reason }
+            if reason.contains("track matte")),
+        "{finding:?}"
     );
 }
 
@@ -2541,6 +2631,7 @@ fn s5_c6_fix2_delivery_bitrate_moving_grain_calibration() {
         enabled: true,
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
+        track_matte: None,
     };
 
     let make_lower_third = |start: i64, dur: i64| {
@@ -2618,6 +2709,7 @@ fn s5_c6_fix2_delivery_bitrate_moving_grain_calibration() {
         enabled: true,
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
+        track_matte: None,
     };
     let yt_doc = document_with_raster(
         (1920, 1080),
@@ -2956,6 +3048,7 @@ fn s5_c6_fix2_delivery_bitrate_moving_grain_calibration() {
         enabled: true,
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
+        track_matte: None,
     };
     let vs_doc = document_with_raster(
         (1080, 1920),

@@ -224,6 +224,7 @@ mod tests {
                 speed_percent: 100,
                 audio_gain_curve: None,
                 blend_mode: crate::BlendMode::Normal,
+                track_matte: None,
             });
             timeline_start += source.end - source.start;
             assets.push(asset);

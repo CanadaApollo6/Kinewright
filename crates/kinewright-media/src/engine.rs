@@ -1192,6 +1192,7 @@ impl FfmpegMediaEngine {
             }
         };
 
+        crate::audio::packet_index::keep_in(&data_dir);
         let visual_assets = VisualAssetService::new(&data_dir)?;
         let derived_analysis = DerivedAnalysisService::new(&data_dir, analysis_config)?;
         Ok(Self {
@@ -2157,6 +2158,16 @@ impl Analysis for SessionMedia {
             &ExportCancellation::default(),
         )?;
         LoudnessMeter::measure(&samples, 48_000, 2)
+    }
+
+    fn match_sound(
+        &self,
+        reference: &MediaAsset,
+        others: &[MediaAsset],
+        cancellation: &ExportCancellation,
+    ) -> Result<Vec<kinewright_core::SoundMatch>, MediaError> {
+        let _access = self.locator_access()?;
+        crate::sound_match::match_recordings(reference, others, cancellation)
     }
 
     fn timeline_loudness(&self, document: &Document) -> Result<AudioLoudness, MediaError> {
@@ -4428,6 +4439,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 }],
             }],
             lut_assets: vec![asset],

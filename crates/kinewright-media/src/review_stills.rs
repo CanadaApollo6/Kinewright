@@ -26,6 +26,11 @@ use crate::{
     title::TitleRasterizer,
 };
 
+mod shots;
+
+type PinnedImageLoader<'a> =
+    &'a mut dyn FnMut([u8; 32], u64) -> Result<Box<dyn ReviewReadSeek>, MediaError>;
+
 /// Maximum number of planned sample points for one review artifact.
 pub const MAX_REVIEW_STILLS: usize = 32;
 /// Maximum number of planned sample points served per `read_review_stills` page.
@@ -189,12 +194,16 @@ pub struct PlannedReviewStill {
     pub reasons: Vec<ReviewStillReason>,
     /// Overlay elements expected visible on this frame (carries a reference still alongside decoded output).
     pub overlays: Vec<ClipId>,
+    /// The same for elements inside composite shots, each by the clips from
+    /// the main timeline to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_shots: Vec<Vec<ClipId>>,
 }
 
 impl PlannedReviewStill {
     #[must_use]
     pub fn expects_reference(&self) -> bool {
-        !self.overlays.is_empty()
+        !self.overlays.is_empty() || !self.in_shots.is_empty()
     }
 }
 
@@ -385,13 +394,14 @@ pub fn plan_review_stills(
             expectations.output_fps,
         )
         .map_or(0, ExactMicros::floor);
-        let mut overlays: Vec<ClipId> = overlay_runs
+        let shown: BTreeSet<&[ClipId]> = overlay_runs
             .iter()
             .filter(|(_, range)| range.contains(&frame_index))
-            .map(|(clip, _)| *clip)
+            .map(|(path, _)| path.as_slice())
             .collect();
-        overlays.sort_unstable();
-        overlays.dedup();
+        let (main, inside): (Vec<_>, Vec<_>) = shown.into_iter().partition(|path| path.len() == 1);
+        let overlays = main.concat();
+        let in_shots = inside.into_iter().map(<[ClipId]>::to_vec).collect();
         samples.push(PlannedReviewStill {
             sample_index: u32::try_from(idx).unwrap_or(u32::MAX),
             frame_index,
@@ -399,6 +409,7 @@ pub fn plan_review_stills(
             output_micros,
             reasons,
             overlays,
+            in_shots,
         });
     }
 
@@ -421,8 +432,8 @@ fn collect_overlay_transitions(
     expectations: &ReviewExpectations,
     total_frames: u64,
     add: &mut dyn FnMut(u64, ReviewStillReason),
-) -> Vec<(ClipId, std::ops::Range<u64>)> {
-    let mut overlay_runs: Vec<(ClipId, std::ops::Range<u64>)> = Vec::new();
+) -> Vec<(Vec<ClipId>, std::ops::Range<u64>)> {
+    let mut overlay_runs: Vec<(Vec<ClipId>, std::ops::Range<u64>)> = Vec::new();
     for inventory in [
         &expectations.overlays.captions,
         &expectations.overlays.titles,
@@ -439,7 +450,7 @@ fn collect_overlay_transitions(
                 {
                     first_start = Some(first_start.map_or(frames.start, |v| v.min(frames.start)));
                     last_end = Some(last_end.map_or(frames.end, |v| v.max(frames.end)));
-                    overlay_runs.push((overlay.element, frames));
+                    overlay_runs.push((overlay.clip_path(), frames));
                     run_count += 1;
                 }
             }
@@ -733,6 +744,23 @@ pub fn decode_review_stills_page(
     })
 }
 
+fn reference_canvas((w, h): (u32, u32)) -> Vec<u8> {
+    let pixel_count = usize::try_from(w)
+        .unwrap_or(0)
+        .saturating_mul(usize::try_from(h).unwrap_or(0));
+    let mut canvas = vec![0_u8; pixel_count.saturating_mul(4)];
+    // Neutral dark slate checkerboard canvas so both light and dark overlays stand out clearly.
+    for y in 0..h {
+        for x in 0..w {
+            let checker = ((x / 16) + (y / 16)) % 2 == 0;
+            let shade = if checker { 24_u8 } else { 32_u8 };
+            let off = (y as usize * w as usize + x as usize) * 4;
+            canvas[off..off + 4].copy_from_slice(&[shade, shade, shade + 4, 255]);
+        }
+    }
+    canvas
+}
+
 #[allow(
     clippy::too_many_arguments,
     clippy::cast_precision_loss,
@@ -754,19 +782,7 @@ fn render_overlay_reference_still(
     cancellation: &ExportCancellation,
 ) -> Result<DecodedReviewStill, MediaError> {
     let (w, h) = expectations.raster;
-    let pixel_count = usize::try_from(w)
-        .unwrap_or(0)
-        .saturating_mul(usize::try_from(h).unwrap_or(0));
-    let mut canvas = vec![0_u8; pixel_count.saturating_mul(4)];
-    // Neutral dark slate checkerboard canvas so both light and dark overlays stand out clearly.
-    for y in 0..h {
-        for x in 0..w {
-            let checker = ((x / 16) + (y / 16)) % 2 == 0;
-            let shade = if checker { 24_u8 } else { 32_u8 };
-            let off = (y as usize * w as usize + x as usize) * 4;
-            canvas[off..off + 4].copy_from_slice(&[shade, shade, shade + 4, 255]);
-        }
-    }
+    let mut canvas = reference_canvas((w, h));
 
     let output_tc = TimeCode(i64::try_from(sample.frame_index).unwrap_or(i64::MAX));
     let project_at = map_frames_with_rounding(
@@ -801,7 +817,7 @@ fn render_overlay_reference_still(
                 .known()
                 .chain(expectations.overlays.titles.known())
                 .chain(expectations.overlays.cards.known())
-                .find(|entry| entry.element == clip.id)
+                .find(|entry| entry.element == clip.id && entry.through.is_empty())
             else {
                 omitted_overlays.push(OmittedReferenceOverlay {
                     element: clip.id,
@@ -838,6 +854,21 @@ fn render_overlay_reference_still(
         }
     }
 
+    shots::Drawing {
+        document: frozen_document,
+        at: project_at,
+        rasterizer,
+        load: pinned_image_loader,
+        cards: card_cache,
+        cancellation,
+    }
+    .draw_all(
+        &mut canvas,
+        (w, h),
+        (sample, expectations),
+        &mut omitted_overlays,
+    )?;
+
     let rgba8 = if target_size == (w, h) {
         canvas
     } else {
@@ -856,6 +887,46 @@ fn render_overlay_reference_still(
         rgba8,
         omitted_overlays,
     })
+}
+
+/// Whether a main timeline clip has a track matte, or is on a track some other
+/// clip uses as one. Either way its own picture is not what is on the output.
+pub(crate) fn is_shaped_or_shapes(document: &Document, clip: &Clip) -> bool {
+    clips_with_mattes(document).contains(&clip.id)
+}
+
+/// Every clip of the project, in shots too, that has a track matte or is on a
+/// track some other clip uses as one, whenever either of them plays. A graphic
+/// inside one of them is not on the output as itself either.
+pub(crate) fn clips_with_mattes(document: &Document) -> BTreeSet<ClipId> {
+    let mut found = BTreeSet::new();
+    for timeline in document.timelines() {
+        let clips = timeline.tracks.iter().flat_map(|track| &track.clips);
+        let used: BTreeSet<_> = clips
+            .filter_map(|clip| clip.track_matte.map(|matte| matte.track))
+            .collect();
+        for track in timeline.tracks {
+            let shapes = used.contains(&track.id);
+            let touched = (track.clips.iter()).filter(|it| shapes || it.track_matte.is_some());
+            found.extend(touched.map(|clip| clip.id));
+        }
+    }
+    found
+}
+
+/// Why the picture of such a clip is not checked on its own.
+pub(crate) const TRACK_MATTE_REASON: &str =
+    "a track matte changes what this overlay looks like on the output";
+
+/// Why the output cannot show an overlay the way its clip alone looks.
+fn not_shown_as_it_is(document: &Document, clip: &Clip) -> Option<String> {
+    if clip.blend_mode != BlendMode::Normal {
+        return Some(format!(
+            "unsupported blend mode {:?} for standalone overlay reference",
+            clip.blend_mode
+        ));
+    }
+    is_shaped_or_shapes(document, clip).then(|| TRACK_MATTE_REASON.into())
 }
 
 /// Why a planned overlay is not on the main timeline.
@@ -894,11 +965,8 @@ fn composite_expected_overlay(
     card_cache: &mut DecodedCardCache,
     cancellation: &ExportCancellation,
 ) -> Result<Option<String>, MediaError> {
-    if clip.blend_mode != BlendMode::Normal {
-        return Ok(Some(format!(
-            "unsupported blend mode {:?} for standalone overlay reference",
-            clip.blend_mode
-        )));
+    if let Some(reason) = not_shown_as_it_is(frozen_document, clip) {
+        return Ok(Some(reason));
     }
     let local = TimeCode(project_at.0.saturating_sub(clip.timeline_start.0));
     let mut transition = transition_render_params(clip, project_at);
@@ -923,19 +991,12 @@ fn composite_expected_overlay(
         OverlayPixels::PinnedImage {
             sha256,
             byte_length,
-        } => {
-            if let Some((cw, ch, cached)) = card_cache.get(&(sha256, byte_length)) {
-                (*cw, *ch, Arc::clone(cached))
-            } else {
-                let reader = pinned_image_loader(sha256, byte_length)?;
-                let decoded = decode_still_image_rgba8(reader, cancellation)?;
-                card_cache.insert(
-                    (sha256, byte_length),
-                    (decoded.0, decoded.1, Arc::clone(&decoded.2)),
-                );
-                decoded
-            }
-        }
+        } => decode_pinned_card(
+            (sha256, byte_length),
+            pinned_image_loader,
+            card_cache,
+            cancellation,
+        )?,
         OverlayPixels::Unknown(reason) => {
             return Ok(Some(format!("overlay pixels unresolved: {reason:?}")));
         }
@@ -995,6 +1056,21 @@ fn composite_expected_overlay(
         }
     }
     Ok(None)
+}
+
+/// An image card's pixels, decoded once for all the stills of a page.
+fn decode_pinned_card(
+    pin: ([u8; 32], u64),
+    load: PinnedImageLoader<'_>,
+    cache: &mut DecodedCardCache,
+    cancellation: &ExportCancellation,
+) -> Result<(u32, u32, Arc<Vec<u8>>), MediaError> {
+    if let Some((width, height, pixels)) = cache.get(&pin) {
+        return Ok((*width, *height, Arc::clone(pixels)));
+    }
+    let decoded = decode_still_image_rgba8(load(pin.0, pin.1)?, cancellation)?;
+    cache.insert(pin, (decoded.0, decoded.1, Arc::clone(&decoded.2)));
+    Ok(decoded)
 }
 
 #[allow(clippy::cast_precision_loss)]

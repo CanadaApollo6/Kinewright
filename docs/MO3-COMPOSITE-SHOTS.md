@@ -66,6 +66,8 @@ Code that asks what an operation does should look at `operation.edit()`, which u
   outside. Otherwise each track's mix moves into the shot with it.
 - It refuses, saying why, when music that ducks under a voice would be separated from
   that voice. Choose both or neither.
+- A clip and the clips that shape it as a [track matte](MO5-MATTES-AND-KEYS.md#editing-around-a-matte)
+  go in together, or it refuses.
 - A bus with a compressor that also serves tracks you left out reacts slightly
   differently once the mix has moved inside, because it no longer hears them.
 
@@ -73,7 +75,8 @@ Code that asks what an operation does should look at `operation.edit()`, which u
 
 - It refuses, saying why, when copies could not reproduce the clip: an effect, a speed
   change, a blend mode or a volume of its own, an edge that cuts through a fade inside,
-  audio buses inside, or a frame rate or size that differs from the timeline's.
+  audio buses inside, a track matte of its own, or a frame rate or size that differs from
+  the timeline's.
 - Blend modes and adjustments inside the shot reach what lies below once it is broken.
 - Level automation is cut at the clip's edge, to within 0.1 dB.
 - Where the clip ran past the shot's contents, nothing is left.
@@ -138,11 +141,44 @@ reported as a hole.
 | Sound at a fixed level | Compares it with the recording, through the levels and pans at each depth. Speech is checked word by word. |
 | Sound with a fade, volume or pan automation, an audio effect, ducking or an enable curve | Leaves it unchecked and says why. The version cannot be sealed. |
 | Picture | The report marks frames as skipped with the reason `CompositeShot` and sends them to visual review. It still checks edit timing. A one or two frame cutaway over another layer can trigger a flash finding. |
-| A caption, title or image card | Lists it and applies the usual delivery rules to its text. Its pixels are not checked, so the overlay row is unknown and the version cannot be sealed. |
+| A caption, title or image card | Compares it with the exported file at each place the shot is used, as on the main timeline, and applies the usual delivery rules to its text. |
+
+The review follows a graphic out of its shots through each clip's crop, position, scale,
+rotation, opacity, keys and transition. It then draws the frame with and without the
+graphic and compares both with the export. A graphic that is missing, wrong, moved, early,
+late or hidden fails the overlay row. If a layer in your own edit hides it, the review
+names that layer.
+
+Some graphics cannot be compared fairly. The row is then unknown, the version cannot be
+sealed, and the report gives one of these reasons:
+
+- The graphic, a shot around it, or a layer above it inside a shot uses a blend mode.
+- An adjustment layer is above it inside a shot. An adjustment layer on the main timeline
+  that only changes colour is fine.
+- The graphic or a shot around it has a mask, key or reframe.
+- The graphic or a shot around it has a [track matte](MO5-MATTES-AND-KEYS.md), or is on a track
+  that another clip uses as one. This holds for all of its time, also on frames where the matte
+  does nothing or hides it.
+- A layer above it moves with a push, or an adjustment layer above the shot moves or
+  reshapes the picture.
+- It is too faint, too small or too covered to tell from the picture behind it.
+
+A layer with a track matte above a graphic is compared like any other layer above it.
+
+In these cases, change the treatment, or break the shot apart and check the graphic on the
+main timeline. Breaking it apart does not help with a track matte, which is left unchecked
+there too.
+
+**Versions** shows the export as two coloured strips, one for the graphics and one for the
+picture, with a count of each result. Open **All checked and skipped parts** for the times,
+names and reasons. **Show** goes to that time in the editor, opens the shot and selects the
+layer. The same list stays with a sealed version. Versions sealed before this list existed
+open as before, without it. An older Kinewright refuses to open a project, with or without
+composite shots, once one of its reviews has this list.
 
 A version whose whole picture is inside shots has no frame to measure sync against, so
-its sync stays unmeasured if it also has sound. To get a sealed review in these cases,
-break the shot apart first, or keep titles on the main timeline.
+its sync stays unmeasured if it also has sound. To get a sealed review in that case, break
+the shot apart first.
 
 ## Picture
 

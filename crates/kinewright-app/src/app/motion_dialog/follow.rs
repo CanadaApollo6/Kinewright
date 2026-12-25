@@ -11,7 +11,7 @@ use std::{
 use eframe::egui::{self, emath::Numeric};
 use kinewright_agent::tracked_graphics::{
     self, Correction, GraphicPlan, Sample, SubjectPose, TrackGraphicArgs, TrackMotion,
-    TrackingProgress, shared,
+    TrackingProgress, recovered_frames, shared,
 };
 use kinewright_core::{Analysis, ClipId, Document, Operation, TimeCode, TimelineRevision};
 
@@ -660,6 +660,10 @@ impl Controls {
                 });
             }
         }
+        if let Some(tracked) = self.review_track() {
+            let found = recovered_frames(&tracked.plan.samples);
+            recovery_button(ui, &found, &mut self.frame);
+        }
         if let Some(tracked) = self.review_track()
             && let Some(pose) = tracked.plan.pose_at(self.frame)
         {
@@ -769,6 +773,7 @@ impl Controls {
         let painter = ui.painter().with_clip_rect(rect);
         if let Some(tracked) = self.review_track() {
             paint_path(&painter, rect, &tracked.plan.samples);
+            paint_recoveries(&painter, rect, &tracked.plan.samples);
         }
         paint_corrections(&painter, rect, &self.corrections);
         if let Some(pose) = self.box_at() {
@@ -894,9 +899,14 @@ impl Controls {
             .iter()
             .filter(|sample| sample.held)
             .count();
+        let found = recovered_frames(&tracked.plan.samples).len();
         ui.colored_label(
             color::ACCENT,
-            format!("{} samples · {held} held", tracked.plan.samples.len()),
+            format!(
+                "{} samples · {held} held{}",
+                tracked.plan.samples.len(),
+                found_again(found)
+            ),
         );
         if held > 0 {
             ui.colored_label(color::STATUS_WARNING, "Yellow samples hold the last trusted motion. Select one and click the subject to correct it.");
@@ -1170,6 +1180,34 @@ fn correction_chips(
     }
 }
 
+fn next_frame(frames: &[TimeCode], after: TimeCode) -> Option<TimeCode> {
+    frames
+        .iter()
+        .find(|&&frame| frame > after)
+        .or(frames.first())
+        .copied()
+}
+
+/// Jump between the frames where the tracker found the subject by itself.
+fn recovery_button(ui: &mut egui::Ui, found: &[TimeCode], frame: &mut TimeCode) {
+    let Some(next) = next_frame(found, *frame) else {
+        return;
+    };
+    let button = ui.small_button("Next recovery");
+    crate::mixer_ui::record_strip_rect("motion_track_next_recovery", button.rect);
+    if button.clicked() {
+        *frame = next;
+    }
+}
+
+fn found_again(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        1 => " · found again once".into(),
+        _ => format!(" · found again {count} times"),
+    }
+}
+
 fn sample_list(
     ui: &mut egui::Ui,
     salt: &str,
@@ -1197,6 +1235,8 @@ fn sample_list(
                         "correction".into()
                     } else if corrected {
                         format!("correction · {confidence:.0}% match")
+                    } else if sample.recovered {
+                        format!("found again · {confidence:.0}% match")
                     } else {
                         format!("confidence {confidence:.0}%")
                     };
@@ -1235,6 +1275,16 @@ fn paint_path(painter: &egui::Painter, rect: egui::Rect, samples: &[Sample]) {
     }
     for sample in samples {
         painter.circle_filled(point(rect, sample.center), 2.5, tint(sample));
+    }
+}
+
+fn paint_recoveries(painter: &egui::Painter, rect: egui::Rect, samples: &[Sample]) {
+    for sample in samples.iter().filter(|s| s.recovered) {
+        painter.circle_stroke(
+            point(rect, sample.center),
+            5.0,
+            egui::Stroke::new(2.0, color::ACCENT),
+        );
     }
 }
 
@@ -1402,6 +1452,7 @@ mod tests {
             confidence: 9000,
             held,
             pose_carried,
+            recovered: false,
         }
     }
 
@@ -1434,6 +1485,7 @@ mod tests {
                 confidence: 10_000,
                 held: false,
                 pose_carried: false,
+                recovered: false,
             }],
             operations: vec![Operation::MoveClip {
                 clip: GRAPHIC,
@@ -1453,6 +1505,7 @@ mod tests {
             confidence: 9500,
             held: false,
             pose_carried: false,
+            recovered: false,
         });
         plan
     }
@@ -1940,6 +1993,42 @@ mod tests {
         output.shapes.iter().any(|shape| {
             matches!(&shape.shape, egui::Shape::Text(text) if wanted(&text.galley.job.text))
         })
+    }
+
+    #[test]
+    fn next_recovery_visits_only_places_the_tracker_found_and_wraps() {
+        let ctx = egui::Context::default();
+        let mut controls = controls();
+        let mut plan = plan();
+        // The hold at 75 ends where the subject was, without a search.
+        plan.samples = [
+            (50, false, false),
+            (60, true, false),
+            (70, false, true),
+            (75, true, false),
+            (80, false, false),
+            (90, true, false),
+            (100, false, true),
+        ]
+        .map(|(frame, held, recovered)| Sample {
+            recovered,
+            ..sample(frame, held, false)
+        })
+        .into();
+        controls.tracked = Some(Tracked {
+            args: controls.args(GRAPHIC).unwrap(),
+            plan,
+        });
+        for expected in [70, 100, 70] {
+            assert!(click(&ctx, "motion_track_next_recovery", |ui| {
+                controls.scrubber(ui);
+            }));
+            assert_eq!(controls.frame, TimeCode(expected));
+        }
+        let output = paint_ui(&ctx, Vec::new(), |ui| controls.path_details(ui));
+        assert!(painted(&output, |text| {
+            text == "7 samples · 3 held · found again 2 times"
+        }));
     }
 
     #[test]

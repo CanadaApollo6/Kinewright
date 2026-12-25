@@ -1019,6 +1019,7 @@ mod tests {
                         speed_percent: 200,
                         audio_gain_curve: None,
                         blend_mode: crate::BlendMode::Normal,
+                        track_matte: None,
                     },
                     Clip {
                         enabled: true,
@@ -1042,6 +1043,7 @@ mod tests {
                         speed_percent: 100,
                         audio_gain_curve: None,
                         blend_mode: crate::BlendMode::Normal,
+                        track_matte: None,
                     },
                 ],
             }],
@@ -1095,6 +1097,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: crate::BlendMode::Normal,
+            track_matte: None,
         };
         let document = Document {
             tracks: vec![
@@ -1285,6 +1288,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: crate::BlendMode::Normal,
+                    track_matte: None,
                 }],
             }],
             duration: TimeCode(30),
@@ -1686,6 +1690,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: crate::BlendMode::Normal,
+                    track_matte: None,
                 }],
             }],
             duration: TimeCode(30),

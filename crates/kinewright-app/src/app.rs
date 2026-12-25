@@ -437,8 +437,10 @@ pub(crate) struct KinewrightApp {
     pub(crate) sound_cue_dialog: Option<crate::sound_cue_ui::SoundCueDialog>,
     pub(crate) graphic_copy_dialog: Option<crate::graphic_copy_ui::GraphicCopyDialog>,
     pub(crate) template_fields_dialog: Option<crate::template_fields_ui::TemplateFieldsDialog>,
+    pub(crate) graphic_picker: crate::built_in_graphics_ui::GraphicPicker,
     /// MO2 R26: the open solo-strip dialog, if any.
     pub(crate) solo_dialog: Option<crate::solo_ui::SoloDialog>,
+    pub(crate) multicam: crate::sync_cameras_ui::Multicam,
     /// IN1 §5.2: playback observations waiting for the next `route_incidents`
     /// tick, which attributes them to the focused project.
     pub(crate) pending_observations: Vec<IncidentObservation>,
@@ -763,7 +765,9 @@ impl KinewrightApp {
             sound_cue_dialog: None,
             graphic_copy_dialog: None,
             template_fields_dialog: None,
+            graphic_picker: crate::built_in_graphics_ui::GraphicPicker::default(),
             solo_dialog: None,
+            multicam: crate::sync_cameras_ui::Multicam::default(),
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),
             speech_model: crate::speech_model_ui::SpeechModelPrompt::default(),
@@ -2674,6 +2678,7 @@ impl KinewrightApp {
 
     fn join_native_owners(&mut self) {
         self.edit_loop = None;
+        self.multicam = crate::sync_cameras_ui::Multicam::default();
         self.comparison = None;
         self.comparison_cache.clear();
         // Also covers owner destruction without the GUI's ordinary Quit callback.
@@ -4721,6 +4726,7 @@ impl eframe::App for KinewrightApp {
         self.show_sound_cue_dialog(ui.ctx());
         self.show_template_dialogs(ui.ctx());
         self.show_solo_dialog(ui.ctx());
+        self.show_sync_dialog(ui.ctx());
         self.finish_edit_loop_frame(ui.ctx());
         if let Some(code) = self.screenshot_exit_code(ui.ctx()) {
             std::process::exit(code);
@@ -5438,6 +5444,10 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
         }
         Operation::AddSolidClip { track, .. } => format!("Added solid to track {track}"),
         Operation::SetSolidColor { clip, .. } => format!("Set solid {clip} colour"),
+        Operation::SetClipTrackMatte { clip, matte } => match matte {
+            Some(matte) => format!("Shaped clip {clip} by track {}", matte.track),
+            None => format!("Removed the track matte from clip {clip}"),
+        },
     }
 }
 
@@ -6867,6 +6877,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 }],
             }],
             fps: Rational::new(30, 1).unwrap(),
@@ -7527,7 +7538,9 @@ pub(crate) mod in1_tests {
             sound_cue_dialog: None,
             graphic_copy_dialog: None,
             template_fields_dialog: None,
+            graphic_picker: crate::built_in_graphics_ui::GraphicPicker::default(),
             solo_dialog: None,
+            multicam: crate::sync_cameras_ui::Multicam::default(),
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),
             speech_model: crate::speech_model_ui::SpeechModelPrompt::default(),
@@ -12913,7 +12926,9 @@ mod in2b_tests {
             sound_cue_dialog: None,
             graphic_copy_dialog: None,
             template_fields_dialog: None,
+            graphic_picker: crate::built_in_graphics_ui::GraphicPicker::default(),
             solo_dialog: None,
+            multicam: crate::sync_cameras_ui::Multicam::default(),
             pending_observations: Vec::new(),
             transcript_noted: BTreeSet::new(),
             speech_model: crate::speech_model_ui::SpeechModelPrompt::default(),

@@ -1170,6 +1170,7 @@ fn s5_review_check_attempt_survives_status_and_dies_with_its_process() {
         binding,
         row: kinewright_core::output_review::RequiredReviewRow::StructureAndAvIntegrity,
         result: kinewright_core::output_review::ReviewRowResult::Pass,
+        ranges: Vec::new(),
     };
     let shared = host.owner.upgrade().unwrap();
     shared
@@ -1502,6 +1503,7 @@ fn s5_review_edits_undo_copy_and_checker_attempt_stay_bound_to_the_frozen_versio
         binding,
         row,
         result,
+        ranges: Vec::new(),
     };
     let mut wrong = token.clone();
     wrong.generation += 1;
@@ -2221,6 +2223,7 @@ fn s5_review_results_wait_for_an_unresolved_switch() {
         binding: binding.clone(),
         row: kinewright_core::output_review::RequiredReviewRow::StructureAndAvIntegrity,
         result: kinewright_core::output_review::ReviewRowResult::Pass,
+        ranges: Vec::new(),
     };
     let mut owner = shared.lock().unwrap();
     owner

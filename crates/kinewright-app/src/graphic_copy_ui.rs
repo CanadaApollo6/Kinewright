@@ -3,8 +3,9 @@ use std::sync::Arc;
 use eframe::egui;
 use kinewright_agent::graphic_copy::{self, Field, Hold, HoldError, Plan, TextOverlap};
 use kinewright_core::{
-    COMPOSITE_NAME_MAX_BYTES, ClipContent, ClipId, Command, CompositeId, CompositeShot, Document,
-    Event, IncidentSubject, MAIN_TIMELINE, Operation, TemplateFields, TimeCode, TimelineRevision,
+    BuiltInGraphic, COMPOSITE_NAME_MAX_BYTES, ClipContent, ClipId, Command, CompositeId,
+    CompositeShot, Document, Event, IncidentSubject, MAIN_TIMELINE, Operation, TemplateFields,
+    TimeCode, TimelineRevision,
 };
 
 use kinewright_project::operation_actor::Notification;
@@ -55,6 +56,9 @@ struct SpreadsheetPaste {
 
 pub(crate) struct GraphicCopyDialog {
     session: u64,
+    /// The graphic being added, when it is not a copy of a shot. `template` is
+    /// then how it starts out, and is not in the project.
+    built_in: Option<BuiltInGraphic>,
     template: CompositeShot,
     name: String,
     /// The length as typed, in frames. The planner decides whether it fits.
@@ -124,45 +128,61 @@ impl KinewrightApp {
             return;
         }
         let session = self.focused();
-        if self
-            .graphic_copy_dialog
-            .as_ref()
-            .is_some_and(|open| open.session == session.id && open.template.id == shot)
-        {
+        if self.graphic_copy_dialog.as_ref().is_some_and(|open| {
+            open.session == session.id && open.built_in.is_none() && open.template.id == shot
+        }) {
             return;
         }
         let document = &session.document;
         let Some(template) = document.composite(shot) else {
             return;
         };
-        self.graphic_copy_dialog = Some(GraphicCopyDialog {
-            session: session.id,
-            name: copy_name(document, &template.name),
-            length: template.duration.to_string(),
-            append: false,
-            hold: graphic_copy::hold(template).map_err(HoldError::FixedLength),
-            fields: graphic_copy::fields(document, shot),
-            template: template.clone(),
-            paste: SpreadsheetPaste::default(),
-            planned: None,
-            sent: None,
-            notice_height: 0.0,
-            reveal_edit: false,
-            last_press_inside: false,
-        });
+        self.graphic_copy_dialog = Some(GraphicCopyDialog::new(
+            session.id,
+            None,
+            copy_name(document, &template.name),
+            graphic_copy::fields(document, shot),
+            template.clone(),
+        ));
+    }
+
+    /// Fill in one of the graphics that come with the editor.
+    pub(crate) fn open_built_in_dialog(&mut self, graphic: BuiltInGraphic) {
+        if let Some(reason) = self.graphic_placement_block("add a graphic") {
+            self.status = reason;
+            return;
+        }
+        let session = self.focused();
+        match graphic_copy::built_in_template(&session.document, graphic) {
+            Ok(template) => {
+                self.graphic_copy_dialog = Some(GraphicCopyDialog::new(
+                    session.id,
+                    Some(graphic),
+                    graphic_copy::built_in_name(&session.document, graphic),
+                    Ok(graphic_copy::offered_fields(&template)),
+                    template,
+                ));
+            }
+            Err(reason) => self.status = reason,
+        }
     }
 
     fn graphic_copy_block(&self) -> Option<String> {
+        self.graphic_placement_block("place a copy")
+    }
+
+    /// Why nothing can be placed now. `task` completes "… to ____".
+    pub(crate) fn graphic_placement_block(&self, task: &str) -> Option<String> {
         if let Some(reason) = self.manual_edit_refusal() {
             Some(reason)
         } else if self.template_fields_dialog.is_some() {
             Some("Save or cancel the template fields first.".to_owned())
         } else if self.focused().open_timeline() != MAIN_TIMELINE {
-            Some("Step out to the main timeline to place a copy there.".to_owned())
+            Some(format!("Step out to the main timeline to {task} there."))
         } else if self.edit_loop.is_some() {
-            Some("Close Loop Cut to place a copy.".to_owned())
+            Some(format!("Close Loop Cut to {task}."))
         } else if self.playing {
-            Some("Pause playback to place a copy.".to_owned())
+            Some(format!("Pause playback to {task}."))
         } else {
             None
         }
@@ -187,14 +207,13 @@ impl KinewrightApp {
                 .composite(sent.composite)
                 .is_some_and(|shot| shot.name == sent.name);
             if placed {
-                self.status = format!(
-                    "Placed “{}”. Open it to make changes. “{}” is unchanged.",
-                    sent.name, dialog.template.name
-                );
+                self.status = format!("Placed “{}”.", sent.name);
                 return;
             }
-            "Another edit came first, so the copy was not placed. Check it and place it again."
-                .clone_into(&mut self.status);
+            self.status = format!(
+                "Another edit came first, so the {} was not placed. Check it and place it again.",
+                dialog.noun()
+            );
         } else if reply_lost(session) {
             dialog.sent = None;
         }
@@ -203,13 +222,21 @@ impl KinewrightApp {
             self.graphic_copy_dialog = Some(dialog);
             return;
         }
-        let blocked = self.graphic_copy_block();
+        let blocked = if dialog.built_in.is_some() {
+            self.graphic_placement_block("add a graphic")
+        } else {
+            self.graphic_copy_block()
+        };
         let mut action = Action::Stay;
         // Let a notice grow downwards without moving the field being edited.
         let screen = ctx.content_rect();
         let height = FIXED_HEIGHT + MAX_FIELD_HEIGHT;
         let top = screen.center().y - height * 0.5;
-        let window = egui::Window::new("Use as template")
+        let title = dialog
+            .built_in
+            .map_or("Use as template", BuiltInGraphic::name);
+        let window = egui::Window::new(title)
+            .id(egui::Id::new("graphic-copy-window"))
             .collapsible(false)
             .resizable(false)
             .pivot(egui::Align2::CENTER_TOP)
@@ -266,6 +293,40 @@ impl KinewrightApp {
 }
 
 impl GraphicCopyDialog {
+    fn new(
+        session: u64,
+        built_in: Option<BuiltInGraphic>,
+        name: String,
+        fields: Result<Vec<Field>, String>,
+        template: CompositeShot,
+    ) -> Self {
+        Self {
+            session,
+            built_in,
+            name,
+            length: template.duration.to_string(),
+            append: false,
+            hold: graphic_copy::hold(&template).map_err(HoldError::FixedLength),
+            fields,
+            template,
+            paste: SpreadsheetPaste::default(),
+            planned: None,
+            sent: None,
+            notice_height: 0.0,
+            reveal_edit: false,
+            last_press_inside: false,
+        }
+    }
+
+    /// What this dialog places.
+    const fn noun(&self) -> &'static str {
+        if self.built_in.is_some() {
+            "graphic"
+        } else {
+            "copy"
+        }
+    }
+
     /// A fixed copy keeps its name and length when the author opens up fields.
     pub(crate) fn refresh_fixed_copy(
         &mut self,
@@ -315,7 +376,15 @@ impl GraphicCopyDialog {
 
     fn make_plan(&self, document: &Document, at: TimeCode) -> Result<Plan, String> {
         let fields = self.fields.as_ref().map_err(Clone::clone)?;
-        if document.composite(self.template.id) != Some(&self.template) {
+        if self.built_in.is_some() {
+            if (document.resolution, document.fps) != (self.template.resolution, self.template.fps)
+            {
+                return Err(
+                    "The project’s frame size or rate changed. Cancel, then add the graphic again."
+                        .to_owned(),
+                );
+            }
+        } else if document.composite(self.template.id) != Some(&self.template) {
             return Err(format!(
                 "“{}” changed after you opened this. Cancel, then choose Use as template… again.",
                 self.template.name
@@ -327,6 +396,17 @@ impl GraphicCopyDialog {
                 reset_label(self.template.duration)
             )
         })?;
+        if let Some(graphic) = self.built_in {
+            return graphic_copy::plan_built_in(
+                document,
+                graphic,
+                &self.name,
+                at,
+                None,
+                fields,
+                Some(duration),
+            );
+        }
         graphic_copy::plan(
             document,
             self.template.id,
@@ -374,7 +454,7 @@ impl GraphicCopyDialog {
             ui.colored_label(color::STATUS_WARNING, reason);
             false
         } else if self.sent.is_some() {
-            ui.label("Placing the copy…");
+            ui.label(format!("Placing the {}…", self.noun()));
             false
         } else {
             let at = ui
@@ -396,7 +476,8 @@ impl GraphicCopyDialog {
                         frame_count(plan.duration),
                         track_name(plan, document)
                     ));
-                    notice_height = overlap_notice(ui, &plan.text_overlaps);
+                    notice_height = overlap_notice(ui, &plan.text_overlaps)
+                        + tight_notice(ui, &plan.tight_text);
                     true
                 }
                 Err(reason) => {
@@ -409,7 +490,7 @@ impl GraphicCopyDialog {
         ui.separator();
         let mut action = Action::Stay;
         ui.horizontal(|ui| {
-            let place = ui.add_enabled(ready, egui::Button::new("Place copy"));
+            let place = ui.add_enabled(ready, egui::Button::new(format!("Place {}", self.noun())));
             record_strip_rect("graphic_copy_place", place.rect);
             if place.clicked() {
                 action = Action::Place;
@@ -500,7 +581,7 @@ impl GraphicCopyDialog {
         };
         match graphic_copy::fill_from_table(&self.template, fields, &pasted.text) {
             Ok(filled) => {
-                self.hold = graphic_copy::hold_with_fields(&self.template, fields);
+                self.hold = draft_hold(self.built_in, &self.template, fields);
                 self.planned = None;
                 self.paste.filled = Some(filled);
                 self.close_rows();
@@ -519,12 +600,6 @@ impl GraphicCopyDialog {
         let Ok(fields) = &mut self.fields else {
             return false;
         };
-        ui.label(format!(
-            "Makes a separate shot from “{}”. The original and everywhere it is used stay as \
-             they are.",
-            self.template.name
-        ));
-        ui.add_space(space::TWO);
         if let TemplateFields::Selected(selected) = &self.template.template_fields
             && !selected.is_empty()
         {
@@ -548,7 +623,11 @@ impl GraphicCopyDialog {
             ui.add_space(space::TWO);
         }
         theme::apply_input_visuals(ui);
-        let name_label = ui.label("Name of the copy");
+        let name_label = ui.label(if self.built_in.is_some() {
+            "Name of the shot"
+        } else {
+            "Name of the copy"
+        });
         let name = ui
             .add(
                 egui::TextEdit::singleline(&mut self.name)
@@ -610,9 +689,21 @@ impl GraphicCopyDialog {
             };
         }
         if text_changed {
-            self.hold = graphic_copy::hold_with_fields(&self.template, fields);
+            self.hold = draft_hold(self.built_in, &self.template, fields);
         }
         changed
+    }
+}
+
+/// The still part of what the draft would place.
+fn draft_hold(
+    built_in: Option<BuiltInGraphic>,
+    template: &CompositeShot,
+    fields: &[Field],
+) -> Result<Hold, HoldError> {
+    match built_in {
+        Some(graphic) => graphic_copy::built_in_hold(template, graphic, fields),
+        None => graphic_copy::hold_with_fields(template, fields),
     }
 }
 
@@ -637,6 +728,28 @@ fn overlap_notice(ui: &mut egui::Ui, overlaps: &[TextOverlap]) -> f32 {
     let notice = ui.colored_label(color::STATUS_WARNING, text);
     record_strip_rect("graphic_copy_overlap", notice.rect);
     notice.rect.height() + ui.spacing().item_spacing.y
+}
+
+/// Name the fields whose words had to shrink too far, and return the height used.
+fn tight_notice(ui: &mut egui::Ui, tight: &[String]) -> f32 {
+    let Some(text) = tight_text(tight) else {
+        return 0.0;
+    };
+    let notice = ui.colored_label(color::STATUS_WARNING, text);
+    record_strip_rect("graphic_copy_tight", notice.rect);
+    notice.rect.height() + ui.spacing().item_spacing.y
+}
+
+pub(crate) fn tight_text(tight: &[String]) -> Option<String> {
+    let (first, others) = tight.split_first()?;
+    let names = match others.len() {
+        0 => format!("“{first}” is"),
+        1 => format!("“{first}” and one other field are"),
+        count => format!("“{first}” and {count} other fields are"),
+    };
+    Some(format!(
+        "{names} too long to read easily here, so the text is very small."
+    ))
 }
 
 /// The planner compares text boxes on one frame, so this never says "will".
@@ -691,7 +804,7 @@ fn hold_note(hold: Hold) -> String {
         format!("frames {}–{last}", hold.start)
     };
     format!(
-        "The shot holds still on {frames}. Use at least {}.",
+        "Holds still: {frames} · Shortest: {}",
         frame_count(hold.minimum_duration)
     )
 }

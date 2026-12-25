@@ -537,11 +537,16 @@ pub struct Clip {
     /// with no outside check (R13 keep-outside).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(default)]
-    pub enabled_curve: Option<crate::AutomationCurve>,
+    pub enabled_curve: Option<Box<crate::AutomationCurve>>,
     /// MO2 R1: default `normal`, skipped when `normal`; inert on audio clips.
     #[serde(default, skip_serializing_if = "BlendMode::is_normal")]
     #[schemars(default)]
     pub blend_mode: BlendMode,
+    /// MO5: another track that decides how much of this clip's picture shows.
+    /// Default none, skipped when none; refused on an audio track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(default)]
+    pub track_matte: Option<crate::TrackMatte>,
 }
 
 const fn default_clip_speed() -> u32 {
@@ -575,6 +580,7 @@ impl Clip {
             enabled: true,
             enabled_curve: None,
             blend_mode: BlendMode::Normal,
+            track_matte: None,
         }
     }
 
@@ -725,6 +731,14 @@ pub struct SyncGroupMember {
     pub asset: AssetId,
     pub offset: TimeCode,
     pub angle_name: String,
+}
+
+/// The furthest a source may start from its group's zero point, a day in
+/// frames. Further out, a source would only stretch the timeline past anything
+/// the editor draws.
+#[must_use]
+pub fn sync_offset_limit(fps: Rational) -> TimeCode {
+    TimeCode(24 * 60 * 60 * i64::from(fps.numerator()) / i64::from(fps.denominator().max(1)))
 }
 
 /// Reusable synchronization metadata and the stable foundation for multicam.
@@ -2226,6 +2240,7 @@ mod tests {
             audio_gain_curve: None,
             speed_percent: 100,
             blend_mode: crate::BlendMode::Normal,
+            track_matte: None,
         }
     }
 
@@ -2234,7 +2249,7 @@ mod tests {
     fn disabled_clip_with_curve_round_trips() {
         let mut disabled = clip();
         disabled.enabled = false;
-        disabled.enabled_curve = Some(AutomationCurve {
+        disabled.enabled_curve = Some(Box::new(AutomationCurve {
             motion: None,
             keyframes: vec![
                 Keyframe {
@@ -2252,7 +2267,7 @@ mod tests {
                     tangent_out: 0,
                 },
             ],
-        });
+        }));
         let json = serde_json::to_string(&disabled).unwrap();
         assert!(json.contains("\"enabled\":false"), "{json}");
         assert!(json.contains("\"enabled_curve\""), "{json}");
@@ -2290,7 +2305,7 @@ mod tests {
         assert!(clip.is_enabled_at(TimeCode(5)));
         clip.enabled = false;
         assert!(!clip.is_enabled_at(TimeCode(5)));
-        clip.enabled_curve = Some(AutomationCurve {
+        clip.enabled_curve = Some(Box::new(AutomationCurve {
             motion: None,
             keyframes: vec![
                 Keyframe {
@@ -2308,7 +2323,7 @@ mod tests {
                     tangent_out: 0,
                 },
             ],
-        });
+        }));
         assert!(!clip.is_enabled_at(TimeCode(0)));
         assert!(clip.is_enabled_at(TimeCode(9)));
         // Mid-ramp frame 2: −3 + (8 × 2/9 rounded) = −3 + 2 = −1 → disabled.
@@ -2331,10 +2346,10 @@ mod tests {
         };
         let mut clip = clip();
         clip.enabled = false;
-        clip.enabled_curve = Some(AutomationCurve {
+        clip.enabled_curve = Some(Box::new(AutomationCurve {
             motion: None,
             keyframes: vec![hold(0, 1), hold(10, 0), hold(20, 1)],
-        });
+        }));
         assert!(clip.is_enabled_at(TimeCode(0)));
         assert!(clip.is_enabled_at(TimeCode(9)));
         assert!(!clip.is_enabled_at(TimeCode(10)));

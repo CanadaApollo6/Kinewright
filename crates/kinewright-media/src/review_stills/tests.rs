@@ -14,6 +14,8 @@ use kinewright_core::{
     title_layout,
 };
 
+mod shot_tests;
+
 use super::*;
 use crate::{
     LutLibrary,
@@ -78,6 +80,7 @@ fn sample_expectations(
         ReviewInventory::Present {
             first: ReviewOverlay {
                 element: ClipId(2),
+                through: Vec::new(),
                 kind: OverlayKind::Caption,
                 cue: t(s)..t(e),
                 visible: vec![OverlayBoundsRun {
@@ -314,6 +317,7 @@ fn s5_c6_decode_stills_page_emits_decoded_and_reference_stills_with_bound_pts() 
                     enabled: true,
                     enabled_curve: None,
                     blend_mode: BlendMode::Normal,
+                    track_matte: None,
                 }],
             },
             Track {
@@ -339,6 +343,7 @@ fn s5_c6_decode_stills_page_emits_decoded_and_reference_stills_with_bound_pts() 
                     enabled: true,
                     enabled_curve: None,
                     blend_mode: BlendMode::Normal,
+                    track_matte: None,
                 }],
             },
         ],
@@ -353,6 +358,7 @@ fn s5_c6_decode_stills_page_emits_decoded_and_reference_stills_with_bound_pts() 
     expectations.overlays.captions = ReviewInventory::Present {
         first: ReviewOverlay {
             element: ClipId(2),
+            through: Vec::new(),
             kind: OverlayKind::Caption,
             cue: t(2)..t(8),
             visible: vec![OverlayBoundsRun {
@@ -477,6 +483,7 @@ fn s5_c6_fix1_stills_page_seeks_instead_of_decoding_from_frame_zero() {
                 enabled: true,
                 enabled_curve: None,
                 blend_mode: BlendMode::Normal,
+                track_matte: None,
             }],
         }],
         ..Document::default()

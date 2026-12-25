@@ -1064,7 +1064,7 @@ fn s5_owned_export_reserves_peak_generated_layers_before_rendering() {
         });
         if n >= 5 {
             let value = i64::from(n == 5);
-            clip.enabled_curve = Some(AutomationCurve {
+            clip.enabled_curve = Some(Box::new(AutomationCurve {
                 motion: None,
                 keyframes: vec![
                     Keyframe {
@@ -1082,7 +1082,7 @@ fn s5_owned_export_reserves_peak_generated_layers_before_rendering() {
                         tangent_out: 0,
                     },
                 ],
-            });
+            }));
         }
         document.tracks.push(Track {
             id: TrackId(id),
@@ -1516,4 +1516,52 @@ fn certified_late_entering_asset_releases_earlier_optional_slot_under_tight_budg
         "B0 should refuse once against A1, evict A1, and succeed on retry"
     );
     fs::remove_file(&out).unwrap();
+}
+
+/// Some demuxers take a source that is away for a moment for the end of the
+/// file, and the rest of the clip would be delivered silent.
+#[test]
+fn an_interrupted_export_is_never_padded_with_silence() {
+    use crate::audio::interruption_tests::{Lease, counted, interrupt_everywhere, tone};
+
+    for (file, step) in [(tone("mkv"), 3), (tone("wav"), 11)] {
+        let lease = Lease::default();
+        let source = lease.source(file.path());
+        counted(file.path(), &source);
+        let mut document =
+            crate::test_support::single_clip_document(probe_path(file.path(), AssetId(1)).unwrap());
+        let second = i64::from(document.fps.numerator() / document.fps.denominator());
+        document.duration = TimeCode(2 * second);
+        document.tracks[0].kind = TrackKind::Audio;
+        document.tracks[0].clips[0].source_range = TimeCode(2 * second)..TimeCode(4 * second);
+        document.validate().unwrap();
+        let settings = DeliveryProfile::SourceMaster.export_settings(
+            &document,
+            DeliveryEncodeDepth::Eight,
+            ExportCancellation::default(),
+        );
+        let inputs = PlaybackInputs::admit(
+            Arc::new(document),
+            BTreeMap::from([(AssetId(1), source)]),
+            Arc::new(LutLibrary::default()),
+            Arc::new(()),
+            crate::owned_io::ManifestFonts::bind([]),
+        )
+        .unwrap();
+        let wrong = interrupt_everywhere(&lease, step, || {
+            super::super::mix_pass_with_checks(
+                inputs.document(),
+                TimeCode::ZERO..inputs.document().duration,
+                &ExportChecks::owned(&settings, &inputs, STAGING_BYTES),
+                super::super::MixCollect {
+                    stems: false,
+                    master: true,
+                },
+                &mut super::super::NoObserver,
+            )
+            .map(|mix| mix.master)
+        });
+        let kind = file.path().extension().unwrap();
+        assert!(wrong.is_empty(), "{kind:?} interrupted after {wrong:#?}");
+    }
 }

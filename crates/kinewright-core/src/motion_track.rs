@@ -50,6 +50,9 @@ pub struct MotionSample {
     /// A correction set the centre but its unmatched scale and angle came from the last trusted sample.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pose_carried: bool,
+    /// The subject was lost and a search of the whole picture found it again here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovered: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -197,6 +200,7 @@ impl MotionTrack {
                 || (!self.motion.scale() && sample.scale_basis_points != 10_000)
                 || (!self.motion.rotation() && sample.rotation_centidegrees != 0)
                 || (sample.pose_carried && (sample.held || self.motion == TrackMotion::Position))
+                || (sample.recovered && (sample.held || sample.pose_carried))
             {
                 return Err(invalid(
                     "invalid sample position, pose, confidence or flags",
@@ -207,6 +211,7 @@ impl MotionTrack {
             || first.rotation_centidegrees != 0
             || first.held
             || first.pose_carried
+            || first.recovered
         {
             return Err(invalid(
                 "the first sample must have the initial trusted pose",

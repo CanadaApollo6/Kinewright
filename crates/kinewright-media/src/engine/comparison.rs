@@ -1641,6 +1641,44 @@ mod tests {
         });
     }
 
+    /// The audio device asks for blocks of any size and does not wait for the
+    /// window to repaint. Every sample of a loop must reach it once a turn.
+    #[test]
+    fn edit_loop_hands_the_device_every_sample_while_the_window_stalls() {
+        let file = comparison_clip();
+        let engine = super::super::FfmpegMediaEngine::legacy_fixture().unwrap();
+        let doc = crate::test_support::single_clip_document(engine.probe(file.path()).unwrap());
+        let origin = MediaSourceOrigin::new_project();
+        let media = engine
+            .engine()
+            .legacy_media(origin.legacy_media().unwrap(), Arc::new(doc));
+        let cancel = AgentCancel::default();
+        let range = TimeCode(9)..TimeCode(16);
+        let prepared = PreparedComparison::prepare_loop(media, range, &cancel, || {}).unwrap();
+        let mixed = Arc::clone(&prepared.versions[0].samples);
+        let mut player = prepared.play_stepped(&cancel).unwrap();
+        player.toggle();
+        let Driver::Stepped(device) = &mut player.driver else {
+            unreachable!("the stepped player has a stepped device")
+        };
+        let mut handed = Vec::new();
+        // The window reads none of these blocks, and its queue holds 256.
+        for frames in [1, 64, 255, 480, 1_024, 4_096]
+            .into_iter()
+            .cycle()
+            .take(600)
+        {
+            let mut block = vec![0.0_f32; 2 * frames];
+            device.fill(&mut block, 2, Instant::now());
+            handed.extend(block);
+        }
+        assert!(handed.len() > 40 * mixed.len());
+        for (turn, heard) in handed.chunks(mixed.len()).enumerate() {
+            assert_eq!(heard, &mixed[..heard.len()], "turn {turn}");
+        }
+        player.update().unwrap();
+    }
+
     #[test]
     fn edit_loop_repeats_the_exact_mix_and_picture_range_at_device_rate() {
         let file = comparison_clip();

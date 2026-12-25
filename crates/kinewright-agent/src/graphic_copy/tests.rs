@@ -8,6 +8,8 @@ use kinewright_project::operation_actor::Core;
 
 use super::*;
 
+mod built_in;
+mod mattes;
 mod overlap;
 mod timing;
 
@@ -748,6 +750,7 @@ fn motion_track_links_are_refused_but_a_loose_track_is_not() {
         confidence: 9_000,
         held: false,
         pose_carried: false,
+        recovered: false,
     };
     let track = |source_clip, followers| MotionTrack {
         timeline: CARD,

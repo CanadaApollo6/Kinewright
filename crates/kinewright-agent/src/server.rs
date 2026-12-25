@@ -1,4 +1,6 @@
+mod angle_cuts;
 mod audio_planning;
+mod built_in_graphics;
 mod color_looks;
 #[path = "dialogue_tools/server.rs"]
 mod dialogue_dispatch;
@@ -2232,6 +2234,8 @@ impl KinewrightMcp {
             "plan_graphic_copy" => {
                 self.plan_graphic_copy(decode_args("plan_graphic_copy", arguments)?)
             }
+            "list_graphics" => self.list_graphics(),
+            "plan_graphic" => self.plan_graphic(decode_args("plan_graphic", arguments)?),
             "plan_source_program_edit" => {
                 let args: SourceProgramEditArgs =
                     decode_args("plan_source_program_edit", arguments)?;
@@ -2421,6 +2425,7 @@ impl KinewrightMcp {
                 )
             }
             "plan_sound_cue" => self.plan_sound_cue(&decode_args("plan_sound_cue", arguments)?),
+            "plan_angle_cuts" => self.plan_angle_cuts(decode_args("plan_angle_cuts", arguments)?),
             "plan_room_tone_fill" => {
                 let args: RoomToneFillPlanArgs = decode_args("plan_room_tone_fill", arguments)?;
                 self.plan_room_tone_fill(&args)
@@ -7059,6 +7064,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 }],
             }],
             media_pool: vec![asset],
@@ -7119,6 +7125,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 },
                 Clip {
                     enabled: true,
@@ -7138,6 +7145,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 },
             ],
         });
@@ -7327,6 +7335,7 @@ mod tests {
                         speed_percent: 100,
                         audio_gain_curve: None,
                         blend_mode: kinewright_core::BlendMode::Normal,
+                        track_matte: None,
                     }],
                 },
             ],
@@ -7389,6 +7398,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         };
         let document = Document {
             tracks: vec![
@@ -11634,6 +11644,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 }],
             }],
             media_pool: vec![asset],
@@ -12344,7 +12355,7 @@ mod tests {
         }
         // IN1 §6.6: get_incidents and resolve_incident join the registry;
         // IN2 §4.1 rule 2 adds propose_fix beside them.
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 96);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 99);
 
         for name in [
             "plan_primary_correction",
@@ -12371,8 +12382,11 @@ mod tests {
             "plan_room_tone_fill",
             "plan_sound_cue",
             "plan_graphic_copy",
+            "list_graphics",
+            "plan_graphic",
             // MO1 R20: the motion planner joins the same budget.
             "plan_motion",
+            "plan_angle_cuts",
         ] {
             let tool = tools.iter().find(|tool| tool.name == name).unwrap();
             let description = tool.description.as_deref().unwrap_or_default();
@@ -12782,6 +12796,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         };
         Document {
             catalog: kinewright_core::MediaCatalog::default(),
@@ -13318,6 +13333,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         }];
         document.duration = TimeCode(300);
         document
@@ -14430,6 +14446,7 @@ mod tests {
             "queue_export",
             "get_export_jobs",
             "cancel_export",
+            "plan_angle_cuts",
         ] {
             assert!(names.contains(name), "missing M34 tool {name}");
         }
@@ -14782,6 +14799,7 @@ mod tests {
                 speed_percent: 100,
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
+                track_matte: None,
             }],
         });
         document.validate().unwrap();
@@ -16421,7 +16439,7 @@ mod tests {
             }
         }
 
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 96);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 99);
         // IN1 §6.1 rule 3: nothing the dispatcher accepted before is now
         // refused, and no generated operation tool became invocable.
         let stranded = crate::schema::INSPECTOR_TOOL_NAMES
@@ -17609,15 +17627,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (500_939, 5_660),
+            (511_416, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 333_529,
+            registry_metrics.input_schema_bytes, 340_845,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 139_352,
+            registry_metrics.description_bytes, 141_863,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -20729,6 +20747,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 }],
             });
         }
@@ -21261,6 +21280,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         };
         Document {
             investigator: None,
@@ -22134,6 +22154,7 @@ mod tests {
                 speed_percent: 100,
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
+                track_matte: None,
             }],
         });
         let analysis = NoopMedia {
@@ -22249,6 +22270,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         };
         document.tracks[1].clips.push(short(3, 60, 6));
         document.tracks[1].clips.push(short(4, 66, 4));
@@ -22414,6 +22436,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         });
         let calls = Arc::new(Mutex::new(Vec::new()));
         let analysis = NoopMedia {
@@ -22595,6 +22618,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 }],
             }],
             media_pool: vec![MediaAsset {
@@ -23793,13 +23817,15 @@ mod tests {
     /// MO2 Part B added `preview_solo`. IX1 adds two more inspectors for `155 / 64 / 91`.
     /// MO3 adds the seven composite shot operations and `get_composite_shot`,
     /// registry-only. MO6 generates `set_title_reveal_curve` and
-    /// `set_template_fields`.
+    /// `set_template_fields`, and adds `list_graphics` and `plan_graphic`.
+    /// `plan_angle_cuts` adds one inspector planner. MO5
+    /// generates `set_clip_track_matte`.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 171);
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 96);
-        assert_eq!(operation_tools().unwrap().len(), 73);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 175);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 99);
+        assert_eq!(operation_tools().unwrap().len(), 74);
         let generated = operation_tools().unwrap();
         for name in [
             "upsert_effect_keyframe",
@@ -23821,6 +23847,7 @@ mod tests {
             "in_composite",
             "set_title_reveal_curve",
             "set_template_fields",
+            "set_clip_track_matte",
         ] {
             assert!(
                 generated.iter().any(|tool| tool.tool.name == name),

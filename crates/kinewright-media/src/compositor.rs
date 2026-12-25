@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     num::NonZeroU64,
     ops::Deref,
@@ -16,9 +16,10 @@ use kinewright_core::{
     BlendMode, COLOR_NODE_LIMIT_PER_LAYER, ClipId, ColorContext, ColorCurveChannel,
     ColorDescription, ColorNodeKind, ColorTransfer, ColorWheelChannel, ColorWheelsParams,
     CurvePoints, Effect, EffectId, EffectParameterDescriptor, EffectUniform, FrameTexture,
-    LinearRgbaImage, LutNodeParams, MATTE_WINDOW_LIMIT, MatteParams, MatteProofError, MediaError,
-    MonitorProofMetadata, MonitorProofRenderKind, ParamValue, ResolvedCurves, TransitionAxis,
-    classify_color_node, color_node_inactive_reason, effect_descriptor, managed_color_node_count,
+    LinearRgbaImage, LutNodeParams, MATTE_WINDOW_LIMIT, MatteChannel, MatteParams, MatteProofError,
+    MediaError, MonitorProofMetadata, MonitorProofRenderKind, ParamValue, ResolvedCurves, TrackId,
+    TransitionAxis, classify_color_node, color_node_inactive_reason, effect_descriptor,
+    managed_color_node_count,
 };
 
 use crate::{
@@ -502,6 +503,16 @@ pub struct CompositeSource<'a, F> {
     pub layers: Vec<CompositorLayer<'a, F>>,
 }
 
+/// MO5: what shapes a layer.
+pub struct MatteSource<'a, F> {
+    /// Layers of one raster that name the same track share its picture.
+    pub track: TrackId,
+    pub channel: MatteChannel,
+    pub invert: bool,
+    /// What the track shows, a `Normal` layer. `None` is an empty matte.
+    pub layer: Option<CompositorLayer<'a, F>>,
+}
+
 /// MO2 R1/R18/R32: how one resolved layer enters the composite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LayerMode {
@@ -564,6 +575,12 @@ const REPLACES_BELOW: f32 = 32.0;
 /// MO3: `LayerParams::input_linear` for a composite shot's picture, whose
 /// colour is linear and already multiplied by its alpha.
 const PREMULTIPLIED_INPUT: f32 = 2.0;
+
+/// MO5: added to a draw's word when a track matte shapes it, and which part of
+/// the matte's picture is read.
+const TRACK_MATTE: f32 = 64.0;
+const TRACK_MATTE_LUMA: f32 = 128.0;
+const TRACK_MATTE_INVERT: f32 = 256.0;
 
 /// Does this layer read what lies below it, so the pass must split for it?
 fn reads_below<F: CompositorInput>(layer: &CompositorLayer<'_, F>) -> bool {
@@ -667,6 +684,13 @@ pub trait CompositorInput {
     /// MO3: the layers this input is drawn from, for a composite shot. Its
     /// `width` and `height` are then that raster's, and it is never uploaded.
     fn composite(&self) -> Option<CompositeSource<'_, Self>>
+    where
+        Self: Sized,
+    {
+        None
+    }
+    /// MO5: what shapes this layer, for a clip with a track matte.
+    fn matte(&self) -> Option<MatteSource<'_, Self>>
     where
         Self: Sized,
     {
@@ -1275,6 +1299,9 @@ struct LayerBindings<'a> {
     accumulator: &'a wgpu::TextureView,
     /// The validity slot and its byte offset.
     validity: (&'a wgpu::Buffer, u64),
+    /// MO5: the picture that shapes this draw, at this raster's size, and how
+    /// the shader reads it.
+    matte: Option<(&'a wgpu::TextureView, f32)>,
 }
 
 struct CachedCubeLut {
@@ -1505,6 +1532,17 @@ impl Compositor {
                         ty: wgpu::BufferBindingType::Storage { read_only: false },
                         has_dynamic_offset: false,
                         min_binding_size: NonZeroU64::new(4),
+                    },
+                    count: None,
+                },
+                // MO5: the track matte's picture.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
                     count: None,
                 },
@@ -2190,8 +2228,11 @@ impl Compositor {
         } else {
             staging.layers.reserve_exact(resources);
         }
-        let scheduled =
-            snapshots > 0 || inside_shot || layers.iter().any(|layer| shot_of(layer).is_some());
+        let scheduled = snapshots > 0
+            || inside_shot
+            || (layers.iter())
+                .any(|layer| shot_of(layer).is_some() || layer.frame.matte().is_some());
+        let mut mattes = BTreeMap::new();
         let mut steps = Vec::new();
         let mut schedule = |step| {
             if scheduled {
@@ -2214,6 +2255,11 @@ impl Compositor {
                 .unwrap_or(self.validity_stride * index as u64);
             let shot = shot_of(layer)
                 .map(|shot| self.stage_shot(&shot, library, validity, staging))
+                .transpose()?;
+            let matte = (layer.frame.matte())
+                .map(|matte| {
+                    self.stage_matte(matte, raster, library, validity, &mut mattes, staging)
+                })
                 .transpose()?;
             if reads_below(layer) {
                 schedule(Step::Snapshot(first_snapshot));
@@ -2245,6 +2291,7 @@ impl Compositor {
                 transparent_below: inside_shot,
                 accumulator,
                 validity: (staging.flags, validity),
+                matte: matte.as_ref().map(|(view, word)| (view, *word)),
             };
             let debug_node = matte_debug
                 .filter(|selection| selection.layer_index == index)
@@ -2304,6 +2351,41 @@ impl Compositor {
         Ok(view)
     }
 
+    /// MO5: the picture that shapes a layer, drawn like a shot of one layer at
+    /// the raster's own size, and the word telling the shader how to read it.
+    /// `staged` holds the ones this raster already has.
+    fn stage_matte<F: CompositorInput>(
+        &self,
+        matte: MatteSource<'_, F>,
+        raster: Raster,
+        library: Option<&LutLibrary>,
+        validity: u64,
+        staged: &mut BTreeMap<TrackId, wgpu::TextureView>,
+        staging: &mut Staging<'_>,
+    ) -> Result<(wgpu::TextureView, f32), MediaError> {
+        let mut word = TRACK_MATTE;
+        if matte.channel == MatteChannel::Luma {
+            word += TRACK_MATTE_LUMA;
+        }
+        if matte.invert {
+            word += TRACK_MATTE_INVERT;
+        }
+        if let Some(view) = staged.get(&matte.track) {
+            return Ok((view.clone(), word));
+        }
+        let Some(layer) = matte.layer else {
+            // One transparent texel: reading past it gives nothing either.
+            return Ok((self.dummy_accumulator.0.clone(), word));
+        };
+        let picture = CompositeSource {
+            resolution: (raster.width, raster.height),
+            layers: vec![layer],
+        };
+        let view = self.stage_shot(&picture, library, validity, staging)?;
+        staged.insert(matte.track, view.clone());
+        Ok((view, word))
+    }
+
     fn flags_buffer(&self, size: u64) -> Ledgered<wgpu::Buffer> {
         let flags = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Kinewright compositor validity flags"),
@@ -2350,6 +2432,7 @@ impl Compositor {
             transparent_below,
             accumulator: snapshot,
             validity: (&*self.dummy_validity, 0),
+            matte: None,
         };
         Ok(self.bind_layer(
             None,
@@ -2539,6 +2622,7 @@ impl Compositor {
                 params.blend_mode += REPLACES_BELOW;
             }
         }
+        params.blend_mode += bindings.matte.map_or(0.0, |(_, word)| word);
         let grade_bytes =
             grade_buffer_bytes_for(layer.effects, library, (width, height), matte_debug_node)?;
         let sampler = if Self::is_pixel_exact_blit(layer, &params, width, height) {
@@ -2885,6 +2969,12 @@ impl Compositor {
                             offset,
                             size: NonZeroU64::new(4),
                         }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(
+                            (bindings.matte).map_or(&self.dummy_accumulator.0, |(view, _)| view),
+                        ),
                     },
                 ],
             });
@@ -3593,6 +3683,16 @@ impl Compositor {
 }
 
 impl LayerParams {
+    /// The left, right, top and bottom crop, as fractions of the layer.
+    pub(crate) const fn crop_insets(&self) -> [f32; 4] {
+        [
+            self.crop_left,
+            self.crop_right,
+            self.crop_top,
+            self.crop_bottom,
+        ]
+    }
+
     fn as_bytes(self) -> [u8; UNIFORM_BYTES] {
         let values = [
             self.brightness,
