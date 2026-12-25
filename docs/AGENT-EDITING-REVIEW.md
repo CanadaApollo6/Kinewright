@@ -549,6 +549,60 @@ The list replaces the previous one in display order. Use
 `{"selected": []}` to keep every layer fixed or `"all"` to reset.
 Each name must be unique in the shot, with at most 128 UTF-8 bytes.
 
+### Add a ready-made graphic
+
+Kinewright comes with six animated graphics: a lower third, a title card, an
+end card, a callout, a big statistic and a two-player comparison. Put the
+playhead where the graphic should start, then choose **Add graphic…** beside
+**New shot** in the media bin. Pick one from its picture, fill in the words
+and colours, and choose **Place graphic**. That is one undo step.
+
+Each graphic lays itself out for the project's frame size, in landscape,
+portrait or square. In portrait it keeps text out of the bottom fifth of the
+frame and away from the right edge, where phone apps draw their buttons. If
+you change the project's frame size later, add the graphic again to get the
+layout for the new shape.
+
+Replace the placeholder words before you publish. Clear a text field to leave
+it out. A comparison closes the gap when all three cells of a row are blank.
+Long text goes onto more lines where there is room and then gets smaller. It
+is never cut off. When it gets too small to read easily, the dialog names the
+field so that you can shorten it.
+
+The length works as it does for a copy: the entrance and exit keep their
+speed and only the still part changes. The result is an ordinary composite
+shot. Open it to change anything, or use it as a template for the next one.
+
+#### Add a graphic as an agent
+
+Call `list_graphics` through `invoke_capability`. It gives each graphic's
+field names, starting values, default length and shortest length in frames.
+Then call `plan_graphic`. This example prepares a five-second lower third
+at frame 150 of a 30 fps project.
+
+```json
+{
+  "expected_revision": 7,
+  "graphic": "lower_third",
+  "at": 150,
+  "duration": 150,
+  "fields": [
+    {"name": "Name", "text": "Robin Wu"},
+    {"name": "Role", "text": "Head coach"},
+    {"name": "Accent", "color": {"r": 59, "g": 130, "b": 246}}
+  ]
+}
+```
+
+Omit `name` to use the graphic's own name, numbered if it is taken, and
+`duration` to use the default length. `track_id` works as it does for
+`plan_graphic_copy`. The answer has the placement and a
+`prepared_edit_plan` for `commit_edit_plan`.
+
+Read two lists before you commit. `placeholder_text` names the text fields
+you did not fill in, which would show their starting words. `tight_text`
+names fields with too much text to read easily.
+
 ### Reuse animation
 
 Open **Plan move…** on the clip with the finished animation. Select
