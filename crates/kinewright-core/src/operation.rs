@@ -4985,7 +4985,7 @@ fn playing_boundary(
     (source.start < at && at < source.end && left == project_offset).then_some(at)
 }
 
-fn find_source_boundary(
+pub(crate) fn find_source_boundary(
     source: std::ops::Range<TimeCode>,
     project_offset: TimeCode,
     source_fps: crate::Rational,

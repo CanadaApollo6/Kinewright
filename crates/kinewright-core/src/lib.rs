@@ -7,6 +7,7 @@ pub use attachment::{ActorIdentity, AttachmentState, CoreMutationRefusal};
 mod audible;
 pub use audible::{AudibleClockError, AudibleSpan, ExactMicros, audible_span};
 mod agent;
+mod angles;
 /// AU6 §2's scenario authority: the five audio workflows' documents,
 /// operations, budgets and pins.
 ///
@@ -46,6 +47,7 @@ pub mod output_review;
 mod qa;
 mod replay_budget;
 mod scopes;
+mod sound_match;
 mod time;
 mod title;
 mod transcript_edit;
@@ -56,6 +58,10 @@ pub use agent::{
     AgentDriver, AgentError, AgentEvent, AgentSession, AgentUsage, AuthenticationStatus, HarnessId,
     HarnessInfo, RuntimeRequest, RuntimeRequestBinding, RuntimeRequestKind, RuntimeResponse,
     RuntimeResponseControl, SessionConfig,
+};
+pub use angles::{
+    Angle, AngleChange, AngleCut, AngleCutPlan, AngleError, AngleSwitch, AnglesAt, angles_at,
+    place_synced_set, plan_angle_cuts, plan_angle_switch,
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use au6_scenarios::{
@@ -304,6 +310,7 @@ pub use scopes::{
     ScopeStatisticsDelta, SignedDelta, VectorscopeDensity, compare_scope_evidence, compare_scopes,
     matte_scoped_frame, measure_scope, measure_scopes,
 };
+pub use sound_match::{SoundMatch, SoundOffset, sound_match_reference};
 pub use time::{
     FrameRounding, Rational, TimeCode, TimeMappingError,
     covering_source_range_for_project_duration, longest_coverable_project_tile, map_frames,
