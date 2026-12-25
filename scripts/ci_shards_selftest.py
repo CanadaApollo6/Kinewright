@@ -423,6 +423,20 @@ class Sharding(unittest.TestCase):
                 with self.assertRaises((ValueError, st.UnparsableLog, FileNotFoundError)):
                     self.check(root, paths)
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux loader paths")
+    def test_graphics_drivers_and_the_libraries_they_link_are_read_ahead(self):
+        library = str(Path(sys.executable).resolve())
+        with tempfile.TemporaryDirectory(prefix="kinewright-ci-selftest-") as directory, \
+             contextlib.redirect_stdout(io.StringIO()):
+            root = Path(directory)
+            self.assertEqual(cs.warm_graphics_driver(root), [])
+            for name, path in (("a", library), ("b", "/missing/driver.so")):
+                (root / f"{name}.json").write_text(json.dumps({"ICD": {"library_path": path}}))
+            files = cs.warm_graphics_driver(root)
+        self.assertIn(library, files)
+        self.assertTrue(any("libc.so" in f for f in files), files)
+        self.assertFalse(any("missing" in f for f in files))
+
     def test_parallel_failure_drains_and_records_other_started_tests(self):
         for raises in (False, True):
             with self.subTest(raises=raises), tempfile.TemporaryDirectory(prefix="kinewright-ci-selftest-") as directory:
