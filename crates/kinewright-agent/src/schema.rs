@@ -803,6 +803,20 @@ fn operation_tool(
     })
 }
 
+/// What the names and ranges of a picture effect leave out.
+fn picture_effect_note(name: &str) -> Option<&'static str> {
+    match name {
+        kinewright_core::GAUSSIAN_BLUR_EFFECT_NAME => Some(
+            "lengths are basis points of picture height; edge_token 0 repeats the edge, 1 fades it out",
+        ),
+        kinewright_core::GLOW_EFFECT_NAME => Some("threshold is display brightness"),
+        kinewright_core::DROP_SHADOW_EFFECT_NAME => {
+            Some("angle is clockwise from up; falls from what crop, mask and matte leave")
+        }
+        _ => None,
+    }
+}
+
 fn effect_documentation() -> String {
     let mut documentation = String::from("Supported effects: ");
     for (effect_index, effect) in EFFECT_DESCRIPTORS.iter().enumerate() {
@@ -853,6 +867,10 @@ fn effect_documentation() -> String {
         if effect.name == DENOISE_EFFECT_NAME {
             documentation.push_str("; ");
             documentation.push_str(&noise_profile_pattern_documentation(effect.parameters));
+        }
+        if let Some(note) = picture_effect_note(effect.name) {
+            documentation.push_str("; ");
+            documentation.push_str(note);
         }
         documentation.push(')');
         if kinewright_core::effect_compatibility_stage(effect.name).is_some() {
