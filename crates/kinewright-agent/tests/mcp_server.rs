@@ -4927,11 +4927,12 @@ fn au5_effect_documentation_hatches_the_noise_profile() {
         let first = description
             .find("; audio_denoise(")
             .expect("the three AU5 descriptors are appended after audio_true_peak_limiter");
-        let trailer = description
-            .find(". cube_lut additionally requires")
-            .expect("the effect documentation ends with the cube_lut trailer");
+        let after = description
+            .find("; shape(")
+            .expect("the shape's look is the next descriptor");
+        assert!(description[after..].contains(". cube_lut additionally requires"));
         assert_eq!(
-            trailer - first,
+            after - first,
             758,
             "{name}: AU5's three descriptor sections must measure 758 B"
         );
