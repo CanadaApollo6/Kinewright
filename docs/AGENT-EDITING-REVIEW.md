@@ -930,6 +930,71 @@ offset and the two WAVs matched byte for byte. These checks verify what the
 client sent to the recording endpoint. A hosted model's ability to judge
 an actor's performance still needs a live editing test.
 
+### Hear the same samples from any start point
+
+A clip, a review or a loop can start reading a file anywhere. It gets the
+samples that a read from the start of the file has at that place. A split
+edit heard on its own then matches the same edit heard in context.
+
+Kinewright numbers samples by counting them, not by trusting the time
+stamped on each packet. Most containers stamp sound finely enough to find
+the first number after a seek. Matroska and WebM round to a millisecond, and
+some recordings stamp packets up to 30 ms late for seconds at a time. An MP4
+or MOV copied from such a recording keeps those stamps. For these files
+Kinewright counts the packets once, which means reading the file to its end.
+
+The waveform and silence analysis that follow an import read the whole file
+anyway, so they keep the count. It is stored with the other derived analysis,
+where later sessions and other Kinewright processes find it. Clearing the
+analysis cache removes it, and a changed file is counted again.
+
+If a read starts more than a second into a file with no count yet, one reader
+counts and the rest wait for it:
+
+- An export, a review or an agent's check waits for the count, so it is always
+  exact. Cancelling it stops the wait. A count that was cancelled or could not
+  read the whole file is never kept.
+- Preview playback waits at most 100 ms. After that it plays from the file's
+  timestamps while the count goes on in the background. That sound can sit a
+  few tens of milliseconds away from its exact place. Playback places every
+  clip of a file the same way until it stops, so nothing jumps at a cut. The
+  next play or seek uses the count.
+
+At most two files are counted in the background at once, and the one being
+played goes first. If a file is replaced while it is opened or counted, the
+count is dropped and the read starts again with the new file. If that happens
+twice in a row, the read ends with an error.
+
+A drive that fails during a read ends it with an error, never with silence.
+While a project is being moved, its files can be out of reach for a moment. An
+export, a review or an analysis that reads one then ends with an error that
+says so, and you can run it again. Preview playback waits, and goes on at the
+sample where it stopped.
+
+Measured on a 4.4 GB Matroska recording that was not in the disk cache,
+playback from the middle started in about 20 ms with a stored count and about
+120 ms without one, or while the count was still running. Counting that file
+took about one second.
+
+Every read also starts one second early, so the decoder has settled by the
+first sample you hear.
+
+| Sound | Compared with a read from the start |
+| --- | --- |
+| PCM, FLAC, ALAC, Vorbis, Opus music | The same samples |
+| Opus speech at low bit rates | Within 0.00001 of full scale |
+| AAC | The same samples, unless the encoder replaced noise with a noise marker. The decoder then makes up new noise in those bands on each read. |
+| MP3 | Up to 1.4 16-bit steps apart in our measurements, and up to 2.6 after a change of sample rate. The decoder carries its rounding from sample to sample. |
+
+A recording's sound clock can run a little faster or slower than its
+timestamps. Once they are 100 ms apart, the count follows the timestamps by at
+most one sample in a thousand, so nothing jumps. From there on, two reads that
+start at different places can differ by the drift between those places. At a
+typical drift of 50 parts per million that is 0.05 ms for each second. If the
+two are more than 200 ms apart, the recording has a hole. Sound after it is
+placed by its timestamp, so it stays with the picture. A read that runs across
+a hole still closes it up.
+
 ## Compare two cuts in the desktop editor
 
 To check whether a reaction lands on the right word, place the main playhead

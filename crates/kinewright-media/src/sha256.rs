@@ -22,6 +22,14 @@ impl FileStamp {
         self.identity[1] != 0 && self.changed != [0, 0]
     }
 
+    pub(crate) fn without_device(&self) -> impl Iterator<Item = u8> {
+        let times = [self.modified, self.changed].concat();
+        [self.length, self.identity[1]]
+            .into_iter()
+            .chain(times.into_iter().map(i64::cast_unsigned))
+            .flat_map(u64::to_le_bytes)
+    }
+
     pub(crate) fn read(file: &File) -> std::io::Result<Self> {
         let metadata = file.metadata()?;
         if !metadata.is_file() {
