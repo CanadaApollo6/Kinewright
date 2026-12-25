@@ -315,8 +315,8 @@ fn shade(
     }
     if p.mask_shape > 0.5 {
         let half = [
-            (p.mask_width * 0.5).max(0.005),
-            (p.mask_height * 0.5).max(0.005),
+            (p.mask_width * 0.5).max(0.000_01),
+            (p.mask_height * 0.5).max(0.000_01),
         ];
         let n = [
             (uv[0] - p.mask_center_x).abs() / half[0],

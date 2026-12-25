@@ -1091,7 +1091,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     if params.mask_shape > 0.5 {
         let half_size = max(
             vec2<f32>(params.mask_width, params.mask_height) * 0.5,
-            vec2<f32>(0.005),
+            vec2<f32>(0.00001),
         );
         let normalized = abs(input.uv - vec2<f32>(params.mask_center_x, params.mask_center_y))
             / half_size;
