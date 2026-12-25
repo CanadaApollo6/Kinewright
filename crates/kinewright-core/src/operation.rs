@@ -3482,7 +3482,16 @@ fn replace_clip(
         100
     };
 
+    // Another camera of a synced set changes the picture. A shot that was
+    // silent stays so, or its own microphone would join the one underneath.
+    let stays_silent = !doc.clip_plays_media(&original)
+        && (asset.kind.supports(TrackKind::Audio) || has_estimated_metadata(doc, asset))
+        && doc.catalog.sync_groups.iter().any(|group| {
+            let holds = |id| group.members.iter().any(|member| member.asset == id);
+            holds(original.asset) && holds(asset_id)
+        });
     let clip = &mut doc.tracks[track_index].clips[clip_index];
+    clip.picture_only |= stays_silent;
     clip.asset = asset_id;
     clip.source_range = source;
     clip.content = ClipContent::Media;

@@ -96,7 +96,7 @@ pub struct AngleSwitch {
     pub start: TimeCode,
     pub end: TimeCode,
     pub source_in: TimeCode,
-    /// What the switch did beyond the request, in plain words.
+    /// What the switch did beyond the request.
     pub notes: Vec<String>,
     #[serde(skip)]
     pub operations: Vec<Operation>,
@@ -626,17 +626,14 @@ fn replace_shot(
         edit.step(Operation::UnlinkClips {
             clips: vec![shot.id],
         })?;
-        notes.push("The picture was unlinked from its sound, which runs on under the cuts.".into());
+        notes.push("Picture unlinked from its sound.".into());
     }
     if range.end < span.end {
         edit.step(Operation::SplitClip {
             clip: shot.id,
             at: range.end,
         })?;
-        notes.push(format!(
-            "{} stops recording there, so the shot goes back to the camera before it.",
-            angle.name
-        ));
+        notes.push(format!("{} ends before the next cut.", angle.name));
     }
     let mut clip = shot.id;
     if range.start > span.start {
@@ -652,11 +649,8 @@ fn replace_shot(
         asset: angle.asset,
         source: source.clone(),
     })?;
-    if !shot.effects.is_empty() {
-        notes.push("The shot's effects and their keys were kept.".into());
-    }
     if follows_picture(document, shot.id) {
-        notes.push("A motion track on this shot still follows the camera before it.".into());
+        notes.push("A motion track still follows the camera before.".into());
     }
     Ok(edit.finish(here.at, angle, clip, range, source.start, notes))
 }
@@ -688,13 +682,13 @@ fn fit_shot(
         )
         .is_some()
     };
-    let whole = change == AngleChange::WholeShot || here.at == span.start;
-    let starts = if whole {
+    let starts = if change == AngleChange::WholeShot {
         vec![span.start]
     } else {
+        // The shot's own start needs no split.
+        let splits = |at: TimeCode| at == span.start || (span.start < at && can_split(at));
         nearby(here.at, reach)
-            .filter(|at| span.start < *at && *at < span.end && angle.covers.contains(at))
-            .filter(|at| can_split(*at))
+            .filter(|at| *at < span.end && angle.covers.contains(at) && splits(*at))
             .collect()
     };
     let ends = if angle.covers.end >= span.end {
@@ -815,10 +809,7 @@ fn note_move(notes: &mut Vec<String>, asked: TimeCode, made: TimeCode) {
     if by != 0 {
         let frames = if by.abs() == 1 { "frame" } else { "frames" };
         let way = if by > 0 { "later" } else { "earlier" };
-        notes.push(format!(
-            "The cut is {} {frames} {way}, where both cameras have a whole frame.",
-            by.abs()
-        ));
+        notes.push(format!("Cut {} {frames} {way}.", by.abs()));
     }
 }
 

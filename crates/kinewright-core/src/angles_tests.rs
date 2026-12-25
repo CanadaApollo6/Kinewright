@@ -394,7 +394,7 @@ fn effects_and_the_transition_into_a_shot_survive_a_switch() {
         Err(AngleError::InsideTransition(TimeCode(10)))
     );
     let made = switch(&mut document, 400, 3, AngleChange::CutHere);
-    assert!(made.notes.iter().any(|note| note.contains("effects")));
+    assert!(made.notes.is_empty());
     let shots = pictures(&document);
     assert!(shots[0].transition_in.is_some());
     assert!(shots[1].transition_in.is_none());
@@ -413,7 +413,7 @@ fn a_linked_picture_lets_go_of_its_sound_before_it_is_cut() {
     let clips = vec![pictures(&document)[0].id, sounds(&document)[0].id];
     Operation::LinkClips { clips }.apply(&mut document).unwrap();
     let made = switch(&mut document, 300, 2, AngleChange::CutHere);
-    assert!(made.notes[0].contains("unlinked"));
+    assert!(made.notes[0].contains("unlinked from its sound"));
     assert!(pictures(&document).iter().all(|clip| clip.link.is_none()));
     assert_eq!(sounds(&document).len(), 1);
 }
@@ -566,4 +566,47 @@ fn a_set_keeps_its_offsets_inside_a_composite_shot_at_another_rate() {
         .collect();
     assert_eq!(covers, [(0, 3_600), (600, 2_400), (-24, 3_976)]);
     assert_eq!(here.angles[1].source_at, Some(TimeCode(50)));
+}
+
+#[test]
+fn a_camera_with_sound_stays_silent_after_one_without() {
+    let fps = rate(30, 1);
+    let mut document = synced(fps, [(fps, 900, 0), (fps, 900, 0), (fps, 900, 0)]);
+    document.media_pool[1].kind = MediaKind::Video;
+    let mut document = placed(document, RECORDER);
+    switch(&mut document, 300, 2, AngleChange::CutHere);
+    let heard = |document: &Document| {
+        pictures(document)
+            .iter()
+            .filter(|clip| document.clip_plays_media(clip))
+            .count()
+    };
+    assert_eq!(heard(&document), 0, "only the recorder is heard");
+    switch(&mut document, 500, 3, AngleChange::CutHere);
+    switch(&mut document, 700, 1, AngleChange::CutHere);
+    switch(&mut document, 350, 1, AngleChange::WholeShot);
+    switch(&mut document, 350, 2, AngleChange::WholeShot);
+    assert_eq!(heard(&document), 0);
+    assert_eq!(pictures(&document).len(), 4);
+}
+
+/// Frame 101 of a 60 fps project falls inside a frame of a 30 fps camera.
+#[test]
+fn a_cut_at_the_start_of_a_shot_moves_when_the_rates_need_it() {
+    let project = rate(60, 1);
+    let cameras = [
+        (rate(60, 1), 1_800, 0),
+        (rate(30, 1), 900, 0),
+        (rate(60, 1), 1_800, 0),
+    ];
+    let mut document = placed(synced(project, cameras), RECORDER);
+    switch(&mut document, 101, 3, AngleChange::CutHere);
+    let made = switch(&mut document, 101, 2, AngleChange::CutHere);
+    assert_eq!(made.start, TimeCode(102));
+    assert!(
+        made.notes.iter().any(|note| note.contains("1 frame later")),
+        "{:?}",
+        made.notes
+    );
+    assert_in_sync(&document, 0, 1);
 }
