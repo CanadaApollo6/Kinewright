@@ -44,6 +44,7 @@ mod room_tone_store;
 mod s4_d13;
 mod sched;
 mod sha256;
+mod sound_match;
 pub mod sound_profile;
 mod spectrum;
 mod stats;
@@ -188,6 +189,12 @@ mod mo2_perf_fixtures;
 mod mo3_fixtures;
 #[cfg(test)]
 mod mo3_sound_fixtures;
+/// Generated cameras at one event, and cutting between them from sync to
+/// rendered picture.
+#[cfg(test)]
+mod multicam_fixtures;
+#[cfg(test)]
+mod multicam_tests;
 /// PF1 W-0/W-1: the shared performance workloads (MO2 R28's and PF1's).
 #[cfg(test)]
 mod perf_fixtures;
