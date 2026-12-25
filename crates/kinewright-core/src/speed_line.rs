@@ -546,7 +546,8 @@ impl SpeedLine {
         knots.push(knot(last, reached, speed));
         changes.push((stretch + knots.len(), speed, speed, Stretch::SamePictures));
         let added = knots.len();
-        drop(self.knots.splice(stretch + 1..stretch + 1, knots));
+        let next = stretch + 1;
+        drop(self.knots.splice(next..next, knots));
         let blank = vec![Stretch::SamePictures; added];
         drop(self.stretches.splice(stretch..stretch, blank));
         self.redraw(&changes, shown);
