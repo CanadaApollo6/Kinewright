@@ -38,6 +38,8 @@ pub enum PasteError {
     MissingShot,
     #[error("Composite shot {0} would contain itself.")]
     ShotInsideItself(CompositeId),
+    #[error("Copy the clips on the track matte too.")]
+    MatteNotCopied,
     #[error(transparent)]
     Operation(#[from] OpError),
 }
@@ -189,14 +191,17 @@ impl CopiedClips {
         self.duration
     }
 
-    /// Whether the clips use no media, look or composite shot, and so mean the
-    /// same thing in any project.
+    /// Whether the clips use no media, look, composite shot or matte that was
+    /// left behind, and so mean the same thing in any project.
     #[must_use]
     pub fn stands_alone(&self) -> bool {
         self.clips().all(|clip| {
             !clip.content.references_asset()
                 && clip.content.composite().is_none()
                 && looks(clip).next().is_none()
+                && clip
+                    .track_matte
+                    .is_none_or(|matte| self.tracks.iter().any(|copied| copied.id == matte.track))
         })
     }
 
@@ -254,6 +259,9 @@ impl CopiedClips {
             }
         }
         let (tracks, new_tracks) = self.destinations(document)?;
+        let landed: BTreeMap<_, _> = (self.tracks.iter().map(|copied| copied.id))
+            .zip(tracks.iter().copied())
+            .collect();
         let mut operations: Vec<_> = new_tracks
             .iter()
             .map(|(id, kind)| Operation::AddTrack {
@@ -274,6 +282,7 @@ impl CopiedClips {
             for clip in &copied.clips {
                 let mut clip = clip.clone();
                 clip.id = ClipId(next_clip);
+                follow_matte(&mut clip, &landed, document)?;
                 next_clip = next_clip.checked_add(1).ok_or(OpError::ClipIdExhausted)?;
                 if let Some(link) = &mut clip.link {
                     if let Some(fresh) = links.get(link) {
@@ -338,6 +347,24 @@ impl CopiedClips {
         }
         Ok((tracks, made))
     }
+}
+
+/// Point a copy's matte at the track its shape went to. A shape that was not
+/// copied is still there when the clip stays on its own timeline.
+fn follow_matte(
+    clip: &mut Clip,
+    landed: &BTreeMap<TrackId, TrackId>,
+    document: &Document,
+) -> Result<(), PasteError> {
+    let Some(matte) = &mut clip.track_matte else {
+        return Ok(());
+    };
+    if let Some(track) = landed.get(&matte.track) {
+        matte.track = *track;
+    } else if !document.tracks.iter().any(|track| track.id == matte.track) {
+        return Err(PasteError::MatteNotCopied);
+    }
+    Ok(())
 }
 
 /// The looks a clip's effects use, at any time.

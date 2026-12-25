@@ -90,6 +90,9 @@ continues the row.
 - **Tracks.** Clips go back to the tracks they came from. On another timeline they go
   to the tracks in the same places, counting video and audio apart. Missing tracks
   are added.
+- **Track mattes.** A copy keeps its matte, and names the matte track's copy when that
+  was copied too. On another timeline or in another project the paste is refused unless
+  clips of the matte track were copied with it.
 - **Motion tracks.** A copy of a clip that follows a tracked subject keeps the movement
   as ordinary keyframes. It is not linked to the track, so tracking again changes only
   the original.

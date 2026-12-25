@@ -5,9 +5,9 @@ use proptest::prelude::*;
 use super::*;
 use crate::{
     AssetId, AutomationCurve, BlendMode, ColorDescription, Command, Effect, EffectId, FreezeFrame,
-    Keyframe, KeyframeInterpolation, MAIN_TIMELINE, Marker, MarkerId, MediaAsset, MediaKind,
-    MediaSourceFingerprint, MotionFollower, MotionSample, MotionTarget, MotionTrack, ParamValue,
-    SolidColor, Title, TrackMotion, Transition,
+    Keyframe, KeyframeInterpolation, MAIN_TIMELINE, Marker, MarkerId, MatteChannel, MediaAsset,
+    MediaKind, MediaSourceFingerprint, MotionFollower, MotionSample, MotionTarget, MotionTrack,
+    ParamValue, SolidColor, Title, TrackMatte, TrackMotion, Transition,
     undo::{History, RetentionPolicy, RoleBounds},
 };
 
@@ -514,6 +514,43 @@ fn clips_go_between_the_main_timeline_and_a_shot() {
         document.clip(plan.clips[0]).unwrap().timeline_start,
         TimeCode(400)
     );
+}
+
+#[test]
+fn a_matte_follows_the_track_that_shapes_the_copy() {
+    let mut shaped = solid(1, 0, 20);
+    shaped.track_matte = Some(TrackMatte {
+        track: V2,
+        channel: MatteChannel::Luma,
+        invert: true,
+    });
+    let mut document = project(vec![shaped], vec![solid(2, 0, 20)], Vec::new());
+    let matte_of = |document: &Document, clip| {
+        let matte = document.clip(clip).unwrap().track_matte.unwrap();
+        assert_eq!((matte.channel, matte.invert), (MatteChannel::Luma, true));
+        matte.track
+    };
+    let alone = copy(&document, &[1]);
+    let both = copy(&document, &[1, 2]);
+
+    // On its own timeline the shape is still there.
+    for (copied, at) in [(&alone, 40), (&both, 80)] {
+        let plan = paste(&mut document, copied, at, ThreePointMode::Insert);
+        assert_eq!(matte_of(&document, plan.clips[0]), V2);
+    }
+
+    // Elsewhere the shape has to come along, to whichever track it gets.
+    let shot = document.opened_at(SHOT).unwrap();
+    let into = |copied: &CopiedClips| copied.paste(&shot, TimeCode(300), ThreePointMode::Overwrite);
+    assert_eq!(into(&alone), Err(PasteError::MatteNotCopied));
+    let plan = into(&both).unwrap();
+    let mut shot = shot.clone();
+    crate::apply_batch(&mut shot, &plan.operations).unwrap();
+    shot.validate().unwrap();
+    assert_eq!(matte_of(&shot, plan.clips[0]), plan.new_tracks[0]);
+
+    // Another project can have a track with the same id and another picture.
+    assert!(both.stands_alone() && !alone.stands_alone());
 }
 
 #[test]
