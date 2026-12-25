@@ -647,7 +647,7 @@ mod tests {
         mut projection: RunProjection,
         reservation: Option<&ExecutionIdentity>,
     ) -> OrchestrationReceipt {
-        let request = f.request(
+        let mut request = f.request(
             actor,
             Some(run.clone()),
             OrchestrationCommand::RecordContext {
@@ -656,10 +656,14 @@ mod tests {
                 decisions: vec![],
             },
         );
-        projection.sequence += 1;
-        projection.control_revision = request.envelope.identity("control-revision").unwrap();
         let owner = f.host.owner.upgrade().unwrap();
         let mut host = owner.lock().unwrap();
+        // A host thread can write metadata after the issue, as the review
+        // reopen does, so the generation is read under the publishing lock.
+        request.envelope.expected_generation = host.owner().unwrap().metadata_generation().unwrap();
+        request.envelope.digest = request.envelope.computed_digest().unwrap();
+        projection.sequence += 1;
+        projection.control_revision = request.envelope.identity("control-revision").unwrap();
         let segment = EventSegment {
             run: run.clone(),
             first_sequence: projection.sequence,

@@ -87,20 +87,24 @@ jobs:
       # (H1-N4 143 s). H6 translation-equivariance missed the rule (N=2
       # timeout 900 s, erratum MR1) and rides proptest + segment-local
       # reasoning instead — it has no harness here by design (R33).
+      #
+      # One call compiles the crate once instead of once per harness. On this runner
+      # all fourteen took 280 s with -j 2 and 351 s with -j 4. Used memory peaked at
+      # 2.3 GB. Kani matches harness names by substring, so check the total and every name.
       - name: Verify admitted proofs
         run: |
           set -euo pipefail
-          cargo kani -p kinewright-core --harness kani_compact_json_len_anchor || exit 1
-          cargo kani -p kinewright-core --harness kani_compact_json_len_symbolic || exit 1
-          cargo kani -p kinewright-core --harness mo1_h1_n2 || exit 1
-          cargo kani -p kinewright-core --harness mo1_h1_n3 || exit 1
-          cargo kani -p kinewright-core --harness mo1_h1_n4 || exit 1
-          cargo kani -p kinewright-core --harness mo1_h2_n2 || exit 1
-          cargo kani -p kinewright-core --harness mo1_h2_n3 || exit 1
-          cargo kani -p kinewright-core --harness mo1_h2_n4 || exit 1
-          cargo kani -p kinewright-core --harness mo1_h3_n2 || exit 1
-          cargo kani -p kinewright-core --harness mo1_h3_n3 || exit 1
-          cargo kani -p kinewright-core --harness mo1_h3_n4 || exit 1
-          cargo kani -p kinewright-core --harness mo1_h4_n2 || exit 1
-          cargo kani -p kinewright-core --harness mo1_h4_n3 || exit 1
-          cargo kani -p kinewright-core --harness mo1_h4_n4 || exit 1
+          harnesses=(
+            kani_compact_json_len_anchor
+            kani_compact_json_len_symbolic
+            mo1_h1_n2 mo1_h1_n3 mo1_h1_n4
+            mo1_h2_n2 mo1_h2_n3 mo1_h2_n4
+            mo1_h3_n2 mo1_h3_n3 mo1_h3_n4
+            mo1_h4_n2 mo1_h4_n3 mo1_h4_n4
+          )
+          cargo kani -p kinewright-core "${harnesses[@]/#/--harness=}" -j 2 --output-format terse | tee kani.log
+          count=${#harnesses[@]}
+          grep -qF "Complete - $count successfully verified harnesses, 0 failures, $count total." kani.log
+          for harness in "${harnesses[@]}"; do
+            grep -q "Checking harness [a-z0-9_:]*::$harness\.\.\." kani.log || { echo "$harness did not run"; exit 1; }
+          done

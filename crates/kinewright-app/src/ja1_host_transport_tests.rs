@@ -290,14 +290,24 @@ impl crate::ja1_attachment::Ja1Attachment {
                 .unwrap_or(0)
                 + 1,
         );
-        host.client
-            .request(HostCommand::PrepareOwnedMedia {
+        // The host admits one command at a time and refuses a second one before
+        // dispatch, so the App's own heartbeat can make this one wait its turn.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match host.client.request(HostCommand::PrepareOwnedMedia {
                 client: host.manual_client.clone(),
                 path: path.into(),
                 asset_id,
-                snapshot,
-            })
-            .unwrap()
+                snapshot: snapshot.clone(),
+            }) {
+                Err(HostError::Refused(refusal))
+                    if refusal.is_busy() && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                reply => return reply.unwrap(),
+            }
+        }
     }
     /// The launched host process, so a test can end exactly that child.
     pub(crate) fn host_pid(&self) -> Option<u32> {
