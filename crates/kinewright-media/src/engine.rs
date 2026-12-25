@@ -3121,6 +3121,10 @@ pub(crate) struct Faults {
     pub(crate) on_worker_shutdown: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Slowdown: added to every preview render.
     pub(crate) render_delay_ms: AtomicU64,
+    /// Hold: a finished render waits here, unpublished, while this is set.
+    pub(crate) hold_render: AtomicBool,
+    /// A render is waiting in the hold.
+    pub(crate) render_held: AtomicBool,
     /// Freeze: renders finishing before this instant are not published.
     pub(crate) unpublished_until: std::sync::Mutex<Option<std::time::Instant>>,
     /// Stall: the next playing tick sleeps this long before it fills (once).
@@ -3157,6 +3161,11 @@ impl Faults {
         thread::sleep(Duration::from_millis(
             self.render_delay_ms.load(Ordering::Relaxed),
         ));
+        while self.hold_render.load(Ordering::Acquire) {
+            self.render_held.store(true, Ordering::Release);
+            thread::sleep(Duration::from_millis(1));
+        }
+        self.render_held.store(false, Ordering::Release);
         let until = *self.unpublished_until.lock().expect("fault state");
         until.is_none_or(|until| std::time::Instant::now() >= until)
     }
