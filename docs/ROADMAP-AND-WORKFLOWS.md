@@ -16,8 +16,9 @@ A local check on one 118-frame FaceOcc2 camera clip followed two titles
 through a partial occlusion against busy shelves. One correction at frame
 100 reduced mean position error over frames 101–117 from 20.38 to 5.00
 pixels at 320×240. The tracker held its position for the last four frames.
-The tracker now also [finds a subject again](AGENT-EDITING-REVIEW.md#track-a-graphic)
-that comes back in another place. That still needs a real shot.
+The tracker can now also [find a subject again](AGENT-EDITING-REVIEW.md#track-a-graphic)
+that comes back in another place. It keeps holding when it is not sure. That still needs
+a real shot.
 
 A local edit of [Dan Streible's interview with Helen Hill](https://commons.wikimedia.org/wiki/File:HelenHillInterview.theora.ogv)
 placed two [independent lower thirds](AGENT-EDITING-REVIEW.md#reuse-a-lower-third-with-a-new-name)
@@ -80,11 +81,11 @@ As of 2026-12-25, in the same order. Each row still needs a real edit by Riel.
 | Area | In the editor now | Next |
 | --- | --- | --- |
 | Motion graphics | Moves, Bézier handles, word reveals, template fields, a spreadsheet paste and six [ready-made graphics](AGENT-EDITING-REVIEW.md#add-a-ready-made-graphic) | Letter-by-letter animation, transparent export |
-| Motion tracking | Shared tracks with corrections. A [lost subject is found again](AGENT-EDITING-REVIEW.md#track-a-graphic) | Masks that follow a track with several shapes |
+| Motion tracking | Shared tracks with corrections. A [lost subject can be found again](AGENT-EDITING-REVIEW.md#track-a-graphic) | Masks that follow a track with several shapes |
 | Automated finishing | [Studio review](MO3-COMPOSITE-SHOTS.md) checks titles and image cards inside composite shots | Graphics with a mask, a key or a track matte |
 | Compositing | Composite shots and [track mattes](MO5-MATTES-AND-KEYS.md) | Several masks on one clip, better keying, shape layers, parenting, blur and glow |
 | Editorial depth | [Synced cameras](AGENT-EDITING-REVIEW.md#cut-between-synced-cameras), [copy and paste](M13-EDITING-ERGONOMICS.md#copy-cut-paste-and-duplicate), [picture size and frame rate](M13-EDITING-ERGONOMICS.md#picture-size-and-frame-rate), and [the same sound from any start point](AGENT-EDITING-REVIEW.md#hear-the-same-samples-from-any-start-point) | Speed ramps, long-sequence playback |
-| Colour finishing | Managed SDR from import to delivery | Matching several shots together, tracked corrections, HDR |
+| Colour finishing | Managed SDR from import to delivery, with colour windows that can follow a track | Matching several shots together, HDR |
 | Audio post | Mixing, repair and loudness | Dialogue isolation, spectral repair, sample-accurate edits |
 | 3D and visual effects | A [design](BL1-3D-LAYERS.md) | Particles, then models drawn by Kinewright |
 | Agent intelligence | Agents find [every take of every script line](JA4-TAKE-CHOICE.md#what-is-built) | Story intent, project style and continuity |
