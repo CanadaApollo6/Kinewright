@@ -10,7 +10,8 @@ use kinewright_core::{ClipId, Document, MediaError, TimeCode};
 use super::{
     DecodeStrategy, DecodedLayer, DeliveryFrame, FrameRenderer, RenderScale, StagedClipLayer,
     StagedDeliveryLayers, Video, attribute_layer_refs, clip_track_order,
-    compositor_layers_from_refs, merge_boundary_placement, validate_managed_context,
+    compositor_layers_from_refs, layer_effects_and_transition_mut, merge_boundary_placement,
+    validate_managed_context,
 };
 use crate::timeline::{TimelineVisualLayer, visual_layers_at};
 
@@ -177,6 +178,7 @@ impl FrameRenderer {
             };
             place_like(&mut layer, &placement);
         }
+        without_fade_colour(&mut layer);
         let layer = self.stage_one_layer(
             document,
             layer,
@@ -265,6 +267,21 @@ fn only(layers: Vec<TimelineVisualLayer>, path: &[ClipId]) -> Option<TimelineVis
         shot.layers = vec![only(std::mem::take(&mut shot.layers), inside)?];
     }
     Some(layer)
+}
+
+/// Show the layer, and each one inside it, as clearly as a fade from a colour
+/// lets it be seen, but without that colour. A fading layer is drawn whole, so
+/// the colour would cover everything around the graphic.
+fn without_fade_colour(layer: &mut TimelineVisualLayer) {
+    let (effects, transition) = layer_effects_and_transition_mut(layer);
+    if transition.fade_mix > 0.0 {
+        effects.retain(|effect| effect.name != "opacity");
+        transition.alpha = 1.0 - transition.fade_mix.min(1.0);
+        transition.fade_mix = 0.0;
+    }
+    if let TimelineVisualLayer::Composite(shot) = layer {
+        shot.layers.iter_mut().for_each(without_fade_colour);
+    }
 }
 
 /// Move the layer, and each one inside it, to where `placement` has it.

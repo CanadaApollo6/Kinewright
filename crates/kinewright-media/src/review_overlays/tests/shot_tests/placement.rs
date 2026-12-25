@@ -1,5 +1,6 @@
 //! Where the renderer really draws a graphic, against where the review looks.
 use super::*;
+use crate::compositor::DeliveryFrame;
 
 /// The pixels a graphic changes on one frame, if any.
 fn drawn(
@@ -24,6 +25,15 @@ fn drawn(
     let without = renderer
         .render_without_shot_layer((document, at, raster), &mut staged, path)
         .unwrap();
+    changed(&with, &without, raster)
+}
+
+/// The pixels that differ between two frames, if any do.
+fn changed(
+    with: &DeliveryFrame,
+    without: &DeliveryFrame,
+    raster: (u32, u32),
+) -> Option<TitlePixelBounds> {
     let pixels = |frame: &[u8]| frame.as_chunks::<8>().0.to_vec();
     let mut found: Option<TitlePixelBounds> = None;
     let across = raster.0 as usize;
@@ -258,6 +268,97 @@ fn a_clear_shot_is_seen_while_it_fades_from_a_colour() {
         in_shot(&mut missing, 0, 1).enabled = false;
         let report = check(&document, &missing);
         assert_eq!(report.row_result, ReviewRowResult::Failed, "{from}");
+    }
+}
+
+/// White words alone, on a light plate, in a shot that fades from a colour and
+/// is `percent` opaque after that.
+fn words_that_fade(from: &str, percent: i64) -> Document {
+    let mut document = clear_and_fading(from);
+    let light = SolidColor {
+        r: 150,
+        g: 150,
+        b: 150,
+    };
+    document.tracks[0].clips[0].content = ClipContent::Solid(light);
+    document.tracks[1].clips[0].effects = vec![effect(9, "opacity", &[("percent", percent)])];
+    document.composites[0].tracks.remove(0);
+    document.validate().expect("a valid fixture");
+    document
+}
+
+/// The colour a shot fades from is no part of the graphic. Looked for with
+/// that colour around it, a graphic left on screen is lost in it.
+#[test]
+fn words_left_on_screen_after_a_fade_from_a_colour_are_caught() {
+    for from in ["fade_from_white", "fade_from_black"] {
+        // A clear shot is gone with its fade.
+        for (percent, end) in [(50, 14), (0, 12)] {
+            let name = format!("{from} at {percent}%");
+            let document = words_that_fade(from, percent);
+            let report = check(&document, &document);
+            assert_eq!(
+                report.row_result,
+                ReviewRowResult::Pass,
+                "{name}: {report:#?}"
+            );
+            assert_eq!(report.overlays[0].boundary_checked_frames, 2, "{name}");
+            for frame in [3, end] {
+                let mut left = document.clone();
+                let mut early_or_late = showing(12, 1, frame, 1);
+                let faint = effect(9, "opacity", &[("percent", 25)]);
+                early_or_late.effects.push(faint);
+                left.tracks.extend(tracks(70, vec![early_or_late]));
+                let report = check(&document, &left);
+                assert_eq!(
+                    report.row_result,
+                    ReviewRowResult::Failed,
+                    "{name} on {frame}: {report:#?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_graphic_put_back_beside_its_time_brings_no_fade_colour() {
+    let raster = RESOLUTION;
+    let plain = {
+        let mut document = words_that_fade("fade_from_white", 50);
+        document.tracks[1].clips[0].transition_in = None;
+        document
+    };
+    let through = path(&[10, 22]);
+    let words = drawn(&mut renderer(&plain), &plain, TimeCode(8), &through).unwrap();
+    for from in ["fade_from_white", "fade_from_black"] {
+        let document = words_that_fade(from, 0);
+        let mut renderer = renderer(&document);
+        let at = TimeCode(12);
+        let staged = renderer
+            .stage_delivery_layers(
+                &document,
+                at,
+                raster,
+                RenderScale::FullResolution,
+                DecodeStrategy::Seek,
+            )
+            .unwrap();
+        let without = renderer
+            .render_staged_delivery(&document, at, raster, &staged, None)
+            .unwrap();
+        let injected = renderer
+            .stage_shot_layer_for_boundary(
+                &document,
+                &through,
+                (TimeCode(11), TimeCode(11)),
+                raster,
+            )
+            .unwrap()
+            .unwrap();
+        let with = renderer
+            .render_with_shot_layer_injected((&document, at, raster), &staged, &injected)
+            .unwrap();
+        assert_eq!(changed(&with, &without, raster), Some(words), "{from}");
     }
 }
 

@@ -56,6 +56,26 @@ fn a_frame_that_cannot_be_uncovered_keeps_the_other_findings() {
     assert_eq!(broken.element, Some(ClipId(22)));
     assert_eq!(broken.through, path(&[10]));
     assert_eq!(broken.frame_index, Some(4));
+
+    // The other use is still found right, or hidden by the version itself.
+    let report = check(&reviewed, &reviewed);
+    let ranges: Vec<_> = report.ranges.iter().map(seen).collect();
+    assert_eq!(report.row_result, ReviewRowResult::Unknown, "{report:#?}");
+    assert_eq!(ranges[0].1, ReviewRowResult::Unknown);
+    assert_eq!(
+        ranges[1],
+        (path(&[11, 22]), ReviewRowResult::Pass, [24, 34])
+    );
+    let mut covered = reviewed.clone();
+    let mut over = solid_clip(63, 10, BAR);
+    over.timeline_start = TimeCode(24);
+    covered.tracks.extend(tracks(80, vec![over]));
+    let report = check(&covered, &covered);
+    assert_eq!(report.row_result, ReviewRowResult::Failed, "{report:#?}");
+    let hidden = (report.findings.iter())
+        .find(|it| matches!(it.detail, OverlayFindingKind::HiddenUnderLayer { .. }))
+        .expect("what hides the other use is named");
+    assert_eq!(hidden.through, path(&[11]));
 }
 
 /// The search for the frames to probe resolves the whole project on every

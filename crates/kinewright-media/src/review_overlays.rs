@@ -997,7 +997,7 @@ fn compare_overlays(
                                 Ok(()) => {}
                                 Err(MediaError::Cancelled) => return Err(MediaError::Cancelled),
                                 Err(error) => {
-                                    stream_unknown = true;
+                                    state.render_unknown = true;
                                     report.push_finding(
                                         finding_cap,
                                         OverlayFinding {
@@ -1370,6 +1370,7 @@ fn compare_overlays(
         let element_status = if state.failed_frames > 0 {
             OverlayElementStatus::Failed
         } else if stream_unknown
+            || state.render_unknown
             || state.measurable_frames + state.unmeasurable_frames < schedule.expected_frames
         {
             any_unknown_element = true;
@@ -1581,6 +1582,8 @@ struct OverlayRunState {
     problem_frames: Range<u64>,
     /// What hides a graphic inside a composite shot.
     cover: shots::Cover,
+    /// A frame that would show what hides this graphic could not be drawn.
+    render_unknown: bool,
     measurable_frames: u64,
     unmeasurable_frames: u64,
     boundary_checked_frames: u64,
@@ -1599,6 +1602,7 @@ impl OverlayRunState {
         Self {
             problem_frames: 0..0,
             cover: shots::Cover::default(),
+            render_unknown: false,
             measurable_frames: 0,
             unmeasurable_frames: 0,
             boundary_checked_frames: 0,
