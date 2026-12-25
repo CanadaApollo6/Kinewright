@@ -432,11 +432,13 @@ pub(crate) struct KinewrightApp {
     import_report_open: bool,
     /// MO1 R25: the copy-attributes source clip, until the next copy.
     pub(crate) clip_attributes_clipboard: Option<ClipId>,
+    pub(crate) clip_clipboard: crate::clip_clipboard::ClipClipboard,
     /// MO1 R25: the open plan-a-move dialog, if any.
     pub(crate) motion_plan_dialog: Option<MotionPlanDialog>,
     pub(crate) sound_cue_dialog: Option<crate::sound_cue_ui::SoundCueDialog>,
     pub(crate) graphic_copy_dialog: Option<crate::graphic_copy_ui::GraphicCopyDialog>,
     pub(crate) template_fields_dialog: Option<crate::template_fields_ui::TemplateFieldsDialog>,
+    pub(crate) project_settings: Option<crate::project_settings_ui::ProjectSettingsDialog>,
     pub(crate) graphic_picker: crate::built_in_graphics_ui::GraphicPicker,
     /// MO2 R26: the open solo-strip dialog, if any.
     pub(crate) solo_dialog: Option<crate::solo_ui::SoloDialog>,
@@ -761,10 +763,12 @@ impl KinewrightApp {
             interchange_dialog: None,
             import_report_open: false,
             clip_attributes_clipboard: None,
+            clip_clipboard: crate::clip_clipboard::ClipClipboard::default(),
             motion_plan_dialog: None,
             sound_cue_dialog: None,
             graphic_copy_dialog: None,
             template_fields_dialog: None,
+            project_settings: None,
             graphic_picker: crate::built_in_graphics_ui::GraphicPicker::default(),
             solo_dialog: None,
             multicam: crate::sync_cameras_ui::Multicam::default(),
@@ -843,6 +847,7 @@ impl KinewrightApp {
                 height: resolution.1,
                 fps_numerator: fps.numerator(),
                 fps_denominator: fps.denominator(),
+                project_format: (resolution, fps),
                 delivery_aspect: None,
                 focus_x_percent: 50,
                 focus_y_percent: 50,
@@ -3950,6 +3955,10 @@ impl KinewrightApp {
             if let Some(dialog) = &mut self.template_fields_dialog {
                 dialog.observe_reply(self.projects[project_index].id, &notification);
             }
+            self.observe_paste_reply(project_index, &notification);
+            if let Some(dialog) = &mut self.project_settings {
+                dialog.observe_reply(self.projects[project_index].id, &notification);
+            }
             let event = match notification {
                 Ok(event) => event,
                 Err(kinewright_project::operation_actor::Refusal {
@@ -4070,6 +4079,7 @@ impl KinewrightApp {
                     self.projects[project_index].reconcile_source_state();
                     self.projects[project_index].keep_position_inside();
                     self.settle_made_shot(project_index);
+                    self.settle_paste(project_index, &previous_document, journal_command.as_ref());
                     if stepped_out && project_index == self.focused_project {
                         "The shot that was open is no longer in the project"
                             .clone_into(&mut self.status);
@@ -4129,14 +4139,16 @@ impl KinewrightApp {
                         if stepped_out {
                             // Said above, and it matters more than the edit.
                         } else if let Some(operation) = last_op {
-                            self.status = operation_status(&operation);
+                            self.status = edit_status(&operation, &previous_document, &doc);
                         } else {
                             match journal_command {
                                 Some(JournalCommand::DoBatch(operations)) => {
                                     self.status = match operations.last().map(Operation::edit) {
-                                        Some(track @ Operation::SetMotionTrack { .. }) => {
-                                            operation_status(track)
-                                        }
+                                        Some(
+                                            edit @ (Operation::SetMotionTrack { .. }
+                                            | Operation::PasteClips { .. }
+                                            | Operation::SetProjectFormat { .. }),
+                                        ) => edit_status(edit, &previous_document, &doc),
                                         _ => format!("Applied {} linked edits", operations.len()),
                                     };
                                 }
@@ -4191,6 +4203,7 @@ impl KinewrightApp {
                 Event::RevisionConflict { .. } | Event::QueryResult(_) => {}
             }
         }
+        self.forget_dropped_pastes();
 
         if self.projects.iter().any(|project| {
             project.document.media_pool.iter().any(|asset| {
@@ -4679,7 +4692,10 @@ impl eframe::App for KinewrightApp {
         }
         self.take_timeline_step(ui.ctx());
         self.update_edit_loop(ui.ctx());
-        if self.interchange_dialog.is_none() && !self.import_report_open {
+        if self.interchange_dialog.is_none()
+            && !self.import_report_open
+            && self.project_settings.is_none()
+        {
             self.keyboard_shortcuts(ui.ctx());
             self.import_dropped_files(ui.ctx());
         }
@@ -4725,6 +4741,7 @@ impl eframe::App for KinewrightApp {
         self.show_motion_plan_dialog(ui.ctx());
         self.show_sound_cue_dialog(ui.ctx());
         self.show_template_dialogs(ui.ctx());
+        self.show_project_settings(ui.ctx());
         self.show_solo_dialog(ui.ctx());
         self.show_sync_dialog(ui.ctx());
         self.finish_edit_loop_frame(ui.ctx());
@@ -4767,7 +4784,8 @@ impl KinewrightApp {
                         self.focused_mut().studio.mode = crate::studio::Mode::Studio;
                     }
                     self.file_menu(ui);
-                    ui.menu_button("Project", |ui| self.import_report_menu_item(ui));
+                    ui.menu_button("Edit", |ui| self.clipboard_menu(ui));
+                    ui.menu_button("Project", |ui| self.project_menu(ui));
                     self.view_menu(ui);
                     self.look_menu(ui);
                     if ui
@@ -5160,6 +5178,17 @@ pub(crate) fn operation_variant_name(operation: &Operation) -> String {
     rendered.split([' ', '(']).next().unwrap_or("").to_owned()
 }
 
+/// What an edit did, where that takes more than the edit to say.
+fn edit_status(operation: &Operation, before: &Document, after: &Document) -> String {
+    match operation.edit() {
+        Operation::SetProjectFormat { .. } => {
+            let rate = (before.fps != after.fps).then_some(after.fps);
+            crate::project_settings_ui::format_status(after.resolution, rate)
+        }
+        _ => operation_status(operation),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn operation_status(operation: &Operation) -> String {
     match operation {
@@ -5283,6 +5312,12 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
             [one] => format!("Moved clip {} to frame {}", one.clip, one.to),
             _ => format!("Moved {} clips", moves.len()),
         },
+        Operation::PasteClips { clips, .. } => {
+            format!("Pasted {} clip{}", clips.len(), plural_s(clips.len()))
+        }
+        Operation::SetProjectFormat {
+            resolution, fps, ..
+        } => crate::project_settings_ui::format_status(*resolution, Some(*fps)),
         Operation::MoveClip { clip, to, .. } => format!("Moved clip {clip} to frame {to}"),
         Operation::ThreePointEdit { mode, asset, .. } => {
             format!("Applied {mode:?} three-point edit from asset {asset}")
@@ -7534,10 +7569,12 @@ pub(crate) mod in1_tests {
             interchange_dialog: None,
             import_report_open: false,
             clip_attributes_clipboard: None,
+            clip_clipboard: crate::clip_clipboard::ClipClipboard::default(),
             motion_plan_dialog: None,
             sound_cue_dialog: None,
             graphic_copy_dialog: None,
             template_fields_dialog: None,
+            project_settings: None,
             graphic_picker: crate::built_in_graphics_ui::GraphicPicker::default(),
             solo_dialog: None,
             multicam: crate::sync_cameras_ui::Multicam::default(),
@@ -7604,6 +7641,7 @@ pub(crate) mod in1_tests {
                 height: 180,
                 fps_numerator: 25,
                 fps_denominator: 1,
+                project_format: ((320, 180), Rational::new(25, 1).unwrap()),
                 delivery_aspect: None,
                 focus_x_percent: 50,
                 focus_y_percent: 50,
@@ -12922,10 +12960,12 @@ mod in2b_tests {
             interchange_dialog: None,
             import_report_open: false,
             clip_attributes_clipboard: None,
+            clip_clipboard: crate::clip_clipboard::ClipClipboard::default(),
             motion_plan_dialog: None,
             sound_cue_dialog: None,
             graphic_copy_dialog: None,
             template_fields_dialog: None,
+            project_settings: None,
             graphic_picker: crate::built_in_graphics_ui::GraphicPicker::default(),
             solo_dialog: None,
             multicam: crate::sync_cameras_ui::Multicam::default(),
@@ -12992,6 +13032,7 @@ mod in2b_tests {
                 height: 180,
                 fps_numerator: 25,
                 fps_denominator: 1,
+                project_format: ((320, 180), Rational::new(25, 1).unwrap()),
                 delivery_aspect: None,
                 focus_x_percent: 50,
                 focus_y_percent: 50,

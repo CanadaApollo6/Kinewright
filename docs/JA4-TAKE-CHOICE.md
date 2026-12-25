@@ -1,8 +1,9 @@
 # JA-4: script alignment and durable take choice
 
-Status: **design accepted 2026-10-20** (revision 2). Implementation has not started. Every runtime,
-transcription, sync, resource, native Windows, connector and human gate is NOT RUN. Numerical limits
-are proposed targets until measurements replace them.
+Status: **design accepted 2026-10-20** (revision 2). The text search of S1 and S2 is built and described
+in [What is built](#what-is-built). Stored choices, acoustic checks, sync, the Studio screens and every other
+stage have not started. Windows support was dropped on 2026-12-21, so the Windows gates no longer apply.
+Numerical limits are proposed targets until measurements replace them.
 
 Part of job A (talking head) in the [product brief](PRODUCT-BRIEF-2026-10.md#programme-mapping).
 Its records, receipts and occurrence lineage belong to the [JA-1 Studio host](JA1-STUDIO-ORCHESTRATION.md).
@@ -16,6 +17,210 @@ October product brief, JA-4 rev1 and critic, JA-3 §§2–3, E1 and §§10–13,
 `docs/JA1-STUDIO-ORCHESTRATION.md` is the persistence and lineage authority.** It supersedes JA-3's older JA-1 references and the draft's pre-promotion loudness
 row. Bare review filenames below are under `target/review/ja/`. Repository claims cite source locations or document sections. Missing behavior deduced from source
 is labelled inferred. All six critic findings and recommended answers Q1–Q5 are accepted.
+
+## What is built
+
+Built on 2026-12-24. The agent gives a script and transcribed recordings to `get_script_takes` and gets
+every complete take of every script line. It picks one take per line and passes the ranges, in script order, to
+`plan_dialogue_assembly`. Nothing is stored, applied or picked automatically. The code is in
+`crates/kinewright-core/src/script_takes/` and `crates/kinewright-agent/src/server/script_takes.rs`.
+
+### Use it
+
+1. Transcribe the recordings with `get_transcripts`.
+2. Call `get_script_takes` with `expected_revision`, `script`, `format` (`markdown` or `plain_text`) and
+   `asset_ids`. Continue with `next_cursor` until it is null.
+3. If a line has the state `needs_answer`, call again with
+   `passages: [{"text": "[walk to the shed]", "role": "cue"}]`. The role can also be `speech`.
+4. Give each chosen `asset_id` and `source_range`, in script order, to `plan_dialogue_assembly`. That planner removes
+   fillers and shortens silence. Set `remove_fillers` to false when the script itself says "um", and set
+   `retained_pause_source_frames` when a pause should stay.
+
+| Line state | Meaning |
+| --- | --- |
+| `takes_found` | At least one clean take. `more_takes_possible` appears if a recording was not searched, or a limit stopped the search. |
+| `only_uncertain_takes` | The words were spoken, but every take has a reason not to use it unread. |
+| `no_complete_take` | Every recording was searched to the end and no complete take exists. This does not prove that the line was never spoken, because recognition can be wrong. |
+| `search_incomplete` | A limit was reached, for this line or for one that could show its takes are whole, or a recording has no transcript. The line is not missing. Search fewer `lines`, or transcribe the named asset. |
+| `needs_answer` | The line contains text that may be a cue or speech. |
+
+Clean takes are in `takes`, the others in `uncertain_takes` with their `reasons`: `cut_from_longer_sentence` (see
+[Clean and cut takes](#clean-and-cut-takes)) or `number_uncertain` (see [Numbers](#numbers)).
+
+Each take has the exact frames of its words (`word_range`), the same range with up to 100 ms of room on each side
+(`source_range`, always inside the recording), the words heard, its duration, the longest pause, added fillers, the
+neighbouring words, and how many later clean takes the recording has. `check` lists reasons to look closer:
+`long_pause` (over two seconds) and `word_times` (times that overlap, run backwards or lie outside the recording). No fact
+rates the performance.
+
+`near_misses_not_usable` explains up to three attempts for a line without a take, with the missing, added and different
+words. A changed number or negation is marked `critical`.
+
+### What counts as the same words
+
+- Case, punctuation and the style of apostrophe do not matter.
+- "Don't" is "do not", and "we're" is "we are". "It's" and "I'd" have two readings, so they match only themselves.
+- "Touch down" is "touchdown". Joins that could change the meaning, such as "not able" and "notable", are refused, and so
+  are joins with half of a contraction: "I'm Erica" does not contain "America".
+- One "um" or "uh" between two script words is allowed. Two in a row are not, and an "um" in the script is required.
+- Letter case is ignored, so "US" and "us" count as the same word.
+
+The number and contraction rules are English.
+
+### Clean and cut takes
+
+A take is clean only when its numbers are certain and nothing of its sentence is left out. Past any "um" or "uh", one of
+these must stand at each edge:
+
+- **The start or end of the recording.**
+- **A sentence end in the transcript.** Only one shape counts: a word, one `.` or some `!` and `?`, a space, at most one
+  opening quotation mark or bracket, and then a number or a word without a small first letter. A closing quotation mark or
+  bracket, a comma, a dash or a second full stop makes it unsure.
+- **A take of the script's neighbouring line:** the next line after the take, or the line before it in front. That take must
+  be whole, with certain numbers, and closed on its own far side. So lines read one after another without punctuation are all
+  clean, and one extra word at the start or end of such a run makes all of them uncertain. A line of fewer than three words
+  can stand there by chance, so it counts only between two other lines of the script. A number counts as one word.
+
+A full stop is unsure after:
+
+- a single letter, or a form with one inside ("J.", "p.m.", "Ph.D.");
+- a number that opens the sentence or comes before a digit ("5. Players", "3. 5");
+- an abbreviation from a list of common English ones, or any other short form without a vowel ("Dr.", "Blvd."). In a joined
+  word the last part counts, as in "Ex-Dr.". "TV." and "SEC." are ordinary words when the next sentence
+  begins in small letters, as in "I loved it";
+- a measure or day that is also a word, such as "sec", when it has a capital, and a measure or "no" beside a number.
+
+Every other take is cut from a longer sentence. The tool does not judge whether the missing words matter. It gives up to 12 of
+them on each cut side, as `before.left_out` and `after.left_out`, and the agent decides.
+
+| Script line | Recording | Answer |
+| --- | --- | --- |
+| "50 cents was left." | "The dollar and 50 cents was left." | Cut, `before.left_out` is "The dollar and" |
+| "He paid $50." | "He paid $50 to a friend." | Cut, `after.left_out` is "to a friend." |
+
+A pause proves nothing. Nor does a repeated start: "We won, we won ten" is a false start, but "half of half of the crowd
+left" is a quarter. An uncertain take can be whole: `"The crowd left." Then it rained.` has a closing quotation mark, so the
+agent has to read it.
+
+These can still be called clean while words are missing:
+
+- An abbreviation outside the list, before a capital.
+- A sentence with a question or exclamation mark in the middle and no other sign: "The crowd left? I asked."
+- One sentence of a longer quotation: `He never said, "It rained. The crowd left."`
+
+Japanese and Chinese full stops are not read. The script itself is split into lines with a shorter list, so "He played in the
+SEC. The scouts noticed." is two lines.
+
+A search of some `lines` gives each of them the same takes as a search of the whole script. It reads on outwards while a
+neighbouring line can still show that a take is not cut. If the limit stops it first, the line has the state
+`search_incomplete`.
+
+### Numbers
+
+A number phrase is every number, number word, sign and fraction that stand together, up to an ordinary word or the end of a
+sentence. A number is certain only when each phrase in the line and in the recording fits the grammar below, the take holds
+the whole phrase, and both sides have the same value. **Everything else is uncertain.** That is the default, so a form
+the grammar does not know gives `number_uncertain` or no take, and not a clean one.
+
+| Form | Examples |
+| --- | --- |
+| Digits, with groups of three and one decimal point | `104`, `1,012`, `4.5`, `.5` |
+| Spoken cardinal, with "and" only before its last part | "one hundred and four", "twenty-five hundred", "four point five" |
+| One scale word after digits or a decimal | `1.5 million`, "one point five million" |
+| One sign before a cardinal, "plus" after it, or "about" or "number" before any form | `-5`, "minus five", "negative five", `100+`, "about 70,000", `#1` |
+| One currency sign before, or one unit after | `$5` and "five dollars", `18%` and "eighteen percent" |
+| Ordinal | `21st` and "twenty-first", "third" |
+| Score, range, date, fraction, time, ratio | `24-17`, `9/11`, `1/2`, `6:30`, `16:9` |
+| Digits with letters, by exact letter case | `4K`, `90s`, `5M`, `$10K` |
+| Year in two parts | "nineteen ninety-nine", "twenty twenty-four" |
+| Part, alone or after a count | "half", "a third", "two thirds", "two and a half", "2 and 1/2" |
+| Number and ordinal side by side | "first two", "third quarter", "20 first downs" |
+| Two numbers side by side, when the writing parts them | "a 4.5 forty", "two 50-yard kicks" |
+| Rough counts | "a couple hundred", "half a dozen", "tens of thousands" |
+| A list of these with commas or "and" | "third and 8", "1, 2, and 3" |
+
+The full grammar is at the top of `crates/kinewright-core/src/script_takes/numbers.rs`.
+
+Some results of these rules:
+
+- The same value in digits and in words matches: `104` is "one hundred and four". A year in two parts matches only the same
+  words, because "twenty twenty-four" can also be a price or a time. `2.0` and `2` differ.
+- Two numbers that could be one are uncertain: "one twenty", "one thousand, five", "one hundred and two thousand".
+- A comma before a fraction starts a new item, so "2, and 1/2" is not "2 and 1/2". "One million twenty-five hundred" is
+  uncertain too, because a scale is only followed by a number below 1,000.
+- "Twenty first" without a hyphen is uncertain, because it may be 20 first downs. So is "twenty-second", which may be a time,
+  and "two hundred-yard games", which may be two games of 100 yards.
+- The text between two words is kept until it is classified. Sentence ends, commas, colons, semicolons, brackets, quotation
+  marks, long dashes and one hyphen inside a word are understood. Any other symbol beside a number makes it uncertain:
+  `2**3`, `~5`, `-(5)`, `x = 5`. So does a quotation mark right after a number, which may mean feet or inches. A hyphen or
+  short dash with spaces around it counts as a possible minus, so "yards - 12 more" is uncertain. Write a long dash or a
+  comma instead.
+- A hesitation inside a number, as in "twenty um five", makes it uncertain.
+
+### What counts as a cue
+
+Headings, comments, images, rules, `[pause]`, `[pause: 2s]` and brackets with a known name, such as
+`[chart: ...]`, `[card: ...]` or `[b-roll: ...]`, are cues. Inline code and brackets inside quotation marks are speech. Every
+other bracket, code block, table, tag and crossed-out passage waits for an answer. Bullets and list numbers are dropped,
+but only when the numbers count up from 1, so "18. Players" keeps its number. `*` and `_` are dropped only in pairs that
+Markdown reads as emphasis, and never between two digits.
+
+### Limits and measurements
+
+| Limit | Value |
+| --- | --- |
+| Script | 1 MiB, 2,000 lines, 50,000 words |
+| Recordings | 32 recordings, with or without a transcript, and 100,000 recognized words |
+| Search | 50 million comparisons and 100,000 takes, then `search_incomplete` |
+| Near misses | 100 million comparison steps for a page, lines of up to 512 words, three attempts |
+| Reply | 16 lines, under 64 KiB |
+
+Measured on 2026-12-25 with `cargo run --release -p kinewright-core --example script_takes_bench`, seven runs each, on a
+shared 8-core desktop with other builds running. The work is single-threaded and limited by the processor. The input is
+synthetic: 1,000 lines against 18,006 recognized words, which is two hours at 150 words a minute, with false starts,
+repeats and 50 lines that were never spoken. The search found exactly the 1,324 takes the generator had put there.
+
+| Work | Median | Range |
+| --- | --- | --- |
+| Read the script | 7.5 ms | 7.4 to 7.9 ms |
+| Search every line, 286,360 comparisons | 22.9 ms | 22.2 to 24.1 ms |
+| Explain 16 lines without a take | 135 ms | 135 to 136 ms |
+| Slowest input, stopped by the limit at 67 of 1,000 lines | 1.35 s | 1.34 to 1.35 s |
+| One line of 10,000 "um" against the same, stopped by the limit | 472 ms | 465 to 485 ms |
+
+Peak memory was 13 MiB for the whole process with the realistic input, about 8 MiB above its start, and 22 MiB with the
+slowest input. The search limit is lower than the 200 million in §12 because every page repeats the search.
+
+Tests cover ten hand-labelled synthetic recordings, 6,000 random cases against a separate brute-force matcher that also
+knows joined words and contractions, and 6,000 random numbers in digits and in words. A generator writes random number
+phrases, each with its value, and compares every line with every recording: 160,000 pairs in the normal suite, and more with
+`KINEWRIGHT_NUMBER_ROUNDS`. No certain number may pair two values or cover part of a phrase. Sixty ordinary sentences with
+numbers measure the cost of this caution: 59 are clean takes.
+
+A second generator invents whole sessions and knows which sentence every word belongs to: lines read in order, words of the same
+sentence around them, quotations and brackets with marks inside, trailing dots, joined abbreviations, title case and
+capitals. The normal suite reads 1,000 recordings, and `KINEWRIGHT_NUMBER_ROUNDS` reads more. No clean take may leave out part
+of a sentence, no surely whole take may be missed, and a search of some lines must agree with a search of all of them. In
+100,000 recordings with 360,319 takes, an earlier set of rules called 38,254 cut takes clean, and these rules none.
+
+The caution costs whole takes that come out uncertain. With marks it is 2.4% (1.5% before), and without marks 88% (72%
+before), because words between two lines then leave every line beside them open. When the speaker only reads lines in order
+without marks it is 37% (35% before). Those runs start or end with a line of one or two words, or hold an unclear number.
+
+In a synthetic session of ten lines with false starts, repeats and asides, 8 lines have a clean take with punctuation and none
+without it. That reply is 7 KiB and shows the words around every take.
+`chosen_script_takes_become_a_cut_in_script_order` goes from a script to a committed cut through the real MCP server.
+
+### How this differs from the design
+
+- The search runs from the start on each page and keeps nothing between calls. Stored progress, choices and pins belong
+  to S3.
+- Two readings that cover the same words, such as either of two "um"s, are one take.
+- Near misses compare the line with the whole recording, so the 256-word windows in §5.4 were not needed. They are only
+  worked out for the lines on the page. A wrong word costs 5 instead of 6, and 7 across a sentence end, so a wrong last
+  word is shown as wrong instead of missing.
+- A bracket needs an answer only when its name is unknown. The list of known names is longer than the three in §4.1.
+- Speech level, clipping and restarts are not measured. A long pause is reported and the take stays complete.
 
 ## 1. Outcome, scope and ownership
 

@@ -25,11 +25,11 @@ pub(crate) fn title(text: &str) -> ClipContent {
     })
 }
 
-fn clip(id: ClipId, content: ClipContent, at: i64, length: i64) -> Clip {
+pub(crate) fn clip(id: ClipId, content: ClipContent, at: i64, length: i64) -> Clip {
     Clip::showing(id, content, TimeCode::ZERO..TimeCode(length), TimeCode(at))
 }
 
-fn track(id: u64, clips: Vec<Clip>) -> Track {
+pub(crate) fn track(id: u64, clips: Vec<Clip>) -> Track {
     Track {
         id: TrackId(id),
         kind: TrackKind::Video,
@@ -56,7 +56,7 @@ fn shot(id: CompositeId, name: &str, fps: u32, layers: Vec<Clip>) -> CompositeSh
     }
 }
 
-fn project() -> Document {
+pub(crate) fn project() -> Document {
     let shown = |id, at| clip(ClipId(id), ClipContent::Composite(TEMPLATE), at, 60);
     let solid = ClipContent::Solid(BLUE);
     let document = Document {
@@ -189,7 +189,7 @@ impl Bench {
         Self::on(project())
     }
 
-    fn on(document: Document) -> Self {
+    pub(crate) fn on(document: Document) -> Self {
         let (mut app, engine) = in1_harness(document);
         in1_silence_media_events(&mut app);
         let ctx = egui::Context::default();
@@ -244,7 +244,7 @@ impl Bench {
         self.texts = crate::theme::painted_text(&output);
     }
 
-    fn shows(&self, text: &str) -> bool {
+    pub(crate) fn shows(&self, text: &str) -> bool {
         self.texts.iter().any(|shown| shown.contains(text))
     }
 
@@ -271,7 +271,7 @@ impl Bench {
         self.drag(at, at, draw);
     }
 
-    fn drag(&mut self, from: egui::Pos2, to: egui::Pos2, draw: Draw) {
+    pub(crate) fn drag(&mut self, from: egui::Pos2, to: egui::Pos2, draw: Draw) {
         let button = |pos, pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,

@@ -1,5 +1,7 @@
 pub(crate) mod overwrite;
 pub use overwrite::ClipMove;
+pub(crate) mod paste;
+pub use paste::PastedClip;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use schemars::JsonSchema;
@@ -567,6 +569,29 @@ pub enum Operation {
         #[serde(deserialize_with = "deserialize_required_matte")]
         #[schemars(required, with = "RequiredNullableMatte")]
         matte: Option<crate::TrackMatte>,
+    },
+    /// Put whole clips on tracks in one edit. Each has its new id, place and
+    /// link already chosen. `overwrite` replaces what they land on. `insert`
+    /// first opens one gap, from the first clip's start to the last one's end.
+    PasteClips {
+        mode: ThreePointMode,
+        clips: Vec<PastedClip>,
+        /// Clips of this timeline to take off it first, which makes it a move.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remove: Vec<ClipId>,
+    },
+    /// Set the picture size and frame rate of the whole project, also when it
+    /// is applied inside a shot. Shots that had the project's old size or rate
+    /// take the new one.
+    SetProjectFormat {
+        /// Width and height, each even and from 16 to 8192.
+        resolution: (u32, u32),
+        /// The rate can change only while nothing in the project counts frames.
+        fps: crate::Rational,
+        /// Crop footage about its middle, and fit stills again, so that they
+        /// keep their shape. Otherwise they are stretched over the new frame.
+        #[serde(default)]
+        keep_shapes: bool,
     },
 }
 
@@ -1225,6 +1250,18 @@ pub enum OpError {
     InvalidTrackMatte { clip: ClipId, reason: &'static str },
     #[error("track {track} is the matte for clip {clip}; clear that clip's track matte first")]
     TrackMatteInUse { track: TrackId, clip: ClipId },
+    #[error(
+        "{width}x{height} is not supported: each side must be an even number from {} to {}",
+        crate::PROJECT_SIDE_RANGE.start(), crate::PROJECT_SIDE_RANGE.end()
+    )]
+    UnsupportedProjectSize { width: u32, height: u32 },
+    #[error(
+        "the frame rate must be from 1 to {} frames per second",
+        crate::PROJECT_MAX_FPS
+    )]
+    UnsupportedProjectRate,
+    #[error("the frame rate cannot change while the project has {0}")]
+    ProjectRateInUse(&'static str),
     #[error("link id space is exhausted")]
     LinkIdExhausted,
     #[error("link operation requires at least {minimum} clip(s)")]
@@ -1895,6 +1932,16 @@ fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<(), OpError> 
             doc.enter(previous)?;
             Ok(())
         }
+        Operation::PasteClips {
+            mode,
+            clips,
+            remove,
+        } => paste::apply(doc, *mode, clips, remove),
+        Operation::SetProjectFormat {
+            resolution,
+            fps,
+            keep_shapes,
+        } => crate::project_format::set(doc, *resolution, *fps, *keep_shapes),
     }
 }
 
@@ -3889,6 +3936,18 @@ fn ripple_insert_gap_for_tracks(
     at: TimeCode,
     duration: TimeCode,
 ) -> Result<(), OpError> {
+    ripple_insert_for_tracks(doc, target_track_ids, at, duration, |_| Ok(()))
+}
+
+/// Open a gap and `fill` it. Track automation moves last, because it is
+/// clamped to the end of the project with the filled gap.
+fn ripple_insert_for_tracks(
+    doc: &mut Document,
+    target_track_ids: &[TrackId],
+    at: TimeCode,
+    duration: TimeCode,
+    fill: impl FnOnce(&mut Document) -> Result<(), OpError>,
+) -> Result<(), OpError> {
     if at < TimeCode::ZERO {
         return Err(OpError::NegativeTimelinePosition(at));
     }
@@ -3918,11 +3977,14 @@ fn ripple_insert_gap_for_tracks(
                 .ok_or(OpError::TimeOverflow)?;
         }
     }
-    doc.recompute_duration()?;
-    let project_duration = doc.duration;
+    fill(doc)?;
+    // A paste that also removes clips can end sooner than before. Keys move
+    // first, so that none is cut off at the place it leaves.
+    let project_duration = doc.clips_end()?;
     ripple_track_automation(doc, &rippled, |curve| {
         ripple_insert_curve(curve, at, duration, project_duration)
     });
+    doc.recompute_duration()?;
     shift_markers_right(&mut doc.markers, at, duration)?;
     Ok(())
 }
@@ -6605,7 +6667,9 @@ impl OpError {
             | Self::TransitionUnsupportedOnAdjustment { .. }
             | Self::InvalidCompositeName { .. }
             | Self::InvalidTemplateFields { .. }
-            | Self::NestedInComposite { .. } => IncidentFamily::Malformed,
+            | Self::NestedInComposite { .. }
+            | Self::UnsupportedProjectSize { .. }
+            | Self::UnsupportedProjectRate { .. } => IncidentFamily::Malformed,
             Self::DuplicateAsset { .. }
             | Self::DuplicateBin { .. }
             | Self::DuplicateBinAsset { .. }
@@ -6683,7 +6747,8 @@ impl OpError {
             | Self::LinkAcrossTimelines { .. }
             | Self::CompositeNotBreakable { .. }
             | Self::InvalidTrackMatte { .. }
-            | Self::TrackMatteInUse { .. } => IncidentFamily::Structure,
+            | Self::TrackMatteInUse { .. }
+            | Self::ProjectRateInUse { .. } => IncidentFamily::Structure,
             Self::SourceFingerprintIncomplete { .. }
             | Self::InvalidSourceFingerprintHash { .. }
             | Self::InvalidSourceFingerprintByteLength { .. }
@@ -6863,7 +6928,9 @@ impl Operation {
             | Self::SetTemplateFields { .. }
             | Self::RemoveComposite { .. }
             | Self::MakeComposite { .. }
-            | Self::BreakComposite { .. } => IncidentSubject::Project,
+            | Self::BreakComposite { .. }
+            | Self::PasteClips { .. }
+            | Self::SetProjectFormat { .. } => IncidentSubject::Project,
             // Whatever the edit inside the shot is about.
             Self::InComposite { operation, .. } => operation.incident_subject(),
         }
@@ -6994,7 +7061,7 @@ mod tests {
     /// another fails here instead of cancelling out against another move
     /// (review-2 S4, review-1 N2). It is transcribed from
     /// `docs/IN1B-ERROR-MIGRATION.md`'s Appendix A, not from the accessor.
-    const APPENDIX_A: [(&str, &str); 189] = [
+    const APPENDIX_A: [(&str, &str); 192] = [
         ("InvalidMotionTrack", "Malformed"),
         ("MissingMotionTrack", "Missing"),
         ("MotionTrackInUse", "Structure"),
@@ -7173,6 +7240,8 @@ mod tests {
         ("InvalidCompositeName", "Malformed"),
         ("InvalidTemplateFields", "Malformed"),
         ("NestedInComposite", "Malformed"),
+        ("UnsupportedProjectSize", "Malformed"),
+        ("UnsupportedProjectRate", "Malformed"),
         ("DuplicateComposite", "Duplicate"),
         ("NotACompositeClip", "Placement"),
         ("MissingComposite", "Missing"),
@@ -7183,6 +7252,7 @@ mod tests {
         ("TrackMatteInUse", "Structure"),
         ("CompositeNotMakeable", "Structure"),
         ("LinkAcrossTimelines", "Structure"),
+        ("ProjectRateInUse", "Structure"),
         ("TrackIdExhausted", "Internal"),
         ("CompositeIdExhausted", "Internal"),
     ];
@@ -7193,7 +7263,7 @@ mod tests {
     /// Read off `Operation`'s own declaration — which id fields the variant
     /// carries — rather than off the accessor, so a variant that answers with
     /// the wrong kind fails here (review-2 S4).
-    const OPERATION_SUBJECTS: [(&str, &str); 79] = [
+    const OPERATION_SUBJECTS: [(&str, &str); 81] = [
         ("SetMotionTrack", "Project"),
         ("AddAsset", "Asset"),
         ("RelinkAsset", "Asset"),
@@ -7273,6 +7343,8 @@ mod tests {
         ("BreakComposite", "Project"),
         ("InComposite", "Inner"),
         ("SetClipTrackMatte", "Clip"),
+        ("PasteClips", "Project"),
+        ("SetProjectFormat", "Project"),
     ];
 
     /// `IN1b` §9 clause 1: the match is exhaustive over all `OpError`
@@ -7301,10 +7373,10 @@ mod tests {
             .collect();
         assert_eq!(
             declared.len(),
-            189,
-            "Appendix A names 189 distinct variants"
+            192,
+            "Appendix A names 192 distinct variants"
         );
-        assert_eq!(implemented.len(), 189, "the accessor names 189 variants");
+        assert_eq!(implemented.len(), 192, "the accessor names 192 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),
@@ -7532,8 +7604,8 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 79, "`Operation` has 79 distinct variants");
-        assert_eq!(implemented.len(), 79, "the accessor covers every variant");
+        assert_eq!(declared.len(), 81, "`Operation` has 81 distinct variants");
+        assert_eq!(implemented.len(), 81, "the accessor covers every variant");
         for (variant, kind) in &declared {
             assert_eq!(
                 implemented.get(variant),

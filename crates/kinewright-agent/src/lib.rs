@@ -78,6 +78,7 @@ mod motion;
 mod muse;
 /// Studio command kernel. Persistence remains disabled until the S3 H1 handoff.
 pub mod orchestration;
+mod project_format;
 mod protocol;
 mod usage_observer;
 #[cfg(feature = "eval-harness")]

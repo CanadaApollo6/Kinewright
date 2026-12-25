@@ -550,39 +550,11 @@ pub(crate) fn sound_segments(
     Ok(segments)
 }
 
-/// Maximal contiguous clip-local runs of `[start, end)` where
-/// [`Clip::is_enabled_at`] holds (MO1 R5).
-///
-/// Per-frame evaluation is the exact semantics: the ≥ 1 test resolves every
-/// frame of an enable curve, including mid-ramp frames. Static clips need
-/// no frame walk.
+/// The clip-local runs of `[start, end)` at which a clip is on, see
+/// [`Clip::enabled_runs`].
 #[must_use]
 pub fn enabled_clip_runs(clip: &Clip, start: TimeCode, end: TimeCode) -> Vec<(TimeCode, TimeCode)> {
-    if start >= end {
-        return Vec::new();
-    }
-    if clip.enabled_curve.is_none() {
-        return if clip.enabled {
-            vec![(start, end)]
-        } else {
-            Vec::new()
-        };
-    }
-    let mut runs = Vec::new();
-    let mut cursor = start.0;
-    while cursor < end.0 {
-        if !clip.is_enabled_at(TimeCode(cursor)) {
-            cursor += 1;
-            continue;
-        }
-        let run_start = cursor;
-        cursor += 1;
-        while cursor < end.0 && clip.is_enabled_at(TimeCode(cursor)) {
-            cursor += 1;
-        }
-        runs.push((TimeCode(run_start), TimeCode(cursor)));
-    }
-    runs
+    clip.enabled_runs(start, end)
 }
 
 fn source_on_track(

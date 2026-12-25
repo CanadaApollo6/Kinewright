@@ -202,6 +202,8 @@ mod mo5_fixtures;
 mod multicam_fixtures;
 #[cfg(test)]
 mod multicam_tests;
+#[cfg(test)]
+mod paste_fixtures;
 /// PF1 W-0/W-1: the shared performance workloads (MO2 R28's and PF1's).
 #[cfg(test)]
 mod perf_fixtures;
@@ -220,6 +222,10 @@ mod pf1_harness;
 mod pf1_s2c_fixtures;
 #[cfg(test)]
 mod pf1_s2c_witness;
+#[cfg(test)]
+mod project_format_fixtures;
+#[cfg(test)]
+mod project_format_layout;
 mod still_orientation;
 
 use ffmpeg_next as ffmpeg;

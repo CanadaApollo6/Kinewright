@@ -356,28 +356,6 @@ pub(crate) fn default_name(document: &Document) -> String {
         .expect("one more name than there are shots leaves one free")
 }
 
-/// Whether showing `shot` on `timeline` would make it contain itself.
-fn would_contain_itself(document: &Document, shot: CompositeId, timeline: CompositeId) -> bool {
-    let mut seen = BTreeSet::new();
-    let mut waiting = vec![shot];
-    while let Some(next) = waiting.pop() {
-        if next == timeline {
-            return true;
-        }
-        if seen.insert(next)
-            && let Some(shot) = document.composite_timeline(next)
-        {
-            waiting.extend(
-                shot.tracks
-                    .iter()
-                    .flat_map(|track| &track.clips)
-                    .filter_map(|clip| clip.content.composite()),
-            );
-        }
-    }
-    false
-}
-
 /// Whether a shot has sound on its tracks of `kind`. A clip on a video track
 /// plays what is on the shot's video tracks, and one on an audio track plays
 /// what is on its audio tracks.
@@ -585,7 +563,7 @@ fn sound_operations(document: &Document, picture: ClipId) -> Result<Vec<Operatio
 }
 
 /// Why core refused an edit to a shot, for a person.
-fn refusal(document: &Document, error: &OpError) -> String {
+pub(crate) fn refusal(document: &Document, error: &OpError) -> String {
     let name = |shot: &CompositeId| {
         document.composite_name(*shot).map_or_else(
             || "This shot".to_owned(),
@@ -622,6 +600,9 @@ fn refusal(document: &Document, error: &OpError) -> String {
         ),
         OpError::NotACompositeClip(_) => {
             "Select one composite shot, with its sound if it has any.".to_owned()
+        }
+        OpError::InvalidTrackMatte { reason, .. } => {
+            format!("That track matte cannot be used: {reason}.")
         }
         other => other.to_string(),
     }
@@ -1107,7 +1088,7 @@ impl KinewrightApp {
     ) {
         let open = self.focused().open_timeline();
         let used = times_used(document, shot.id);
-        let inside_itself = would_contain_itself(document, shot.id, open);
+        let inside_itself = document.composite_shows(shot.id, open);
         let texture = self.shot_thumbnail(ui.ctx(), shot.id);
         theme::card_frame(open == shot.id).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1291,4 +1272,4 @@ fn paint_shot_picture(ui: &egui::Ui, rect: egui::Rect, texture: Option<&egui::Te
 
 #[cfg(test)]
 #[path = "shots_tests.rs"]
-mod tests;
+pub(crate) mod tests;

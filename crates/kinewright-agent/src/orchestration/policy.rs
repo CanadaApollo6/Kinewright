@@ -45,6 +45,7 @@ macro_rules! operation_names {
             match operation {
                 Operation::OverwriteMove { .. } => "overwrite_move",
                 Operation::SetMotionTrack { .. } => "set_motion_track",
+                Operation::PasteClips { .. } => "paste_clips",
                 $(Operation::$variant { .. } => $name),+
             }
         }
@@ -91,6 +92,7 @@ operation_names! {
     RemoveComposite => "remove_composite", AddCompositeClip => "add_composite_clip",
     MakeComposite => "make_composite", BreakComposite => "break_composite",
     InComposite => "in_composite", SetClipTrackMatte => "set_clip_track_matte",
+    SetProjectFormat => "set_project_format",
 }
 
 #[derive(Clone, Copy)]
@@ -625,6 +627,12 @@ impl TaskPolicy {
             }
             Operation::OverwriteMove { .. } => {
                 return Err("overwrite drops require the timeline editor".into());
+            }
+            Operation::PasteClips { .. } => {
+                return Err("Pasting whole clips requires project-wide editing access.".into());
+            }
+            Operation::SetProjectFormat { .. } => {
+                return Err("The project's format requires project-wide editing access.".into());
             }
             Operation::MoveClip { clip, to_track, .. } => {
                 self.allow(Domain::Editorial)?;

@@ -78,6 +78,66 @@ Hold **Alt** to bypass snapping during a roll or slide. If a trim would
 run past the available media or land between source frames at a different
 frame rate, the timeline explains why it cannot apply the edit.
 
+## Copy and paste clips
+
+People use [the clipboard keys](M13-EDITING-ERGONOMICS.md#copy-cut-paste-and-duplicate).
+An agent calls `plan_paste_clips` through `invoke_capability`. This prepares copies of
+two linked clips at frame 300 of composite shot 2:
+
+```json
+{
+  "expected_revision": 7,
+  "clips": [4, 5],
+  "at": 300,
+  "to_composite": 2
+}
+```
+
+List linked picture and sound together, because a link to a clip that is not in the list
+is dropped. A clip with a track matte needs clips of its matte track in the list when it
+goes to another timeline. Leave out `to_composite` to stay on the clips' own timeline, or pass 0 for
+the main one. `mode` is `overwrite` unless you ask for `insert`, which moves later
+clips along. `cut` also removes the originals, and the person is asked first. A cut to
+another timeline can make the first one shorter, and its automation is then cut to the
+new end.
+
+The answer lists the new clip IDs, any tracks it adds, and the clips it replaces
+(`replaced_clips`) or cuts into (`shortened_clips`). Commit `prepared_edit_plan` with
+`commit_edit_plan`.
+
+## Picture size and frame rate
+
+`get_timeline_state` starts with the project's size and rate. `set_project_format` changes
+them, on its own or in a prepared plan:
+
+```json
+{
+  "op": "set_project_format",
+  "resolution": [1080, 1920],
+  "fps": {"numerator": 30, "denominator": 1},
+  "keep_shapes": true
+}
+```
+
+Send both values, and repeat the one that stays. Without `keep_shapes`, footage is stretched
+over a frame of another shape. The preview of the prepared plan has a `size_change` with the
+clips this crops or stretches, the layers that move with their place and size in pixels
+before and after, and what `to_check` afterwards. It is left out when no step changes the
+size. Each list has a `total` and at most 100 entries.
+
+A plan can change the size more than once. Each step is then compared with the project as
+the steps before it leave it, so clips the plan adds count too. A clip is listed once for
+each thing that happens to it: one that is cropped by a first step and stretched by a second
+is in both `cropped_or_fitted_clips` and `stretched_clips`. A moved layer has its place
+before the first change and after the last.
+
+When the project has clips, the person is asked before the format changes, with the old and
+the new one named. They are asked as well about a plan that changes the format and changes it
+back, because crops and new shot sizes stay. The rate is refused, with the reason,
+while the project has clips or anything else that counts frames. See
+[what a new size does](M13-EDITING-ERGONOMICS.md#picture-size-and-frame-rate). Studio tasks
+cannot change the format, and an investigator cannot propose it.
+
 ## Loop an edit point
 
 In the desktop editor, park the playhead near a cut and press
