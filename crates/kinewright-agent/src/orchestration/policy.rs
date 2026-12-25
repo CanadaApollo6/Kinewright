@@ -5,7 +5,8 @@
 //! `effect:2:3` (clip then effect), `asset:4`, `bus:5`, `mix:1`, `marker:6`,
 //! `bin:7`, `string_out:8`, `sync_group:9`, `lut:10`, `composite:11`, or
 //! `document`. An edit inside a composite shot needs that shot's
-//! `composite:11` and everything the same edit needs outside one. Tracks use
+//! `composite:11` and everything the same edit needs outside one. An edit that
+//! moves a clip needs every layer that follows it. Tracks use
 //! `track:1`; the routing closure uses `track:1` and `bus:5`. Fields use model
 //! names such as `clip.audio_gain_tenth_db`, `track.clips`, `mix.gain_tenth_db`,
 //! `effect.parameters.percent`, and `effect.keyframes.percent`. Collection
@@ -20,8 +21,8 @@ use std::{
 };
 
 use kinewright_core::{
-    AudioBusId, Clip, ClipId, ColorNodeKind, CompositeId, CompositeShot, Document, Effect,
-    EffectId, MAIN_TIMELINE, Operation, Track, TrackId, TrackKind, apply_batch,
+    AudioBusId, CarriedLayers, Clip, ClipId, ColorNodeKind, CompositeId, CompositeShot, Document,
+    Effect, EffectId, MAIN_TIMELINE, Operation, Track, TrackId, TrackKind, apply_batch,
     effect_compatibility_stage, effect_descriptor, is_audio_effect,
 };
 use serde::Serialize;
@@ -988,19 +989,40 @@ impl TaskPolicy {
         after: &Document,
         tracks: &mut BTreeSet<TrackId>,
     ) -> Result<(), String> {
+        let layers = CarriedLayers::between(before, after);
         let shots = changed_shots(before, after);
         let carried = if shots.is_empty() {
             BTreeSet::new()
         } else {
             carried_effects(before, after)
         };
-        self.validate_timeline_changes(before, after, tracks, &carried)?;
+        let repointed = &layers.repointed;
+        self.validate_timeline_changes(before, after, tracks, &carried, repointed)?;
         for id in shots {
             self.shot(id)?;
             let (before, after) = shot_pair(before, after, id)?;
-            self.validate_timeline_changes(&before, &after, tracks, &carried)?;
+            self.validate_timeline_changes(&before, &after, tracks, &carried, repointed)?;
         }
+        self.validate_carried(after, &layers.moved)?;
         self.validate_showing(before, after)
+    }
+
+    /// An edit that moves a clip takes along everything that follows it, so it
+    /// needs each of those layers and their tracks as well.
+    fn validate_carried(&self, after: &Document, moved: &[ClipId]) -> Result<(), String> {
+        let mut left: BTreeSet<_> = moved.iter().copied().collect();
+        for id in timeline_ids(after) {
+            if left.is_empty() {
+                break;
+            }
+            let view = opened(after, id)?;
+            for clip in view.timeline().video_clips() {
+                if left.remove(&clip.id) {
+                    self.clip(&view, clip.id, &mut BTreeSet::new())?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// An edit inside a shot changes every clip that shows it, through any shots
@@ -1140,9 +1162,19 @@ impl TaskPolicy {
         after: &Document,
         tracks: &mut BTreeSet<TrackId>,
         carried: &BTreeSet<String>,
+        repointed: &[ClipId],
     ) -> Result<(), String> {
-        let old = timeline_objects(before)?;
-        let new = timeline_objects(after)?;
+        let mut old = timeline_objects(before)?;
+        let mut new = timeline_objects(after)?;
+        // A cut gave these another part of the clip they followed, which leaves
+        // them where they were.
+        for clip in repointed {
+            for objects in [&mut old, &mut new] {
+                if let Some(clip) = objects.get_mut(&format!("clip:{clip}")) {
+                    clip.remove("parent");
+                }
+            }
+        }
         for key in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
             let left = old.get(key);
             let right = new.get(key);
@@ -2101,6 +2133,8 @@ mod tests {
             },
         }
     }
+
+    mod followers;
 
     fn audio(clip: u64, gain: i32) -> Operation {
         Operation::SetClipAudio {
