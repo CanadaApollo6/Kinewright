@@ -359,10 +359,11 @@ mod tests {
     #[test]
     fn enable_runs_intersect_through_wrappers_and_silent_clips_are_ignored() {
         let mut leaf = media(20, 11..31, 0);
-        leaf.enabled_curve = Some(enabled(&[(0, 1), (10, 0), (14, 1)]));
+        leaf.enabled_curve = Some(Box::new(enabled(&[(0, 1), (10, 0), (14, 1)])));
         let mut doc = document(vec![track(3, TrackKind::Audio, vec![leaf])], 20);
         wrap(&mut doc, 1, 0..20, 0);
-        doc.tracks[0].clips[0].enabled_curve = Some(enabled(&[(0, 1), (5, 0), (8, 1), (18, 0)]));
+        doc.tracks[0].clips[0].enabled_curve =
+            Some(Box::new(enabled(&[(0, 1), (5, 0), (8, 1), (18, 0)])));
         for (id, silent) in [
             (
                 2,
@@ -407,7 +408,7 @@ mod tests {
     #[test]
     fn mixed_rate_seek_preserves_the_full_enabled_run_clock() {
         let mut leaf = media(20, 12..62, 0);
-        leaf.enabled_curve = Some(enabled(&[(0, 0), (23, 1)]));
+        leaf.enabled_curve = Some(Box::new(enabled(&[(0, 0), (23, 1)])));
         let mut doc = document(vec![track(3, TrackKind::Audio, vec![leaf])], 48);
         doc.fps = Rational::new(24, 1).unwrap();
         doc.media_pool[0].fps = Rational::new(25, 1).unwrap();

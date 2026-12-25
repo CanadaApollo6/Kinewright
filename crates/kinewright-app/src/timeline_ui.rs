@@ -2419,6 +2419,9 @@ impl KinewrightApp {
                             {
                                 paint_speed_badge(&painter, draw_rect, clip.speed_percent);
                             }
+                            crate::track_matte_ui::paint_clip_badge(
+                                &painter, &document, clip, draw_rect,
+                            );
                             if let Some(band) = envelope_kind
                                 .filter(|_| envelope_shown)
                                 .and_then(|kind| envelope_band_rect(draw_rect, kind))
@@ -3044,6 +3047,7 @@ fn paint_track_labels(
         icon.image(size::ICON_SM)
             .tint(color::TEXT_MUTED)
             .paint_at(ui, icon_rect);
+        crate::track_matte_ui::paint_track_mark(ui, document, track, icon_rect);
 
         if let Some(operation) = paint_mix_toggles(ui, &painter, lane, document, track) {
             pending_operations = Some(vec![operation]);
@@ -5432,6 +5436,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         };
         Document {
             investigator: None,
@@ -5764,6 +5769,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 },
                 Clip {
                     enabled: true,
@@ -5783,6 +5789,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 },
             ],
         });
@@ -6524,10 +6531,10 @@ mod tests {
         assert_eq!(key_lane_diamonds(clip, TimeCode(30)), [0, 15, 29]);
 
         let mut with_clip_curve = document.clone();
-        with_clip_curve.tracks[0].clips[0].enabled_curve = Some(AutomationCurve {
+        with_clip_curve.tracks[0].clips[0].enabled_curve = Some(Box::new(AutomationCurve {
             motion: None,
             keyframes: vec![lane_key(7, 1)],
-        });
+        }));
         assert_eq!(
             key_lane_diamonds(&with_clip_curve.tracks[0].clips[0], TimeCode(30)),
             [0, 15, 29],
@@ -7614,6 +7621,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         };
         let second =
             map_project_duration_to_source(TimeCode::ZERO, TimeCode(30), asset_fps, project_fps)
@@ -7945,6 +7953,7 @@ mod tests {
                         speed_percent: 100,
                         audio_gain_curve: None,
                         blend_mode: kinewright_core::BlendMode::Normal,
+                        track_matte: None,
                     }],
                 },
             ],
@@ -8488,6 +8497,7 @@ pub(crate) mod mo2_tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         }
     }
 

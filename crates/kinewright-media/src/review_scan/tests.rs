@@ -591,6 +591,7 @@ fn clip(id: u64, asset: AssetId, source: Range<u64>, at: u64) -> Clip {
         speed_percent: 100,
         audio_gain_curve: None,
         blend_mode: BlendMode::Normal,
+        track_matte: None,
     }
 }
 
@@ -2524,7 +2525,7 @@ fn ja1_s5a_fix2_pan_law_and_enable_curves_are_modelled() {
         |document, _| {
             let clip = &mut document.tracks[0].clips[0];
             clip.enabled = false;
-            clip.enabled_curve = Some(kinewright_core::AutomationCurve {
+            clip.enabled_curve = Some(Box::new(kinewright_core::AutomationCurve {
                 motion: None,
                 keyframes: vec![kinewright_core::Keyframe {
                     at: TimeCode::ZERO,
@@ -2533,7 +2534,7 @@ fn ja1_s5a_fix2_pan_law_and_enable_curves_are_modelled() {
                     tangent_in: 0,
                     tangent_out: 0,
                 }],
-            });
+            }));
         },
         |_| {},
     )

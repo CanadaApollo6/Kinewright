@@ -17,6 +17,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::operation::{clear_track_range, validate_clip_selection};
+use crate::track_matte;
 use crate::{
     AudioMix, Clip, ClipContent, ClipId, Document, LinkId, Marker, OpError, PanLaw, Rational,
     TimeCode, Track, TrackId, TrackKind, TrackMix, model::CompositeId, rebase_clip_curve,
@@ -679,13 +680,13 @@ fn most_layers(timeline: Timeline<'_>, known: &mut BTreeMap<CompositeId, usize>)
         return *layers;
     }
     let mut layers = 0_usize;
+    let mut tracks = BTreeMap::new();
     for track in timeline.tracks {
-        let mut most = usize::from(!track.clips.is_empty());
-        for id in composites_on(std::slice::from_ref(track)) {
-            if let Some(shot) = timeline.project.composite_timeline(id) {
-                most = most.max(most_layers(shot, known));
-            }
-        }
+        let mut shot_layers = |id| {
+            let shot = timeline.project.composite_timeline(id);
+            shot.map_or(0, |shot| most_layers(shot, known))
+        };
+        let most = track_matte::most_layers(timeline, track.id, &mut tracks, &mut shot_layers);
         layers = layers.saturating_add(most);
     }
     known.insert(timeline.id, layers);
@@ -987,11 +988,18 @@ pub(crate) fn make_composite(
     }
     let span = start..end;
     let stacking = Stacking::of(doc, &selected)?;
+    let mattes = track_matte::Making::of(doc, &selected)?;
 
     unlink_split_groups(doc, &selected);
     let moved = move_clips_inside(doc, &selected, start)?;
     let shot = doc.composites.last_mut().expect("the shot added above");
     shot.duration = end.checked_sub(start).ok_or(OpError::TimeOverflow)?;
+    let inner = moved
+        .iter()
+        .map(|track| (track.outer, track.inner))
+        .collect();
+    let inside = shot.tracks.iter_mut().flat_map(|track| &mut track.clips);
+    track_matte::rename(inside, &inner);
 
     let routed: Vec<_> = (moved.iter())
         .filter(|track| heard.contains(&track.outer))
@@ -1031,7 +1039,7 @@ pub(crate) fn make_composite(
             });
             first_free(doc, alike, &span)?
         };
-        shown_on.push(match (place, route) {
+        let shown = match (place, route) {
             (Some(track), _) => track,
             (None, Some(route)) if !mix_inside => {
                 let track = insert_track_above(doc, above)?;
@@ -1039,7 +1047,12 @@ pub(crate) fn make_composite(
                 track
             }
             (None, _) => insert_track_above(doc, above)?,
-        });
+        };
+        if kind == TrackKind::Video {
+            let alone = (outer.len() == 1).then_some(*last);
+            mattes.check(shown, &span, alone)?;
+        }
+        shown_on.push(shown);
     }
     if mix_inside {
         let playing: Vec<_> = (shown_on.iter().copied())
@@ -1376,13 +1389,17 @@ pub(crate) fn break_composite(doc: &mut Document, clips: &[ClipId]) -> Result<()
     }
 
     let mut links = BTreeMap::new();
+    let mut landed = BTreeMap::new();
     for (outer, _) in &shown {
         let kind = doc.tracks[track_index(doc, *outer)?].kind;
+        let shapes = track_matte::used_during(doc.timeline(), *outer, &(at..until))?;
         let outer_route = AudioRoute::of(&doc.audio_mix, *outer);
         let mut below = *outer;
         let mut first = true;
         for track in &inside.tracks {
-            if track.kind != kind || track.clips.is_empty() {
+            // An empty track still matters to a clip that uses it as a matte.
+            let used = inside.timeline().matte_users(track.id).next().is_some();
+            if track.kind != kind || (track.clips.is_empty() && !used) {
                 continue;
             }
             let route = AudioRoute::of(&inside.audio_mix, track.id);
@@ -1408,6 +1425,13 @@ pub(crate) fn break_composite(doc: &mut Document, clips: &[ClipId]) -> Result<()
                 }
                 target
             };
+            if shapes && target != *outer {
+                return Err(OpError::CompositeNotBreakable {
+                    clip: shown[0].1.id,
+                    reason: "another clip uses its track as a matte, and its layers would not fit on one track",
+                });
+            }
+            landed.insert(track.id, target);
             first = false;
             below = target;
             for clip in &track.clips {
@@ -1431,6 +1455,8 @@ pub(crate) fn break_composite(doc: &mut Document, clips: &[ClipId]) -> Result<()
             }
         }
     }
+    let copies = doc.tracks.iter_mut().flat_map(|track| &mut track.clips);
+    track_matte::rename(copies, &landed);
     // Last, so that no copy takes the id of a clip it replaces.
     for track in &mut doc.tracks {
         track.clips.retain(|clip| !clips.contains(&clip.id));
@@ -1501,6 +1527,9 @@ fn check_breakable(doc: &Document, shown: &[(TrackId, Clip)]) -> Result<Composit
         }
         if !audio && (!clip.effects.is_empty() || !clip.blend_mode.is_normal()) {
             return refuse("it has effects or a blend mode of its own");
+        }
+        if clip.track_matte.is_some() {
+            return refuse("it has a track matte of its own");
         }
         let heard = (shot.tracks.iter())
             .filter(|track| track.kind == kind)
