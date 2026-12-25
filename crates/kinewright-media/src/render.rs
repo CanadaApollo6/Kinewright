@@ -12,8 +12,8 @@ use kinewright_core::{
     AssetId, BlendMode, ClipId, ColorBitDepth, ColorDescription, ColorMatrix, ColorPrimaries,
     ColorProvenance, ColorRange, ColorSourceProfileAssumption, ColorTransfer, ColorWhitePoint,
     Document, Effect, EffectId, EffectUniform, FrameTexture, LinearRgbaImage, MatteChannel,
-    MatteProofError, MediaError, MediaSourceFingerprint, Rational, SourceColorRefusal, TimeCode,
-    Title, TrackId, classify_source_with_assumption, effect_descriptor,
+    MatteProofError, MediaError, MediaSourceFingerprint, Rational, ShapeKind, SourceColorRefusal,
+    TimeCode, Title, TrackId, classify_source_with_assumption, effect_descriptor,
 };
 
 use crate::{
@@ -97,6 +97,8 @@ struct DecodedLayer {
     shot: Option<DecodedShot>,
     /// MO5: what shapes the layer.
     matte: Option<DecodedMatte>,
+    /// A shape, which the compositor draws. `frame` is then unused.
+    shape: Option<ShapeKind>,
 }
 
 struct DecodedMatte {
@@ -146,6 +148,9 @@ impl CompositorInput for DecodedLayer {
             invert: matte.invert,
             layer: matte.source.as_deref().map(compositor_layer),
         })
+    }
+    fn shape(&self) -> Option<ShapeKind> {
+        self.shape
     }
     fn upload_bytes(&self) -> Vec<u8> {
         self.frame.upload_bytes()
@@ -1795,6 +1800,7 @@ impl FrameRenderer {
                     layers,
                 }),
                 matte: None,
+                shape: None,
             });
         }
         let slot = slots.next().unwrap_or(0);
@@ -1848,6 +1854,7 @@ impl FrameRenderer {
                     recycle_on_drop: matches!(video, Video::Decode(_)),
                     shot: None,
                     matte: None,
+                    shape: None,
                 })
             }
             TimelineVisualLayer::Title(layer) => {
@@ -1865,6 +1872,7 @@ impl FrameRenderer {
                     recycle_on_drop: false,
                     shot: None,
                     matte: None,
+                    shape: None,
                 })
             }
             TimelineVisualLayer::Solid(layer) => {
@@ -1882,6 +1890,7 @@ impl FrameRenderer {
                     recycle_on_drop: false,
                     shot: None,
                     matte: None,
+                    shape: None,
                 })
             }
             // MO2 R18: the compositor ignores an adjustment's frame and
@@ -1899,6 +1908,19 @@ impl FrameRenderer {
                 recycle_on_drop: false,
                 shot: None,
                 matte: None,
+                shape: None,
+            }),
+            TimelineVisualLayer::Shape(layer) => Ok(DecodedLayer {
+                identity: None,
+                clip: layer.clip,
+                frame: PLACEHOLDER_FRAME.clone(),
+                effects: layer.effects,
+                transition: layer.transition,
+                mode: pixels(layer.blend_mode),
+                recycle_on_drop: false,
+                shot: None,
+                matte: None,
+                shape: Some(layer.kind),
             }),
             TimelineVisualLayer::Composite(_) | TimelineVisualLayer::Matted(_) => {
                 unreachable!("staged above")
@@ -2202,7 +2224,8 @@ impl FrameRenderer {
                     }
                     TimelineVisualLayer::Adjustment(_)
                     | TimelineVisualLayer::Composite(_)
-                    | TimelineVisualLayer::Matted(_) => {}
+                    | TimelineVisualLayer::Matted(_)
+                    | TimelineVisualLayer::Shape(_) => {}
                 }
             }
         }
@@ -2509,6 +2532,7 @@ fn layer_effects_and_transition_mut(
         TimelineVisualLayer::Adjustment(a) => (&mut a.effects, &mut a.transition),
         TimelineVisualLayer::Composite(c) => (&mut c.effects, &mut c.transition),
         TimelineVisualLayer::Matted(m) => layer_effects_and_transition_mut(&mut m.layer),
+        TimelineVisualLayer::Shape(s) => (&mut s.effects, &mut s.transition),
     }
 }
 
@@ -2522,6 +2546,7 @@ fn layer_effects_and_transition(
         TimelineVisualLayer::Adjustment(a) => (&a.effects, &a.transition),
         TimelineVisualLayer::Composite(c) => (&c.effects, &c.transition),
         TimelineVisualLayer::Matted(m) => layer_effects_and_transition(&m.layer),
+        TimelineVisualLayer::Shape(s) => (&s.effects, &s.transition),
     }
 }
 
@@ -2786,6 +2811,7 @@ mod tests {
                 recycle_on_drop: false,
                 shot: None,
                 matte: None,
+                shape: None,
             }
             .residency()
             .unwrap()

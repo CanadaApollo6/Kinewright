@@ -27,6 +27,8 @@ use crate::color_pipeline::{
     apply_color_nodes_at, decode_bt709, encode_bt709, resolve_color_nodes_with,
 };
 use crate::lut::{CubeLut, parse_cube_lut};
+use crate::shape::ShapeParams;
+use crate::shape_reference;
 
 type Rgba = [f32; 4];
 
@@ -278,6 +280,7 @@ fn shade(
     extent: [f32; 2],
 ) -> Rgba {
     let (mut rgb, mut alpha) = (rgb, (a * p.opacity).clamp(0.0, 1.0));
+    let within = uv.map(|v| v.clamp(0.0, 1.0));
     if p.legacy_stage_active > 0.5 {
         rgb = legacy(p, rgb, cube);
     }
@@ -306,10 +309,10 @@ fn shade(
     if p.fade_mix > 0.0 {
         alpha = 1.0;
     }
-    if uv[0] < p.crop_left
-        || uv[0] > 1.0 - p.crop_right
-        || uv[1] < p.crop_top
-        || uv[1] > 1.0 - p.crop_bottom
+    if within[0] < p.crop_left
+        || within[0] > 1.0 - p.crop_right
+        || within[1] < p.crop_top
+        || within[1] > 1.0 - p.crop_bottom
     {
         alpha = 0.0;
     }
@@ -497,7 +500,9 @@ fn render_sampled<F: CompositorInput>(
         let filtering = !Compositor::is_pixel_exact_blit(layer, &p, resolution.0, resolution.1);
         let nodes = resolve_color_nodes_with(layer.effects, library.unwrap_or(&empty))
             .map_err(|error| MediaError::Backend(error.to_string()))?;
-        let source = if adjustment {
+        let shape =
+            (layer.frame.shape()).map(|kind| ShapeParams::new(kind, layer.effects, &p, resolution));
+        let source = if adjustment || shape.is_some() {
             d0
         } else {
             Texture::of(layer.frame)
@@ -505,11 +510,15 @@ fn render_sampled<F: CompositorInput>(
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let mode = p.blend_mode as u32;
         for (i, texel) in accumulator.iter_mut().enumerate() {
-            if !rasterized(&p, [w, h], [i % width, i / width]) {
-                continue;
-            }
+            let pixel = [i % width, i / width];
             let screen = centre(i);
             let uv = quad_uv(&p, [screen[0] * 2.0 - 1.0, 1.0 - screen[1] * 2.0]);
+            if !(shape.as_ref()).map_or_else(
+                || rasterized(&p, [w, h], pixel),
+                |shape| shape_reference::covers(shape, uv),
+            ) {
+                continue;
+            }
             let mut sample_uv = uv;
             if p.reframe_aspect > 0.0 {
                 let aspect = source.width as f32 / source.height.max(1) as f32;
@@ -524,7 +533,10 @@ fn render_sampled<F: CompositorInput>(
                     sample_uv[axis] = start + uv[axis] * visible;
                 }
             }
-            let [r, g, b, a] = source.sample(sample_uv, filtering, subtexel);
+            let [r, g, b, a] = shape.as_ref().map_or_else(
+                || source.sample(sample_uv, filtering, subtexel),
+                |shape| shape_reference::color(shape, pixel),
+            );
             // ME11: the sampled alpha's bits, before `shade` clamps them.
             let source_alpha_invalid = !a.is_finite();
             let mut rgb = [r, g, b];

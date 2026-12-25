@@ -27,6 +27,7 @@ pub enum ShotPicture {
     /// A title or image card of which an empty track matte leaves nothing. It
     /// is listed only so that the review can say why it was not checked.
     HiddenByMatte,
+    Shape,
 }
 
 /// An unbroken stretch of project frames on which one clip inside a shot is
@@ -244,6 +245,7 @@ fn collect(
             }
             TimelineVisualLayer::Title(title) => (title.clip, ShotPicture::Title),
             TimelineVisualLayer::Solid(solid) => (solid.clip, ShotPicture::Solid),
+            TimelineVisualLayer::Shape(shape) => (shape.clip, ShotPicture::Shape),
             TimelineVisualLayer::Adjustment(_) => continue,
             TimelineVisualLayer::Composite(shot) => {
                 clip_path.push(shot.clip);
