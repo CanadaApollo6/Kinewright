@@ -194,7 +194,13 @@ fn check_target(
     last: TimeCode,
 ) -> Result<(), String> {
     if matches!(clip.content, ClipContent::Adjustment)
-        || !switch_stays(clip.enabled, clip.enabled_curve.as_ref(), first, last, true)
+        || !switch_stays(
+            clip.enabled,
+            clip.enabled_curve.as_deref(),
+            first,
+            last,
+            true,
+        )
         || !switch_stays(
             effect.enabled,
             effect.enabled_curve.as_ref(),

@@ -2284,6 +2284,7 @@ DOMAIN_MAX 1 1 1
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 }
             })
             .collect();

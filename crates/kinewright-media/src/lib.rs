@@ -48,6 +48,7 @@ pub mod sound_profile;
 mod spectrum;
 mod stats;
 mod timeline;
+mod timeline_matte;
 mod title;
 mod transcript;
 // JA-1 S3 C5
@@ -188,6 +189,8 @@ mod mo2_perf_fixtures;
 mod mo3_fixtures;
 #[cfg(test)]
 mod mo3_sound_fixtures;
+#[cfg(test)]
+mod mo5_fixtures;
 /// PF1 W-0/W-1: the shared performance workloads (MO2 R28's and PF1's).
 #[cfg(test)]
 mod perf_fixtures;
@@ -274,10 +277,10 @@ pub use room_tone_store::{
 };
 pub use sha256::{sha256_bytes, sha256_file, sha256_reader, source_fingerprint};
 pub use timeline::{
-    TimelineAdjustmentLayer, TimelineAudioSegment, TimelineSolidLayer, TimelineSource,
-    TimelineTitleLayer, TimelineVideoLayer, TimelineVisualLayer, TransitionCoverage,
-    TransitionRenderParams, enabled_clip_runs, timeline_audio_segments, timeline_source_at,
-    video_layers_at, visual_layers_at,
+    TimelineAdjustmentLayer, TimelineAudioSegment, TimelineMatte, TimelineMattedLayer,
+    TimelineSolidLayer, TimelineSource, TimelineTitleLayer, TimelineVideoLayer,
+    TimelineVisualLayer, TransitionCoverage, TransitionRenderParams, enabled_clip_runs,
+    timeline_audio_segments, timeline_source_at, video_layers_at, visual_layers_at,
 };
 mod data_dir;
 pub use data_dir::{data_subdirectory, default_data_dir};

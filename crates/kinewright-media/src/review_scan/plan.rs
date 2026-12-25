@@ -13,6 +13,7 @@ use kinewright_core::{
 };
 
 use super::{ExclusionReason, ReviewScanInputs};
+use crate::review_stills::is_shaped_or_shapes;
 
 /// Output clock on the expected frame grid.
 #[derive(Debug, Clone, Copy)]
@@ -420,7 +421,8 @@ impl<'a> Plan<'a> {
                     Some((_, clip))
                         if clip.effects.iter().any(|effect| {
                             live(effect) && !kinewright_core::is_audio_effect(&effect.name)
-                        }) || clip.blend_mode != BlendMode::Normal =>
+                        }) || clip.blend_mode != BlendMode::Normal
+                            || is_shaped_or_shapes(document, clip) =>
                     {
                         Some(ExclusionReason::Effect)
                     }

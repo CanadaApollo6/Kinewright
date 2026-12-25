@@ -239,7 +239,7 @@ fn dq_tools_item12_unproven_sync_origin_refuses_changed_extents() {
         Rational::new(25, 1).unwrap(),
         100,
     );
-    doc.tracks[1].clips[0].enabled_curve = Some(kinewright_core::AutomationCurve {
+    doc.tracks[1].clips[0].enabled_curve = Some(Box::new(kinewright_core::AutomationCurve {
         motion: None,
         keyframes: [(0, 0), (1, 1)]
             .into_iter()
@@ -251,7 +251,7 @@ fn dq_tools_item12_unproven_sync_origin_refuses_changed_extents() {
                 tangent_out: 0,
             })
             .collect(),
-    });
+    }));
     let v = tail_value(false, true);
     let s = item12_service(doc, Arc::clone(&v), true);
     let before = s.snapshot().unwrap();

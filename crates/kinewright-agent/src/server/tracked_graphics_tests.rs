@@ -287,7 +287,7 @@ mod tracked_graphic {
     #[test]
     fn a_fade_to_disabled_just_past_the_graphic_can_hide_the_last_frame() {
         let (mut doc, _, args) = scene();
-        doc.tracks[0].clips[0].enabled_curve = Some(
+        doc.tracks[0].clips[0].enabled_curve = Some(Box::new(
             serde_json::from_value(serde_json::json!({
                 "keyframes":[
                     {"at":10,"value":1,"interpolation":"linear"},
@@ -295,7 +295,7 @@ mod tracked_graphic {
                 ]
             }))
             .unwrap(),
-        );
+        ));
         assert!(!doc.tracks[0].clips[0].is_enabled_at(TimeCode(18)));
         assert!(sources(&doc, args.graphic_clip).is_empty());
     }

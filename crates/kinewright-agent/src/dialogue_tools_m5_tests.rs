@@ -54,7 +54,7 @@ fn dq_m5_check_accepts_renderer_proven_clocks_and_enabled_origins() {
         let v = value(vec![], 6_000_000, |_| level(true));
         let mut doc = document(source, project, start, end);
         if enabled {
-            doc.tracks[0].clips[0].enabled_curve = Some(kinewright_core::AutomationCurve {
+            doc.tracks[0].clips[0].enabled_curve = Some(Box::new(kinewright_core::AutomationCurve {
                 motion: None,
                 keyframes: [(0, 0), (23, 1)]
                     .into_iter()
@@ -66,7 +66,7 @@ fn dq_m5_check_accepts_renderer_proven_clocks_and_enabled_origins() {
                         tangent_out: 0,
                     })
                     .collect(),
-            });
+            }));
         }
         let s = service(doc, v);
         let arguments = if ranged {
