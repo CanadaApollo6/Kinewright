@@ -333,6 +333,12 @@ impl CertifiedSource {
         }
         Ok(index)
     }
+    /// This source without its other streams, whose decoders then take no room.
+    pub(crate) fn only_audio(&self, stream: usize) -> Result<Self, kinewright_core::MediaError> {
+        self.clone()
+            .with_selected_streams(None, Some(stream))
+            .map_err(media_io_error)
+    }
     /// Count memory that a decoder of this source holds beside its buffers.
     pub(crate) fn charge(&self, bytes: u64) -> Result<LifetimeGuard, kinewright_core::MediaError> {
         (self.0.reserve)(bytes).map_err(|error| media_io_error(OwnedIoError::Capacity(error)))

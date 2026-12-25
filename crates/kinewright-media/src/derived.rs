@@ -20,7 +20,8 @@ use crate::{
     cache::FrameCache,
     decode::VideoDecoder,
     derived_cache::{
-        CacheDirectory, CacheStats, ContentHashes, JobStates, JsonCache, cache_root, spawn_worker,
+        CacheDirectory, CacheStats, ContentHashes, HashedFile, JobStates, JsonCache, cache_root,
+        spawn_worker,
     },
 };
 
@@ -436,7 +437,7 @@ impl DerivedAnalysisWorker {
         let hash = self.content_hash(&asset.path)?;
         check_cancelled(cancellation)?;
         let store = SilenceStore::new(self.root.child("silences")?, config);
-        if let Some(mut cached) = store.load(&hash, asset.fps, asset.duration)? {
+        if let Some(mut cached) = store.load(&hash.sha256, asset.fps, asset.duration)? {
             check_cancelled(cancellation)?;
             cached.asset = asset.id;
             return Ok(SilenceStatus::Ready(Arc::new(cached)));
@@ -464,7 +465,7 @@ impl DerivedAnalysisWorker {
         )?;
         let result = AssetSilences {
             asset: asset.id,
-            content_sha256: hash,
+            content_sha256: hash.sha256,
             source_fps: asset.fps,
             source_frames: asset.duration,
             threshold_dbfs_hundredths: config.threshold_dbfs_hundredths,
@@ -488,7 +489,7 @@ impl DerivedAnalysisWorker {
         }
         self.scene_states
             .progress(&asset.path, cancellation, SceneStatus::Hashing);
-        let hash = self.content_hash(&asset.path)?;
+        let hash = self.content_hash(&asset.path)?.sha256;
         check_cancelled(cancellation)?;
         let store = SceneStore::new(self.root.child("scenes")?, config);
         if let Some(mut cached) = store.load(&hash, asset.fps, asset.duration)? {
@@ -528,7 +529,7 @@ impl DerivedAnalysisWorker {
         let hash = self.content_hash(&asset.path)?;
         check_cancelled(cancellation)?;
         let store = BeatStore::new(self.root.child("beats")?, config);
-        if let Some(mut cached) = store.load(&hash, asset.fps, asset.duration)? {
+        if let Some(mut cached) = store.load(&hash.sha256, asset.fps, asset.duration)? {
             check_cancelled(cancellation)?;
             cached.asset = asset.id;
             return Ok(BeatStatus::Ready(Arc::new(cached)));
@@ -566,7 +567,7 @@ impl DerivedAnalysisWorker {
         )?;
         let result = AssetBeats {
             asset: asset.id,
-            content_sha256: hash,
+            content_sha256: hash.sha256,
             source_fps: asset.fps,
             source_frames: asset.duration,
             estimated_bpm_milli,
@@ -578,7 +579,7 @@ impl DerivedAnalysisWorker {
         Ok(BeatStatus::Ready(Arc::new(result)))
     }
 
-    fn content_hash(&mut self, path: &Path) -> Result<String, MediaError> {
+    fn content_hash(&mut self, path: &Path) -> Result<HashedFile, MediaError> {
         self.hashes.get(path)
     }
 }
@@ -646,7 +647,7 @@ impl EnergyWindows {
 
 fn decode_energy_windows(
     path: &Path,
-    content: &str,
+    content: &HashedFile,
     fps: Rational,
     duration: TimeCode,
     milliseconds: u32,
@@ -660,8 +661,8 @@ fn decode_energy_windows(
     }
     let end = crate::clock::frame_to_samples(duration, ANALYSIS_SAMPLE_RATE, fps);
     let expected = usize::try_from(end).map_err(crate::decode::backend)?;
-    let mut decoder = AudioDecoder::open(path, ANALYSIS_SAMPLE_RATE, 1, 0, end)?;
-    decoder.count_packets(content);
+    let mut decoder =
+        AudioDecoder::open_counting(path, content, ANALYSIS_SAMPLE_RATE, end, Some(cancellation))?;
     let mut windows = EnergyWindows::new(ANALYSIS_SAMPLE_RATE, milliseconds);
     windows
         .rms
@@ -1563,7 +1564,7 @@ mod tests {
             write_pcm16_mono(&path, sample_rate, &tone_silence_tone(sample_rate));
             let decoded = decode_energy_windows(
                 &path,
-                "tone-gap",
+                &ContentHashes::default().get(&path).unwrap(),
                 fps,
                 TimeCode(90),
                 DEFAULT_SILENCE_WINDOW_MILLISECONDS,

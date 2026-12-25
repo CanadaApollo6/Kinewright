@@ -101,7 +101,7 @@ fn other_containers_read_the_same_from_anywhere() {
 }
 
 /// The MP3 decoder rounds to 16 bits and carries each rounding error into the
-/// next sample, so two reads settle one step apart. Resampling adds up to two.
+/// next sample. Two reads were up to 1.4 steps apart, and 2.6 after resampling.
 #[test]
 fn mp3_reads_within_three_16_bit_steps_from_anywhere() {
     let step = 1.0 / 32_768.0;
@@ -215,5 +215,29 @@ fn a_rate_with_no_common_factor_reads_the_same_from_anywhere() {
         let part = read(odd.path(), 48_000, start..start + 4_800);
         let start = usize::try_from(start).unwrap();
         assert!(part == whole[start..start + 4_800], "from {start}");
+    }
+}
+
+/// Eight-bit silence is the middle of its range. Silence of another value in
+/// front of the first frame would ring in the resampler.
+#[test]
+fn eight_bit_sound_is_led_in_by_silence() {
+    crate::initialize_ffmpeg().unwrap();
+    let rate = 44_100_u32;
+    let samples = vec![0x80_u8; 4 * 44_100];
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + 4 * rate).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend(rate.to_le_bytes());
+    wav.extend(rate.to_le_bytes());
+    wav.extend(b"\x01\0\x08\0data");
+    wav.extend((4 * rate).to_le_bytes());
+    wav.extend(samples);
+    let quiet = GeneratedMedia::from_bytes("seek-quiet", "wav", &wav);
+    let mut decoder = AudioDecoder::open(quiet.path(), 48_000, 1, 100_001, 110_000).unwrap();
+    // Look at what the reader throws away before the place it was asked for.
+    decoder.target_sample = 0;
+    while let Some(chunk) = decoder.next_chunk().unwrap() {
+        assert!(chunk.iter().all(|sample| *sample == 0.0));
     }
 }

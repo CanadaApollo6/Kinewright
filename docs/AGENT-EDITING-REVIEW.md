@@ -866,12 +866,18 @@ counts and the rest wait for it:
   read the whole file is never kept.
 - Preview playback waits at most 100 ms. After that it plays from the file's
   timestamps while the count goes on in the background. That sound can sit a
-  few tens of milliseconds away from its exact place. The next time playback
-  starts, or reaches the next clip, it uses the count.
+  few tens of milliseconds away from its exact place. Playback places every
+  clip of a file the same way until it stops, so nothing jumps at a cut. The
+  next play or seek uses the count.
+
+At most two files are counted in the background at once, and the one being
+played goes first. If a file is replaced while it is counted, the count is
+dropped. A drive that fails during a read ends it with an error.
 
 Measured on a 4.4 GB Matroska recording that was not in the disk cache,
 playback from the middle started in about 20 ms with a stored count and about
-120 ms without one. Counting that file took about one second.
+120 ms without one, or while the count was still running. Counting that file
+took about one second.
 
 Every read also starts one second early, so the decoder has settled by the
 first sample you hear.
@@ -881,7 +887,7 @@ first sample you hear.
 | PCM, FLAC, ALAC, Vorbis, Opus music | The same samples |
 | Opus speech at low bit rates | Within 0.00001 of full scale |
 | AAC | The same samples, unless the encoder replaced noise with a noise marker. The decoder then makes up new noise in those bands on each read. |
-| MP3 | Within one 16-bit step, or three after a change of sample rate. The decoder carries its rounding from sample to sample. |
+| MP3 | Up to 1.4 16-bit steps apart in our measurements, and up to 2.6 after a change of sample rate. The decoder carries its rounding from sample to sample. |
 
 A recording's sound clock can run a little faster or slower than its
 timestamps. Once they are 100 ms apart, the count follows the timestamps by at

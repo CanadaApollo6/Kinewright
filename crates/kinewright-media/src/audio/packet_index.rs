@@ -7,13 +7,17 @@
 //! reader counts and the others wait for it, except live playback: that starts
 //! with the file's timestamps and leaves the counting to a thread.
 use std::{
+    collections::VecDeque,
+    fs::File,
+    io::Read as _,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
 use ffmpeg_next as ffmpeg;
-use kinewright_core::{AgentCancel, MediaError};
+use kinewright_core::{AgentCancel, LegacyMediaGrant, MediaError};
 use kinewright_media_input::packet_samples::PacketSamples;
 
 use super::{
@@ -21,7 +25,10 @@ use super::{
     sample_clock::{IndexedStream, SampleClock, nearest_sample},
 };
 use crate::{
-    derived_cache::{CacheDirectory, TempFileStyle, atomic_write, cache_path, trim_cache},
+    derived_cache::{
+        CacheDirectory, HashedFile, TempFileStyle, atomic_write, cache_path, stamped_name,
+        trim_cache,
+    },
     owned_io::{CertifiedSource, LifetimeGuard, ReadAuthority},
 };
 
@@ -33,6 +40,9 @@ const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 /// A day of 20 ms packets, or 64 MiB. A file with more is placed by its
 /// timestamps.
 const MAX_PACKETS: usize = 1 << 22;
+/// The largest file kept for one recording. The most packets, at more bytes
+/// each than a recording of gigabytes needs.
+const MAX_STORED_BYTES: u64 = 8 * MAX_PACKETS as u64;
 /// What the indexes kept in memory may hold together.
 const MAX_KEPT_BYTES: u64 = 64 * 1024 * 1024;
 /// Packets that may pass before one of them decodes.
@@ -42,6 +52,8 @@ const GROWTH: usize = 1 << 16;
 /// How long live playback waits for a count it has just started. Most files
 /// are done by then, and playback holds a second of sound in hand.
 const LIVE_WAIT: Duration = Duration::from_millis(100);
+/// Files counted in the background at once. Each is read from end to end.
+const MAX_WORKERS: usize = 2;
 
 /// The sample number at the end of every audio packet, by its byte position.
 /// Empty when the packets cannot be counted, so timestamps have to do.
@@ -170,26 +182,33 @@ pub(super) struct Recording {
 }
 
 impl Recording {
-    /// `None` where the file system cannot tell a changed file.
+    /// `None` where the file system cannot tell a changed file. Make it before
+    /// opening the file to count: a file that takes its place later has another
+    /// name, and [`Counting::finish`] sees that. The content hash counts only
+    /// if it was taken from the file that is there now.
     pub(super) fn new(
         path: &Path,
         source: Option<&CertifiedSource>,
-        content: Option<&str>,
+        content: Option<&HashedFile>,
         stream: usize,
     ) -> Option<Self> {
         let (name, path) = if let Some(source) = source {
             (hex(source.identity().source_sha256), None)
         } else {
-            let name = crate::derived_cache::stamped_name(path)?;
-            (name, Some(path.to_path_buf()))
+            (stamped_name(path)?, Some(path.to_path_buf()))
         };
+        let content = content
+            .filter(|content| content.was_named(&name))
+            .map(|content| content.sha256.clone());
         Some(Self {
-            names: std::iter::once(name)
-                .chain(content.map(str::to_owned))
-                .collect(),
+            names: std::iter::once(name).chain(content).collect(),
             path,
             stream,
         })
+    }
+
+    pub(super) fn on_stream(self, stream: usize) -> Self {
+        Self { stream, ..self }
     }
 
     fn is(&self, other: &Self) -> bool {
@@ -197,9 +216,7 @@ impl Recording {
     }
 
     fn unchanged(&self) -> bool {
-        (self.path.as_deref()).is_none_or(|path| {
-            crate::derived_cache::stamped_name(path).as_ref() == self.names.first()
-        })
+        (self.path.as_deref()).is_none_or(|path| stamped_name(path).as_ref() == self.names.first())
     }
 }
 
@@ -216,53 +233,61 @@ struct Kept {
     index: Arc<PacketIndex>,
 }
 
-/// Shared by every reader in the process, whichever engine opened it.
-struct Indexes {
-    data_dir: Option<PathBuf>,
-    kept: Vec<Kept>,
-    counting: Vec<Recording>,
-}
-
-static INDEXES: Mutex<Indexes> = Mutex::new(Indexes {
-    data_dir: None,
-    kept: Vec::new(),
-    counting: Vec::new(),
-});
-/// Told whenever a count ends, whether or not it succeeded.
-static ENDED: Condvar = Condvar::new();
-
-fn indexes() -> MutexGuard<'static, Indexes> {
-    INDEXES.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Keep indexes under this application data root from now on.
-pub(crate) fn keep_in(data_dir: &Path) {
-    indexes().data_dir = Some(data_dir.to_path_buf());
-}
-
-/// Forget the indexes in memory. Their files go with the derived analysis.
-pub(crate) fn forget() {
-    indexes().kept.clear();
+/// A count for a thread to make when it has time.
+struct Job {
+    path: PathBuf,
+    source: Option<CertifiedSource>,
+    recording: Recording,
+    grant: Option<LegacyMediaGrant>,
 }
 
 /// What is known about a recording's index.
-enum Found {
+pub(super) enum Found {
     Ready(Arc<PacketIndex>),
     /// Someone is counting.
     Busy,
-    /// Nobody is, and the caller now has to.
-    Missing(Counting),
+    /// Nobody is. Whoever wants to has to [`Indexes::claim`] it.
+    Missing,
 }
 
-impl Indexes {
-    fn directory(&self) -> Option<CacheDirectory> {
-        // Asking for a directory creates it, and a data root that has gone
-        // must stay gone.
-        let data_dir = self.data_dir.as_deref().filter(|path| path.is_dir())?;
-        crate::derived::cache_directory(data_dir)
-            .and_then(|root| root.child("packet-index"))
-            .and_then(|root| root.child(&format!("v{VERSION}")))
-            .ok()
+struct State {
+    data_dir: Option<PathBuf>,
+    kept: Vec<Kept>,
+    counting: Vec<Recording>,
+    /// Counts that wait for a thread. An exact reader does not wait for them:
+    /// it counts for itself.
+    queued: VecDeque<Job>,
+    workers: usize,
+}
+
+impl State {
+    fn is_kept(&self, recording: &Recording) -> bool {
+        (self.kept.iter()).any(|kept| kept.recording.is(recording))
+    }
+
+    fn is_counting(&self, recording: &Recording) -> bool {
+        (self.counting.iter()).any(|other| other.is(recording))
+    }
+
+    /// Whether a count that has not ended may still bring the index.
+    fn is_coming(&self, recording: &Recording) -> bool {
+        !self.is_kept(recording)
+            && (self.is_counting(recording)
+                || (self.queued.iter()).any(|job| job.recording.is(recording)))
+    }
+
+    /// The index in memory, and the names it was not known under before.
+    fn take_kept(&mut self, recording: &Recording) -> Option<(Arc<PacketIndex>, Vec<String>)> {
+        let at = (self.kept.iter()).position(|kept| kept.recording.is(recording))?;
+        let mut kept = self.kept.remove(at);
+        let news = (recording.names.iter())
+            .filter(|name| !kept.recording.names.contains(name))
+            .cloned()
+            .collect::<Vec<_>>();
+        kept.recording.names.extend(news.iter().cloned());
+        let index = Arc::clone(&kept.index);
+        self.kept.push(kept);
+        Some((index, news))
     }
 
     fn keep(&mut self, recording: Recording, index: Arc<PacketIndex>) {
@@ -273,32 +298,288 @@ impl Indexes {
             bytes -= self.kept.remove(0).index.bytes();
         }
     }
+}
 
-    fn find(&mut self, recording: &Recording) -> Found {
-        if let Some(at) = (self.kept.iter()).position(|kept| kept.recording.is(recording)) {
-            let mut kept = self.kept.remove(at);
-            let index = Arc::clone(&kept.index);
-            let news = (recording.names.iter())
-                .filter(|name| !kept.recording.names.contains(name))
-                .cloned()
-                .collect::<Vec<_>>();
-            save(self.directory().as_ref(), &news, recording.stream, &index);
-            kept.recording.names.extend(news);
-            self.kept.push(kept);
-            return Found::Ready(index);
+/// Shared by every reader in the process, whichever engine opened it. The lock
+/// is held only to look and to note: never while the disk is used, nor while a
+/// [`Counting`] or a [`Job`] is dropped.
+pub(super) struct Indexes {
+    state: Mutex<State>,
+    /// Told whenever a count ends, whether or not it succeeded.
+    ended: Condvar,
+}
+
+pub(super) static INDEXES: Indexes = Indexes::new();
+
+/// Keep indexes under this application data root from now on.
+pub(crate) fn keep_in(data_dir: &Path) {
+    INDEXES.state().data_dir = Some(data_dir.to_path_buf());
+}
+
+/// Forget the indexes in memory. Their files go with the derived analysis.
+pub(crate) fn forget() {
+    INDEXES.state().kept.clear();
+}
+
+impl Indexes {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(State {
+                data_dir: None,
+                kept: Vec::new(),
+                counting: Vec::new(),
+                queued: VecDeque::new(),
+                workers: 0,
+            }),
+            ended: Condvar::new(),
         }
-        if (self.counting.iter()).any(|other| other.is(recording)) {
-            return Found::Busy;
-        }
-        let directory = self.directory();
-        if let Some(index) = directory.as_ref().and_then(|root| load(root, recording)) {
-            let index = Arc::new(index);
-            self.keep(recording.clone(), Arc::clone(&index));
-            return Found::Ready(index);
-        }
-        self.counting.push(recording.clone());
-        Found::Missing(Counting(recording.clone()))
     }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The index in memory, stored under any name that is new to it.
+    fn kept(&self, recording: &Recording) -> Option<Arc<PacketIndex>> {
+        let mut state = self.state();
+        let (index, news) = state.take_kept(recording)?;
+        let data_dir = state.data_dir.clone();
+        drop(state);
+        if !news.is_empty() {
+            save(data_dir.as_deref(), &news, recording.stream, &index);
+        }
+        Some(index)
+    }
+
+    /// Look in memory and then on disk. This claims nothing, so nobody takes a
+    /// look for a count.
+    pub(super) fn find(&self, recording: &Recording) -> Found {
+        if let Some(index) = self.kept(recording) {
+            return Found::Ready(index);
+        }
+        let data_dir = {
+            let state = self.state();
+            if state.is_counting(recording) {
+                return Found::Busy;
+            }
+            state.data_dir.clone()
+        };
+        let stored = load(data_dir.as_deref(), recording).map(Arc::new);
+        // Others may have looked or counted in the meantime.
+        if let Some(index) = self.kept(recording) {
+            return Found::Ready(index);
+        }
+        let mut state = self.state();
+        if let Some(index) = stored {
+            state.keep(recording.clone(), Arc::clone(&index));
+            Found::Ready(index)
+        } else if state.is_counting(recording) {
+            Found::Busy
+        } else {
+            Found::Missing
+        }
+    }
+
+    /// The right to count a recording, unless it was counted since it was
+    /// looked for or someone is at it.
+    pub(super) fn claim(&'static self, recording: &Recording) -> Option<Counting> {
+        let mut state = self.state();
+        if state.is_kept(recording) || state.is_counting(recording) {
+            return None;
+        }
+        state.counting.push(recording.clone());
+        Some(Counting {
+            indexes: self,
+            recording: recording.clone(),
+        })
+    }
+
+    /// The index of a recording, for a reader that has to be exact and has
+    /// `found` that much. It counts the packets itself or waits for whoever is
+    /// counting. When the file cannot be read to its end, the index is empty
+    /// and nothing is kept.
+    pub(super) fn exact(
+        &'static self,
+        path: &Path,
+        recording: &Recording,
+        options: &ReadOptions<'_>,
+        mut found: Found,
+    ) -> Result<Arc<PacketIndex>, MediaError> {
+        loop {
+            check_wanted(options.cancel.as_ref())?;
+            match found {
+                Found::Ready(index) => return Ok(index),
+                Found::Missing => {
+                    if let Some(counting) = self.claim(recording) {
+                        return count(path, options.source, options.cancel.as_ref(), counting);
+                    }
+                }
+                // The timeout is for a cancellation, which wakes nobody.
+                Found::Busy => self.wait(recording, Duration::from_millis(20)),
+            }
+            found = self.find(recording);
+        }
+    }
+
+    /// The index of a recording, for playback that must not stop. If it does
+    /// not come in time it is empty, and a thread counts for the next play.
+    fn live(
+        &'static self,
+        path: &Path,
+        recording: &Recording,
+        source: Option<&CertifiedSource>,
+    ) -> Arc<PacketIndex> {
+        match self.find(recording) {
+            Found::Ready(index) => return index,
+            Found::Busy => {}
+            Found::Missing => self.count_soon(path, source, recording, true),
+        }
+        self.wait(recording, LIVE_WAIT);
+        self.kept(recording).unwrap_or_default()
+    }
+
+    /// Return once no count of this recording is under way or waiting for a
+    /// thread, or after `longest`.
+    fn wait(&self, recording: &Recording, longest: Duration) {
+        #[cfg(test)]
+        tests::reach(tests::Point::Wait);
+        let until = Instant::now() + longest;
+        let mut state = self.state();
+        while state.is_coming(recording) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            state = (self.ended.wait_timeout(state, left))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// Have a thread count a recording. What is being played goes `first`.
+    pub(super) fn count_soon(
+        &'static self,
+        path: &Path,
+        source: Option<&CertifiedSource>,
+        recording: &Recording,
+        first: bool,
+    ) {
+        let job = Job {
+            path: path.to_path_buf(),
+            source: source.cloned(),
+            recording: recording.clone(),
+            grant: crate::locator::capture(),
+        };
+        // Declared before the lock is taken, so dropped after it is released.
+        let _replaced;
+        let mut state = self.state();
+        if state.is_kept(recording) || state.is_counting(recording) {
+            return;
+        }
+        let queued = (state.queued.iter()).position(|other| other.recording.is(recording));
+        if queued.is_some() && !first {
+            return;
+        }
+        _replaced = queued.and_then(|at| state.queued.remove(at));
+        if first {
+            state.queued.push_front(job);
+        } else {
+            state.queued.push_back(job);
+        }
+        if state.workers == MAX_WORKERS {
+            return;
+        }
+        state.workers += 1;
+        drop(state);
+        let started = std::thread::Builder::new()
+            .name("kinewright-packets".to_owned())
+            .spawn(|| self.work());
+        if started.is_err() {
+            let mut state = self.state();
+            state.workers -= 1;
+            let abandoned = if state.workers == 0 {
+                std::mem::take(&mut state.queued)
+            } else {
+                VecDeque::new()
+            };
+            drop(state);
+            drop(abandoned);
+            self.ended.notify_all();
+        }
+    }
+
+    /// Nothing waits for this thread. It ends when nothing is queued.
+    fn work(&'static self) {
+        while let Some((job, counting)) = self.next_job() {
+            // Whatever goes wrong with one file, the next can still be counted.
+            let _ = catch_unwind(AssertUnwindSafe(|| job.run(counting)));
+        }
+    }
+
+    fn next_job(&'static self) -> Option<(Job, Counting)> {
+        // Declared before the lock is taken, so dropped after it is released.
+        let mut done = Vec::new();
+        let mut state = self.state();
+        while let Some(job) = state.queued.pop_front() {
+            if state.is_kept(&job.recording) || state.is_counting(&job.recording) {
+                done.push(job);
+                continue;
+            }
+            state.counting.push(job.recording.clone());
+            let counting = Counting {
+                indexes: self,
+                recording: job.recording.clone(),
+            };
+            return Some((job, counting));
+        }
+        state.workers -= 1;
+        None
+    }
+}
+
+impl Job {
+    /// Ends early when the project loses its right to the file.
+    fn run(self, counting: Counting) {
+        let access = crate::locator::enter_retained(self.grant.as_ref());
+        if access.is_ok() && self.recording.unchanged() {
+            // The next exact read reports what is wrong with the file.
+            let _ = count(&self.path, self.source.as_ref(), None, counting);
+        }
+    }
+}
+
+/// What one run of playback plays each recording by. A count that ends during
+/// it must not change that, or the sound would jump at a cut.
+#[derive(Default)]
+pub(crate) struct LiveRun(Mutex<Vec<(Recording, Arc<PacketIndex>)>>);
+
+impl LiveRun {
+    pub(super) fn index(
+        &self,
+        path: &Path,
+        recording: &Recording,
+        source: Option<&CertifiedSource>,
+    ) -> Arc<PacketIndex> {
+        let chosen = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let earlier = (chosen().iter())
+            .find(|(other, _)| other.is(recording))
+            .map(|(_, index)| Arc::clone(index));
+        earlier.unwrap_or_else(|| {
+            let index = INDEXES.live(path, recording, source);
+            chosen().push((recording.clone(), Arc::clone(&index)));
+            index
+        })
+    }
+}
+
+/// Where the indexes are stored. This creates the folder, but not a data root
+/// that has gone.
+fn directory(data_dir: Option<&Path>) -> Option<CacheDirectory> {
+    let data_dir = data_dir.filter(|path| path.is_dir())?;
+    crate::derived::cache_directory(data_dir)
+        .and_then(|root| root.child("packet-index"))
+        .and_then(|root| root.child(&format!("v{VERSION}")))
+        .ok()
 }
 
 fn file(root: &CacheDirectory, name: &str, stream: usize) -> PathBuf {
@@ -306,29 +587,49 @@ fn file(root: &CacheDirectory, name: &str, stream: usize) -> PathBuf {
 }
 
 /// A cache that cannot be read is a miss, and the count is made again.
-fn load(root: &CacheDirectory, recording: &Recording) -> Option<PacketIndex> {
-    let read = |name: &String| {
-        let bytes = std::fs::read(file(root, name, recording.stream)).ok()?;
-        PacketIndex::decode(&bytes)
-    };
+fn load(data_dir: Option<&Path>, recording: &Recording) -> Option<PacketIndex> {
+    #[cfg(test)]
+    tests::reach(tests::Point::Disk);
+    let root = directory(data_dir)?;
+    let read = |name: &String| read_index(&file(&root, name, recording.stream));
     let at = (0..recording.names.len()).find_map(|at| Some((at, read(&recording.names[at])?)));
     let (at, index) = at?;
     let others = (recording.names.iter().enumerate())
-        .filter(|(other, name)| *other != at && !file(root, name, recording.stream).exists())
+        .filter(|(other, name)| *other != at && !file(&root, name, recording.stream).exists())
         .map(|(_, name)| name.clone())
         .collect::<Vec<_>>();
-    save(Some(root), &others, recording.stream, &index);
+    if !others.is_empty() {
+        save(data_dir, &others, recording.stream, &index);
+    }
     Some(index)
 }
 
+fn read_index(path: &Path) -> Option<PacketIndex> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_STORED_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    // It may have grown since.
+    (File::open(path).ok()?.take(MAX_STORED_BYTES))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    PacketIndex::decode(&bytes)
+}
+
 /// Sound does not depend on the cache, so a full disk is not an error.
-fn save(root: Option<&CacheDirectory>, names: &[String], stream: usize, index: &PacketIndex) {
-    let Some(root) = root.filter(|_| !names.is_empty()) else {
+fn save(data_dir: Option<&Path>, names: &[String], stream: usize, index: &PacketIndex) {
+    #[cfg(test)]
+    tests::reach(tests::Point::Disk);
+    let Some(root) = directory(data_dir) else {
         return;
     };
     let bytes = index.encode();
+    if bytes.len() as u64 > MAX_STORED_BYTES {
+        return;
+    }
     for name in names {
-        let path = file(root, name, stream);
+        let path = file(&root, name, stream);
         let _ = atomic_write(
             &path,
             &bytes,
@@ -341,21 +642,29 @@ fn save(root: Option<&CacheDirectory>, names: &[String], stream: usize, index: &
 
 /// The right to count one recording. Dropped without a result, it passes to
 /// the next reader that asks.
-pub(super) struct Counting(Recording);
+pub(super) struct Counting {
+    indexes: &'static Indexes,
+    recording: Recording,
+}
 
 impl Counting {
     fn finish(self, index: PacketIndex) -> Arc<PacketIndex> {
         let index = Arc::new(index);
-        if self.0.unchanged() {
-            let recording = self.0.clone();
-            let root = {
-                let mut indexes = indexes();
-                indexes.keep(recording.clone(), Arc::clone(&index));
-                indexes.directory()
+        if self.recording.unchanged() {
+            let recording = self.recording.clone();
+            let data_dir = {
+                let mut state = self.indexes.state();
+                state.keep(recording.clone(), Arc::clone(&index));
+                state.data_dir.clone()
             };
             // Whoever waits needs only the copy in memory.
             drop(self);
-            save(root.as_ref(), &recording.names, recording.stream, &index);
+            save(
+                data_dir.as_deref(),
+                &recording.names,
+                recording.stream,
+                &index,
+            );
         }
         index
     }
@@ -363,12 +672,12 @@ impl Counting {
 
 impl Drop for Counting {
     fn drop(&mut self) {
-        let mut indexes = indexes();
-        if let Some(at) = (indexes.counting.iter()).position(|other| other.is(&self.0)) {
-            indexes.counting.remove(at);
+        let mut state = self.indexes.state();
+        if let Some(at) = (state.counting.iter()).position(|other| other.is(&self.recording)) {
+            state.counting.remove(at);
         }
-        drop(indexes);
-        ENDED.notify_all();
+        drop(state);
+        self.indexes.ended.notify_all();
     }
 }
 
@@ -509,24 +818,6 @@ impl PacketCount {
     }
 }
 
-/// The index of a recording, if it has been counted.
-pub(super) fn ready(recording: &Recording) -> Option<Arc<PacketIndex>> {
-    let found = indexes().find(recording);
-    match found {
-        Found::Ready(index) => Some(index),
-        Found::Missing(_) | Found::Busy => None,
-    }
-}
-
-/// The right to count a recording, unless it is counted or someone is at it.
-pub(super) fn missing(recording: &Recording) -> Option<Counting> {
-    let found = indexes().find(recording);
-    match found {
-        Found::Missing(counting) => Some(counting),
-        Found::Ready(_) | Found::Busy => None,
-    }
-}
-
 /// Stops a reader that waits or counts when whoever asked for it gives up.
 pub(super) fn check_wanted(cancel: Option<&Arc<AtomicBool>>) -> Result<(), MediaError> {
     check_cancel(cancel)?;
@@ -534,84 +825,6 @@ pub(super) fn check_wanted(cancel: Option<&Arc<AtomicBool>>) -> Result<(), Media
         return Err(MediaError::Cancelled);
     }
     crate::locator::check()
-}
-
-/// The index of a recording, for a reader that has to be exact. It counts the
-/// packets itself or waits for whoever is counting. When the file cannot be
-/// read to its end, the index is empty and nothing is kept.
-pub(super) fn exact(
-    path: &Path,
-    recording: &Recording,
-    options: &ReadOptions<'_>,
-) -> Result<Arc<PacketIndex>, MediaError> {
-    loop {
-        check_wanted(options.cancel.as_ref())?;
-        let found = indexes().find(recording);
-        match found {
-            Found::Ready(index) => return Ok(index),
-            Found::Missing(counting) => {
-                return count(path, options.source, options.cancel.as_ref(), counting);
-            }
-            // The timeout is for a cancellation, which wakes nobody.
-            Found::Busy => wait(recording, Duration::from_millis(20)),
-        }
-    }
-}
-
-/// The index of a recording, for playback that must not stop. If it is not
-/// there yet it is empty, and a thread counts for the next read that asks.
-pub(super) fn live(
-    path: &Path,
-    recording: &Recording,
-    options: &ReadOptions<'_>,
-) -> Arc<PacketIndex> {
-    let found = indexes().find(recording);
-    let counting = match found {
-        Found::Ready(index) => return index,
-        Found::Busy => return Arc::default(),
-        Found::Missing(counting) => counting,
-    };
-    count_in_background(path, options.source.cloned(), counting);
-    wait(recording, LIVE_WAIT);
-    let indexes = indexes();
-    (indexes.kept.iter())
-        .find(|kept| kept.recording.is(recording))
-        .map_or_else(Arc::default, |kept| Arc::clone(&kept.index))
-}
-
-/// Return once nobody is counting this recording, or after `longest`.
-fn wait(recording: &Recording, longest: Duration) {
-    let until = Instant::now() + longest;
-    let mut indexes = indexes();
-    while (indexes.counting.iter()).any(|other| other.is(recording)) {
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return;
-        }
-        indexes = (ENDED.wait_timeout(indexes, left))
-            .unwrap_or_else(PoisonError::into_inner)
-            .0;
-    }
-}
-
-/// Nothing waits for this thread. It ends early when the project loses its
-/// right to the file.
-pub(super) fn count_in_background(
-    path: &Path,
-    source: Option<CertifiedSource>,
-    counting: Counting,
-) {
-    let path = path.to_path_buf();
-    let grant = crate::locator::capture();
-    let _ = std::thread::Builder::new()
-        .name("kinewright-packets".to_owned())
-        .spawn(move || {
-            let access = crate::locator::enter_retained(grant.as_ref());
-            if access.is_ok() {
-                // The next exact read reports what is wrong with the file.
-                let _ = count(&path, source.as_ref(), None, counting);
-            }
-        });
 }
 
 fn count(
@@ -622,6 +835,12 @@ fn count(
 ) -> Result<Arc<PacketIndex>, MediaError> {
     #[cfg(test)]
     tests::note_scan(path);
+    // Playback may hold a decoder of its own for each stream of the source,
+    // and one memory limit is set for them all.
+    let sound = source
+        .map(|source| source.only_audio(counting.recording.stream))
+        .transpose()?;
+    let source = sound.as_ref();
     let options = ReadOptions {
         source,
         cancel: cancel.cloned(),

@@ -420,6 +420,16 @@ struct SourceStamp {
     sample: [u8; 32],
 }
 
+impl SourceStamp {
+    /// Everything this compares except the device number, which a restart can
+    /// change.
+    fn name(&self) -> String {
+        let mut name = self.sample.to_vec();
+        name.extend(self.metadata.without_device());
+        crate::sha256::sha256_bytes(&name)
+    }
+}
+
 // Timestamp ticks can contain multiple writes. Sample all of a short file,
 // or both edges of a larger one. Same-stamp edits confined to the middle of a
 // large file remain indistinguishable.
@@ -442,17 +452,28 @@ fn sample_source(file: &mut fs::File, length: u64) -> std::io::Result<[u8; 32]> 
 }
 
 /// A name for the file at `path` as it is now, for data derived from it before
-/// its content hash is known. It changes with everything [`SourceStamp`]
-/// compares except the device number, which a restart can change.
+/// its content hash is known. It changes when the file does.
 pub(crate) fn stamped_name(path: &Path) -> Option<String> {
     let (mut file, _) = crate::sha256::open_regular_file(path).ok()?;
-    let stamp = FileStamp::read(&file)
+    let metadata = FileStamp::read(&file)
         .ok()
         .filter(FileStamp::supports_digest_reuse)?;
-    let sample = sample_source(&mut file, stamp.length).ok()?;
-    let mut name = sample.to_vec();
-    name.extend(stamp.without_device());
-    Some(crate::sha256::sha256_bytes(&name))
+    let sample = sample_source(&mut file, metadata.length).ok()?;
+    Some(SourceStamp { metadata, sample }.name())
+}
+
+/// A file's content hash, and which file that was. The path may hold another
+/// one by the time the hash is used.
+pub(crate) struct HashedFile {
+    pub(crate) sha256: String,
+    /// Its [`stamped_name`] while it was hashed.
+    stamped: Option<String>,
+}
+
+impl HashedFile {
+    pub(crate) fn was_named(&self, stamped: &str) -> bool {
+        self.stamped.as_deref() == Some(stamped)
+    }
 }
 
 /// Worker-local digests bound to the opened file's metadata and sampled bytes.
@@ -462,7 +483,7 @@ pub(crate) struct ContentHashes {
 }
 
 impl ContentHashes {
-    pub(crate) fn get(&mut self, path: &Path) -> Result<String, MediaError> {
+    pub(crate) fn get(&mut self, path: &Path) -> Result<HashedFile, MediaError> {
         self.get_with_stamp(path, FileStamp::read)
     }
 
@@ -470,14 +491,17 @@ impl ContentHashes {
         &mut self,
         path: &Path,
         read_stamp: impl Fn(&fs::File) -> std::io::Result<FileStamp>,
-    ) -> Result<String, MediaError> {
+    ) -> Result<HashedFile, MediaError> {
         let (mut file, _) = crate::sha256::open_regular_file(path)?;
         let Some(metadata) = read_stamp(&file)
             .ok()
             .filter(FileStamp::supports_digest_reuse)
         else {
             // Some filesystems do not supply a native ID or change timestamp.
-            return crate::sha256::sha256_file(path);
+            return Ok(HashedFile {
+                sha256: crate::sha256::sha256_file(path)?,
+                stamped: None,
+            });
         };
         let sample = |file: &mut fs::File| {
             sample_source(file, metadata.length)
@@ -492,7 +516,10 @@ impl ContentHashes {
             && *generation == before
             && read_stamp(&file).is_ok_and(|current| current == metadata)
         {
-            return Ok(digest.clone());
+            return Ok(HashedFile {
+                sha256: digest.clone(),
+                stamped: Some(before.name()),
+            });
         }
         file.rewind()
             .map_err(|error| cache_error("rewind source", &error))?;
@@ -513,8 +540,12 @@ impl ContentHashes {
         {
             self.entries.remove(&evicted);
         }
-        self.entries.insert(key, (before, digest.clone()));
-        Ok(digest)
+        let hashed = HashedFile {
+            sha256: digest.clone(),
+            stamped: Some(before.name()),
+        };
+        self.entries.insert(key, (before, digest));
+        Ok(hashed)
     }
 }
 
@@ -844,11 +875,11 @@ mod tests {
         let path = directory.path("source.bin");
         fs::write(&path, b"first").unwrap();
         let mut hashes = ContentHashes::default();
-        let first = hashes.get(&path).unwrap();
+        let first = hashes.get(&path).unwrap().sha256;
         assert_eq!(first, sha256_file(&path).unwrap());
 
         fs::write(&path, b"replacement-with-a-different-size").unwrap();
-        let second = hashes.get(&path).unwrap();
+        let second = hashes.get(&path).unwrap().sha256;
         assert_ne!(first, second);
         assert_eq!(second, sha256_file(&path).unwrap());
     }
@@ -863,7 +894,7 @@ mod tests {
         assert!(stamp.supports_digest_reuse());
         let mut hashes = ContentHashes::default();
         // Filesystems can report the original change time after the rewrite.
-        let first = hashes.get_with_stamp(&path, |_| Ok(stamp)).unwrap();
+        let first = hashes.get_with_stamp(&path, |_| Ok(stamp)).unwrap().sha256;
 
         fs::write(&path, b"other").unwrap();
         // Windows refuses set_modified on a read-only File::open.
@@ -878,7 +909,7 @@ mod tests {
             original_modified
         );
 
-        let second = hashes.get_with_stamp(&path, |_| Ok(stamp)).unwrap();
+        let second = hashes.get_with_stamp(&path, |_| Ok(stamp)).unwrap().sha256;
         assert_ne!(first, second);
         assert_eq!(second, sha256_file(&path).unwrap());
     }
@@ -894,14 +925,14 @@ mod tests {
         assert!(stamp.supports_digest_reuse());
         let mut hashes = ContentHashes::default();
         // Report the same timestamp tick for both reads, independent of the host clock.
-        let first = hashes.get_with_stamp(&path, |_| Ok(stamp)).unwrap();
+        let first = hashes.get_with_stamp(&path, |_| Ok(stamp)).unwrap().sha256;
 
         let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.seek(SeekFrom::End(-1)).unwrap();
         file.write_all(&[1]).unwrap();
         drop(file);
 
-        let second = hashes.get_with_stamp(&path, |_| Ok(stamp)).unwrap();
+        let second = hashes.get_with_stamp(&path, |_| Ok(stamp)).unwrap().sha256;
         assert_ne!(first, second);
         assert_eq!(second, sha256_file(&path).unwrap());
     }

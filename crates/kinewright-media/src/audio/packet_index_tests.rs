@@ -1,12 +1,16 @@
 //! Who counts a file's packets, how often, and where the count is kept.
-use std::sync::{
-    Barrier,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+use std::{
+    cell::RefCell,
+    sync::{
+        Barrier,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
 };
 
 use super::*;
 use crate::{
     audio::decode_audio_peaks,
+    derived_cache::ContentHashes,
     owned_io::CHUNK_BYTES,
     test_support::{GeneratedMedia, TempDirectory},
 };
@@ -16,6 +20,89 @@ static SCANS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 pub(super) fn note_scan(path: &Path) {
     SCANS.lock().unwrap().push(path.to_path_buf());
+    let gate = (GATES.lock().unwrap().iter())
+        .find(|(gated, _)| gated == path)
+        .map(|(_, gate)| Arc::clone(gate));
+    if std::thread::current().name() == Some("kinewright-packets")
+        && let Some(gate) = gate
+    {
+        gate.wait();
+        gate.wait();
+    }
+}
+
+/// A thread that is to count one of these files meets the test there twice.
+static GATES: Mutex<Vec<(PathBuf, Arc<Barrier>)>> = Mutex::new(Vec::new());
+
+fn gate(path: &Path) -> Arc<Barrier> {
+    let gate = Arc::new(Barrier::new(2));
+    let gated = (path.to_path_buf(), Arc::clone(&gate));
+    GATES.lock().unwrap().push(gated);
+    gate
+}
+
+/// Moments at which a test can make something else happen on the same thread.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Point {
+    /// The index cache on disk is about to be used.
+    Disk,
+    /// A reader is about to wait for a count.
+    Wait,
+    /// A file has just been opened.
+    Opened,
+    /// A packet is about to be read.
+    Packet,
+}
+
+type Hook = Box<dyn FnMut(Point)>;
+thread_local! {
+    static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn reach(point: Point) {
+    // Taken out while it runs, so that it can reach points itself.
+    if let Some(mut hook) = HOOK.take() {
+        hook(point);
+        HOOK.set(Some(hook));
+    }
+}
+
+pub(crate) fn hooked<T>(hook: impl FnMut(Point) + 'static, run: impl FnOnce() -> T) -> T {
+    HOOK.set(Some(Box::new(hook)));
+    let result = run();
+    HOOK.set(None);
+    result
+}
+
+fn ready(recording: &Recording) -> Option<Arc<PacketIndex>> {
+    match INDEXES.find(recording) {
+        Found::Ready(index) => Some(index),
+        Found::Busy | Found::Missing => None,
+    }
+}
+
+fn missing(recording: &Recording) -> Option<Counting> {
+    assert!(matches!(INDEXES.find(recording), Found::Missing));
+    INDEXES.claim(recording)
+}
+
+fn exact(
+    path: &Path,
+    recording: &Recording,
+    options: &ReadOptions<'_>,
+) -> Result<Arc<PacketIndex>, MediaError> {
+    INDEXES.exact(path, recording, options, INDEXES.find(recording))
+}
+
+/// Indexes of its own, as another process would have.
+fn session(data_dir: Option<&Path>) -> &'static Indexes {
+    let session = Box::leak(Box::new(Indexes::new()));
+    session.state().data_dir = data_dir.map(Path::to_path_buf);
+    session
+}
+
+fn hashed(path: &Path) -> HashedFile {
+    ContentHashes::default().get(path).unwrap()
 }
 
 pub(crate) fn scans(path: &Path) -> usize {
@@ -69,6 +156,47 @@ fn in_context(path: &Path, from: u64) -> Vec<f32> {
     samples.split_off(usize::try_from(from).unwrap())
 }
 
+/// The memory that the decoders of a source may hold.
+struct Room {
+    now: Arc<AtomicU64>,
+    most: Arc<AtomicU64>,
+    most_allowed: Arc<AtomicU64>,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Self {
+            now: Arc::default(),
+            most: Arc::default(),
+            most_allowed: Arc::new(AtomicU64::new(u64::MAX)),
+        }
+    }
+}
+
+struct Held(Arc<AtomicU64>, u64);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::AcqRel);
+    }
+}
+
+impl Room {
+    fn reserve(&self) -> Arc<crate::owned_io::CursorReservation> {
+        let (now, most) = (Arc::clone(&self.now), Arc::clone(&self.most));
+        let most_allowed = Arc::clone(&self.most_allowed);
+        Arc::new(move |bytes| {
+            let held = now.fetch_add(bytes, Ordering::AcqRel) + bytes;
+            let guard = Held(Arc::clone(&now), bytes);
+            if held > most_allowed.load(Ordering::Acquire) {
+                return Err("no room".to_owned());
+            }
+            most.fetch_max(held, Ordering::AcqRel);
+            Ok(Arc::new(guard) as LifetimeGuard)
+        })
+    }
+}
+
 fn certify(path: &Path, reserve: Arc<crate::owned_io::CursorReservation>) -> CertifiedSource {
     let digest = |bytes: &[u8]| {
         let mut hash = kinewright_hash::Sha256::new();
@@ -94,13 +222,14 @@ fn an_imported_recording_is_never_scanned_again() {
     let file = recording("import", 6);
     let end = kinewright_core::TimeCode(180);
     let fps = kinewright_core::Rational::new(30, 1).unwrap();
-    decode_audio_peaks(file.path(), "import-hash", fps, end, 16_000, 64).unwrap();
+    decode_audio_peaks(file.path(), &hashed(file.path()), fps, end, 16_000, 64).unwrap();
 
     let found = ready(&named(file.path(), None)).expect("the import counted the packets");
     assert!(!found.0.is_empty());
     let from = 3 * 48_000 + 1;
+    let run = LiveRun::default();
     let live = ReadOptions {
-        live: true,
+        live: Some(&run),
         ..ReadOptions::default()
     };
     let whole = in_context(file.path(), from);
@@ -118,18 +247,13 @@ fn another_session_finds_the_count_on_disk() {
     let mut name = named(file.path(), None);
     let index = exact(file.path(), &name, &ReadOptions::default()).unwrap();
     let data = TempDirectory::new("packet-index");
-    let session = || Indexes {
-        data_dir: Some(data.root().to_path_buf()),
-        kept: Vec::new(),
-        counting: Vec::new(),
+    let session = || session(Some(data.root()));
+    let stored = |name: &str| {
+        let root = directory(Some(data.root())).unwrap();
+        super::file(&root, name, 0)
     };
     name.names.push("5e551045".to_owned());
-    save(
-        session().directory().as_ref(),
-        &name.names,
-        name.stream,
-        &index,
-    );
+    save(Some(data.root()), &name.names, name.stream, &index);
 
     for known in 0..2 {
         // A reader knows the file by its stamp, an analysis by its content.
@@ -142,9 +266,9 @@ fn another_session_finds_the_count_on_disk() {
         };
         assert_eq!(found.0, index.0);
         let other_stream = Recording { stream: 7, ..name };
-        assert!(matches!(session().find(&other_stream), Found::Missing(_)));
+        assert!(matches!(session().find(&other_stream), Found::Missing));
     }
-    let stored = super::file(&session().directory().unwrap(), &name.names[0], name.stream);
+    let stored = stored(&name.names[0]);
     let bytes = std::fs::read(&stored).unwrap();
     for damaged in [&bytes[..bytes.len() - 1], &bytes[1..], &[]] {
         std::fs::write(&stored, damaged).unwrap();
@@ -152,11 +276,11 @@ fn another_session_finds_the_count_on_disk() {
             names: vec![name.names[0].clone()],
             ..name.clone()
         };
-        assert!(matches!(session().find(&name), Found::Missing(_)));
+        assert!(matches!(session().find(&name), Found::Missing));
     }
     let root = crate::derived::cache_directory(data.root()).unwrap();
     root.clear().unwrap();
-    assert!(matches!(session().find(&name), Found::Missing(_)));
+    assert!(matches!(session().find(&name), Found::Missing));
 }
 
 #[test]
@@ -245,17 +369,28 @@ fn live_playback_starts_before_the_count_and_is_exact_after_it() {
     let file = recording("live", 6);
     let name = named(file.path(), None);
     let from = 3 * 48_000 + 1;
+    let run = LiveRun::default();
     let live = ReadOptions {
-        live: true,
+        live: Some(&run),
         ..ReadOptions::default()
     };
     let counting = missing(&name).unwrap();
-    // Would never return if it waited, because nobody is counting.
+    // Would never return if it waited for the end, because nobody is counting.
     assert_eq!(read(file.path(), from, &live).unwrap().len(), 4_800);
     drop(counting);
 
+    let run = LiveRun::default();
+    let live = ReadOptions {
+        live: Some(&run),
+        ..ReadOptions::default()
+    };
     read(file.path(), from, &live).unwrap();
-    wait(&name, Duration::from_secs(60));
+    INDEXES.wait(&name, Duration::from_secs(60));
+    let run = LiveRun::default();
+    let live = ReadOptions {
+        live: Some(&run),
+        ..ReadOptions::default()
+    };
     let part = read(file.path(), from, &live).unwrap();
     assert_eq!(part, in_context(file.path(), from));
     assert_eq!(scans(file.path()), 1);
@@ -300,7 +435,10 @@ fn a_count_with_a_failed_read_is_not_kept() {
             assert!(counted.is_err(), "check {failing}");
             refused += 1;
         }
-        indexes().kept.retain(|kept| !kept.recording.is(&name));
+        INDEXES
+            .state()
+            .kept
+            .retain(|kept| !kept.recording.is(&name));
     }
     assert!(refused > 0, "no read failed during a count");
 }
@@ -326,32 +464,18 @@ fn a_damaged_file_is_not_counted() {
 /// A source's memory limit holds one decoder, so counting must not need two.
 #[test]
 fn counting_and_reading_never_hold_two_decoders() {
-    struct Held(Arc<AtomicU64>, u64);
-    impl Drop for Held {
-        fn drop(&mut self) {
-            self.0.fetch_sub(self.1, Ordering::AcqRel);
-        }
-    }
     let file = recording("memory", 6);
-    let (now, most) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-    let reserve = {
-        let most = Arc::clone(&most);
-        move |bytes| {
-            let held = now.fetch_add(bytes, Ordering::AcqRel) + bytes;
-            most.fetch_max(held, Ordering::AcqRel);
-            Ok(Arc::new(Held(Arc::clone(&now), bytes)) as LifetimeGuard)
-        }
-    };
-    let source = certify(file.path(), Arc::new(reserve));
+    let room = Room::default();
+    let source = certify(file.path(), room.reserve());
     let options = ReadOptions {
         source: Some(&source),
         ..ReadOptions::default()
     };
     let mut peaks = [0, 0];
     for peak in &mut peaks {
-        most.store(0, Ordering::Release);
+        room.most.store(0, Ordering::Release);
         read(file.path(), 3 * 48_000 + 1, &options).unwrap();
-        *peak = most.load(Ordering::Acquire);
+        *peak = room.most.load(Ordering::Acquire);
     }
     let growth = (GROWTH * std::mem::size_of::<(u64, i64)>()) as u64;
     let [counting, counted] = peaks;
@@ -409,4 +533,336 @@ fn a_drifting_clock_is_followed_without_a_jump() {
             assert_eq!(part.len(), 4_800, "{title} at {from}");
         }
     }
+}
+
+#[test]
+fn the_disk_is_never_used_under_the_lock() {
+    let file = recording("lock", 2);
+    let name = named(file.path(), None);
+    let index = exact(file.path(), &name, &ReadOptions::default()).unwrap();
+    let data = TempDirectory::new("packet-index-lock");
+    let session = session(Some(data.root()));
+    let used = Arc::new(AtomicUsize::new(0));
+    let hook = {
+        let used = Arc::clone(&used);
+        move |point| {
+            assert_eq!(point, Point::Disk);
+            // Nobody else knows this session.
+            assert!(session.state.try_lock().is_ok(), "the lock is held");
+            used.fetch_add(1, Ordering::AcqRel);
+        }
+    };
+    hooked(hook, || {
+        assert!(matches!(session.find(&name), Found::Missing));
+        session
+            .claim(&name)
+            .unwrap()
+            .finish(PacketIndex(index.0.clone()));
+        let mut renamed = name.clone();
+        renamed.names.push("1ock".to_owned());
+        assert!(matches!(session.find(&renamed), Found::Ready(_)));
+        session.state().kept.clear();
+        assert!(matches!(session.find(&renamed), Found::Ready(_)));
+    });
+    assert_eq!(used.load(Ordering::Acquire), 4);
+}
+
+#[test]
+fn a_stored_count_of_any_size_is_not_read() {
+    let data = TempDirectory::new("packet-index-size");
+    let name = Recording {
+        names: vec!["5123".to_owned()],
+        path: None,
+        stream: 0,
+    };
+    let stored = super::file(&directory(Some(data.root())).unwrap(), "5123", 0);
+    // Numbers may be written longer than they need to be.
+    let long = |number: u8| [&[number | 0x80][..], &[0x80; 8], &[0]].concat();
+    let store = |entries: u32| {
+        let mut bytes = MAGIC.to_vec();
+        push_number(&mut bytes, u64::from(entries));
+        bytes.extend([long(1), long(0)].concat().repeat(entries as usize));
+        std::fs::write(&stored, &bytes).unwrap();
+        bytes.len() as u64
+    };
+    assert!(store(1_000) < MAX_STORED_BYTES);
+    let session = session(Some(data.root()));
+    assert!(matches!(session.find(&name), Found::Ready(index) if index.0.len() == 1_000));
+    session.state().kept.clear();
+    assert!(store(1_700_000) > MAX_STORED_BYTES);
+    assert!(matches!(session.find(&name), Found::Missing));
+}
+
+/// Somebody who looks at the same time must not take the look for a count.
+#[test]
+fn looking_for_a_count_does_not_claim_it() {
+    let file = recording("look", 6);
+    let name = named(file.path(), None);
+    let used = Arc::new(Mutex::new(Vec::new()));
+    let hook = {
+        let (name, used) = (name.clone(), Arc::clone(&used));
+        move |point| {
+            if point == Point::Disk {
+                used.lock().unwrap().push(INDEXES.claim(&name).is_some());
+            }
+        }
+    };
+    hooked(hook, || {
+        read(file.path(), 3 * 48_000 + 1, &ReadOptions::default()).unwrap();
+    });
+    // One look, during which another could have claimed it, and one save.
+    assert_eq!(*used.lock().unwrap(), [true, false]);
+    assert_eq!(scans(file.path()), 1);
+}
+
+#[test]
+fn live_playback_waits_for_a_count_that_someone_else_makes() {
+    let file = recording("busy", 6);
+    let name = named(file.path(), None);
+    let mut counting = missing(&name);
+    let path = file.path().to_path_buf();
+    let hook = move |point| {
+        if point == Point::Wait
+            && let Some(counting) = counting.take()
+        {
+            count(&path, None, None, counting).unwrap();
+        }
+    };
+    let index = hooked(hook, || LiveRun::default().index(file.path(), &name, None));
+    assert!(!index.0.is_empty());
+}
+
+/// Both halves of a split clip have to be placed the same way.
+#[test]
+fn a_count_that_ends_during_playback_is_used_from_the_next_play() {
+    use kinewright_core::TimeCode;
+
+    crate::initialize_ffmpeg().unwrap();
+    let late = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/seek/late-packets-opus-music.webm");
+    let copy = ["-i", late.to_str().unwrap(), "-c", "copy"];
+    let file = GeneratedMedia::ffmpeg("packet-index-run", &copy, "webm");
+    let name = named(file.path(), None);
+    let asset = crate::decode::probe_path(file.path(), kinewright_core::AssetId(1)).unwrap();
+    let one_second = |asset: &kinewright_core::MediaAsset| {
+        TimeCode(i64::from(asset.fps.numerator() / asset.fps.denominator()))
+    };
+    let second = one_second(&asset);
+    let whole = crate::test_support::single_clip_document(asset);
+    // The third second of the file, then the fourth, or only one of them.
+    let document = |seconds: std::ops::Range<i64>| {
+        let mut document = whole.clone();
+        let clip = document.tracks[0].clips.pop().unwrap();
+        for (at, from) in seconds.clone().enumerate() {
+            let at = i64::try_from(at).unwrap();
+            document.tracks[0].clips.push(kinewright_core::Clip {
+                id: kinewright_core::ClipId(u64::try_from(at).unwrap() + 1),
+                source_range: TimeCode(from * second.0)..TimeCode((from + 1) * second.0),
+                timeline_start: TimeCode(at * second.0),
+                ..clip.clone()
+            });
+        }
+        document.duration = TimeCode((seconds.end - seconds.start) * second.0);
+        document
+    };
+    let play = |seconds| {
+        crate::audio::AudioMixer::open(&document(seconds), TimeCode::ZERO, 48_000, 2, None).unwrap()
+    };
+
+    let counting = missing(&name).unwrap();
+    let by_stamps = play(3..4).render_remaining().unwrap();
+    let mut playing = play(2..4);
+    let mut first = Vec::new();
+    while first.len() < 48_000 {
+        first.extend(playing.next_chunk().unwrap().unwrap());
+    }
+    let index = count(file.path(), None, None, counting).unwrap();
+    assert!(!index.0.is_empty());
+    first.extend(playing.render_remaining().unwrap());
+    let exact = play(3..4).render_remaining().unwrap();
+    assert!(by_stamps != exact, "the stamps of this file are off");
+    assert_eq!(by_stamps.len(), 96_000);
+    assert!(
+        first[96_000..] == by_stamps,
+        "the clips are placed differently"
+    );
+    let next = play(2..4).render_remaining().unwrap();
+    assert!(next[96_000..] == exact, "the next play is exact");
+}
+
+/// Read a file to its end the way an analysis does.
+fn analyse(path: &Path, content: &HashedFile) {
+    let mut decoder = AudioDecoder::open_counting(path, content, 16_000, u64::MAX, None).unwrap();
+    while decoder.next_chunk().unwrap().is_some() {}
+    decoder.finish_packets(|| Ok(())).unwrap();
+}
+
+#[test]
+fn a_file_replaced_after_it_was_hashed_is_not_counted_as_the_old_one() {
+    let (old, new) = (recording("hashed", 6), recording("unhashed", 4));
+    let content = hashed(old.path());
+    std::fs::rename(new.path(), old.path()).unwrap();
+    analyse(old.path(), &content);
+    let old_content = Recording {
+        names: vec![content.sha256.clone()],
+        path: None,
+        stream: 0,
+    };
+    assert!(
+        ready(&old_content).is_none(),
+        "the old file has the new count"
+    );
+    let now = ready(&named(old.path(), None)).expect("the new file was counted");
+    assert!((now.0.last().unwrap().1 - 4 * 48_000).abs() < 1_000);
+
+    // An unchanged file is known by its content too.
+    let content = hashed(old.path());
+    let known = Recording::new(old.path(), None, Some(&content), 0).unwrap();
+    assert_eq!(known.names.len(), 2);
+}
+
+#[test]
+fn a_file_replaced_after_it_was_opened_does_not_get_the_old_count() {
+    let (old, new) = (recording("opened", 6), recording("unopened", 4));
+    let content = hashed(old.path());
+    let mut replacement = Some((new.path().to_path_buf(), old.path().to_path_buf()));
+    let replace = move |point| {
+        if point == Point::Opened
+            && let Some((from, to)) = replacement.take()
+        {
+            std::fs::rename(from, to).unwrap();
+        }
+    };
+    hooked(replace, || analyse(old.path(), &content));
+    let now = named(old.path(), None);
+    assert!(ready(&now).is_none(), "the new file has the old count");
+}
+
+/// Playback keeps its picture and sound decoders while a thread counts.
+#[test]
+fn a_count_needs_no_room_for_the_picture() {
+    crate::initialize_ffmpeg().unwrap();
+    let file = GeneratedMedia::ffmpeg(
+        "packet-index-room",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=640x480:r=10:d=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=6",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    let room = Room::default();
+    let source = certify(file.path(), room.reserve());
+    let name = named(file.path(), Some(&source));
+    let hold = |source: &CertifiedSource| {
+        let _open = AudioDecoder::open_with_source(file.path(), 48_000, 1, 0, 1, Some(source));
+        room.now.load(Ordering::Acquire)
+    };
+    let playing = hold(&source);
+    let counting = hold(&source.only_audio(name.stream).unwrap());
+    assert!(2 * counting < playing, "{counting} of {playing}");
+    let play = || {
+        let run = LiveRun::default();
+        let live = ReadOptions {
+            source: Some(&source),
+            live: Some(&run),
+            ..ReadOptions::default()
+        };
+        assert_eq!(
+            read(file.path(), 3 * 48_000 + 1, &live).unwrap().len(),
+            4_800
+        );
+        INDEXES.wait(&name, Duration::from_secs(60));
+    };
+
+    // With no room to count, it plays by the file's stamps.
+    room.most_allowed.store(playing, Ordering::Release);
+    play();
+    assert!(ready(&name).is_none());
+    // The next play tries again, and does not need room for two pictures.
+    room.most_allowed.store(2 * playing - 1, Ordering::Release);
+    play();
+    assert!(!ready(&name).expect("it was counted").0.is_empty());
+}
+
+#[test]
+fn few_files_are_counted_in_the_background_at_once() {
+    let files = ["one", "two", "three", "four", "played"].map(|title| recording(title, 1));
+    let names = files.each_ref().map(|file| named(file.path(), None));
+    let gates = files.each_ref().map(|file| gate(file.path()));
+    let session = session(None);
+    let later = |at: usize, first| session.count_soon(files[at].path(), None, &names[at], first);
+    later(0, false);
+    later(1, false);
+    gates[0].wait();
+    gates[1].wait();
+    for at in [2, 3, 3, 4] {
+        later(at, false);
+    }
+    // Playback asks for one of them, and it goes first.
+    later(4, true);
+    {
+        let state = session.state();
+        assert_eq!(state.workers, 2);
+        assert_eq!(state.counting.len(), 2);
+        let queued = state.queued.iter().map(|job| &job.path).collect::<Vec<_>>();
+        assert_eq!(queued, [files[4].path(), files[2].path(), files[3].path()]);
+    }
+    // An export does not wait in that queue.
+    let options = ReadOptions::default();
+    let found = session.find(&names[3]);
+    let index = (session.exact(files[3].path(), &names[3], &options, found)).unwrap();
+    assert!(!index.0.is_empty());
+
+    gates[0].wait();
+    for at in [4, 2] {
+        gates[at].wait();
+        gates[at].wait();
+    }
+    gates[1].wait();
+    for name in &names {
+        session.wait(name, Duration::from_secs(60));
+        assert!(session.state().is_kept(name));
+    }
+    assert!(files.iter().all(|file| scans(file.path()) == 1));
+}
+
+#[test]
+fn a_count_that_ends_early_lets_the_next_one_begin() {
+    let file = recording("gone", 1);
+    let name = named(file.path(), None);
+    let session = session(None);
+    std::fs::remove_file(file.path()).unwrap();
+    session.count_soon(file.path(), None, &name, true);
+    session.wait(&name, Duration::from_secs(60));
+    assert!(session.claim(&name).is_some());
+}
+
+/// A long clip would otherwise hold the index of its file until it ends.
+#[test]
+fn a_reader_lets_go_of_the_index_once_it_is_placed() {
+    let file = recording("cursor", 6);
+    let room = Room::default();
+    let source = certify(file.path(), room.reserve());
+    let options = ReadOptions {
+        source: Some(&source),
+        ..ReadOptions::default()
+    };
+    let from = 3 * 48_000 + 1;
+    let index = exact(file.path(), &named(file.path(), Some(&source)), &options).unwrap();
+    let mut decoder =
+        AudioDecoder::open_with(file.path(), 48_000, 1, from..from + 4_800, &options).unwrap();
+    let held = room.now.load(Ordering::Acquire);
+    decoder.next_chunk().unwrap().unwrap();
+    let after = room.now.load(Ordering::Acquire);
+    assert_eq!(held - after, index.bytes());
 }
