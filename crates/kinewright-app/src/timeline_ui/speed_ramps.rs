@@ -12,7 +12,9 @@ use kinewright_core::{
 };
 
 use super::drag::{self, DragTarget, DragView, Plan, Readout};
-use super::{TrimEdge, linked_members, linked_trims_by, nearest_snap, nominal_fps};
+use super::{
+    TrimEdge, edge_handle_width, linked_members, linked_trims_by, nearest_snap, nominal_fps,
+};
 use crate::app::KinewrightApp;
 use crate::theme::{color, radius, space, type_size};
 
@@ -21,6 +23,8 @@ const REACH: f32 = 5.0;
 const POINT_RADIUS: f32 = 4.0;
 /// A drag shorter than this one way only moves the other way.
 const SLACK: f32 = 3.0;
+/// The height of a clip's name.
+const NAME_STRIP: f32 = 19.0;
 /// The narrowest clip a line is offered on.
 const MINIMUM_WIDTH: f32 = 24.0;
 /// The speed the scale is spread around, and the top of it.
@@ -119,10 +123,6 @@ pub(super) struct Grip {
 impl Grip {
     pub(super) fn is_stale(&self, current: TimelineRevision) -> bool {
         self.revision != current
-    }
-
-    pub(super) const fn clip(&self) -> ClipId {
-        self.clip
     }
 }
 
@@ -455,7 +455,9 @@ pub(super) fn show(
             input.pointer.interact_pos()
         }
     })?;
-    if !lane.rect.contains(pointer) || !ui.clip_rect().contains(pointer) {
+    // The clip's edges are for trimming it.
+    let middle = (lane.rect).shrink2(egui::vec2(edge_handle_width(lane.rect.width()), 0.0));
+    if !middle.contains(pointer) || !ui.clip_rect().contains(pointer) {
         return None;
     }
     let at = TimeCode(lane.frame(pointer.x).clamp(0, line.duration().0 - 1));
@@ -575,7 +577,8 @@ fn paint(painter: &egui::Painter, lane: &Lane<'_>, line: &SpeedLine, scale: Scal
     }
 }
 
-/// The speed of a level stretch, just above its line, or below at the top.
+/// The speed of a level stretch, just above its line, or below it where the
+/// clip's name is.
 fn label(
     painter: &egui::Painter,
     lane: &Lane<'_>,
@@ -590,10 +593,12 @@ fn label(
     );
     let y = scale.y(speed);
     let above = y - text.size().y - space::HALF;
-    let top = if above >= lane.rect.top() {
+    let below = y + space::HALF;
+    let top = if above >= lane.rect.top() + NAME_STRIP || below + text.size().y > lane.rect.bottom()
+    {
         above
     } else {
-        y + space::HALF
+        below
     };
     let min = egui::pos2(left + POINT_RADIUS + space::ONE, top);
     let area = egui::Rect::from_min_size(min, text.size());

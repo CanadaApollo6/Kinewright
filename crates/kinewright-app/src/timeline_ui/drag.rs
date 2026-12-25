@@ -134,8 +134,8 @@ impl DragFrame {
                 DragTarget::Clip(held) | DragTarget::ClipStart(held) | DragTarget::ClipEnd(held),
             ) => *held == id,
             Some(DragTarget::Trim(gesture)) => gesture.holds_clip(id),
-            Some(DragTarget::Speed(grip)) => grip.clip() == id,
-            Some(DragTarget::Marker(_)) | None => false,
+            // Its picture stays in view while its line moves.
+            Some(DragTarget::Speed(_) | DragTarget::Marker(_)) | None => false,
         }
     }
 }

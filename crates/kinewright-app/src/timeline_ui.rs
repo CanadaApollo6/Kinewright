@@ -1502,11 +1502,14 @@ impl KinewrightApp {
                     );
                 if envelopes.clicked() {
                     show_envelopes = !show_envelopes;
+                    show_speed &= !show_envelopes;
                 }
                 let speed = ui.add(egui::Button::new("Speed").selected(show_speed));
                 crate::mixer_ui::record_strip_rect("timeline_speed", speed.rect);
                 if speed.clicked() {
                     show_speed = !show_speed;
+                    // One set of lines at a time, so each can be taken hold of.
+                    show_envelopes &= !show_speed;
                 }
                 let room_tone_block = self.room_tone_block();
                 let room_tone = ui

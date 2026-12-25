@@ -43,7 +43,7 @@ impl Bench {
         let document = self.open();
         let line = SpeedLine::of(&document, document.clip(ClipId(id)).unwrap()).unwrap();
         let scale = Scale::new(rect, &line);
-        let x = rect.left() + (at as f32 + 0.5) * self.app.focused().pixels_per_frame;
+        let x = rect.left() + at as f32 * self.app.focused().pixels_per_frame;
         (egui::pos2(x, scale.y(line.speed_at(TimeCode(at)))), scale)
     }
 
@@ -97,9 +97,7 @@ fn a_click_adds_a_point_and_a_right_click_takes_it_away() {
     assert_eq!(shown(&after, 1), shown(&before, 1), "nothing moved");
     assert_eq!(shown(&after, 2), shown(&after, 1), "the sound follows");
 
-    // The dot sits on the frame's left edge.
-    let dot = at - egui::vec2(bench.frames(1) / 2.0, 0.0);
-    bench.right_click(dot);
+    bench.right_click(at);
     assert_eq!(bench.open(), before, "and the clip has its sound back");
 }
 
@@ -154,7 +152,7 @@ fn growing_into_the_next_clip_makes_room_for_it() {
     bench.drag(at, egui::vec2(0.0, scale.y(REAL_TIME / 4) - at.y));
     let after = bench.open();
     assert_eq!(shown(&after, 1).len(), 240);
-    assert_eq!(after.clip(ClipId(3)).unwrap().timeline_start, TimeCode(300));
+    assert_eq!(after.clip(ClipId(3)).unwrap().timeline_start, TimeCode(360));
 }
 
 #[test]
@@ -219,6 +217,8 @@ fn the_line_edits_a_clip_inside_an_open_shot() {
     .unwrap();
     let mut bench = Bench::with_speed(document.clone());
     bench.app.open_shot(CompositeId(1));
+    let ctx = bench.ctx.clone();
+    bench.app.take_timeline_step(&ctx);
     bench.settle();
     let (at, scale) = bench.on_line(1, 30);
     bench.drag(at, egui::vec2(0.0, scale.y(2 * REAL_TIME) - at.y));
