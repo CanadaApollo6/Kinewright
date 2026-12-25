@@ -288,7 +288,8 @@ fn a_changed_file_has_another_name() {
     let file = recording("changed", 2);
     let before = named(file.path(), None);
     assert!(before.unchanged());
-    let bytes = std::fs::read(file.path()).unwrap();
+    let mut bytes = std::fs::read(file.path()).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
     std::fs::write(file.path(), bytes).unwrap();
     assert!(!before.unchanged());
 }
@@ -865,4 +866,29 @@ fn a_reader_lets_go_of_the_index_once_it_is_placed() {
     decoder.next_chunk().unwrap().unwrap();
     let after = room.now.load(Ordering::Acquire);
     assert_eq!(held - after, index.bytes());
+}
+
+/// How many counts are on disk.
+fn stored_counts(data_dir: &Path) -> usize {
+    let root = directory(Some(data_dir)).unwrap();
+    std::fs::read_dir(root.path())
+        .unwrap()
+        .filter(|entry| {
+            let path = entry.as_ref().unwrap().path();
+            path.extension().is_some_and(|kind| kind == "packets")
+        })
+        .count()
+}
+
+#[test]
+fn a_count_with_absurd_timestamps_is_not_stored() {
+    let data = TempDirectory::new("packet-index-absurd");
+    for ends in [[i64::MIN, i64::MAX], [i64::MAX, i64::MIN], [1, i64::MIN]] {
+        let index = PacketIndex(vec![(10, ends[0]), (20, ends[1])]);
+        save(Some(data.root()), &["ab50".to_owned()], 0, &index);
+        assert_eq!(stored_counts(data.root()), 0);
+    }
+    let index = PacketIndex(vec![(10, 1_024), (20, 2_048)]);
+    save(Some(data.root()), &["ab50".to_owned()], 0, &index);
+    assert_eq!(stored_counts(data.root()), 1);
 }

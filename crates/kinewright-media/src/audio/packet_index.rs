@@ -66,17 +66,18 @@ impl PacketIndex {
     }
 
     /// Steady packets repeat their length, so most entries take three bytes.
-    fn encode(&self) -> Vec<u8> {
+    /// `None` for timestamps so absurd that they cannot be told apart.
+    fn encode(&self) -> Option<Vec<u8>> {
         let mut bytes = MAGIC.to_vec();
         push_number(&mut bytes, self.0.len() as u64);
         let (mut position, mut end, mut length) = (0, 0, 0);
         for (next, next_end) in &self.0 {
-            let next_length = next_end - end;
-            push_number(&mut bytes, next - position);
-            push_number(&mut bytes, zigzag(next_length - length));
+            let next_length = next_end.checked_sub(end)?;
+            push_number(&mut bytes, next.checked_sub(position)?);
+            push_number(&mut bytes, zigzag(next_length.checked_sub(length)?));
             (position, end, length) = (*next, *next_end, next_length);
         }
-        bytes
+        Some(bytes)
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
@@ -625,9 +626,9 @@ fn save(data_dir: Option<&Path>, names: &[String], stream: usize, index: &Packet
         return;
     };
     let bytes = index.encode();
-    if bytes.len() as u64 > MAX_STORED_BYTES {
+    let Some(bytes) = bytes.filter(|bytes| bytes.len() as u64 <= MAX_STORED_BYTES) else {
         return;
-    }
+    };
     for name in names {
         let path = file(&root, name, stream);
         let _ = atomic_write(
