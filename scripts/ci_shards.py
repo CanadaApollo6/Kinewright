@@ -250,6 +250,30 @@ def execute_unit(data, unit, number, index, directory):
             "binary": suite["label"], "tests": unit["tests"]}
 
 
+def warm_graphics_driver(manifests="/usr/share/vulkan/icd.d"):
+    """Read the Vulkan drivers into memory, so no test's time limit pays for a cold disk.
+
+    The first test process to open a GPU otherwise loads them, which has taken up to
+    5 s on a hosted runner while other tests in that process were on 2 s limits.
+    """
+    started = time.monotonic()
+    names = [json.loads(p.read_text(encoding="utf-8"))["ICD"]["library_path"]
+             for p in sorted(Path(manifests).glob("*.json"))]
+    folders = [Path("/usr/lib"), *Path("/usr/lib").glob("*-linux-gnu")]
+    # Joining an absolute library path to a folder keeps the absolute path.
+    drivers = sorted({str(folder / name) for name in names for folder in folders if (folder / name).is_file()})
+    linked = subprocess.run(["ldd", *drivers], capture_output=True, text=True).stdout if drivers else ""
+    files = sorted({os.path.realpath(p) for p in [*drivers, *re.findall(r"=> (/\S+)", linked)]})
+    size = 0
+    for path in files:
+        with open(path, "rb") as file:
+            while block := file.read(1 << 22):
+                size += len(block)
+    print(f"Read {len(files)} graphics driver files, {size >> 20} MiB, "
+          f"in {time.monotonic() - started:.2f}s", flush=True)
+    return files
+
+
 def run_shard(plan_path, index, output):
     data = load(plan_path)
     directory = Path(output)
@@ -395,6 +419,10 @@ def main():
                               for i, units in enumerate(load(args.plan)["shards"])]}
         print("matrix=" + json.dumps(matrix, separators=(",", ":")))
     elif args.command == "run":
+        try:
+            warm_graphics_driver()
+        except (OSError, ValueError, KeyError) as error:
+            print(f"Graphics driver not read ahead: {error}", flush=True)
         run_shard(args.plan, args.index, args.output)
     elif args.command == "doc-list":
         save(args.doc_list, doc_inventory(Path(args.doc_log).read_text(encoding="utf-8")))
