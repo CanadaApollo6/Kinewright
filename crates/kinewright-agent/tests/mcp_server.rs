@@ -13032,14 +13032,17 @@ async fn a_built_in_graphic_is_listed_and_placed_filled_in_as_one_undo() {
         "fields":[{"name":"Name","text":"Robin Wu"},{"name":"Accent","color":{"r":12,"g":23,"b":34}}]
     });
     let mut unknown = args.clone();
-    unknown["fields"][0]["name"] = json!("Surname");
-    let refused = invoke_capability(&client, "plan_graphic", unknown).await;
-    assert_eq!(refused.is_error, Some(true), "{refused:?}");
-    let refused = refused.content[0].as_text().unwrap().text.clone();
-    assert!(
-        refused.contains("Surname") && refused.contains("list_graphics"),
-        "{refused}"
-    );
+    let surname = "Surname".repeat(1_000);
+    unknown["fields"][0]["name"] = json!(surname);
+    let mut crowded = args.clone();
+    crowded["fields"] = json!(vec![json!({"name":"Name","text":"Robin Wu"}); 5]);
+    for (request, reason) in [(unknown, "list_graphics"), (crowded, "has 4 fields")] {
+        let refused = invoke_capability(&client, "plan_graphic", request).await;
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        let refused = refused.content[0].as_text().unwrap().text.clone();
+        assert!(refused.contains(reason), "{refused}");
+        assert!(!refused.contains("Surname"), "the name is not repeated");
+    }
 
     let prepared = invoke_capability(&client, "plan_graphic", args.clone()).await;
     assert_eq!(prepared.is_error, Some(false), "{prepared:?}");

@@ -67,7 +67,7 @@ fn words_too_long_to_read_are_named_before_they_are_placed() {
     assert!(bench.rect("graphic_copy_tight").is_some());
     assert_eq!(
         crate::graphic_copy_ui::tight_text(&["Name".to_owned()]).unwrap(),
-        "“Name” is too long to read easily here, so the text is very small. Shorten it."
+        "“Name” is too long to read easily here, so the text is very small."
     );
 }
 

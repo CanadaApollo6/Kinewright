@@ -1467,3 +1467,20 @@ fn a_built_in_graphic_laid_out_for_another_frame_size_is_refused() {
     let reason = bench.dialog().make_plan(&document, TimeCode(0));
     assert!(reason.unwrap_err().contains("frame size or rate changed"));
 }
+
+#[test]
+fn clearing_the_last_words_to_arrive_shortens_the_least_length() {
+    let mut bench = Bench::new();
+    bench
+        .app
+        .open_built_in_dialog(kinewright_core::BuiltInGraphic::TitleCard);
+    let least = |bench: &Bench| bench.dialog().hold.as_ref().unwrap().minimum_duration;
+    let whole = least(&bench);
+    // The third field is the subtitle.
+    bench.write("graphic_copy_text:3", "");
+    let shorter = least(&bench);
+    assert!(shorter < whole, "{shorter} of {whole}");
+    bench.write("graphic_copy_length", &shorter.to_string());
+    bench.frame(Vec::new(), DIALOG);
+    assert!(bench.dialog().planned.as_ref().unwrap().plan.is_ok());
+}

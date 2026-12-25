@@ -2,14 +2,22 @@ use super::*;
 use crate::{ClipContent, Document, title_layout};
 
 const LONG: &str = "Featherstonehaugh-Adeyemi";
-const SIZES: [(u32, u32); 7] = [
+/// 16:9, 9:16, 1:1, 4:5, 5:4, 4:3, 3:4 and 2.39:1, with the narrowest frame that
+/// counts as landscape or portrait, at large and small sizes.
+const SIZES: [(u32, u32); 13] = [
     (1_920, 1_080),
     (1_080, 1_920),
     (1_080, 1_080),
     (3_840, 2_160),
-    (1_080, 1_350),
     (640, 360),
-    (2_560, 1_080),
+    (1_080, 1_350),
+    (720, 576),
+    (1_440, 1_080),
+    (320, 240),
+    (1_080, 1_440),
+    (2_580, 1_080),
+    (1_200, 1_000),
+    (1_000, 1_200),
 ];
 
 fn build(graphic: BuiltInGraphic, size: (u32, u32), fields: &[GraphicField]) -> BuiltGraphic {
@@ -155,6 +163,8 @@ fn text_stays_in_the_safe_area_and_apart_in_every_shape() {
                 LONG,
                 "Two words",
                 "A much longer line than anyone would plan for",
+                "One\ntwo\nthree\nfour",
+                "One\ntwo\nthree\nfour\nfive\nsix",
             ] {
                 let built = build(graphic, size, &all_set_to(graphic, text));
                 let (width, height) = (f64::from(size.0), f64::from(size.1));
@@ -166,7 +176,11 @@ fn text_stays_in_the_safe_area_and_apart_in_every_shape() {
                     (height * 0.08, height * 0.92)
                 };
                 let boxes = resting_text(&built.shot);
-                for (name, [l, t, r, b]) in &boxes {
+                let backgrounds = |rect: &[f64; 4]| rect[2] - rect[0] >= width - 1.0;
+                let mut drawn = resting(&built.shot, true);
+                drawn.retain(|(_, rect)| !backgrounds(rect));
+                drawn.extend(boxes.iter().cloned());
+                for (name, [l, t, r, b]) in &drawn {
                     assert!(
                         *l >= left - 2.0
                             && *r <= right + 2.0
@@ -273,6 +287,57 @@ fn a_frame_too_small_for_text_and_foreign_fields_are_refused() {
             .build((1_920, 1_080), Rational::default(), &foreign)
             .is_err()
     );
+}
+
+#[test]
+fn line_breaks_typed_into_a_callout_shrink_its_text_and_say_so() {
+    let graphic = BuiltInGraphic::Callout;
+    let mut fields = graphic.fields();
+    fields[0].value = GraphicValue::Text("a\nb\nc\nd".to_owned());
+    fields[1].value = GraphicValue::Text("a\nb\nc\nd\ne\nf".to_owned());
+    let built = build(graphic, (1_080, 1_080), &fields);
+    let solids = resting(&built.shot, true);
+    let (_, panel) = solids.iter().find(|(name, _)| name == "Panel").unwrap();
+    assert!(panel[1] >= 1_080.0 * 0.08 - 2.0, "{panel:?}");
+    assert!(built.tight_text.contains(&"Detail".to_owned()));
+}
+
+#[test]
+fn a_frame_rate_too_low_for_the_moves_is_refused() {
+    let mut refused = 0;
+    for graphic in BuiltInGraphic::ALL {
+        for (rate, per) in [
+            (1, 10),
+            (1, 2),
+            (1, 1),
+            (3, 2),
+            (2, 1),
+            (3, 1),
+            (5, 1),
+            (12, 1),
+        ] {
+            let fps = Rational::new(rate, per).unwrap();
+            let built = match graphic.build((1_920, 1_080), fps, &graphic.fields()) {
+                Ok(built) => built,
+                Err(reason) => {
+                    assert!(reason.contains("frame rate"), "{reason}");
+                    assert!(rate < 5, "{graphic:?} at {rate}/{per}: {reason}");
+                    refused += 1;
+                    continue;
+                }
+            };
+            document(&built.shot).validate().unwrap();
+            for effect in built.shot.tracks.iter().flat_map(|t| &t.clips[0].effects) {
+                for (name, curve) in &effect.keyframes {
+                    assert!(
+                        curve.motion.is_some() && curve.keyframes.is_sorted_by(|a, b| a.at < b.at),
+                        "{graphic:?} at {rate}/{per}: {name} {curve:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(refused > 0);
 }
 
 #[test]
