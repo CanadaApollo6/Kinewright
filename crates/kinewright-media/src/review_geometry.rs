@@ -1,6 +1,7 @@
 //! CPU-side projection of an authored overlay's bounds through the compositor.
+use crate::carrier::{carried, uncarried};
 use crate::compositor::{LayerParams, params_for_at, pixel_coverage_edge};
-use crate::timeline::{title_alpha, transition_render_params};
+use crate::timeline::{placed_render_params, title_alpha};
 use kinewright_core::{
     Clip, ClipContent, Document, Effect, EffectUniform as U, MediaError, TimeCode,
     TitlePixelBounds, TransitionShading, effect_descriptor, transition_descriptor,
@@ -17,6 +18,7 @@ pub enum OverlayGeometry {
 /// point and the returned layer point use normalised top-left coordinates.
 /// A zero raster or a non-invertible scale has no mapping.
 pub fn layer_coordinates_at(
+    document: &Document,
     clip: &Clip,
     at: TimeCode,
     raster: (u32, u32),
@@ -24,7 +26,7 @@ pub fn layer_coordinates_at(
     let local = at.checked_sub(clip.timeline_start)?;
     let params = params_for_at(
         &clip.effects,
-        transition_render_params(clip, at),
+        placed_render_params(document.timeline(), clip, at),
         Some(local),
     );
     let [width, height] = [raster.0, raster.1].map(f64::from);
@@ -38,7 +40,13 @@ pub fn layer_coordinates_at(
     let [ax, ay] = [params.anchor_x, params.anchor_y].map(f64::from);
     let [ox, oy] = [params.offset_x, params.offset_y].map(|v| f64::from(v) * 0.5);
     let (sin, cos) = f64::from(params.rotation).sin_cos();
-    Some(move |[x, y]: [f64; 2]| {
+    let carrier = (params.carrier_on != 0.0).then_some(params.carrier);
+    if let Some(carrier) = carrier {
+        uncarried(carrier, [0.0; 2])?;
+    }
+    Some(move |point: [f64; 2]| {
+        let own = |carrier| uncarried(carrier, clip_space(point)).map(from_clip_space);
+        let [x, y] = carrier.and_then(own).unwrap_or(point);
         let dx = (x - ax - ox) * width;
         let dy = (y - ay - oy) * height;
         [
@@ -46,6 +54,15 @@ pub fn layer_coordinates_at(
             ay + (dy * cos - dx * sin) / (sy * height),
         ]
     })
+}
+
+/// From shares of the frame, top-left first, to what a carrier works in.
+fn clip_space([x, y]: [f64; 2]) -> [f64; 2] {
+    [2.0 * x - 1.0, 1.0 - 2.0 * y]
+}
+
+fn from_clip_space([x, y]: [f64; 2]) -> [f64; 2] {
+    [f64::midpoint(x, 1.0), (1.0 - y) / 2.0]
 }
 
 /// Project the title layout or the still's full quad at an active project frame.
@@ -98,7 +115,7 @@ fn overlay_geometry(
     raster: (u32, u32),
     extent: Extent,
 ) -> Result<OverlayGeometry, MediaError> {
-    let mut transition = transition_render_params(clip, at);
+    let mut transition = placed_render_params(document.timeline(), clip, at);
     if let ClipContent::Title(title) = &clip.content {
         transition.alpha *= title_alpha(document, clip, title, at)?;
     }
@@ -244,6 +261,13 @@ pub(crate) fn project(
             let dy = (f64::from(y) - anchor_y) * f64::from(params.scale_y);
             let x = anchor_x + dx * cos - dy * sin + offset_x;
             let y = anchor_y + dx * sin + dy * cos + offset_y;
+            let [x, y] = if params.carrier_on == 0.0 {
+                [x, y]
+            } else {
+                let point = carried(params.carrier, clip_space([x / width, y / height]));
+                let [x, y] = from_clip_space(point);
+                [x * width, y * height]
+            };
             left = left.min(x);
             right = right.max(x);
             top = top.min(y);
@@ -292,7 +316,8 @@ pub(crate) fn project(
         || params.scale_y != 1.0
         || params.rotation != 0.0
         || offset_x != 0.0
-        || offset_y != 0.0;
+        || offset_y != 0.0
+        || params.carrier_on != 0.0;
     let margin = f64::from(u8::from(transformed));
     #[allow(clippy::cast_possible_truncation)]
     let pixels = TitlePixelBounds {
@@ -368,6 +393,20 @@ mod tests {
                                 params.coverage_on = on;
                                 params.coverage_axis = axis;
                                 params.coverage_edge = edge;
+                                // Half of them follow a turned parent.
+                                if (rotation > 0.0) == (offset_x > 0.0) {
+                                    let (sin, cos) = 0.3_f32.sin_cos();
+                                    let shape = params.frame_aspect;
+                                    params.carrier = [
+                                        0.9 * cos,
+                                        0.9 * sin * shape,
+                                        0.05,
+                                        -0.9 * sin / shape,
+                                        0.9 * cos,
+                                        -0.04,
+                                    ];
+                                    params.carrier_on = 1.0;
+                                }
                                 let actual =
                                     rasterized_bounds(raster, &params).expect("visible test quad");
                                 let OverlayGeometry::Visible(expected) = project(
@@ -388,8 +427,11 @@ mod tests {
                                     expected.right - actual.right,
                                     expected.bottom - actual.bottom,
                                 ];
+                                // A wipe can cut a corner off a leaning quad,
+                                // and the bounds do not follow it.
+                                let cut = params.carrier_on != 0.0 && on != 0.0;
                                 assert!(
-                                    excess.into_iter().all(|edge| edge <= 2),
+                                    cut || excess.into_iter().all(|edge| edge <= 2),
                                     "{params:?} {actual:?} vs {expected:?}"
                                 );
                             }
@@ -398,6 +440,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Tracking a layer asks where a point of the picture is on it.
+    #[test]
+    fn a_point_on_a_carried_layer_is_found_through_its_parent() {
+        use crate::mo2_fixtures::{BLUE, GREY, document, effect, solid};
+        let turn = effect(1, "transform", &[("rotation_centidegrees", 9_000)]);
+        let half = effect(1, "transform", &[("scale_percent", 50)]);
+        let normal = kinewright_core::BlendMode::Normal;
+        let mut child = solid(2, BLUE, normal, vec![half]);
+        child.parent = Some(Box::new(kinewright_core::ParentLink {
+            clip: Some(kinewright_core::ClipId(1)),
+            ..kinewright_core::ParentLink::default()
+        }));
+        let document = document(vec![solid(1, GREY, normal, vec![turn]), child.clone()]);
+        let raster = document.resolution;
+        let on_layer = layer_coordinates_at(&document, &child, TimeCode(0), raster).unwrap();
+        // A quarter turn clockwise puts the layer's right edge at the bottom.
+        let down = f64::from(raster.0) / 4.0 / f64::from(raster.1);
+        let [x, y] = on_layer([0.5, 0.5 + down]);
+        assert!((x - 1.0).abs() < 1e-5 && (y - 0.5).abs() < 1e-5, "{x} {y}");
     }
 
     #[test]
@@ -437,6 +500,7 @@ mod tests {
             enabled_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
         assert!(review_layer_can_reshape_below(&clip));
         assert!(review_layer_reshapes_below_at(&clip, TimeCode(10)));

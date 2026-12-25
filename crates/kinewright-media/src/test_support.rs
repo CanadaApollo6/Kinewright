@@ -352,6 +352,7 @@ pub fn single_clip_document(asset: MediaAsset) -> Document {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         }],
         media_pool: vec![asset],

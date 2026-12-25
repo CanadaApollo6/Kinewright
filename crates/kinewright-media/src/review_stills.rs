@@ -22,7 +22,7 @@ use crate::{
         expected_frame_pts, is_transformed, output_span_to_frames, quad_covers_pixel, quad_uv,
         sample_rgba_bilinear, transition_covers_pixel,
     },
-    timeline::{title_alpha, transition_render_params},
+    timeline::{placed_render_params, title_alpha},
     title::TitleRasterizer,
 };
 
@@ -969,7 +969,7 @@ fn composite_expected_overlay(
         return Ok(Some(reason));
     }
     let local = TimeCode(project_at.0.saturating_sub(clip.timeline_start.0));
-    let mut transition = transition_render_params(clip, project_at);
+    let mut transition = placed_render_params(frozen_document.timeline(), clip, project_at);
     let (src_w, src_h, src_rgba): (u32, u32, Arc<Vec<u8>>) = match overlay.pixels {
         OverlayPixels::RenderedText => {
             let OverlayText::Expected(text) = &overlay.text else {

@@ -47,7 +47,7 @@ const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 // pre-MO1 word keeps its offset. (The constant used to read 48 with only 46
 // words on either side — two trailing zero words from the CC4 reclaim era;
 // the `as_bytes` length assert below pins the constant to the layout now.)
-const UNIFORM_FLOATS: usize = 56;
+const UNIFORM_FLOATS: usize = 64;
 const UNIFORM_SIZE: u64 = UNIFORM_FLOATS as u64 * 4;
 const UNIFORM_BYTES: usize = UNIFORM_FLOATS * 4;
 /// `vec4<u32>` header of the CC3 grade buffer: active node count, curve
@@ -1386,6 +1386,10 @@ pub(crate) struct LayerParams {
     pub(crate) coverage_edge: f32,
     pub(crate) coverage_axis: f32,
     pub(crate) coverage_on: f32,
+    /// [`Carrier::rows`](crate::carrier::Carrier), applied to the placed quad
+    /// when `carrier_on` is not 0.
+    pub(crate) carrier: [f32; 6],
+    pub(crate) carrier_on: f32,
 }
 
 impl Default for LayerParams {
@@ -1449,6 +1453,8 @@ impl Default for LayerParams {
             coverage_edge: 0.0,
             coverage_axis: 0.0,
             coverage_on: 0.0,
+            carrier: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            carrier_on: 0.0,
         }
     }
 }
@@ -2564,6 +2570,7 @@ impl Compositor {
             && params.scale_x == 1.0
             && params.scale_y == 1.0
             && params.rotation == 0.0
+            && params.carrier_on == 0.0
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3751,6 +3758,15 @@ impl LayerParams {
             self.coverage_edge,
             self.coverage_axis,
             self.coverage_on,
+            self.carrier[0],
+            self.carrier[1],
+            self.carrier[2],
+            self.carrier[3],
+            self.carrier[4],
+            self.carrier[5],
+            self.carrier_on,
+            // A uniform block takes whole groups of four words.
+            0.0,
         ];
         // Compile-forced: the word list and the uniform size agree, so a
         // field added to one side cannot silently desync the other.
@@ -4689,8 +4705,14 @@ pub(crate) fn params_for_at(
     params.mask_feather = params.mask_feather.clamp(0.0, 1.0);
     // MO2 R20/R21: the entering offset is a screen fraction (y down), which
     // is two NDC units per raster; coverage keeps one side of the edge.
-    params.offset_x += 2.0 * transition.offset[0];
-    params.offset_y += 2.0 * transition.offset[1];
+    if let Some(carrier) = transition.carrier {
+        // The layer enters across the screen, however its parents turn it.
+        params.carrier = carrier.shifted(transition.offset).rows;
+        params.carrier_on = 1.0;
+    } else {
+        params.offset_x += 2.0 * transition.offset[0];
+        params.offset_y += 2.0 * transition.offset[1];
+    }
     if let Some(coverage) = transition.coverage {
         params.coverage_on = if coverage.below_edge { 1.0 } else { 2.0 };
         params.coverage_edge = coverage.edge;
@@ -6150,8 +6172,9 @@ mod tests {
             ..LayerParams::default()
         };
         let bytes = params.as_bytes();
-        assert_eq!((UNIFORM_BYTES, bytes.len()), (224, 224));
-        for (word, value) in bytes.as_chunks::<4>().0.iter().enumerate().skip(52) {
+        assert_eq!((UNIFORM_BYTES, bytes.len()), (256, 256));
+        let words = bytes.as_chunks::<4>().0.iter().enumerate();
+        for (word, value) in words.skip(52).take(4) {
             assert_eq!(
                 f32::from_le_bytes(*value).to_bits(),
                 f32::from(u16::try_from(word).unwrap()).to_bits()
@@ -6163,14 +6186,14 @@ mod tests {
         let fields: Vec<_> = lines
             .filter_map(|line| line.trim().strip_suffix(": f32,"))
             .collect();
-        assert_eq!(fields.len(), 56);
+        assert_eq!(fields.len(), 64);
         let tail = [
             "blend_mode",
             "coverage_edge",
             "coverage_axis",
             "coverage_on",
         ];
-        assert_eq!(fields[52..], tail);
+        assert_eq!(fields[52..56], tail);
     }
 
     #[test]

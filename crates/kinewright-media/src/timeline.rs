@@ -2,11 +2,12 @@ use std::ops::Range;
 
 use kinewright_core::{
     AssetId, BlendMode, COMPOSITE_DEPTH_MAX, Clip, ClipContent, ClipId, CompositeId, Document,
-    Effect, FrameRounding, MediaError, Rational, SolidColor, TimeCode, Timeline, Title, Track,
-    TrackId, TrackKind, TransitionAxis, TransitionShading, map_frames_with_rounding,
+    Effect, FrameRounding, MediaError, Parents, Rational, SolidColor, TimeCode, Timeline, Title,
+    Track, TrackId, TrackKind, TransitionAxis, TransitionShading, map_frames_with_rounding,
     map_source_range_to_project, transition_descriptor,
 };
 
+use crate::carrier::Carrier;
 use crate::timeline_matte::shaped_layers;
 pub use crate::timeline_matte::{TimelineMatte, TimelineMattedLayer};
 
@@ -97,6 +98,8 @@ pub struct TransitionRenderParams {
     /// MO2 R13: the Push backdrop displacement `q` in screen fractions;
     /// `Some` only while a Push is active.
     pub backdrop: Option<[f32; 2]>,
+    /// What the layer's parents do after its own transform, before `offset`.
+    pub carrier: Option<Carrier>,
 }
 
 /// MO2 R21: the revealed region, tested at output pixel centres.
@@ -118,6 +121,7 @@ impl Default for TransitionRenderParams {
             offset: [0.0; 2],
             coverage: None,
             backdrop: None,
+            carrier: None,
         }
     }
 }
@@ -239,7 +243,7 @@ pub fn video_layers_at(
             layers.push(TimelineVideoLayer {
                 source,
                 effects: evaluated_effects(clip, project_at),
-                transition: transition_render_params(clip, project_at),
+                transition: placed_render_params(document.timeline(), clip, project_at),
                 blend_mode: clip.blend_mode,
             });
         }
@@ -269,7 +273,7 @@ fn visual_layers_on(
     if project_at < TimeCode::ZERO {
         return Ok(Vec::new());
     }
-    let mut active = Vec::new();
+    let mut active: Vec<(TrackId, &Clip)> = Vec::new();
     for track in timeline
         .tracks
         .iter()
@@ -279,22 +283,27 @@ fn visual_layers_on(
             active.push((track.id, clip));
         }
     }
+    let parents = Parents::of(timeline, active.iter().map(|(_, clip)| *clip));
     shaped_layers(&active, |track, clip| {
-        clip_layer(timeline, track, clip, project_at, depth)
+        clip_layer(&parents, track, clip, project_at, depth)
     })
 }
 
 /// What one clip shows at a frame, before any matte.
 #[allow(clippy::too_many_lines, reason = "one arm for each kind of clip")]
 fn clip_layer(
-    timeline: Timeline<'_>,
+    parents: &Parents<'_>,
     track: TrackId,
     clip: &Clip,
     project_at: TimeCode,
     depth: usize,
 ) -> Result<TimelineVisualLayer, MediaError> {
+    let timeline = parents.timeline();
     let effects = evaluated_effects(clip, project_at);
-    let transition = transition_render_params(clip, project_at);
+    let transition = TransitionRenderParams {
+        carrier: Carrier::of(parents, clip, project_at),
+        ..transition_render_params(clip, project_at)
+    };
     let blend_mode = clip.blend_mode;
     Ok(match &clip.content {
         ClipContent::Media => {
@@ -736,6 +745,18 @@ pub(crate) fn transition_render_params(
     }
 }
 
+/// [`transition_render_params`] with what the parents of the clip do.
+pub(crate) fn placed_render_params(
+    timeline: Timeline<'_>,
+    clip: &Clip,
+    project_at: TimeCode,
+) -> TransitionRenderParams {
+    TransitionRenderParams {
+        carrier: Carrier::on(timeline, clip, project_at),
+        ..transition_render_params(clip, project_at)
+    }
+}
+
 pub(crate) fn title_alpha(
     document: &Document,
     clip: &Clip,
@@ -821,6 +842,7 @@ mod tests {
                         audio_gain_curve: None,
                         blend_mode: BlendMode::Normal,
                         track_matte: None,
+                        parent: None,
                     },
                     Clip {
                         enabled: true,
@@ -841,6 +863,7 @@ mod tests {
                         audio_gain_curve: None,
                         blend_mode: BlendMode::Normal,
                         track_matte: None,
+                        parent: None,
                     },
                 ],
             }],
@@ -995,6 +1018,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         });
 
@@ -1093,6 +1117,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         });
         document.validate().unwrap();
@@ -1216,6 +1241,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         }];
         document.duration = TimeCode(10);
@@ -1269,6 +1295,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         }];
         document.duration = TimeCode(10);
@@ -1337,6 +1364,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             },
             Track {
@@ -1363,6 +1391,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             },
         ]);

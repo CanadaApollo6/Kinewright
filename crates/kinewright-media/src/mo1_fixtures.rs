@@ -294,6 +294,7 @@ pub(crate) fn mo1_still_document(
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         }],
         media_pool: vec![asset.clone()],
@@ -1469,6 +1470,7 @@ fn still_alpha_composites_over_video() {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         },
     );
@@ -1895,6 +1897,7 @@ fn disabled_clip_matches_removal_on_lavapipe() {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         },
     );
@@ -1954,6 +1957,7 @@ fn disabled_clip_is_silent_in_the_mix() {
         audio_gain_curve: None,
         blend_mode: kinewright_core::BlendMode::Normal,
         track_matte: None,
+        parent: None,
     };
     let document = Document {
         investigator: None,
@@ -2125,6 +2129,7 @@ fn mo1_export_document(video: &GeneratedMedia, still: &GeneratedMedia) -> Docume
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 },
                 Clip {
                     enabled: true,
@@ -2147,6 +2152,7 @@ fn mo1_export_document(video: &GeneratedMedia, still: &GeneratedMedia) -> Docume
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 },
             ],
         }],

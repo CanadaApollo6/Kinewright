@@ -3304,6 +3304,7 @@ fn relocatable_document(assets: &[LutAsset], effects: Vec<Effect>) -> Document {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         }],
         ..Document::default()

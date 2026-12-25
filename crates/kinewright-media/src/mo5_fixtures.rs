@@ -65,7 +65,7 @@ fn ellipse(id: u64, rgb: [u8; 3]) -> Clip {
 }
 
 /// `parameter` going from one value to another over the nine frames.
-fn moving(mut effect: Effect, parameter: &str, from: i64, to: i64) -> Effect {
+pub(crate) fn moving(mut effect: Effect, parameter: &str, from: i64, to: i64) -> Effect {
     let key = |at, value| Keyframe {
         at: TimeCode(at),
         value,
@@ -507,27 +507,19 @@ fn mo5_a_matted_frame_exports_as_it_previews() {
     ];
     let mut document = document(clips);
     document.fps = kinewright_core::Rational::new(10, 1).expect("a frame rate");
-    let document = grouped(&document, 1, &[2, 3]);
+    exports_as_it_previews(&mut r, &grouped(&document, 1, &[2, 3]));
+}
+
+/// Every frame, before and after the encoder. The document has no sound.
+pub(crate) fn exports_as_it_previews(r: &mut FrameRenderer, document: &Document) {
     let (scale, strategy) = (RenderScale::FullResolution, DecodeStrategy::Seek);
     let mut previews = Vec::new();
     for at in 0..document.duration.0 {
         let preview = r
-            .render(
-                &document,
-                TimeCode(at),
-                document.resolution,
-                scale,
-                strategy,
-            )
+            .render(document, TimeCode(at), document.resolution, scale, strategy)
             .expect("the preview renders");
         let delivery = r
-            .render_delivery(
-                &document,
-                TimeCode(at),
-                document.resolution,
-                scale,
-                strategy,
-            )
+            .render_delivery(document, TimeCode(at), document.resolution, scale, strategy)
             .expect("the delivery renders");
         let codes = delivery.rgba64le.as_chunks::<2>().0.iter();
         for (code, seen) in codes
@@ -543,8 +535,8 @@ fn mo5_a_matted_frame_exports_as_it_previews() {
         previews.push(preview);
     }
 
-    let directory = TempDirectory::new("mo5-export");
-    let out = directory.path("matted.mp4");
+    let directory = TempDirectory::new("export-as-previewed");
+    let out = directory.path("film.mp4");
     let settings = ExportSettings {
         fps: document.fps,
         resolution: document.resolution,
@@ -558,7 +550,7 @@ fn mo5_a_matted_frame_exports_as_it_previews() {
     };
     let (progress, _) = crossbeam_channel::unbounded();
     let gpu = fixture_gpu_or_skip().expect("a GPU");
-    crate::export::export_document(&document, &out, &settings, &progress, gpu)
+    crate::export::export_document(document, &out, &settings, &progress, gpu)
         .expect("the export runs");
     let asset = crate::decode::probe_path(&out, kinewright_core::AssetId(1)).expect("it probes");
     let mut film = solid(1, GREY, BlendMode::Normal, vec![]);
