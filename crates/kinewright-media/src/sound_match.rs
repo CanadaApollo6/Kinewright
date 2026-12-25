@@ -47,6 +47,13 @@ const LEAST_OVERLAP: usize = 3 * COARSE_PER_SECOND;
 const LEAST_STRENGTH: f64 = 8.0;
 /// The next best place may reach at most this share of the best one.
 const RIVAL_SHARE: f64 = 0.75;
+/// A place that shares less than this much of what the best one does is only
+/// where the ends of the recordings meet. A loop that either recording holds
+/// twice always has another place at or above it.
+const EDGE_SHARE: f64 = 0.5;
+/// The ends may fit this many times as well as the best place. When they fit
+/// better still, the best place is a repeated passage with other sound around it.
+const EDGE_FIT: f64 = 1.1;
 /// The share of a match that must lie away from its strongest moment.
 const LEAST_REST: f64 = 0.25;
 /// Places this close to the best are the same match, in coarse steps.
@@ -121,9 +128,16 @@ impl Rises {
         let end = crate::clock::frame_to_samples(asset.duration, SAMPLE_RATE, asset.fps);
         let mut decoder = AudioDecoder::open(&asset.path, SAMPLE_RATE, 1, 0, end)?;
         let mut energy = BandEnergy::new(usize::try_from(end).unwrap_or(0) / STEP_SAMPLES + 1);
-        while let Some(chunk) = decoder.next_chunk()? {
+        // Missing or repeated timestamps can hide the end from the decoder. The
+        // end is within the length limit, so stopping there holds to both.
+        let mut left = usize::try_from(end).unwrap_or(usize::MAX);
+        while left > 0
+            && let Some(chunk) = decoder.next_chunk()?
+        {
             go_on(cancellation)?;
-            energy.extend(&chunk);
+            let heard = chunk.len().min(left);
+            energy.extend(&chunk[..heard]);
+            left -= heard;
         }
         go_on(cancellation)?;
         Ok(Ok(Self::of(energy.steps)))
@@ -151,21 +165,24 @@ impl Rises {
             drop(sorted);
             let floor = middle * steps_f32(COARSE_STEPS) + 1.0e-9;
             let window = |end: usize| band[end - COARSE_STEPS..end].iter().sum::<f32>() + floor;
-            for end in SETTLING..=band.len() {
+            for end in SETTLING + 1..=band.len() {
                 let rise = (window(end) / window(end - COARSE_STEPS)).ln();
                 fine[end - 1] += rise.max(0.0);
             }
         }
-        let coarse = fine
+        let mut coarse = fine
             .as_chunks::<COARSE_STEPS>()
             .0
             .iter()
             .map(|steps| f64::from(steps.iter().sum::<f32>()))
             .collect::<Vec<_>>();
-        Self {
-            fine,
-            coarse: evened(&coarse),
+        // The silence written over the settling is no level to compare with, or
+        // the first ripple of a steady tone would stand out against it.
+        if let Some(settled) = coarse.get_mut(SETTLING / COARSE_STEPS..) {
+            let level = evened(settled);
+            settled.copy_from_slice(&level);
         }
+        Self { fine, coarse }
     }
 }
 
@@ -388,19 +405,22 @@ impl Places {
         }
         // A longer overlap makes a place stronger, not a better fit. So a place
         // strong enough to count is also compared by how well it fits, or one
-        // round of a loop would lose to two.
-        let fit = |index: usize| {
-            self.strengths[index] / count_f64(self.shared(index).0.len().max(1)).sqrt()
-        };
-        let best_fit = fit(best);
+        // round of a loop would lose to two. A passage that comes back also fits
+        // where only the ends overlap, and that is no rival to a match that fits
+        // as well over much more sound.
+        let length = |index: usize| count_f64(self.shared(index).0.len());
+        let fit = |index: usize| self.strengths[index] / length(index).max(1.0).sqrt();
+        let (best_length, best_fit) = (length(best), fit(best));
         let rival = (0..self.strengths.len())
             .filter(|index| index.abs_diff(best) > SAME_PLACE)
             .map(|index| {
                 let share = self.strengths[index] / strength;
-                if self.strengths[index] < LEAST_STRENGTH {
+                let fits = fit(index) / best_fit;
+                let edge = length(index) < EDGE_SHARE * best_length;
+                if self.strengths[index] < LEAST_STRENGTH || (edge && fits <= EDGE_FIT) {
                     share
                 } else {
-                    share.max(fit(index) / best_fit)
+                    share.max(fits)
                 }
             })
             .fold(0.0, f64::max);

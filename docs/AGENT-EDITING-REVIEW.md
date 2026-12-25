@@ -128,6 +128,8 @@ offset by hand.
 - It has no sound, or the two share less than three seconds of it.
 - No place stands out. Loops, steady tones, silence and a single bang fit in
   more than one place, so they are refused.
+  A loop is only recognised when one recording holds two whole rounds of it.
+  With less, the offset can be a round out, so check it by hand.
 - Its clock runs fast or slow enough that one offset cannot hold from start
   to end.
 - It is longer than 5 hours.
@@ -166,8 +168,9 @@ and the strip says so.
 If a camera stops recording before the next cut, the camera before it comes
 back at that point. When cameras run at different frame rates, some cuts
 cannot land on the exact frame. The cut then moves to the nearest frame
-where both cameras have a whole frame, and the strip says by how much. A
-moved cut at the start of a shot leaves a frame or two of the old camera.
+where both cameras have a whole frame, and the strip says by how much. If
+there is none close by, the cut is refused. A moved cut at the start of a
+shot leaves a frame or two of the old camera.
 
 A switch never adds sound. A camera with its own microphone stays silent
 when it takes over from one without.

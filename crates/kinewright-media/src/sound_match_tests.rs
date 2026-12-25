@@ -115,6 +115,20 @@ fn made_of(seconds: usize, sound: impl Fn(f64) -> f64) -> Rises {
     Rises::of_samples(&samples.collect::<Vec<_>>())
 }
 
+/// Every pair that is not refused, each recording with itself included.
+fn taken_pairs(recordings: &[(String, Rises)]) -> Vec<String> {
+    let mut taken = Vec::new();
+    for (index, (ours, first)) in recordings.iter().enumerate() {
+        for (theirs, second) in &recordings[index..] {
+            let found = compare(first, second);
+            if found != SoundMatch::Unclear {
+                taken.push(format!("{ours} with {theirs}: {found:?}"));
+            }
+        }
+    }
+    taken
+}
+
 #[test]
 fn constant_tones_are_refused() {
     let hum = |hertz: f64, level: f64, phase: f64| {
@@ -139,15 +153,27 @@ fn constant_tones_are_refused() {
             made_of(8, hum(hertz, 0.4, 0.2)),
         ));
     }
-    let mut taken = Vec::new();
-    for (index, (ours, first)) in tones.iter().enumerate() {
-        for (theirs, second) in &tones[index..] {
-            let found = compare(first, second);
-            if found != SoundMatch::Unclear {
-                taken.push(format!("{ours} with {theirs}: {found:?}"));
-            }
+    let taken = taken_pairs(&tones);
+    assert!(taken.is_empty(), "{} taken: {taken:#?}", taken.len());
+    // Tones whose ripple does not fall on whole steps, at lengths judged by one
+    // stretch and by several.
+    let mut rippling = Vec::new();
+    for hertz in [
+        47.0, 55.0, 60.0, 61.3, 73.0, 120.0, 185.0, 330.0, 415.0, 777.0, 1_234.5, 3_100.0,
+    ] {
+        let plain = move |at: f64| 0.3 * (TAU * hertz * at + 0.7).sin();
+        for (seconds, tone) in [
+            (24, made_of(24, plain)),
+            (8, made_of(8, plain)),
+            (24, made_of(24, hum(hertz, 0.4, 0.3))),
+            (10, made_of(10, plain)),
+            (16, made_of(16, hum(hertz, 0.4, 1.9))),
+            (8, made_of(8, hum(hertz, 0.4, 0.0))),
+        ] {
+            rippling.push((format!("{hertz} Hz {seconds} s"), tone));
         }
     }
+    let taken = taken_pairs(&rippling);
     assert!(taken.is_empty(), "{} taken: {taken:#?}", taken.len());
     // One switched on during both recordings is a single event, not a match.
     let begun = |start: f64| {
@@ -173,6 +199,89 @@ fn a_loop_is_refused_however_much_of_it_is_shared() {
             SoundMatch::Unclear,
             "{seconds} s from {start} s"
         );
+    }
+}
+
+/// Passages of one event after another, each given as its start and length in
+/// whole seconds. The same passage twice is the same sound twice.
+fn passages(event: &Event, parts: &[(usize, usize)]) -> Vec<f32> {
+    let whole = event.recorded_by(&Recorder::new(0.0, 120.0), SAMPLE_RATE);
+    let part = |(start, seconds): &(usize, usize)| {
+        whole[start * 8_000..(start + seconds) * 8_000]
+            .iter()
+            .copied()
+    };
+    parts.iter().flat_map(part).collect()
+}
+
+#[test]
+fn a_passage_heard_twice_does_not_hide_a_much_longer_match() {
+    let event = Event::talk(13, 120.0);
+    let jingle = passages(&event, &[(0, 4), (10, 32), (0, 4)]);
+    let jingle = Rises::of_samples(&jingle);
+    let song = passages(&event, &[(0, 12), (20, 8), (40, 12), (20, 8)]);
+    let end = Rises::of_samples(&song[12 * 8_000..]);
+    let song = Rises::of_samples(&song);
+    for (name, ours, theirs, expected) in [
+        ("jingle", &jingle, &jingle, 0.0),
+        ("song", &song, &end, 12.0),
+        ("song turned round", &end, &song, -12.0),
+    ] {
+        let found = compare(ours, theirs);
+        println!("{name}: {found:?}");
+        assert!(milliseconds_off(found, expected).abs() <= 4.0, "{name}");
+    }
+}
+
+/// The true place shares only a few seconds. A chorus played in both halves
+/// lines up over a much longer stretch, with other sound around it.
+#[test]
+fn a_short_overlap_is_not_lost_to_a_repeated_passage() {
+    for seed in 0..3 {
+        let event = Event::talk(400 + seed, 120.0);
+        for shared in [3, 5, 8] {
+            for chorus in [6, 16, 20, 28] {
+                let ours = [(0, 9), (90, chorus), (20, 14), (60, shared)];
+                let theirs = [(60, shared), (70, 5), (90, chorus), (40, 14)];
+                let [ours, theirs] =
+                    [ours, theirs].map(|parts| Rises::of_samples(&passages(&event, &parts)));
+                let found = compare(&ours, &theirs);
+                if found != SoundMatch::Unclear {
+                    let start = count_f64(9 + chorus + 14);
+                    assert!(
+                        milliseconds_off(found, start).abs() <= 6.0,
+                        "{shared} s shared, {chorus} s chorus: {found:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// One recording holds two whole rounds, so the other could go in two places.
+#[test]
+fn a_loop_heard_twice_by_either_recording_is_refused() {
+    let event = Event::talk(5, 20.0);
+    let once = event.recorded_by(&Recorder::new(0.0, 12.0), SAMPLE_RATE);
+    let piece = |start: usize, seconds: usize| {
+        let samples = once.iter().copied().cycle();
+        let samples = samples.skip(start * 8_000).take(seconds * 8_000);
+        Rises::of_samples(&samples.collect::<Vec<_>>())
+    };
+    for ours in [24, 30] {
+        let reference = piece(0, ours);
+        for start in [0, 4, 7, 10] {
+            for seconds in [8, 12, 16, 20, 24, 30] {
+                let other = piece(start, seconds);
+                for found in [compare(&reference, &other), compare(&other, &reference)] {
+                    assert_eq!(
+                        found,
+                        SoundMatch::Unclear,
+                        "{ours} s with {seconds} s from {start} s"
+                    );
+                }
+            }
+        }
     }
 }
 

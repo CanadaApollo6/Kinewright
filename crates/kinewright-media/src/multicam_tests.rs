@@ -2,9 +2,9 @@
 //! the timeline, switch ten times, and read the frame numbers off the picture.
 
 use kinewright_core::{
-    AngleChange, AssetId, Document, ExportCancellation, FrameRounding, MediaAsset, Operation,
-    Rational, SoundMatch, SyncGroup, SyncGroupId, SyncGroupMember, TimeCode, TrackKind, angles_at,
-    apply_batch, map_frames_with_rounding, place_synced_set, plan_angle_switch,
+    AngleChange, AssetId, Document, ExportCancellation, FrameRounding, MediaAsset, MediaKind,
+    Operation, Rational, SoundMatch, SyncGroup, SyncGroupId, SyncGroupMember, TimeCode, TrackKind,
+    angles_at, apply_batch, map_frames_with_rounding, place_synced_set, plan_angle_switch,
 };
 
 use crate::{
@@ -288,4 +288,45 @@ fn unrelated_and_drifting_cameras_are_refused_from_their_files() {
     }
     assert_eq!(found[0], SoundMatch::Unclear);
     assert!(matches!(found[1], SoundMatch::Drifts(_)), "{:?}", found[1]);
+}
+
+/// A file can give every packet the same time, and then the decoder never sees
+/// the end it was given.
+#[test]
+fn a_file_that_plays_past_its_stated_end_is_heard_up_to_it() {
+    let media = GeneratedMedia::ffmpeg(
+        "sync-repeated-times",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=8",
+            "-af",
+            "asetpts=0",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    let recording = |duration| MediaAsset {
+        remote_locator: None,
+        id: AssetId(1),
+        path: media.path().to_path_buf(),
+        name: "recording".into(),
+        duration: TimeCode(duration),
+        fps: rate(30, 1),
+        kind: MediaKind::Audio,
+        resolution: None,
+        source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
+        color_description: kinewright_core::ColorDescription::default(),
+        assumed_from: None,
+    };
+    let cancellation = ExportCancellation::default();
+    // Two seconds are too few to match. All eight would not be.
+    let short = recording(60);
+    let found = match_recordings(&short, std::slice::from_ref(&short), &cancellation).unwrap();
+    assert_eq!(found, [SoundMatch::TooShort]);
+    let long = recording(6 * 3_600 * 30);
+    let found = match_recordings(&long, std::slice::from_ref(&short), &cancellation).unwrap();
+    assert_eq!(found, [SoundMatch::TooLong]);
 }
