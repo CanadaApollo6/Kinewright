@@ -16,7 +16,7 @@ A local check on one 118-frame FaceOcc2 camera clip followed two titles
 through a partial occlusion against busy shelves. One correction at frame
 100 reduced mean position error over frames 101–117 from 20.38 to 5.00
 pixels at 320×240. The tracker held its position for the last four frames.
-The tracker can now also [find a subject again](AGENT-EDITING-REVIEW.md#track-a-graphic)
+The tracker can now also [find a subject again](AGENT-EDITING-REVIEW.md#when-the-subject-disappears)
 that comes back in another place. It keeps holding when it is not sure. That still needs
 a real shot.
 
@@ -81,14 +81,14 @@ As of 2026-12-25, in the same order. Each row still needs a real edit by Riel.
 | Area | In the editor now | Next |
 | --- | --- | --- |
 | Motion graphics | Moves, Bézier handles, word reveals, template fields, a spreadsheet paste and six [ready-made graphics](AGENT-EDITING-REVIEW.md#add-a-ready-made-graphic) | Letter-by-letter animation, transparent export |
-| Motion tracking | Shared tracks with corrections. A [lost subject can be found again](AGENT-EDITING-REVIEW.md#track-a-graphic) | Masks that follow a track with several shapes |
-| Automated finishing | [Studio review](MO3-COMPOSITE-SHOTS.md) checks titles and image cards inside composite shots | Graphics with a mask, a key or a track matte |
+| Motion tracking | Shared tracks with corrections. A [lost subject can be found again](AGENT-EDITING-REVIEW.md#when-the-subject-disappears) | Masks that follow a track with several shapes |
+| Automated finishing | [Studio review](MO3-COMPOSITE-SHOTS.md#in-a-studio-version-review) checks captions, titles and image cards inside composite shots | Graphics with a mask, a key or a track matte |
 | Compositing | Composite shots and [track mattes](MO5-MATTES-AND-KEYS.md) | Several masks on one clip, better keying, shape layers, parenting, blur and glow |
 | Editorial depth | [Synced cameras](AGENT-EDITING-REVIEW.md#cut-between-synced-cameras), [copy and paste](M13-EDITING-ERGONOMICS.md#copy-cut-paste-and-duplicate), [picture size and frame rate](M13-EDITING-ERGONOMICS.md#picture-size-and-frame-rate), and [the same sound from any start point](AGENT-EDITING-REVIEW.md#hear-the-same-samples-from-any-start-point) | Speed ramps, long-sequence playback |
-| Colour finishing | Managed SDR from import to delivery, with colour windows that can follow a track | Matching several shots together, HDR |
+| Colour finishing | Managed SDR from import to delivery, scopes against a reference shot, shot matching by an agent, and colour windows that can follow a track | Matching shots with one click in the editor, HDR |
 | Audio post | Mixing, repair and loudness | Dialogue isolation, spectral repair, sample-accurate edits |
 | 3D and visual effects | A [design](BL1-3D-LAYERS.md) | Particles, then models drawn by Kinewright |
-| Agent intelligence | Agents find [every take of every script line](JA4-TAKE-CHOICE.md#what-is-built) | Story intent, project style and continuity |
+| Agent intelligence | Agents find [every complete take of every script line](JA4-TAKE-CHOICE.md#what-is-built) in transcribed recordings | Story intent, project style and continuity |
 
 ### Motion graphics checkpoint
 
@@ -285,7 +285,7 @@ This table says what exists and what each track could do next. The
 | Media and interchange | Verified source identity, relink, scoped cache clearing, hostile-media policy, sandboxed decoding, OTIO and FCPXML import | Proxies and hardware decoding. More formats are parked |
 | Delivery and performance | Shared preview/export path, H.264/AAC export queue and profiles, decoded checks of the written file | Talk-playback holds (PF1-H item H-T), other codecs when a video needs one |
 | Creator workflows | Captions, titles, named template fields, two-column paste, transcript operations, reframing | Branded cards with Songbird data, publish kit |
-| Agent and Studio | Compact seven-tool runtime, plans bound to a revision, agent branches, typed incidents and investigator sessions, Studio with versions, pointing and sealed review (Linux), script takes (JA-4) | Person separation (JA-2), code clips (AW2), task-scoped capability packs |
+| Agent and Studio | Compact seven-tool runtime, plans bound to a revision, agent branches, typed incidents and investigator sessions, Studio with versions, pointing and sealed review (Linux), script takes (JA-4) | Person separation (JA-2), saved take choices (JA-4), code clips (AW2), task-scoped capability packs |
 | Multicam | Sync by sound, cut between synced cameras by hand or by agent | Clock drift between long recordings |
 
 ## Near-term sequence
@@ -351,8 +351,9 @@ publishes a real video with it:
 A specific need on the next video can bring a later priority forward.
 
 Job A is the furthest along. Studio (JA-1) is built on Linux through stage S6, with the S7
-practice video still to do. An agent can match a script to every take (JA-4). Saved take
-choices and person separation (JA-2) are designed but not started.
+practice video still to do. An agent can match a script to every complete
+take in transcribed recordings (JA-4). Saved take choices and person separation (JA-2) are
+designed but not started.
 
 PF1-H item H-T (talk-playback holds) belongs to job A. CC8 HDR and the rest of PF1-H stay
 in the background lane.
@@ -378,8 +379,8 @@ Additional interchange formats can wait for a project that needs them. The mappi
   exists stays until it gets in the way of a change, and is then deleted rather than kept
   working. Windows gates and lanes in older contracts no longer apply.
 - **Blender's consent service.** BL0's administrator-installed service, its password
-  prompts and its Windows lanes will not be built. The shorter design that replaces them is
-  [BL1](BL1-3D-LAYERS.md).
+  prompts and its Windows lanes will not be built. [BL1](BL1-3D-LAYERS.md) is the shorter
+  design that replaces the rest of BL0 without them.
 
 ### Finished so far
 
@@ -397,7 +398,7 @@ The contracts keep the detail, and the programme sections below keep what is sti
 | 2026-11-18 | [IX1](IX1-OTIO-FCPXML-IMPORT.md) OTIO and FCPXML import; [MS2](MS2-MEDIA-SANDBOX.md) media sandbox |
 | 2026-11-22 | [JA-1](JA1-STUDIO-ORCHESTRATION.md) stages S1 to S6: Studio, versions, pointing and sealed review, on Linux |
 | 2026-12-07 | [Speech recognition](TRANSCRIPTION.md) with Cohere Transcribe 2 |
-| 2026-12-25 | [Track mattes](MO5-MATTES-AND-KEYS.md), tracking recovery, exact seeking, review inside composite shots, ready-made graphics, synced cameras, copy and paste, picture size and frame rate, and [script takes](JA4-TAKE-CHOICE.md) |
+| 2026-12-25 | [Track mattes](MO5-MATTES-AND-KEYS.md), tracking recovery, exact seeking, review of graphics inside composite shots, ready-made graphics, synced cameras, copy and paste, picture size and frame rate, and [script takes](JA4-TAKE-CHOICE.md) |
 
 ## Colour correction programme
 
@@ -783,8 +784,9 @@ to apply and require the project revision they analyzed.
 ## Motion and compositing programme
 
 Programme design: [`MO0-MOTION-PROGRAMME.md`](MO0-MOTION-PROGRAMME.md) (promoted
-2026-09-23; slices MO1–MO7). MO8 and MO9 were added here on 2026-12-21 and have no design
-yet.
+2026-09-23; slices MO1–MO7). MO8 and MO9 were added here on 2026-12-21. MO8 is built. MO9
+has its direction in [BL1](BL1-3D-LAYERS.md#particles-mo9-can-come-first), and no design of its
+own yet.
 
 ### Product boundary
 
@@ -812,8 +814,9 @@ push, slide and wipe transitions; a GPU compositor on one shared preview/export 
 CPU-reference twins; and an agent tracker that prepares keyframe operations.
 
 MO3 added composite shots. Layers can be grouped into one clip, reused, nested and opened
-on their own. [Studio review](MO3-COMPOSITE-SHOTS.md) follows repeated and nested shots.
-Pictures inside a shot still need visual review.
+on their own. [Studio review](MO3-COMPOSITE-SHOTS.md#in-a-studio-version-review) follows repeated and
+nested shots and checks the captions, titles and image cards inside them. Footage inside a
+shot still needs visual review.
 
 Masks, colour windows, reframing and graphic layers can follow motion.
 Graphic tracking handles position, uniform scale and rotation. The editor
@@ -865,7 +868,7 @@ Per-character animation, depth and cameras are still planned.
 | MO2 — Blend, adjustment, transitions, solids, solo | Per-clip blend modes through the sub-composite pass; adjustment clips; push/slide/wipe transitions; solids; `preview_solo` as an image-returning registry capability; CPU-reference twins; fps/VRAM budget | Normal bit-identical on both lanes; other modes match CPU twins; adjustment equals the hand-computed stack; transitions resolve midpoints; adjustment solo is a before/after pair; served quad unchanged |
 | **MO3 — Composite shots (built)**, designed as “compound clips” | `CompositeShot` table with unique IDs and cycle validation; opening a shot swaps its timeline into the document; nested frame mapping; audio mixdown; make/break with step in/out; multi-select on the timeline | No golden byte changes; a nest renders as its flat equivalent (both lanes); mixdown nulls; plays on the main timeline as smoothly as the flat equivalent, without a proxy; served quad unchanged |
 | MO4 — Speed ramps and time remap | `ClipTimeMap`; `Clip.time_remap` with keep-outside survival; Nearest/Blend sampling; rubber-band retime editor; budgeted `plan_speed_ramp` | Ramps hold endpoints across trims; reverse mirrors the source walk; Hold-vs-Hide differ at the boundary; pinned blend-vs-nearest diff; served quad unchanged |
-| MO5 — Mattes and keys | Multi-window `mask`, track-nominated mattes, `chroma_key` polish, tracker-driven mask planner with decimation and refusal | Matte containment on both lanes; track mattes match references; tracked mask holds with pinned occlusion behaviour; served quad unchanged |
+| MO5 — Mattes and keys | [Track mattes](MO5-MATTES-AND-KEYS.md) are built. Remaining are multi-window `mask`, `chroma_key` polish, tracker-driven mask planner with decimation and refusal | Matte containment on both lanes; track mattes match references; tracked mask holds with pinned occlusion behaviour; served quad unchanged |
 | MO6 — Behaviors, titles and templates | Built so far are ready-made graphics, behaviours, motion and effect presets, entrances and exits that survive trims, Bézier handles, a whole-word typewriter move, title alignment and independent copies of title shots with named fields. Letter-by-letter animation and transparent export remain. | Animated lower thirds render on both lanes. Templates preserve field bindings. Presets keep key values and fit timing on trims. Behaviours match their keyframed versions. Built-ins match pinned renders. The served tool list stays unchanged. |
 | MO7 — Workflow evaluation | Scenario authority with synthetic sources, technical gates as ordinary tests on both CI operating systems, scripted agent and person paths, a motion-workflow eval suite with blinded review, the IN3 post-render cut-boundary self-check over every scenario output, and an adversarial critic pass with timecoded evidence | All gates green on both OSes with lanes named; every workflow completable by agent and by hand; budgets green; human reviewer left only creative questions |
 | MO8 — Attach to a track | Editable position, scale, rotation and path corrections. Named tracks link graphics, masks and colour windows. | A rendered callout follows its subject through a zoom and turn. A correction updates all linked targets after reopening. Detached targets keep their keys. One undo restores the shot. |
@@ -1225,7 +1228,9 @@ ownership boundary, and definition of done stable.
 - [MO0: motion programme](MO0-MOTION-PROGRAMME.md) — keyframes, compositing, retiming and
   templates; composite shots are its §4 and slice MO3.
 - [BL0: Blender programme](BL0-BLENDER-PROGRAMME.md) — agent-driven Blender and native 3D
-  clips; design approved 2026-10-26.
+  clips; design approved 2026-10-26, replaced in part by BL1.
+- [BL1: 3D models and particles](BL1-3D-LAYERS.md) — particles, then models drawn by
+  Kinewright, then Blender rendering; direction agreed 2026-12-25.
 - [JA-1: Studio and orchestration](JA1-STUDIO-ORCHESTRATION.md) — job A single window,
   versions, pointing, Opus-led specialists and the durable run host; design accepted 2026-10-20.
 - [JA-2: person separation](JA2-PERSON-SEPARATION.md) — job A background blur or
