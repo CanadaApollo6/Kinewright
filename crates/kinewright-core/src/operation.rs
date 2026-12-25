@@ -593,6 +593,22 @@ pub enum Operation {
         #[serde(default)]
         keep_shapes: bool,
     },
+    /// Make a clip move, turn and scale with another clip of its timeline, or
+    /// clear that with `null`. Its own values and keys stay as they are.
+    SetClipParent {
+        clip: ClipId,
+        #[serde(deserialize_with = "deserialize_required")]
+        #[schemars(required, with = "RequiredNullable<ClipId>")]
+        parent: Option<ClipId>,
+        /// The timeline frame at which the clip stays where it is on screen.
+        /// `null` drops the offset that kept it there, so it may jump.
+        #[serde(deserialize_with = "deserialize_required")]
+        #[schemars(required, with = "RequiredNullable<TimeCode>")]
+        keep_at: Option<TimeCode>,
+        /// The offset of another clip's link, to repeat it. Not with `keep_at`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<crate::ParentOffset>,
+    },
 }
 
 /// AU4 §2.5 rule 28: `curve` is required on the wire *and* nullable.
@@ -656,6 +672,30 @@ where
     D: serde::Deserializer<'de>,
 {
     Option::<crate::TrackMatte>::deserialize(deserializer)
+}
+
+/// [`RequiredNullableCurve`] for a value with a schema of its own.
+pub(crate) struct RequiredNullable<T>(std::marker::PhantomData<T>);
+
+impl<T: JsonSchema> JsonSchema for RequiredNullable<T> {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        format!("Nullable{}", T::schema_name()).into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "anyOf": [generator.subschema_for::<T>(), {"type": "null"}]
+        })
+    }
+}
+
+/// The value must be written out: omitting it is an error rather than `null`.
+fn deserialize_required<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
 }
 
 pub trait ApplyOp {
@@ -1587,6 +1627,12 @@ pub enum OpError {
     TimeOverflow,
     #[error(transparent)]
     TimeMapping(#[from] TimeMappingError),
+    #[error("clip {clip} cannot follow that clip: {reason}")]
+    InvalidClipParent { clip: ClipId, reason: &'static str },
+    #[error(
+        "clip {clip} follows clip {parent}, which would no longer be on its timeline; clear the parent of clip {clip} first"
+    )]
+    MissingClipParent { clip: ClipId, parent: ClipId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -1942,6 +1988,12 @@ fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<(), OpError> 
             fps,
             keep_shapes,
         } => crate::project_format::set(doc, *resolution, *fps, *keep_shapes),
+        Operation::SetClipParent {
+            clip,
+            parent,
+            keep_at,
+            offset,
+        } => crate::parenting::set(doc, *clip, *parent, *keep_at, *offset),
     }
 }
 
@@ -2000,6 +2052,7 @@ fn add_generated_clip(
         audio_gain_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        parent: None,
     });
     doc.tracks[track_index]
         .clips
@@ -2704,6 +2757,7 @@ fn add_clip(
         audio_gain_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        parent: None,
     };
     doc.tracks[track_index].clips.push(clip);
     doc.tracks[track_index]
@@ -2754,6 +2808,7 @@ fn add_title(
         audio_gain_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        parent: None,
     });
     doc.tracks[track_index]
         .clips
@@ -2806,6 +2861,7 @@ fn add_freeze_frame(
         audio_gain_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        parent: None,
     });
     doc.tracks[track_index]
         .clips
@@ -2887,6 +2943,7 @@ fn split_clip(doc: &mut Document, clip_id: ClipId, at: TimeCode) -> Result<(), O
         .position(|clip| clip.id == clip_id)
         .ok_or(OpError::MissingClip(clip_id))?;
     survive_clip_edit(doc, track_index, left_index, TimeCode::ZERO)?;
+    crate::parenting::after_split(doc, clip_id, new_id, at);
     Ok(())
 }
 
@@ -2998,6 +3055,7 @@ fn move_clip(
     clip.picture_only &= doc.tracks[target_track_index].kind == TrackKind::Video;
     if doc.tracks[target_track_index].kind != TrackKind::Video {
         clip.track_matte = None;
+        clip.parent = None;
     }
     let changed_kind = doc.tracks[source_track_index].kind != doc.tracks[target_track_index].kind;
     let link = clip.link;
@@ -3065,6 +3123,8 @@ fn three_point_edit(
         }
         ThreePointMode::Overwrite => {
             clear_track_range(doc, track_id, timeline.clone())?;
+            // The new clip may take the id of one that is gone.
+            crate::parenting::validate(doc.timeline())?;
         }
     }
     add_clip(doc, track_id, asset_id, timeline.start, source)
@@ -3225,6 +3285,8 @@ fn patched_three_point_edit(
             for track_id in &target_tracks {
                 clear_track_range(doc, *track_id, timeline.clone())?;
             }
+            // A new clip may take the id of one that is gone.
+            crate::parenting::validate(doc.timeline())?;
         }
     }
 
@@ -3882,7 +3944,9 @@ fn source_start_for_project_duration(
 
 fn delete_clip(doc: &mut Document, clip_id: ClipId) -> Result<(), OpError> {
     let (track_index, clip_index) = find_clip(doc, clip_id)?;
-    doc.tracks[track_index].clips.remove(clip_index);
+    let removed = doc.tracks[track_index].clips.remove(clip_index);
+    let on = doc.tracks[track_index].id;
+    crate::parenting::hand_over(doc, Some((on, &removed)), &HashSet::from([clip_id]));
     Ok(())
 }
 
@@ -3914,6 +3978,11 @@ fn ripple_delete_clip(doc: &mut Document, clip_id: ClipId) -> Result<(), OpError
         }
     }
     let start = removed.timeline_start;
+    crate::parenting::hand_over(
+        doc,
+        Some((source_track, &removed)),
+        &HashSet::from([clip_id]),
+    );
     ripple_track_automation(doc, &rippled, |curve| {
         ripple_delete_curve(curve, start, ripple_point, duration)
     });
@@ -5875,6 +5944,7 @@ pub(crate) fn validate_document(doc: &Document) -> Result<(), OpError> {
     validate_catalog(doc)?;
     for timeline in doc.timelines() {
         crate::track_matte::validate(timeline)?;
+        crate::parenting::validate(timeline)?;
     }
     validate_composites(doc)?;
 
@@ -6748,6 +6818,8 @@ impl OpError {
             | Self::CompositeNotBreakable { .. }
             | Self::InvalidTrackMatte { .. }
             | Self::TrackMatteInUse { .. }
+            | Self::InvalidClipParent { .. }
+            | Self::MissingClipParent { .. }
             | Self::ProjectRateInUse { .. } => IncidentFamily::Structure,
             Self::SourceFingerprintIncomplete { .. }
             | Self::InvalidSourceFingerprintHash { .. }
@@ -6873,7 +6945,8 @@ impl Operation {
             | Self::SetClipSpeed { clip, .. }
             | Self::SetClipBlendMode { clip, .. }
             | Self::SetSolidColor { clip, .. }
-            | Self::SetClipTrackMatte { clip, .. } => IncidentSubject::Clip(*clip),
+            | Self::SetClipTrackMatte { clip, .. }
+            | Self::SetClipParent { clip, .. } => IncidentSubject::Clip(*clip),
             // A roll edit addresses two adjacent clips; the left one is the
             // edit's own anchor and is the subject both sides dedup on.
             Self::RollEdit { left_clip, .. } => IncidentSubject::Clip(*left_clip),
@@ -7061,7 +7134,7 @@ mod tests {
     /// another fails here instead of cancelling out against another move
     /// (review-2 S4, review-1 N2). It is transcribed from
     /// `docs/IN1B-ERROR-MIGRATION.md`'s Appendix A, not from the accessor.
-    const APPENDIX_A: [(&str, &str); 192] = [
+    const APPENDIX_A: [(&str, &str); 194] = [
         ("InvalidMotionTrack", "Malformed"),
         ("MissingMotionTrack", "Missing"),
         ("MotionTrackInUse", "Structure"),
@@ -7250,6 +7323,8 @@ mod tests {
         ("CompositeNotBreakable", "Structure"),
         ("InvalidTrackMatte", "Structure"),
         ("TrackMatteInUse", "Structure"),
+        ("InvalidClipParent", "Structure"),
+        ("MissingClipParent", "Structure"),
         ("CompositeNotMakeable", "Structure"),
         ("LinkAcrossTimelines", "Structure"),
         ("ProjectRateInUse", "Structure"),
@@ -7263,7 +7338,7 @@ mod tests {
     /// Read off `Operation`'s own declaration — which id fields the variant
     /// carries — rather than off the accessor, so a variant that answers with
     /// the wrong kind fails here (review-2 S4).
-    const OPERATION_SUBJECTS: [(&str, &str); 81] = [
+    const OPERATION_SUBJECTS: [(&str, &str); 82] = [
         ("SetMotionTrack", "Project"),
         ("AddAsset", "Asset"),
         ("RelinkAsset", "Asset"),
@@ -7345,6 +7420,7 @@ mod tests {
         ("SetClipTrackMatte", "Clip"),
         ("PasteClips", "Project"),
         ("SetProjectFormat", "Project"),
+        ("SetClipParent", "Clip"),
     ];
 
     /// `IN1b` §9 clause 1: the match is exhaustive over all `OpError`
@@ -7373,10 +7449,10 @@ mod tests {
             .collect();
         assert_eq!(
             declared.len(),
-            192,
-            "Appendix A names 192 distinct variants"
+            194,
+            "Appendix A names 194 distinct variants"
         );
-        assert_eq!(implemented.len(), 192, "the accessor names 192 variants");
+        assert_eq!(implemented.len(), 194, "the accessor names 194 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),
@@ -7604,8 +7680,8 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 81, "`Operation` has 81 distinct variants");
-        assert_eq!(implemented.len(), 81, "the accessor covers every variant");
+        assert_eq!(declared.len(), 82, "`Operation` has 82 distinct variants");
+        assert_eq!(implemented.len(), 82, "the accessor covers every variant");
         for (variant, kind) in &declared {
             assert_eq!(
                 implemented.get(variant),

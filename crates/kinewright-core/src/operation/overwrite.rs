@@ -148,6 +148,7 @@ pub(super) fn clear(doc: &mut Document, covered: Covered) -> Result<(), OpError>
             }
         }
     }
+    crate::parenting::hand_over(doc, None, &removed);
     for track in &mut doc.tracks {
         track.clips.retain(|clip| !removed.contains(&clip.id));
     }

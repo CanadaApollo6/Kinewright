@@ -47,6 +47,7 @@ mod motion_track;
 mod multicam;
 mod operation;
 pub mod output_review;
+mod parenting;
 mod project_format;
 mod qa;
 mod replay_budget;
@@ -303,6 +304,9 @@ pub use multicam::{
 pub use operation::{
     ApplyOp, BatchError, ClipMove, IncidentFamily, OpError, Operation, PastedClip, apply_batch,
     is_hold_only_parameter,
+};
+pub use parenting::{
+    PARENT_DEPTH_MAX, ParentLink, ParentOffset, Parents, Placement, slipped_layers,
 };
 pub use project_format::{
     FormatCheck, PROJECT_MAX_FPS, PROJECT_SIDE_RANGE, PlacedLayer, SizeChange, check_format,

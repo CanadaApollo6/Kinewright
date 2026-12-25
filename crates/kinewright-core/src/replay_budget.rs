@@ -423,7 +423,8 @@ pub(crate) fn operation_workspace_bytes(
         | Operation::SetTemplateFields { .. }
         | Operation::RemoveComposite { .. }
         | Operation::AddCompositeClip { .. }
-        | Operation::SetClipTrackMatte { .. } => Ok(0),
+        | Operation::SetClipTrackMatte { .. }
+        | Operation::SetClipParent { .. } => Ok(0),
     }
 }
 
