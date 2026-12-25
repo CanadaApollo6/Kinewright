@@ -5093,8 +5093,10 @@ fn set_clip_speed(doc: &mut Document, clip_id: ClipId, speed_percent: u32) -> Re
     if doc.tracks[track_index].clips[clip_index].content.is_span() {
         return Err(OpError::SpeedOnNonMediaClip(clip_id));
     }
-    doc.tracks[track_index].clips[clip_index].speed_percent = speed_percent;
-    doc.tracks[track_index].clips[clip_index].time_remap = None;
+    let clip = &mut doc.tracks[track_index].clips[clip_index];
+    clip.source_range = crate::time_remap::range_at_one_speed(clip);
+    clip.speed_percent = speed_percent;
+    clip.time_remap = None;
     survive_clip_edit(doc, track_index, clip_index, TimeCode::ZERO)?;
     Ok(())
 }

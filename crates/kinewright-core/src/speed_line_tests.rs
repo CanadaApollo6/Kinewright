@@ -280,6 +280,32 @@ fn a_line_that_is_level_again_opens_on_the_picture_it_did() {
     }
 }
 
+/// Mixing frames reaches one past the last, which one speed does not play.
+#[test]
+fn a_blended_clip_gets_its_own_length_back() {
+    let document = plain();
+    let mut line = line(&document);
+    line.set_sampling(FrameSampling::Blend);
+    line.add_point(TimeCode(100));
+    line.set_speed(TimeCode(200), 3_300);
+    let edited = drawn(&document, &line);
+    let clip = edited.clip(PICTURE).unwrap();
+    assert_eq!(clip.source_range, TimeCode(300)..TimeCode(601));
+    let mut read = SpeedLine::of(&edited, clip).unwrap();
+    assert!(read.remove_point(1));
+    assert_eq!(drawn(&edited, &read).tracks, document.tracks);
+    // The inspector's way back.
+    let mut reset = edited.clone();
+    for clip in [PICTURE, SOUND] {
+        let edit = Operation::SetClipSpeed {
+            clip,
+            speed_percent: 100,
+        };
+        edit.apply(&mut reset).unwrap();
+    }
+    assert_eq!(reset.tracks, document.tracks);
+}
+
 #[test]
 fn a_ramp_is_centred_on_its_moment() {
     let document = plain();

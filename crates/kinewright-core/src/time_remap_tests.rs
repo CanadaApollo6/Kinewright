@@ -238,6 +238,18 @@ fn the_source_range_is_the_frames_shown() {
             );
         }
         assert!(remap.source_range(Some(TimeCode(high - 1))).is_err());
+        // Blending needs the frame after the last too, where it mixes it in.
+        let blend = TimeRemap {
+            sampling: FrameSampling::Blend,
+            ..remap
+        };
+        let mixes = (0..blend.duration.0)
+            .map(|at| slow_position(&blend.curve.keyframes, at))
+            .any(|place| place > high * MILLI_FRAMES);
+        assert_eq!(
+            blend.source_range(None),
+            Ok(TimeCode(low)..TimeCode(high + 1 + i64::from(mixes)))
+        );
     }
 }
 

@@ -19,7 +19,8 @@ The field is left out of the file when it is empty, so older projects save the
 same bytes. Keys may lie before the clip's first frame or after its last. A trim
 keeps them there, so pulling the edge out again brings the same pictures back.
 
-`source_range` of a ramped clip is the span of source frames the curve shows. The
+`source_range` of a ramped clip is the span of source frames the curve shows, with
+the frame that blending mixes into the last one. The
 core works it out after every edit, and refuses a document where it does not
 match. `speed_percent` keeps its last value and is not used while there is a
 curve.

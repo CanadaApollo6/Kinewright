@@ -1825,8 +1825,8 @@ impl Document {
         };
         let effective =
             crate::speed_scaled_fps(source.fps, speed_percent).map_err(OpError::TimeMapping)?;
-        map_source_range_to_project(clip.source_range.clone(), effective, timeline_fps)
-            .map_err(OpError::TimeMapping)
+        let range = crate::time_remap::range_at_one_speed(clip);
+        map_source_range_to_project(range, effective, timeline_fps).map_err(OpError::TimeMapping)
     }
 
     pub(crate) fn clip_end(&self, clip: &Clip) -> Result<TimeCode, OpError> {

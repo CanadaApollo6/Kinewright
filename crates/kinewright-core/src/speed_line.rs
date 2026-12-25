@@ -849,8 +849,8 @@ impl SpeedLine {
                 let mut level = primary.clone();
                 if let Some(range) = self.moved_range(primary, &remap)? {
                     level.source_range = range;
+                    level.time_remap = None;
                 }
-                level.time_remap = None;
                 document.clip_duration_at_speed(&level, speed)?
             }
             None => remap.duration,
@@ -897,13 +897,15 @@ impl SpeedLine {
         if clip.time_remap.is_none() {
             return Ok(None);
         }
-        let range = remap
+        let mut plain = remap.clone();
+        plain.sampling = FrameSampling::Nearest;
+        let range = plain
             .source_range(self.end.map(|end| TimeCode(end / MILLI_FRAMES)))
             .map_err(|reason| refused(clip, reason))?;
         // A place is rounded to a thousandth, which can add a frame at an end.
         let near = |a: TimeCode, b: TimeCode| (a.0 - b.0).abs() <= 1;
-        let same =
-            near(range.start, clip.source_range.start) && near(range.end, clip.source_range.end);
+        let now = crate::time_remap::range_at_one_speed(clip);
+        let same = near(range.start, now.start) && near(range.end, now.end);
         Ok((!same).then_some(range))
     }
 

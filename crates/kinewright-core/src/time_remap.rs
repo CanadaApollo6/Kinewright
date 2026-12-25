@@ -301,10 +301,10 @@ impl TimeRemap {
         Ok(())
     }
 
-    /// The lowest and highest whole source frames shown, however far out of the
+    /// The lowest and highest source positions reached, however far out of the
     /// source they lie. A segment never leaves the span of its two ends, so
     /// only the points and the clip's edges matter.
-    fn frames_reached(&self) -> (i64, i64) {
+    fn places_reached(&self) -> (i64, i64) {
         let last = self.duration.0 - 1;
         let inside = (self.curve.keyframes.iter())
             .map(|key| key.at.0)
@@ -314,14 +314,15 @@ impl TimeRemap {
         [0, last]
             .into_iter()
             .chain(inside)
-            .map(|at| frame_of(source_position(&self.curve.keyframes, at)))
-            .fold((i64::MAX, i64::MIN), |(low, high), frame| {
-                (low.min(frame), high.max(frame))
+            .map(|at| source_position(&self.curve.keyframes, at))
+            .fold((i64::MAX, i64::MIN), |(low, high), place| {
+                (low.min(place), high.max(place))
             })
     }
 
-    /// The source frames the clip shows, first to one past the last. `end` is
-    /// where the source stops, if it does.
+    /// The source frames the clip shows, first to one past the last, with the
+    /// frame mixed into the last one. `end` is where the source stops, if it
+    /// does.
     ///
     /// The last frame may round one past the end, as a constant speed's can,
     /// and then shows the source's last frame.
@@ -330,17 +331,19 @@ impl TimeRemap {
     /// Returns what is wrong with the curve, or that it leaves the source.
     pub fn source_range(&self, end: Option<TimeCode>) -> Result<Range<TimeCode>, &'static str> {
         self.check()?;
-        let (low, high) = self.frames_reached();
+        let (lowest, highest) = self.places_reached();
+        let (low, high) = (frame_of(lowest), frame_of(highest));
         if low < 0 {
             return Err("the speed curve plays past the start of the source");
         }
         let past = high + 1;
+        let mixes = self.sampling == FrameSampling::Blend && highest.rem_euclid(MILLI_FRAMES) != 0;
         let past = match end {
             Some(end) if past > end.0.saturating_add(1) => {
                 return Err("the speed curve plays past the end of the source");
             }
-            Some(end) => past.min(end.0),
-            None => past,
+            Some(end) => (past + i64::from(mixes)).min(end.0),
+            None => past + i64::from(mixes),
         };
         if past <= low {
             return Err("the speed curve plays past the end of the source");
@@ -482,6 +485,19 @@ const fn backwards(shape: KeyframeInterpolation) -> KeyframeInterpolation {
 }
 
 /// Why a clip cannot have the speed curve it has or was given.
+/// The range a clip plays once it has one speed. A curve that mixes frames can
+/// reach one more than the clip shows.
+pub(crate) fn range_at_one_speed(clip: &Clip) -> Range<TimeCode> {
+    let mixing = (clip.time_remap.as_deref()).filter(|it| it.sampling == FrameSampling::Blend);
+    mixing
+        .and_then(|remap| {
+            let mut plain = remap.clone();
+            plain.sampling = FrameSampling::Nearest;
+            plain.source_range(Some(clip.source_range.end)).ok()
+        })
+        .unwrap_or_else(|| clip.source_range.clone())
+}
+
 pub(crate) fn refused(clip: &Clip, reason: &'static str) -> OpError {
     OpError::InvalidTimeRemap {
         clip: clip.id,

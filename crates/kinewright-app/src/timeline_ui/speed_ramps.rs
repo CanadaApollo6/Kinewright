@@ -448,7 +448,7 @@ pub(super) fn show(
         }
     }
     // A press can leave the line before egui calls it a drag.
-    let pointer = ui.input(|input| {
+    let cursor = ui.input(|input| {
         if input.pointer.primary_down() {
             input.pointer.press_origin()
         } else {
@@ -457,18 +457,16 @@ pub(super) fn show(
     })?;
     // The clip's edges are for trimming it.
     let middle = (row.rect).shrink2(egui::vec2(edge_handle_width(row.rect.width()), 0.0));
-    if !middle.contains(pointer) || !ui.clip_rect().contains(pointer) {
+    if !middle.contains(cursor) || !ui.clip_rect().contains(cursor) {
         return None;
     }
-    let at = TimeCode(row.frame(pointer.x).clamp(0, line.duration().0 - 1));
-    if (scale.y(line.speed_at(at)) - pointer.y).abs() > REACH
-        || points
-            .iter()
-            .any(|(dot, ..)| dot.distance(pointer) <= REACH)
+    let at = TimeCode(row.frame(cursor.x).clamp(0, line.duration().0 - 1));
+    if (scale.y(line.speed_at(at)) - cursor.y).abs() > REACH
+        || points.iter().any(|(dot, ..)| dot.distance(cursor) <= REACH)
     {
         return None;
     }
-    let area = egui::Rect::from_center_size(pointer, egui::Vec2::splat(REACH * 2.0));
+    let area = egui::Rect::from_center_size(cursor, egui::Vec2::splat(REACH * 2.0));
     let band = ui
         .interact(
             area.intersect(row.rect),

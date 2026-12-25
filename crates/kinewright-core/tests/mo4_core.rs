@@ -53,7 +53,11 @@ impl Random {
         TimeRemap {
             curve: self.curve(),
             duration: TimeCode(self.range(2, 120)),
-            sampling: FrameSampling::Nearest,
+            sampling: if self.range(0, 2) == 0 {
+                FrameSampling::Nearest
+            } else {
+                FrameSampling::Blend
+            },
         }
     }
 }
@@ -148,9 +152,10 @@ fn end_of(document: &Document, clip: &Clip) -> i64 {
     clip.timeline_start.0 + document.clip_duration(clip).unwrap().0
 }
 
-type Shown = BTreeMap<(TrackId, i64), (AssetId, TimeCode)>;
+type Shown = BTreeMap<(TrackId, i64), (AssetId, SourceMoment)>;
 
-/// The source frame shown at every frame of every track.
+/// The source frame shown at every frame of every track, and how much of the
+/// next one is mixed in.
 fn shown(document: &Document) -> Shown {
     let mut shown = Shown::new();
     for track in &document.tracks {
@@ -162,7 +167,7 @@ fn shown(document: &Document) -> Shown {
                     .moment(&clip.source_range, TimeCode(local), document.fps)
                     .unwrap();
                 let at = clip.timeline_start.0 + local;
-                let earlier = shown.insert((track.id, at), (clip.asset, moment.frame));
+                let earlier = shown.insert((track.id, at), (clip.asset, moment));
                 assert_eq!(earlier, None, "two clips at frame {at}");
             }
         }
@@ -353,8 +358,13 @@ fn a_slip_moves_every_frame_by_the_same_amount() {
             },
         );
         let moved = start - range.start.0;
-        for (at, (asset, frame)) in shown(&document) {
-            assert_eq!(before[&at], (asset, TimeCode(frame.0 - moved)));
+        for (at, (asset, mut moment)) in shown(&document) {
+            moment.frame.0 -= moved;
+            if moment.frame.0 == FRAMES - 1 {
+                // The source had nothing after its last frame to mix in.
+                moment.next = 0;
+            }
+            assert_eq!(before[&at], (asset, moment));
         }
     }
 }
