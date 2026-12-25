@@ -1192,6 +1192,7 @@ impl FfmpegMediaEngine {
             }
         };
 
+        crate::audio::packet_index::keep_in(&data_dir);
         let visual_assets = VisualAssetService::new(&data_dir)?;
         let derived_analysis = DerivedAnalysisService::new(&data_dir, analysis_config)?;
         Ok(Self {

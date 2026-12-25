@@ -351,6 +351,22 @@ class PartialParse(unittest.TestCase):
             code, out = check(st.verify_fast, "\n".join(lines) + "\n", "windows" if windows else "linux")
             self.assertEqual(code, 0, out)
 
+    def test_a_result_split_by_the_vorbis_parser_is_rejoined(self):
+        # CI run 51795115220: FFmpeg's `Vorbis parser` has a space in its name.
+        lines = self.lines()
+        at = next(i for i, line in enumerate(lines) if line.startswith("test ") and line.endswith(" ok"))
+        lines[at: at + 1] = [
+            lines[at][: -len("ok")] + "[Vorbis parser @ 0x7f639c00aa00] Invalid packet",
+            "[vorbis @ 0x7f639c016640] Not a Vorbis I audio packet.",
+            "[Vorbis parser @ 0x7f639c00aa00] Invalid packet",
+            "ok",
+        ]
+        code, out = check(st.verify_fast, "\n".join(lines) + "\n", "linux")
+        self.assertEqual(code, 0, out)
+        # No other name with a space counts as FFmpeg's.
+        lines[at + 2] = "[Some thing @ 0x7f639c00aa00] Invalid packet"
+        self.assert_unparsable(lines, "summary says")
+
     def test_a_message_glued_to_ok_without_its_prefix_is_cut(self):
         # pf1 R47 media log: `[swscaler @ A] test x ... [swscaler @ B] okNo accelerated ...`.
         self.assertEqual(
