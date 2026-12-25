@@ -436,6 +436,7 @@ mod tests {
             enabled: true,
             enabled_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         };
         assert!(review_layer_can_reshape_below(&clip));
         assert!(review_layer_reshapes_below_at(&clip, TimeCode(10)));

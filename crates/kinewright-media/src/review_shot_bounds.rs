@@ -161,6 +161,7 @@ fn treatment(layer: &TimelineVisualLayer) -> (TransitionRenderParams, BlendMode)
         TimelineVisualLayer::Solid(layer) => (layer.transition, layer.blend_mode),
         TimelineVisualLayer::Adjustment(layer) => (layer.transition, layer.blend_mode),
         TimelineVisualLayer::Composite(layer) => (layer.transition, layer.blend_mode),
+        TimelineVisualLayer::Matted(matted) => treatment(&matted.layer),
     }
 }
 

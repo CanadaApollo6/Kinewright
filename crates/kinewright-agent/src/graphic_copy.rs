@@ -175,15 +175,17 @@ pub fn plan(
         name: name.to_owned(),
     }];
     let mut copied = BTreeMap::new();
+    let mut copied_tracks = BTreeMap::new();
     for original in video_tracks(shot) {
         let Track {
-            id: _,
+            id: original,
             kind: _,
             name,
             sync_lock,
             clips,
         } = original;
         let id = next_track()?;
+        copied_tracks.insert(*original, id);
         let mut inside = vec![add_video_track(id, name.clone(), *sync_lock)];
         for clip in clips {
             let copy = next_clip()?;
@@ -192,6 +194,16 @@ pub fn plan(
         }
         operations.extend(inside.into_iter().map(|step| step.inside(composite)));
     }
+    // Once every track is there to be named.
+    operations.extend(layers(shot).filter_map(|layer| {
+        let mut matte = layer.track_matte?;
+        matte.track = *copied_tracks.get(&matte.track)?;
+        let set = Operation::SetClipTrackMatte {
+            clip: *copied.get(&layer.id)?,
+            matte: Some(matte),
+        };
+        Some(set.inside(composite))
+    }));
     operations.extend(shot.markers.iter().map(|marker| {
         Operation::AddMarker {
             marker: marker.clone(),
@@ -345,7 +357,7 @@ fn check_layer(clip: &Clip) -> Result<(), String> {
             clip.id
         ));
     }
-    // Everything `copy_layer` carries over. Any other setting shows up here as
+    // Everything `plan` and `copy_layer` carry over. Any other setting shows up here as
     // a difference. Core ignores the asset of a layer that shows no media.
     let kept = Clip {
         asset: clip.asset,
@@ -354,6 +366,7 @@ fn check_layer(clip: &Clip) -> Result<(), String> {
         enabled: clip.enabled,
         enabled_curve: clip.enabled_curve.clone(),
         blend_mode: clip.blend_mode,
+        track_matte: clip.track_matte,
         ..Clip::showing(
             clip.id,
             clip.content.clone(),
@@ -446,7 +459,7 @@ fn copy_layer(
     if clip.enabled_curve.is_some() {
         operations.push(Operation::SetClipEnabledCurve {
             clip: id,
-            curve: clip.enabled_curve.clone(),
+            curve: clip.enabled_curve.as_deref().cloned(),
         });
     }
     if !clip.blend_mode.is_normal() {

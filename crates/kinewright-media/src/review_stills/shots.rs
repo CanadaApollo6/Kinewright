@@ -14,7 +14,7 @@ use crate::{
     compositor::{LayerParams, params_for, pixel_coverage_edge},
     render::shot_raster,
     review_overlays::{quad_covers_pixel, quad_uv, sample_rgba_bilinear, transition_covers_pixel},
-    timeline::{TimelineVisualLayer, TransitionRenderParams, visual_layers_at},
+    timeline::{TimelineVisualLayer, visual_layers_at},
     title::TitleRasterizer,
 };
 
@@ -125,7 +125,7 @@ fn steps_to<'a>(
     let mut leaf = None;
     for id in path {
         let layer = siblings.iter().find(|layer| layer.clip() == *id)?;
-        steps.push((params_for(layer.effects(), transition(layer)), drawn));
+        steps.push((params_for(layer.effects(), layer.transition()), drawn));
         siblings = &[];
         if let TimelineVisualLayer::Composite(shot) = layer {
             drawn = shot_raster(shot.resolution, authored, drawn);
@@ -135,16 +135,6 @@ fn steps_to<'a>(
         leaf = Some(layer);
     }
     Some((leaf?, steps))
-}
-
-const fn transition(layer: &TimelineVisualLayer) -> TransitionRenderParams {
-    match layer {
-        TimelineVisualLayer::Video(layer) => layer.transition,
-        TimelineVisualLayer::Title(layer) => layer.transition,
-        TimelineVisualLayer::Solid(layer) => layer.transition,
-        TimelineVisualLayer::Adjustment(layer) => layer.transition,
-        TimelineVisualLayer::Composite(layer) => layer.transition,
-    }
 }
 
 /// The picture after a clip's crop, placement, wipe and opacity, on a clear

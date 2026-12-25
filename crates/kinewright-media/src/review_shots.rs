@@ -1,6 +1,7 @@
 //! What the composite shots on the main timeline draw, for version review.
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::slice;
 
 use kinewright_core::{
     AssetId, ClipId, Document, MediaError, TimeCode, TitlePixelBounds, TrackKind,
@@ -70,9 +71,7 @@ pub fn shot_picture_runs<E: From<MediaError>>(
             let mut drawn = Vec::new();
             let layers = visual_layers_at(document, at)?;
             for layer in &layers {
-                if let TimelineVisualLayer::Composite(shot) = layer {
-                    collect(&shot.layers, &mut vec![shot.clip], &mut drawn);
-                }
+                collect_shots(layer, &mut drawn);
             }
             charge(drawn.len())?;
             let next = TimeCode(at.0 + 1);
@@ -152,6 +151,23 @@ fn frames_with_shots(document: &Document) -> Result<Vec<Range<TimeCode>>, MediaE
     Ok(merged)
 }
 
+/// What the shots in one main timeline layer draw, those that only shape it
+/// included.
+fn collect_shots(layer: &TimelineVisualLayer, drawn: &mut Vec<(Vec<ClipId>, ShotPicture)>) {
+    match layer {
+        TimelineVisualLayer::Composite(shot) => {
+            collect(&shot.layers, &mut vec![shot.clip], drawn);
+        }
+        TimelineVisualLayer::Matted(matted) => {
+            collect_shots(&matted.layer, drawn);
+            if let Some(source) = &matted.matte.source {
+                collect_shots(source, drawn);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect(
     layers: &[TimelineVisualLayer],
     clip_path: &mut Vec<ClipId>,
@@ -174,6 +190,15 @@ fn collect(
                 clip_path.push(shot.clip);
                 collect(&shot.layers, clip_path, drawn);
                 clip_path.pop();
+                continue;
+            }
+            // What shapes a layer is seen through it: title letters filled
+            // with footage are text on the output.
+            TimelineVisualLayer::Matted(matted) => {
+                collect(slice::from_ref(&matted.layer), clip_path, drawn);
+                if let Some(source) = &matted.matte.source {
+                    collect(slice::from_ref(source), clip_path, drawn);
+                }
                 continue;
             }
         };

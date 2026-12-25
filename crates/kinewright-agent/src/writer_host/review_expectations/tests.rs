@@ -109,6 +109,7 @@ fn clip(id: u64, asset: u64, at: i64, start: i64, end: i64) -> Clip {
         enabled: true,
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
+        track_matte: None,
     }
 }
 
@@ -1106,10 +1107,10 @@ fn output_review_fix1_enable_scans_and_overlay_evaluation_share_one_limit() {
     let mut asset = asset(1, MediaKind::Video);
     asset.duration = TimeCode(400_000);
     let mut video = clip(1, 1, 0, 0, 300_000);
-    video.enabled_curve = Some(AutomationCurve {
+    video.enabled_curve = Some(Box::new(AutomationCurve {
         motion: None,
         keyframes: vec![hold(0, 1)],
-    });
+    }));
     let document = doc(
         vec![asset],
         vec![

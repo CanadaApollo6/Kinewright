@@ -1,5 +1,7 @@
 # BL0: agent-driven Blender programme design
 
+> Start with [BL1: 3D models and particles beside footage](BL1-3D-LAYERS.md) (draft, 2026-12-24), which replaces the parts of this page that no longer apply.
+
 > Committed copy of the approved design record (rev5, 2026-10-26). Round 4: Astra PROMOTE; round 5 narrow re-check: Muse Wonder Full PROMOTE. Riel's binding answers are folded in (§1, §5.1, §8, §11). Paths under `.review/` cite the lead's local review notes, which are not in the repository.
 
 > **Cut back 2026-12-21 (Riel).** The administrator-installed consent service and its password prompts (§5.1) and every Windows lane, BL1-W included, will not be built. They were designed for other people's machines. Write a shorter design without them before starting any slice; the clip model, scene format and rendering sections still stand.

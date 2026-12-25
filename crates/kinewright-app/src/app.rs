@@ -5438,6 +5438,10 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
         }
         Operation::AddSolidClip { track, .. } => format!("Added solid to track {track}"),
         Operation::SetSolidColor { clip, .. } => format!("Set solid {clip} colour"),
+        Operation::SetClipTrackMatte { clip, matte } => match matte {
+            Some(matte) => format!("Shaped clip {clip} by track {}", matte.track),
+            None => format!("Removed the track matte from clip {clip}"),
+        },
     }
 }
 
@@ -6867,6 +6871,7 @@ mod tests {
                     speed_percent: 100,
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
+                    track_matte: None,
                 }],
             }],
             fps: Rational::new(30, 1).unwrap(),

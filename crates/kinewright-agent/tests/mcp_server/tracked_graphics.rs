@@ -136,6 +136,75 @@ async fn tracked_graphic_keeps_the_rendered_title_offset_and_undo_restores_the_s
     client.cancel().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rendered_subject_that_leaves_and_returns_elsewhere_is_reported_and_followed() {
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let mut before = moving_subject();
+    before.tracks[0].clips[0].source_range.end = TimeCode(18);
+    before.tracks[1].clips[0].source_range.end = TimeCode(16);
+    before.duration = TimeCode(18);
+    before.tracks[0].clips[0].effects[0].keyframes = serde_json::from_value(json!({
+        "x_basis_points":{"keyframes":[
+            {"at":0,"value":-2000,"interpolation":"linear"},
+            {"at":3,"value":-1700,"interpolation":"hold"},
+            {"at":4,"value":-9000,"interpolation":"hold"},
+            {"at":8,"value":1500,"interpolation":"linear"},
+            {"at":17,"value":2400,"interpolation":"linear"}
+        ]},
+        "y_basis_points":{"keyframes":[
+            {"at":0,"value":0,"interpolation":"hold"},
+            {"at":8,"value":2000,"interpolation":"linear"}
+        ]}
+    }))
+    .unwrap();
+    let core = Core::for_test(before.clone()).unwrap();
+    let server = McpServer::start(core.clone(), media.clone(), media.clone()).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+    let response = invoke_capability(
+        &client,
+        "track_graphic",
+        json!({
+            "expected_revision":0, "source_clip":1, "graphic_clip":2,
+            "center":[3100,5000], "box_size":[1800,1800], "step_frames":1
+        }),
+    )
+    .await;
+    assert_eq!(response.is_error, Some(false), "{response:?}");
+    let body = response.structured_content.unwrap();
+    assert_eq!(body["held_frames"], json!([4, 5, 6, 7]));
+    assert_eq!(body["recovered_frames"], json!([8]));
+    let commit = client
+        .call_tool(
+            CallToolRequestParams::new("commit_edit_plan").with_arguments(
+                json!({"expected_revision":0, "plan_id":body["prepared_edit_plan"]["plan_id"]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(commit.is_error, Some(false), "{commit:?}");
+    let [start, placement] = centers(media.as_ref(), &Arc::new(before.clone()), 1);
+    let after = Arc::new(query_document(&core));
+    for frame in 8..17 {
+        let [subject, title] = centers(media.as_ref(), &after, frame);
+        for axis in 0..2 {
+            let offset = title[axis] - subject[axis];
+            assert!(
+                offset.abs_diff(placement[axis] - start[axis]) <= 2,
+                "{frame} {subject:?} {title:?}"
+            );
+        }
+    }
+    core.request(Command::Undo).unwrap();
+    assert_eq!(query_document(&core), before);
+    client.cancel().await.unwrap();
+}
+
 struct TitleGeometry {
     offset: [f64; 2],
     radius: f64,

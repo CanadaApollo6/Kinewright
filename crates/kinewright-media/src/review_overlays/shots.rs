@@ -54,14 +54,7 @@ pub(super) fn visibility_score(
         let Some(layer) = siblings.iter().find(|layer| layer.clip() == *clip) else {
             return Ok(0.0);
         };
-        let transition = match layer {
-            TimelineVisualLayer::Video(layer) => layer.transition,
-            TimelineVisualLayer::Title(layer) => layer.transition,
-            TimelineVisualLayer::Solid(layer) => layer.transition,
-            TimelineVisualLayer::Adjustment(layer) => layer.transition,
-            TimelineVisualLayer::Composite(layer) => layer.transition,
-        };
-        score *= super::params_visibility(&params_for(layer.effects(), transition));
+        score *= super::params_visibility(&params_for(layer.effects(), layer.transition()));
         siblings = match layer {
             TimelineVisualLayer::Composite(shot) => &shot.layers,
             _ => &[],

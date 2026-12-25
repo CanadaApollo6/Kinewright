@@ -287,7 +287,7 @@ mod tracked_graphic {
     #[test]
     fn a_fade_to_disabled_just_past_the_graphic_can_hide_the_last_frame() {
         let (mut doc, _, args) = scene();
-        doc.tracks[0].clips[0].enabled_curve = Some(
+        doc.tracks[0].clips[0].enabled_curve = Some(Box::new(
             serde_json::from_value(serde_json::json!({
                 "keyframes":[
                     {"at":10,"value":1,"interpolation":"linear"},
@@ -295,7 +295,7 @@ mod tracked_graphic {
                 ]
             }))
             .unwrap(),
-        );
+        ));
         assert!(!doc.tracks[0].clips[0].is_enabled_at(TimeCode(18)));
         assert!(sources(&doc, args.graphic_clip).is_empty());
     }
@@ -470,12 +470,21 @@ mod tracked_graphic {
 
     fn card(frame: i32, turn: f64, zoom: f64) -> kinewright_core::RgbaImage {
         let mut image = blank_frame();
-        let (sin, cos) = (f64::from(frame) * turn).to_radians().sin_cos();
-        let scale = 1.0 + zoom * f64::from(frame);
+        stamp_card(
+            &mut image,
+            [192 + 3 * frame, 108 - frame],
+            f64::from(frame) * turn,
+            1.0 + zoom * f64::from(frame),
+        );
+        image
+    }
+
+    fn stamp_card(image: &mut kinewright_core::RgbaImage, at: [i32; 2], degrees: f64, scale: f64) {
+        let (sin, cos) = degrees.to_radians().sin_cos();
         for row in 0..216 {
             for col in 0..384 {
-                let dx = f64::from(col - 192 - 3 * frame) + 0.5;
-                let dy = f64::from(row - 108 + frame) + 0.5;
+                let dx = f64::from(col - at[0]) + 0.5;
+                let dy = f64::from(row - at[1]) + 0.5;
                 let x = (dx * cos + dy * sin) / scale;
                 let y = (dy * cos - dx * sin) / scale;
                 let color = if x.abs() > 23.0 || y.abs() > 13.0 {
@@ -491,7 +500,6 @@ mod tracked_graphic {
                 image.pixels[at..at + 3].copy_from_slice(&color);
             }
         }
-        image
     }
 
     fn turning_scene(turn: f64, zoom: f64) -> (Document, NoopMedia, TrackGraphicArgs) {
@@ -1052,12 +1060,17 @@ mod tracked_graphic {
         (doc, media, args)
     }
 
+    mod recovery {
+        use super::*;
+        include!("tracked_graphics/recovery_tests.rs");
+    }
+
     fn within_half_a_pixel(actual: [i64; 2], expected: [i64; 2]) -> bool {
         actual[0].abs_diff(expected[0]) <= 13 && actual[1].abs_diff(expected[1]) <= 23
     }
 
     #[test]
-    fn busy_background_holds_through_occlusion_and_one_correction_moves_both_titles() {
+    fn busy_background_holds_through_occlusion_then_moves_both_titles_with_or_without_a_click() {
         use crate::tracked_graphics::shared::{self, Target};
         let (mut doc, media, args) = busy_scene(25, [1500, 1600]);
         second_title(&mut doc, 13, 20);
@@ -1102,7 +1115,7 @@ mod tracked_graphic {
                 }
             }
         };
-        check(&doc, i64::MAX);
+        check(&doc, 26);
 
         let [x, y] = busy_subject(26);
         let correction = Correction {

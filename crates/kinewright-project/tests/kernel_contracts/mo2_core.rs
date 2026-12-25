@@ -93,6 +93,7 @@ fn generated(id: u64, content: ClipContent, at: i64, duration: i64) -> Clip {
         enabled: true,
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
+        track_matte: None,
     }
 }
 
@@ -605,7 +606,7 @@ fn keyed_generated(content: ClipContent) -> Document {
     let generated = clip_mut(&mut doc, 2);
     generated.content = content;
     generated.effects.push(look);
-    generated.enabled_curve = Some(toggle);
+    generated.enabled_curve = Some(Box::new(toggle));
     doc.validate().unwrap();
     doc
 }

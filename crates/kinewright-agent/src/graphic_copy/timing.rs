@@ -382,7 +382,7 @@ impl<'a> Layer<'a> {
         let ClipContent::Title(title) = &self.clip.content else {
             return;
         };
-        let switch = self.clip.enabled_curve.as_ref();
+        let switch = self.clip.enabled_curve.as_deref();
         let last = TimeCode(self.length - 1);
         let ever_on = self.clip.is_enabled_at(TimeCode::ZERO)
             || self.clip.is_enabled_at(last)
@@ -474,7 +474,7 @@ fn curves(clip: &Clip) -> impl Iterator<Item = &AutomationCurve> {
     clip.effects
         .iter()
         .flat_map(|effect| effect.keyframes.values().chain(&effect.enabled_curve))
-        .chain(&clip.enabled_curve)
+        .chain(clip.enabled_curve.as_deref())
         .chain(words)
 }
 
@@ -492,6 +492,6 @@ fn curves_mut(clip: &mut Clip) -> impl Iterator<Item = &mut AutomationCurve> {
                 .values_mut()
                 .chain(&mut effect.enabled_curve)
         })
-        .chain(&mut clip.enabled_curve)
+        .chain(clip.enabled_curve.as_deref_mut())
         .chain(words)
 }

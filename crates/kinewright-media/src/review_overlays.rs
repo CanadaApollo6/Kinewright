@@ -32,6 +32,7 @@ use crate::{
     owned_io::PlaybackInputs,
     render::{DecodeStrategy, FrameRenderer, RenderScale},
     review_output::ReviewOutputTiming,
+    review_stills::{TRACK_MATTE_REASON, is_shaped_or_shapes},
     timeline::{title_alpha, transition_render_params},
 };
 
@@ -547,24 +548,31 @@ fn compare_overlays(
 
     // Prepare lightweight per-overlay schedules ONLY (zero per-element raster buffers: Opus B1).
     let mut schedules: Vec<OverlaySchedule> = Vec::with_capacity(all_overlays.len());
-    let mut unknown_in_shot = false;
+    let mut any_unknown_element = false;
     for overlay in all_overlays {
-        match build_overlay_schedule(
-            overlay,
-            expectations,
-            frozen_document,
-            total_output_frames,
-            config.min_support_pixels,
-        ) {
+        // MO5: a track matte leaves only this overlay unchecked, not the others.
+        let matted = find_clip(frozen_document, overlay.element)
+            .is_some_and(|clip| is_shaped_or_shapes(frozen_document, clip));
+        let schedule = if matted {
+            Err(TRACK_MATTE_REASON.to_owned())
+        } else {
+            build_overlay_schedule(
+                overlay,
+                expectations,
+                frozen_document,
+                total_output_frames,
+                config.min_support_pixels,
+            )
+        };
+        match schedule {
             Ok(schedule) => schedules.push(schedule),
             Err(reason) => {
-                // One graphic in a shot that nobody can check leaves the row
-                // unknown, and the others are still worth checking.
-                if overlay.through.is_empty() {
-                    unresolved = true;
-                } else {
-                    unknown_in_shot = true;
-                }
+                // One graphic with a matte or in a shot that nobody can check
+                // leaves the row unknown, and the others are still worth
+                // checking.
+                let only_this_one = matted || !overlay.through.is_empty();
+                unresolved |= !only_this_one;
+                any_unknown_element |= only_this_one;
                 report.push_finding(
                     finding_cap,
                     OverlayFinding {
@@ -1314,7 +1322,6 @@ fn compare_overlays(
         );
     }
 
-    let mut any_unknown_element = false;
     for (schedule, state) in schedules.iter().zip(states.iter()) {
         let expected_extremes = schedule.extreme_buckets.len() as u64;
         let measured_extremes = state.measured_extreme_buckets.len() as u64;
@@ -1436,7 +1443,7 @@ fn compare_overlays(
     report.checked_overlays = schedules.len();
     report.row_result = if hard_failed {
         ReviewRowResult::Failed
-    } else if stream_unknown || any_unknown_element || unknown_in_shot {
+    } else if stream_unknown || any_unknown_element {
         ReviewRowResult::Unknown
     } else {
         ReviewRowResult::Pass
