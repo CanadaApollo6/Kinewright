@@ -95,6 +95,8 @@ struct Step {
     path: Vec<CompositeId>,
     /// Where to put the playhead, or `None` for where it was last time.
     at: Option<TimeCode>,
+    /// The clip to select there, or `None` for what was selected last time.
+    select: Option<ClipId>,
 }
 
 struct Thumbnail {
@@ -660,7 +662,39 @@ impl KinewrightApp {
 
     /// Ask to go to another timeline before the next frame.
     fn want_step(&mut self, path: Vec<CompositeId>, at: Option<TimeCode>) {
-        self.focused_mut().shots.wanted = Some(Step { path, at });
+        self.focused_mut().shots.wanted = Some(Step {
+            path,
+            at,
+            select: None,
+        });
+    }
+
+    /// Select the last clip of `clips`, opening the shots of those before it.
+    /// The first is on the main timeline, which must be on screen.
+    pub(crate) fn reveal_clip(&mut self, clips: &[ClipId]) {
+        let session = self.focused();
+        let (mut document, mut at) = (Arc::clone(session.view()), session.position);
+        let mut path = Vec::new();
+        let Some((&select, around)) = clips.split_last() else {
+            return;
+        };
+        for clip in around {
+            let Some((shot, shown)) = frame_shown(&document, *clip, at) else {
+                return;
+            };
+            let Some(inside) = session.document.opened_at(shot) else {
+                return;
+            };
+            (document, at) = (Arc::new(inside), shown);
+            path.push(shot);
+        }
+        let main = around.first().copied().unwrap_or(select);
+        self.focused_mut().set_selection(Selection::one(main));
+        self.focused_mut().shots.wanted = Some(Step {
+            path,
+            at: Some(at),
+            select: Some(select),
+        });
     }
 
     /// Open the shot a clip shows, at the moment under the playhead.
@@ -719,10 +753,15 @@ impl KinewrightApp {
         if studio.selection.is_some() || studio.mode == crate::studio::Mode::Studio {
             self.leave_shots();
         }
-        if let Some(step) = self.focused_mut().shots.wanted.take()
-            && self.focused_mut().go_to(step.path, step.at)
-        {
-            self.show_other_timeline();
+        if let Some(step) = self.focused_mut().shots.wanted.take() {
+            if self.focused_mut().go_to(step.path, step.at) {
+                self.show_other_timeline();
+            }
+            if let Some(clip) = step.select
+                && self.focused().view().clip(clip).is_some()
+            {
+                self.focused_mut().set_selection(Selection::one(clip));
+            }
         }
         let open = (self.focused().id, self.focused().open_timeline());
         if self.drawn_timeline != open {

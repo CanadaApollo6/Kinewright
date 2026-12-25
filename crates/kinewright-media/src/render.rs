@@ -2435,6 +2435,9 @@ pub(crate) struct StagedDeliveryLayers {
     layers: Vec<(usize, DecodedLayer)>,
 }
 
+mod staged_shots;
+pub(crate) use staged_shots::FrameTarget;
+
 /// One staged overlay clip layer with its document track order for outside-cue timing probes.
 pub(crate) struct StagedClipLayer {
     track_order: usize,
@@ -2456,6 +2459,7 @@ fn clip_track_order(document: &Document, clip_id: ClipId) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+/// Whether a uniform says where a layer is, or which part of it is there.
 const fn is_spatial_uniform(uniform: EffectUniform) -> bool {
     matches!(
         uniform,
@@ -2470,6 +2474,10 @@ const fn is_spatial_uniform(uniform: EffectUniform) -> bool {
             | EffectUniform::Rotation
             | EffectUniform::AnchorX
             | EffectUniform::AnchorY
+            | EffectUniform::CropLeft
+            | EffectUniform::CropRight
+            | EffectUniform::CropTop
+            | EffectUniform::CropBottom
     )
 }
 
@@ -2517,7 +2525,7 @@ fn layer_effects_and_transition(
     }
 }
 
-/// Apply spatial placement (transform effects and transition slide offset) from `placement`
+/// Apply spatial placement (transform and crop effects and transition slide offset) from `placement`
 /// onto `visibility`, preserving the maximally visible opacity, coverage, and colour state.
 fn merge_boundary_placement(visibility: &mut TimelineVisualLayer, placement: &TimelineVisualLayer) {
     let (vis_effects, vis_transition) = layer_effects_and_transition_mut(visibility);

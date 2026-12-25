@@ -54,6 +54,7 @@ mod speech_model_ui;
 mod studio;
 mod studio_feedback;
 mod studio_review;
+mod studio_review_ranges;
 mod studio_run_view;
 mod studio_voice;
 mod template_fields_ui;

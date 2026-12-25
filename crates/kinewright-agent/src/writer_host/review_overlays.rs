@@ -143,6 +143,7 @@ impl HostCommandOwner {
                 binding,
                 row: RequiredReviewRow::OverlayVerification,
                 result: report.row_result,
+                ranges: report.ranges.clone(),
             },
         )
     }

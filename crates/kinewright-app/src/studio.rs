@@ -182,7 +182,7 @@ pub(crate) struct Studio {
     manual_scope: Option<(u64, kinewright_project::bundle_records::ObjectRef)>,
     pub(crate) manual_failure: Option<ManualFailure>,
     versions: Vec<SnapshotKey>,
-    versions_open: bool,
+    pub(crate) versions_open: bool,
     /// JA-1 S6 C4: "Ready: v3, Delivered — Show", until the person selects a
     /// version or dismisses it, for this session only.
     pub(crate) ready: Option<ReadyLine>,
@@ -190,7 +190,7 @@ pub(crate) struct Studio {
     /// JA-1 S6 C4 fix 1: a notification click whose check could not run, and
     /// why, until the person tries again or dismisses it.
     pub(crate) click_retry: Option<(kinewright_agent::writer_host::NotificationSelect, String)>,
-    editorial: Option<EditorialDetails>,
+    pub(crate) editorial: Option<EditorialDetails>,
     output_review: crate::studio_review::OutputReview,
     pub(crate) tab: Tab,
     draft_snapshot: Option<SnapshotKey>,
@@ -1095,10 +1095,22 @@ impl KinewrightApp {
             if let Some(action) = editorial_action {
                 self.start_ja1(action);
             }
+            if let Some(place) = self.focused_mut().studio.output_review.take_place() {
+                let selected = self.studio_selected_key();
+                let gone = self.show_review_place(&place).err();
+                versions_open = gone.is_some();
+                if let Some(gone) = gone {
+                    let review = &mut self.focused_mut().studio.output_review;
+                    review.note_place(gone, selected.as_ref());
+                }
+            }
             if let Some(key) = selected {
                 self.select_studio_version(key);
                 versions_open = false;
             }
+        }
+        if !versions_open {
+            self.focused_mut().studio.output_review.clear_place_note();
         }
         self.focused_mut().studio.versions_open = versions_open;
     }

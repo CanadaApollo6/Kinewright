@@ -533,9 +533,18 @@ fn c7_talking_head_job(transcript: C7Transcript) -> (C7Job, String) {
 /// candidate branch bound, before any review job exists.
 #[cfg(target_os = "linux")]
 fn c7_talking_head_fixture(transcript: C7Transcript) -> (Fixture, String) {
+    c7_talking_head_fixture_with(transcript, |_| {})
+}
+
+/// `graphics` adds to the cut before the project is opened.
+#[cfg(target_os = "linux")]
+fn c7_talking_head_fixture_with(
+    transcript: C7Transcript,
+    graphics: impl FnOnce(&mut Document),
+) -> (Fixture, String) {
     use kinewright_core::{CaptionPreset, Rational, TimeCode, Track, TrackId, TrackKind};
     use kinewright_media::test_support::talking_head;
-    let doc = Document {
+    let mut doc = Document {
         fps: Rational::new(talking_head::FPS, 1).unwrap(),
         resolution: (
             u32::try_from(talking_head::WIDTH).unwrap(),
@@ -566,6 +575,7 @@ fn c7_talking_head_fixture(transcript: C7Transcript) -> (Fixture, String) {
         ],
         ..Document::default()
     };
+    graphics(&mut doc);
     doc.validate().unwrap();
     let mut f = Fixture::with_inputs(false, doc, "project.kinewright", s5_c6_admit_embedded_font);
     let path = f.temp.path("talking_head.mp4");
