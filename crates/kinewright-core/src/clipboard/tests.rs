@@ -683,6 +683,7 @@ fn followed(curve: &AutomationCurve) -> Document {
         confidence: 10_000,
         held: false,
         pose_carried: false,
+        recovered: false,
     };
     document.motion_tracks.insert(
         "Subject".to_owned(),
