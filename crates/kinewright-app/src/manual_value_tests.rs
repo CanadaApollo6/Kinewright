@@ -938,6 +938,103 @@ fn manual_value_discrete_edits_are_ordered_and_bounded() {
     );
 }
 
+/// A studio view can put another version of the project in the same session,
+/// where the same track id may be another shape.
+#[test]
+fn copied_clips_are_let_go_when_a_studio_view_changes_what_they_use() {
+    let track = |id| Track {
+        name: None,
+        id: TrackId(id),
+        kind: TrackKind::Video,
+        sync_lock: true,
+        clips: vec![],
+    };
+    let solid = |id| Operation::AddSolidClip {
+        track: TrackId(id),
+        timeline_start: TimeCode(0),
+        duration: TimeCode(100),
+        color: SolidColor { r: 0, g: 0, b: 0 },
+    };
+    let mut document = Document {
+        tracks: vec![track(1), track(2)],
+        ..Document::default()
+    };
+    let matte = Operation::SetClipTrackMatte {
+        clip: ClipId(1),
+        matte: Some(TrackMatte {
+            track: TrackId(2),
+            channel: MatteChannel::Alpha,
+            invert: false,
+        }),
+    };
+    kinewright_core::apply_batch(&mut document, &[solid(1), solid(2), matte]).unwrap();
+    let mut f = Fixture::with_document(document);
+    f.app.focused_mut().selected_clip = Some(ClipId(1));
+    assert!(f.app.copy_selected_clips(&f.ctx));
+
+    let install = |f: &mut Fixture, change: Option<Operation>| {
+        let session = f.app.focused_mut();
+        let mut document = Document::clone(&session.document);
+        if let Some(change) = change {
+            change.apply(&mut document).unwrap();
+        }
+        // No event follows, so only the paste itself can notice.
+        let (_, events) = crossbeam_channel::unbounded();
+        session.ja1.as_mut().unwrap().view = Some(PreparedView {
+            core: session.core.clone(),
+            events,
+            document: Arc::new(document),
+            revision: session.revision,
+        });
+        session.install_ja1_view();
+        f.app.paste_clips_at_playhead(ThreePointMode::Overwrite);
+        f.app.status.clone()
+    };
+    assert_ne!(install(&mut f, None), "No clips copied.");
+    let other = Operation::SetSolidColor {
+        clip: ClipId(2),
+        color: SolidColor { r: 9, g: 0, b: 0 },
+    };
+    assert_eq!(install(&mut f, Some(other)), "No clips copied.");
+}
+
+#[test]
+fn a_duplicate_dropped_by_a_full_queue_can_be_made_again() {
+    let mut f = Fixture::new();
+    f.fill();
+    f.app
+        .focused_mut()
+        .ja1
+        .as_mut()
+        .unwrap()
+        .end_manual_gestures();
+    for value in 1..crate::manual_edits::PENDING_ACTIONS {
+        f.app
+            .focused_mut()
+            .send_manual_command(Command::Do(param(-i64::try_from(value).unwrap())))
+            .unwrap();
+    }
+    f.app.focused_mut().selected_clip = Some(ClipId(1));
+    f.app.duplicate_selected_clips();
+    assert!(f.app.status.contains("Too many edits"), "{}", f.app.status);
+    f.finish();
+    assert_eq!(f.app.focused().document.every_clip().count(), 1);
+
+    f.app.duplicate_selected_clips();
+    f.finish();
+    assert_eq!(
+        f.app.focused().document.every_clip().count(),
+        2,
+        "{}",
+        f.app.status
+    );
+    assert_eq!(
+        f.app.focused().selected_clips(),
+        [ClipId(2)].into(),
+        "the copy is selected"
+    );
+}
+
 #[test]
 fn manual_value_release_frame_submits_before_finishing_gesture() {
     let mut f = Fixture::new();
@@ -1465,6 +1562,101 @@ fn manual_value_fix1_recovery_owns_late_results_and_counts_only_refusals() {
         }
         f.finish();
     }
+}
+
+/// The project accepts one edit and recovers before it is sent the paste that
+/// waits behind it. Nothing answers that paste.
+#[test]
+fn a_paste_dropped_by_recovery_does_not_hold_up_the_next() {
+    let mut f = Fixture::new();
+    let gate = Arc::new(SendGate::default());
+    let _release = Release(Arc::clone(&gate));
+    let held = Arc::clone(&gate);
+    f.edits_mut().after_send = Some(Box::new(move || held.hold()));
+    f.app
+        .focused_mut()
+        .send_manual_command(Command::Do(param(20)))
+        .unwrap();
+    f.until(|_| gate.entered());
+    assert_eq!(duplicated(&mut f.app), "Pasting…");
+    assert_eq!(duplicated(&mut f.app), "Still pasting.");
+
+    let attachment = f.app.focused_mut().ja1.as_mut().unwrap();
+    let host = attachment.host.as_mut().unwrap();
+    host.begin_manual_recovery(&mut attachment.owner).unwrap();
+    f.release();
+    f.until(|f| !f.attachment().read_only());
+    gate.release();
+    f.until(|f| !f.edits().worker_owned());
+    let clips = |f: &Fixture| f.app.focused().document.every_clip().count();
+    assert_eq!(clips(&f), 1, "the paste was dropped");
+
+    // Another edit on its way is no paste.
+    let gate = Arc::new(SendGate::default());
+    let _release = Release(Arc::clone(&gate));
+    let held = Arc::clone(&gate);
+    f.edits_mut().before_send = Some(Box::new(move || held.hold()));
+    let edit = Command::Do(param(30));
+    f.app.focused_mut().send_manual_command(edit).unwrap();
+    f.until(|_| gate.entered());
+    assert_eq!(duplicated(&mut f.app), "Pasting…");
+    gate.release();
+    // It was planned before that edit, so it is refused.
+    f.until(|f| !f.attachment().manual_edits_pending());
+    assert_eq!((clips(&f), f.scalar()), (1, 30));
+
+    assert_eq!(duplicated(&mut f.app), "Pasting…");
+    f.until(|f| clips(f) == 2);
+    f.finish();
+}
+
+/// Duplicate the first clip and say what the status line shows.
+fn duplicated(app: &mut KinewrightApp) -> String {
+    let selection = crate::selection::Selection::one(ClipId(1));
+    app.focused_mut().set_selection(selection);
+    app.duplicate_selected_clips();
+    app.status.clone()
+}
+
+/// When its host cannot start, a Studio project is still edited here.
+#[test]
+fn a_second_paste_waits_in_a_studio_project_without_a_host() {
+    let temp = TempDirectory::new_in(&workspace_target_dir(), "paste-without-host");
+    let mut document = Document::default();
+    document.tracks.push(Track {
+        name: None,
+        id: TrackId(1),
+        kind: TrackKind::Video,
+        sync_lock: true,
+        clips: vec![],
+    });
+    let clip = Operation::AddSolidClip {
+        track: TrackId(1),
+        timeline_start: TimeCode(0),
+        duration: TimeCode(10),
+        color: SolidColor { r: 0, g: 0, b: 0 },
+    };
+    clip.apply(&mut document).unwrap();
+    let core = Core::for_test(Arc::new(document)).unwrap();
+    let admission = kinewright_project::bundle::BundleWriteAdmission::new_document();
+    let path = temp.path("p.kinewright");
+    let mut owner = Ja1EditingSession::activate(&path, admission, &core, None).unwrap();
+    owner.save_active().unwrap();
+    let (mut app, _engine) = in1_harness(Document::default());
+    app.focused_mut().ja1 = Some(Ja1Attachment::new(owner).unwrap());
+    app.focused_mut().install_ja1_view();
+
+    assert_eq!(duplicated(&mut app), "Pasting…");
+    assert_eq!(duplicated(&mut app), "Still pasting.");
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while app.focused().document.every_clip().count() == 1 {
+        assert!(Instant::now() < deadline, "{}", app.status);
+        app.poll_background(&egui::Context::default());
+        std::thread::yield_now();
+    }
+    assert_eq!(app.focused().selected_clips(), [ClipId(2)].into());
+    assert!(app.focused().pasting.is_none());
+    in1_shutdown(&mut app);
 }
 
 #[test]

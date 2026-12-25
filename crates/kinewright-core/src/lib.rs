@@ -7,6 +7,7 @@ pub use attachment::{ActorIdentity, AttachmentState, CoreMutationRefusal};
 mod audible;
 pub use audible::{AudibleClockError, AudibleSpan, ExactMicros, audible_span};
 mod agent;
+mod angles;
 /// AU6 §2's scenario authority: the five audio workflows' documents,
 /// operations, budgets and pins.
 ///
@@ -19,12 +20,14 @@ pub mod au6_scenarios;
 mod audio_qc;
 mod audio_repair;
 mod automation;
+mod built_in_graphics;
 mod captions;
 /// CC7 §2's scenario authority. Gated exactly as [`au6_scenarios`] is and for
 /// the same reason (R26); it set the ungated precedent AU6 followed.
 #[cfg(any(test, feature = "test-util"))]
 pub mod cc7_scenarios;
 mod cc8_kernel;
+mod clipboard;
 mod color;
 mod color_qc;
 mod composite;
@@ -33,6 +36,7 @@ mod delivery;
 pub mod dialogue;
 mod editorial;
 mod effect;
+mod enabled_runs;
 mod import_record;
 mod incident;
 mod journal;
@@ -43,10 +47,12 @@ mod motion_track;
 mod multicam;
 mod operation;
 pub mod output_review;
+mod project_format;
 mod qa;
 mod replay_budget;
 mod scopes;
 pub mod script_takes;
+mod sound_match;
 mod time;
 mod title;
 mod track_matte;
@@ -58,6 +64,10 @@ pub use agent::{
     AgentDriver, AgentError, AgentEvent, AgentSession, AgentUsage, AuthenticationStatus, HarnessId,
     HarnessInfo, RuntimeRequest, RuntimeRequestBinding, RuntimeRequestKind, RuntimeResponse,
     RuntimeResponseControl, SessionConfig,
+};
+pub use angles::{
+    Angle, AngleChange, AngleCut, AngleCutPlan, AngleError, AngleSwitch, AnglesAt, angles_at,
+    place_synced_set, plan_angle_cuts, plan_angle_switch,
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use au6_scenarios::{
@@ -90,6 +100,7 @@ pub use automation::{
     MAX_KEY_FRAME_OFFSET, PROVEN_VALUE_BOUND, clamp_project_curve, ease_kernel, rebase_clip_curve,
     rebase_clip_curve_keep_outside, shift_keys_keep_outside, value_at_keys,
 };
+pub use built_in_graphics::{BuiltGraphic, BuiltInGraphic, GraphicField, GraphicValue};
 pub use captions::{
     CaptionCue, CaptionMotion, CaptionPlanError, animated_caption_operations,
     animated_caption_operations_at, authored_caption_cues, caption_cues, caption_title_operations,
@@ -115,6 +126,7 @@ pub use cc8_kernel::{
     eetf_to_target, gamut_compress, hlg_gamma, hlg_inverse_oetf, hlg_oetf, hlg_output, pq_eotf,
     pq_oetf, reference, s_white, scene_to_display, scene_to_working,
 };
+pub use clipboard::{CopiedClips, PasteError, PastePlan};
 pub use color::{
     COLOR_CONFIDENCE_MAX_BASIS_POINTS, ColorBitDepth, ColorContext, ColorDescription, ColorMatrix,
     ColorPipelineState, ColorPrimaries, ColorProvenance, ColorRange, ColorSourceError,
@@ -275,8 +287,8 @@ pub use model::{
     SyncGroup, SyncGroupId, SyncGroupMember, TRACK_AUTOMATION_PARAMETERS, TRACK_MIX_GAIN_MAX,
     TRACK_MIX_GAIN_MIN, TRACK_MIX_PAN_MAX, TRACK_MIX_PAN_MIN, Track, TrackId, TrackKind, TrackMix,
     Transition, chain_lookahead_milliseconds, clip_effective_fps, deserialize_format_version,
-    envelope_coalesce_key, project_format_version, track_automation_coalesce_key,
-    validate_lut_asset,
+    envelope_coalesce_key, project_format_version, sync_offset_limit,
+    track_automation_coalesce_key, validate_lut_asset,
 };
 pub use model::{clip_support_fields, document_support_fields, operation_support_fields};
 pub use motion_timing::{MOTION_EFFECT_NAMES, MotionTiming, ProtectedFrames};
@@ -289,8 +301,12 @@ pub use multicam::{
     plan_subject_reframe_basis_points_with_containment, stabilize_tracked_centres_basis_points,
 };
 pub use operation::{
-    ApplyOp, BatchError, ClipMove, IncidentFamily, OpError, Operation, apply_batch,
+    ApplyOp, BatchError, ClipMove, IncidentFamily, OpError, Operation, PastedClip, apply_batch,
     is_hold_only_parameter,
+};
+pub use project_format::{
+    FormatCheck, PROJECT_MAX_FPS, PROJECT_SIDE_RANGE, PlacedLayer, SizeChange, check_format,
+    frame_rate_use, layer_places, size_change,
 };
 pub use qa::{QaIssue, QaReport, QaSeverity, qa_document};
 pub use scopes::{
@@ -306,6 +322,9 @@ pub use scopes::{
     ScopeStatisticsDelta, SignedDelta, VectorscopeDensity, compare_scope_evidence, compare_scopes,
     matte_scoped_frame, measure_scope, measure_scopes,
 };
+pub use sound_match::{
+    LONGEST_SOUND_MATCH_HOURS, SoundMatch, SoundOffset, sound_match_reference, sound_match_too_long,
+};
 pub use time::{
     FrameRounding, Rational, TimeCode, TimeMappingError,
     covering_source_range_for_project_duration, longest_coverable_project_tile, map_frames,
@@ -316,7 +335,7 @@ pub use title::{
     CaptionPreset, TITLE_COLORS, TITLE_FONT_SIZES, TITLE_MAX_WORDS, TITLE_PARAMETER_DESCRIPTORS,
     Title, TitleAlignment, TitleColorDescriptor, TitleFontSizeDescriptor, TitleLayout,
     TitleParameterDescriptor, TitleParameterKind, TitlePixelBounds, TitlePosition, title_color,
-    title_font_bytes, title_font_size, title_layout, title_parameter_descriptor,
+    title_font, title_font_bytes, title_font_size, title_layout, title_parameter_descriptor,
     title_parameter_value,
 };
 pub use track_matte::{MatteChannel, TRACK_MATTE_DEPTH_MAX, TrackMatte};

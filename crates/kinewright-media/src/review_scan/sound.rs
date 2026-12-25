@@ -478,7 +478,7 @@ fn decode_part(
         rate,
         output.channels,
         source_start..source_end,
-        &certified,
+        Some(&certified),
         cancellation,
     )?;
     let channels = usize::from(output.channels);

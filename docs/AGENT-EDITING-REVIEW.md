@@ -78,6 +78,66 @@ Hold **Alt** to bypass snapping during a roll or slide. If a trim would
 run past the available media or land between source frames at a different
 frame rate, the timeline explains why it cannot apply the edit.
 
+## Copy and paste clips
+
+People use [the clipboard keys](M13-EDITING-ERGONOMICS.md#copy-cut-paste-and-duplicate).
+An agent calls `plan_paste_clips` through `invoke_capability`. This prepares copies of
+two linked clips at frame 300 of composite shot 2:
+
+```json
+{
+  "expected_revision": 7,
+  "clips": [4, 5],
+  "at": 300,
+  "to_composite": 2
+}
+```
+
+List linked picture and sound together, because a link to a clip that is not in the list
+is dropped. A clip with a track matte needs clips of its matte track in the list when it
+goes to another timeline. Leave out `to_composite` to stay on the clips' own timeline, or pass 0 for
+the main one. `mode` is `overwrite` unless you ask for `insert`, which moves later
+clips along. `cut` also removes the originals, and the person is asked first. A cut to
+another timeline can make the first one shorter, and its automation is then cut to the
+new end.
+
+The answer lists the new clip IDs, any tracks it adds, and the clips it replaces
+(`replaced_clips`) or cuts into (`shortened_clips`). Commit `prepared_edit_plan` with
+`commit_edit_plan`.
+
+## Picture size and frame rate
+
+`get_timeline_state` starts with the project's size and rate. `set_project_format` changes
+them, on its own or in a prepared plan:
+
+```json
+{
+  "op": "set_project_format",
+  "resolution": [1080, 1920],
+  "fps": {"numerator": 30, "denominator": 1},
+  "keep_shapes": true
+}
+```
+
+Send both values, and repeat the one that stays. Without `keep_shapes`, footage is stretched
+over a frame of another shape. The preview of the prepared plan has a `size_change` with the
+clips this crops or stretches, the layers that move with their place and size in pixels
+before and after, and what `to_check` afterwards. It is left out when no step changes the
+size. Each list has a `total` and at most 100 entries.
+
+A plan can change the size more than once. Each step is then compared with the project as
+the steps before it leave it, so clips the plan adds count too. A clip is listed once for
+each thing that happens to it: one that is cropped by a first step and stretched by a second
+is in both `cropped_or_fitted_clips` and `stretched_clips`. A moved layer has its place
+before the first change and after the last.
+
+When the project has clips, the person is asked before the format changes, with the old and
+the new one named. They are asked as well about a plan that changes the format and changes it
+back, because crops and new shot sizes stay. The rate is refused, with the reason,
+while the project has clips or anything else that counts frames. See
+[what a new size does](M13-EDITING-ERGONOMICS.md#picture-size-and-frame-rate). Studio tasks
+cannot change the format, and an investigator cannot propose it.
+
 ## Loop an edit point
 
 In the desktop editor, park the playhead near a cut and press
@@ -106,6 +166,103 @@ Choose an edge inside the timeline. Gap edges count, but the start and
 end of the sequence do not. At a shared edge, select the clip you want
 the loop to follow before you start. Each side fits within the timeline
 and holds up to 120 whole frames. Playback requires an audio output.
+
+## Cut between synced cameras
+
+Record an event on several cameras, and a sound recorder if you have one.
+In the media bin, **Ctrl**+click the recordings and choose **Sync** under
+**Synced cameras**. Kinewright listens to all of them and finds where each
+one starts against the longest recording with sound.
+
+Check the result before you save:
+
+| Column | What it tells you |
+| --- | --- |
+| **Angle name** | The name the angle strip shows. Each angle needs its own. |
+| **Starts at** | The measured offset in project frames. Use **−** and **+** to nudge it by one frame, or type a number. |
+| **Match by sound** | How far the best place stands clear of the next best one. 0% is a tie, and 100% means that nothing else fits at all. |
+
+A recording is left out, with the reason, in these cases. Tick it to set its
+offset by hand.
+
+- It has no sound, or the two share less than three seconds of it.
+- No place stands out. Loops, steady tones, silence and a single bang fit in
+  more than one place, so they are refused.
+  A loop is only recognised when one recording holds two whole rounds of it.
+  With less, the offset can be a round out, so check it by hand.
+- Its clock runs fast or slow enough that one offset cannot hold from start
+  to end.
+- It is longer than 5 hours.
+
+Kinewright does not correct clock drift. For clocks that run apart, the
+offset is right at the middle of the shared sound.
+
+The offset follows the sound that reached each camera. Sound takes about
+3 ms to travel a metre, so a camera 11 metres from the speaker is placed one
+frame early at 30 fps. Nudge it later if the picture matters more.
+
+Under **Synced cameras** in the media bin, choose a picture and a sound and
+then **Add to timeline**. The picture goes on the first video track and the
+sound runs under it on the first audio track, after the last clip. They are
+not linked, so cuts in the picture leave the sound alone. **Adjust…** opens
+the saved offsets and names again.
+
+### Switch angles
+
+The strip above the tracks shows every camera at the playhead, with its
+number and name. The camera on the timeline is outlined. A camera that was
+not recording at that moment says so, and refuses a cut there. The number
+keys work while the strip is on screen and no window is open. The pictures
+refresh when the playhead stops.
+
+| To do this | Use |
+| --- | --- |
+| Cut to a camera at the playhead | Click it, or press its number from **1** to **9**. It shows until the next cut. |
+| Change the camera of the current shot | **Shift**+click it, or press **Shift** and its number. No cut is added. |
+
+Each switch is one undo step. The new shot is an ordinary clip that you can
+roll, slip, trim or delete. Its effects, their keys and the transition into
+the shot stay. A motion track on the shot still follows the old picture,
+and the strip says so.
+
+If a camera stops recording before the next cut, the camera before it comes
+back at that point. When cameras run at different frame rates, some cuts
+cannot land on the exact frame. The cut then moves to the nearest frame
+where both cameras have a whole frame, and the strip says by how much. If
+there is none close by, the cut is refused. A moved cut at the start of a
+shot leaves a frame or two of the old camera.
+
+A switch never adds sound. A camera with its own microphone stays silent
+when it takes over from one without.
+
+A shot that plays its own sound cannot be switched, because the sound would
+change with it. Put the sound on an audio track first. A cut inside a
+running transition is refused too.
+
+The sound under the pictures keeps every cut in sync. Without it, each shot
+is placed from the one before it, so cameras at different frame rates can
+drift by a frame over many cuts.
+
+### Switch angles as an agent
+
+Read the sync group's angle names from `get_timeline_state`, then call
+`plan_angle_cuts` through `invoke_capability`. It works on the main timeline.
+
+```json
+{
+  "expected_revision": 12,
+  "cuts": [
+    {"at": 240, "angle": "Close"},
+    {"at": 410, "angle": "Wide"},
+    {"at": 500, "angle": "2", "whole_shot": true}
+  ]
+}
+```
+
+Name an angle, or give its number counted over the cameras from 1. The cuts
+are made in order. One that cannot be made refuses the whole list and names
+its place. The reply gives each switch's `start`, `end`, `source_in` and
+`notes`, with a `prepared_edit_plan` to review and commit as one undo step.
 
 ## Place a sound effect on a cut
 
@@ -588,7 +745,8 @@ compares text boxes on one still frame and skips the check entirely when
 `source_hold` is null.
 
 The copy goes on the top video track if it fits, or on a new track above
-it. Supply `track_id` to require a particular free video track. Review the
+it. A track that shapes another clip at that moment does not count, because
+it is not drawn. Supply `track_id` to require a particular free video track. Review the
 returned placement and `prepared_edit_plan`, then pass its `plan_id` and
 `expected_revision` to `commit_edit_plan`. After committing, use the new
 shot ID in `placement.composite` to inspect the copy.
@@ -611,6 +769,60 @@ To let editors change just the guest's name, include this operation in
 The list replaces the previous one in display order. Use
 `{"selected": []}` to keep every layer fixed or `"all"` to reset.
 Each name must be unique in the shot, with at most 128 UTF-8 bytes.
+
+### Add a ready-made graphic
+
+Kinewright comes with six animated graphics: a lower third, a title card, an
+end card, a callout, a big statistic and a two-player comparison. Put the
+playhead where the graphic should start, then choose **Add graphic…** beside
+**New shot** in the media bin. Pick one from its picture, fill in the words
+and colours, and choose **Place graphic**. That is one undo step.
+
+Each graphic lays itself out for the project's frame size, in landscape,
+portrait or square. In portrait it keeps text out of the bottom fifth of the
+frame and away from the right edge, where phone apps draw their buttons. If
+you change the project's frame size later, add the graphic again to get the
+layout for the new shape.
+
+Replace the placeholder words before you publish. Clear a text field to leave
+it out. A comparison closes the gap when all three cells of a row are blank.
+Long text goes onto more lines where there is room and then gets smaller. It
+is never cut off. When it gets too small to read easily, the dialog names the
+field so that you can shorten it.
+
+The length works as it does for a copy: the entrance and exit keep their
+speed and only the still part changes. The result is an ordinary composite
+shot. Open it to change anything, or use it as a template for the next one.
+
+#### Add a graphic as an agent
+
+Call `list_graphics` through `invoke_capability`. It gives each graphic's
+field names, starting values, default length and shortest length in frames.
+Then call `plan_graphic`. This example prepares a five-second lower third
+at frame 150 of a 30 fps project.
+
+```json
+{
+  "expected_revision": 7,
+  "graphic": "lower_third",
+  "at": 150,
+  "duration": 150,
+  "fields": [
+    {"name": "Name", "text": "Robin Wu"},
+    {"name": "Role", "text": "Head coach"},
+    {"name": "Accent", "color": {"r": 59, "g": 130, "b": 246}}
+  ]
+}
+```
+
+Omit `name` to use the graphic's own name, numbered if it is taken, and
+`duration` to use the default length. `track_id` works as it does for
+`plan_graphic_copy`. The answer has the placement and a
+`prepared_edit_plan` for `commit_edit_plan`.
+
+Read two lists before you commit. `placeholder_text` names the text fields
+you did not fill in, which would show their starting words. `tight_text`
+names fields with too much text to read easily.
 
 ### Reuse animation
 

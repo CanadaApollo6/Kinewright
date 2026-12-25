@@ -129,6 +129,8 @@ pub(crate) struct ProjectSession {
     media_retirement: Option<kinewright_core::LegacyMediaGrant>,
     pub(crate) studio: crate::studio::Studio,
     pub(crate) ja1: Option<crate::ja1_attachment::Ja1Attachment>,
+    /// A paste that was sent and not shown yet.
+    pub(crate) pasting: Option<crate::clip_clipboard::Pasting>,
     pub(crate) checkpoint_recovery:
         Option<kinewright_project::bundle_recovery::VerifiedCheckpointRecovery>,
     pub(crate) ja1_activation: Option<(
@@ -479,6 +481,7 @@ impl ProjectSession {
             media_backend,
             studio,
             ja1: None,
+            pasting: None,
             checkpoint_recovery: None,
             ja1_activation: None,
             ja1_job: None,
@@ -951,6 +954,8 @@ impl ProjectSession {
             }
             self.core = view.core;
             self.core_events = view.events;
+            // The answer would have come with the events before these.
+            self.pasting = None;
             // The preview follows when the owner installs the new inputs.
             self.adopt_document(view.document);
             self.revision = view.revision;

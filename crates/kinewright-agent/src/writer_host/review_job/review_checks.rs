@@ -12,7 +12,7 @@ use std::{collections::BTreeSet, fmt::Write as _, fs::File, sync::Arc, sync::Mut
 
 use kinewright_core::{
     ExportCancellation, MediaError,
-    output_review::{RequiredReviewRow, ReviewExpectations},
+    output_review::{RequiredReviewRow, ReviewExpectations, ReviewedRange},
 };
 use kinewright_media::review_scan::{
     RetainedSpeechConfig, ReviewCheckReport, ReviewScanInputs, TechnicalScanConfig,
@@ -96,9 +96,9 @@ pub(in crate::writer_host) fn run_technical_review_checks(
             .prepare_review_check(token)?
     };
     let required = pending.required_rows();
-    let (report, untranscribed, targeted) = match pending.open() {
+    let (report, picture, untranscribed, targeted) = match pending.open() {
         Ok(inputs) => run_check(inputs, check),
-        Err(error) => (Err(error.to_string()), None, true),
+        Err(error) => (Err(error.to_string()), Vec::new(), None, true),
     };
     if let Err(reason) = &report
         && reason == &MediaError::Cancelled.to_string()
@@ -142,6 +142,13 @@ pub(in crate::writer_host) fn run_technical_review_checks(
                 binding: binding.clone(),
                 row,
                 result,
+                // The scan compares the picture with its sources and leaves
+                // some of it to the visual review.
+                ranges: if row == RequiredReviewRow::TechnicalDefectScan {
+                    picture.clone()
+                } else {
+                    Vec::new()
+                },
             },
             Err(reason) => UpdateReviewJob::RecordUnknown {
                 binding: binding.clone(),
@@ -163,12 +170,18 @@ pub(in crate::writer_host) const NO_LOUDNESS_TARGET: &str = "No loudness target:
 
 /// Run the check on opened inputs. Any failure becomes the reason every row
 /// is Unknown; cancellation is passed through by its message. Beside the
-/// report, name the sources whose kept speech no transcript covers, and say
-/// whether the frozen settings carry a loudness target.
+/// report, give the picture it compared or skipped, name the sources whose
+/// kept speech no transcript covers, and say whether the frozen settings carry
+/// a loudness target.
 fn run_check(
     inputs: kinewright_project::review_job::ReviewCheckInputs,
     check: &CheckReview<'_>,
-) -> (Result<ReviewCheckReport, String>, Option<String>, bool) {
+) -> (
+    Result<ReviewCheckReport, String>,
+    Vec<ReviewedRange>,
+    Option<String>,
+    bool,
+) {
     let kinewright_project::review_job::ReviewCheckInputs {
         artifact,
         media,
@@ -195,7 +208,10 @@ fn run_check(
             )
             .map_err(|error| error.to_string())
         });
-    (report, untranscribed, targeted)
+    let picture = (report.as_ref())
+        .map(|report| report.picture_ranges(&expectations.0))
+        .unwrap_or_default();
+    (report, picture, untranscribed, targeted)
 }
 
 /// Which sources need transcribing before their kept speech can be checked.

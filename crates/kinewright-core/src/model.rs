@@ -598,6 +598,22 @@ impl Clip {
             self.enabled
         }
     }
+
+    /// Maximal contiguous clip-local runs of `[start, end)` where
+    /// [`Clip::is_enabled_at`] holds (MO1 R5).
+    ///
+    /// The same frames as asking for each one, found without doing so.
+    #[must_use]
+    pub fn enabled_runs(&self, start: TimeCode, end: TimeCode) -> Vec<(TimeCode, TimeCode)> {
+        if start >= end {
+            return Vec::new();
+        }
+        match &self.enabled_curve {
+            Some(curve) => crate::enabled_runs::enabled_runs(curve, start, end),
+            None if self.enabled => vec![(start, end)],
+            None => Vec::new(),
+        }
+    }
 }
 
 /// Return the frame rate at which a clip consumes its source, honoring its
@@ -731,6 +747,14 @@ pub struct SyncGroupMember {
     pub asset: AssetId,
     pub offset: TimeCode,
     pub angle_name: String,
+}
+
+/// The furthest a source may start from its group's zero point, a day in
+/// frames. Further out, a source would only stretch the timeline past anything
+/// the editor draws.
+#[must_use]
+pub fn sync_offset_limit(fps: Rational) -> TimeCode {
+    TimeCode(24 * 60 * 60 * i64::from(fps.numerator()) / i64::from(fps.denominator().max(1)))
 }
 
 /// Reusable synchronization metadata and the stable foundation for multicam.
@@ -1829,15 +1853,21 @@ impl Document {
         #[cfg(feature = "history-metrics")]
         crate::undo::metrics::duration();
         let previous = self.duration;
-        let mut duration = TimeCode::ZERO;
-        for clip in self.tracks.iter().flat_map(|track| &track.clips) {
-            duration = duration.max(self.clip_end(clip)?);
-        }
+        let duration = self.clips_end()?;
         self.duration = duration;
         if duration < previous {
             clamp_audio_mix_curves(&mut self.audio_mix, duration);
         }
         Ok(())
+    }
+
+    /// Where the last clip of the timeline ends.
+    pub(crate) fn clips_end(&self) -> Result<TimeCode, OpError> {
+        let mut end = TimeCode::ZERO;
+        for clip in self.tracks.iter().flat_map(|track| &track.clips) {
+            end = end.max(self.clip_end(clip)?);
+        }
+        Ok(end)
     }
 }
 

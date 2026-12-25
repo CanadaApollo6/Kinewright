@@ -371,6 +371,7 @@ mod tests {
                 cards: ReviewInventory::Present {
                     first: ReviewOverlay {
                         element: ClipId(15),
+                        through: Vec::new(),
                         kind: OverlayKind::Card,
                         cue: ExactMicros::ZERO..ExactMicros::integer(1_000_000),
                         visible: Vec::new(),

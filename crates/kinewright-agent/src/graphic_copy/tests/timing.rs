@@ -134,7 +134,7 @@ fn at_length(document: &Document, duration: i64) -> Result<Plan, String> {
 
 /// What each track shows at one frame. Fades and transitions become the number
 /// of frames that they have run or have left.
-fn shown(shot: &CompositeShot, frame: i64) -> Vec<Option<Clip>> {
+pub(super) fn shown(shot: &CompositeShot, frame: i64) -> Vec<Option<Clip>> {
     let at = |clip: &Clip| {
         let local = frame - clip.timeline_start.0;
         let length = clip.source_range.end.0 - clip.source_range.start.0;

@@ -837,6 +837,25 @@ pub(crate) fn media_input(path: &Path) -> Result<ffmpeg::format::context::Input,
     crate::owned_io::bridge::path_input(path, false)
 }
 
+/// Open `path`, or give up as soon as `stop` is set. Once it is open, `stop` no
+/// longer ends its reads.
+pub(crate) fn media_input_until(
+    path: &Path,
+    stop: &Arc<std::sync::atomic::AtomicBool>,
+) -> Result<ffmpeg::format::context::Input, MediaError> {
+    let stopped = || stop.load(std::sync::atomic::Ordering::Acquire);
+    if stopped() {
+        return Err(MediaError::Cancelled);
+    }
+    let reader = reader_stop(path, Arc::clone(stop));
+    let _restore = RestoreReaderStop(READER_STOP.replace(Some(reader)));
+    let input = interruptible_input(path);
+    if stopped() {
+        return Err(MediaError::Cancelled);
+    }
+    input
+}
+
 thread_local! {
     /// Amendment R43 (RS-1): the stop flag of the reader running on this
     /// thread, which the FFmpeg interrupt callback reads. A reader's decoder

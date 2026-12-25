@@ -434,6 +434,7 @@ pub(in crate::writer_host) fn drive_review(
                 binding: binding.clone(),
                 row: RequiredReviewRow::EditorialAuditPresent,
                 result: ReviewRowResult::Pass,
+                ranges: Vec::new(),
             },
             Err(reason) => UpdateReviewJob::RecordUnknown {
                 binding: binding.clone(),

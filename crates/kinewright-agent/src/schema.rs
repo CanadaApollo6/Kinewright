@@ -13,7 +13,7 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-pub const INSPECTOR_TOOL_NAMES: [&str; 97] = [
+pub const INSPECTOR_TOOL_NAMES: [&str; 101] = [
     "get_timeline_state",
     // IN1 §6.1 rule 1: two internal capabilities, reached only through
     // `invoke_capability` and never added to `COMPACT_TOOL_NAMES`.
@@ -53,6 +53,10 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 97] = [
     // MO3: registry-only, directly after `get_clip_info`.
     "get_composite_shot",
     "plan_graphic_copy",
+    "plan_paste_clips",
+    // MO6: registry-only, the graphics that come with the editor.
+    "list_graphics",
+    "plan_graphic",
     "get_source_info",
     "plan_source_program_edit",
     "get_review_range",
@@ -120,6 +124,7 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 97] = [
     "cancel_analysis",
     "apply_edit_plan",
     "import_media",
+    "plan_angle_cuts",
 ];
 
 /// Operation variants deliberately absent from the generated mutator tools.
@@ -140,12 +145,14 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 97] = [
 ///   node whose asset is already registered; nothing new is blocked.
 /// - `OverwriteMove` is the timeline drag gesture. Agents use explicit edits.
 /// - `SetMotionTrack` records samples and link ownership through `motion_track`.
-pub const UNGENERATED_OPERATION_VARIANTS: [&str; 5] = [
+/// - `PasteClips` carries whole clips, which `plan_paste_clips` copies exactly.
+pub const UNGENERATED_OPERATION_VARIANTS: [&str; 6] = [
     "RelinkAsset",
     "AddLutAsset",
     "ConvertLegacyLook",
     "OverwriteMove",
     "SetMotionTrack",
+    "PasteClips",
 ];
 
 /// The shared serde default for a flag whose absence means `true`.
@@ -359,6 +366,8 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::BreakComposite { .. } => "break_composite",
         Operation::InComposite { .. } => "in_composite",
         Operation::SetClipTrackMatte { .. } => "set_clip_track_matte",
+        Operation::PasteClips { .. } => "paste_clips",
+        Operation::SetProjectFormat { .. } => "set_project_format",
     }
 }
 
@@ -392,10 +401,12 @@ fn describe_shot_edit(input: &mut Value) {
 
 /// Raw plans cannot establish media or LUT provenance, or trigger an
 /// interactive timeline drop. The checked import tools handle provenance.
+/// Whole clips are long to write out and easy to get wrong, so a paste is
+/// planned with `plan_paste_clips`.
 pub(crate) fn allowed_in_plan(name: &str) -> bool {
     !matches!(
         name,
-        "RelinkAsset" | "AddLutAsset" | "OverwriteMove" | "SetMotionTrack"
+        "RelinkAsset" | "AddLutAsset" | "OverwriteMove" | "SetMotionTrack" | "PasteClips"
     )
 }
 
@@ -564,6 +575,7 @@ fn operation_tool(
                 | "remove_audio_bus"
                 | "remove_composite"
                 | "in_composite"
+                | "set_project_format"
         ))
         .idempotent(matches!(
             name.as_str(),
@@ -575,6 +587,7 @@ fn operation_tool(
                 | "upsert_audio_bus"
                 | "set_audio_master"
                 | "set_pan_law"
+                | "set_project_format"
         ))
         .open_world(false);
     let opening_clause = match variant.as_str() {
@@ -598,6 +611,7 @@ fn operation_tool(
         "BreakComposite" => ", replacing a composite shot's clip with copies of its contents".to_owned(),
         "InComposite" => ", editing inside a composite shot with one ordinary operation".to_owned(),
         "SetClipTrackMatte" => ", giving a clip the shape of another video track: a track matte, such as footage showing through title letters. A null matte is the only clear, and an omitted one is an error".to_owned(),
+        "SetProjectFormat" => ", setting the project's picture size and frame rate".to_owned(),
         _ => String::new(),
     };
     let mut description = format!(
@@ -775,6 +789,9 @@ fn operation_tool(
         // MO5: what the shape is, then what else on the timeline changes.
         "SetClipTrackMatte" => description.push_str(
             " matte.track is another video track of the same timeline. At each frame the clip shows where that track's picture is opaque (channel alpha, the default) or bright (luma), or the opposite with invert. The track's own effects, transform, keys and mask count. Where the track is empty the clip is hidden, or whole when inverted. The track is not drawn on its own while a visible clip uses it; its sound still plays. A track cannot shape itself, directly or through other mattes, and cannot be removed while in use.",
+        ),
+        "SetProjectFormat" => description.push_str(
+            " get_timeline_state shows the current size and fps. Send both, repeating the one that stays. Sides are even, from 16 to 8192. Composite shots that had the old size follow; others keep theirs. Positions and scales stay the same share of the frame. Footage is stretched over a frame of another shape unless keep_shapes is true, which crops it. preview.size_change of the prepared plan lists the clips this stretches or crops, the layers that move, and what to check afterwards. The rate changes only while the project has no clips, markers, motion tracks or synced cameras. The person is asked before the format of a project with clips changes.",
         ),
         _ => {}
     }
@@ -1204,6 +1221,7 @@ mod tests {
                 "in_composite",
                 // MO5, track mattes.
                 "set_clip_track_matte",
+                "set_project_format",
             ]
         );
         for definition in tools {

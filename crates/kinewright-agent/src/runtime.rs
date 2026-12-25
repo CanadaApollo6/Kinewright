@@ -186,6 +186,7 @@ const CAPABILITY_KIND_OVERRIDES: &[(&str, CapabilityKind)] = &[
     ("render_color_proof", CapabilityKind::Inspector),
     // CC4 §8: `list_look_assets` is read-only LUT-asset evidence.
     ("list_look_assets", CapabilityKind::Inspector),
+    ("list_graphics", CapabilityKind::Inspector),
     ("inspect_grade_matte", CapabilityKind::Inspector),
     ("motion_track", CapabilityKind::Inspector),
     ("inspect_interchange", CapabilityKind::Inspector),
@@ -234,10 +235,15 @@ pub(crate) fn first_sentence(description: &str) -> String {
 /// and `RemoveAudioBus` destroyed a bin, a string-out, a sync group or a bus
 /// with no confirmation at all. A named predicate is what stops the two lists
 /// drifting apart again. `RemoveComposite` is the eighth, and an edit inside a
-/// composite shot is as destructive as the same edit outside one.
+/// composite shot is as destructive as the same edit outside one. A paste is
+/// destructive when it also removes clips. A new project format is too: it
+/// removes nothing, but it rewrites clips across the whole project.
 #[must_use]
 pub fn is_destructive_operation(operation: &Operation) -> bool {
     matches!(
+        operation.edit(),
+        Operation::PasteClips { remove, .. } if !remove.is_empty()
+    ) || matches!(
         operation.edit(),
         Operation::DeleteClip { .. }
             | Operation::RippleDeleteClip { .. }
@@ -248,6 +254,7 @@ pub fn is_destructive_operation(operation: &Operation) -> bool {
             | Operation::RemoveAudioBus { .. }
             | Operation::RemoveComposite { .. }
             | Operation::SetMotionTrack { track: None, .. }
+            | Operation::SetProjectFormat { .. }
     )
 }
 
@@ -293,6 +300,9 @@ pub struct EditPlanPreview {
     pub before_duration_frames: i64,
     pub after_duration_frames: i64,
     pub destructive_operations: Vec<String>,
+    /// What new picture sizes do, for a plan that has any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_change: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -431,6 +441,7 @@ fn plan_preview(
             .filter(|operation| is_destructive_operation(operation))
             .map(|operation| crate::schema::operation_tool_name(operation.edit()).to_owned())
             .collect(),
+        size_change: crate::project_format::preview(before, operations),
     }
 }
 
@@ -520,6 +531,17 @@ pub(crate) fn shot_edit_operation(value: Value) -> Result<Value, String> {
     serde_json::to_value(operation).map_err(|error| error.to_string())
 }
 
+/// The capability that writes `operation`, when a hand-written one is refused.
+/// Planners hand their operations straight to `prepare_operations`, which does
+/// not ask.
+pub(crate) fn written_by_a_planner(operation: &Operation) -> Option<&'static str> {
+    match operation.edit() {
+        Operation::SetMotionTrack { .. } => Some("Manage saved tracks through motion_track."),
+        Operation::PasteClips { .. } => Some("Paste clips through plan_paste_clips."),
+        _ => None,
+    }
+}
+
 pub(crate) fn decode_plan_operations(
     values: Vec<Value>,
 ) -> Result<Vec<Operation>, PreparePlanError> {
@@ -528,11 +550,9 @@ pub(crate) fn decode_plan_operations(
         .enumerate()
         .map(|(index, value)| {
             decode_plan_operation_value(value)
-                .and_then(|operation| {
-                    if matches!(operation.edit(), Operation::SetMotionTrack { .. }) {
-                        return Err("Manage saved tracks through motion_track.".into());
-                    }
-                    Ok(operation)
+                .and_then(|operation| match written_by_a_planner(&operation) {
+                    Some(refusal) => Err(refusal.to_owned()),
+                    None => Ok(operation),
                 })
                 .map_err(|error| PreparePlanError::InvalidOperation {
                     op_number: index + 1,

@@ -65,3 +65,53 @@ fn a_copy_and_its_copy_are_shaped_by_their_own_tracks() {
     }
     assert_eq!(twice.composite(CARD), document.composite(CARD));
 }
+
+#[test]
+fn a_graphic_is_not_put_on_a_track_that_shapes_a_clip_then() {
+    let mut document = project();
+    apply_batch(
+        &mut document,
+        &[
+            lane(20, TrackKind::Video, "Shape"),
+            solid(1, 0, 150, TEAL),
+            solid(20, 0, 50, TEAL),
+        ],
+    )
+    .unwrap();
+    let below = document.tracks[0].clips[0].id;
+    Operation::SetClipTrackMatte {
+        clip: below,
+        matte: Some(TrackMatte {
+            track: TrackId(20),
+            channel: MatteChannel::Alpha,
+            invert: true,
+        }),
+    }
+    .apply(&mut document)
+    .unwrap();
+
+    let graphic = kinewright_core::BuiltInGraphic::TitleCard;
+    let card = |at, track| plan_built_in(&document, graphic, "Placed", at, track, &[], None);
+    let copied = |at, track| plan(&document, CARD, "Copy", at, track, &[], None);
+    // Nothing is on the top track from frame 50 on, but it shapes the clip
+    // below up to frame 150.
+    for frame in [50, 100, 149] {
+        let at = TimeCode(frame);
+        for placed in [card(at, None).unwrap(), copied(at, None).unwrap()] {
+            assert!(placed.creates_track, "frame {frame}");
+            let after = applied(&document, &placed);
+            let top = after.tracks.last().unwrap();
+            assert_eq!((top.id, top.clips[0].id), (placed.track, placed.clip));
+        }
+    }
+    // A person who names the track wants the graphic to shape the clip.
+    let (at, top) = (TimeCode(100), TrackId(20));
+    for placed in [
+        card(at, Some(top)).unwrap(),
+        copied(at, Some(top)).unwrap(),
+        card(TimeCode(150), None).unwrap(),
+        copied(TimeCode(150), None).unwrap(),
+    ] {
+        assert_eq!((placed.track, placed.creates_track), (top, false));
+    }
+}

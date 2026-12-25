@@ -1,4 +1,6 @@
+mod angle_cuts;
 mod audio_planning;
+mod built_in_graphics;
 mod color_looks;
 #[path = "dialogue_tools/server.rs"]
 mod dialogue_dispatch;
@@ -6,6 +8,7 @@ mod graphic_copies;
 #[path = "interchange.rs"]
 mod interchange;
 mod media_analysis;
+mod paste_clips;
 mod review_range;
 mod schemas;
 mod script_takes;
@@ -192,7 +195,7 @@ use crate::{
     runtime::{
         CapabilityDescriptor, CapabilityKind, PreparedEditPlan, PreparedPlanId, PreparedPlanStore,
         ToolSurfaceMetrics, capabilities, decode_plan_operations, is_invocable_capability,
-        operation_label, search_capabilities,
+        operation_label, search_capabilities, written_by_a_planner,
     },
     schema::{SchemaError, decode_operation, operation_tool_name, operation_tools, schema_object},
 };
@@ -2233,6 +2236,11 @@ impl KinewrightMcp {
             "plan_graphic_copy" => {
                 self.plan_graphic_copy(decode_args("plan_graphic_copy", arguments)?)
             }
+            "plan_paste_clips" => {
+                self.plan_paste_clips(&decode_args("plan_paste_clips", arguments)?)
+            }
+            "list_graphics" => self.list_graphics(),
+            "plan_graphic" => self.plan_graphic(decode_args("plan_graphic", arguments)?),
             "plan_source_program_edit" => {
                 let args: SourceProgramEditArgs =
                     decode_args("plan_source_program_edit", arguments)?;
@@ -2423,6 +2431,7 @@ impl KinewrightMcp {
                 )
             }
             "plan_sound_cue" => self.plan_sound_cue(&decode_args("plan_sound_cue", arguments)?),
+            "plan_angle_cuts" => self.plan_angle_cuts(decode_args("plan_angle_cuts", arguments)?),
             "plan_room_tone_fill" => {
                 let args: RoomToneFillPlanArgs = decode_args("plan_room_tone_fill", arguments)?;
                 self.plan_room_tone_fill(&args)
@@ -2495,11 +2504,8 @@ impl KinewrightMcp {
                     .into_iter()
                     .map(|operation| operation.0)
                     .collect::<Vec<_>>();
-                if operations
-                    .iter()
-                    .any(|op| matches!(op.edit(), Operation::SetMotionTrack { .. }))
-                {
-                    return Ok(error_text("Manage saved tracks through motion_track."));
+                if let Some(refusal) = operations.iter().find_map(written_by_a_planner) {
+                    return Ok(error_text(refusal));
                 }
                 self.apply_edit_plan(args.expected_revision, &operations)
             }
@@ -2522,10 +2528,10 @@ impl KinewrightMcp {
                     .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
                 // Wrapping an operation in `in_composite` must not get past
                 // the refusals above.
+                if let Some(refusal) = written_by_a_planner(&revisioned.operation) {
+                    return Ok(error_text(refusal));
+                }
                 match revisioned.operation.edit() {
-                    Operation::SetMotionTrack { .. } => {
-                        return Ok(error_text("Manage saved tracks through motion_track."));
-                    }
                     Operation::OverwriteMove { .. } => {
                         return Ok(error_text("OverwriteMove requires a timeline drop"));
                     }
@@ -2567,6 +2573,14 @@ impl KinewrightMcp {
 
     fn confirmation_description(document: &Document, operation: &Operation) -> Option<String> {
         match operation {
+            // The project's format, also when it is set inside a shot.
+            _ if matches!(operation.edit(), Operation::SetProjectFormat { .. }) => {
+                let change =
+                    crate::project_format::changed(document, std::slice::from_ref(operation))?;
+                Some(format!(
+                    "The agent wants to change the project {change}. This edit can be undone."
+                ))
+            }
             // An edit inside a shot is confirmed as the same edit outside one,
             // and says which shot it reaches into.
             Operation::InComposite {
@@ -2603,6 +2617,14 @@ impl KinewrightMcp {
             Operation::DeleteClip { clip } | Operation::RippleDeleteClip { clip } => Some(format!(
                 "The agent wants to delete clip {clip}. This edit can be undone."
             )),
+            Operation::PasteClips { remove, .. } if !remove.is_empty() => {
+                let clips: Vec<_> = remove.iter().map(ToString::to_string).collect();
+                Some(format!(
+                    "The agent wants to delete clip{} {}. This edit can be undone.",
+                    if clips.len() == 1 { "" } else { "s" },
+                    clips.join(", ")
+                ))
+            }
             Operation::RemoveTrack { track } => {
                 let track = document
                     .tracks
@@ -2876,7 +2898,7 @@ impl KinewrightMcp {
                 "operations",
                 operation_tool_name(destructive.edit()),
                 "a non-destructive operation",
-                "Undo the destructive branch edit. Keep clips, tracks, bins, string-outs, sync groups, audio buses, composite shots and saved motion tracks in the proposed fix.",
+                "Undo the destructive branch edit. Keep clips, tracks, bins, string-outs, sync groups, audio buses, composite shots, saved motion tracks and the project's format in the proposed fix.",
             ));
         }
 
@@ -3586,7 +3608,7 @@ impl KinewrightMcp {
                 "aspect": aspect,
                 "label": aspect.as_str(),
                 "resolution": {"width": width, "height": height},
-                "framing": "deterministic cover crop with explicit focal point",
+                "framing": "deterministic cover crop with explicit focal point; none when the project already has this shape",
             })
         });
         success_text(
@@ -6202,7 +6224,12 @@ fn shot_contents(document: &Document, id: CompositeId) -> Option<ShotContents> {
 /// unchanged (IN2 §6 rule 6).
 fn plan_confirmation_description(document: &Document, operations: &[Operation]) -> Option<String> {
     let (removed_clips, removed_tracks, extras) = plan_removal_counts(document, operations)?;
-    if removed_clips == 0 && removed_tracks == 0 && extras.iter().all(|(count, _, _)| *count == 0) {
+    let format = crate::project_format::changed(document, operations);
+    if removed_clips == 0
+        && removed_tracks == 0
+        && extras.iter().all(|(count, _, _)| *count == 0)
+        && format.is_none()
+    {
         return None;
     }
     let mut description = format!(
@@ -6222,6 +6249,9 @@ fn plan_confirmation_description(document: &Document, operations: &[Operation]) 
                 if count == 1 { singular } else { plural }
             );
         }
+    }
+    if let Some(change) = format {
+        let _ = write!(description, ", and changes the project {change}");
     }
     description.push_str(" - approve?");
     Some(description)
@@ -6261,6 +6291,9 @@ fn plan_removal_counts(
             Operation::DeleteClip { .. } | Operation::RippleDeleteClip { .. } => {
                 removed_clips = removed_clips.saturating_add(1);
             }
+            Operation::PasteClips { remove, .. } => {
+                removed_clips = removed_clips.saturating_add(remove.len());
+            }
             Operation::RemoveTrack { track } => {
                 let existing = timeline
                     .tracks
@@ -6296,6 +6329,8 @@ fn plan_removal_counts(
                     removed_buses = removed_buses.saturating_add(contents.buses);
                 }
             }
+            // Said with both formats instead of a count.
+            Operation::SetProjectFormat { .. } => {}
             other => debug_assert!(
                 !crate::runtime::is_destructive_operation(other),
                 "{other:?} is destructive but this plan gate does not count it (IN2 §6 rule 3)"
@@ -6388,6 +6423,7 @@ mod tests {
     include!("dialogue_measurement_tests.rs");
     include!("dialogue_rehearsal_tests.rs");
     include!("server/tracked_graphics_tests.rs");
+    include!("server/paste_clips_tests.rs");
     use super::*;
     #[test]
     fn dq1_word_search_normalises_model_spelling() {
@@ -12352,7 +12388,7 @@ mod tests {
         }
         // IN1 §6.6: get_incidents and resolve_incident join the registry;
         // IN2 §4.1 rule 2 adds propose_fix beside them.
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 97);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 101);
 
         for name in [
             "plan_primary_correction",
@@ -12379,8 +12415,12 @@ mod tests {
             "plan_room_tone_fill",
             "plan_sound_cue",
             "plan_graphic_copy",
+            "plan_paste_clips",
+            "list_graphics",
+            "plan_graphic",
             // MO1 R20: the motion planner joins the same budget.
             "plan_motion",
+            "plan_angle_cuts",
         ] {
             let tool = tools.iter().find(|tool| tool.name == name).unwrap();
             let description = tool.description.as_deref().unwrap_or_default();
@@ -14440,6 +14480,7 @@ mod tests {
             "queue_export",
             "get_export_jobs",
             "cancel_export",
+            "plan_angle_cuts",
         ] {
             assert!(names.contains(name), "missing M34 tool {name}");
         }
@@ -16180,6 +16221,95 @@ mod tests {
     }
 
     #[test]
+    fn a_new_project_format_waits_for_the_person() {
+        let (core, playback, analysis) = fixture();
+        let service = |broker: &ConfirmationBroker| {
+            let (playback, analysis) = (playback.clone(), analysis.clone());
+            KinewrightMcp::new(core.clone(), playback, analysis, broker.clone())
+        };
+        let current = service(&ConfirmationBroker::default());
+        let current = || current.snapshot().unwrap().1;
+        let before = current();
+        let (width, height) = before.resolution;
+        for yes in [false, true] {
+            let broker = ConfirmationBroker::with_timeout(Duration::from_secs(5));
+            let request = CallToolRequestParams::new("set_project_format").with_arguments(
+                json!({
+                    "expected_revision": 0,
+                    "resolution": [90, 160],
+                    "fps": before.fps,
+                    "keep_shapes": true,
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            );
+            let result = invoke_in_background(service(&broker), request);
+            let request = wait_for_request(&broker);
+            let sentence = format!("change the project from {width}x{height} at ");
+            assert!(request.description.contains(&sentence), "{request:?}");
+            assert!(if yes {
+                broker.approve(request.id)
+            } else {
+                broker.reject(request.id, "keep it")
+            });
+            let result = result.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(result.unwrap().is_error, Some(!yes));
+            let size = if yes { (90, 160) } else { (width, height) };
+            assert_eq!(current().resolution, size);
+        }
+    }
+
+    /// Every way in asks about a format that is changed and changed back.
+    #[test]
+    fn a_project_format_changed_and_changed_back_waits_for_the_person() {
+        let (core, playback, analysis) = fixture();
+        let service = |broker: &ConfirmationBroker| {
+            let (playback, analysis) = (playback.clone(), analysis.clone());
+            KinewrightMcp::new(core.clone(), playback, analysis, broker.clone())
+        };
+        let before = service(&ConfirmationBroker::default())
+            .snapshot()
+            .unwrap()
+            .1;
+        let format = |size: (u32, u32), keep_shapes| {
+            json!({
+                "op": "set_project_format",
+                "resolution": [size.0, size.1],
+                "fps": before.fps,
+                "keep_shapes": keep_shapes,
+            })
+        };
+        let plan = json!({
+            "expected_revision": 0,
+            "operations": [format((90, 160), true), format(before.resolution, false)],
+        });
+        let planner = service(&ConfirmationBroker::default());
+        for way in ["apply_edit_plan", "commit_edit_plan"] {
+            let broker = ConfirmationBroker::with_timeout(Duration::from_secs(5));
+            let mut asked = service(&broker);
+            let mut arguments = plan.clone();
+            if way == "commit_edit_plan" {
+                let prepare = CallToolRequestParams::new("prepare_edit_plan")
+                    .with_arguments(plan.as_object().unwrap().clone());
+                let prepared = planner.call_blocking(prepare).unwrap();
+                let prepared = prepared.structured_content.unwrap();
+                arguments = json!({"expected_revision": 0, "plan_id": prepared["plan_id"]});
+                asked.prepared_plans = Arc::clone(&planner.prepared_plans);
+            }
+            let request = CallToolRequestParams::new(way)
+                .with_arguments(arguments.as_object().unwrap().clone());
+            let result = invoke_in_background(asked, request);
+            let request = wait_for_request(&broker);
+            assert!(request.description.contains(" and back"), "{request:?}");
+            assert!(broker.reject(request.id, "keep it"));
+            let result = result.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(result.unwrap().is_error, Some(true), "{way}");
+        }
+        assert_eq!(planner.snapshot().unwrap().1, before);
+    }
+
+    #[test]
     fn removing_a_nonempty_track_requires_confirmation() {
         let (core, playback, analysis) = fixture();
         let broker = ConfirmationBroker::with_timeout(Duration::from_secs(1));
@@ -16270,6 +16400,7 @@ mod tests {
             "AddLutAsset",
             "RelinkAsset",
             "SetMotionTrack",
+            "PasteClips",
         ] {
             assert!(!offers(blocked), "{blocked} cannot be planned");
         }
@@ -16432,7 +16563,7 @@ mod tests {
             }
         }
 
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 97);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 101);
         // IN1 §6.1 rule 3: nothing the dispatcher accepted before is now
         // refused, and no generated operation tool became invocable.
         let stranded = crate::schema::INSPECTOR_TOOL_NAMES
@@ -17620,15 +17751,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (509_042, 5_660),
+            (520_548, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 339_218,
+            registry_metrics.input_schema_bytes, 346_904,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 141_434,
+            registry_metrics.description_bytes, 144_445,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -23090,6 +23221,31 @@ mod tests {
         );
     }
 
+    /// A new format rewrites clips the incident is not about, so it is the
+    /// person's to choose.
+    #[test]
+    fn an_investigator_cannot_propose_a_new_project_format() {
+        let (service, incidents, id) = in2_investigator_service();
+        let (revision, document) = service.snapshot().unwrap();
+        let resize = Operation::SetProjectFormat {
+            resolution: (1080, 1920),
+            fps: document.fps,
+            keep_shapes: true,
+        };
+        let changed = service.core.request(Command::DoBatchIfRevision {
+            expected: revision,
+            operations: vec![resize],
+        });
+        assert!(matches!(changed.unwrap(), Event::DocumentChanged { .. }));
+        let arguments = json!({"incident_id": id.0, "explanation": "make it portrait"});
+        let result = in2_propose(&service, &arguments);
+        assert_eq!(in2_refusal_code(&result), "proposal_destructive");
+        let observed = &result.structured_content.as_ref().unwrap()["observed"];
+        assert_eq!(observed, "set_project_format");
+        let log = incidents.read().unwrap();
+        assert!(log.get(id).unwrap().proposal.is_none());
+    }
+
     /// IN2 §9.1 item 26, §6 rule 3 and §9 clause 3: a destructive branch is
     /// refused **before anything is recorded**.
     ///
@@ -23434,6 +23590,21 @@ mod tests {
             assert!(!crate::runtime::is_destructive_operation(&operation));
         }
 
+        let set_format = |resolution| Operation::SetProjectFormat {
+            resolution,
+            fps: document.fps,
+            keep_shapes: true,
+        };
+        assert_eq!(
+            describe(&set_format((1080, 1920))).unwrap(),
+            format!(
+                "The agent wants to change the project from {0}x{1} at 30 fps to 1080x1920 at 30 \
+                 fps. This edit can be undone.",
+                document.resolution.0, document.resolution.1
+            )
+        );
+        assert_eq!(describe(&set_format(document.resolution)), None);
+
         // The predicate and the gate read one list.
         for operation in [
             Operation::DeleteClip { clip: ClipId(1) },
@@ -23452,6 +23623,7 @@ mod tests {
             Operation::RemoveComposite {
                 composite: CompositeId(1),
             },
+            set_format((1080, 1920)),
         ] {
             assert!(crate::runtime::is_destructive_operation(&operation));
             assert!(
@@ -23654,6 +23826,20 @@ mod tests {
             panic!("the fixture core answers a document query");
         };
 
+        let resize = Operation::SetProjectFormat {
+            resolution: (1080, 1920),
+            fps: document.fps,
+            keep_shapes: true,
+        };
+        let (width, height) = document.resolution;
+        assert_eq!(
+            plan_confirmation_description(&document, &[resize]).unwrap(),
+            format!(
+                "Plan removes 0 clips and 0 tracks, and changes the project from \
+                 {width}x{height} at 30 fps to 1080x1920 at 30 fps - approve?"
+            )
+        );
+
         // The one pinned description string in `crates/`, unmoved.
         assert_eq!(
             plan_confirmation_description(
@@ -23722,6 +23908,11 @@ mod tests {
             Operation::RemoveComposite {
                 composite: CompositeId(1),
             },
+            Operation::SetProjectFormat {
+                resolution: (1080, 1920),
+                fps: Rational::new(30, 1).unwrap(),
+                keep_shapes: true,
+            },
             // It may hold any of the others.
             Operation::DeleteClip { clip: ClipId(1) }.inside(CompositeId(1)),
         ] {
@@ -23744,8 +23935,9 @@ mod tests {
                     .as_ref()
                     .is_some_and(|annotations| annotations.destructive_hint == Some(true)))
                 .count(),
-            18,
-            "M5 cut_dialogue added one destructiveHint to the 15 before it, and MO3 two"
+            19,
+            "M5 cut_dialogue added one destructiveHint to the 15 before it, MO3 two, and \
+             the project format one"
         );
     }
 
@@ -23810,13 +24002,15 @@ mod tests {
     /// MO2 Part B added `preview_solo`. IX1 adds two more inspectors for `155 / 64 / 91`.
     /// MO3 adds the seven composite shot operations and `get_composite_shot`,
     /// registry-only. MO6 generates `set_title_reveal_curve` and
-    /// `set_template_fields`. MO5 generates `set_clip_track_matte`.
+    /// `set_template_fields`, and adds `list_graphics` and `plan_graphic`.
+    /// `plan_angle_cuts` adds one inspector planner. MO5
+    /// generates `set_clip_track_matte`. M13 generates `set_project_format`.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 173);
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 97);
-        assert_eq!(operation_tools().unwrap().len(), 74);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 178);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 101);
+        assert_eq!(operation_tools().unwrap().len(), 75);
         let generated = operation_tools().unwrap();
         for name in [
             "upsert_effect_keyframe",

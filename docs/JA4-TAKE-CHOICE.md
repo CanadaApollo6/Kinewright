@@ -200,7 +200,7 @@ A second generator invents whole sessions and knows which sentence every word be
 sentence around them, quotations and brackets with marks inside, trailing dots, joined abbreviations, title case and
 capitals. The normal suite reads 1,000 recordings, and `KINEWRIGHT_NUMBER_ROUNDS` reads more. No clean take may leave out part
 of a sentence, no surely whole take may be missed, and a search of some lines must agree with a search of all of them. In
-100,000 recordings with 360,319 takes, the rules of round 4 called 38,254 cut takes clean and these rules none.
+100,000 recordings with 360,319 takes, an earlier set of rules called 38,254 cut takes clean, and these rules none.
 
 The caution costs whole takes that come out uncertain. With marks it is 2.4% (1.5% before), and without marks 88% (72%
 before), because words between two lines then leave every line beside them open. When the speaker only reads lines in order

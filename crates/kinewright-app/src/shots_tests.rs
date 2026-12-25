@@ -73,16 +73,16 @@ fn project() -> Document {
     document
 }
 
-struct Bench {
-    app: KinewrightApp,
-    ctx: egui::Context,
+pub(crate) struct Bench {
+    pub(crate) app: KinewrightApp,
+    pub(crate) ctx: egui::Context,
     time: f64,
     rects: Vec<(String, egui::Rect)>,
     _engine: Arc<kinewright_media::FfmpegMediaEngine>,
 }
 
 impl Bench {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (mut app, engine) = in1_harness(project());
         in1_silence_media_events(&mut app);
         let ctx = egui::Context::default();
@@ -97,7 +97,7 @@ impl Bench {
     }
 
     /// A project with clips 1 and 2 made into a shot. Returns the shot.
-    fn with_shot() -> (Self, CompositeId) {
+    pub(crate) fn with_shot() -> (Self, CompositeId) {
         let mut bench = Self::new();
         bench.app.focused_mut().selected_clip = Some(ClipId(1));
         bench.app.make_composite_shot();
@@ -107,7 +107,7 @@ impl Bench {
     }
 
     /// Let the core answer until it has been quiet for a while.
-    fn settle(&mut self) {
+    pub(crate) fn settle(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut quiet = 0;
         while quiet < 6 {
@@ -124,18 +124,18 @@ impl Bench {
         self.app.take_timeline_step(&self.ctx);
     }
 
-    fn open(&mut self, shot: CompositeId) {
+    pub(crate) fn open(&mut self, shot: CompositeId) {
         self.app.open_shot(shot);
         self.app.take_timeline_step(&self.ctx);
         assert_eq!(self.app.focused().open_timeline(), shot);
     }
 
     /// The project itself, whatever is on screen.
-    fn real(&self) -> &Document {
+    pub(crate) fn real(&self) -> &Document {
         &self.app.focused().document
     }
 
-    fn view(&self) -> &Document {
+    pub(crate) fn view(&self) -> &Document {
         self.app.focused().view()
     }
 
@@ -147,7 +147,7 @@ impl Bench {
         self.settle();
     }
 
-    fn frame(
+    pub(crate) fn frame(
         &mut self,
         events: Vec<egui::Event>,
         draw: impl Fn(&mut KinewrightApp, &mut egui::Ui),
@@ -174,7 +174,7 @@ impl Bench {
     }
 
     /// Click a control `draw` lays out under `name`.
-    fn click(&mut self, name: &str, draw: impl Fn(&mut KinewrightApp, &mut egui::Ui)) {
+    pub(crate) fn click(&mut self, name: &str, draw: impl Fn(&mut KinewrightApp, &mut egui::Ui)) {
         self.frame(Vec::new(), &draw);
         let at = self
             .rects
@@ -648,6 +648,11 @@ fn a_shot_from_the_bin_brings_its_sound_and_unused_shots_can_be_deleted() {
     let refused = refusal(bench.real(), &OpError::CompositeInUse(shot));
     assert!(refused.contains("Composite shot 1"), "{refused}");
     assert!(refused.contains("still used"), "{refused}");
+    let looped = OpError::InvalidTrackMatte {
+        clip: ClipId(902),
+        reason: "a track cannot be the matte for its own clips",
+    };
+    assert!(!refusal(bench.real(), &looped).contains("902"));
 
     bench.app.new_empty_shot();
     bench.settle();
@@ -662,10 +667,46 @@ fn a_shot_from_the_bin_brings_its_sound_and_unused_shots_can_be_deleted() {
 }
 
 #[test]
+fn a_shot_is_not_put_on_a_track_that_shapes_a_clip_then() {
+    let mut document = project();
+    let (shape, shot) = (TrackId(30), CompositeId(1));
+    for operation in [
+        Operation::AddComposite {
+            composite: shot,
+            name: "Shot".to_owned(),
+        },
+        new_track(shape, TrackKind::Video),
+        Operation::SetClipTrackMatte {
+            clip: ClipId(1),
+            matte: Some(kinewright_core::TrackMatte {
+                track: shape,
+                channel: kinewright_core::MatteChannel::Alpha,
+                invert: true,
+            }),
+        },
+    ] {
+        operation.apply(&mut document).unwrap();
+    }
+    let track_at = |frame| {
+        let steps = place_operations(&document, shot, TimeCode(frame)).unwrap();
+        let added = matches!(steps[0], Operation::AddTrack { .. });
+        let track = steps.iter().find_map(|step| match step {
+            Operation::AddCompositeClip { track, .. } => Some(*track),
+            _ => None,
+        });
+        (track.unwrap(), added)
+    };
+    // The top track is empty, but it shapes clip 1 from frame 60 to 120.
+    let (track, added) = track_at(119);
+    assert!(added && track != shape, "{track:?}");
+    assert_eq!(track_at(120), (shape, false));
+}
+
+#[test]
 fn a_shot_cannot_be_placed_inside_itself() {
     let (mut bench, shot) = Bench::with_shot();
     bench.open(shot);
-    assert!(would_contain_itself(bench.view(), shot, shot));
+    assert!(bench.view().composite_shows(shot, shot));
     let before = bench.real().clone();
     bench.app.add_shot_to_timeline(shot);
     bench.settle();

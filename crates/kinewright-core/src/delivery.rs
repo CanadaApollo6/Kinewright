@@ -313,6 +313,14 @@ impl DeliveryAspect {
             Self::Square => (1080, 1080),
         }
     }
+
+    /// Whether a picture of this size has the delivery's shape already, so that
+    /// nothing is cropped and there is no focal point to choose.
+    #[must_use]
+    pub fn has_shape_of(self, (width, height): (u32, u32)) -> bool {
+        let own = self.resolution();
+        u64::from(width) * u64::from(own.1) == u64::from(height) * u64::from(own.0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -669,9 +677,23 @@ pub fn delivery_color_for_depth(
     }
 }
 
+/// The same picture with more or fewer pixels. The shots that have the project's
+/// size follow it, and nothing is cropped.
+fn at_another_size(document: &Document, resolution: (u32, u32)) -> Document {
+    let mut output = document.clone();
+    output.resolution = resolution;
+    for shot in &mut output.composites {
+        if shot.resolution == document.resolution {
+            shot.resolution = resolution;
+        }
+    }
+    output
+}
+
 /// Materialize a non-destructive delivery document from a master cut.
 ///
-/// Animated reframes authored for the requested delivery aspect are preserved.
+/// A project that already has the delivery's shape is delivered as it looks.
+/// For another shape, animated reframes authored for the requested delivery aspect are preserved.
 /// Other reframes are replaced so repeated previews never stack crops.
 ///
 /// # Errors
@@ -690,6 +712,9 @@ pub fn document_for_delivery_variant(
     }
     let resolution = variant.aspect.resolution();
     let (width, height) = resolution;
+    if variant.aspect.has_shape_of(document.resolution) {
+        return Ok(at_another_size(document, resolution));
+    }
     let aspect_basis_points = u64::from(width)
         .saturating_mul(10_000)
         .saturating_add(u64::from(height) / 2)
@@ -1615,13 +1640,16 @@ mod tests {
             let second = document_for_delivery_variant(&first, variant).unwrap();
             assert_eq!(second.resolution, aspect.resolution());
             let effects = &second.tracks[0].clips[0].effects;
-            assert_eq!(
-                effects
-                    .iter()
-                    .filter(|effect| effect.name == "reframe")
-                    .count(),
-                1
-            );
+            let reframes = effects
+                .iter()
+                .filter(|effect| effect.name == "reframe")
+                .count();
+            // The project is widescreen already.
+            if aspect == DeliveryAspect::Widescreen {
+                assert_eq!(reframes, 0);
+                continue;
+            }
+            assert_eq!(reframes, 1);
             assert_eq!(
                 effects[0].parameters["focus_x_percent"],
                 ParamValue::Integer(50)

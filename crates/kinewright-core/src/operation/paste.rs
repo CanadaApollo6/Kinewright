@@ -1,0 +1,167 @@
+//! Whole clips landing in one edit.
+use super::{
+    ClipId, Document, LinkId, OpError, TimeCode, Timeline, TrackId, delete_clip, find_clip,
+    overwrite::{Covered, clear, covered_by},
+    ripple_insert_for_tracks, split_clip, validate_clip_selection,
+};
+use crate::{Clip, ThreePointMode};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    ops::Range,
+};
+
+/// A whole clip and the track it goes on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+pub struct PastedClip {
+    pub track: TrackId,
+    pub clip: Clip,
+}
+
+/// What pasting over `timeline` replaces, once the clips in `removed` are gone.
+pub(crate) fn coverage(
+    timeline: Timeline<'_>,
+    pasted: &[PastedClip],
+    removed: &[ClipId],
+) -> Result<Covered, OpError> {
+    let mut targets = BTreeMap::<TrackId, Vec<Range<TimeCode>>>::new();
+    for PastedClip { track, clip } in pasted {
+        targets
+            .entry(*track)
+            .or_default()
+            .push(span(timeline, clip)?);
+    }
+    let mut spared = ids(pasted);
+    spared.extend(removed);
+    covered_by(timeline, &spared, targets)
+}
+
+fn ids(pasted: &[PastedClip]) -> HashSet<ClipId> {
+    pasted.iter().map(|pasted| pasted.clip.id).collect()
+}
+
+fn span(timeline: Timeline<'_>, clip: &Clip) -> Result<Range<TimeCode>, OpError> {
+    if clip.timeline_start < TimeCode::ZERO {
+        return Err(OpError::NegativeTimelinePosition(clip.timeline_start));
+    }
+    let end = clip
+        .timeline_start
+        .checked_add(timeline.clip_duration(clip)?)
+        .ok_or(OpError::TimeOverflow)?;
+    Ok(clip.timeline_start..end)
+}
+
+pub(super) fn apply(
+    doc: &mut Document,
+    mode: ThreePointMode,
+    pasted: &[PastedClip],
+    remove: &[ClipId],
+) -> Result<(), OpError> {
+    if pasted.is_empty() {
+        return Err(OpError::TooFewLinkedClips { minimum: 1 });
+    }
+    let mut used: HashSet<_> = doc.every_clip().map(|clip| clip.id).collect();
+    for PastedClip { clip, .. } in pasted {
+        if !used.insert(clip.id) {
+            return Err(OpError::DuplicateClip(clip.id));
+        }
+    }
+    validate_clip_selection(doc, remove, 0)?;
+    // The new clips are in place before anything is cut, and the removed ones
+    // stay until all cuts are made, so a piece cut from another clip can never
+    // take one of their ids.
+    place(doc, pasted)?;
+    match mode {
+        ThreePointMode::Overwrite => {
+            let covered = coverage(doc.timeline(), pasted, remove)?;
+            clear(doc, covered)?;
+            for clip in remove {
+                delete_clip(doc, *clip)?;
+            }
+            Ok(())
+        }
+        ThreePointMode::Insert => {
+            let (at, duration) = extent(doc.timeline(), pasted)?;
+            let mut spared = ids(pasted);
+            spared.extend(remove);
+            let mut tracks: Vec<_> = pasted.iter().map(|pasted| pasted.track).collect();
+            tracks.sort_unstable();
+            tracks.dedup();
+            cut_at(doc, &tracks, &spared, at)?;
+            for track in &mut doc.tracks {
+                track.clips.retain(|clip| !spared.contains(&clip.id));
+            }
+            ripple_insert_for_tracks(doc, &tracks, at, duration, |doc| place(doc, pasted))
+        }
+    }
+}
+
+/// Where the first clip starts, and how long all of them last together.
+fn extent(timeline: Timeline<'_>, pasted: &[PastedClip]) -> Result<(TimeCode, TimeCode), OpError> {
+    let mut start = TimeCode(i64::MAX);
+    let mut end = TimeCode::ZERO;
+    for PastedClip { clip, .. } in pasted {
+        let span = span(timeline, clip)?;
+        start = start.min(span.start);
+        end = end.max(span.end);
+    }
+    let duration = end.checked_sub(start).ok_or(OpError::TimeOverflow)?;
+    Ok((start, duration))
+}
+
+fn place(doc: &mut Document, pasted: &[PastedClip]) -> Result<(), OpError> {
+    for PastedClip { track, clip } in pasted {
+        doc.tracks
+            .iter_mut()
+            .find(|candidate| candidate.id == *track)
+            .ok_or(OpError::MissingTrack(*track))?
+            .clips
+            .push(clip.clone());
+    }
+    for track in &mut doc.tracks {
+        track
+            .clips
+            .sort_by_key(|clip| (clip.timeline_start, clip.id));
+    }
+    Ok(())
+}
+
+/// Cut what plays across `at` on every track an insert moves. Pieces after the
+/// cut that were linked stay linked to each other, apart from those before it.
+fn cut_at(
+    doc: &mut Document,
+    tracks: &[TrackId],
+    spared: &HashSet<ClipId>,
+    at: TimeCode,
+) -> Result<(), OpError> {
+    let mut straddling = Vec::new();
+    for track in &doc.tracks {
+        if !track.sync_lock && !tracks.contains(&track.id) {
+            continue;
+        }
+        for clip in &track.clips {
+            if clip.timeline_start < at && at < doc.clip_end(clip)? && !spared.contains(&clip.id) {
+                straddling.push((clip.id, clip.link));
+            }
+        }
+    }
+    let mut pieces = BTreeMap::<LinkId, Vec<ClipId>>::new();
+    for (clip, link) in straddling {
+        let piece = doc.next_clip_id()?;
+        split_clip(doc, clip, at)?;
+        if let Some(link) = link {
+            pieces.entry(link).or_default().push(piece);
+        }
+    }
+    for group in pieces.values() {
+        let link = (group.len() > 1).then(|| doc.next_link_id()).transpose()?;
+        for piece in group {
+            let (track, clip) = find_clip(doc, *piece)?;
+            doc.tracks[track].clips[clip].link = link;
+        }
+    }
+    Ok(())
+}

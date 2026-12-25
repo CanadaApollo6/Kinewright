@@ -80,6 +80,18 @@ impl Timeline<'_> {
             .filter(move |clip| clip.matte_track() == Some(track))
     }
 
+    /// Whether a new clip on `track` across `span` would be drawn as a layer:
+    /// the track is empty there, and shapes no clip that plays then.
+    #[must_use]
+    pub fn has_room_for_a_layer(&self, track: &Track, span: &Range<TimeCode>) -> bool {
+        (track.clips.iter())
+            .chain(self.matte_users(track.id))
+            .all(|clip| {
+                self.clip_span(clip)
+                    .is_ok_and(|taken| taken.end <= span.start || span.end <= taken.start)
+            })
+    }
+
     /// The tracks a clip here could use as its matte, in track order: every
     /// other video track that the clip's own does not shape in turn, and that
     /// leaves no more than [`TRACK_MATTE_DEPTH_MAX`] mattes in a row.
