@@ -3,6 +3,7 @@ mod app;
 mod built_in_graphics_ui;
 mod captions;
 mod chat_ui;
+mod clip_clipboard;
 mod color_qc_ui;
 mod color_scopes_ui;
 mod color_ui;

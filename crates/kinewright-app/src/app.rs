@@ -432,6 +432,7 @@ pub(crate) struct KinewrightApp {
     import_report_open: bool,
     /// MO1 R25: the copy-attributes source clip, until the next copy.
     pub(crate) clip_attributes_clipboard: Option<ClipId>,
+    pub(crate) clip_clipboard: crate::clip_clipboard::ClipClipboard,
     /// MO1 R25: the open plan-a-move dialog, if any.
     pub(crate) motion_plan_dialog: Option<MotionPlanDialog>,
     pub(crate) sound_cue_dialog: Option<crate::sound_cue_ui::SoundCueDialog>,
@@ -761,6 +762,7 @@ impl KinewrightApp {
             interchange_dialog: None,
             import_report_open: false,
             clip_attributes_clipboard: None,
+            clip_clipboard: crate::clip_clipboard::ClipClipboard::default(),
             motion_plan_dialog: None,
             sound_cue_dialog: None,
             graphic_copy_dialog: None,
@@ -3950,6 +3952,7 @@ impl KinewrightApp {
             if let Some(dialog) = &mut self.template_fields_dialog {
                 dialog.observe_reply(self.projects[project_index].id, &notification);
             }
+            self.observe_paste_reply(project_index, &notification);
             let event = match notification {
                 Ok(event) => event,
                 Err(kinewright_project::operation_actor::Refusal {
@@ -4070,6 +4073,7 @@ impl KinewrightApp {
                     self.projects[project_index].reconcile_source_state();
                     self.projects[project_index].keep_position_inside();
                     self.settle_made_shot(project_index);
+                    self.settle_paste(project_index, &previous_document, journal_command.as_ref());
                     if stepped_out && project_index == self.focused_project {
                         "The shot that was open is no longer in the project"
                             .clone_into(&mut self.status);
@@ -4134,9 +4138,10 @@ impl KinewrightApp {
                             match journal_command {
                                 Some(JournalCommand::DoBatch(operations)) => {
                                     self.status = match operations.last().map(Operation::edit) {
-                                        Some(track @ Operation::SetMotionTrack { .. }) => {
-                                            operation_status(track)
-                                        }
+                                        Some(
+                                            edit @ (Operation::SetMotionTrack { .. }
+                                            | Operation::PasteClips { .. }),
+                                        ) => operation_status(edit),
                                         _ => format!("Applied {} linked edits", operations.len()),
                                     };
                                 }
@@ -4191,6 +4196,7 @@ impl KinewrightApp {
                 Event::RevisionConflict { .. } | Event::QueryResult(_) => {}
             }
         }
+        self.forget_dropped_pastes();
 
         if self.projects.iter().any(|project| {
             project.document.media_pool.iter().any(|asset| {
@@ -4767,6 +4773,7 @@ impl KinewrightApp {
                         self.focused_mut().studio.mode = crate::studio::Mode::Studio;
                     }
                     self.file_menu(ui);
+                    ui.menu_button("Edit", |ui| self.clipboard_menu(ui));
                     ui.menu_button("Project", |ui| self.import_report_menu_item(ui));
                     self.view_menu(ui);
                     self.look_menu(ui);
@@ -5283,6 +5290,9 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
             [one] => format!("Moved clip {} to frame {}", one.clip, one.to),
             _ => format!("Moved {} clips", moves.len()),
         },
+        Operation::PasteClips { clips, .. } => {
+            format!("Pasted {} clip{}", clips.len(), plural_s(clips.len()))
+        }
         Operation::MoveClip { clip, to, .. } => format!("Moved clip {clip} to frame {to}"),
         Operation::ThreePointEdit { mode, asset, .. } => {
             format!("Applied {mode:?} three-point edit from asset {asset}")
@@ -7534,6 +7544,7 @@ pub(crate) mod in1_tests {
             interchange_dialog: None,
             import_report_open: false,
             clip_attributes_clipboard: None,
+            clip_clipboard: crate::clip_clipboard::ClipClipboard::default(),
             motion_plan_dialog: None,
             sound_cue_dialog: None,
             graphic_copy_dialog: None,
@@ -12922,6 +12933,7 @@ mod in2b_tests {
             interchange_dialog: None,
             import_report_open: false,
             clip_attributes_clipboard: None,
+            clip_clipboard: crate::clip_clipboard::ClipClipboard::default(),
             motion_plan_dialog: None,
             sound_cue_dialog: None,
             graphic_copy_dialog: None,

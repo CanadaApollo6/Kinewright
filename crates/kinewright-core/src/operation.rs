@@ -1,5 +1,7 @@
 pub(crate) mod overwrite;
 pub use overwrite::ClipMove;
+pub(crate) mod paste;
+pub use paste::PastedClip;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use schemars::JsonSchema;
@@ -567,6 +569,16 @@ pub enum Operation {
         #[serde(deserialize_with = "deserialize_required_matte")]
         #[schemars(required, with = "RequiredNullableMatte")]
         matte: Option<crate::TrackMatte>,
+    },
+    /// Put whole clips on tracks in one edit. Each has its new id, place and
+    /// link already chosen. `overwrite` replaces what they land on. `insert`
+    /// first opens one gap, from the first clip's start to the last one's end.
+    PasteClips {
+        mode: ThreePointMode,
+        clips: Vec<PastedClip>,
+        /// Clips of this timeline to take off it first, which makes it a move.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remove: Vec<ClipId>,
     },
 }
 
@@ -1895,6 +1907,11 @@ fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<(), OpError> 
             doc.enter(previous)?;
             Ok(())
         }
+        Operation::PasteClips {
+            mode,
+            clips,
+            remove,
+        } => paste::apply(doc, *mode, clips, remove),
     }
 }
 
@@ -3889,6 +3906,18 @@ fn ripple_insert_gap_for_tracks(
     at: TimeCode,
     duration: TimeCode,
 ) -> Result<(), OpError> {
+    ripple_insert_for_tracks(doc, target_track_ids, at, duration, |_| Ok(()))
+}
+
+/// Open a gap and `fill` it. Track automation moves last, because it is
+/// clamped to the end of the project with the filled gap.
+fn ripple_insert_for_tracks(
+    doc: &mut Document,
+    target_track_ids: &[TrackId],
+    at: TimeCode,
+    duration: TimeCode,
+    fill: impl FnOnce(&mut Document) -> Result<(), OpError>,
+) -> Result<(), OpError> {
     if at < TimeCode::ZERO {
         return Err(OpError::NegativeTimelinePosition(at));
     }
@@ -3918,11 +3947,14 @@ fn ripple_insert_gap_for_tracks(
                 .ok_or(OpError::TimeOverflow)?;
         }
     }
-    doc.recompute_duration()?;
-    let project_duration = doc.duration;
+    fill(doc)?;
+    // A paste that also removes clips can end sooner than before. Keys move
+    // first, so that none is cut off at the place it leaves.
+    let project_duration = doc.clips_end()?;
     ripple_track_automation(doc, &rippled, |curve| {
         ripple_insert_curve(curve, at, duration, project_duration)
     });
+    doc.recompute_duration()?;
     shift_markers_right(&mut doc.markers, at, duration)?;
     Ok(())
 }
@@ -6863,7 +6895,8 @@ impl Operation {
             | Self::SetTemplateFields { .. }
             | Self::RemoveComposite { .. }
             | Self::MakeComposite { .. }
-            | Self::BreakComposite { .. } => IncidentSubject::Project,
+            | Self::BreakComposite { .. }
+            | Self::PasteClips { .. } => IncidentSubject::Project,
             // Whatever the edit inside the shot is about.
             Self::InComposite { operation, .. } => operation.incident_subject(),
         }
@@ -7193,7 +7226,7 @@ mod tests {
     /// Read off `Operation`'s own declaration — which id fields the variant
     /// carries — rather than off the accessor, so a variant that answers with
     /// the wrong kind fails here (review-2 S4).
-    const OPERATION_SUBJECTS: [(&str, &str); 79] = [
+    const OPERATION_SUBJECTS: [(&str, &str); 80] = [
         ("SetMotionTrack", "Project"),
         ("AddAsset", "Asset"),
         ("RelinkAsset", "Asset"),
@@ -7273,6 +7306,7 @@ mod tests {
         ("BreakComposite", "Project"),
         ("InComposite", "Inner"),
         ("SetClipTrackMatte", "Clip"),
+        ("PasteClips", "Project"),
     ];
 
     /// `IN1b` §9 clause 1: the match is exhaustive over all `OpError`
@@ -7532,8 +7566,8 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 79, "`Operation` has 79 distinct variants");
-        assert_eq!(implemented.len(), 79, "the accessor covers every variant");
+        assert_eq!(declared.len(), 80, "`Operation` has 80 distinct variants");
+        assert_eq!(implemented.len(), 80, "the accessor covers every variant");
         for (variant, kind) in &declared {
             assert_eq!(
                 implemented.get(variant),

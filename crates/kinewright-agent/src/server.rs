@@ -8,6 +8,7 @@ mod graphic_copies;
 #[path = "interchange.rs"]
 mod interchange;
 mod media_analysis;
+mod paste_clips;
 mod review_range;
 mod schemas;
 mod sound_cues;
@@ -193,7 +194,7 @@ use crate::{
     runtime::{
         CapabilityDescriptor, CapabilityKind, PreparedEditPlan, PreparedPlanId, PreparedPlanStore,
         ToolSurfaceMetrics, capabilities, decode_plan_operations, is_invocable_capability,
-        operation_label, search_capabilities,
+        operation_label, search_capabilities, written_by_a_planner,
     },
     schema::{SchemaError, decode_operation, operation_tool_name, operation_tools, schema_object},
 };
@@ -2234,6 +2235,9 @@ impl KinewrightMcp {
             "plan_graphic_copy" => {
                 self.plan_graphic_copy(decode_args("plan_graphic_copy", arguments)?)
             }
+            "plan_paste_clips" => {
+                self.plan_paste_clips(&decode_args("plan_paste_clips", arguments)?)
+            }
             "list_graphics" => self.list_graphics(),
             "plan_graphic" => self.plan_graphic(decode_args("plan_graphic", arguments)?),
             "plan_source_program_edit" => {
@@ -2498,11 +2502,8 @@ impl KinewrightMcp {
                     .into_iter()
                     .map(|operation| operation.0)
                     .collect::<Vec<_>>();
-                if operations
-                    .iter()
-                    .any(|op| matches!(op.edit(), Operation::SetMotionTrack { .. }))
-                {
-                    return Ok(error_text("Manage saved tracks through motion_track."));
+                if let Some(refusal) = operations.iter().find_map(written_by_a_planner) {
+                    return Ok(error_text(refusal));
                 }
                 self.apply_edit_plan(args.expected_revision, &operations)
             }
@@ -2525,10 +2526,10 @@ impl KinewrightMcp {
                     .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
                 // Wrapping an operation in `in_composite` must not get past
                 // the refusals above.
+                if let Some(refusal) = written_by_a_planner(&revisioned.operation) {
+                    return Ok(error_text(refusal));
+                }
                 match revisioned.operation.edit() {
-                    Operation::SetMotionTrack { .. } => {
-                        return Ok(error_text("Manage saved tracks through motion_track."));
-                    }
                     Operation::OverwriteMove { .. } => {
                         return Ok(error_text("OverwriteMove requires a timeline drop"));
                     }
@@ -2606,6 +2607,14 @@ impl KinewrightMcp {
             Operation::DeleteClip { clip } | Operation::RippleDeleteClip { clip } => Some(format!(
                 "The agent wants to delete clip {clip}. This edit can be undone."
             )),
+            Operation::PasteClips { remove, .. } if !remove.is_empty() => {
+                let clips: Vec<_> = remove.iter().map(ToString::to_string).collect();
+                Some(format!(
+                    "The agent wants to delete clip{} {}. This edit can be undone.",
+                    if clips.len() == 1 { "" } else { "s" },
+                    clips.join(", ")
+                ))
+            }
             Operation::RemoveTrack { track } => {
                 let track = document
                     .tracks
@@ -6264,6 +6273,9 @@ fn plan_removal_counts(
             Operation::DeleteClip { .. } | Operation::RippleDeleteClip { .. } => {
                 removed_clips = removed_clips.saturating_add(1);
             }
+            Operation::PasteClips { remove, .. } => {
+                removed_clips = removed_clips.saturating_add(remove.len());
+            }
             Operation::RemoveTrack { track } => {
                 let existing = timeline
                     .tracks
@@ -6391,6 +6403,7 @@ mod tests {
     include!("dialogue_measurement_tests.rs");
     include!("dialogue_rehearsal_tests.rs");
     include!("server/tracked_graphics_tests.rs");
+    include!("server/paste_clips_tests.rs");
     use super::*;
     #[test]
     fn dq1_word_search_normalises_model_spelling() {
@@ -12355,7 +12368,7 @@ mod tests {
         }
         // IN1 §6.6: get_incidents and resolve_incident join the registry;
         // IN2 §4.1 rule 2 adds propose_fix beside them.
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 99);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 100);
 
         for name in [
             "plan_primary_correction",
@@ -12382,6 +12395,7 @@ mod tests {
             "plan_room_tone_fill",
             "plan_sound_cue",
             "plan_graphic_copy",
+            "plan_paste_clips",
             "list_graphics",
             "plan_graphic",
             // MO1 R20: the motion planner joins the same budget.
@@ -16277,6 +16291,7 @@ mod tests {
             "AddLutAsset",
             "RelinkAsset",
             "SetMotionTrack",
+            "PasteClips",
         ] {
             assert!(!offers(blocked), "{blocked} cannot be planned");
         }
@@ -16439,7 +16454,7 @@ mod tests {
             }
         }
 
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 99);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 100);
         // IN1 §6.1 rule 3: nothing the dispatcher accepted before is now
         // refused, and no generated operation tool became invocable.
         let stranded = crate::schema::INSPECTOR_TOOL_NAMES
@@ -17627,15 +17642,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (511_416, 5_660),
+            (513_956, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 340_845,
+            registry_metrics.input_schema_bytes, 342_636,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 141_863,
+            registry_metrics.description_bytes, 142_449,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -23823,8 +23838,8 @@ mod tests {
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 175);
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 99);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 176);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 100);
         assert_eq!(operation_tools().unwrap().len(), 74);
         let generated = operation_tools().unwrap();
         for name in [

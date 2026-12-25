@@ -13,7 +13,7 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-pub const INSPECTOR_TOOL_NAMES: [&str; 99] = [
+pub const INSPECTOR_TOOL_NAMES: [&str; 100] = [
     "get_timeline_state",
     // IN1 §6.1 rule 1: two internal capabilities, reached only through
     // `invoke_capability` and never added to `COMPACT_TOOL_NAMES`.
@@ -53,6 +53,7 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 99] = [
     // MO3: registry-only, directly after `get_clip_info`.
     "get_composite_shot",
     "plan_graphic_copy",
+    "plan_paste_clips",
     // MO6: registry-only, the graphics that come with the editor.
     "list_graphics",
     "plan_graphic",
@@ -143,12 +144,14 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 99] = [
 ///   node whose asset is already registered; nothing new is blocked.
 /// - `OverwriteMove` is the timeline drag gesture. Agents use explicit edits.
 /// - `SetMotionTrack` records samples and link ownership through `motion_track`.
-pub const UNGENERATED_OPERATION_VARIANTS: [&str; 5] = [
+/// - `PasteClips` carries whole clips, which `plan_paste_clips` copies exactly.
+pub const UNGENERATED_OPERATION_VARIANTS: [&str; 6] = [
     "RelinkAsset",
     "AddLutAsset",
     "ConvertLegacyLook",
     "OverwriteMove",
     "SetMotionTrack",
+    "PasteClips",
 ];
 
 /// The shared serde default for a flag whose absence means `true`.
@@ -362,6 +365,7 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::BreakComposite { .. } => "break_composite",
         Operation::InComposite { .. } => "in_composite",
         Operation::SetClipTrackMatte { .. } => "set_clip_track_matte",
+        Operation::PasteClips { .. } => "paste_clips",
     }
 }
 
@@ -395,10 +399,12 @@ fn describe_shot_edit(input: &mut Value) {
 
 /// Raw plans cannot establish media or LUT provenance, or trigger an
 /// interactive timeline drop. The checked import tools handle provenance.
+/// Whole clips are long to write out and easy to get wrong, so a paste is
+/// planned with `plan_paste_clips`.
 pub(crate) fn allowed_in_plan(name: &str) -> bool {
     !matches!(
         name,
-        "RelinkAsset" | "AddLutAsset" | "OverwriteMove" | "SetMotionTrack"
+        "RelinkAsset" | "AddLutAsset" | "OverwriteMove" | "SetMotionTrack" | "PasteClips"
     )
 }
 

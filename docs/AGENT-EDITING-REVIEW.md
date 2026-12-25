@@ -78,6 +78,33 @@ Hold **Alt** to bypass snapping during a roll or slide. If a trim would
 run past the available media or land between source frames at a different
 frame rate, the timeline explains why it cannot apply the edit.
 
+## Copy and paste clips
+
+People use [the clipboard keys](M13-EDITING-ERGONOMICS.md#copy-cut-paste-and-duplicate).
+An agent calls `plan_paste_clips` through `invoke_capability`. This prepares copies of
+two linked clips at frame 300 of composite shot 2:
+
+```json
+{
+  "expected_revision": 7,
+  "clips": [4, 5],
+  "at": 300,
+  "to_composite": 2
+}
+```
+
+List linked picture and sound together, because a link to a clip that is not in the list
+is dropped. A clip with a track matte needs clips of its matte track in the list when it
+goes to another timeline. Leave out `to_composite` to stay on the clips' own timeline, or pass 0 for
+the main one. `mode` is `overwrite` unless you ask for `insert`, which moves later
+clips along. `cut` also removes the originals, and the person is asked first. A cut to
+another timeline can make the first one shorter, and its automation is then cut to the
+new end.
+
+The answer lists the new clip IDs, any tracks it adds, and the clips it replaces
+(`replaced_clips`) or cuts into (`shortened_clips`). Commit `prepared_edit_plan` with
+`commit_edit_plan`.
+
 ## Loop an edit point
 
 In the desktop editor, park the playhead near a cut and press

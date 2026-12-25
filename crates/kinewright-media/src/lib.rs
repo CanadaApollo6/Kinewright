@@ -202,6 +202,8 @@ mod mo5_fixtures;
 mod multicam_fixtures;
 #[cfg(test)]
 mod multicam_tests;
+#[cfg(test)]
+mod paste_fixtures;
 /// PF1 W-0/W-1: the shared performance workloads (MO2 R28's and PF1's).
 #[cfg(test)]
 mod perf_fixtures;

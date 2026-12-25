@@ -56,6 +56,7 @@ hold for an edit and when a project is opened:
 | Split or trim | both sides keep the matte |
 | Move a clip to another video track | it keeps the matte; refused if that would make a loop or make a track shape itself |
 | Move a clip to an audio track | the matte is cleared, because nothing is left to shape |
+| Copy and paste a clip | it keeps the matte; on another timeline, only when clips of the matte track are copied with it |
 | Copy a clip's attributes | the matte of the clip pasted onto is left alone |
 | Remove a track that is used as a matte | refused, naming the clip that uses it |
 | Make a composite shot | a clip and the clips that shape it go in together; choosing only one side is refused, unless the shot takes the place of the whole matte |

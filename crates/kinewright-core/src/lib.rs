@@ -27,6 +27,7 @@ mod captions;
 #[cfg(any(test, feature = "test-util"))]
 pub mod cc7_scenarios;
 mod cc8_kernel;
+mod clipboard;
 mod color;
 mod color_qc;
 mod composite;
@@ -122,6 +123,7 @@ pub use cc8_kernel::{
     eetf_to_target, gamut_compress, hlg_gamma, hlg_inverse_oetf, hlg_oetf, hlg_output, pq_eotf,
     pq_oetf, reference, s_white, scene_to_display, scene_to_working,
 };
+pub use clipboard::{CopiedClips, PasteError, PastePlan};
 pub use color::{
     COLOR_CONFIDENCE_MAX_BASIS_POINTS, ColorBitDepth, ColorContext, ColorDescription, ColorMatrix,
     ColorPipelineState, ColorPrimaries, ColorProvenance, ColorRange, ColorSourceError,
@@ -296,7 +298,7 @@ pub use multicam::{
     plan_subject_reframe_basis_points_with_containment, stabilize_tracked_centres_basis_points,
 };
 pub use operation::{
-    ApplyOp, BatchError, ClipMove, IncidentFamily, OpError, Operation, apply_batch,
+    ApplyOp, BatchError, ClipMove, IncidentFamily, OpError, Operation, PastedClip, apply_batch,
     is_hold_only_parameter,
 };
 pub use qa::{QaIssue, QaReport, QaSeverity, qa_document};

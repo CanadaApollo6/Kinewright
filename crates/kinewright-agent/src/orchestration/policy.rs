@@ -45,6 +45,7 @@ macro_rules! operation_names {
             match operation {
                 Operation::OverwriteMove { .. } => "overwrite_move",
                 Operation::SetMotionTrack { .. } => "set_motion_track",
+                Operation::PasteClips { .. } => "paste_clips",
                 $(Operation::$variant { .. } => $name),+
             }
         }
@@ -625,6 +626,9 @@ impl TaskPolicy {
             }
             Operation::OverwriteMove { .. } => {
                 return Err("overwrite drops require the timeline editor".into());
+            }
+            Operation::PasteClips { .. } => {
+                return Err("Pasting whole clips requires project-wide editing access.".into());
             }
             Operation::MoveClip { clip, to_track, .. } => {
                 self.allow(Domain::Editorial)?;

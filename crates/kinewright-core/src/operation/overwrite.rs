@@ -20,12 +20,12 @@ pub struct ClipMove {
     pub to: TimeCode,
 }
 
+/// What to clear from each clip, in time order.
+pub(crate) type Covered = BTreeMap<ClipId, Vec<Range<TimeCode>>>;
+
 /// Ranges to clear, in time order. Merge touching destinations so an internal
 /// boundary need not be representable in the source being overwritten.
-pub(crate) fn coverage(
-    timeline: Timeline<'_>,
-    moves: &[ClipMove],
-) -> Result<BTreeMap<ClipId, Vec<Range<TimeCode>>>, OpError> {
+pub(crate) fn coverage(timeline: Timeline<'_>, moves: &[ClipMove]) -> Result<Covered, OpError> {
     if moves.is_empty() {
         return Err(OpError::TooFewLinkedClips { minimum: 1 });
     }
@@ -50,6 +50,15 @@ pub(crate) fn coverage(
         let end = to.checked_add(duration).ok_or(OpError::TimeOverflow)?;
         targets.entry(to_track).or_default().push(to..end);
     }
+    covered_by(timeline, &moving, targets)
+}
+
+/// The parts of the clips not in `landing` that `targets` cover.
+pub(crate) fn covered_by(
+    timeline: Timeline<'_>,
+    landing: &HashSet<ClipId>,
+    mut targets: BTreeMap<TrackId, Vec<Range<TimeCode>>>,
+) -> Result<Covered, OpError> {
     let mut covered = BTreeMap::new();
     for track in timeline.tracks {
         let Some(ranges) = targets.get_mut(&track.id) else {
@@ -64,7 +73,7 @@ pub(crate) fn coverage(
             true
         });
         for clip in &track.clips {
-            if moving.contains(&clip.id) {
+            if landing.contains(&clip.id) {
                 continue;
             }
             let end = clip
@@ -87,6 +96,15 @@ type Survivors = BTreeMap<(LinkId, Option<TimeCode>, Option<TimeCode>), Vec<Clip
 
 pub(super) fn apply(doc: &mut Document, moves: &[ClipMove]) -> Result<(), OpError> {
     let covered = coverage(doc.timeline(), moves)?;
+    clear(doc, covered)?;
+    for movement in moves {
+        move_clip(doc, movement.clip, movement.to_track, movement.to)?;
+    }
+    Ok(())
+}
+
+/// Cut the covered parts out, keeping matching pieces of a link together.
+pub(super) fn clear(doc: &mut Document, covered: Covered) -> Result<(), OpError> {
     let mut survivors = Survivors::new();
     let mut removed = HashSet::new();
     for (id, ranges) in covered {
@@ -143,9 +161,6 @@ pub(super) fn apply(doc: &mut Document, moves: &[ClipMove]) -> Result<(), OpErro
             let (track, index) = find_clip(doc, *id)?;
             doc.tracks[track].clips[index].link = link;
         }
-    }
-    for movement in moves {
-        move_clip(doc, movement.clip, movement.to_track, movement.to)?;
     }
     Ok(())
 }

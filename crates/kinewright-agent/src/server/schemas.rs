@@ -2096,6 +2096,12 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         )
         .with_annotations(read_only()),
         Tool::new(
+            "plan_paste_clips",
+            "Copy or cut timeline clips and paste them elsewhere as one plan, keeping their spacing and tracks. Copies keep source range, speed, effects and keys, blend mode, level, envelope, fades, title, transition and links among the copied clips. Motion track links and markers stay with the originals. Works between the main timeline and composite shots with the same frame rate. overwrite replaces what the copies land on. insert moves later clips on synced tracks along first. Returns the new clip ids and the replaced or shortened ones. Review the prepared_edit_plan before commit_edit_plan.",
+            schema_object::<super::paste_clips::Request>(),
+        )
+        .with_annotations(read_only()),
+        Tool::new(
             "list_graphics",
             "List the built-in animated graphics (lower third, title card, end card, callout, big statistic, player comparison) with what each is for, its field names and starting values, and its default and minimum length in frames for this project. They lay themselves out for the project's frame shape. Read-only.",
             schema_object::<EmptyArgs>(),

@@ -1837,15 +1837,21 @@ impl Document {
         #[cfg(feature = "history-metrics")]
         crate::undo::metrics::duration();
         let previous = self.duration;
-        let mut duration = TimeCode::ZERO;
-        for clip in self.tracks.iter().flat_map(|track| &track.clips) {
-            duration = duration.max(self.clip_end(clip)?);
-        }
+        let duration = self.clips_end()?;
         self.duration = duration;
         if duration < previous {
             clamp_audio_mix_curves(&mut self.audio_mix, duration);
         }
         Ok(())
+    }
+
+    /// Where the last clip of the timeline ends.
+    pub(crate) fn clips_end(&self) -> Result<TimeCode, OpError> {
+        let mut end = TimeCode::ZERO;
+        for clip in self.tracks.iter().flat_map(|track| &track.clips) {
+            end = end.max(self.clip_end(clip)?);
+        }
+        Ok(end)
     }
 }
 

@@ -98,6 +98,7 @@ histories are checked by applying their edits again, so an edit's result cannot 
 | Start an empty one | **New shot** in the media bin |
 | Open one | double-click its clip or its card in the bin |
 | Reuse the same shot | **Add to timeline** on its card |
+| Move clips in or out | [cut and paste them](M13-EDITING-ERGONOMICS.md#copy-cut-paste-and-duplicate) |
 | Name the words and colours that can change in a copy | [**Template fields…** on the shot's card](AGENT-EDITING-REVIEW.md#choose-what-changes-for-each-guest) |
 | Give another guest an independent lower third | [**Use as template…** on a title shot](AGENT-EDITING-REVIEW.md#reuse-a-lower-third-with-a-new-name) |
 | Step back out | Ctrl+Up, or the path above the timeline |
