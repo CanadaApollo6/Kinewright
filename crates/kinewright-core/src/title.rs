@@ -409,11 +409,11 @@ impl Title {
         })
     }
 
-    /// Replace the text. A reveal that finished before still finishes when the
-    /// new text has more words: the keys at the highest value rise to the new
-    /// count. Shorter text needs no change, because values past the last word
-    /// show the whole title.
-    pub(crate) fn set_text(&mut self, text: String) {
+    /// Replace the text and refit a finished reveal as in `SetTitleParam`.
+    /// When a longer title needs more words, the highest keys rise to the new
+    /// count. Shorter text needs no change because values past the last word
+    /// show the whole title. The caller validates the text length.
+    pub fn set_text(&mut self, text: String) {
         let before = i64::try_from(self.word_count().max(1)).unwrap_or(i64::MAX);
         self.text = text;
         let after = i64::try_from(self.word_count()).unwrap_or(i64::MAX);

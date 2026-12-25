@@ -2880,7 +2880,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (171, 500_334, 333_042, 139_234),
+        (171, 500_488, 333_182, 139_248),
         "registry={registry_metrics:?}"
     );
 
@@ -10828,7 +10828,7 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (171, 500_334, 333_042, 139_234),
+        (171, 500_488, 333_182, 139_248),
         "registry={registry_metrics:?}"
     );
     let state = registry
@@ -12881,12 +12881,34 @@ async fn mo3_an_agent_makes_edits_nests_renders_and_undoes_composite_shots() {
     server.shutdown();
 }
 
+// One word is complete from the start, but a longer name needs frame 6.
+fn guest_reveal() -> kinewright_core::AutomationCurve {
+    use kinewright_core::{AutomationCurve, Keyframe, KeyframeInterpolation};
+
+    AutomationCurve {
+        motion: None,
+        keyframes: [(0, 1), (6, 2)]
+            .into_iter()
+            .map(|(at, value)| Keyframe {
+                at: TimeCode(at),
+                value,
+                interpolation: KeyframeInterpolation::Hold,
+                tangent_in: 0,
+                tangent_out: 0,
+            })
+            .collect(),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn graphic_copy_prepares_independent_words_and_color_on_the_inspected_revision() {
     use kinewright_core::{ClipContent, CompositeId, Title};
 
     let title = Title {
-        text: "Original name".into(),
+        text: "Original".into(),
+        words_revealed_curve: Some(Box::new(guest_reveal())),
+        fade_in_frames: TimeCode(3),
+        fade_out_frames: TimeCode(4),
         ..Title::default()
     };
     let document = mo2_solo_stack(
@@ -12915,25 +12937,32 @@ async fn graphic_copy_prepares_independent_words_and_color_on_the_inspected_revi
     let original = query_document(&core);
     let (inside, _) = mo3_open_shot(&client, json!({"composite":1})).await;
     assert!(
-        inside.contains("Original name") && inside.contains("#c81414"),
+        inside.contains("Original") && inside.contains("#c81414"),
         "{inside}"
     );
 
     let args = json!({
-        "expected_revision":1,"composite":1,"name":"Guest two","at":25,
+        "expected_revision":1,"composite":1,"name":"Guest two","at":25,"duration":20,
         "fields":[{"clip":2,"text":"Robin Wu"},{"clip":1,"color":{"r":12,"g":23,"b":34}}]
     });
     let mut wrong = args.clone();
     wrong["fields"][0]["clip"] = json!(1);
     let rejected = invoke_capability(&client, "plan_graphic_copy", wrong).await;
     assert_eq!(rejected.is_error, Some(true), "{rejected:?}");
+    let mut short = args.clone();
+    short["duration"] = json!(1);
+    let refused = invoke_capability(&client, "plan_graphic_copy", short).await;
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
     let prepared = invoke_capability(&client, "plan_graphic_copy", args.clone()).await;
     assert_eq!(prepared.is_error, Some(false), "{prepared:?}");
     assert_eq!(query_document(&core), original);
     let body = prepared.structured_content.unwrap();
     let placement = &body["placement"];
     assert_eq!(placement["at"], 25);
-    assert_eq!(placement["duration"], 12);
+    assert_eq!(placement["duration"], 20);
+    assert_eq!(body["source_hold"]["start"], 6);
+    assert_eq!(body["source_hold"]["end_exclusive"], 8);
+    assert_eq!(body["source_hold"]["minimum_duration"], 11);
     assert_ne!(placement["composite"], 1);
     au5_commit_prepared(&client, &body).await;
 
@@ -12946,10 +12975,10 @@ async fn graphic_copy_prepares_independent_words_and_color_on_the_inspected_revi
         .clip(ClipId(placement["clip"].as_u64().unwrap()))
         .unwrap();
     assert_eq!(placed.timeline_start, TimeCode(25));
-    assert_eq!(
-        placed.content,
-        ClipContent::Composite(CompositeId(placement["composite"].as_u64().unwrap()))
-    );
+    assert_eq!(placed.source_range, TimeCode::ZERO..TimeCode(20));
+    let copy_id = CompositeId(placement["composite"].as_u64().unwrap());
+    assert_eq!(after.composite(copy_id).unwrap().duration, TimeCode(20));
+    assert_eq!(placed.content, ClipContent::Composite(copy_id));
     let (copy, _) = mo3_open_shot(&client, json!({"composite": placement["composite"]})).await;
     assert!(
         copy.contains("Robin Wu") && copy.contains("#0c1722"),
@@ -12982,6 +13011,8 @@ async fn template_fields_are_named_inspected_enforced_and_kept_by_copies() {
     let title = |text: &str| {
         ClipContent::Title(Title {
             text: text.into(),
+            fade_in_frames: TimeCode(8),
+            fade_out_frames: TimeCode(8),
             ..Title::default()
         })
     };
@@ -13065,7 +13096,17 @@ async fn template_fields_are_named_inspected_enforced_and_kept_by_copies() {
     let speaker = copy(json!([{"clip":2,"text":"Robin Wu"}]));
     let prepared = invoke_capability(&client, "plan_graphic_copy", speaker).await;
     assert_eq!(prepared.is_error, Some(false), "{prepared:?}");
+    assert!(
+        prepared.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("no still part"),
+        "{prepared:?}"
+    );
     let body = prepared.structured_content.unwrap();
+    assert_eq!(body["placement"]["duration"], 12);
+    assert_eq!(body.get("source_hold"), Some(&serde_json::Value::Null));
     au5_commit_prepared(&client, &body).await;
     let copied = body["placement"]["composite"].as_u64().unwrap();
     let after = query_document(&core);

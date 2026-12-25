@@ -25,14 +25,17 @@ let authors offer the guest's name and role while keeping the artwork fixed.
 Editors and agents can still open the copied shot to adjust any layer.
 
 A 21-second tennis results edit used one 20-layer design with 12 named
-fields. The first card lasted ten seconds and the second lasted eight.
-At 1280×720 the longest surname cleared the score by 72 pixels. The
-second card held still for 6.7 seconds. Longer names can still run into
-the score.
+fields. The first card lasted ten seconds. Setting **Length in frames**
+to 240 for the second card kept the entrance and exit at their original
+speed and left 6.7 seconds to read the result. All 240 preview frames
+matched the earlier eight-second edit, which took 21 trims. Both edits
+produced identical H.264 files on the test machine.
 
-**Next** · Set the length when placing a graphic. Shortening the second
-card took 21 trims. Keep the entrance and exit at their original speed
-and change only how long the graphic holds still.
+**Next** · Keep long names clear of the score. At 1280×720 the name
+Vandenberg-Castellanos left 72 pixels of space. Replacing it with
+Featherstonehaugh-Adeyemi put the score over the last letters.
+Help editors spot the overlap before placing a copy.
+
 [Composite shots](#1-composite-shots-mo3) still need a real edit on Riel's desktop.
 
 ## Development priorities

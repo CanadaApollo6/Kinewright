@@ -91,12 +91,26 @@ fn project() -> Document {
     document
 }
 
+/// Titles that fade, so the lower third has an opening and an ending to keep.
+fn faded() -> Document {
+    let mut document = project();
+    for track in &mut document.composites[0].tracks {
+        if let ClipContent::Title(title) = &mut track.clips[0].content {
+            title.fade_in_frames = TimeCode(8);
+            title.fade_out_frames = TimeCode(12);
+        }
+    }
+    document.validate().expect("the fixture is a legal project");
+    document
+}
+
 pub(crate) struct Bench {
     pub(crate) app: KinewrightApp,
     ctx: egui::Context,
     time: f64,
     pub(crate) screen: egui::Vec2,
     rects: Vec<(String, egui::Rect)>,
+    texts: Vec<String>,
     _engine: Arc<kinewright_media::FfmpegMediaEngine>,
 }
 
@@ -107,7 +121,11 @@ pub(crate) const CARDS: Draw = KinewrightApp::shot_list;
 
 impl Bench {
     pub(crate) fn new() -> Self {
-        let (mut app, engine) = in1_harness(project());
+        Self::on(project())
+    }
+
+    fn on(document: Document) -> Self {
+        let (mut app, engine) = in1_harness(document);
         in1_silence_media_events(&mut app);
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
@@ -118,12 +136,17 @@ impl Bench {
             time: 0.0,
             screen: egui::vec2(900.0, 700.0),
             rects: Vec::new(),
+            texts: Vec::new(),
             _engine: engine,
         }
     }
 
     fn open() -> Self {
-        let mut bench = Self::new();
+        Self::open_on(project())
+    }
+
+    fn open_on(document: Document) -> Self {
+        let mut bench = Self::on(document);
         bench.app.open_graphic_copy_dialog(TEMPLATE);
         assert!(bench.app.graphic_copy_dialog.is_some());
         bench
@@ -143,7 +166,7 @@ impl Bench {
         self.time += 0.05;
         let _ = crate::mixer_ui::take_strip_rects();
         let app = &mut self.app;
-        let _ = self.ctx.run_ui(
+        let output = self.ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.screen)),
                 time: Some(self.time),
@@ -153,6 +176,11 @@ impl Bench {
             |ui| draw(app, ui),
         );
         self.rects = crate::mixer_ui::take_strip_rects();
+        self.texts = crate::theme::painted_text(&output);
+    }
+
+    fn shows(&self, text: &str) -> bool {
+        self.texts.iter().any(|shown| shown.contains(text))
     }
 
     pub(crate) fn rect(&self, name: &str) -> Option<egui::Rect> {
@@ -325,6 +353,190 @@ fn an_edited_copy_lands_at_the_playhead_and_one_undo_takes_it_back() {
 }
 
 #[test]
+fn a_typed_length_is_placed_and_one_undo_takes_it_back() {
+    let mut bench = Bench::open_on(faded());
+    let before = bench.document();
+    let hold = graphic_copy::hold(&before.composites[0]).expect("it holds still");
+    bench.write("graphic_copy_name", "Guest intro");
+    bench.write("graphic_copy_text:11", "Sam Lee");
+    let draft = bench.dialog().fields.clone();
+    assert_eq!(bench.dialog().length, "60", "it starts at the original");
+    assert!(bench.shows(&hold_note(hold)), "{:?}", bench.texts);
+
+    // Another use starts at 200, so only the longer copy needs a new track.
+    for (length, creates_track) in [(120, true), (45, false)] {
+        bench.write("graphic_copy_length", &length.to_string());
+        let planned = bench.dialog().planned.as_ref().unwrap();
+        let plan = planned.plan.as_ref().expect("the length fits");
+        assert_eq!(plan.duration, TimeCode(length));
+        assert_eq!(plan.creates_track, creates_track);
+        assert!(
+            bench.shows(&format!("· {length} frames ·")),
+            "{:?}",
+            bench.texts
+        );
+        assert_eq!(bench.dialog().name, "Guest intro");
+        assert_eq!(bench.dialog().fields, draft);
+    }
+    assert_eq!(bench.document(), before, "typing edits nothing");
+
+    bench.place();
+    assert!(
+        bench.app.graphic_copy_dialog.is_none(),
+        "{}",
+        bench.app.status
+    );
+    let after = bench.document();
+    assert_eq!(after.composites[..3], before.composites[..]);
+    let copy = &after.composites[3];
+    assert_eq!(copy.name, "Guest intro");
+    assert_eq!(copy.duration, TimeCode(45));
+    let placed = after.tracks[1]
+        .clips
+        .iter()
+        .find(|clip| clip.content.composite() == Some(copy.id))
+        .expect("the copy is on the free upper track");
+    assert_eq!(placed.timeline_start, TimeCode(100));
+    assert_eq!(placed.source_range, TimeCode::ZERO..TimeCode(45));
+
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(bench.document().tracks, before.tracks);
+    assert_eq!(bench.document().composites, before.composites);
+}
+
+#[test]
+fn an_unusable_length_places_nothing_and_reset_brings_the_original_back() {
+    let mut bench = Bench::open_on(faded());
+    bench.write("graphic_copy_name", "Guest intro");
+    bench.write("graphic_copy_text:11", "Sam Lee");
+    let draft = bench.dialog().fields.clone();
+    let revision = bench.app.focused().revision;
+    let shortest = bench.dialog().hold.clone().unwrap().minimum_duration;
+    let too_short = (shortest.0 - 1).to_string();
+    for (typed, number) in [
+        (" ", false),
+        ("2 s", false),
+        ("45.5", false),
+        ("99999999999999999999", false),
+        ("0", true),
+        ("-45", true),
+        (too_short.as_str(), true),
+    ] {
+        bench.write("graphic_copy_length", typed);
+        let reason = bench.refusal();
+        assert!(bench.shows(&reason), "{typed}: {:?}", bench.texts);
+        assert!(
+            number || reason.contains("whole number of frames or choose Reset to 60"),
+            "{typed}: {reason}"
+        );
+        bench.place();
+        assert_eq!(bench.app.focused().revision, revision, "{typed}");
+        assert_eq!(bench.dialog().length, typed);
+    }
+
+    bench.press("graphic_copy_length_reset", DIALOG);
+    assert_eq!(bench.dialog().length, "60");
+    assert_eq!(bench.dialog().name, "Guest intro");
+    assert_eq!(bench.dialog().fields, draft);
+    bench.place();
+    let document = bench.document();
+    assert_eq!(document.composites.len(), 4, "{}", bench.app.status);
+    assert_eq!(document.composites[3].duration, TimeCode(60));
+}
+
+#[test]
+fn an_overlong_title_leaves_the_length_control_available() {
+    let mut bench = Bench::open();
+    bench.write("graphic_copy_text:11", &"A".repeat(513));
+    let reason = bench.refusal();
+    assert!(bench.rect("graphic_copy_length").is_some());
+    assert_eq!(
+        bench.texts.iter().filter(|t| t.contains(&reason)).count(),
+        1
+    );
+    bench.write("graphic_copy_text:11", "Sam Lee");
+    assert!(bench.dialog().planned.as_ref().unwrap().plan.is_ok());
+}
+
+#[test]
+fn a_longer_name_can_remove_the_hold_without_trapping_the_draft() {
+    let mut document = project();
+    let ClipContent::Title(name) = &mut document.composites[0].tracks[1].clips[0].content else {
+        unreachable!()
+    };
+    name.words_revealed = 2;
+    let mut bench = Bench::open_on(document);
+    bench.write("graphic_copy_length", "100");
+    bench.write("graphic_copy_text:11", "Sam Lee Jr");
+    assert!(bench.dialog().hold.is_err());
+    let reason = bench.refusal();
+    assert_eq!(
+        bench.texts.iter().filter(|t| t.contains(&reason)).count(),
+        1
+    );
+    assert_eq!(bench.dialog().length, "100");
+    bench.place();
+    assert_eq!(bench.document().composites.len(), 3);
+    bench.press("graphic_copy_length_reset", DIALOG);
+    assert_eq!(bench.dialog().length, "60");
+    assert!(bench.dialog().planned.as_ref().unwrap().plan.is_ok());
+    bench.write("graphic_copy_text:11", "Sam Lee");
+    assert!(bench.dialog().hold.is_ok());
+    bench.write("graphic_copy_length", "100");
+    bench.place();
+    assert_eq!(bench.document().composites[3].duration, TimeCode(100));
+}
+
+#[test]
+fn a_shot_that_never_holds_still_says_why_and_copies_at_its_own_length() {
+    let mut document = project();
+    // The titles take turns, so they are never on screen together.
+    let tracks = &mut document.composites[0].tracks;
+    tracks[1].clips = vec![clip(PERSON, title("Jane Doe"), 0, 30)];
+    tracks[2].clips = vec![clip(ROLE, title("Director"), 30, 30)];
+    let mut bench = Bench::open_on(document);
+    let reason = bench
+        .dialog()
+        .hold
+        .clone()
+        .expect_err("nothing holds")
+        .to_string();
+    bench.write("graphic_copy_name", " ");
+    let name_error = bench.refusal();
+    assert!(bench.shows(&name_error));
+    assert!(bench.rect("graphic_copy_length").is_none());
+    bench.write("graphic_copy_name", "Guest intro");
+    bench.write("graphic_copy_text:11", "Sam Lee");
+    assert!(bench.rect("graphic_copy_length").is_none());
+    assert!(
+        bench.shows("Fixed length of 60 frames"),
+        "{:?}",
+        bench.texts
+    );
+    assert!(bench.shows(&reason), "{:?}", bench.texts);
+
+    bench.place();
+    let document = bench.document();
+    assert_eq!(document.composites.len(), 4, "{}", bench.app.status);
+    assert_eq!(document.composites[3].duration, TimeCode(60));
+    assert_eq!(contents(&document.composites[3])[1], title("Sam Lee"));
+}
+
+#[test]
+fn the_length_note_names_the_last_frame_that_changes() {
+    let note = |start, end, shortest| {
+        hold_note(Hold {
+            start: TimeCode(start),
+            end: TimeCode(end),
+            minimum_duration: TimeCode(shortest),
+        })
+    };
+    assert!(note(14, 58, 27).contains("frames 14–57"));
+    assert!(note(0, 1, 1).contains("frame 0."));
+}
+
+#[test]
 fn a_name_in_use_or_blank_is_refused_and_place_stays_off() {
     let mut bench = Bench::open();
     let before = bench.app.focused().revision;
@@ -444,6 +656,7 @@ fn a_template_edited_since_the_dialog_opened_is_refused() {
 fn an_edit_that_lands_first_refuses_the_copy_and_keeps_the_draft() {
     let mut bench = Bench::open();
     bench.write("graphic_copy_text:11", "Sam Lee");
+    bench.write("graphic_copy_length", "45");
     let draft = bench.dialog().fields.clone();
     // The app has not heard of the marker yet, so it sends the plan it shows.
     bench.add_marker();
@@ -454,10 +667,12 @@ fn an_edit_that_lands_first_refuses_the_copy_and_keeps_the_draft() {
     assert_eq!(bench.document().markers.len(), 1);
     assert_eq!(bench.document().composites.len(), 3);
     assert_eq!(bench.dialog().fields, draft);
+    assert_eq!(bench.dialog().length, "45");
     assert!(bench.dialog().sent.is_none());
 
     bench.place();
     assert_eq!(bench.document().composites.len(), 4);
+    assert_eq!(bench.document().composites[3].duration, TimeCode(45));
     assert!(bench.app.graphic_copy_dialog.is_none());
 }
 
@@ -491,6 +706,8 @@ fn a_queued_copy_stays_locked_until_the_project_accepts_it() {
         assert!(bench.dialog().sent.is_some());
         bench.write("graphic_copy_text:11", "Someone else");
         assert_eq!(bench.dialog().fields, submitted);
+        bench.write("graphic_copy_length", "45");
+        assert_eq!(bench.dialog().length, "60");
     }
     bench.app.focused_mut().core_events = accepted;
     bench.settle();
@@ -578,6 +795,22 @@ fn on_a_small_screen_the_fields_scroll_and_the_buttons_stay() {
     let place = bench.rect("graphic_copy_place").unwrap();
     assert!(shown.bottom() < place.top(), "{shown:?} {place:?}");
     assert!(screen.contains_rect(place));
+}
+
+#[test]
+fn on_a_narrow_screen_the_length_controls_wrap_inside_the_window() {
+    let mut bench = Bench::open();
+    bench.screen = egui::vec2(240.0, 700.0);
+    for _ in 0..4 {
+        bench.frame(Vec::new(), DIALOG);
+    }
+    let length = bench.rect("graphic_copy_length").unwrap();
+    let reset = bench.rect("graphic_copy_length_reset").unwrap();
+    assert!(!length.intersects(reset), "{length:?} {reset:?}");
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, bench.screen);
+    for rect in [length, reset] {
+        assert!(screen.contains_rect(rect), "{rect:?}");
+    }
 }
 
 #[test]
