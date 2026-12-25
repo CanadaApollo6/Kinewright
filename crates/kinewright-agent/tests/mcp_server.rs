@@ -10824,8 +10824,7 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
         "IN1 adds two capabilities, IN2 Part A adds propose_fix, MO1 A4a/b/c add six mutators, MO1 Part C adds plan_motion, MO2 Part A adds four mutators, MO2 Part B adds preview_solo; IX1 adds two inspectors; \
          MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range, track_graphic and motion_track; \
          MO6 adds set_title_reveal_curve, plan_graphic_copy and set_template_fields; \
-         angle switching adds plan_angle_cuts; \
-         MO5 adds set_clip_track_matte"
+         angle switching adds plan_angle_cuts; MO5 adds set_clip_track_matte"
     );
     assert_eq!(
         operations.len(),
