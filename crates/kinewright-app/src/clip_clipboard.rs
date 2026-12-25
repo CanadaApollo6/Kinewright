@@ -14,12 +14,8 @@ use kinewright_core::{
 use kinewright_project::operation_actor::Notification;
 
 use crate::{
-    app::KinewrightApp,
-    graphic_copy_ui::{refuses, reply_lost},
-    keys::KeyAction,
-    mixer_ui::record_strip_rect,
-    selection::Selection,
-    shots::refusal,
+    app::KinewrightApp, graphic_copy_ui::refuses, ja1_attachment::Ja1Attachment, keys::KeyAction,
+    mixer_ui::record_strip_rect, project::ProjectSession, selection::Selection, shots::refusal,
 };
 
 #[derive(Default)]
@@ -66,6 +62,12 @@ struct Pasting {
     clips: Vec<ClipId>,
     /// Where the playhead was, and where it goes once the clips are there.
     playhead: Option<(TimeCode, TimeCode)>,
+}
+
+/// Whether a paste that was sent can still change the project. A host answers
+/// each edit it passes on, but can drop the ones that wait for their turn.
+fn may_arrive(session: &ProjectSession) -> bool {
+    (session.ja1.as_ref()).is_none_or(Ja1Attachment::manual_edits_pending)
 }
 
 /// Where a paste at the playhead starts. The playhead stops on the last frame,
@@ -187,7 +189,7 @@ impl KinewrightApp {
         // waits until it shows the first.
         if let Some(pasting) = &self.clip_clipboard.pasting
             && pasting.session == session.id
-            && !reply_lost(session)
+            && may_arrive(session)
         {
             "Still pasting.".clone_into(&mut self.status);
             return;

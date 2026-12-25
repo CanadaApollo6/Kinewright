@@ -1564,6 +1564,46 @@ fn manual_value_fix1_recovery_owns_late_results_and_counts_only_refusals() {
     }
 }
 
+/// The project accepts one edit and recovers before it is sent the paste that
+/// waits behind it. Nothing answers that paste.
+#[test]
+fn a_paste_dropped_by_recovery_does_not_hold_up_the_next() {
+    let mut f = Fixture::new();
+    let gate = Arc::new(SendGate::default());
+    let _release = Release(Arc::clone(&gate));
+    let held = Arc::clone(&gate);
+    f.edits_mut().after_send = Some(Box::new(move || held.hold()));
+    f.app
+        .focused_mut()
+        .send_manual_command(Command::Do(param(20)))
+        .unwrap();
+    f.until(|_| gate.entered());
+    let duplicate = |f: &mut Fixture| {
+        let selection = crate::selection::Selection::one(ClipId(1));
+        f.app.focused_mut().set_selection(selection);
+        f.app.duplicate_selected_clips();
+    };
+    duplicate(&mut f);
+    assert_eq!(f.app.status, "Pasting…");
+    duplicate(&mut f);
+    assert_eq!(f.app.status, "Still pasting.");
+
+    let attachment = f.app.focused_mut().ja1.as_mut().unwrap();
+    let host = attachment.host.as_mut().unwrap();
+    host.begin_manual_recovery(&mut attachment.owner).unwrap();
+    f.release();
+    f.until(|f| !f.attachment().read_only());
+    gate.release();
+    f.until(|f| !f.edits().worker_owned());
+    let clips = |f: &Fixture| f.app.focused().document.every_clip().count();
+    assert_eq!(clips(&f), 1, "the paste was dropped");
+
+    duplicate(&mut f);
+    assert_eq!(f.app.status, "Pasting…");
+    f.until(|f| clips(f) == 2);
+    f.finish();
+}
+
 #[test]
 fn manual_value_glm_prepared_media_clean_refusal_stays_editable() {
     for forged_counter in [true, false] {
