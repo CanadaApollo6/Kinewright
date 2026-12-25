@@ -5,12 +5,13 @@
 //! sample goes through the monitor-proof path. Budgets degrade samples, then
 //! thumbnail bounds, and otherwise fail closed JSON-only.
 
-use std::{sync::Arc, time::Instant};
+use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use image::{ColorType, ImageEncoder as _, codecs::png::PngEncoder, imageops};
 use kinewright_core::{
-    Analysis, ClipContent, ClipId, Document, RgbaImage, TimeCode, TimelineRevision, TrackKind,
+    Analysis, Clip, ClipContent, ClipId, Document, RgbaImage, TimeCode, TimelineRevision, TrackId,
+    TrackKind,
 };
 use rmcp::model::{CallToolResult, ContentBlock};
 use schemars::JsonSchema;
@@ -168,6 +169,38 @@ impl SoloStrip {
     }
 }
 
+/// The tracks that shape the kept clips on screen at `at`, directly or through
+/// one another.
+fn shaping_tracks(
+    document: &Document,
+    at: TimeCode,
+    keep: &dyn Fn(usize, ClipId) -> bool,
+) -> BTreeSet<TrackId> {
+    let on_screen = |clip: &Clip| {
+        let local = TimeCode(at.0 - clip.timeline_start.0);
+        local >= TimeCode::ZERO
+            && document
+                .clip_duration(clip)
+                .is_ok_and(|length| local < length)
+            && clip.is_enabled_at(local)
+    };
+    let mut found = BTreeSet::new();
+    loop {
+        let before = found.len();
+        for (index, track) in document.tracks.iter().enumerate() {
+            let kept = found.contains(&track.id);
+            for clip in track.clips.iter().filter(|clip| on_screen(clip)) {
+                if kept || keep(index, clip.id) {
+                    found.extend(clip.track_matte.map(|matte| matte.track));
+                }
+            }
+        }
+        if found.len() == before {
+            return found;
+        }
+    }
+}
+
 /// Render `args.clip_id` solo over `document` (already revision-checked).
 ///
 /// # Errors
@@ -243,10 +276,12 @@ pub fn preview_solo(
     };
 
     // Hide by disabling, never deleting, so track indices (and the stack) hold.
-    let hide = |keep: &dyn Fn(usize, ClipId) -> bool| {
+    // What shapes a kept clip at a sample is kept with it, wherever it is.
+    let hide = |at: TimeCode, keep: &dyn Fn(usize, ClipId) -> bool| {
+        let mattes = shaping_tracks(document, at, keep);
         let mut derived = document.clone();
         for (index, track) in derived.tracks.iter_mut().enumerate() {
-            let video = track.kind == TrackKind::Video;
+            let video = track.kind == TrackKind::Video && !mattes.contains(&track.id);
             for other in track
                 .clips
                 .iter_mut()
@@ -258,17 +293,17 @@ pub fn preview_solo(
         Arc::new(derived)
     };
     let below = context == SoloContext::Below;
-    let after = hide(&|index, id| id == clip_id || (below && index < track));
-    let before = adjustment.then(|| hide(&|index, _| index < track));
     let mut provenance = None;
     let mut samples = Vec::with_capacity(offsets.len());
     for offset in offsets {
         let at = TimeCode(clip.timeline_start.0 + offset);
         let mut proofs = Vec::with_capacity(rows);
         if clip.is_enabled_at(TimeCode(offset)) {
-            for derived in before.iter().chain([&after]) {
-                let proof = (analysis.monitor_proof_for_document(Arc::clone(derived), at))
-                    .map_err(|e| failed(&e))?;
+            let before = adjustment.then(|| hide(at, &|index, _| index < track));
+            let after = hide(at, &|index, id| id == clip_id || (below && index < track));
+            for derived in before.into_iter().chain([after]) {
+                let proof =
+                    (analysis.monitor_proof_for_document(derived, at)).map_err(|e| failed(&e))?;
                 provenance.get_or_insert(proof.metadata);
                 proofs.push(proof.image);
             }

@@ -8,11 +8,11 @@ use std::{
 
 use kinewright_core::{
     AssetId, AssetTranscript, AutomationCurve, ClipContent, ClipId, Document, Effect,
-    FrameRounding, LinkId, MAIN_TIMELINE, NOISE_PROFILE_BAND_COUNT, NOISE_PROFILE_PARAMETER_NAMES,
-    PROFILE_BAND_NEUTRAL_TENTH_DB, PanLaw, ParamValue, Rational, SceneStatus, SilenceSpan,
-    SilenceStatus, TRACK_AUTOMATION_PARAMETERS, TemplateFields, TimeCode, TimelineSceneChange,
-    TimelineSilenceSpan, Title, TrackKind, TranscriptStatus, is_noise_profile_parameter,
-    map_frames_with_rounding, map_source_range_to_project,
+    FrameRounding, LinkId, MAIN_TIMELINE, MatteChannel, NOISE_PROFILE_BAND_COUNT,
+    NOISE_PROFILE_PARAMETER_NAMES, PROFILE_BAND_NEUTRAL_TENTH_DB, PanLaw, ParamValue, Rational,
+    SceneStatus, SilenceSpan, SilenceStatus, TRACK_AUTOMATION_PARAMETERS, TemplateFields, TimeCode,
+    TimelineSceneChange, TimelineSilenceSpan, Title, TrackKind, TranscriptStatus,
+    is_noise_profile_parameter, map_frames_with_rounding, map_source_range_to_project,
 };
 
 use crate::shrink_silence_span_for_cutting_with_transcript;
@@ -760,13 +760,25 @@ fn render_clip_speed(clip: &kinewright_core::Clip) -> String {
 }
 
 /// MO2 R1: a non-`Normal` blend joins the clip line; `Normal` renders the
-/// pre-MO2 bytes.
+/// pre-MO2 bytes. MO5: a track matte follows it the same way.
 fn render_clip_blend(clip: &kinewright_core::Clip) -> String {
+    let matte = render_clip_matte(clip);
     if clip.blend_mode.is_normal() {
-        String::new()
+        matte
     } else {
-        format!(" blend={:?}", clip.blend_mode).to_lowercase()
+        format!(" blend={:?}", clip.blend_mode).to_lowercase() + &matte
     }
+}
+
+fn render_clip_matte(clip: &kinewright_core::Clip) -> String {
+    clip.track_matte.map_or_else(String::new, |matte| {
+        let channel = match matte.channel {
+            MatteChannel::Alpha => "alpha",
+            MatteChannel::Luma => "luma",
+        };
+        let invert = if matte.invert { ",inverted" } else { "" };
+        format!(" matte=track:{},{channel}{invert}", matte.track)
+    })
 }
 
 /// MO2 R2/R3: the generated kinds' label, `None` for the other kinds.
@@ -1726,6 +1738,7 @@ mod tests {
                         speed_percent: 100,
                         audio_gain_curve: None,
                         blend_mode: kinewright_core::BlendMode::Normal,
+                        track_matte: None,
                     },
                     Clip {
                         enabled: true,
@@ -1745,6 +1758,7 @@ mod tests {
                         speed_percent: 100,
                         audio_gain_curve: None,
                         blend_mode: kinewright_core::BlendMode::Normal,
+                        track_matte: None,
                     },
                 ],
             }],
@@ -2433,6 +2447,7 @@ assets:
                 speed_percent: 100,
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
+                track_matte: None,
             }],
         });
         document.tracks.push(Track {
@@ -2460,6 +2475,7 @@ assets:
                 speed_percent: 100,
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
+                track_matte: None,
             }],
         });
         let non_neutral = |track| kinewright_core::TrackMix {
@@ -2565,6 +2581,31 @@ assets:
         assert!(info.contains("blend=screen"), "{info}");
     }
 
+    /// MO5: a track matte appends ` matte=track:<id>,<channel>`, after any
+    /// blend, and nothing without one.
+    #[test]
+    fn mo5_a_track_matte_is_shown_after_the_blend() {
+        let mut document = fixture();
+        let clip = &mut document.tracks[0].clips[0];
+        clip.track_matte = Some(kinewright_core::TrackMatte {
+            track: kinewright_core::TrackId(7),
+            channel: MatteChannel::Alpha,
+            invert: false,
+        });
+        let rendered = render_timeline_state(&document);
+        assert!(rendered.contains(" transition_in=crossfade:15f matte=track:7,alpha\n"));
+        assert_eq!(rendered.matches("matte=").count(), 1, "{rendered}");
+        let clip = &mut document.tracks[0].clips[0];
+        clip.blend_mode = kinewright_core::BlendMode::Screen;
+        clip.track_matte.as_mut().unwrap().channel = MatteChannel::Luma;
+        clip.track_matte.as_mut().unwrap().invert = true;
+        let info = render_clip_info(&document, ClipId(10)).unwrap();
+        assert!(
+            info.contains("blend=screen matte=track:7,luma,inverted"),
+            "{info}"
+        );
+    }
+
     #[test]
     fn timeline_state_and_clip_info_include_declarative_title_parameters() {
         let mut document = fixture();
@@ -2600,6 +2641,7 @@ assets:
                 speed_percent: 100,
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
+                track_matte: None,
             }],
         });
         let timeline = render_timeline_state(&document);
@@ -2760,6 +2802,7 @@ assets:
                 speed_percent: 100,
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
+                track_matte: None,
             }],
         });
 
