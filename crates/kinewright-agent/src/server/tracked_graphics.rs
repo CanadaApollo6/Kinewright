@@ -27,7 +27,7 @@ mod recovery;
 pub mod shared;
 mod similarity;
 
-use recovery::{Place, Recovery, running};
+use recovery::{Found, Place, Recovery, running};
 use similarity::Pose;
 
 const X: &str = "x_basis_points";
@@ -564,7 +564,7 @@ impl Template {
         recovery: &mut Recovery<'_>,
         image: &RgbaImage,
         frame: TimeCode,
-    ) -> Result<Option<([u32; 2], Vec<Sample>)>, String> {
+    ) -> Found<[u32; 2]> {
         let whole = |pose: Pose| {
             pose.center
                 .map(|v| u32::try_from(similarity::rounded(v)).unwrap_or_default())

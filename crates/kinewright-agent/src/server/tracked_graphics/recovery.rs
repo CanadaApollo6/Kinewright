@@ -34,6 +34,9 @@ pub(super) struct Place {
     pub error: f64,
 }
 
+/// Where the subject is now and the samples since it returned, once it was found.
+pub(super) type Found<P> = Result<Option<(P, Vec<Sample>)>, String>;
+
 /// A picture averaged down in square blocks.
 struct Small {
     width: usize,
@@ -109,13 +112,13 @@ struct Layout {
 
 /// The search for this gap, started on first use. There is none for a box without enough detail.
 pub(super) fn running<'a, 'b>(
-    recovery: &'b mut Option<Option<Recovery<'a>>>,
+    recovery: &'b mut Option<Recovery<'a>>,
     start: impl FnOnce() -> Result<Option<Recovery<'a>>, String>,
 ) -> Result<Option<&'b mut Recovery<'a>>, String> {
     if recovery.is_none() {
-        *recovery = Some(start()?);
+        *recovery = start()?;
     }
-    Ok(recovery.as_mut().and_then(Option::as_mut))
+    Ok(recovery.as_mut())
 }
 
 /// One gap in a track, from the second lost sample until the subject is found.
@@ -225,7 +228,7 @@ impl<'a> Recovery<'a> {
         prior: Pose,
         refine: impl Fn(&RgbaImage, Pose, u32) -> Place,
         sample: impl FnOnce(Pose) -> Option<Sample>,
-    ) -> Result<Option<(Pose, Vec<Sample>)>, String> {
+    ) -> Found<Pose> {
         let Some(found) = self.winner(image, prior, refine)? else {
             self.trail.clear();
             return Ok(None);
