@@ -120,11 +120,18 @@ Check the result before you save:
 | --- | --- |
 | **Angle name** | The name the angle strip shows. Each angle needs its own. |
 | **Starts at** | The measured offset in project frames. Use **−** and **+** to nudge it by one frame, or type a number. |
-| **Match by sound** | How far the best place stands clear of the next best one. 0% would be a tie. |
+| **Match by sound** | How far the best place stands clear of the next best one. 0% is a tie, and 100% means that nothing else fits at all. |
 
-A recording is left out, with the reason, when it has no sound, when no
-place stands out, or when its clock runs fast or slow enough that one
-offset cannot hold from start to end. Tick it to set its offset by hand.
+A recording is left out, with the reason, in these cases. Tick it to set its
+offset by hand.
+
+- It has no sound, or the two share less than three seconds of it.
+- No place stands out. Loops, steady tones, silence and a single bang fit in
+  more than one place, so they are refused.
+- Its clock runs fast or slow enough that one offset cannot hold from start
+  to end.
+- It is longer than 5 hours.
+
 Kinewright does not correct clock drift. For clocks that run apart, the
 offset is right at the middle of the shared sound.
 
@@ -142,7 +149,8 @@ the saved offsets and names again.
 
 The strip above the tracks shows every camera at the playhead, with its
 number and name. The camera on the timeline is outlined. A camera that was
-not recording at that moment says so, and refuses a cut there. The pictures
+not recording at that moment says so, and refuses a cut there. The number
+keys work while the strip is on screen and no window is open. The pictures
 refresh when the playhead stops.
 
 | To do this | Use |
@@ -158,7 +166,11 @@ and the strip says so.
 If a camera stops recording before the next cut, the camera before it comes
 back at that point. When cameras run at different frame rates, some cuts
 cannot land on the exact frame. The cut then moves to the nearest frame
-where both cameras have a whole frame, and the strip says by how much.
+where both cameras have a whole frame, and the strip says by how much. A
+moved cut at the start of a shot leaves a frame or two of the old camera.
+
+A switch never adds sound. A camera with its own microphone stays silent
+when it takes over from one without.
 
 A shot that plays its own sound cannot be switched, because the sound would
 change with it. Put the sound on an audio track first. A cut inside a
