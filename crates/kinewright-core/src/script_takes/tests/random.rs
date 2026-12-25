@@ -128,6 +128,89 @@ proptest! {
     }
 }
 
+proptest! {
+    /// Any text can be a script and any text can be a recognized word. Reading
+    /// them never stops the program, and every part keeps a valid place.
+    #[test]
+    fn odd_text_is_read_without_stopping(
+        pieces in prop::collection::vec(prop::sample::select(ODD.to_vec()), 0..24),
+        other in ".{0,40}",
+    ) {
+        let text = format!("{}{other}", pieces.concat());
+        let transcripts = [transcript(1, &text)];
+        for format in [ScriptFormat::Markdown, ScriptFormat::PlainText] {
+            let script = parse_script(&text, format, &[]).unwrap();
+            for line in &script.lines {
+                prop_assert!(text.get(line.span.clone()).is_some_and(|raw| !raw.is_empty()));
+            }
+            for cue in &script.cues {
+                prop_assert!(text.get(cue.span.clone()).is_some());
+                prop_assert!(cue.line <= script.lines.len());
+            }
+            let search =
+                TakeSearch::new(&script, recordings(&transcripts), SearchLimits::default())
+                    .unwrap();
+            for (line, found) in search.lines().iter().enumerate() {
+                for take in &found.takes {
+                    let _ = search.facts(line, take);
+                }
+                let _ = search.near_misses(line, &mut { NEAR_MISS_BUDGET });
+            }
+        }
+    }
+}
+
+const ODD: [&str; 48] = [
+    "\n",
+    "\n\n",
+    "  \n",
+    "\r\n",
+    "\\",
+    "\\\n",
+    " ",
+    "    ",
+    "\t",
+    "<!--",
+    "-->",
+    "<!-->",
+    "<b>",
+    "```",
+    "`",
+    "~~",
+    "**",
+    "_",
+    "[",
+    "]",
+    "](",
+    ")",
+    "![",
+    "[pause]",
+    "\"",
+    "\u{201c}",
+    "# ",
+    "- ",
+    "1. ",
+    "18. ",
+    "> ",
+    "| ",
+    "---",
+    "===",
+    "Dr. ",
+    "No. ",
+    "$",
+    "-",
+    "5",
+    ".5",
+    "1,200",
+    "%",
+    "twenty ",
+    "hundred ",
+    "and ",
+    "point ",
+    "um ",
+    "\u{e9}t\u{e9}",
+];
+
 /// The slow matcher itself, on one case it must accept and one it must refuse.
 #[test]
 fn brute_force_agrees_on_a_case_with_every_rule() {

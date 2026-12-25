@@ -145,6 +145,13 @@ fn markdown_speech_and_cues_come_apart_without_losing_their_place() {
 }
 
 #[test]
+fn a_comment_that_opens_and_closes_oddly_does_not_stop_the_reader() {
+    let script = markdown("<!--> note -->\nHello there.");
+    assert_eq!(texts(&script), ["Hello there."]);
+    assert_eq!(script.cues[0].text, "> note");
+}
+
+#[test]
 fn plain_text_breaks_at_each_line_and_sentence() {
     let script = plain("# Intro\nHello there. Sit down\nStay a while\n\n---\n#1 pick");
     assert_eq!(

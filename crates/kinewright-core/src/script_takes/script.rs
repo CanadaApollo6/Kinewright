@@ -200,13 +200,12 @@ impl Reader<'_> {
             .sum();
         if text.starts_with("<!--") {
             self.finish_paragraph();
-            let end = source[range.start..]
-                .find("-->")
-                .map(|at| range.start + at + 3);
+            let body = range.start + 4;
+            let end = source[body..].find("-->").map(|at| body + at + 3);
             let whole = range.start..end.unwrap_or(source.len());
             if end.is_some() {
-                let body = source[whole.start + 4..whole.end - 3].trim().to_owned();
-                self.cue(CueKind::Comment, body, whole.clone());
+                let text = source[body..whole.end - 3].trim().to_owned();
+                self.cue(CueKind::Comment, text, whole.clone());
             } else {
                 self.unclear_block(whole.clone());
             }

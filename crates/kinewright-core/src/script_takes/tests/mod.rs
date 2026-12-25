@@ -13,8 +13,9 @@ pub(super) fn transcript(asset: u64, text: &str) -> AssetTranscript {
     let mut at = 10;
     let mut words = Vec::new();
     for item in text.split_whitespace() {
-        if let Some(pause) = item.strip_prefix('<').and_then(|p| p.strip_suffix('>')) {
-            at += pause.parse::<i64>().unwrap();
+        let pause = item.strip_prefix('<').and_then(|p| p.strip_suffix('>'));
+        if let Some(pause) = pause.and_then(|pause| pause.parse::<i64>().ok()) {
+            at += pause;
             continue;
         }
         words.push(TranscriptWord {
