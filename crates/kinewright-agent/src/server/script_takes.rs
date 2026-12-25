@@ -193,7 +193,7 @@ fn reply(
         "next_cursor": next,
     });
     let closing = report.cues(script.lines.len());
-    if place.line == 0 && !closing.is_empty() {
+    if (place.line, place.take) == (0, 0) && !closing.is_empty() {
         body["cues_after_last_line"] = json!(closing);
     }
     let missing: Vec<_> = sources

@@ -202,3 +202,21 @@ fn a_cursor_ends_when_a_recording_becomes_searchable() {
         assert!(ask(&request, &[ready.clone(), states[after].clone()]).is_err());
     }
 }
+
+#[test]
+fn cues_after_the_last_line_are_given_once() {
+    // The takes of the only line fill several pages.
+    let mut request = request("Water the seeds.\n# The end");
+    let statuses = [heard(1, &"Water the seeds. ".repeat(400))];
+    let mut given = Vec::new();
+    loop {
+        let (_, body) = ask(&request, &statuses).unwrap();
+        given.push(!body["cues_after_last_line"].is_null());
+        let Some(cursor) = body["next_cursor"].as_str() else {
+            break;
+        };
+        request.cursor = Some(cursor.to_owned());
+    }
+    assert!(given.len() > 1);
+    assert!(given[0] && !given[1..].contains(&true), "{given:?}");
+}
