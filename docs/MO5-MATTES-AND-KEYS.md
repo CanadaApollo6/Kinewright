@@ -1,0 +1,104 @@
+# MO5: track mattes
+
+A clip can take its shape from another track: footage showing through title letters, a
+graphic wiped on by an animated shape, a picture confined to a moving solid. You choose
+the track in the Inspector, and what that track shows at each frame decides how much of
+the clip is there.
+
+This page is the design as built. It covers track mattes, the first part of the MO5 entry
+in [MO0 §8](MO0-MOTION-PROGRAMME.md).
+
+## The model
+
+`Clip.track_matte` is empty or a `TrackMatte`:
+
+| Field | Meaning |
+|---|---|
+| `track` | another video track of the same timeline |
+| `channel` | `alpha` reads how opaque the track's picture is, `luma` how bright |
+| `invert` | show the clip where the matte is empty instead |
+
+A matte names a track and never a clip, so splitting, trimming or replacing clips on
+either side leaves nothing dangling. An empty matte is not saved, so a project without
+one is written exactly as before. An older Kinewright refuses to open a project that has
+one instead of dropping it.
+
+`SetClipTrackMatte { clip, matte }` sets it, and a null `matte` clears it. The same rules
+hold for an edit and when a project is opened:
+
+- The clip has to be on a video track, and the matte has to be another video track.
+- Mattes cannot loop, directly or through other tracks. The check looks at tracks and not
+  at when their clips play, so moving a clip in time can never close a loop.
+- At most 8 mattes can follow one another.
+- A matte's layers count towards the 1,024 a frame of a composite shot may stack.
+
+## What it does to the picture
+
+- **The matte is what its track shows** at that frame: after the clip's own effects,
+  transform, keys, mask, transition and opacity, and its own matte if it has one.
+- **An empty matte hides the clip**, or shows it whole when inverted. An adjustment clip
+  counts as empty, because it has no picture of its own.
+- **The track is not drawn on its own** while a clip on screen uses it. It is an ordinary
+  layer again at any frame where nothing does. Its sound plays throughout: use a disabled
+  or silent clip if you do not want to hear it.
+- The matte is drawn alone, so its blend mode does nothing and its push transition has
+  nothing to push.
+- Brightness is the Rec.709 luma of the picture as you see it, not of its linear light,
+  so a mid grey lets a little under half through. Where the matte is see-through it counts as dark.
+- The clip's own transform does not move the matte. To move both, group them into a
+  [composite shot](MO3-COMPOSITE-SHOTS.md) and transform its clip.
+- A clip that pushes the picture below it still does so where its matte is empty.
+
+## Editing around a matte
+
+| Edit | What happens |
+|---|---|
+| Split or trim | both sides keep the matte |
+| Move a clip to another video track | it keeps the matte; refused if that would make a loop or make a track shape itself |
+| Move a clip to an audio track | the matte is cleared, because nothing is left to shape |
+| Copy a clip's attributes | the matte of the clip pasted onto is left alone |
+| Remove a track that is used as a matte | refused, naming the clip that uses it |
+| Make a composite shot | a clip and the clips that shape it go in together; choosing only one side is refused, unless the shot takes the place of the whole matte |
+| Break a composite shot | mattes inside follow their tracks to the new ones; refused when the shot's own clip has a matte |
+| Copy a graphic | the copy's mattes name the copy's tracks |
+
+Removing a track is refused instead of clearing the matte, because clearing would make
+hidden footage appear with nothing to say why.
+
+## In the editor
+
+Select a clip on a video track and choose a track under **Track matte** in the Inspector.
+The list leaves out tracks that would make a loop. **Opacity** and **Brightness** choose
+what is read, and **Invert** turns it round. On the timeline the clip says
+"Matte: *track name*" and the header of the track it uses says MATTE.
+
+## For an agent
+
+`set_clip_track_matte` goes through `prepare_edit_plan` like any other edit. The timeline
+listing shows ` matte=track:3,luma,inverted` after a clip that has one, and a range review
+gives the matte and what it shows. A scoped editor needs permission for the clip, for the
+track it takes up and for the one it gives up, because each starts or stops being drawn.
+
+A solo render of a clip keeps what shapes it. Studio's version review leaves the picture
+of a matted clip, and of a clip that shapes one, unchecked and says why. Its colour proof
+reports a clip on a hidden track as not visible.
+
+## Rendering
+
+The matte's track is drawn into a transparent half-float picture of the frame's size, the
+way a composite shot is, and the clip's shader reads one texel of it per pixel. Clips that
+use the same track in the same frame share the picture. Preview, playback and export use
+the same code.
+
+## Checks
+
+| Where | What it holds |
+|---|---|
+| `crates/kinewright-core/tests/mo5_core.rs` | what is refused, and what each edit does to a matte, through undo |
+| `crates/kinewright-project/tests/mo5_project.rs` | saving, and refusing a broken file |
+| `crates/kinewright-media/src/mo5_fixtures.rs` | the picture against a separate CPU version, in and around shots, exported, and what it costs |
+| `crates/kinewright-app/src/track_matte_ui_tests.rs` | the Inspector section and the timeline marks |
+| `crates/kinewright-agent/tests/mcp_server/track_mattes.rs` | an agent setting, reading and clearing one |
+
+The CPU comparison allows 0.001 on a scale where white is 1, and two steps of 255 once
+converted for the screen.
