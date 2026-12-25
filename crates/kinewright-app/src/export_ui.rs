@@ -158,6 +158,9 @@ pub(crate) struct ExportOutcome {
     pub(crate) transparent: Option<kinewright_core::TransparentExportReport>,
 }
 
+/// Why an export button is off while the other kind of export runs.
+pub(crate) const ANOTHER_EXPORT: &str = "Another export is running.";
+
 pub(crate) struct ExportJob {
     pub(crate) project: u64,
     pub(crate) cancellation: ExportCancellation,
@@ -1311,8 +1314,10 @@ struct ExportDialogBodyContext<'a> {
     conformance: &'a Result<ExportConformance, DeliveryVariantError>,
     export_blocked: bool,
     caption_cues: &'a Result<Vec<CaptionCue>, String>,
-    /// The running export's latest progress, when one is running.
+    /// The running movie export's latest progress, when one is running.
     job_progress: Option<&'a ExportProgress>,
+    /// An export of another kind is running.
+    other_export: bool,
     verification: Option<&'a ExportVerification>,
     audio_verification: Option<&'a ExportAudioVerification>,
     audio_report: Option<&'a ExportAudioReport>,
@@ -1351,6 +1356,7 @@ fn export_dialog_body(
         export_blocked,
         caption_cues,
         job_progress,
+        other_export,
         verification,
         audio_verification,
         audio_report,
@@ -1554,15 +1560,18 @@ fn export_dialog_body(
         }
     } else {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add_enabled(
-                    !export_blocked,
-                    egui::Button::image_and_text(Icon::Export.image(size::ICON_MD), "Export MP4")
-                        .fill(color::ACCENT_WASH)
-                        .stroke(egui::Stroke::new(1.0, color::ACCENT_DIM_BORDER)),
-                )
+            let export = ui.add_enabled(
+                !export_blocked && !other_export,
+                egui::Button::image_and_text(Icon::Export.image(size::ICON_MD), "Export MP4")
+                    .fill(color::ACCENT_WASH)
+                    .stroke(egui::Stroke::new(1.0, color::ACCENT_DIM_BORDER)),
+            );
+            crate::mixer_ui::record_strip_rect("export_movie_start", export.rect);
+            if export
                 .on_disabled_hover_text(if color_pipeline_reset_needed {
                     "Reset the project colour pipeline before exporting."
+                } else if other_export {
+                    ANOTHER_EXPORT
                 } else {
                     "Resolve every blocking delivery-conformance issue before exporting."
                 })
@@ -1987,13 +1996,19 @@ impl KinewrightApp {
                 }
             }
         }
-        if self.export_job.as_ref().is_some_and(|job| job.transparent)
+        // One with transparency ends in a window of its own, and one of a closed
+        // project has nobody left to tell.
+        if let Some(job) = &self.export_job
+            && (job.transparent || self.projects.iter().all(|open| open.id != job.project))
             && let Some(outcome) = completed.take()
         {
+            let (project, transparent) = (job.project, job.transparent);
             if let Some(job) = self.export_job.take() {
                 self.retirement.export(job);
             }
-            self.finish_transparent_export(outcome);
+            if transparent {
+                self.finish_transparent_export(project, outcome);
+            }
         }
         if let Some(ExportOutcome {
             path,
@@ -2082,7 +2097,8 @@ impl KinewrightApp {
         let verification = self.export_dialog.verification.clone();
         let audio_verification = self.export_dialog.audio_verification.clone();
         let audio_report = self.export_dialog.audio_report.clone();
-        let job_progress = self.export_job.as_ref().map(|job| &job.progress);
+        let job = self.export_job.as_ref();
+        let job_progress = job.filter(|job| !job.transparent).map(|job| &job.progress);
         let body = ExportDialogBodyContext {
             project_color_pipeline: &project_color_pipeline,
             color_pipeline_reset_needed,
@@ -2090,6 +2106,7 @@ impl KinewrightApp {
             export_blocked,
             caption_cues: &caption_cues,
             job_progress,
+            other_export: job.is_some_and(|job| job.transparent),
             verification: verification.as_ref(),
             audio_verification: audio_verification.as_ref(),
             audio_report: audio_report.as_ref(),
@@ -2139,7 +2156,7 @@ impl KinewrightApp {
         if let (Some(format), Ok(cues)) = (caption_format, caption_cues) {
             self.save_caption_sidecar(format, &cues);
         }
-        if cancel && let Some(job) = &self.export_job {
+        if cancel && let Some(job) = self.export_job.as_ref().filter(|job| !job.transparent) {
             job.cancellation.cancel();
             "Cancelling export…".clone_into(&mut self.status);
         }
@@ -3876,6 +3893,7 @@ mod tests {
                                     export_blocked: false,
                                     caption_cues: &caption_cues,
                                     job_progress: None,
+                                    other_export: false,
                                     verification,
                                     audio_verification: audio,
                                     audio_report: report,

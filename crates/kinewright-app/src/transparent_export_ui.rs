@@ -15,7 +15,7 @@ use kinewright_media::check_transparent_export_folder;
 
 use crate::{
     app::KinewrightApp,
-    export_ui::{ExportJob, ExportOutcome, export_lut_preflight},
+    export_ui::{ANOTHER_EXPORT, ExportJob, ExportOutcome, export_lut_preflight},
     inspector_ui::blend_label,
     media_workflow::format_bytes,
     mixer_ui::record_strip_rect,
@@ -34,13 +34,22 @@ struct Checked {
     notes: Vec<String>,
 }
 
+/// The window of one project, which keeps it while another one is in front.
 pub(crate) struct TransparentExportDialog {
-    session: u64,
     clip: ClipId,
     folder: String,
     checked: Option<Checked>,
-    running: bool,
     result: Option<Result<TransparentExportReport, String>>,
+}
+
+/// The one export the editor runs at a time, as this window sees it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Running {
+    Nothing,
+    /// A movie, or an export of another project.
+    Another,
+    /// The one this window started, with its files done and in all.
+    This(u64, u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,40 +87,35 @@ impl KinewrightApp {
                 let name = clip_label(&session.document, found);
                 free_folder(&parent.join(name.replace(['/', '\0'], "-")))
             });
-        self.transparent_export = Some(TransparentExportDialog {
-            session: session.id,
+        self.focused_mut().transparent_export = Some(TransparentExportDialog {
             clip,
             folder: folder.map_or_else(String::new, |path| path.display().to_string()),
             checked: None,
-            running: false,
             result: None,
         });
     }
 
     pub(crate) fn show_transparent_export(&mut self, ctx: &egui::Context) {
-        let Some(mut dialog) = self.transparent_export.take() else {
+        let Some(mut dialog) = self.focused_mut().transparent_export.take() else {
             return;
         };
         let session = self.focused();
-        if session.id != dialog.session {
-            // Another project is in front. An export goes on behind it.
-            if dialog.running {
-                self.transparent_export = Some(dialog);
-            }
-            return;
-        }
         let (document, revision) = (Arc::clone(&session.document), session.revision);
-        let progress = (self.export_job.as_ref())
-            .filter(|_| dialog.running)
-            .map(|job| (job.progress.completed_frames, job.progress.total_frames));
+        let running = match &self.export_job {
+            None => Running::Nothing,
+            Some(job) if job.transparent && job.project == session.id => {
+                Running::This(job.progress.completed_frames, job.progress.total_frames)
+            }
+            Some(_) => Running::Another,
+        };
         let mut open = true;
         let mut action = Action::Stay;
         let mut window = egui::Window::new("Export with transparency").resizable(false);
-        if !dialog.running {
+        if !matches!(running, Running::This(..)) {
             window = window.open(&mut open);
         }
         window.show(ctx, |ui| {
-            action = dialog.show(ui, &document, revision, progress);
+            action = dialog.show(ui, &document, revision, running);
         });
         match action {
             Action::Browse => dialog.browse(),
@@ -124,7 +128,7 @@ impl KinewrightApp {
             Action::Stay | Action::Close => {}
         }
         if open && action != Action::Close {
-            self.transparent_export = Some(dialog);
+            self.focused_mut().transparent_export = Some(dialog);
         }
     }
 
@@ -190,7 +194,7 @@ impl KinewrightApp {
                     worker: crate::joined_thread::JoinedThread::new(worker),
                     transparent: true,
                 });
-                (dialog.running, dialog.result) = (true, None);
+                dialog.result = None;
             }
             Err(error) => {
                 dialog.result = Some(Err(format!("The export could not start: {error}")));
@@ -198,8 +202,11 @@ impl KinewrightApp {
         }
     }
 
-    /// Take what a finished export left, and say it where the person is.
-    pub(crate) fn finish_transparent_export(&mut self, outcome: ExportOutcome) {
+    /// Take what a finished export left, for the window of its own project.
+    pub(crate) fn finish_transparent_export(&mut self, project: u64, outcome: ExportOutcome) {
+        let Some(index) = self.projects.iter().position(|open| open.id == project) else {
+            return;
+        };
         let result = match (outcome.result, outcome.transparent) {
             (Ok(_), Some(report)) => {
                 self.status = format!(
@@ -215,18 +222,22 @@ impl KinewrightApp {
             }
             (Err(error), _) => {
                 let said = error.to_string();
-                let revision = self.focused().revision;
-                self.note_observation(IncidentObservation::from_media_error(
-                    &error,
-                    IncidentSubject::ExportJob,
-                    revision,
-                ));
+                self.status = format!("Could not export {}: {said}", outcome.path.display());
+                // Incidents go to the project in front, which may be another.
+                if index == self.focused_project {
+                    let revision = self.focused().revision;
+                    self.note_observation(IncidentObservation::from_media_error(
+                        &error,
+                        IncidentSubject::ExportJob,
+                        revision,
+                    ));
+                }
                 Some(Err(said))
             }
             (Ok(_), None) => None,
         };
-        if let Some(dialog) = &mut self.transparent_export {
-            (dialog.running, dialog.result) = (false, result);
+        if let Some(dialog) = &mut self.projects[index].transparent_export {
+            dialog.result = result;
         }
     }
 }
@@ -247,10 +258,15 @@ impl TransparentExportDialog {
         }
     }
 
-    fn check(&mut self, document: &Document, revision: TimelineRevision) -> &Checked {
+    fn check(
+        &mut self,
+        document: &Document,
+        revision: TimelineRevision,
+        running: Running,
+    ) -> &Checked {
         let clip = self.clip;
         // The export goes on with the clip it was started with.
-        if !self.running {
+        if !matches!(running, Running::This(..)) {
             self.checked.take_if(|checked| checked.revision != revision);
         }
         self.checked.get_or_insert_with(|| {
@@ -277,10 +293,11 @@ impl TransparentExportDialog {
         ui: &mut egui::Ui,
         document: &Document,
         revision: TimelineRevision,
-        progress: Option<(u64, u64)>,
+        running: Running,
     ) -> Action {
+        let own = matches!(running, Running::This(..));
         ui.set_width((ui.ctx().content_rect().width() - space::EIGHT).clamp(180.0, 420.0));
-        let checked = self.check(document, revision);
+        let checked = self.check(document, revision, running);
         ui.strong(&checked.name);
         let ready = match &checked.clip {
             Ok(clip) => {
@@ -302,7 +319,7 @@ impl TransparentExportDialog {
         }
         ui.add_space(space::TWO);
         let mut action = Action::Stay;
-        ui.add_enabled_ui(!self.running, |ui| {
+        ui.add_enabled_ui(!own, |ui| {
             ui.horizontal(|ui| {
                 theme::apply_input_visuals(ui);
                 let label = ui.label("Folder");
@@ -320,9 +337,9 @@ impl TransparentExportDialog {
                 }
             });
         });
-        self.show_result(ui, progress);
+        self.show_result(ui, running);
         ui.horizontal(|ui| {
-            if self.running {
+            if own {
                 let cancel = ui.button("Cancel");
                 record_strip_rect("transparent_export_cancel", cancel.rect);
                 if cancel.clicked() {
@@ -332,7 +349,14 @@ impl TransparentExportDialog {
             }
             let done = matches!(self.result, Some(Ok(_)));
             let named = !self.folder.trim().is_empty();
-            let export = ui.add_enabled(ready && named && !done, egui::Button::new("Export"));
+            let free = running == Running::Nothing;
+            let export =
+                ui.add_enabled(ready && named && free && !done, egui::Button::new("Export"));
+            let export = if running == Running::Another {
+                export.on_disabled_hover_text(ANOTHER_EXPORT)
+            } else {
+                export
+            };
             record_strip_rect("transparent_export_start", export.rect);
             if export.clicked() {
                 action = Action::Export;
@@ -346,8 +370,8 @@ impl TransparentExportDialog {
         action
     }
 
-    fn show_result(&self, ui: &mut egui::Ui, progress: Option<(u64, u64)>) {
-        if let Some((done, total)) = progress {
+    fn show_result(&self, ui: &mut egui::Ui, running: Running) {
+        if let Running::This(done, total) = running {
             #[allow(clippy::cast_precision_loss, reason = "a share of a bar")]
             let share = done as f32 / total.max(1) as f32;
             ui.add(egui::ProgressBar::new(share).text(format!("{done} / {total}")));
