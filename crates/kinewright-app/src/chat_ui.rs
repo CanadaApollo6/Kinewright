@@ -3578,6 +3578,7 @@ mod tests {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: BlendMode::Normal,
+            track_matte: None,
         };
         let document = Document {
             resolution: (64, 36),

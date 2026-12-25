@@ -358,6 +358,7 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::MakeComposite { .. } => "make_composite",
         Operation::BreakComposite { .. } => "break_composite",
         Operation::InComposite { .. } => "in_composite",
+        Operation::SetClipTrackMatte { .. } => "set_clip_track_matte",
     }
 }
 
@@ -596,6 +597,7 @@ fn operation_tool(
         "MakeComposite" => ", grouping clips into a new composite shot and showing the shot in their place".to_owned(),
         "BreakComposite" => ", replacing a composite shot's clip with copies of its contents".to_owned(),
         "InComposite" => ", editing inside a composite shot with one ordinary operation".to_owned(),
+        "SetClipTrackMatte" => ", giving a clip the shape of another video track: a track matte, such as footage showing through title letters. A null matte is the only clear, and an omitted one is an error".to_owned(),
         _ => String::new(),
     };
     let mut description = format!(
@@ -769,6 +771,10 @@ fn operation_tool(
         ),
         "InComposite" => description.push_str(
             " operation is written exactly as it would be on its own, and is held to the same rules. Frames are the shot's own, and track and clip ids are those get_composite_shot reports. The change shows everywhere the shot is used. For several edits, prepare one plan with one in_composite per edit.",
+        ),
+        // MO5: what the shape is, then what else on the timeline changes.
+        "SetClipTrackMatte" => description.push_str(
+            " matte.track is another video track of the same timeline. At each frame the clip shows where that track's picture is opaque (channel alpha, the default) or bright (luma), or the opposite with invert. The track's own effects, transform, keys and mask count. Where the track is empty the clip is hidden, or whole when inverted. The track is not drawn on its own while a visible clip uses it; its sound still plays. A track cannot shape itself, directly or through other mattes, and cannot be removed while in use.",
         ),
         _ => {}
     }
@@ -1196,6 +1202,8 @@ mod tests {
                 "make_composite",
                 "break_composite",
                 "in_composite",
+                // MO5, track mattes.
+                "set_clip_track_matte",
             ]
         );
         for definition in tools {
@@ -2585,6 +2593,47 @@ audio_true_peak_limiter.",
                 decode("set_clip_blend_mode", arguments.clone()).is_err(),
                 "{arguments}"
             );
+        }
+    }
+
+    /// MO5: a matte has to be said, and null is the only way to clear one.
+    #[test]
+    fn mo5_a_track_matte_decodes_and_only_null_clears_it() {
+        use kinewright_core::MatteChannel::{Alpha, Luma};
+
+        let matte = |matte: serde_json::Value| serde_json::json!({"expected_revision": 3, "clip": 9, "matte": matte});
+        let object = |value: serde_json::Value| value.as_object().unwrap().clone();
+        let set = |track, channel, invert| {
+            Some(kinewright_core::TrackMatte {
+                track: kinewright_core::TrackId(track),
+                channel,
+                invert,
+            })
+        };
+        for (arguments, expected) in [
+            (matte(serde_json::json!({"track": 2})), set(2, Alpha, false)),
+            (
+                matte(serde_json::json!({"track": 4, "channel": "luma", "invert": true})),
+                set(4, Luma, true),
+            ),
+            (matte(serde_json::Value::Null), None),
+        ] {
+            assert_eq!(
+                decode_operation("set_clip_track_matte", object(arguments))
+                    .unwrap()
+                    .operation,
+                Operation::SetClipTrackMatte {
+                    clip: ClipId(9),
+                    matte: expected
+                }
+            );
+        }
+        for arguments in [
+            serde_json::json!({"expected_revision": 3, "clip": 9}),
+            matte(serde_json::json!({"channel": "luma"})),
+            matte(serde_json::json!({"track": 2, "clip": 5})),
+        ] {
+            assert!(decode_operation("set_clip_track_matte", object(arguments)).is_err());
         }
     }
 }

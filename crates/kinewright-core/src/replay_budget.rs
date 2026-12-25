@@ -134,7 +134,10 @@ fn clip_payload(clip: &Clip) -> Result<u64, BudgetError> {
             ])
         })?,
         clip.enabled_curve.as_ref().map_or(Ok(0), |curve| {
-            allocation::<crate::Keyframe>(curve.keyframes.capacity())
+            sum([
+                size_of::<crate::AutomationCurve>() as u64 + 16,
+                allocation::<crate::Keyframe>(curve.keyframes.capacity())?,
+            ])
         })?,
     ])
 }
@@ -184,7 +187,7 @@ fn transport_clip_payload(clip: &Clip) -> Result<u64, BudgetError> {
     let mut bytes = sum([clip_payload(clip)?, transport_padding(&clip.effects)?])?;
     for curve in [
         clip.audio_gain_curve.as_deref(),
-        clip.enabled_curve.as_ref(),
+        clip.enabled_curve.as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -417,7 +420,8 @@ pub(crate) fn operation_workspace_bytes(
         | Operation::RenameComposite { .. }
         | Operation::SetTemplateFields { .. }
         | Operation::RemoveComposite { .. }
-        | Operation::AddCompositeClip { .. } => Ok(0),
+        | Operation::AddCompositeClip { .. }
+        | Operation::SetClipTrackMatte { .. } => Ok(0),
     }
 }
 

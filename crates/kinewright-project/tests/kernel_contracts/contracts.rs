@@ -4086,6 +4086,7 @@ fn add_and_remove_track_are_validated_and_atomic() {
             speed_percent: 100,
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
+            track_matte: None,
         }],
     };
     assert_eq!(
@@ -4371,6 +4372,7 @@ fn unsorted_input_document_is_rejected() {
         speed_percent: 100,
         audio_gain_curve: None,
         blend_mode: kinewright_core::BlendMode::Normal,
+        track_matte: None,
     };
     let earlier = Clip {
         enabled: true,
@@ -6479,7 +6481,7 @@ fn three_point_insert_routes_split_halves_through_keep_outside() {
     }
     .apply_with_history_oracle(&mut doc)
     .unwrap();
-    doc.tracks[0].clips[0].enabled_curve = Some(toggle.clone());
+    doc.tracks[0].clips[0].enabled_curve = Some(Box::new(toggle.clone()));
     Operation::SetClipGainEnvelope {
         clip: ClipId(1),
         curve: Some(ramp.clone()),
@@ -6512,7 +6514,7 @@ fn three_point_insert_routes_split_halves_through_keep_outside() {
     assert_eq!(left.timeline_start, TimeCode(0));
     assert_eq!(left.effects[0].keyframes["exposure_milli_stops"], colour);
     assert_eq!(left.effects[0].enabled_curve.clone().unwrap(), toggle);
-    assert_eq!(left.enabled_curve.clone().unwrap(), toggle);
+    assert_eq!(*left.enabled_curve.clone().unwrap(), toggle);
     // Right half: split with offset 25, then rippled 25 → 35 with no rebase.
     let right = half(&doc, 75);
     assert_eq!(right.timeline_start, TimeCode(35));

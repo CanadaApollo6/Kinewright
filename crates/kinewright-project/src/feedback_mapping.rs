@@ -326,11 +326,12 @@ impl ProjectBundle {
                 .map_err(|e| BundleError::Corrupt(e.to_string()))?;
             if let [new_layer] = new_layers.as_slice()
                 // The clip itself must be the whole picture: a shot around it
-                // adds a transform these points are not mapped through.
+                // adds a transform these points are not mapped through, and a
+                // track matte can leave the point out of the picture.
                 && visual_layers_at(&origin, TimeCode(revision.anchor.frame))
                     .is_ok_and(|layers| matches!(layers.as_slice(), [TimelineVisualLayer::Video(_)]))
                 && visual_layers_at(&candidate, TimeCode(one.frame))
-                    .is_ok_and(|layers| layers.len() == 1)
+                    .is_ok_and(|layers| matches!(layers.as_slice(), [TimelineVisualLayer::Video(_)]))
                 && origin.resolution == candidate.resolution
                 && revision.anchor.raster_size == [origin.resolution.0, origin.resolution.1]
                 && revision.anchor.orientation == crate::studio_records::Orientation::Upright
@@ -381,11 +382,21 @@ fn shown_footage(
     let mut shots: Vec<_> = visual_layers_at(document, at)
         .map_err(corrupt)?
         .into_iter()
-        .filter(|layer| matches!(layer, TimelineVisualLayer::Composite(_)))
+        .filter(|layer| {
+            matches!(
+                layer,
+                TimelineVisualLayer::Composite(_) | TimelineVisualLayer::Matted(_)
+            )
+        })
         .collect();
     while let Some(layer) = shots.pop() {
         match layer {
             TimelineVisualLayer::Composite(shot) => shots.extend(shot.layers),
+            // Footage that only shapes another clip still counts as there.
+            TimelineVisualLayer::Matted(matted) => {
+                shots.push(*matted.layer);
+                shots.extend(matted.matte.source.map(|source| *source));
+            }
             TimelineVisualLayer::Video(layer) if !held.contains(&layer.source.clip) => {
                 footage.push(layer);
             }
