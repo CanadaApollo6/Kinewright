@@ -38,17 +38,20 @@ every complete take of every script line. It picks one take per line and passes 
 
 | Line state | Meaning |
 | --- | --- |
-| `takes_found` | At least one complete take. `more_takes_possible` appears if a recording was not searched. |
-| `number_uncertain` | The words match, but a number in the line or in the recording is not clear, or the take holds only part of a longer amount. See [Numbers](#numbers). These are in `uncertain_takes`. |
+| `takes_found` | At least one clean take. `more_takes_possible` appears if a recording was not searched. |
+| `only_uncertain_takes` | The words were spoken, but every take has a reason not to use it unread. |
 | `no_complete_take` | Every recording was searched to the end and no complete take exists. This does not prove that the line was never spoken, because recognition can be wrong. |
 | `search_incomplete` | A limit was reached or a recording has no transcript. The line is not missing. Search fewer `lines`, or transcribe the named asset. |
 | `needs_answer` | The line contains text that may be a cue or speech. |
 
+Clean takes are in `takes`, the others in `uncertain_takes` with their `reasons`: `cut_from_longer_sentence` (see
+[Clean and cut takes](#clean-and-cut-takes)) or `number_uncertain` (see [Numbers](#numbers)).
+
 Each take has the exact frames of its words (`word_range`), the same range with up to 100 ms of room on each side
 (`source_range`, always inside the recording), the words heard, its duration, the longest pause, added fillers, the
-neighbouring words, and how many later takes the same recording has. `check` lists reasons to look closer: `long_pause` (over two seconds),
-`word_times` (times that overlap, run backwards or lie outside the recording) and `speech_runs_on` ("not" beside the
-take, or a word right after a final number). No fact rates the performance.
+neighbouring words, and how many later clean takes the recording has. `check` lists reasons to look closer:
+`long_pause` (over two seconds) and `word_times` (times that overlap, run backwards or lie outside the recording). No fact
+rates the performance.
 
 `near_misses_not_usable` explains up to three attempts for a line without a take, with the missing, added and different
 words. A changed number or negation is marked `critical`.
@@ -64,10 +67,33 @@ words. A changed number or negation is marked `critical`.
 
 The number and contraction rules are English.
 
+### Clean and cut takes
+
+A take is clean only when its numbers are certain and nothing of its sentence is left out. Past any "um" or "uh", one of
+these must stand at each edge:
+
+- **The start or end of the recording.**
+- **A sentence end in the transcript:** `.`, `!` or `?`, and then no small letter. An ellipsis does not count. Neither does
+  a full stop that may belong to an abbreviation ("Dr.", "p.m."), a single letter ("J.") or a number ("5. Players", "3. 5").
+- **The script's neighbouring line:** the next line after the take, or the line before it in front. The whole line must be
+  there, with certain numbers and at least three words. A number counts as one word.
+
+Every other take is cut from a longer sentence. The tool does not judge whether the missing words matter. It gives up to 12 of
+them on each cut side, as `before.left_out` and `after.left_out`, and the agent decides.
+
+| Script line | Recording | Answer |
+| --- | --- | --- |
+| "50 cents was left." | "The dollar and 50 cents was left." | Cut, `before.left_out` is "The dollar and" |
+| "He paid $50." | "He paid $50 to a friend." | Cut, `after.left_out` is "to a friend." |
+
+A pause proves nothing. Nor does a repeated start: "We won, we won ten" is a false start, but "half of half of the crowd
+left" is a quarter. Without punctuation, few takes are clean. The abbreviations are a list of common English ones, and
+a missing one before a capital is read as a sentence end. Japanese and Chinese full stops are not read.
+
 ### Numbers
 
 A number phrase is every number, number word, sign and fraction that stand together, up to an ordinary word or the end of a
-sentence. A take is clean only when each phrase in the line and in the recording fits the grammar below, the take holds
+sentence. A number is certain only when each phrase in the line and in the recording fits the grammar below, the take holds
 the whole phrase, and both sides have the same value. **Everything else is uncertain.** That is the default, so a form
 the grammar does not know gives `number_uncertain` or no take, and not a clean one.
 
@@ -89,25 +115,6 @@ the grammar does not know gives `number_uncertain` or no take, and not a clean o
 | A list of these with commas or "and" | "third and 8", "1, 2, and 3" |
 
 The full grammar is at the top of `crates/kinewright-core/src/script_takes/numbers.rs`.
-
-**The edges of a take.** A cut can leave out words that change an amount without being part of its phrase. An amount is a
-number, fraction, scale, unit or measure such as "cups", and "a" counts as one. A take is uncertain when the nearest words
-on both sides of one of its edges, in the same sentence and past hesitations and linking words such as "and", "of" and
-"to", belong to amounts. It is also uncertain when the words left out change what follows them.
-
-| Script line | Sentence in the recording | Why it is uncertain |
-| --- | --- | --- |
-| "$1 million is enough." | "A quarter of a million dollars is enough." | An amount on both sides |
-| "A second later." | "Half a second later." | An amount on both sides |
-| "It took two hours." | "It took two hours and 30 minutes." | An amount on both sides |
-| "50 people came." | "Over 50 people came." | A linking word right before an amount |
-| "The players left." | "Two of the players left." | A share of what follows |
-| "We ate a loaf." | "We ate a loaf and a half." | "And a half" belongs to what stands before it |
-
-Apart from a share and "and a half", a line that starts and ends with ordinary words is not affected by numbers beside it:
-"We won ten and the crowd went wild" gives a clean take of "The crowd went wild." A count of things is not checked either,
-so "Ten players left" gives a clean take of "Players left." The list of measures is in `edges.rs`. A comma between two
-amounts with units, as in "half, a second later", is punctuation and is not compared.
 
 Some results of these rules:
 
@@ -150,23 +157,25 @@ repeats and 50 lines that were never spoken. The search found exactly the 1,324 
 
 | Work | Median | Range |
 | --- | --- | --- |
-| Read the script | 7.0 ms | 7.0 to 7.3 ms |
-| Search every line, 286,360 comparisons | 28.1 ms | 27.6 to 28.6 ms |
-| Explain 16 lines without a take | 151 ms | 151 to 151 ms |
-| Slowest input, stopped by the limit at 67 of 1,000 lines | 1.38 s | 1.37 to 1.39 s |
-| One line of 10,000 "um" against the same, stopped by the limit | 485 ms | 480 to 490 ms |
+| Read the script | 7.5 ms | 7.4 to 7.9 ms |
+| Search every line, 286,360 comparisons | 22.9 ms | 22.2 to 24.1 ms |
+| Explain 16 lines without a take | 135 ms | 135 to 136 ms |
+| Slowest input, stopped by the limit at 67 of 1,000 lines | 1.35 s | 1.34 to 1.35 s |
+| One line of 10,000 "um" against the same, stopped by the limit | 472 ms | 465 to 485 ms |
 
-Peak memory was 12 MiB for the whole process with the realistic input, about 7 MiB above its start, and 20 MiB with the
+Peak memory was 13 MiB for the whole process with the realistic input, about 8 MiB above its start, and 22 MiB with the
 slowest input. The search limit is lower than the 200 million in §12 because every page repeats the search.
 
 Tests cover ten hand-labelled synthetic recordings, 6,000 random cases against a separate brute-force matcher that also
 knows joined words and contractions, and 6,000 random numbers in digits and in words. A generator writes random number
 phrases, each with its value, and compares every line with every recording: 160,000 pairs in the normal suite, and more with
-`KINEWRIGHT_NUMBER_ROUNDS`. No clean take may pair two values or cover part of a phrase. A second generator cuts lines out
-of longer sentences and knows which words say each amount. It checks that no clean take holds part of an amount, and that
-the clauses without a number stay clean. Sixty ordinary sentences with
-numbers measure the cost of this caution: 59 are clean takes, as before it. The other one, "fifty-fifty" heard as "50-50",
-never matched. Every reported place is also checked to be a real piece of the script.
+`KINEWRIGHT_NUMBER_ROUNDS`. No certain number may pair two values or cover part of a phrase. Sixty ordinary sentences with
+numbers measure the cost of this caution: 59 are clean takes.
+
+A second generator puts any words, numbers and pauses around a line and knows where each sentence ends. In 10,000 recordings no
+take with an open edge is clean, and every take between two sentence ends is as good as the line alone. In a synthetic
+session of ten lines with false starts, repeats and asides, 8 lines have a clean take with punctuation and none
+without it. That reply is 7 KiB and shows the words around every take.
 `chosen_script_takes_become_a_cut_in_script_order` goes from a script to a committed cut through the real MCP server.
 
 ### How this differs from the design
