@@ -1293,8 +1293,10 @@ impl KinewrightApp {
         context: &MatteOverlayContext,
     ) {
         let mut edits = InspectorEdits::default();
+        // What was pressed, not where the pointer got to before it was a drag.
+        let pressed = response.ctx.input(|input| input.pointer.press_origin());
         if response.drag_started()
-            && let Some(pointer) = response.interact_pointer_pos()
+            && let Some(pointer) = pressed
             && let Some((window, hit)) = self.matte_hit(pointer, image_rect, context)
         {
             edits.begin_gesture();
