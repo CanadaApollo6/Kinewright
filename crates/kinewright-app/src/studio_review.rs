@@ -9,6 +9,7 @@ use kinewright_project::{
 };
 
 use crate::ja1_attachment::Action;
+use crate::studio_review_ranges::{self, ReviewPlace};
 
 pub(crate) struct ReviewRefresh(pub(crate) Option<ReviewStatus>);
 
@@ -81,6 +82,10 @@ pub(crate) struct OutputReview {
     save_notice: Option<String>,
     /// The project the save line belongs to.
     save_project: Option<kinewright_project::bundle_records::ProjectId>,
+    /// Where the person asked to be taken, until the app goes there.
+    place: Option<ReviewPlace>,
+    /// Why the app could not go to the last one.
+    place_note: Option<String>,
 }
 
 struct AnnotationDraft {
@@ -206,6 +211,15 @@ impl OutputReview {
         }
     }
 
+    /// The place whose "Show" was clicked, once.
+    pub(crate) fn take_place(&mut self) -> Option<ReviewPlace> {
+        self.place.take()
+    }
+
+    pub(crate) fn note_place(&mut self, note: Option<String>) {
+        self.place_note = note;
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -248,9 +262,12 @@ impl OutputReview {
             {
                 ui.label(reason);
                 for finding in findings {
-                    ui.label(format!("· {}", finding.note));
+                    self.place =
+                        studio_review_ranges::show_finding(ui, finding).or(self.place.take());
                 }
             }
+            let ranges = studio_review_ranges::of_phase(&status.phase);
+            self.place = studio_review_ranges::show_ranges(ui, &ranges).or(self.place.take());
             ui.horizontal(|ui| {
                 if !status.stop_pending
                     && matches!(
@@ -267,7 +284,16 @@ impl OutputReview {
             });
         }
 
+        if let Some(note) = &self.place_note {
+            ui.label(note);
+        }
         show_receipt(ui, view.receipt);
+        if let Some(receipt) = view.sealed {
+            ui.push_id("sealed ranges", |ui| {
+                let ranges = studio_review_ranges::of_receipt(receipt);
+                self.place = studio_review_ranges::show_ranges(ui, &ranges).or(self.place.take());
+            });
+        }
         if let Some(save) = self.show_save(ui, view.sealed) {
             control = Some(save);
         }

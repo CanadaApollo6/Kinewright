@@ -1095,6 +1095,11 @@ impl KinewrightApp {
             if let Some(action) = editorial_action {
                 self.start_ja1(action);
             }
+            if let Some(place) = self.focused_mut().studio.output_review.take_place() {
+                let gone = self.show_review_place(&place).err();
+                versions_open = gone.is_some();
+                self.focused_mut().studio.output_review.note_place(gone);
+            }
             if let Some(key) = selected {
                 self.select_studio_version(key);
                 versions_open = false;
