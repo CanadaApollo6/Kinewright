@@ -1679,6 +1679,14 @@ fn check_title_used_as_a_matte(name: &str, (shaped, start, length): (i64, i64, i
         panic!("one finding: {report:?}");
     };
     assert_eq!(finding.element, Some(ClipId(3)));
+    let range = (report.ranges.iter()).find(|range| range.clips == [ClipId(3)]);
+    assert_eq!(
+        range.map(|range| (range.result, range.reason.as_str())),
+        Some((
+            ReviewRowResult::Unknown,
+            "a track matte changes how it looks"
+        ))
+    );
     assert!(
         matches!(&finding.detail, OverlayFindingKind::UnresolvedExpectation { reason }
             if reason.contains("track matte")),

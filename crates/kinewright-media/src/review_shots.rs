@@ -1,5 +1,6 @@
 //! What the composite shots on the main timeline draw, for version review.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::mem::discriminant;
 use std::ops::Range;
 use std::slice;
 
@@ -9,6 +10,7 @@ use kinewright_core::{
 };
 
 use crate::review_shot_bounds::ShotOverlayPlacer;
+use crate::review_stills::clips_with_mattes;
 use crate::timeline::{TimelineVisualLayer, visual_layers_at};
 
 /// What one clip inside a shot draws. An adjustment draws nothing of its own.
@@ -21,6 +23,9 @@ pub enum ShotPicture {
     },
     Title,
     Solid,
+    /// A title or image card of which an empty track matte leaves nothing. It
+    /// is listed only so that the review can say why it was not checked.
+    HiddenByMatte,
 }
 
 /// An unbroken stretch of project frames on which one clip inside a shot is
@@ -52,7 +57,7 @@ pub struct ShotOverlayRun {
 /// so trims, speeds, frame rates, enable curves and the end of a shot's
 /// contents need no second reading here. `charge` is told of the work before
 /// each frame and may stop it. With the raster of an export, each graphic is
-/// also placed on it.
+/// also placed on it, and one that a track matte hides is listed too.
 ///
 /// # Errors
 /// Returns what `charge` returns, or a media error when a frame cannot be
@@ -63,20 +68,31 @@ pub fn shot_picture_runs<E: From<MediaError>>(
     mut charge: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Vec<ShotPictureRun>, E> {
     let mut placer = export.map(|raster| ShotOverlayPlacer::new(document, raster));
+    let with_mattes = clips_with_mattes(document);
+    let has_matte = |path: &[ClipId]| path.iter().any(|clip| with_mattes.contains(clip));
+    let bare = (placer.is_some() && !with_mattes.is_empty()).then(|| without_mattes(document));
     let mut runs: Vec<ShotPictureRun> = Vec::new();
     let mut latest: BTreeMap<Vec<ClipId>, usize> = BTreeMap::new();
     for frames in frames_with_shots(document)? {
         for at in (frames.start.0..frames.end.0).map(TimeCode) {
             charge(1 + document.tracks.len())?;
-            let mut drawn = Vec::new();
             let layers = visual_layers_at(document, at)?;
-            for layer in &layers {
-                collect_shots(layer, &mut drawn);
+            let mut drawn = drawn_by(&layers);
+            if let (Some(bare), Some(placer)) = (&bare, &placer) {
+                charge(1 + document.tracks.len())?;
+                let shown: BTreeSet<_> = drawn.iter().map(|(path, _)| path.clone()).collect();
+                let hidden = (drawn_by(&visual_layers_at(bare, at)?).into_iter())
+                    .filter(|(path, it)| placer.is_graphic(it) && !shown.contains(path))
+                    .map(|(path, _)| (path, ShotPicture::HiddenByMatte));
+                drawn.extend(hidden);
             }
             charge(drawn.len())?;
             let next = TimeCode(at.0 + 1);
             for (clip_path, picture) in drawn {
                 let bounds = match &mut placer {
+                    Some(placer) if has_matte(&clip_path) => {
+                        (placer.is_graphic(&picture)).then_some(Err(OverlayUnknown::TrackMatte))
+                    }
                     Some(placer) => {
                         charge(clip_path.len())?;
                         placer.place(&layers, &clip_path, at)
@@ -90,6 +106,7 @@ pub fn shot_picture_runs<E: From<MediaError>>(
                 if let Some(run) = (latest.get(&clip_path))
                     .map(|&index| &mut runs[index])
                     .filter(|run| run.project.end == at)
+                    .filter(|run| discriminant(&run.picture) == discriminant(&picture))
                 {
                     run.project.end = next;
                     extend(&mut run.placed, overlay);
@@ -114,6 +131,16 @@ pub fn shot_picture_runs<E: From<MediaError>>(
         }
     }
     Ok(runs)
+}
+
+/// The project with no track matte, where every layer is one of its own.
+fn without_mattes(document: &Document) -> Document {
+    let mut bare = document.clone();
+    let shots = bare.composites.iter_mut().flat_map(|shot| &mut shot.tracks);
+    for clip in (bare.tracks.iter_mut().chain(shots)).flat_map(|track| &mut track.clips) {
+        clip.track_matte = None;
+    }
+    bare
 }
 
 fn extend(runs: &mut Vec<ShotOverlayRun>, next: Option<ShotOverlayRun>) {
@@ -149,6 +176,18 @@ fn frames_with_shots(document: &Document) -> Result<Vec<Range<TimeCode>>, MediaE
         }
     }
     Ok(merged)
+}
+
+/// What the shots among one frame's main timeline layers draw, each clip once
+/// even where its track shapes several others.
+fn drawn_by(layers: &[TimelineVisualLayer]) -> Vec<(Vec<ClipId>, ShotPicture)> {
+    let mut drawn = Vec::new();
+    for layer in layers {
+        collect_shots(layer, &mut drawn);
+    }
+    let mut seen = BTreeSet::new();
+    drawn.retain(|(path, _)| seen.insert(path.clone()));
+    drawn
 }
 
 /// What the shots in one main timeline layer draw, those that only shape it
@@ -296,5 +335,81 @@ mod tests {
         );
         document.composites[0].tracks[0].clips[0].enabled = false;
         assert!(runs(&document).is_empty());
+    }
+
+    /// One track shapes two clips, for three frames and for five. Its title is
+    /// one picture on each frame, and the one whose matte is empty is listed
+    /// only for a review that places graphics.
+    #[test]
+    fn a_matte_is_listed_once_and_what_it_hides_when_asked() {
+        let title = |text: &str| {
+            ClipContent::Title(kinewright_core::Title {
+                text: text.into(),
+                ..kinewright_core::Title::default()
+            })
+        };
+        let solid = ClipContent::Solid(kinewright_core::SolidColor { r: 9, g: 9, b: 9 });
+        let shaped = |clip: Clip, track| Clip {
+            track_matte: Some(kinewright_core::TrackMatte {
+                track: TrackId(track),
+                channel: kinewright_core::MatteChannel::Alpha,
+                invert: false,
+            }),
+            ..clip
+        };
+        let fps = Rational::new(24, 1).unwrap();
+        let shown = placed(1, ClipContent::Composite(CompositeId(1)), 0..8, 0);
+        let document = Document {
+            tracks: vec![on_track(1, shown)],
+            composites: vec![CompositeShot {
+                id: CompositeId(1),
+                name: "Letters".into(),
+                template_fields: kinewright_core::TemplateFields::All,
+                tracks: vec![
+                    on_track(2, placed(2, title("LETTERS"), 0..8, 0)),
+                    on_track(3, shaped(placed(3, solid.clone(), 0..3, 0), 2)),
+                    on_track(4, shaped(placed(4, solid.clone(), 0..5, 0), 2)),
+                    on_track(5, shaped(placed(5, title("Shaped"), 0..8, 0), 6)),
+                    on_track(6, placed(6, solid, 0..2, 2)),
+                ],
+                markers: Vec::new(),
+                audio_mix: kinewright_core::AudioMix::default(),
+                fps,
+                resolution: (64, 64),
+                duration: TimeCode(8),
+            }],
+            duration: TimeCode(8),
+            fps,
+            resolution: (64, 64),
+            ..Document::default()
+        };
+        document.validate().unwrap();
+        let runs = |export| {
+            let runs = shot_picture_runs(&document, export, |_| Ok::<_, MediaError>(())).unwrap();
+            let titles = runs
+                .into_iter()
+                .filter(|run| run.picture != ShotPicture::Solid);
+            titles
+                .map(|run| {
+                    let clip = run.clip_path.last().unwrap().0;
+                    let frames = run.project.start.0..run.project.end.0;
+                    let matted =
+                        (run.placed.iter()).all(|it| it.bounds == Err(OverlayUnknown::TrackMatte));
+                    assert!(matted, "{run:?}");
+                    assert_eq!(run.placed.is_empty(), export.is_none());
+                    (clip, frames, run.picture == ShotPicture::HiddenByMatte)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(runs(None), [(2, 0..8, false), (5, 2..4, false)]);
+        assert_eq!(
+            runs(Some((64, 64))),
+            [
+                (2, 0..8, false),
+                (5, 0..2, true),
+                (5, 2..4, false),
+                (5, 4..8, true)
+            ]
+        );
     }
 }

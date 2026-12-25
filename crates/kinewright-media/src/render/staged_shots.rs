@@ -1,6 +1,10 @@
 //! Reach one layer inside a composite shot in a staged frame, so version
 //! review can render the frame without it, uncover it, or put it back where
 //! the document does not have it.
+//!
+//! A layer holds its own copy of what shapes it, so taking it out takes that
+//! along and leaves a layer shaped by the same track as it was. What only
+//! shapes a layer is not a layer here: it covers nothing and is never reached.
 use kinewright_core::{ClipId, Document, MediaError, TimeCode};
 
 use super::{
@@ -246,10 +250,14 @@ fn not_drawn(path: &[ClipId]) -> MediaError {
     MediaError::Backend(format!("clip {clip} is not drawn on this frame"))
 }
 
-/// The first clip of `path` with nothing in it but the rest of the path.
+/// The first clip of `path` with nothing in it but the rest of the path. No
+/// clip on it may have a track matte, which is not drawn for one clip alone.
 fn only(layers: Vec<TimelineVisualLayer>, path: &[ClipId]) -> Option<TimelineVisualLayer> {
     let (clip, inside) = path.split_first()?;
     let mut layer = layers.into_iter().find(|layer| layer.clip() == *clip)?;
+    if matches!(layer, TimelineVisualLayer::Matted(_)) {
+        return None;
+    }
     if !inside.is_empty() {
         let TimelineVisualLayer::Composite(shot) = &mut layer else {
             return None;

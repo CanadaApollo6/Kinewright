@@ -13,7 +13,7 @@ use kinewright_core::{
 };
 
 use super::{ExclusionReason, ReviewScanInputs};
-use crate::review_stills::is_shaped_or_shapes;
+use crate::review_stills::clips_with_mattes;
 
 /// Output clock on the expected frame grid.
 #[derive(Debug, Clone, Copy)]
@@ -404,6 +404,7 @@ impl<'a> Plan<'a> {
         let expectations: &'a ReviewExpectations = inputs.expectations;
         let document: &'a Document = inputs.document;
         let clock = Clock::new(expectations.output_fps);
+        let with_mattes = clips_with_mattes(document);
         let video = expectations
             .segments
             .iter()
@@ -422,7 +423,7 @@ impl<'a> Plan<'a> {
                         if clip.effects.iter().any(|effect| {
                             live(effect) && !kinewright_core::is_audio_effect(&effect.name)
                         }) || clip.blend_mode != BlendMode::Normal
-                            || is_shaped_or_shapes(document, clip) =>
+                            || with_mattes.contains(&clip.id) =>
                     {
                         Some(ExclusionReason::Effect)
                     }

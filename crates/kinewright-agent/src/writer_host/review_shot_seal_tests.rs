@@ -122,11 +122,46 @@ fn a_talking_head_with_lower_thirds_in_shots_seals() {
     ignore = "slow tier: cargo test --features slow-tests"
 )]
 fn a_lower_third_under_a_blend_mode_stops_the_seal_and_is_named() {
+    second_use_stops_the_seal("it is under a blend mode", |doc| {
+        doc.tracks[2].clips[1].blend_mode = kinewright_core::BlendMode::Screen;
+    });
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[cfg_attr(
+    all(target_os = "linux", not(feature = "slow-tests")),
+    ignore = "slow tier: cargo test --features slow-tests"
+)]
+fn a_lower_third_with_a_track_matte_stops_the_seal_and_is_named() {
+    second_use_stops_the_seal("a track matte changes how it looks", |doc| {
+        use kinewright_core::{MatteChannel, TrackId, TrackMatte};
+        let white = kinewright_core::SolidColor {
+            r: 255,
+            g: 255,
+            b: 255,
+        };
+        let mut shape = doc.tracks[2].clone();
+        shape.id = TrackId(4);
+        shape.clips = vec![s5_c6_solid_clip(13, 30, 8, white)];
+        doc.tracks.push(shape);
+        doc.tracks[2].clips[1].track_matte = Some(TrackMatte {
+            track: TrackId(4),
+            channel: MatteChannel::Alpha,
+            invert: false,
+        });
+    });
+}
+
+/// Change the second use of the lower third so that nobody can check it: the
+/// review pauses with one finding, about that use.
+#[cfg(target_os = "linux")]
+fn second_use_stops_the_seal(reason: &str, make: impl FnOnce(&mut Document)) {
     use kinewright_core::{ClipId, output_review::RequiredReviewRow};
     use kinewright_project::review_job::SealResult;
     let result = shot_seal(|doc| {
         shot_lower_thirds(doc);
-        doc.tracks[2].clips[1].blend_mode = kinewright_core::BlendMode::Screen;
+        make(doc);
     });
     let SealResult::Paused(status) = result else {
         panic!("the version does not seal: {result:#?}");
@@ -142,7 +177,7 @@ fn a_lower_third_under_a_blend_mode_stops_the_seal_and_is_named() {
     assert_eq!(finding.clips, [ClipId(12), ClipId(22)]);
     assert_eq!(
         finding.note,
-        "Title “Jane Doe” in “Lower third”: it is under a blend mode."
+        format!("Title “Jane Doe” in “Lower third”: {reason}.")
     );
     let start = finding.output.as_ref().expect("a time").start_micros;
     let fps = u64::from(kinewright_media::test_support::talking_head::FPS);

@@ -20,7 +20,7 @@ use crate::{
 
 use super::{
     DecodedCardCache, OmittedReferenceOverlay, PinnedImageLoader, PlannedReviewStill,
-    decode_pinned_card,
+    TRACK_MATTE_REASON, clips_with_mattes, decode_pinned_card,
 };
 
 type Picture = (u32, u32, Arc<Vec<u8>>);
@@ -68,12 +68,16 @@ impl Drawing<'_> {
         raster: (u32, u32),
         overlay: &ReviewOverlay,
     ) -> Result<Option<String>, MediaError> {
+        let path = overlay.clip_path();
+        let with_mattes = clips_with_mattes(self.document);
+        if path.iter().any(|clip| with_mattes.contains(clip)) {
+            return Ok(Some(TRACK_MATTE_REASON.into()));
+        }
         if let Some(reason) = overlay.visible.iter().find_map(|run| run.bounds.err()) {
             return Ok(Some(reason.words().into()));
         }
         let layers = visual_layers_at(self.document, self.at)?;
-        let Some((leaf, steps)) = steps_to(&layers, &overlay.clip_path(), self.document, raster)
-        else {
+        let Some((leaf, steps)) = steps_to(&layers, &path, self.document, raster) else {
             return Ok(Some("it is not on screen on this frame".into()));
         };
         let Some((_, drawn)) = steps.last().copied() else {
@@ -113,7 +117,8 @@ impl Drawing<'_> {
 type Step = (LayerParams, (u32, u32));
 
 /// The layer at the end of `path`, and how it and each clip around it is
-/// treated, outermost first, with the raster it is drawn on.
+/// treated, outermost first, with the raster it is drawn on. None of them has
+/// a track matte: a graphic with one is not drawn.
 fn steps_to<'a>(
     layers: &'a [TimelineVisualLayer],
     path: &[ClipId],
@@ -124,7 +129,7 @@ fn steps_to<'a>(
     let mut steps = Vec::with_capacity(path.len());
     let mut leaf = None;
     for id in path {
-        let layer = siblings.iter().find(|layer| layer.clip() == *id)?;
+        let layer = (siblings.iter().find(|layer| layer.clip() == *id)?).unmatted();
         steps.push((params_for(layer.effects(), layer.transition()), drawn));
         siblings = &[];
         if let TimelineVisualLayer::Composite(shot) = layer {

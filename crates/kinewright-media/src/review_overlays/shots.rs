@@ -39,7 +39,8 @@ pub(super) fn clip_on_path<'a>(document: &'a Document, path: &[ClipId]) -> Optio
 }
 
 /// How much of itself the graphic shows on one project frame, through every
-/// clip around it. Nothing when it is not on screen.
+/// clip around it. Nothing when it is not on screen. A track matte anywhere on
+/// the way stops the check before this is asked.
 pub(super) fn visibility_score(
     document: &Document,
     through: &[ClipId],
@@ -55,7 +56,7 @@ pub(super) fn visibility_score(
             return Ok(0.0);
         };
         score *= super::params_visibility(&params_for(layer.effects(), layer.transition()));
-        siblings = match layer {
+        siblings = match layer.unmatted() {
             TimelineVisualLayer::Composite(shot) => &shot.layers,
             _ => &[],
         };

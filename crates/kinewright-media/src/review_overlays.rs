@@ -32,7 +32,7 @@ use crate::{
     owned_io::PlaybackInputs,
     render::{DecodeStrategy, FrameRenderer, RenderScale},
     review_output::ReviewOutputTiming,
-    review_stills::{TRACK_MATTE_REASON, is_shaped_or_shapes},
+    review_stills::{TRACK_MATTE_REASON, clips_with_mattes},
     timeline::{title_alpha, transition_render_params},
 };
 
@@ -549,10 +549,11 @@ fn compare_overlays(
     // Prepare lightweight per-overlay schedules ONLY (zero per-element raster buffers: Opus B1).
     let mut schedules: Vec<OverlaySchedule> = Vec::with_capacity(all_overlays.len());
     let mut any_unknown_element = false;
+    let with_mattes = clips_with_mattes(frozen_document);
     for overlay in all_overlays {
-        // MO5: a track matte leaves only this overlay unchecked, not the others.
-        let matted = find_clip(frozen_document, overlay.element)
-            .is_some_and(|clip| is_shaped_or_shapes(frozen_document, clip));
+        // MO5: a track matte on the overlay or on a clip around it leaves only
+        // this overlay unchecked, not the others.
+        let matted = (overlay.clip_path().iter()).any(|clip| with_mattes.contains(clip));
         let schedule = if matted {
             Err(TRACK_MATTE_REASON.to_owned())
         } else {

@@ -13,6 +13,7 @@ use super::{
     OverlayElementStatus, OverlayElementSummary, OverlayFinding, OverlayFindingKind,
     OverlayVerificationReport, shots::clip_on_path, shots::expected_frames,
 };
+use crate::review_stills::clips_with_mattes;
 
 /// How much of a name fits beside the other names, in bytes.
 const NAME: usize = 40;
@@ -25,6 +26,7 @@ pub(super) fn of(
     document: &Document,
 ) -> Vec<ReviewedRange> {
     let total = u64::try_from(expectations.output_frames.0).unwrap_or(0);
+    let with_mattes = clips_with_mattes(document);
     let inventories = &expectations.overlays;
     let overlays = (inventories.captions.known())
         .chain(inventories.titles.known())
@@ -34,7 +36,9 @@ pub(super) fn of(
     for overlay in overlays {
         let summary = (report.overlays.iter())
             .find(|it| it.element == overlay.element && it.through == overlay.through);
-        let (result, reason) = verdict(report, overlay, summary, document);
+        let path = overlay.clip_path();
+        let matted = path.iter().any(|clip| with_mattes.contains(clip));
+        let (result, reason) = verdict(report, overlay, summary, (document, matted));
         let mut frames = expected_frames(overlay, expectations, total);
         if let Some(summary) = summary
             && !summary.problem_frames.is_empty()
@@ -44,7 +48,6 @@ pub(super) fn of(
         let Some([start_micros, end_micros]) = micros(&frames, expectations.output_fps) else {
             continue;
         };
-        let path = overlay.clip_path();
         let range = ReviewedRange {
             start_micros,
             end_micros,
@@ -88,7 +91,7 @@ fn verdict(
     report: &OverlayVerificationReport,
     overlay: &ReviewOverlay,
     summary: Option<&OverlayElementSummary>,
-    document: &Document,
+    (document, matted): (&Document, bool),
 ) -> (ReviewRowResult, String) {
     let about: Vec<_> = (report.findings.iter())
         .filter(|it| it.element == Some(overlay.element) && it.through == overlay.through)
@@ -102,7 +105,8 @@ fn verdict(
             (ReviewRowResult::Failed, reason)
         }
         Some(OverlayElementStatus::Unknown) => {
-            let reason = unresolved(overlay)
+            let reason = (matted.then(|| OverlayUnknown::TrackMatte.words()))
+                .or_else(|| unresolved(overlay))
                 .or_else(|| about.iter().find_map(|finding| unmeasured(finding)))
                 .unwrap_or("the export could not be compared with it");
             (ReviewRowResult::Unknown, reason.into())

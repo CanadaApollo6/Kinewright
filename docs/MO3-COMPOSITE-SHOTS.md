@@ -156,12 +156,18 @@ sealed, and the report gives one of these reasons:
 - An adjustment layer is above it inside a shot. An adjustment layer on the main timeline
   that only changes colour is fine.
 - The graphic or a shot around it has a mask, key or reframe.
+- The graphic or a shot around it has a [track matte](MO5-MATTES-AND-KEYS.md), or is on a track
+  that another clip uses as one. This holds for all of its time, also on frames where the matte
+  does nothing or hides it.
 - A layer above it moves with a push, or an adjustment layer above the shot moves or
   reshapes the picture.
 - It is too faint, too small or too covered to tell from the picture behind it.
 
+A layer with a track matte above a graphic is compared like any other layer above it.
+
 In these cases, change the treatment, or break the shot apart and check the graphic on the
-main timeline.
+main timeline. Breaking it apart does not help with a track matte, which is left unchecked
+there too.
 
 **Versions** shows the export as two coloured strips, one for the graphics and one for the
 picture, with a count of each result. Open **All checked and skipped parts** for the times,

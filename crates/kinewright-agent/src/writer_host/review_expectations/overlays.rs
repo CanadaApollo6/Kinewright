@@ -246,13 +246,20 @@ fn shot_bounds(
         output_frames(project.clone(), input.document.fps, rate)
             .map(|it| (!it.is_empty()).then_some(it))
     };
-    let mut visible = Vec::new();
+    let mut visible: Vec<OverlayBoundsRun> = Vec::new();
     for placed in runs.iter().flat_map(|run| &run.placed) {
         if let Some(output) = on_output(&placed.project)? {
-            visible.push(OverlayBoundsRun {
-                output: times(output, rate)?,
-                bounds: placed.bounds,
-            });
+            let output = times(output, rate)?;
+            // A graphic whose track matte is empty for a while has several runs.
+            match visible.last_mut() {
+                Some(last) if last.bounds == placed.bounds && last.output.end == output.start => {
+                    last.output.end = output.end;
+                }
+                _ => visible.push(OverlayBoundsRun {
+                    output,
+                    bounds: placed.bounds,
+                }),
+            }
         }
     }
     if visible.is_empty() {

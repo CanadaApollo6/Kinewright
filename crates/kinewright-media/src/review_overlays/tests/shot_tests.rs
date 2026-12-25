@@ -10,6 +10,7 @@ use crate::{
 };
 
 mod cost;
+mod mattes;
 
 const PLATE: SolidColor = SolidColor {
     r: 30,
@@ -134,26 +135,31 @@ fn expected(document: &Document, pins: &BTreeMap<AssetId, ([u8; 32], u64)>) -> R
             other => panic!("not a graphic: {other:?}"),
         };
         let (element, through) = run.clip_path.split_last().unwrap();
-        let overlay = ReviewOverlay {
+        let known = if kind == OverlayKind::Card {
+            &mut cards
+        } else {
+            &mut titles
+        };
+        let visible = (run.placed.iter()).map(|placed| OverlayBoundsRun {
+            output: at(placed.project.start)..at(placed.project.end),
+            bounds: placed.bounds,
+        });
+        // A graphic is one entry for each place, however many runs it has.
+        if let Some(earlier) = (known.iter_mut()).find(|it| it.clip_path() == run.clip_path) {
+            earlier.cue.end = at(run.project.end);
+            earlier.visible.extend(visible);
+            continue;
+        }
+        known.push(ReviewOverlay {
             element: *element,
             through: through.to_vec(),
             kind,
             cue: at(run.project.start)..at(run.project.end),
-            visible: (run.placed.iter())
-                .map(|placed| OverlayBoundsRun {
-                    output: at(placed.project.start)..at(placed.project.end),
-                    bounds: placed.bounds,
-                })
-                .collect(),
+            visible: visible.collect(),
             text,
             pixels,
             sourced: false,
-        };
-        if kind == OverlayKind::Card {
-            cards.push(overlay);
-        } else {
-            titles.push(overlay);
-        }
+        });
     }
     let inventory = |mut known: Vec<ReviewOverlay>| {
         if known.is_empty() {

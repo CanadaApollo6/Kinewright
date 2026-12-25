@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use kinewright_core::{
-    BlendMode, Clip, ClipId, Document, MediaKind, TimeCode, Title, TitlePixelBounds, TrackKind,
-    output_review::OverlayUnknown, title_layout,
+    AssetId, BlendMode, Clip, ClipId, Document, MediaKind, TimeCode, Title, TitlePixelBounds,
+    TrackKind, output_review::OverlayUnknown, title_layout,
 };
 
 use crate::compositor::{LayerParams, params_for};
@@ -15,6 +15,7 @@ use crate::render::shot_raster;
 use crate::review_geometry::{
     Extent, OverlayGeometry, effect_parameters_reshape, project, review_layer_reshapes_below_at,
 };
+use crate::review_shots::ShotPicture;
 use crate::timeline::{TimelineVisualLayer, TransitionRenderParams};
 
 /// Which pixels of the export a graphic may touch, or why nobody can say.
@@ -49,7 +50,8 @@ impl<'a> ShotOverlayPlacer<'a> {
     }
 
     /// Place the graphic at the end of `path` in the frame `layers` resolves.
-    /// `None` when it is no graphic, or none of it can be seen.
+    /// `None` when it is no graphic, or none of it can be seen. No clip on the
+    /// path may have a track matte or shape another: see [`Self::is_graphic`].
     pub(crate) fn place(
         &mut self,
         layers: &[TimelineVisualLayer],
@@ -89,6 +91,19 @@ impl<'a> ShotOverlayPlacer<'a> {
         None
     }
 
+    /// Whether a picture is a title or image card, which the review checks.
+    pub(crate) fn is_graphic(&self, picture: &ShotPicture) -> bool {
+        match picture {
+            ShotPicture::Title | ShotPicture::HiddenByMatte => true,
+            ShotPicture::Media { asset, .. } => self.is_image(*asset),
+            ShotPicture::Solid => false,
+        }
+    }
+
+    fn is_image(&self, asset: AssetId) -> bool {
+        (self.document.asset(asset)).is_some_and(|asset| asset.kind == MediaKind::Image)
+    }
+
     /// Layers above the shot on the main timeline follow the rule of the main
     /// timeline's own titles: only one that moves the picture is in the way.
     fn moved_by_main_layers(
@@ -121,9 +136,9 @@ impl<'a> ShotOverlayPlacer<'a> {
                 });
                 Some(bounds.ok_or(OverlayUnknown::TextLayoutUnavailable))
             }
-            TimelineVisualLayer::Video(video) => (self.document.asset(video.source.asset))
-                .is_some_and(|asset| asset.kind == MediaKind::Image)
-                .then(|| Ok(whole(raster))),
+            TimelineVisualLayer::Video(video) => {
+                self.is_image(video.source.asset).then(|| Ok(whole(raster)))
+            }
             _ => None,
         }
     }
@@ -175,12 +190,13 @@ fn own_unknown(layer: &TimelineVisualLayer, blend: BlendMode) -> Option<OverlayU
         .then_some(OverlayUnknown::MaskOrKey)
 }
 
-/// What a layer above the graphic in the same shot does to it.
+/// What a layer above the graphic in the same shot does to it. A track matte
+/// leaves less of that layer, and what is left does the same.
 fn upper_unknown(layer: &TimelineVisualLayer) -> Option<OverlayUnknown> {
     let (transition, blend) = treatment(layer);
     if params_for(layer.effects(), transition).opacity <= 0.0 && transition.backdrop.is_none() {
         None
-    } else if matches!(layer, TimelineVisualLayer::Adjustment(_)) {
+    } else if matches!(layer.unmatted(), TimelineVisualLayer::Adjustment(_)) {
         Some(OverlayUnknown::AdjustmentLayer)
     } else if blend != BlendMode::Normal {
         Some(OverlayUnknown::BlendMode)

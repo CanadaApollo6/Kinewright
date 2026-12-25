@@ -210,6 +210,9 @@ pub enum OverlayUnknown {
     AdjustmentLayer,
     /// Inside a composite shot, under a mask, key, reframe or unknown effect.
     MaskOrKey,
+    /// The graphic or a clip around it has a track matte, or is on a track
+    /// that shapes another clip.
+    TrackMatte,
 }
 
 impl OverlayUnknown {
@@ -227,6 +230,7 @@ impl OverlayUnknown {
             Self::BlendMode => "it is under a blend mode",
             Self::AdjustmentLayer => "it is under an adjustment layer",
             Self::MaskOrKey => "it is under a mask, key or reframe",
+            Self::TrackMatte => "a track matte changes how it looks",
         }
     }
 }

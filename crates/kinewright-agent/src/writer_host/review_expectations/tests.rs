@@ -1650,6 +1650,77 @@ fn mo3_text_inside_a_shot_is_expected_where_the_shot_puts_it() {
     assert!(!record.overlays.is_resolved());
 }
 
+/// A title a track matte touches keeps its time and says why nobody can check
+/// it, on frames where the matte is empty too. The recording in the matte's
+/// place is expected only where it is drawn.
+#[test]
+fn mo5_a_title_in_a_shot_with_a_matte_is_expected_and_unresolved() {
+    let (document, shown) = shot_document();
+    let shaped = |document: &mut Document, clip: ClipId, track: u64| {
+        let shots = document
+            .composites
+            .iter_mut()
+            .flat_map(|shot| &mut shot.tracks);
+        (document.tracks.iter_mut().chain(shots))
+            .flat_map(|track| &mut track.clips)
+            .find(|it| it.id == clip)
+            .unwrap()
+            .track_matte = Some(kinewright_core::TrackMatte {
+            track: TrackId(track),
+            channel: kinewright_core::MatteChannel::Alpha,
+            invert: false,
+        });
+    };
+    let bounds = |document: &Document| {
+        let manifest = manifest(document);
+        let record = derive(document, &manifest, &[], &annotations()).unwrap();
+        assert_eq!(
+            record.overlays.is_resolved(),
+            record
+                .overlays
+                .titles
+                .known()
+                .all(|title| title.visible[0].bounds.is_ok())
+        );
+        let overlays = (record.overlays.titles.known())
+            .filter(|title| title.element == ClipId(3))
+            .map(|title| {
+                let first = title.visible.first().unwrap();
+                let whole = title.visible.len() == 1 && first.output == title.cue;
+                (title.through.clone(), whole, first.bounds.err())
+            })
+            .collect::<Vec<_>>();
+        (overlays, nested(&record, ReviewLane::Video).len())
+    };
+    let matte = Some(OverlayUnknown::TrackMatte);
+    let both = |first, second| {
+        vec![
+            (vec![shown[0]], true, first),
+            (vec![shown[1]], true, second),
+        ]
+    };
+    assert_eq!(bounds(&document), (both(None, None), 2));
+
+    // On the title, from a picture there for only part of its time.
+    let mut on_title = document.clone();
+    let shape = track(90, vec![title(91, 5, "O", false)]);
+    on_title.composites[0].tracks.push(shape.clone());
+    shaped(&mut on_title, ClipId(3), 90);
+    on_title.validate().unwrap();
+    let (seen, recordings) = bounds(&on_title);
+    assert_eq!(seen, both(matte, matte));
+    assert_eq!(recordings, 2);
+
+    // On one clip that shows the shot, from a track with nothing on it then.
+    let mut on_shot = document.clone();
+    on_shot.tracks.push(shape);
+    shaped(&mut on_shot, shown[1], 90);
+    on_shot.validate().unwrap();
+    let (seen, recordings) = bounds(&on_shot);
+    assert_eq!(seen, both(None, matte));
+    assert_eq!(recordings, 1, "the hidden recording is not on the output");
+}
+
 /// Nothing hidden or silent inside a shot is expected on the output.
 #[test]
 fn mo3_hidden_and_silent_parts_of_a_shot_are_not_expected() {

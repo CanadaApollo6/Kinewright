@@ -892,10 +892,26 @@ fn render_overlay_reference_still(
 /// Whether a main timeline clip has a track matte, or is on a track some other
 /// clip uses as one. Either way its own picture is not what is on the output.
 pub(crate) fn is_shaped_or_shapes(document: &Document, clip: &Clip) -> bool {
-    clip.track_matte.is_some()
-        || (document.tracks.iter())
-            .filter(|track| track.clips.iter().any(|other| other.id == clip.id))
-            .any(|track| document.timeline().matte_users(track.id).next().is_some())
+    clips_with_mattes(document).contains(&clip.id)
+}
+
+/// Every clip of the project, in shots too, that has a track matte or is on a
+/// track some other clip uses as one, whenever either of them plays. A graphic
+/// inside one of them is not on the output as itself either.
+pub(crate) fn clips_with_mattes(document: &Document) -> BTreeSet<ClipId> {
+    let mut found = BTreeSet::new();
+    for timeline in document.timelines() {
+        let clips = timeline.tracks.iter().flat_map(|track| &track.clips);
+        let used: BTreeSet<_> = clips
+            .filter_map(|clip| clip.track_matte.map(|matte| matte.track))
+            .collect();
+        for track in timeline.tracks {
+            let shapes = used.contains(&track.id);
+            let touched = (track.clips.iter()).filter(|it| shapes || it.track_matte.is_some());
+            found.extend(touched.map(|clip| clip.id));
+        }
+    }
+    found
 }
 
 /// Why the picture of such a clip is not checked on its own.

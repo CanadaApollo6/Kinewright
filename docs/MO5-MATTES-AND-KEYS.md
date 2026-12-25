@@ -81,7 +81,10 @@ gives the matte and what it shows. A scoped editor needs permission for the clip
 track it takes up and for the one it gives up, because each starts or stops being drawn.
 
 A solo render of a clip keeps what shapes it. Studio's version review leaves the picture
-of a matted clip, and of a clip that shapes one, unchecked and says why. Its colour proof
+of a matted clip, and of a clip that shapes one, unchecked and says why. It does so for the
+clip's whole time, whether or not the matte does anything on a given frame, and for every
+[graphic inside a composite shot](MO3-COMPOSITE-SHOTS.md#in-a-studio-version-review) when a clip
+on the way to it has or shapes a matte. It still checks the other graphics. Its colour proof
 covers a clip that shapes another one, because that clip is part of the picture.
 
 ## Rendering

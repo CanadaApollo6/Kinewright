@@ -1,5 +1,7 @@
 //! A graphic inside a composite shot on the stills a reviewer looks at.
-use kinewright_core::{CompositeId, Title, TitlePixelBounds, TitlePosition};
+use kinewright_core::{
+    CompositeId, Title, TitlePixelBounds, TitlePosition, output_review::OverlayUnknown,
+};
 
 use super::*;
 use crate::review_shots::shot_picture_runs;
@@ -67,12 +69,76 @@ fn document() -> Document {
 #[test]
 fn a_graphic_in_a_shot_is_drawn_where_the_export_has_it() {
     let document = document();
-    let dir = TempDirectory::new("review-stills-shots");
-    let out = dir.path("stills.mp4");
-    let timing = export_simple_doc(&document, &out);
     let runs = shot_picture_runs(&document, Some((320, 180)), |_| Ok::<_, MediaError>(()));
     let run = runs.unwrap().into_iter().next().expect("the title's run");
     let bounds = run.placed[0].bounds.expect("known bounds");
+    let stills = stills(&document, Ok(bounds));
+    let still = |kind| stills.iter().find(|still| still.kind == kind).unwrap();
+    let reference = still(ReviewStillKind::OverlayReference);
+    assert!(reference.omitted_overlays.is_empty(), "{reference:?}");
+    let drawn = lit(&reference.rgba8);
+    let exported = lit(&still(ReviewStillKind::DecodedOutput).rgba8);
+    assert!(bounds.contains(drawn), "{drawn:?} is outside {bounds:?}");
+    for (drawn, exported) in [
+        (drawn.left, exported.left),
+        (drawn.top, exported.top),
+        (drawn.right, exported.right),
+        (drawn.bottom, exported.bottom),
+    ] {
+        assert!((drawn - exported).abs() <= 3, "{drawn} and {exported}");
+    }
+}
+
+/// A name that a track matte touches is not drawn as if it were whole, whether
+/// the matte is on the clip that shows its shot or on the name.
+#[test]
+fn a_graphic_with_a_track_matte_is_left_off_and_says_why() {
+    for on_the_name in [false, true] {
+        let mut document = document();
+        let mut shape = document.tracks[0].clips[0].clone();
+        shape.id = ClipId(30);
+        shape.source_range.end = TimeCode(6);
+        let shape = track(30, shape);
+        let shown = &mut document.tracks[1].clips[0];
+        let matte = Some(kinewright_core::TrackMatte {
+            track: TrackId(30),
+            channel: kinewright_core::MatteChannel::Alpha,
+            invert: false,
+        });
+        if on_the_name {
+            document.composites[0].tracks[0].clips[0].track_matte = matte;
+            document.composites[0].tracks.push(shape);
+        } else {
+            shown.track_matte = matte;
+            document.tracks.push(shape);
+        }
+        document.validate().expect("a valid fixture");
+        // Bounds from a review that did not know about the matte.
+        let whole = TitlePixelBounds {
+            left: 0,
+            top: 0,
+            right: 320,
+            bottom: 180,
+        };
+        for bounds in [Ok(whole), Err(OverlayUnknown::TrackMatte)] {
+            let stills = stills(&document, bounds);
+            let omitted: Vec<_> = (stills.iter())
+                .flat_map(|still| &still.omitted_overlays)
+                .map(|it| (it.element, it.reason.as_str()))
+                .collect();
+            assert_eq!(omitted, [(ClipId(2), TRACK_MATTE_REASON)]);
+        }
+    }
+}
+
+/// The export and the reference still of a sample with the name on it.
+fn stills(
+    document: &Document,
+    bounds: Result<TitlePixelBounds, OverlayUnknown>,
+) -> Vec<DecodedReviewStill> {
+    let dir = TempDirectory::new("review-stills-shots");
+    let out = dir.path("stills.mp4");
+    let timing = export_simple_doc(document, &out);
     let at = |frame| ExactMicros::frames(TimeCode(frame), document.fps).unwrap();
     let mut expectations = sample_expectations(10, &[], None);
     expectations.overlays.titles = ReviewInventory::Present {
@@ -83,7 +149,7 @@ fn a_graphic_in_a_shot_is_drawn_where_the_export_has_it() {
             cue: at(2)..at(8),
             visible: vec![OverlayBoundsRun {
                 output: at(2)..at(8),
-                bounds: Ok(bounds),
+                bounds,
             }],
             text: OverlayText::Expected("Jane Doe".into()),
             pixels: OverlayPixels::RenderedText,
@@ -100,32 +166,18 @@ fn a_graphic_in_a_shot_is_drawn_where_the_export_has_it() {
     assert!(sample.overlays.is_empty());
     assert_eq!(sample.in_shots, [vec![ClipId(9), ClipId(2)]]);
 
-    let stills = decode_review_stills_page(
+    decode_review_stills_page(
         File::open(&out).unwrap(),
         &timing,
         &expectations,
-        &document,
+        document,
         &mut |_, _| Err(MediaError::Backend("no cards".into())),
         std::slice::from_ref(sample),
         &cfg,
         &ExportCancellation::default(),
     )
     .unwrap()
-    .stills;
-    let still = |kind| stills.iter().find(|still| still.kind == kind).unwrap();
-    let reference = still(ReviewStillKind::OverlayReference);
-    assert!(reference.omitted_overlays.is_empty(), "{reference:?}");
-    let drawn = lit(&reference.rgba8);
-    let exported = lit(&still(ReviewStillKind::DecodedOutput).rgba8);
-    assert!(bounds.contains(drawn), "{drawn:?} is outside {bounds:?}");
-    for (drawn, exported) in [
-        (drawn.left, exported.left),
-        (drawn.top, exported.top),
-        (drawn.right, exported.right),
-        (drawn.bottom, exported.bottom),
-    ] {
-        assert!((drawn - exported).abs() <= 3, "{drawn} and {exported}");
-    }
+    .stills
 }
 
 /// The rectangle around the bright pixels of a 320 by 180 picture.

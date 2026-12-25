@@ -192,6 +192,33 @@ fn showing_a_problem_opens_the_shot_and_selects_the_layer() {
     assert_eq!(app.focused().position, TimeCode(15));
     assert!(app.show_material_strip, "the timeline is on screen");
 
+    // A track matte that hides the layer makes no difference.
+    let mut matted = (*app.focused().document).clone();
+    let hidden = track(
+        90,
+        vec![Clip::showing(
+            ClipId(91),
+            ClipContent::Title(Title::default()),
+            TimeCode::ZERO..TimeCode(5),
+            TimeCode::ZERO,
+        )],
+    );
+    matted.composites[0].tracks.push(hidden);
+    matted.composites[0].tracks[0].clips[0].track_matte = Some(kinewright_core::TrackMatte {
+        track: TrackId(90),
+        channel: kinewright_core::MatteChannel::Alpha,
+        invert: false,
+    });
+    matted.validate().expect("the fixture is a legal project");
+    assert_eq!(
+        shots_to(&matted, &place.clips),
+        Some(vec![CompositeId(2), CompositeId(1)])
+    );
+    assert_eq!(
+        shots_to(&matted, &[MAIN, INNER, ClipId(91)]),
+        Some(vec![CompositeId(2), CompositeId(1)])
+    );
+
     // From inside a shot too, and to a clip on the main timeline.
     let main = ReviewPlace {
         clips: vec![MAIN],
