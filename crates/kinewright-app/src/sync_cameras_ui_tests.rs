@@ -510,3 +510,67 @@ fn a_relinked_camera_loses_its_old_picture() {
     bench.frame(Vec::new(), egui::Modifiers::NONE);
     assert!(!bench.app.multicam.strip.has_picture(CLOSE));
 }
+
+#[test]
+fn a_huge_typed_offset_is_shown_and_not_a_crash() {
+    for (matched, typed, kept) in [
+        (1_000, "-9999999999999999999", i64::MIN),
+        (-1_000, "9999999999999999999", i64::MAX),
+    ] {
+        let mut bench = Bench::new(recorded());
+        measured(&mut bench, SoundMatch::Matched(offset(matched)));
+        bench.click("sync_offset:2", egui::Modifiers::NONE);
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        bench.frame(vec![egui::Event::Text(typed.into())], egui::Modifiers::NONE);
+        bench.frame(vec![key(egui::Key::Enter)], egui::Modifiers::NONE);
+        bench.frame(Vec::new(), egui::Modifiers::NONE);
+        let Stage::Check(rows) = &bench.app.multicam.dialog.as_ref().unwrap().stage else {
+            panic!("the rows are shown");
+        };
+        assert_eq!(rows[1].offset, kept);
+    }
+}
+
+#[test]
+fn a_refusal_is_forgotten_once_the_playhead_leaves() {
+    let refused = || {
+        let mut bench = Bench::new(placed());
+        bench.go_to(100);
+        bench.click("angle:2", egui::Modifiers::NONE);
+        bench.frame(Vec::new(), egui::Modifiers::NONE);
+        assert_ne!(bench.said(), "", "it stays while nothing changes");
+        bench
+    };
+    let mut bench = refused();
+    bench.go_to(120);
+    bench.frame(Vec::new(), egui::Modifiers::NONE);
+    bench.go_to(100);
+    bench.frame(Vec::new(), egui::Modifiers::NONE);
+    assert_eq!(bench.said(), "");
+
+    // The playhead can also move while the strip is off screen.
+    let mut bench = refused();
+    let _ = bench.ctx.run_ui(egui::RawInput::default(), |_| {});
+    bench.frame(Vec::new(), egui::Modifiers::NONE);
+    assert_eq!(bench.said(), "");
+}
+
+#[test]
+fn what_a_switch_said_is_forgotten_once_the_playhead_leaves() {
+    let mut bench = Bench::new(placed());
+    bench.go_to(250);
+    bench.click("angle:2", egui::Modifiers::NONE);
+    bench.frame(Vec::new(), egui::Modifiers::NONE);
+    assert_eq!(bench.said(), "Close ends before the next cut.");
+    bench.go_to(260);
+    bench.frame(Vec::new(), egui::Modifiers::NONE);
+    bench.go_to(250);
+    bench.frame(Vec::new(), egui::Modifiers::NONE);
+    assert_eq!(bench.said(), "");
+}

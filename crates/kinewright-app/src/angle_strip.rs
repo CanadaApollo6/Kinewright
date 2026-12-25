@@ -66,6 +66,30 @@ impl AngleStrip {
                 }
             })
     }
+
+    /// Drop the last switch's words once the playhead or the project has moved
+    /// on, or the strip was off screen, so that coming back does not bring them
+    /// back.
+    fn forget_words(
+        &mut self,
+        document: &Document,
+        screen: u64,
+        revision: TimelineRevision,
+        at: TimeCode,
+        frame: u64,
+    ) {
+        let on_screen = self.drawn.is_some_and(|drawn| drawn + 1 >= frame);
+        // A switch the project has not answered yet has nothing to show.
+        let waiting = self.said.as_ref().is_some_and(|said| {
+            said.made.is_some()
+                && said.revision == revision
+                && (said.screen, said.at) == (screen, at)
+        });
+        let current = waiting || self.words(document, screen, revision, at).is_some();
+        if !on_screen || !current {
+            self.said = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -218,9 +242,13 @@ impl KinewrightApp {
         if !has_synced_cameras(&document) {
             return;
         }
-        self.multicam.strip.drawn = Some(ui.ctx().cumulative_frame_nr());
-        self.multicam.strip.forget_replaced(&document);
         let at = self.program_position();
+        let frame = ui.ctx().cumulative_frame_nr();
+        let (screen, revision) = (self.focused().screen_id(), self.focused().revision);
+        let strip = &mut self.multicam.strip;
+        strip.forget_words(&document, screen, revision, at, frame);
+        strip.drawn = Some(frame);
+        strip.forget_replaced(&document);
         let here = angles_at(&document, at);
         self.fetch_angle_pictures(ui.ctx(), &document, here.as_ref(), at);
         self.angle_strip_caption(ui, &document, at);

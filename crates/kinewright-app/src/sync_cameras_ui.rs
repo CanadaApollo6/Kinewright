@@ -616,7 +616,7 @@ fn match_words(document: &Document, row: &Row) -> (String, String, egui::Color32
     };
     let mut detail = Vec::new();
     if let Some(offset) = measured.offset() {
-        let nudged = row.offset - offset.frames(document.fps).0;
+        let nudged = row.offset.saturating_sub(offset.frames(document.fps).0);
         if row.include && nudged != 0 {
             detail.push(format!("moved {nudged:+} by hand"));
         }
