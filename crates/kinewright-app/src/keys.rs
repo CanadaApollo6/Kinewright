@@ -455,6 +455,13 @@ impl KinewrightApp {
                 self.status = "Widen the window to show the timeline and loop a cut.".into();
                 return;
             }
+            let angle = matches!(
+                action,
+                KeyAction::CutToAngle(_) | KeyAction::ChangeShotAngle(_)
+            );
+            if angle && !self.angle_keys_ready(ctx) {
+                return;
+            }
             self.perform_key_action(action);
         }
     }

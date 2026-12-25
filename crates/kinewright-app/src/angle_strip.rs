@@ -1,18 +1,19 @@
 //! The angle strip: every synced camera at the playhead, and the clicks and
 //! keys that cut between them.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use eframe::egui;
 use kinewright_core::{
-    Angle, AngleChange, AngleError, AnglesAt, AssetId, Command, Document, IncidentSubject,
-    MediaKind, TimeCode, TimelineRevision, angles_at, plan_angle_switch,
+    Angle, AngleChange, AngleError, AnglesAt, AssetId, ClipId, Command, Document, IncidentSubject,
+    MediaKind, MediaSourceFingerprint, TimeCode, TimelineRevision, angles_at, plan_angle_switch,
 };
 
 use crate::{
     app::KinewrightApp,
     keys::KeyAction,
     mixer_ui::{record_keyed_rect, record_strip_rect},
+    studio::Mode,
     theme::{self, color, radius, space, type_size},
     timeline_ui::format_timecode,
 };
@@ -30,16 +31,67 @@ pub(crate) struct AngleStrip {
     /// The last picture of each camera, kept while the playhead moves.
     pictures: BTreeMap<AssetId, Picture>,
     said: Option<Said>,
+    /// The frame the strip was last drawn in.
+    drawn: Option<u64>,
+}
+
+impl AngleStrip {
+    /// Drop the pictures of files that a relink has replaced.
+    fn forget_replaced(&mut self, document: &Document) {
+        self.pictures.retain(|id, picture| {
+            document.asset(*id).is_some_and(|asset| {
+                asset.path == picture.path && asset.source_fingerprint == picture.fingerprint
+            })
+        });
+    }
+
+    /// What the last switch had to say, while it is about what is on screen.
+    fn words(
+        &self,
+        document: &Document,
+        screen: u64,
+        revision: TimelineRevision,
+        at: TimeCode,
+    ) -> Option<&Said> {
+        self.said
+            .as_ref()
+            .filter(|said| said.screen == screen && said.at == at)
+            .filter(|said| match said.made {
+                None => said.revision == revision,
+                // The project can still turn a switch down, so its words wait
+                // until the shot is there. An undo goes past them.
+                Some((clip, asset)) => {
+                    said.revision.0 + 1 == revision.0
+                        && document.clip(clip).is_some_and(|clip| clip.asset == asset)
+                }
+            })
+    }
 }
 
 #[cfg(test)]
 impl AngleStrip {
-    pub(crate) fn last_words(&self) -> &str {
-        self.said.as_ref().map_or("", |said| &said.text)
+    pub(crate) fn hold_picture(
+        &mut self,
+        asset: &kinewright_core::MediaAsset,
+        texture: egui::TextureHandle,
+    ) {
+        let picture = Picture {
+            path: asset.path.clone(),
+            fingerprint: asset.source_fingerprint.clone(),
+            source_at: TimeCode::ZERO,
+            texture,
+        };
+        self.pictures.insert(asset.id, picture);
+    }
+
+    pub(crate) fn has_picture(&self, asset: AssetId) -> bool {
+        self.pictures.contains_key(&asset)
     }
 }
 
 struct Picture {
+    path: PathBuf,
+    fingerprint: MediaSourceFingerprint,
     source_at: TimeCode,
     texture: egui::TextureHandle,
 }
@@ -47,10 +99,11 @@ struct Picture {
 struct Said {
     screen: u64,
     at: TimeCode,
-    /// The last revision these words are true of. An undo goes past it.
-    until: TimelineRevision,
+    /// The revision the switch was planned at.
+    revision: TimelineRevision,
+    /// The clip a switch made and the camera it shows, or `None` for a refusal.
+    made: Option<(ClipId, AssetId)>,
     text: String,
-    refused: bool,
 }
 
 /// `1` to `9` cut to a camera, and with Shift they change the whole shot. The
@@ -97,21 +150,24 @@ impl KinewrightApp {
         if self.refuse_ja1_manual_edit() {
             return;
         }
-        if self.edit_loop.is_some() {
-            "Close Loop Cut to switch cameras.".clone_into(&mut self.status);
-            return;
-        }
         let document = Arc::clone(self.focused().view());
         let at = self.program_position();
         let screen = self.focused().screen_id();
         let revision = self.focused().revision;
-        let (text, refused) = match plan_angle_switch(&document, at, number, change) {
+        let plan = if self.edit_loop.is_some() {
+            Err("Close Loop Cut to switch cameras.".to_owned())
+        } else {
+            plan_angle_switch(&document, at, number, change)
+                .map_err(|error| refusal(&document, &error))
+        };
+        let (text, made) = match plan {
             Ok(plan) => {
                 let command = Command::DoBatchIfRevision {
                     expected: revision,
                     operations: plan.operations,
                 };
                 if let Err(error) = self.focused_mut().send_manual_command(command) {
+                    self.multicam.strip.said = None;
                     self.note_manual_send_error(
                         error,
                         IncidentSubject::Project,
@@ -119,29 +175,39 @@ impl KinewrightApp {
                     );
                     return;
                 }
-                let done = match change {
-                    AngleChange::CutHere => format!("Cut to {}.", plan.angle),
-                    AngleChange::WholeShot => format!("This shot now shows {}.", plan.angle),
-                };
-                let notes = plan.notes.into_iter();
-                (
-                    std::iter::once(done)
-                        .chain(notes)
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    false,
-                )
+                (plan.notes.join(" "), Some((plan.clip, plan.asset)))
             }
-            Err(error) => (refusal(&document, &error), true),
+            Err(refused) => (refused, None),
         };
-        self.status.clone_from(&text);
         self.multicam.strip.said = Some(Said {
             screen,
             at,
-            until: TimelineRevision(revision.0 + u64::from(!refused)),
+            revision,
+            made,
             text,
-            refused,
         });
+    }
+
+    /// Whether a number key can reach the strip: it is on screen, and no window
+    /// is open over it.
+    pub(crate) fn angle_keys_ready(&self, ctx: &egui::Context) -> bool {
+        let session = self.focused();
+        let now = ctx.cumulative_frame_nr();
+        let drawn = self
+            .multicam
+            .strip
+            .drawn
+            .is_some_and(|frame| frame + 1 >= now);
+        let covered = ctx.memory(|memory| {
+            let layers = memory.areas().visible_layer_ids();
+            layers
+                .iter()
+                .any(|layer| matches!(layer.order, egui::Order::Middle | egui::Order::Foreground))
+        });
+        drawn
+            && !covered
+            && session.studio.mode == Mode::Editor
+            && session.studio.selection.is_none()
     }
 
     /// The strip over the timeline. It is there while the open timeline has
@@ -152,6 +218,8 @@ impl KinewrightApp {
         if !has_synced_cameras(&document) {
             return;
         }
+        self.multicam.strip.drawn = Some(ui.ctx().cumulative_frame_nr());
+        self.multicam.strip.forget_replaced(&document);
         let at = self.program_position();
         let here = angles_at(&document, at);
         self.fetch_angle_pictures(ui.ctx(), &document, here.as_ref(), at);
@@ -197,29 +265,29 @@ impl KinewrightApp {
         }
     }
 
-    fn angle_strip_caption(&mut self, ui: &mut egui::Ui, document: &Document, at: TimeCode) {
-        let screen = self.focused().screen_id();
-        let revision = self.focused().revision;
-        self.multicam
-            .strip
-            .said
-            .take_if(|said| said.screen != screen || said.at != at || said.until < revision);
+    fn angle_strip_caption(&self, ui: &mut egui::Ui, document: &Document, at: TimeCode) {
+        let words = self.multicam.strip.words(
+            document,
+            self.focused().screen_id(),
+            self.focused().revision,
+            at,
+        );
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(format!("Cameras at {}", format_timecode(at, document.fps)))
                     .font(theme::semibold(type_size::CAPTION)),
             );
-            let (text, color) = match &self.multicam.strip.said {
-                Some(said) if said.refused => (said.text.as_str(), color::STATUS_WARNING),
-                Some(said) => (said.text.as_str(), color::TEXT_SECONDARY),
-                None => (
-                    "Click or press 1 to 9 to cut here. Hold Shift to change the whole shot.",
-                    color::TEXT_MUTED,
-                ),
+            let Some(words) = words else {
+                return;
+            };
+            let color = if words.made.is_some() {
+                color::TEXT_SECONDARY
+            } else {
+                color::STATUS_WARNING
             };
             let said = ui.add(
                 egui::Label::new(
-                    egui::RichText::new(text)
+                    egui::RichText::new(&words.text)
                         .size(type_size::CAPTION)
                         .color(color),
                 )
@@ -266,10 +334,15 @@ impl KinewrightApp {
                 self.visual_cache
                     .thumbnail(analysis.as_ref(), asset, source_at, PICTURE_PIXELS);
             if let Some(texture) = texture {
-                self.multicam
-                    .strip
-                    .pictures
-                    .insert(angle.asset, Picture { source_at, texture });
+                self.multicam.strip.pictures.insert(
+                    angle.asset,
+                    Picture {
+                        path: asset.path.clone(),
+                        fingerprint: asset.source_fingerprint.clone(),
+                        source_at,
+                        texture,
+                    },
+                );
             }
         }
     }
@@ -347,16 +420,7 @@ fn angle_card(ui: &mut egui::Ui, angle: &Angle, picture: Option<&Picture>) -> eg
         egui::Stroke::new(1.0, color::BORDER_SUBTLE)
     };
     painter.rect_stroke(rect, radius::SM, stroke, egui::StrokeKind::Inside);
-    response.on_hover_text(if angle.showing {
-        format!("{} is showing", angle.name)
-    } else if has_picture {
-        format!(
-            "Cut to {} here. Shift+click shows it for the whole shot.",
-            angle.name
-        )
-    } else {
-        format!("{} was not recording at this moment", angle.name)
-    })
+    response.on_hover_text(&angle.name)
 }
 
 fn paint_name(painter: &egui::Painter, rect: egui::Rect, angle: &Angle) {
@@ -412,25 +476,27 @@ pub(crate) fn refusal(document: &Document, error: &AngleError) -> String {
             time(start),
             time(end)
         ),
-        AngleError::NoShot(_) => {
-            "No camera is showing here, so there is no shot to change. Leave out Shift to add one."
-                .to_owned()
-        }
+        AngleError::NoShot(_) => "No camera is showing here.".to_owned(),
         AngleError::TrackOccupied(_) => {
             "Another clip is in the way on the cameras\u{2019} track.".to_owned()
         }
-        AngleError::PlaysItsOwnSound => {
-            "This shot plays its own sound, which a switch would change. Put the sound on an \
-             audio track first."
-                .to_owned()
-        }
-        AngleError::InsideTransition(_) => {
-            "A transition is running here. Cut after it ends.".to_owned()
-        }
-        AngleError::FrameRate(name) => format!(
-            "{name}\u{2019}s frame rate has no whole frames that fit this shot. Try a frame \
-             earlier or later."
-        ),
+        AngleError::PlaysItsOwnSound => "This shot plays its own sound.".to_owned(),
+        AngleError::InsideTransition(_) => "A transition is running here.".to_owned(),
+        AngleError::FrameRate(name) => format!("{name} has no matching frame here."),
         other => format!("The cameras were not switched: {other}."),
+    }
+}
+
+#[cfg(test)]
+impl KinewrightApp {
+    pub(crate) fn angle_words(&self) -> String {
+        let session = self.focused();
+        let words = self.multicam.strip.words(
+            session.view(),
+            session.screen_id(),
+            session.revision,
+            self.program_position(),
+        );
+        words.map_or_else(String::new, |said| said.text.clone())
     }
 }

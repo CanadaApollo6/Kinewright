@@ -130,6 +130,8 @@ impl Bench {
                 app.angle_strip(ui);
                 app.synced_cameras_list(ui);
                 app.show_sync_dialog(ui.ctx());
+                app.show_help(ui.ctx());
+                app.show_export_dialog(ui.ctx());
             },
         );
         self.rects = crate::mixer_ui::take_strip_rects();
@@ -164,16 +166,16 @@ impl Bench {
 
     /// Press a digit as a keyboard sends it, where Shift turns it into a sign.
     fn press(&mut self, digit: egui::Key, typed: egui::Key, modifiers: egui::Modifiers) {
-        self.frame(
-            vec![egui::Event::Key {
-                key: typed,
-                physical_key: Some(digit),
-                pressed: true,
-                repeat: false,
-                modifiers,
-            }],
+        let key = |pressed| egui::Event::Key {
+            key: typed,
+            physical_key: Some(digit),
+            pressed,
+            repeat: false,
             modifiers,
-        );
+        };
+        self.frame(vec![key(true)], modifiers);
+        // A key that is never let go counts as repeating.
+        self.frame(vec![key(false)], modifiers);
         self.settle();
     }
 
@@ -195,7 +197,7 @@ impl Bench {
 
     /// What the strip says about the last switch.
     fn said(&self) -> String {
-        self.app.multicam.strip.last_words().to_owned()
+        self.app.angle_words()
     }
 
     fn undo(&mut self) {
@@ -220,26 +222,31 @@ fn a_click_cuts_and_a_shift_click_changes_the_shot_each_as_one_undo() {
     let cut = [(WIDE, 0, 0), (CLOSE, 250, 50), (WIDE, 500, 500)];
     assert_eq!(bench.shots(), cut);
     assert_eq!(bench.document().tracks[1], start.tracks[1], "the sound");
-    assert!(bench.said().contains("Cut to Close"), "{}", bench.said());
+    assert_eq!(bench.said(), "Close ends before the next cut.");
 
     let after_cut = bench.document();
     bench.go_to(300);
     bench.click("angle:1", egui::Modifiers::SHIFT);
-    assert_eq!(bench.said(), "This shot now shows Wide.");
     let whole = [(WIDE, 0, 0), (WIDE, 250, 250), (WIDE, 500, 500)];
     assert_eq!(bench.shots(), whole);
     bench.undo();
     bench.frame(Vec::new(), egui::Modifiers::NONE);
-    assert_eq!(bench.said(), "", "the words went with the switch");
     assert_eq!(bench.document().tracks, after_cut.tracks);
     bench.undo();
     assert_eq!(bench.document().tracks, start.tracks);
+
+    bench.go_to(250);
+    bench.click("angle:2", egui::Modifiers::NONE);
+    assert_ne!(bench.said(), "");
+    bench.undo();
+    assert_eq!(bench.said(), "", "the words went with the switch");
 }
 
 #[test]
 fn the_number_keys_do_the_same_and_shift_is_read_from_the_physical_key() {
     let mut bench = Bench::new(placed());
     bench.go_to(250);
+    bench.frame(Vec::new(), egui::Modifiers::NONE);
     bench.press(egui::Key::Num2, egui::Key::Num2, egui::Modifiers::NONE);
     assert_eq!(bench.shots().len(), 3);
     bench.press(
@@ -401,4 +408,105 @@ fn stopping_or_closing_the_dialog_stops_the_listening() {
     };
     drop(listening);
     assert!(cancellation.is_cancelled());
+}
+
+#[test]
+fn the_number_keys_wait_for_a_strip_that_can_be_seen() {
+    let press = |bench: &mut Bench| {
+        for _ in 0..3 {
+            bench.frame(Vec::new(), egui::Modifiers::NONE);
+        }
+        bench.press(egui::Key::Num2, egui::Key::Num2, egui::Modifiers::NONE);
+    };
+    // Nothing synced: the key does nothing, and says nothing.
+    let mut bench = Bench::new(recorded());
+    press(&mut bench);
+    assert_eq!(bench.said(), "");
+
+    let mut bench = Bench::new(placed());
+    bench.go_to(250);
+    bench.app.help_open = true;
+    press(&mut bench);
+    assert_eq!(bench.shots().len(), 1, "behind Help");
+    bench.app.help_open = false;
+
+    bench.app.export_dialog.open = true;
+    press(&mut bench);
+    assert_eq!(bench.shots().len(), 1, "behind Export");
+    bench.app.export_dialog.open = false;
+
+    let ctx = bench.ctx.clone();
+    bench.app.open_sync_dialog(&ctx);
+    press(&mut bench);
+    assert_eq!(bench.shots().len(), 1, "behind Sync");
+    bench.app.multicam.dialog = None;
+
+    bench.app.focused_mut().studio.mode = Mode::Studio;
+    press(&mut bench);
+    assert_eq!(bench.shots().len(), 1, "in Studio");
+    bench.app.focused_mut().studio.mode = Mode::Editor;
+
+    press(&mut bench);
+    assert_eq!(bench.shots().len(), 3, "and then it cuts");
+}
+
+#[test]
+fn a_recording_that_left_the_project_is_not_measured() {
+    let mut bench = Bench::new(recorded());
+    let ctx = bench.ctx.clone();
+    bench.app.open_sync_dialog(&ctx);
+    let gone = AssetId(99);
+    bench.app.multicam.dialog.as_mut().unwrap().chosen = BTreeSet::from([WIDE, gone]);
+    bench.click("sync_listen", egui::Modifiers::NONE);
+    let dialog = bench.app.multicam.dialog.as_ref().unwrap();
+    assert!(
+        matches!(dialog.stage, Stage::Choose),
+        "one recording is no pair"
+    );
+    assert_eq!(dialog.chosen, BTreeSet::from([WIDE]));
+}
+
+#[test]
+fn a_switch_the_project_turned_down_says_nothing() {
+    let mut bench = Bench::new(placed());
+    bench.go_to(250);
+    bench.frame(Vec::new(), egui::Modifiers::NONE);
+    // Another edit gets there first, and the app has not heard of it yet.
+    let marker = Operation::AddMarker {
+        marker: kinewright_core::Marker {
+            id: kinewright_core::MarkerId(1),
+            position: TimeCode(10),
+            label: "First".into(),
+            color_token: 0,
+        },
+    };
+    bench.app.focused().core.send(Command::Do(marker)).unwrap();
+    bench
+        .app
+        .switch_angle(2, kinewright_core::AngleChange::CutHere);
+    bench.settle();
+    bench.frame(Vec::new(), egui::Modifiers::NONE);
+    assert_eq!(bench.document().markers.len(), 1);
+    assert_eq!(bench.shots().len(), 1);
+    assert_eq!(bench.said(), "");
+}
+
+#[test]
+fn a_relinked_camera_loses_its_old_picture() {
+    let mut bench = Bench::new(placed());
+    let texture = bench.ctx.load_texture(
+        "before",
+        egui::ColorImage::filled([1, 1], egui::Color32::WHITE),
+        egui::TextureOptions::default(),
+    );
+    let mut document = bench.document();
+    bench.frame(Vec::new(), egui::Modifiers::NONE);
+    let strip = &mut bench.app.multicam.strip;
+    strip.hold_picture(document.asset(CLOSE).unwrap(), texture);
+    bench.frame(Vec::new(), egui::Modifiers::NONE);
+    assert!(bench.app.multicam.strip.has_picture(CLOSE));
+    document.media_pool[1].path = "another.mp4".into();
+    bench.app.focused_mut().adopt_document(Arc::new(document));
+    bench.frame(Vec::new(), egui::Modifiers::NONE);
+    assert!(!bench.app.multicam.strip.has_picture(CLOSE));
 }

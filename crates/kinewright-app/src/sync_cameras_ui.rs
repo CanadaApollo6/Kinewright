@@ -140,10 +140,7 @@ impl KinewrightApp {
                 } else {
                     "Sync…".to_owned()
                 };
-                let sync = ui.small_button(label).on_hover_text(
-                    "Line up recordings of one event by their sound. Ctrl+click recordings below \
-                     to choose them first",
-                );
+                let sync = ui.small_button(label);
                 record_strip_rect("sync_open", sync.rect);
                 if sync.clicked() {
                     self.open_sync_dialog(ui.ctx());
@@ -174,20 +171,14 @@ impl KinewrightApp {
                     ui.colored_label(color::TEXT_MUTED, count(cameras.len(), "camera"));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let delete = icons::button(
-                        ui,
-                        Icon::Delete,
-                        "Forget this set. Clips already on the timeline stay",
-                    );
+                    let delete = icons::button(ui, Icon::Delete, "Delete set");
                     record_keyed_rect("sync_delete", group.id.0, delete.rect);
                     if delete.clicked() {
                         self.send_operation(Operation::RemoveSyncGroup {
                             sync_group: group.id,
                         });
                     }
-                    let adjust = ui
-                        .small_button("Adjust…")
-                        .on_hover_text("Change the offsets and names, or measure again");
+                    let adjust = ui.small_button("Adjust…");
                     record_keyed_rect("sync_adjust", group.id.0, adjust.rect);
                     if adjust.clicked() {
                         self.adjust_synced_set(document, group);
@@ -195,10 +186,7 @@ impl KinewrightApp {
                 });
             });
             let Some((picture, sound)) = first_choice else {
-                ui.colored_label(
-                    color::TEXT_MUTED,
-                    "This set needs a camera and a recording with sound.",
-                );
+                ui.colored_label(color::TEXT_MUTED, "No camera with sound to place.");
                 return;
             };
             let (mut picture, mut sound) = self
@@ -214,10 +202,7 @@ impl KinewrightApp {
             member_choice(ui, "Picture", group.id, &cameras, &mut picture);
             member_choice(ui, "Sound", group.id, &sounds, &mut sound);
             self.multicam.placing.insert(group.id, (picture, sound));
-            let add = ui.button("Add to timeline").on_hover_text(
-                "Put this picture and this sound after the last clip. The sound runs on under \
-                 every cut",
-            );
+            let add = ui.button("Add to timeline");
             record_keyed_rect("sync_add", group.id.0, add.rect);
             if add.clicked() {
                 self.add_synced_set(group.id, picture, sound);
@@ -362,6 +347,10 @@ impl KinewrightApp {
             return;
         }
         let document = Arc::clone(&session.document);
+        // An undo can take a recording away while the dialog is open.
+        dialog
+            .chosen
+            .retain(|asset| recordings(&document).any(|held| held.id == *asset));
         let blocked = self.manual_edit_refusal();
         let mut action = Action::Stay;
         egui::Window::new("Sync cameras by sound")
@@ -495,8 +484,6 @@ fn choose(
     chosen: &mut BTreeSet<AssetId>,
     height: f32,
 ) -> Action {
-    ui.label("Choose two or more recordings of the same event. Each needs sound.");
-    ui.add_space(space::ONE);
     egui::ScrollArea::vertical()
         .id_salt("sync-choose")
         .max_height(height)
@@ -522,9 +509,7 @@ fn choose(
     ui.separator();
     let mut action = Action::Stay;
     ui.horizontal(|ui| {
-        let listen = ui
-            .add_enabled(chosen.len() >= 2, egui::Button::new("Measure offsets"))
-            .on_disabled_hover_text("Choose at least two recordings");
+        let listen = ui.add_enabled(chosen.len() >= 2, egui::Button::new("Measure offsets"));
         record_strip_rect("sync_listen", listen.rect);
         if listen.clicked() {
             action = Action::Listen;
@@ -566,13 +551,10 @@ fn check_row(ui: &mut egui::Ui, document: &Document, row: &mut Row) {
     let name = document
         .asset(row.asset)
         .map_or("Missing recording", |asset| asset.name.as_str());
-    let include = ui
-        .add_enabled(
-            row.found != Found::Reference,
-            egui::Checkbox::new(&mut row.include, name),
-        )
-        .on_hover_text("Keep this recording in the set")
-        .on_disabled_hover_text("The others are measured from this recording");
+    let include = ui.add_enabled(
+        row.found != Found::Reference,
+        egui::Checkbox::new(&mut row.include, name),
+    );
     record_keyed_rect("sync_include", id, include.rect);
     let angle = ui.add_enabled(
         row.include,
@@ -586,9 +568,7 @@ fn check_row(ui: &mut egui::Ui, document: &Document, row: &mut Row) {
             ui.spacing_mut().item_spacing.x = space::HALF;
             for (label, by, key) in [("−", -1, "sync_earlier"), ("+", 1, "sync_later")] {
                 if by > 0 {
-                    let frames = ui
-                        .add(egui::DragValue::new(&mut row.offset).suffix(" frames"))
-                        .on_hover_text("Drag, or click to type");
+                    let frames = ui.add(egui::DragValue::new(&mut row.offset).suffix(" frames"));
                     record_keyed_rect("sync_offset", id, frames.rect);
                 }
                 let nudge = ui
@@ -623,11 +603,7 @@ fn check_row(ui: &mut egui::Ui, document: &Document, row: &mut Row) {
 fn match_words(document: &Document, row: &Row) -> (String, String, egui::Color32) {
     let measured = match row.found {
         Found::Reference => {
-            return (
-                "Reference".to_owned(),
-                "The others are measured from it".to_owned(),
-                color::TEXT_SECONDARY,
-            );
+            return ("Reference".to_owned(), String::new(), color::TEXT_SECONDARY);
         }
         Found::Saved => {
             return (
@@ -656,16 +632,14 @@ fn match_words(document: &Document, row: &Row) -> (String, String, egui::Color32
     if let SoundMatch::Matched(offset) = measured {
         let sure = offset.confidence_basis_points / 100;
         return (
-            format!("Match, {sure}% clear of the next best place"),
+            format!("Match {sure}%"),
             detail.join(" · "),
             color::STATUS_SUCCESS,
         );
     }
-    detail.push(if row.include {
-        "Using the offset you set".to_owned()
-    } else {
-        "Tick it to set the offset by hand".to_owned()
-    });
+    if row.include {
+        detail.push("set by hand".to_owned());
+    }
     (
         measured.refusal().unwrap_or_default().to_owned(),
         detail.join(" · "),
@@ -694,9 +668,7 @@ fn finish_buttons(
         if save.clicked() {
             action = Action::Save;
         }
-        let again = ui
-            .button("Choose recordings…")
-            .on_hover_text("Go back, change the recordings and measure again");
+        let again = ui.button("Choose recordings…");
         record_strip_rect("sync_again", again.rect);
         if again.clicked() {
             action = Action::Choose;
