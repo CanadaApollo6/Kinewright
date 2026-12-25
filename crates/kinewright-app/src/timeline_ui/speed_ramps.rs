@@ -24,7 +24,7 @@ const POINT_RADIUS: f32 = 4.0;
 /// A drag shorter than this one way only moves the other way.
 const SLACK: f32 = 3.0;
 /// The height of a clip's name.
-const NAME_STRIP: f32 = 19.0;
+const NAME_STRIP: f32 = 16.0;
 /// The narrowest clip a line is offered on.
 const MINIMUM_WIDTH: f32 = 24.0;
 /// The speed the scale is spread around, and the top of it.
@@ -594,10 +594,10 @@ fn label(
     let y = scale.y(speed);
     let above = y - text.size().y - space::HALF;
     let below = y + space::HALF;
-    let top = if above >= row.rect.top() + NAME_STRIP || below + text.size().y > row.rect.bottom() {
+    let top = if above >= row.rect.top() + NAME_STRIP {
         above
     } else {
-        below
+        below.min(row.rect.bottom() - text.size().y)
     };
     let min = egui::pos2(left + POINT_RADIUS + space::ONE, top);
     let area = egui::Rect::from_min_size(min, text.size());
