@@ -139,6 +139,83 @@ fn a_custom_size_is_typed_and_an_odd_one_is_refused() {
     );
 }
 
+fn checked(bench: &Bench) -> &Checked {
+    let dialog = bench.app.project_settings.as_ref().unwrap();
+    dialog.checked.as_ref().unwrap()
+}
+
+/// Nothing is worked out for a size the project cannot have, or has.
+#[test]
+fn only_a_size_that_can_be_applied_is_worked_out() {
+    let mut bench = open(with_footage());
+    assert_eq!(checked(&bench).change, SizeChange::default());
+    bench.press("project_portrait", SETTINGS);
+    bench.frame(Vec::new(), SETTINGS);
+    assert_eq!(checked(&bench).change.stretched.len(), 1);
+    assert_eq!(checked(&bench).refused, None);
+
+    bench.write_in("project_width", "1441", SETTINGS);
+    bench.frame(Vec::new(), SETTINGS);
+    let (document, checked) = (bench.document(), checked(&bench));
+    assert_eq!(checked.change, SizeChange::default());
+    let refusal = (checked.draft.operation()).apply(&mut Document::clone(&document));
+    assert_eq!(
+        checked.refused,
+        refusal.err().map(|error| error.to_string())
+    );
+}
+
+/// Pulling a side goes over the sizes the project can have.
+#[test]
+fn a_dragged_side_is_even() {
+    let mut bench = open(with_footage());
+    for step in 7..40_u8 {
+        for _ in 0..3 {
+            bench.frame(Vec::new(), SETTINGS);
+        }
+        let at = bench.rect("project_width").unwrap().center();
+        let before = checked(&bench).draft.resolution.0;
+        bench.drag(at, at + egui::vec2(step.into(), 0.0), SETTINGS);
+        bench.frame(Vec::new(), SETTINGS);
+        let after = checked(&bench).draft.resolution.0;
+        assert!(after > before, "{before} to {after}");
+        assert!(after.is_multiple_of(2), "{after}");
+        assert_eq!(checked(&bench).refused, None);
+    }
+}
+
+/// What only the answer can tell, such as a project that grows too large.
+#[test]
+fn a_refusal_that_comes_back_keeps_the_draft_and_allows_another_attempt() {
+    use kinewright_core::undo::Error::DocumentCapacity;
+    use kinewright_core::{BatchError, Event, OpError};
+    use kinewright_project::operation_actor::{Error, Refusal};
+    use kinewright_project::operation_history::Error as HistoryError;
+
+    let mut bench = open(with_footage());
+    bench.press("project_portrait", SETTINGS);
+    let session = bench.app.focused().id;
+    let dialog = bench.app.project_settings.as_mut().unwrap();
+    let operations = vec![dialog.draft.operation()];
+    let error = BatchError::OperationFailed {
+        op_number: 1,
+        error: OpError::TimeOverflow,
+    };
+    for reply in [
+        Ok(Event::BatchRejected { operations, error }),
+        Err(Refusal {
+            error: Error::History(HistoryError::History(DocumentCapacity)),
+            token: None,
+        }),
+    ] {
+        dialog.sent = Some(TimelineRevision(0));
+        dialog.observe_reply(session, &reply);
+        assert_eq!(dialog.sent, None);
+    }
+    apply(&mut bench);
+    assert_eq!(bench.document().resolution, (1_080, 1_920));
+}
+
 #[test]
 fn a_size_chosen_inside_a_shot_is_the_projects() {
     let mut bench = Bench::on(with_footage());

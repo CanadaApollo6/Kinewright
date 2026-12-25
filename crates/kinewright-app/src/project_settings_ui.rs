@@ -10,7 +10,7 @@ use eframe::egui;
 use kinewright_core::{
     Clip, ClipContent, ClipId, Command, CompositeId, Document, FormatCheck, IncidentSubject,
     MAIN_TIMELINE, Operation, PROJECT_SIDE_RANGE, Rational, SizeChange, TimelineRevision,
-    frame_rate_use, size_change,
+    check_format, frame_rate_use, size_change,
 };
 use kinewright_project::operation_actor::Notification;
 
@@ -198,7 +198,12 @@ impl ProjectSettingsDialog {
         self.checked
             .take_if(|checked| checked.revision != revision || checked.draft != draft);
         self.checked.get_or_insert_with(|| {
-            let change = size_change(document, draft.resolution, draft.keep_shapes);
+            let refused = check_format(document, draft.resolution, draft.fps).err();
+            let change = if refused.is_none() {
+                size_change(document, draft.resolution, draft.keep_shapes)
+            } else {
+                SizeChange::default()
+            };
             let clips: HashMap<_, _> = document.every_clip().map(|clip| (clip.id, clip)).collect();
             let name = |timeline, id| layer_name(document, timeline, id, clips.get(&id).copied());
             Checked {
@@ -207,11 +212,7 @@ impl ProjectSettingsDialog {
                 to_check: check_rows(&change, &name),
                 placed: placed_rows(&change, &name),
                 change,
-                refused: draft
-                    .operation()
-                    .apply(&mut document.clone())
-                    .err()
-                    .map(|error| error.to_string()),
+                refused: refused.map(|error| error.to_string()),
             }
         })
     }
@@ -301,12 +302,15 @@ impl ProjectSettingsDialog {
                 let label = ui.label(label);
                 let field = ui
                     .add(
-                        egui::DragValue::new(side)
+                        egui::DragValue::new(&mut *side)
                             .range(PROJECT_SIDE_RANGE)
                             .clamp_existing_to_range(false)
                             .speed(2),
                     )
                     .labelled_by(label.id);
+                if field.dragged() {
+                    *side -= *side % 2;
+                }
                 record_strip_rect(name, field.rect);
             }
             ui.label("pixels");

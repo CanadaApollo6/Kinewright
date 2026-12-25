@@ -296,8 +296,8 @@ pub use operation::{
     is_hold_only_parameter,
 };
 pub use project_format::{
-    FormatCheck, PROJECT_MAX_FPS, PROJECT_SIDE_RANGE, PlacedLayer, SizeChange, frame_rate_use,
-    size_change,
+    FormatCheck, PROJECT_MAX_FPS, PROJECT_SIDE_RANGE, PlacedLayer, SizeChange, check_format,
+    frame_rate_use, size_change,
 };
 pub use qa::{QaIssue, QaReport, QaSeverity, qa_document};
 pub use scopes::{

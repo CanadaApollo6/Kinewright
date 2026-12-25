@@ -271,7 +271,7 @@ impl Bench {
         self.drag(at, at, draw);
     }
 
-    fn drag(&mut self, from: egui::Pos2, to: egui::Pos2, draw: Draw) {
+    pub(crate) fn drag(&mut self, from: egui::Pos2, to: egui::Pos2, draw: Draw) {
         let button = |pos, pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,

@@ -441,3 +441,57 @@ fn the_frame_rate_changes_only_while_nothing_counts_frames() {
         );
     }
 }
+
+/// The dialog asks this instead of trying the edit on a copy of the project.
+#[test]
+fn the_check_says_what_the_operation_says() {
+    let empty = Document {
+        fps: fps(30),
+        composites: vec![
+            shot(1, (1920, 1080), Vec::new()),
+            shot(2, (64, 36), Vec::new()),
+        ],
+        ..Document::default()
+    };
+    let mut documents = vec![project(), empty.clone()];
+    documents.extend(counting_frames(&empty).into_iter().map(|(_, held)| held));
+    let mut odd = project();
+    odd.resolution = (853, 479);
+    documents.push(odd);
+    let sizes = [
+        (1920, 1080),
+        PORTRAIT,
+        (853, 479),
+        (64, 36),
+        (1441, 1080),
+        (16, 16),
+        (14, 14),
+        (8192, 8192),
+        (8194, 1080),
+    ];
+    let rates = [(30, 1), (24_000, 1_001), (240, 1), (241, 1), (1, 1), (1, 2)];
+    let mut refused = 0;
+    for document in &documents {
+        for resolution in sizes {
+            for (numerator, denominator) in rates {
+                let fps = Rational::new(numerator, denominator).unwrap();
+                let said = check_format(document, resolution, fps);
+                for keep_shapes in [false, true] {
+                    let operation = Operation::SetProjectFormat {
+                        resolution,
+                        fps,
+                        keep_shapes,
+                    };
+                    let mut after = document.clone();
+                    assert_eq!(operation.apply(&mut after), said, "{operation:?}");
+                }
+                for open in &document.composites {
+                    let inside = document.opened_at(open.id).unwrap();
+                    assert_eq!(check_format(&inside, resolution, fps), said);
+                }
+                refused += usize::from(said.is_err());
+            }
+        }
+    }
+    assert!(refused > 100, "{refused}");
+}

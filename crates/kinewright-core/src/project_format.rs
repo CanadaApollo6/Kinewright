@@ -21,10 +21,14 @@ pub const PROJECT_MAX_FPS: u32 = 240;
 /// lie before the end of the last clip.
 #[must_use]
 pub fn frame_rate_use(document: &Document) -> Option<&'static str> {
-    let has_clips = |tracks: &[crate::Track]| tracks.iter().any(|track| !track.clips.is_empty());
-    if has_clips(&document.tracks) {
+    let clips_on = |main: bool| {
+        (document.timelines())
+            .filter(|timeline| (timeline.id == MAIN_TIMELINE) == main)
+            .any(|timeline| timeline.tracks.iter().any(|track| !track.clips.is_empty()))
+    };
+    if clips_on(true) {
         Some("clips on the timeline")
-    } else if (document.composites.iter()).any(|shot| has_clips(&shot.tracks)) {
+    } else if clips_on(false) {
         Some("clips in composite shots")
     } else if document
         .timelines()
@@ -61,6 +65,35 @@ fn check_rate(fps: Rational) -> Result<(), OpError> {
     }
 }
 
+/// Why the project cannot be given this format, without changing anything. The
+/// parts that stay as they are can always stay. [`Operation::SetProjectFormat`]
+/// asks the same.
+///
+/// # Errors
+///
+/// Returns the refusal the operation would give.
+///
+/// [`Operation::SetProjectFormat`]: crate::Operation::SetProjectFormat
+pub fn check_format(
+    document: &Document,
+    resolution: (u32, u32),
+    fps: Rational,
+) -> Result<(), OpError> {
+    let main = (document.timelines())
+        .find(|timeline| timeline.id == MAIN_TIMELINE)
+        .unwrap_or_else(|| document.timeline());
+    if resolution != main.resolution {
+        check_size(resolution)?;
+    }
+    if fps != main.fps {
+        check_rate(fps)?;
+        if let Some(holds) = frame_rate_use(document) {
+            return Err(OpError::ProjectRateInUse(holds));
+        }
+    }
+    Ok(())
+}
+
 /// Give the project a size and a rate, whichever timeline `document` is at.
 pub(crate) fn set(
     document: &mut Document,
@@ -69,9 +102,9 @@ pub(crate) fn set(
     keep_shapes: bool,
 ) -> Result<(), OpError> {
     let open = document.enter(MAIN_TIMELINE)?;
+    check_format(document, resolution, fps)?;
     let old = (document.resolution, document.fps);
     if resolution != old.0 {
-        check_size(resolution)?;
         if keep_shapes {
             size::keep_shapes(document, resolution);
         }
@@ -83,10 +116,6 @@ pub(crate) fn set(
         document.resolution = resolution;
     }
     if fps != old.1 {
-        check_rate(fps)?;
-        if let Some(holds) = frame_rate_use(document) {
-            return Err(OpError::ProjectRateInUse(holds));
-        }
         for shot in &mut document.composites {
             if shot.fps == old.1 {
                 shot.fps = fps;
