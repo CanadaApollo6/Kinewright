@@ -23,7 +23,8 @@ use kinewright_core::{
     ExportSettings,
     output_review::{
         CoverageProfileId, RequiredReviewRow, ReviewAnnotations, ReviewCutIdentity,
-        ReviewExpectations, ReviewRowId, ReviewRowResult, ReviewSnapshotId, check_review_coverage,
+        ReviewExpectations, ReviewRowId, ReviewRowResult, ReviewSnapshotId, ReviewedRange,
+        check_review_coverage,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -174,6 +175,9 @@ pub struct ReportedReviewCheck {
     /// Why a row is not Pass, when its checker could say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Which stretches of the export the check looked at, and which it left.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<ReviewedRange>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,6 +431,11 @@ record!(
         }) {
             return Err(BundleError::Corrupt("review check reason".into()));
         }
+        if checks.is_some_and(|checks| {
+            (checks.rows.values()).any(|row| !seal::valid_ranges(&row.ranges, row.result))
+        }) {
+            return Err(BundleError::Corrupt("review check ranges".into()));
+        }
         Ok(())
     }
 );
@@ -480,6 +489,7 @@ pub enum UpdateReviewJob {
         binding: ReviewCheckBinding,
         row: RequiredReviewRow,
         result: ReviewRowResult,
+        ranges: Vec<ReviewedRange>,
     },
     /// A check that errored: the row is Unknown and keeps the reason.
     RecordUnknown {
@@ -820,17 +830,24 @@ impl ProjectBundle {
         update: UpdateReviewJob,
     ) -> Result<(), BundleError> {
         let invalid = || BundleError::Identity("review transition or check binding".into());
-        let (binding, row, result, reason) = match update {
+        let (binding, row, result, reason, ranges) = match update {
             UpdateReviewJob::RecordCheck {
                 binding,
                 row,
                 result,
-            } => (binding, row, result, None),
+                ranges,
+            } => (binding, row, result, None, ranges),
             UpdateReviewJob::RecordUnknown {
                 binding,
                 row,
                 reason,
-            } => (binding, row, ReviewRowResult::Unknown, Some(reason)),
+            } => (
+                binding,
+                row,
+                ReviewRowResult::Unknown,
+                Some(reason),
+                Vec::new(),
+            ),
             _ => return Err(invalid()),
         };
         let ReviewPhase::Checking(checks) = &mut job.phase else {
@@ -839,6 +856,9 @@ impl ProjectBundle {
         if reason.as_deref().is_some_and(|reason| {
             !crate::editorial::valid_text(reason, seal::MAX_REVIEW_FINDING_NOTE)
         }) {
+            return Err(invalid());
+        }
+        if !seal::valid_ranges(&ranges, result) {
             return Err(invalid());
         }
         let request = self.store.read_record::<ReviewRequest>(&job.request_ref)?;
@@ -857,6 +877,7 @@ impl ProjectBundle {
                 attempt: binding.reviewer_attempt.clone(),
                 result,
                 reason,
+                ranges,
             },
         );
         let coverage = checks

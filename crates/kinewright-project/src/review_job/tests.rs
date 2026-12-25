@@ -1115,6 +1115,7 @@ fn c7_record(
                 binding: binding.clone(),
                 row,
                 result: ReviewRowResult::Pass,
+                ranges: Vec::new(),
             },
         )
         .unwrap();
@@ -2005,3 +2006,6 @@ include!("delivery_fix1_tests.rs");
 
 // JA-1 S6 C4: version numbers and the seals `ListVersions` reports.
 include!("s6_c4_tests.rs");
+
+#[path = "range_tests.rs"]
+mod range_tests;
