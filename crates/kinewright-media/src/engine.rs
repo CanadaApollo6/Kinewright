@@ -2153,6 +2153,18 @@ impl Analysis for SessionMedia {
         self.transcripts.timeline_words(document, range)
     }
 
+    fn selected_word(
+        &self,
+        document: &Document,
+        transcript: &Arc<AssetTranscript>,
+        index: usize,
+        selected: Option<ClipId>,
+    ) -> Result<Option<TimeCode>, MediaError> {
+        let _access = self.locator_access()?;
+        self.transcripts
+            .selected_word(document, transcript, index, selected)
+    }
+
     fn request_silence_detection(&self, asset: MediaAsset) {
         let Ok(grant) = self.legacy_grant() else {
             return;
