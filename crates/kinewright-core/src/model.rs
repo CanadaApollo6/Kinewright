@@ -436,6 +436,7 @@ impl ClipContent {
         }
     }
 
+    /// Only ordinary frame-based recordings omit the content tag in a file.
     #[must_use]
     pub const fn is_media(&self) -> bool {
         matches!(self, Self::Media)
@@ -455,9 +456,7 @@ impl ClipContent {
         }
     }
 
-    /// Whether `source_range` is a project-frame span rather than a range of
-    /// frames with a rate of their own (every kind but `Media` and
-    /// `Composite`, MO1 R9 / MO2 R5).
+    /// Whether `source_range` is a span of project frames.
     #[must_use]
     pub const fn is_span(&self) -> bool {
         !matches!(
@@ -466,7 +465,7 @@ impl ClipContent {
         )
     }
 
-    /// Whether the clip can carry sound (`Media` and `Composite`).
+    /// Whether the clip can carry sound.
     #[must_use]
     pub const fn can_carry_audio(&self) -> bool {
         matches!(
@@ -484,7 +483,7 @@ impl ClipContent {
         }
     }
 
-    /// Whether the clip references a real asset (`Media` and `Freeze`).
+    /// Whether the clip references a real asset.
     #[must_use]
     pub const fn references_asset(&self) -> bool {
         matches!(self, Self::Media | Self::SampleAudio(_) | Self::Freeze(_))

@@ -46,7 +46,7 @@ pub fn frames_covering_samples(
 }
 
 /// A source selection at its exact timeline position. The source and timeline
-/// have equal lengths. Media measures decoded_frames before the first edit.
+/// have equal lengths. Media measures `decoded_frames` before the first edit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SampleAudio {
@@ -153,13 +153,13 @@ impl SampleAudio {
             .filter(|&n| {
                 n > 0
                     && self.source.end <= self.decoded_frames
-                    && self.decoded_frames <= i64::MAX as u64
+                    && i64::try_from(self.decoded_frames).is_ok()
             })
             .ok_or(OpError::TimeOverflow)?;
         let end = self
             .at
             .checked_add(length)
-            .filter(|&n| n <= i64::MAX as u64)
+            .filter(|&n| i64::try_from(n).is_ok())
             .ok_or(OpError::TimeOverflow)?;
         Ok(self.at..end)
     }

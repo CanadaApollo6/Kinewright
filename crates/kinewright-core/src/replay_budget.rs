@@ -222,6 +222,10 @@ pub(crate) fn operation_owned_bytes(operation: &crate::Operation) -> Result<u64,
             names: None,
             include_keyframes,
         } => inline_command_bytes((*from_clip, *to_clip, *include_keyframes)),
+        Operation::EditSampleAudio {
+            edit: crate::AudioEdit::Shape { gain, .. },
+            ..
+        } => remap_vector_bytes(gain)?,
         Operation::SetClipTimeRemap { clip, remap } => sum([
             inline_command_bytes((*clip, remap.duration, remap.sampling)),
             remap_vector_bytes(&remap.curve.keyframes)?,
@@ -229,7 +233,10 @@ pub(crate) fn operation_owned_bytes(operation: &crate::Operation) -> Result<u64,
             remap.curve.motion.as_ref().map_or(Ok(0), payload)?,
         ])?,
         Operation::InComposite { operation, .. }
-            if matches!(**operation, Operation::SetClipTimeRemap { .. }) =>
+            if matches!(
+                **operation,
+                Operation::SetClipTimeRemap { .. } | Operation::EditSampleAudio { .. }
+            ) =>
         {
             sum([
                 size_of::<Operation>() as u64 + 16,

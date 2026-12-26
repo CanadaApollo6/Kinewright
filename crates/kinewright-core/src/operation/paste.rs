@@ -29,6 +29,11 @@ pub(crate) fn coverage(
 ) -> Result<Covered, OpError> {
     let mut targets = BTreeMap::<TrackId, Vec<Range<TimeCode>>>::new();
     for PastedClip { track, clip } in pasted {
+        // A sample selection cannot authorize clearing its entire picture
+        // frame. Let ordinary track validation reject actual collisions.
+        if clip.sample_audio().is_some() {
+            continue;
+        }
         targets
             .entry(*track)
             .or_default()

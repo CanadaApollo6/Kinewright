@@ -4196,6 +4196,7 @@ fn ripple_delete_clip(doc: &mut Document, clip_id: ClipId) -> Result<(), OpError
             .iter_mut()
             .filter(|clip| clip.timeline_start >= ripple_point)
         {
+            clip.require_frame_edit()?;
             clip.timeline_start = clip
                 .timeline_start
                 .checked_sub(duration)
@@ -4260,6 +4261,7 @@ fn ripple_insert_for_tracks(
             .iter_mut()
             .filter(|clip| clip.timeline_start >= at)
         {
+            clip.require_frame_edit()?;
             clip.timeline_start = clip
                 .timeline_start
                 .checked_add(duration)

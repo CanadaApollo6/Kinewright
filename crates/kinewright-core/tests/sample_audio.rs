@@ -284,3 +284,69 @@ fn converting_linked_sound_preserves_picture_and_undo_restores_legacy_bytes() {
         Err(OpError::InvalidSampleAudio { .. })
     ));
 }
+
+#[test]
+fn pasting_a_sample_cannot_overwrite_an_entire_frame() {
+    let mut doc = project();
+    add(0, 0..1).apply(&mut doc).unwrap();
+    add(3204, 1..2).apply(&mut doc).unwrap();
+    Operation::AddClip {
+        track: TrackId(1),
+        asset: AssetId(1),
+        at: TimeCode(5),
+        source: TimeCode(0)..TimeCode(2),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    let copy = CopiedClips::copy(&doc, &[ClipId(1)].into()).unwrap();
+    let adjacent = copy
+        .paste(&doc, TimeCode(2), ThreePointMode::Overwrite)
+        .unwrap();
+    apply_batch(&mut doc, &adjacent.operations).unwrap();
+    let clips = &doc.tracks[0].clips;
+    assert_eq!(clips[1].sample_audio().unwrap().at, 3203);
+    assert_eq!(clips[2].sample_audio().unwrap().at, 3204);
+    let before = doc.clone();
+    let colliding = copy
+        .paste(&doc, TimeCode(5), ThreePointMode::Overwrite)
+        .unwrap();
+    assert!(apply_batch(&mut doc, &colliding.operations).is_err());
+    assert_eq!(doc, before);
+}
+
+#[test]
+fn frame_ripple_respects_sound_track_sync_lock_without_rounding() {
+    let mut doc = project();
+    add(3204, 0..1).apply(&mut doc).unwrap();
+    doc.tracks[0].sync_lock = true;
+    Operation::AddTrack {
+        track: Track {
+            id: TrackId(2),
+            kind: TrackKind::Video,
+            name: None,
+            sync_lock: true,
+            clips: vec![],
+        },
+    }
+    .apply(&mut doc)
+    .unwrap();
+    let ripple = Operation::RippleInsertGap {
+        track: TrackId(2),
+        at: TimeCode(1),
+        duration: TimeCode(1),
+    };
+    let before = doc.clone();
+    assert!(matches!(
+        ripple.apply(&mut doc),
+        Err(OpError::InvalidSampleAudio { .. })
+    ));
+    assert_eq!(doc, before);
+    Operation::SetTrackSyncLock {
+        track: TrackId(1),
+        locked: false,
+    }
+    .apply(&mut doc)
+    .unwrap();
+    ripple.apply(&mut doc).unwrap();
+    assert_eq!(doc.tracks[0].clips, before.tracks[0].clips);
+}
