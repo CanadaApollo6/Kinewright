@@ -566,12 +566,12 @@ keeps the nearest key value outside that range. Scrub through turns and
 zooms to check the framing. A graphic placed far from the subject can
 swing out of view.
 
-For a mask or colour window, add the effect first. Choose the last enabled
-mask or an active colour window. Create the window in the Inspector first.
-Animating the window count alone cannot create a slot for a link.
-Use the effect ID to tell windows on
-different colour nodes apart. **W0** is the first window on each node.
-The centre follows the subject directly.
+For a mask, choose the last enabled mask effect. If it has windows,
+choose the one you want to follow the subject. For a colour correction,
+choose an active window on the colour node. Create windows in the Inspector
+before linking them. Animating the count alone cannot create a slot for a link.
+**W0** is the first window on each effect. Check the effect ID when several
+nodes have a W0. The centre follows the subject directly.
 Keep the clip and effect enabled and the layer transform fixed across the
 overlap. Avoid spatial transitions during that interval. Kinewright accounts
 for scale, rotation, anchor and position when it maps the centre into the
@@ -587,9 +587,10 @@ For masks and colour windows, changes to clip or effect activation, spatial
 transitions, bypass or matte settings can also block corrections. Check
 whether another mask on the clip has taken over, or whether the matte's
 enable switch, window count or mix changed. Animating the count can hide
-a window without deleting its keys. Detach all linked windows on a colour
-node before resetting the node or removing a window. Removing one
-renumbers the windows that follow it.
+a window without deleting its keys. Before removing a window, detach all
+linked windows on that mask or colour node. Removing a window renumbers
+the ones that follow it. Detach linked windows before resetting a colour
+node, too.
 
 Moving, trimming or removing the source stops reuse, even if the trim falls
 outside the tracked range. Changing the source's speed, framing, enabled
@@ -632,14 +633,18 @@ To attach clip 3 without a new analysis, use the revision after the save.
 }
 ```
 
-For a mask, use `{"kind":"mask","effect":5}`. For the first colour window,
-use `{"kind":"matte_window","effect":6,"window":0}`. Window indices start at
-zero. Choose the actual effect ID on the selected clip.
+Use the effect ID on the selected clip. Window indices start at zero.
+
+| Target | Value of `target` |
+| --- | --- |
+| Older single-shape mask without windows | `{"kind":"mask","effect":5}` |
+| First window of a mask | `{"kind":"mask_window","effect":5,"window":0}` |
+| First window of a colour node | `{"kind":"matte_window","effect":6,"window":0}` |
 
 Use `correct` with the complete replacement `corrections` list. It searches for a
 lost subject in the same way as a new track. Check `held_frames`,
 `recovered_frames` and `carried_pose_frames` before committing. Use `detach` with
-`clip`, `effect` and, for a colour window, `window`. Use `remove` for an
+`clip`, `effect` and, for a mask or colour window, `window`. Use `remove` for an
 unused track. Each of these actions also takes `name` and `expected_revision`.
 
 ### Reuse a lower third with a new name
