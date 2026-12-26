@@ -6,7 +6,7 @@ use std::fs::File;
 
 use kinewright_core::{
     AUDIO_EDIT_RATE, AudioLoudness, AudioMix, Clip, ExactMicros, ExportCancellation, MediaError,
-    SampleAudio, TrackId,
+    SampleAudio, SpectralCorrection, TrackId,
 };
 
 use super::plan::{AudioPart, Plan, samples_at};
@@ -484,6 +484,18 @@ fn scan_sources(
     Ok(sources)
 }
 
+// Rounding a trim to the artifact rate can move it across a repair edge.
+// Test the exact half-open interval and keep the original synthesis bounds.
+fn overlaps_repair(
+    repair: &SpectralCorrection,
+    source: &kinewright_core::output_review::ReviewSpan,
+) -> bool {
+    let at =
+        |frame: u64| ExactMicros::new(u128::from(frame) * 1_000_000, u64::from(AUDIO_EDIT_RATE));
+    !(at(repair.frames.end).is_ok_and(|end| end <= source.start)
+        || at(repair.frames.start).is_ok_and(|start| source.end <= start))
+}
+
 #[allow(clippy::too_many_arguments, reason = "one part's decode context")]
 fn decode_part(
     inputs: &ReviewScanInputs<'_>,
@@ -527,7 +539,9 @@ fn decode_part(
     part.clock.read(
         (asset, &certified),
         (rate, output.channels),
-        leaf.sample_audio().and_then(SampleAudio::spectral_repair),
+        leaf.sample_audio()
+            .and_then(SampleAudio::spectral_repair)
+            .filter(|repair| overlaps_repair(repair, &segment.source)),
         source_start..source_end,
         cancellation,
         |mut chunk| {
@@ -597,6 +611,27 @@ pub(super) fn first_hop(sample: u64, rate: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::HopMeter;
+
+    #[test]
+    fn touching_a_repair_at_either_edge_keeps_the_segment_dry() {
+        let repair = super::SpectralCorrection {
+            frames: 48_000..96_000,
+            band_hz: 2900..3100,
+            attenuation_tenth_db: 120,
+            enabled: true,
+        };
+        let at =
+            |frame: u64| super::ExactMicros::new(u128::from(frame) * 1_000_000, 44_100).unwrap();
+        for (frames, overlaps) in [
+            (0..44_100, false),
+            (88_200..132_300, false),
+            (0..44_101, true),
+            (88_199..132_300, true),
+        ] {
+            let source = at(frames.start)..at(frames.end);
+            assert_eq!(super::overlaps_repair(&repair, &source), overlaps);
+        }
+    }
 
     /// F22: a PTS jump of any size fills at most the hop cap.
     #[test]
