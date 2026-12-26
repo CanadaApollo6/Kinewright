@@ -49,7 +49,8 @@ pub(super) fn measure(
     }
     let exporter = exporter.ok_or("HDR measurement requires the fixture exporter")?;
     let job = settings(document);
-    let dir = TempDirectory::new_in(scratch, "hdr-delivery");
+    let dir = TempDirectory::try_new_in(scratch, "hdr-delivery")
+        .map_err(|error| format!("Cannot create HDR delivery directory: {error}"))?;
     let path = dir.path("chart.mp4");
     let (progress, _) = crossbeam_channel::unbounded();
     let report = exporter

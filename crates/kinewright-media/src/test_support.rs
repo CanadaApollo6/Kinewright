@@ -121,9 +121,17 @@ impl TempDirectory {
     /// Panics if the fixture directory cannot be created.
     #[must_use]
     pub fn new_in(parent: &Path, label: &str) -> Self {
+        Self::try_new_in(parent, label).expect("temporary test directory should be created")
+    }
+
+    /// Create scratch space for a measurement that can report an I/O failure.
+    ///
+    /// # Errors
+    /// Returns the filesystem error if the directory cannot be created.
+    pub fn try_new_in(parent: &Path, label: &str) -> std::io::Result<Self> {
         let path = parent.join(unique_stem(label));
-        fs::create_dir_all(&path).expect("temporary test directory should be created");
-        Self(path)
+        fs::create_dir_all(&path)?;
+        Ok(Self(path))
     }
 
     #[must_use]
