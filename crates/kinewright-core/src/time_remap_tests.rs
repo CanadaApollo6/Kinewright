@@ -319,6 +319,33 @@ fn the_source_range_is_the_frames_shown() {
 }
 
 #[test]
+fn cut_curves_reach_the_same_extremes_as_sampling_every_frame() {
+    let mut random = Random(431);
+    for divisor in [3, u64::MAX] {
+        for _ in 0..512 {
+            let mut remap = random.hand_drawn();
+            let keys = &mut remap.curve.keyframes;
+            for key in keys.iter_mut() {
+                key.value -= 250_000;
+            }
+            remap.fractions = Some(Box::new(TimeRemapFractions {
+                divisor,
+                remainders: keys.iter().map(|_| random.next() % divisor).collect(),
+            }));
+            remap.check().unwrap();
+            // Include the shorter prefix used to check final-frame rounding.
+            let last = remap.duration.0 - 1;
+            for end in [0, (last - 1).max(0), last] {
+                let positions = (0..=end).map(|i| remap.position(TimeCode(i)));
+                let min = positions.clone().min().unwrap();
+                let max = positions.max().unwrap();
+                assert_eq!(remap.places_reached(end), (min, max), "{remap:?} at {end}");
+            }
+        }
+    }
+}
+
+#[test]
 fn every_run_that_shows_a_source_frame_is_found() {
     let mut random = Random(23);
     for _ in 0..4_000 {
