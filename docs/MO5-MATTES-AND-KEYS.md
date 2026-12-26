@@ -211,9 +211,13 @@ project takes the focus.
   names the window and is required when the mask shows windows at the frame the tracking
   starts. For named windows, the tracker accounts for the clip's anchor, position and
   uniform scale. It refuses clips with a parent or parent offset, rotation, unequal
-  axis scales or a placement that changes between samples. It returns the operations
-  at a stated revision, with one key for every sample it trusts, and refuses a track
-  it is not sure of.
+  axis scales or a placement that changes between samples. A named window gets
+  one key per axis for each sample with confidence of at least 5,000 basis points.
+  The planner requires at least two such samples. For an older single-shape mask,
+  omit `window_index`. The planner uses every observation for both axes.
+  Both paths return the centre curves in `curves` and a `prepared_edit_plan`.
+  Review the preview, then pass the plan’s `plan_id` and `expected_revision` to
+  `commit_edit_plan`.
 - The `motion_track` actions attach, detach and correct mask windows.
 - `inspect_grade_matte` measures a mask or a key, and shows it.
 
