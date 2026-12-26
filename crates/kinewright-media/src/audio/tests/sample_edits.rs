@@ -15,12 +15,16 @@ fn fixture(source: &Path, lookahead: bool) -> Document {
 }
 
 fn put(doc: &mut Document, at: u64, source: std::ops::Range<u64>) {
+    put_recording(doc, at, source, 8009);
+}
+
+fn put_recording(doc: &mut Document, at: u64, source: std::ops::Range<u64>, decoded_frames: u64) {
     Operation::AddSampleAudio {
         track: TrackId(1),
         asset: AssetId(1),
         at,
         source,
-        decoded_frames: 8009,
+        decoded_frames,
     }
     .apply(doc)
     .unwrap();
@@ -245,4 +249,140 @@ fn certified_recording_count_and_late_seek_do_not_need_a_locator() {
     lease.go_away(0, 1);
     assert!(count_audio_frames(media.path(), Some(&source), &cancel).is_err());
     assert!(lease.was_missed());
+}
+
+fn device_recording() -> GeneratedMedia {
+    crate::initialize_ffmpeg().unwrap();
+    let pcm = (0..48_000)
+        .flat_map(|n| {
+            let value = f32::from(u8::try_from(n % 239 + 1).unwrap()) / 512.0;
+            [value, -value]
+        })
+        .collect::<Vec<_>>();
+    GeneratedMedia::from_bytes("device-split", "wav", &wav_f32(&pcm, 48_000, 2))
+}
+
+fn playback(doc: &Document, frame: i64, rate: u32) -> Vec<f32> {
+    AudioMixer::open(doc, TimeCode(frame), rate, 2, None)
+        .unwrap()
+        .render_remaining()
+        .unwrap()
+}
+
+fn check_device_split(at: u64, source: std::ops::Range<u64>, cut: u64, rate: u32, shaped: bool) {
+    let recording = device_recording();
+    let mut doc = fixture(recording.path(), false);
+    doc.media_pool[0].duration = TimeCode(25);
+    put_recording(&mut doc, at, source, 48_000);
+    if shaped {
+        edit(
+            &mut doc,
+            1,
+            AudioEdit::Shape {
+                fade_in: 8_000,
+                fade_out: 8_000,
+                gain: vec![
+                    SampleGain {
+                        at: 0,
+                        tenth_db: -100,
+                    },
+                    SampleGain {
+                        at: 12_000,
+                        tenth_db: 0,
+                    },
+                ],
+            },
+        );
+    }
+    let whole = playback(&doc, 0, rate);
+    assert!(whole.iter().any(|&v| v > 0.1));
+    let compare = |doc: &Document, frame| {
+        let start = usize::try_from(frame_to_samples(TimeCode(frame), rate, doc.fps)).unwrap();
+        let expected = &whole[2 * start..];
+        let actual = playback(doc, frame, rate);
+        assert_eq!(expected.len(), actual.len());
+        for (i, (a, b)) in expected
+            .chunks_exact(2)
+            .zip(actual.chunks_exact(2))
+            .enumerate()
+        {
+            assert_eq!(
+                a,
+                b,
+                "{rate} Hz, cut {cut}, seek {frame}, sample {}",
+                start + i
+            );
+        }
+    };
+    edit(&mut doc, 1, AudioEdit::Split { at: cut });
+    for frame in [0, 1, 2, 7, 8] {
+        compare(&doc, frame);
+    }
+    edit(&mut doc, 1, AudioEdit::Join { right: ClipId(2) });
+    compare(&doc, 0);
+}
+
+#[test]
+fn device_split_preserves_the_source_at_44100() {
+    check_device_split(1, 0..48_000, 12_002, 44_100, false);
+}
+
+#[test]
+fn device_split_preserves_a_short_left_piece() {
+    check_device_split(1, 0..48_000, 160, 44_100, false);
+}
+
+#[test]
+fn device_split_preserves_the_rounded_picture_boundary_at_96000() {
+    check_device_split(1, 0..48_000, 1601, 96_000, false);
+}
+
+#[test]
+fn device_split_preserves_the_envelope_at_44100() {
+    check_device_split(0, 0..48_000, 161, 44_100, true);
+}
+
+#[test]
+fn device_split_preserves_offsets_at_all_rates() {
+    for rate in [44_100, 48_000, 96_000] {
+        check_device_split(311, 1_803..46_000, 3_203, rate, true);
+        check_device_split(3_204, 19..46_000, 4_804, rate, true);
+    }
+}
+
+#[test]
+fn device_split_keeps_one_sample_pieces_around_an_impulse() {
+    crate::initialize_ffmpeg().unwrap();
+    let mut pcm = vec![0.0; 8009 * 2];
+    pcm[3200..3202].copy_from_slice(&[0.75, -0.5]);
+    let media = GeneratedMedia::from_bytes("device-impulse", "wav", &wav_f32(&pcm, 48_000, 2));
+    let mut whole = fixture(media.path(), true);
+    put(&mut whole, 1598, 1597..1605);
+    let mut split = whole.clone();
+    for cut in (1599..1606).rev() {
+        edit(&mut split, 1, AudioEdit::Split { at: cut });
+    }
+    for rate in [44_100, 48_000, 96_000] {
+        let expected = playback(&whole, 0, rate);
+        let start = usize::try_from(1598 * rate / 48_000).unwrap();
+        let end = usize::try_from(1606 * rate / 48_000).unwrap();
+        assert_eq!(expected.len(), 2 * end);
+        assert!(expected[2 * start..].iter().any(|&v| v > 0.5));
+        let actual = playback(&split, 0, rate);
+        assert_eq!(actual.len(), 2 * end);
+        assert_eq!(&actual[2 * start..], &expected[2 * start..], "{rate} Hz");
+        let seek = usize::try_from(frame_to_samples(TimeCode(1), rate, whole.fps)).unwrap();
+        assert_eq!(playback(&split, 1, rate), &expected[2 * seek..]);
+    }
+}
+
+#[test]
+fn device_interval_rounding_to_zero_does_not_add_a_picture_of_silence() {
+    let recording = device_recording();
+    let mut doc = fixture(recording.path(), false);
+    doc.media_pool[0].duration = TimeCode(25);
+    put_recording(&mut doc, 0, 0..1, 48_000);
+    assert!(playback(&doc, 0, 44_100).is_empty());
+    assert_eq!(playback(&doc, 0, 48_000).len(), 2);
+    assert_eq!(playback(&doc, 0, 96_000).len(), 4);
 }
