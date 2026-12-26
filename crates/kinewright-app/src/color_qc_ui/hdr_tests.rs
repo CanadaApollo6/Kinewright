@@ -102,7 +102,7 @@ fn hdr_dialog_measures_delivery_light_only_on_request() {
         .proof(
             &mask_source,
             Arc::clone(app.focused().view()),
-            app.color_qc.hdr_request.as_ref().unwrap().1.proof_key(),
+            app.color_qc.proof_request.as_ref().unwrap().1.proof_key(),
         )
         .unwrap();
     assert!(Arc::ptr_eq(&proof, &mask));
@@ -254,7 +254,7 @@ fn hdr_graded_matte_intersects_the_roi_on_the_selected_frame() {
         "{painted}"
     );
 
-    let (_, key) = app.color_qc.hdr_request.as_ref().unwrap();
+    let (_, key) = app.color_qc.proof_request.as_ref().unwrap();
     let document = app.focused().view();
     let proof = app.working_proof_cache.cached_proof().unwrap();
     let matte = app

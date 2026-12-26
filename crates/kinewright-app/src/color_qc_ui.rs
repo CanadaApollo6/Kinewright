@@ -868,7 +868,7 @@ pub(crate) struct ColorQcState {
     current_context: Option<(u64, u64, TimeCode)>,
     current: Option<Measurement>,
     hdr_delivery: Option<hdr::Delivery>,
-    hdr_request: Option<(hdr::Source, ColorQcKey)>,
+    proof_request: Option<(hdr::Source, ColorQcKey)>,
     pending: Option<(u64, ColorQcKey)>,
     active: Option<ActiveWorker>,
     queued: Option<QueuedMeasurement>,
@@ -902,7 +902,7 @@ impl Default for ColorQcState {
             current_context: None,
             current: None,
             hdr_delivery: None,
-            hdr_request: None,
+            proof_request: None,
             pending: None,
             active: None,
             queued: None,
@@ -1028,6 +1028,7 @@ impl ColorQcState {
         request: ColorQcRequest,
     ) {
         let cache = Arc::clone(&source.cache);
+        let binding = source.binding.clone();
         let matte_source: Option<Arc<dyn MatteProofSource>> = key
             .matte
             .map(|_| Arc::new(AnalysisMatteProofSource(Arc::clone(&source.analysis))) as Arc<_>);
@@ -1039,6 +1040,7 @@ impl ColorQcState {
             key,
             request,
         );
+        self.proof_request = Some((binding, key));
     }
 
     /// Latest-request-wins single flight.
@@ -1057,7 +1059,7 @@ impl ColorQcState {
         key: ColorQcKey,
         request: ColorQcRequest,
     ) {
-        self.hdr_request = None;
+        self.proof_request = None;
         self.enqueue(key, move |_| {
             measure_on_worker(
                 source.as_ref(),
@@ -1162,6 +1164,15 @@ impl ColorQcState {
     /// and the caller queues. Single-flight, so at most one delivery
     /// lands per call.
     pub(crate) fn poll(&mut self, revision: TimelineRevision) -> Option<IncidentObservation> {
+        // Revocation also applies to queued results and the Inspector's node
+        // indicators while the QC window is closed. No owner call on paint.
+        if self
+            .proof_request
+            .as_ref()
+            .is_some_and(|(binding, _)| !binding.available())
+        {
+            self.invalidate();
+        }
         let mut noted = None;
         while let Ok(response) = self.response_rx.try_recv() {
             if self.pending != Some((response.generation, response.key))
@@ -1199,7 +1210,7 @@ impl ColorQcState {
         self.queued = None;
         self.pending = None;
         self.current = None;
-        self.hdr_request = None;
+        self.proof_request = None;
         self.error = None;
     }
 
@@ -1391,6 +1402,15 @@ impl KinewrightApp {
             self.color_qc.invalidate();
             self.qc_mask.invalidate();
         }
+        let source = ProofSource::for_session(self.focused());
+        if self
+            .color_qc
+            .proof_request
+            .as_ref()
+            .is_some_and(|(bound, _)| *bound != source || !source.available())
+        {
+            self.color_qc.invalidate();
+        }
         if !self.color_qc.open {
             return;
         }
@@ -1411,11 +1431,16 @@ impl KinewrightApp {
             return;
         }
         self.color_qc.hdr_delivery = None;
-        if self.color_qc.hdr_request.is_some() {
+        let (roi, matte) = self.color_qc_region();
+        if self
+            .color_qc
+            .proof_request
+            .as_ref()
+            .is_some_and(|(_, key)| key.lane.is_some() || (key.roi, key.matte) != (roi, matte))
+        {
             self.color_qc.invalidate();
         }
         let mut open = self.color_qc.open;
-        let (roi, matte) = self.color_qc_region();
         let mut measure = false;
         let mut per_node = self.color_qc.per_node();
         let mut depth = self.color_qc.depth();
@@ -1437,7 +1462,7 @@ impl KinewrightApp {
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(
-                            !frozen && !pending,
+                            !frozen && !pending && source.available(),
                             egui::Button::new("Measure current frame"),
                         )
                         .clicked()

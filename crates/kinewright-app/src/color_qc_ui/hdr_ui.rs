@@ -74,7 +74,7 @@ impl KinewrightApp {
         let analysis = self.focused().analysis();
         let document = Arc::clone(self.focused().view());
         let cache = Arc::clone(&self.working_proof_cache);
-        self.color_qc.hdr_request = Some((source.clone(), key));
+        self.color_qc.proof_request = Some((source.clone(), key));
         self.color_qc.enqueue(key, move |cancelled| {
             hdr::measure(
                 analysis.as_ref(),
@@ -95,7 +95,7 @@ impl KinewrightApp {
         let key = self.hdr_qc_key();
         if self
             .color_qc
-            .hdr_request
+            .proof_request
             .as_ref()
             .is_some_and(|(prior, requested)| {
                 block.is_some() || source != *prior || key != *requested
