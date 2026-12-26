@@ -369,6 +369,28 @@ fn keyed_crops_follow_or_are_listed() {
 
 /// A square inset stays square: its crop changes by as much as the frame does.
 #[test]
+fn only_animated_shape_dimensions_qualify_the_size_as_a_first_frame() {
+    use crate::{SHAPE_FILL, SHAPE_HEIGHT, SHAPE_OUTLINE_WIDTH, SHAPE_WIDTH};
+    let changes = |kind, field, values| {
+        let look = keyed(effect("shape", &[]), field, values);
+        let clip = at_start(1, ClipContent::Shape(kind), 0, vec![look]);
+        let change = size_change(&stack(vec![clip]), (3840, 2160), true);
+        assert_eq!(change.placed.len(), 1);
+        change.placed[0].moves
+    };
+    let rectangle = ShapeKind::Rectangle;
+    let arrow = ShapeKind::ARROW;
+    assert!(changes(rectangle, SHAPE_WIDTH, [4000, 5000]));
+    assert!(changes(rectangle, SHAPE_HEIGHT, [3000, 4000]));
+    assert!(changes(arrow, SHAPE_WIDTH, [4000, 5000]));
+    assert!(changes(arrow, SHAPE_OUTLINE_WIDTH, [100, 200]));
+    assert!(!changes(rectangle, SHAPE_WIDTH, [4000, 4000]));
+    assert!(!changes(rectangle, SHAPE_FILL[0], [0, 255]));
+    assert!(!changes(rectangle, SHAPE_OUTLINE_WIDTH, [100, 200]));
+    assert!(!changes(arrow, SHAPE_HEIGHT, [3000, 4000]));
+}
+
+#[test]
 fn an_inset_keeps_its_shape() {
     let sizes = effect(
         "transform",

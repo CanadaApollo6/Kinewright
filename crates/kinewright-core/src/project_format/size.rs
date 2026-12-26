@@ -347,7 +347,9 @@ impl Layer<'_> {
 
     fn placed(&self, after: &Clip, carried: Option<&Carried>) -> Option<PlacedLayer> {
         let views = [self.clip, after].map(|clip| View::of(clip, TimeCode::ZERO));
-        let moves = moves(self.clip) || carried.is_some_and(|carried| carried.moves);
+        let moves = moves(self.clip)
+            || shape_changes_size(self.clip)
+            || carried.is_some_and(|carried| carried.moves);
         if !moves
             && !matches!(self.clip.content, ClipContent::Shape(_))
             && carried.is_none()
@@ -608,17 +610,40 @@ fn track_checks(
     }
 }
 
-/// Whether its own keys move, turn or scale a clip.
+fn varies(curve: &crate::AutomationCurve) -> bool {
+    let mut keys = curve.keyframes.iter().map(|key| key.value);
+    keys.next()
+        .is_some_and(|first| keys.any(|key| key != first))
+}
+
+/// Only the transform is passed on to children.
 fn moves(clip: &Clip) -> bool {
     (clip.effects.iter())
         .filter(|effect| effect.name == "transform" && may_apply(effect))
         .any(|effect| {
-            (effect.keyframes.values().chain(&effect.enabled_curve)).any(|curve| {
-                let mut keys = curve.keyframes.iter().map(|key| key.value);
-                keys.next()
-                    .is_some_and(|first| keys.any(|key| key != first))
-            })
+            effect
+                .keyframes
+                .values()
+                .chain(&effect.enabled_curve)
+                .any(varies)
         })
+}
+
+/// Match the two dimensions reported by `ShapeLook::size_in` at frame zero.
+fn shape_changes_size(clip: &Clip) -> bool {
+    let ClipContent::Shape(kind) = clip.content else {
+        return false;
+    };
+    let height = if kind.is_line() {
+        crate::SHAPE_OUTLINE_WIDTH
+    } else {
+        crate::SHAPE_HEIGHT
+    };
+    crate::shape_effect(clip).is_some_and(|look| {
+        [crate::SHAPE_WIDTH, height]
+            .iter()
+            .any(|&name| look.keyframes.get(name).is_some_and(varies))
+    })
 }
 
 fn may_apply(effect: &Effect) -> bool {
