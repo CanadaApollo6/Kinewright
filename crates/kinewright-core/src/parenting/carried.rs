@@ -147,6 +147,44 @@ struct Change<'a> {
     runs: RefCell<HashMap<usize, HashMap<ClipId, usize>>>,
 }
 
+// Compare at the original cut, before either piece was moved. Authored
+// keys on the right count from its new local zero, including hidden keys.
+fn keeps_effects(whole: &Clip, piece: &Clip, at: TimeCode) -> bool {
+    let shift = at.0 - whole.timeline_start.0;
+    let same_curve = |a: &AutomationCurve, b: &AutomationCurve| {
+        a.keyframes.len() == b.keyframes.len()
+            && a.keyframes.iter().zip(&b.keyframes).all(|(a, b)| {
+                crate::Keyframe {
+                    at: TimeCode(a.at.0.saturating_sub(shift)),
+                    ..*a
+                } == *b
+            })
+    };
+    let same_enable = |a: Option<&AutomationCurve>, b: Option<&AutomationCurve>| match (a, b) {
+        (Some(a), Some(b)) => same_curve(a, b),
+        _ => a.is_none() && b.is_none(),
+    };
+    whole.blend_mode == piece.blend_mode
+        && whole.enabled == piece.enabled
+        && whole.track_matte == piece.track_matte
+        && same_enable(
+            whole.enabled_curve.as_deref(),
+            piece.enabled_curve.as_deref(),
+        )
+        && whole.effects.len() == piece.effects.len()
+        && whole.effects.iter().zip(&piece.effects).all(|(a, b)| {
+            a.name == b.name
+                && a.parameters == b.parameters
+                && a.enabled == b.enabled
+                && same_enable(a.enabled_curve.as_ref(), b.enabled_curve.as_ref())
+                && a.keyframes.keys().eq(b.keyframes.keys())
+                && a.keyframes
+                    .values()
+                    .zip(b.keyframes.values())
+                    .all(|(a, b)| same_curve(a, b))
+        })
+}
+
 /// The timelines that exist on both sides and hold linked layers.
 fn changes<'a>(before: &'a Document, after: &'a Document) -> impl Iterator<Item = Change<'a>> {
     let linked = |timeline: Timeline<'_>| timeline.video_clips().any(|clip| clip.parent.is_some());
@@ -235,14 +273,16 @@ impl<'a> Change<'a> {
             .min_by_key(|(whole, adjoining, cut)| {
                 let same_parent = self.same_parent(whole, layer);
                 let meets_cut = *adjoining || self.cover_ends_at_cut(track, cut.start, layer.id);
-                // A paste can duplicate a whole tail. Give the frames to
-                // the piece that stayed nearer their cut. A more distant
-                // copy breaks ties where both cuts look alike.
+                // A pasted copy can be closer than the moved original.
+                // Prefer the parent and effects inherited at the cut.
+                // Distance breaks ties between otherwise identical pieces.
                 let distance = cut.start.0.abs_diff(layer.timeline_start.0);
                 let claimed = self.claimed_by(track, originals, cut);
                 (
                     !same_parent,
                     !(meets_cut && distance == 0),
+                    !self.follows_at_cut(whole, layer, cut.start),
+                    !keeps_effects(whole, layer, cut.start),
                     claimed.is_some_and(|other| other <= distance),
                     !meets_cut,
                     claimed.is_some(),
@@ -250,6 +290,25 @@ impl<'a> Change<'a> {
                 )
             })
             .map(|(whole, _, _)| whole)
+    }
+
+    // A child cut at a join between two parts of its parent follows
+    // the next part. A later cut in the parent can change its ID again.
+    fn follows_at_cut(&self, whole: &Clip, piece: &Clip, at: TimeCode) -> bool {
+        if whole.parent == piece.parent {
+            return true;
+        }
+        let Some(parent) = whole.parent_clip().and_then(|id| self.old.clip(id)) else {
+            return false;
+        };
+        piece
+            .parent_clip()
+            .and_then(|id| self.new.clip(id))
+            .and_then(|parent| self.origin(parent))
+            .is_some_and(|was| {
+                parent.id == was.id
+                    || (self.old.end(parent) == Some(at) && was.timeline_start == at)
+            })
     }
 
     /// The part of the original curve this piece would consume, measured
