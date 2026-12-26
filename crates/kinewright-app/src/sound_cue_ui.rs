@@ -44,6 +44,7 @@ struct Planned {
 pub(crate) struct SoundCueDialog {
     asset: AssetId,
     session: u64,
+    review_generation: u64,
     timeline: CompositeId,
     settings: Settings,
     planned: Option<Planned>,
@@ -141,6 +142,7 @@ impl KinewrightApp {
         self.sound_cue_dialog = Some(SoundCueDialog {
             asset,
             session: session.id,
+            review_generation: self.branch_review_generation,
             timeline: session.open_timeline(),
             settings: Settings {
                 impact_sample: 0,
@@ -186,7 +188,21 @@ impl KinewrightApp {
             return;
         };
         let target = session.position;
-        let blocked = self.sound_cue_block();
+        // A/B suspends dialog polling. A verification that finished during
+        // review no longer authorizes placing the sound on return.
+        if dialog.review_generation != self.branch_review_generation {
+            dialog.review_generation = self.branch_review_generation;
+            dialog.planned = None;
+            dialog.measurement = None;
+        }
+        let mut blocked = self.sound_cue_block();
+        if dialog.settings.exact
+            && blocked.is_none()
+            && let Some(inputs) = &session.studio.manual_inputs
+            && let Err(error) = inputs.check_read_authority()
+        {
+            blocked = Some(error.to_string());
+        }
         if dialog.settings.exact && blocked.is_none() {
             if dialog
                 .measurement
