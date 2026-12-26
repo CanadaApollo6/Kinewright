@@ -17,9 +17,9 @@ use kinewright_core::{
     ColorDescription, ColorNodeKind, ColorTransfer, ColorWheelChannel, ColorWheelsParams,
     CurvePoints, Effect, EffectId, EffectParameterDescriptor, EffectUniform, FrameTexture,
     LinearRgbaImage, LutNodeParams, MATTE_WINDOW_LIMIT, MatteChannel, MatteParams, MatteProofError,
-    MediaError, MonitorProofMetadata, MonitorProofRenderKind, ParamValue, ResolvedCurves, TrackId,
-    TransitionAxis, classify_color_node, color_node_inactive_reason, effect_descriptor,
-    managed_color_node_count,
+    MediaError, MonitorProofMetadata, MonitorProofRenderKind, ParamValue, ResolvedCurves,
+    ShapeKind, TrackId, TransitionAxis, classify_color_node, color_node_inactive_reason,
+    effect_descriptor, managed_color_node_count,
 };
 
 use crate::{
@@ -31,6 +31,7 @@ use crate::{
     lut::{CubeLut, parse_cube_lut},
     lut_store::LutLibrary,
     render::RenderScale,
+    shape::ShapeParams,
     timeline::TransitionRenderParams,
 };
 
@@ -40,7 +41,8 @@ use crate::{
 /// can assert against the very text the pipeline compiles — CC4 4.2 requires a
 /// shader branch for every `ColorNodeKind`, and a test that read a second copy
 /// could not prove that.
-const COMPOSITOR_SHADER_SOURCE: &str = include_str!("compositor.wgsl");
+const COMPOSITOR_SHADER_SOURCE: &str =
+    concat!(include_str!("compositor.wgsl"), include_str!("shape.wgsl"));
 
 const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 // MO1 R2: the six transform words ride after the historical 46, so every
@@ -736,6 +738,11 @@ pub trait CompositorInput {
     fn residency(&self) -> Option<(ResidencyKey, std::sync::Weak<Vec<f16>>)> {
         None
     }
+    /// The shape to draw in place of a picture. It looks as the layer's
+    /// `shape` effect says, and it is never uploaded.
+    fn shape(&self) -> Option<ShapeKind> {
+        None
+    }
 
     fn write_upload(
         &self,
@@ -923,6 +930,8 @@ pub struct Compositor {
     dummy_accumulator: (wgpu::TextureView, Ledgered<()>),
     /// MO2 R14: the validity slot the Push backdrop binds; never written.
     dummy_validity: Ledgered<wgpu::Buffer>,
+    /// What a layer that is no shape binds.
+    no_shape: Ledgered<wgpu::Buffer>,
     /// MO2 R10: per-layer validity slot stride (the storage offset alignment).
     validity_stride: u64,
     /// MO2 R10 (ME11): an all-`Normal` frame's flag slots, recycled (B8).
@@ -1266,6 +1275,7 @@ struct LayerResources {
     _lut_atlas: Arc<LutAtlas>,
     _uniform: Ledgered<wgpu::Buffer>,
     _grade: Ledgered<wgpu::Buffer>,
+    _shape: Option<Ledgered<wgpu::Buffer>>,
     /// MO2 R28: this draw's uniform + grade queue-write staging.
     _staging: Ledgered<()>,
     bind_group: wgpu::BindGroup,
@@ -1415,7 +1425,7 @@ pub(crate) struct LayerParams {
     scale: f32,
     pub(crate) offset_x: f32,
     pub(crate) offset_y: f32,
-    fade_mix: f32,
+    pub(crate) fade_mix: f32,
     fade_white: f32,
     crop_left: f32,
     crop_right: f32,
@@ -1700,6 +1710,17 @@ impl Compositor {
                     },
                     count: None,
                 },
+                // The shape this layer is, or zeroes.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(ShapeParams::BYTES as u64),
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1767,6 +1788,13 @@ impl Compositor {
             mapped_at_creation: false,
         });
         let dummy_validity = gpu.charge_buffer(dummy_validity);
+        // Never written, so it stays the zeroes it is made with.
+        let no_shape = gpu.charge_buffer(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Kinewright compositor empty shape"),
+            size: ShapeParams::BYTES as u64,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        }));
         let validity_stride = u64::from(device.limits().min_storage_buffer_offset_alignment).max(4);
         Self {
             gpu,
@@ -1783,6 +1811,7 @@ impl Compositor {
             upload_ring: Mutex::default(),
             dummy_accumulator,
             dummy_validity,
+            no_shape,
             validity_stride,
             flag_pool: Mutex::new(None),
             accumulator_copies: AtomicU64::new(0),
@@ -2450,6 +2479,8 @@ impl Compositor {
                 mask: clip_matte::last(layer.effects, "mask").map(|mask| (mask, (width, height))),
                 source: if adjustment(layer) {
                     Some(&views[0].1)
+                } else if layer.frame.shape().is_some() {
+                    Some(&self.dummy_accumulator.0)
                 } else {
                     shot.as_ref().map(|(view, _)| view)
                 },
@@ -2648,6 +2679,7 @@ impl Compositor {
             snapshot,
             &self.sampler,
             &params,
+            None,
             atlas,
             &grade,
             &bindings,
@@ -2813,6 +2845,10 @@ impl Compositor {
             + bindings.matte.map_or(0.0, |(_, word)| word);
         let target =
             (bindings.part.as_ref()).map_or((width, height), |part| part.take(&mut params));
+        let shape = (layer.frame.shape()).map(|kind| {
+            ShapeParams::new(kind, layer.effects, &params, (width, height))
+                .on_canvas((width, height), target)
+        });
         let mut grade_bytes = grade_buffer_bytes_for(
             layer.effects,
             library,
@@ -2865,6 +2901,7 @@ impl Compositor {
             &view,
             sampler,
             &params,
+            shape.as_ref(),
             binding.atlas,
             &grade_bytes,
             bindings,
@@ -3100,6 +3137,7 @@ impl Compositor {
         view: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
         params: &LayerParams,
+        shape: Option<&ShapeParams>,
         atlas: Arc<LutAtlas>,
         grade_bytes: &[u8],
         bindings: &LayerBindings<'_>,
@@ -3120,7 +3158,17 @@ impl Compositor {
         });
         let uniform = self.gpu.charge_buffer(uniform);
         self.gpu.queue.write_buffer(&uniform, 0, &params.as_bytes());
-        let staging = grade.size() + UNIFORM_SIZE;
+        let shape = shape.map(|shape| {
+            let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Kinewright compositor shape"),
+                size: ShapeParams::BYTES as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.gpu.queue.write_buffer(&buffer, 0, &shape.as_bytes());
+            self.gpu.charge_buffer(buffer)
+        });
+        let staging = grade.size() + UNIFORM_SIZE + shape.as_ref().map_or(0, |it| it.size());
         let (validity, offset) = bindings.validity;
         let bind_group = self
             .gpu
@@ -3171,6 +3219,13 @@ impl Compositor {
                             (bindings.matte).map_or(&self.dummy_accumulator.0, |(view, _)| view),
                         ),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: shape
+                            .as_deref()
+                            .unwrap_or(&self.no_shape)
+                            .as_entire_binding(),
+                    },
                 ],
             });
         LayerResources {
@@ -3180,6 +3235,7 @@ impl Compositor {
             _lut_atlas: atlas,
             _uniform: uniform,
             _grade: grade,
+            _shape: shape,
             _staging: self.gpu.ledger.charge((), staging),
             bind_group,
         }
@@ -3903,7 +3959,38 @@ impl Compositor {
     }
 }
 
+/// The interval of one source axis that fills the layer. The other axis
+/// stays whole.
+#[derive(Clone, Copy)]
+pub(crate) struct Reframe {
+    pub axis: usize,
+    pub start: f32,
+    pub visible: f32,
+}
+
 impl LayerParams {
+    /// The same cover crop as `fragment_main`, for sources drawn without a texture.
+    pub(crate) fn reframe(&self, source: (u32, u32)) -> Option<Reframe> {
+        let target = self.reframe_aspect;
+        if target <= 0.0 {
+            return None;
+        }
+        let aspect = raster_aspect_of(source);
+        let (axis, focus, visible) = if aspect > target {
+            (0, self.reframe_focus_x, target / aspect)
+        } else if aspect < target {
+            (1, self.reframe_focus_y, aspect / target)
+        } else {
+            return None;
+        };
+        let start = (focus - visible * 0.5).clamp(0.0, 1.0 - visible);
+        Some(Reframe {
+            axis,
+            start,
+            visible,
+        })
+    }
+
     /// The left, right, top and bottom crop, as fractions of the layer.
     pub(crate) const fn crop_insets(&self) -> [f32; 4] {
         [
@@ -4888,6 +4975,8 @@ pub(crate) fn params_for_at(
                 | EffectUniform::DeclickThreshold
                 | EffectUniform::DeclickLookahead
                 | EffectUniform::ColorNode
+                // `ShapeParams` carries a shape's look.
+                | EffectUniform::Shape
                 | EffectUniform::MaskWindow
                 | EffectUniform::PictureEffect => {}
                 EffectUniform::LutPreset => params.lut_preset = value,

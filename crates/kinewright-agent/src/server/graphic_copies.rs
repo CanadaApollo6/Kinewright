@@ -44,13 +44,18 @@ impl FieldInput {
         Ok(match self {
             Self::Layer(field) => field,
             Self::Text { name, text } => Field::Text {
-                clip: graphic_copy::named_layer(shot, &name)?,
+                clip: graphic_copy::named_part(shot, &name)?.clip,
                 value: text,
             },
-            Self::Color { name, color } => Field::Color {
-                clip: graphic_copy::named_layer(shot, &name)?,
-                value: color,
-            },
+            Self::Color { name, color } => {
+                let part = graphic_copy::named_part(shot, &name)?;
+                let (clip, value) = (part.clip, color);
+                if part.outline {
+                    Field::Outline { clip, value }
+                } else {
+                    Field::Color { clip, value }
+                }
+            }
         })
     }
 }

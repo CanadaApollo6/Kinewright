@@ -4,18 +4,14 @@
 //! shot, and everything after it keeps its distance from the end. The work grows
 //! with the number of layers and keys, never with the number of frames.
 
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-    ops::Range,
-};
+use std::{borrow::Cow, collections::BTreeSet, ops::Range};
 
 use kinewright_core::{
     AutomationCurve, Clip, ClipContent, ClipId, CompositeShot, Effect, KeyframeInterpolation,
     Marker, MotionTiming, ProtectedFrames, TimeCode, Title, TrackKind,
 };
 
-use super::{Field, changes_by_layer, check_layer, layers};
+use super::{Changes, Field, Part, changes_by_layer, check_layer, layers, shape};
 
 /// The frames of a shot that a copy can repeat or leave out.
 ///
@@ -38,7 +34,7 @@ pub struct Hold {
 ///
 /// Returns why a copy can only have the original length.
 pub fn hold(shot: &CompositeShot) -> Result<Hold, String> {
-    hold_for_changes(shot, &BTreeMap::new())
+    hold_for_changes(shot, &Changes::new())
 }
 
 /// A field error says nothing about whether the shot can change length.
@@ -50,20 +46,18 @@ pub enum HoldError {
     FixedLength(String),
 }
 
-/// Find the still part on the original clock with the copy's words in place.
+/// Find the still part on the original clock with the copy's words and colours.
 ///
 /// # Errors
 ///
 /// Returns why the fields are invalid or only the original length is available.
 pub fn hold_with_fields(shot: &CompositeShot, changes: &[Field]) -> Result<Hold, HoldError> {
     let changes = changes_by_layer(shot, changes).map_err(HoldError::InvalidFields)?;
-    hold_for_changes(shot, &changes).map_err(HoldError::FixedLength)
+    let draft = shape::recolored(shot, &changes);
+    hold_for_changes(&draft, &changes).map_err(HoldError::FixedLength)
 }
 
-fn hold_for_changes(
-    shot: &CompositeShot,
-    changes: &BTreeMap<ClipId, &Field>,
-) -> Result<Hold, String> {
+fn hold_for_changes(shot: &CompositeShot, changes: &Changes<'_>) -> Result<Hold, String> {
     let still = still_part(shot, changes)?;
     let (spare, _) = spare_frames(shot, &still)?;
     Ok(Hold {
@@ -73,13 +67,12 @@ fn hold_for_changes(
     })
 }
 
-/// The shot at a new length, with frames added or removed just before the end
-/// of its still part. The start of the hold stays at the same frame.
-pub(super) fn retimed(
-    shot: &CompositeShot,
+/// Add or remove frames at the end of the hold and return its first frame.
+pub(super) fn retime(
+    shot: &mut CompositeShot,
     duration: TimeCode,
-    changes: &BTreeMap<ClipId, &Field>,
-) -> Result<(CompositeShot, TimeCode), String> {
+    changes: &Changes<'_>,
+) -> Result<TimeCode, String> {
     let still = still_part(shot, changes)?;
     let (spare, limit) = spare_frames(shot, &still)?;
     let shortest = shot.duration.0 - spare;
@@ -107,21 +100,20 @@ pub(super) fn retimed(
     }
 
     let change = duration.0 - shot.duration.0;
-    let mut copy = shot.clone();
-    copy.duration = duration;
-    for marker in &mut copy.markers {
+    shot.duration = duration;
+    for marker in &mut shot.markers {
         if marker.position.0 >= still.end {
             shift(&mut marker.position, change)?;
         }
     }
-    for track in &mut copy.tracks {
+    for track in &mut shot.tracks {
         if track.kind == TrackKind::Video {
             for clip in &mut track.clips {
                 move_ending(clip, still.end, change)?;
             }
         }
     }
-    Ok((copy, TimeCode(still.start)))
+    Ok(TimeCode(still.start))
 }
 
 /// Move the part of a layer at or after frame `end` of the shot by `change`
@@ -245,7 +237,7 @@ fn spare_frames<'a>(
 /// its words.
 pub(super) fn still_part(
     shot: &CompositeShot,
-    changes: &BTreeMap<ClipId, &Field>,
+    changes: &Changes<'_>,
 ) -> Result<Range<i64>, String> {
     let duration = shot.duration.0;
     if duration <= 0 {
@@ -268,7 +260,7 @@ pub(super) fn still_part(
                 clip.id
             ));
         }
-        let title = titled(clip, changes.get(&clip.id).copied());
+        let title = titled(clip, changes.get(&Part::own(clip.id)).copied());
         let mut moves = layer.moves(title.as_deref());
         if longest_gap(&mut moves, duration).is_none() {
             return Err(format!(

@@ -342,7 +342,7 @@ pub fn required_format_version(
         || document.every_clip().any(|clip| {
             matches!(
                 clip.content,
-                ClipContent::Adjustment | ClipContent::Solid(_)
+                ClipContent::Adjustment | ClipContent::Solid(_) | ClipContent::Shape(_)
             ) || (clip.content.title()).is_some_and(|title| title.lettering.is_some())
                 || clip.blend_mode != BlendMode::Normal
                 || clip.track_matte.is_some()

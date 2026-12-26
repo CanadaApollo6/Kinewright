@@ -3,15 +3,13 @@
 //! This compares text areas on one still frame. It draws no pixels, so two
 //! areas can overlap where no letters touch.
 
-use std::collections::BTreeMap;
-
 use kinewright_core::{
     Clip, ClipId, CompositeShot, Document, Parents, TemplateFields, TimeCode, Title,
     TitlePixelBounds, title_layout,
 };
 use kinewright_media::{OverlayGeometry, project_text_box, review_layer_reshapes_below_at};
 
-use super::{Field, layers, timing};
+use super::{Changes, Field, Part, layers, timing};
 
 /// Two titles whose text areas overlap more with a copy's new words than with
 /// the original ones.
@@ -40,7 +38,7 @@ struct Words {
 pub(super) fn text_overlaps(
     document: &Document,
     copy: &CompositeShot,
-    changes: &BTreeMap<ClipId, &Field>,
+    changes: &Changes<'_>,
     still_start: Option<TimeCode>,
 ) -> Vec<TextOverlap> {
     if !layers(copy).any(|clip| edited(clip, changes).is_some()) {
@@ -106,8 +104,8 @@ pub(super) fn text_overlaps(
     overlaps
 }
 
-fn edited<'a>(clip: &Clip, changes: &BTreeMap<ClipId, &'a Field>) -> Option<&'a str> {
-    let Field::Text { value, .. } = *changes.get(&clip.id)? else {
+fn edited<'a>(clip: &Clip, changes: &Changes<'a>) -> Option<&'a str> {
+    let Field::Text { value, .. } = *changes.get(&Part::own(clip.id))? else {
         return None;
     };
     (clip.content.title()?.text.as_ref() != value).then_some(value)

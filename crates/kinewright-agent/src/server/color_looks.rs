@@ -926,6 +926,9 @@ impl KinewrightMcp {
                 kinewright_media::TimelineVisualLayer::Adjustment(layer) => {
                     (layer.track, layer.clip, None)
                 }
+                kinewright_media::TimelineVisualLayer::Shape(layer) => {
+                    (layer.track, layer.clip, None)
+                }
                 kinewright_media::TimelineVisualLayer::Composite(layer) => {
                     (layer.track, layer.clip, None)
                 }
@@ -953,6 +956,7 @@ impl KinewrightMcp {
                     let content = match &timeline_clip.content {
                         ClipContent::Solid(_) => "solid",
                         ClipContent::Composite(_) => "composite",
+                        ClipContent::Shape(_) => "shape",
                         _ => "adjustment",
                     };
                     active_rendered_layers.push(placed_layer(
@@ -1063,6 +1067,7 @@ impl KinewrightMcp {
                 ClipContent::Title(_)
                 | ClipContent::Adjustment
                 | ClipContent::Solid(_)
+                | ClipContent::Shape(_)
                 | ClipContent::Composite(_) => {
                     return Ok(color_proof_error_result(ColorProofError::RenderFailed {
                         stage: "visual_layer_resolution",
@@ -1464,6 +1469,7 @@ impl KinewrightMcp {
                         ClipContent::Adjustment => "adjustment",
                         ClipContent::Solid(_) => "solid",
                         ClipContent::Composite(_) => "composite",
+                        ClipContent::Shape(_) => "shape",
                     },
                     "asset_id": active_asset.id.0,
                     "source": {

@@ -166,6 +166,7 @@ fn resolved_layer_transform(clip: &Clip, local_at: TimeCode) -> LayerTransform {
 /// the enabled effects (master, per-axis and fine scale; coarse and fine
 /// offsets; rotation; last anchor wins) and `compositor.wgsl`'s vertex stage.
 #[allow(clippy::cast_possible_truncation)]
+#[allow(clippy::cast_precision_loss)]
 pub(crate) fn transform_geometry(
     clip: &Clip,
     at: TimeCode,
@@ -1008,10 +1009,13 @@ impl KinewrightApp {
         if let Some(observation) = self.qc_mask.poll(note_revision) {
             self.note_observation(observation);
         }
-        let overlay = self.matte_overlay_context();
+        let drawing = self.drawing_a_shape();
+        let overlay = (self.matte_overlay_context()).filter(|_| !drawing);
+        let shape = (!drawing && overlay.is_none())
+            .then(|| self.shape_on_picture())
+            .flatten();
         // MO2 R26: the transform overlay yields to an open matte section.
-        let transform_target = overlay
-            .is_none()
+        let transform_target = (!drawing && overlay.is_none() && shape.is_none())
             .then(|| self.transform_drag_target())
             .flatten();
         let matte_texture = overlay
@@ -1043,7 +1047,11 @@ impl KinewrightApp {
             } else {
                 color::TEXT_MUTED
             },
-            viewer_sense(overlay.is_some() || transform_target.is_some()),
+            if drawing || shape.is_some() {
+                egui::Sense::click_and_drag()
+            } else {
+                viewer_sense(overlay.is_some() || transform_target.is_some())
+            },
         );
         // PF1 R-5: the Program picture is the bound preview frame: mark its
         // paint (over the image rect, clipped to the viewer) for the ack.
@@ -1057,6 +1065,14 @@ impl KinewrightApp {
             let caption = ui.painter_at(image_rect);
             let slot = caption.add(egui::Shape::Noop);
             self.stale_caption = Some((caption, slot, image_rect));
+        }
+        if let Some(image_rect) = frame.image_rect {
+            crate::mixer_ui::record_strip_rect("program_picture", image_rect);
+            self.shapes_have_a_picture();
+            if let Some(shape) = &shape {
+                self.handle_shape_drag(ui, &frame.response, image_rect, shape);
+            }
+            self.draw_shape_on_picture(ui, &frame.response, image_rect);
         }
         if let (Some(target), Some(image_rect)) = (&transform_target, frame.image_rect) {
             self.handle_transform_drag(ui, &frame.response, image_rect, target);
@@ -1087,6 +1103,15 @@ impl KinewrightApp {
     /// MO2 R26: the selected video clip's first enabled `transform`, when the
     /// clip is active at the playhead.
     pub(crate) fn transform_drag_target(&self) -> Option<(Clip, EffectId, TimeCode)> {
+        let (clip, local) = self.clip_on_picture()?;
+        let effect = (clip.effects.iter())
+            .find(|effect| effect.name == "transform" && effect.is_enabled_at(local))?;
+        Some((clip.clone(), effect.id, local))
+    }
+
+    /// The selected video clip and its own frame, when it is on the picture at
+    /// the playhead.
+    pub(crate) fn clip_on_picture(&self) -> Option<(&Clip, TimeCode)> {
         let session = self.focused();
         let document = session.view();
         let clip = session.selected_clip.and_then(|id| document.clip(id))?;
@@ -1095,9 +1120,7 @@ impl KinewrightApp {
         let on_video = (document.tracks.iter())
             .any(|t| t.kind == TrackKind::Video && t.clips.iter().any(|c| c.id == clip.id));
         let active = on_video && (0..duration.0).contains(&local.0) && clip.is_enabled_at(local);
-        let effect = (clip.effects.iter())
-            .find(|effect| effect.name == "transform" && effect.is_enabled_at(local))?;
-        active.then(|| (clip.clone(), effect.id, local))
+        active.then_some((clip, local))
     }
 
     /// MO2 R26 (CC5 precedent): drag the layer body to move, a corner to

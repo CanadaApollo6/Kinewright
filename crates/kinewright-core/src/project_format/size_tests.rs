@@ -8,7 +8,8 @@ use super::*;
 use crate::{
     AutomationCurve, Clip, ClipContent, ClipId, CompositeId, CompositeShot, Effect, EffectId,
     Keyframe, KeyframeInterpolation, MatteChannel, MotionFollower, MotionSample, MotionTarget,
-    MotionTrack, SolidColor, TimeCode, Title, TrackId, TrackKind, TrackMatte, TrackMotion,
+    MotionTrack, ShapeKind, SolidColor, TimeCode, Title, TrackId, TrackKind, TrackMatte,
+    TrackMotion,
 };
 
 pub(super) const WIDE: (u32, u32) = (1920, 1080);
@@ -222,9 +223,13 @@ fn a_matte_that_cannot_follow_is_listed() {
         );
     }
     let title = at_start(2, ClipContent::Title(Title::default()), 0, Vec::new());
-    let document = shaped(media(1, 1, vec![]), title);
-    for keep in [false, true] {
-        assert_eq!(checks_when(&document, PORTRAIT, keep), shapes);
+    let look = vec![effect("shape", &[("width_basis_points", 4_000)])];
+    let ellipse = at_start(2, ClipContent::Shape(ShapeKind::Ellipse), 0, look);
+    for matte in [title, ellipse] {
+        let document = shaped(media(1, 1, vec![]), matte);
+        for keep in [false, true] {
+            assert_eq!(checks_when(&document, PORTRAIT, keep), shapes);
+        }
     }
     // They are not on screen together, so nothing is shaped.
     let mut later = media(2, 3, vec![fit((1200, 900), WIDE)]);
@@ -360,6 +365,61 @@ fn keyed_crops_follow_or_are_listed() {
         let after = applied(&document, &format(PORTRAIT, 30, true));
         assert_eq!(after.tracks, document.tracks);
     }
+}
+
+#[test]
+fn only_animated_shape_dimensions_qualify_the_size_as_a_first_frame() {
+    use crate::{SHAPE_FILL, SHAPE_HEIGHT, SHAPE_OUTLINE_WIDTH, SHAPE_WIDTH};
+    let changes = |kind, field, values| {
+        let look = keyed(effect("shape", &[]), field, values);
+        let clip = at_start(1, ClipContent::Shape(kind), 0, vec![look]);
+        let change = size_change(&stack(vec![clip]), (3840, 2160), true);
+        assert_eq!(change.placed.len(), 1);
+        change.placed[0].moves
+    };
+    let rectangle = ShapeKind::Rectangle;
+    let arrow = ShapeKind::ARROW;
+    assert!(changes(rectangle, SHAPE_WIDTH, [4000, 5000]));
+    assert!(changes(rectangle, SHAPE_HEIGHT, [3000, 4000]));
+    assert!(changes(arrow, SHAPE_WIDTH, [4000, 5000]));
+    assert!(changes(arrow, SHAPE_OUTLINE_WIDTH, [100, 200]));
+    assert!(!changes(rectangle, SHAPE_WIDTH, [4000, 4000]));
+    assert!(!changes(rectangle, SHAPE_FILL[0], [0, 255]));
+    assert!(!changes(rectangle, SHAPE_OUTLINE_WIDTH, [100, 200]));
+    assert!(!changes(arrow, SHAPE_HEIGHT, [3000, 4000]));
+}
+
+#[test]
+fn the_size_report_includes_a_shapes_reframe_and_its_moving_focus() {
+    // A square taken from the 1920x1080 frame stretches 432 pixels to
+    // 768. The first focus puts its centre 192 source pixels to the right.
+    let reframe = effect(
+        "reframe",
+        &[
+            ("target_aspect_basis_points", 10_000),
+            ("focus_x_percent", 75),
+        ],
+    );
+    let focus = keyed(reframe, "focus_x_basis_points", [4000, 6100]);
+    let clip = at_start(
+        1,
+        ClipContent::Shape(ShapeKind::Rectangle),
+        0,
+        vec![effect("shape", &[]), focus],
+    );
+    let document = stack(vec![clip]);
+    document.validate().unwrap();
+    let change = size_change(&document, (3840, 2160), false);
+    let [placed] = change.placed.as_slice() else {
+        panic!("missing shape")
+    };
+    assert_eq!(placed.size, [[768, 432], [1536, 864]]);
+    assert_eq!(placed.position, [[341, 0], [683, 0]]);
+    assert!(placed.moves);
+    assert_eq!(
+        layer_places(&document, &BTreeSet::from([ClipId(1)]))[&ClipId(1)],
+        (placed.position[0], placed.size[0])
+    );
 }
 
 /// A square inset stays square: its crop changes by as much as the frame does.
@@ -693,4 +753,163 @@ fn a_matte_that_follows_another_parent_is_looked_at() {
         let found = checks(&document, PORTRAIT);
         assert_eq!(found.contains(&(1, FormatCheck::TrackMatte)), expected);
     }
+}
+
+#[test]
+fn the_size_report_keeps_a_shape_that_grows_from_zero_width() {
+    // The short side stays 1080. A square crop stretches a 432 px shape to
+    // 768 or 1024 pixels, although the widths match at the start of the clip.
+    let geometry = |values| {
+        let look = keyed(effect("shape", &[]), crate::SHAPE_WIDTH, values);
+        let square = effect("reframe", &[("target_aspect_basis_points", 10_000)]);
+        let clip = at_start(
+            1,
+            ClipContent::Shape(ShapeKind::Rectangle),
+            0,
+            vec![look, square],
+        );
+        let document = stack(vec![clip]);
+        document.validate().unwrap();
+        size_change(&document, (2560, 1080), false).placed
+    };
+
+    assert!(geometry([0, 0]).is_empty());
+    assert_eq!(geometry([4000, 4000])[0].size, [[768, 432], [1024, 432]]);
+    let report = geometry([0, 4000]);
+    let [placed] = report.as_slice() else {
+        panic!("missing growing shape");
+    };
+    assert_eq!(placed.size, [[0, 432]; 2]);
+    assert!(placed.moves);
+}
+
+#[test]
+fn a_shape_animated_in_the_same_pixels_is_absent_from_the_resize_report() {
+    for values in [[0, 4000], [2000, 4000], [4000, 5000]] {
+        let look = keyed(effect("shape", &[]), crate::SHAPE_WIDTH, values);
+        let clip = at_start(1, ClipContent::Shape(ShapeKind::Rectangle), 0, vec![look]);
+        let document = stack(vec![clip]);
+        document.validate().unwrap();
+        for to in [(2560, 1080), (1080, 1080)] {
+            let report = size_change(&document, to, false);
+            assert!(
+                report.placed.is_empty(),
+                "{values:?} to {to:?}: {:?}",
+                report.placed
+            );
+        }
+    }
+}
+
+fn assert_shape_moves_between_samples(
+    transform: Effect,
+    last: i64,
+    width: u32,
+    witness: i64,
+    x: [i64; 2],
+) {
+    let report = |transform| {
+        let mut clip = at_start(
+            1,
+            ClipContent::Shape(ShapeKind::Rectangle),
+            0,
+            vec![effect("shape", &[]), transform],
+        );
+        clip.source_range.end = TimeCode(last + 1);
+        let document = stack(vec![clip]);
+        size_change(&document, (width, 1080), false).placed
+    };
+    for frame in [0, last / 2, last] {
+        assert!(report(transform.evaluated_at(TimeCode(frame))).is_empty());
+    }
+    let frozen = report(transform.evaluated_at(TimeCode(witness)));
+    assert_eq!(frozen.len(), 1);
+    assert_eq!(frozen[0].position, x.map(|offset| [offset, 0]));
+
+    let placed = report(transform);
+    assert_eq!(placed.len(), 1);
+    assert_eq!(placed[0].position, [[0, 0]; 2]);
+    assert_eq!(placed[0].size, [[432, 432]; 2]);
+    assert!(placed[0].moves);
+}
+
+#[test]
+fn a_shape_turning_twice_about_an_offset_anchor_moves_in_a_wider_frame() {
+    let pivot = effect("transform", &[("anchor_x_basis_points", 4_000)]);
+    let turn = keyed(pivot, "rotation_centidegrees", [-36_000, 36_000]);
+    assert_shape_moves_between_samples(turn, 40, 2560, 10, [-384, -512]);
+}
+
+#[test]
+fn a_shape_can_move_one_pixel_only_between_samples() {
+    let mut slide = keyed(effect("transform", &[]), "x_basis_points", [0, 8]);
+    slide.keyframes.get_mut("x_basis_points").unwrap().keyframes[1].at = TimeCode(8);
+    assert_shape_moves_between_samples(slide, 8, 2400, 7, [1, 2]);
+}
+
+#[test]
+fn a_wider_frame_only_moves_the_shape_if_its_parent_moves_horizontally() {
+    let child_placement = |axis: &str, last| {
+        let centred = keyed(effect("transform", &[]), "x_basis_points", [0, 0]);
+        let mut slide = keyed(centred, axis, [0, 10]);
+        slide.keyframes.get_mut(axis).unwrap().keyframes[1].at = TimeCode(last);
+        let parent = solid(1, vec![slide]);
+        let mut child = at_start(
+            2,
+            ClipContent::Shape(ShapeKind::Rectangle),
+            0,
+            vec![effect("shape", &[])],
+        );
+        child.source_range.end = TimeCode(last + 1);
+        child.parent = Some(Box::new(crate::ParentLink {
+            clip: Some(ClipId(1)),
+            ..crate::ParentLink::default()
+        }));
+        let document = stack(vec![parent, child]);
+        size_change(&document, (2560, 1080), false)
+            .placed
+            .into_iter()
+            .find(|placed| placed.clip == ClipId(2))
+    };
+    for last in [40, 1_000_000] {
+        let horizontal = child_placement("x_percent", last).unwrap();
+        assert_eq!(horizontal.position, [[0, 0]; 2]);
+        assert!(horizontal.moves);
+        assert_eq!(child_placement("y_percent", last), None);
+    }
+}
+
+#[test]
+fn a_shape_only_follows_the_part_of_its_grandparents_slide_that_it_shows() {
+    let link = |id| {
+        Some(Box::new(crate::ParentLink {
+            clip: Some(ClipId(id)),
+            ..crate::ParentLink::default()
+        }))
+    };
+    let listed = |duration| {
+        let mut slide = keyed(effect("transform", &[]), "x_basis_points", [0, 8]);
+        slide.keyframes.get_mut("x_basis_points").unwrap().keyframes[1].at = TimeCode(8);
+        let mut grandparent = solid(1, vec![slide]);
+        grandparent.timeline_start = TimeCode(100);
+        let mut parent = solid(2, vec![]);
+        parent.parent = link(1);
+        let mut child = at_start(
+            3,
+            ClipContent::Shape(ShapeKind::Rectangle),
+            0,
+            vec![effect("shape", &[])],
+        );
+        child.parent = link(2);
+        child.timeline_start = TimeCode(96);
+        child.source_range.end = TimeCode(duration);
+        let document = stack(vec![grandparent, parent, child]);
+        size_change(&document, (2400, 1080), false)
+            .placed
+            .into_iter()
+            .any(|placed| placed.clip == ClipId(3))
+    };
+    // Only timeline frame 107 moves by a pixel.
+    assert!(!listed(11));
+    assert!(listed(12));
 }

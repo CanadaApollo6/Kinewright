@@ -44,6 +44,9 @@ mod room_tone_store;
 mod s4_d13;
 mod sched;
 mod sha256;
+mod shape;
+#[cfg(test)]
+mod shape_reference;
 mod sound_match;
 pub mod sound_profile;
 mod spectrum;
@@ -305,7 +308,7 @@ pub use room_tone_store::{
 pub use sha256::{sha256_bytes, sha256_file, sha256_reader, source_fingerprint};
 pub use timeline::{
     TimelineAdjustmentLayer, TimelineAudioSegment, TimelineMatte, TimelineMattedLayer,
-    TimelineSolidLayer, TimelineSource, TimelineTitleLayer, TimelineVideoLayer,
+    TimelineShapeLayer, TimelineSolidLayer, TimelineSource, TimelineTitleLayer, TimelineVideoLayer,
     TimelineVisualLayer, TransitionCoverage, TransitionRenderParams, enabled_clip_runs,
     timeline_audio_segments, timeline_source_at, video_layers_at, visual_layers_at,
 };

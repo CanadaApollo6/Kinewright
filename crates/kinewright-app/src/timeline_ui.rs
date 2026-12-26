@@ -1472,6 +1472,7 @@ impl KinewrightApp {
                     self.freeze_frame_at_playhead();
                 }
                 self.generated_layer_menu(ui);
+                self.shape_menu(ui);
                 let ripple = ui
                     .add(
                         egui::Button::new("Ripple")
@@ -2383,7 +2384,12 @@ impl KinewrightApp {
                                         .map(|transition| transition.duration),
                                     pixels_per_frame,
                                 ),
-                                (ClipContent::Adjustment | ClipContent::Solid(_), _) => {
+                                (
+                                    ClipContent::Adjustment
+                                    | ClipContent::Solid(_)
+                                    | ClipContent::Shape(_),
+                                    _,
+                                ) => {
                                     paint_generated_clip(
                                         &painter,
                                         clip,
@@ -3607,7 +3613,7 @@ fn paint_title_clip(
     paint_clip_chrome(painter, rect, hovered, selected, dragging);
 }
 
-/// MO2 R26: an adjustment (labelled wash) or a solid (its own colour).
+/// MO2 R26: an adjustment or a shape (labelled wash) or a solid (its own colour).
 fn paint_generated_clip(
     painter: &egui::Painter,
     clip: &Clip,
@@ -3616,13 +3622,14 @@ fn paint_generated_clip(
     selected: bool,
     dragging: bool,
 ) {
+    let raised = [color::SURFACE_RAISED, color::SURFACE_ACTIVE][usize::from(dragging || hovered)];
     let (fill, label) = match &clip.content {
         ClipContent::Solid(_) if crate::parent_ui::is_controller(clip) => {
             (color::SURFACE_RAISED, "Controller")
         }
         ClipContent::Solid(color) => (egui::Color32::from_rgb(color.r, color.g, color.b), "Solid"),
-        _ if dragging || hovered => (color::SURFACE_ACTIVE, "Adjustment"),
-        _ => (color::SURFACE_RAISED, "Adjustment"),
+        ClipContent::Shape(kind) => (raised, kind.label()),
+        _ => (raised, "Adjustment"),
     };
     painter.rect_filled(rect, radius::SM, fill);
     let text_color = if fill.intensity() > 0.5 {

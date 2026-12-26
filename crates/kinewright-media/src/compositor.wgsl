@@ -172,7 +172,15 @@ fn vertex_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     // transform-less layer computes exactly the pre-MO1 expression
     // (`p * s + o`) with no `y*a/a` rounding to differ by.
     let anchor = vec2<f32>(params.anchor_x * 2.0 - 1.0, 1.0 - params.anchor_y * 2.0);
-    let centred = (positions[vertex_index] - anchor)
+    // A shape's quad is only as large as the shape.
+    var corner = positions[vertex_index];
+    var corner_uv = uvs[vertex_index];
+    if is_shape() {
+        let extent = vec2<f32>(shape.row_x.w, shape.row_y.w);
+        corner *= extent;
+        corner_uv = (corner_uv - vec2<f32>(0.5)) * extent + vec2<f32>(0.5);
+    }
+    let centred = (corner - anchor)
         * vec2<f32>(params.scale_x, params.scale_y);
     var rotated = centred;
     if params.rotation != 0.0 {
@@ -197,7 +205,7 @@ fn vertex_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
             1.0,
         );
     }
-    output.uv = uvs[vertex_index];
+    output.uv = corner_uv;
     return output;
 }
 
@@ -1053,7 +1061,8 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         return push_backdrop(input.position.xy, transparent_below);
     }
     var sample_uv = input.uv;
-    if params.reframe_aspect > 0.0 {
+    // Shapes already include the crop in their screen-to-source rows.
+    if params.reframe_aspect > 0.0 && !is_shape() {
         let dimensions = vec2<f32>(textureDimensions(layer_texture));
         let source_aspect = dimensions.x / max(dimensions.y, 1.0);
         if source_aspect > params.reframe_aspect {
@@ -1074,7 +1083,10 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
             sample_uv.y = top + input.uv.y * visible_height;
         }
     }
-    let sampled = textureSample(layer_texture, layer_sampler, sample_uv);
+    var sampled = textureSample(layer_texture, layer_sampler, sample_uv);
+    if is_shape() {
+        sampled = shape_color(input.position.xy);
+    }
     // MO2 R10 (ME11): the sampled alpha's bits, before clamp, fade or mask
     // can erase a NaN/±inf.
     if non_finite(vec3<f32>(sampled.a)) {

@@ -2,9 +2,9 @@ use std::ops::Range;
 
 use kinewright_core::{
     AssetId, BlendMode, COMPOSITE_DEPTH_MAX, Clip, ClipContent, ClipId, CompositeId, Document,
-    Effect, FrameRounding, MediaError, Parents, Rational, SolidColor, TimeCode, Timeline, Title,
-    Track, TrackId, TrackKind, TransitionAxis, TransitionShading, map_frames_with_rounding,
-    map_source_range_to_project, transition_descriptor,
+    Effect, FrameRounding, MediaError, Parents, Rational, ShapeKind, SolidColor, TimeCode,
+    Timeline, Title, Track, TrackId, TrackKind, TransitionAxis, TransitionShading,
+    map_frames_with_rounding, map_source_range_to_project, transition_descriptor,
 };
 
 use crate::carrier::Carrier;
@@ -50,6 +50,18 @@ pub struct TimelineSolidLayer {
     pub track: TrackId,
     pub clip: ClipId,
     pub color: SolidColor,
+    pub effects: Vec<Effect>,
+    pub transition: TransitionRenderParams,
+    pub blend_mode: BlendMode,
+}
+
+/// A shape clip, drawn by the compositor itself. How it looks is the `shape`
+/// effect among its effects.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineShapeLayer {
+    pub track: TrackId,
+    pub clip: ClipId,
+    pub kind: ShapeKind,
     pub effects: Vec<Effect>,
     pub transition: TransitionRenderParams,
     pub blend_mode: BlendMode,
@@ -135,6 +147,7 @@ pub enum TimelineVisualLayer {
     Composite(TimelineCompositeLayer),
     /// MO5: any of the others, shaped by another track.
     Matted(TimelineMattedLayer),
+    Shape(TimelineShapeLayer),
 }
 
 impl TimelineVisualLayer {
@@ -148,6 +161,7 @@ impl TimelineVisualLayer {
             Self::Adjustment(layer) => layer.clip,
             Self::Composite(layer) => layer.clip,
             Self::Matted(layer) => layer.layer.clip(),
+            Self::Shape(layer) => layer.clip,
         }
     }
 
@@ -161,6 +175,7 @@ impl TimelineVisualLayer {
             Self::Adjustment(layer) => &layer.effects,
             Self::Composite(layer) => &layer.effects,
             Self::Matted(layer) => layer.layer.effects(),
+            Self::Shape(layer) => &layer.effects,
         }
     }
 }
@@ -362,6 +377,14 @@ fn clip_layer(
             track,
             clip: clip.id,
             color: *color,
+            effects,
+            transition,
+            blend_mode,
+        }),
+        ClipContent::Shape(kind) => TimelineVisualLayer::Shape(TimelineShapeLayer {
+            track,
+            clip: clip.id,
+            kind: *kind,
             effects,
             transition,
             blend_mode,

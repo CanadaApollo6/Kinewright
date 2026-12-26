@@ -1331,6 +1331,85 @@ agent builds both cuts via `plan_motion` + MO2 mutators + `preview_solo`,
 inside budgets; Riel answers creative questions only (MO0 §9): believable
 PiP, look holding across cuts, pushes landing on beats.
 
+## 16 Shapes
+
+A shape is a clip kind beside solids. The clip holds what the shape is, and
+one `shape` effect on the clip holds how it looks. Size, corner radius,
+outline width, fill colour and opacity, outline colour and how much of the
+outline is drawn are therefore ordinary effect parameters: every key
+operation, the key editor and the Inspector already work on them. Position,
+scale, rotation and opacity stay in `transform`.
+
+- **Kinds.** `rectangle`, `ellipse`, `line` with an end at each side (`flat`,
+  `round` or `arrow`), and `polygon` with 3 to 12 sides. A rounded rectangle
+  is a rectangle with a corner radius. An arrow is a line with an arrow end.
+- **One look, always.** A shape clip has exactly one `shape` effect. It cannot
+  be removed, switched off, repeated, or put on another kind of clip. The
+  operations refuse it and so does loading a file.
+- **Units.** Lengths are basis points of the frame's shorter side, so a circle
+  stays a circle when the frame changes shape. Colours are 0 to 255. Opacity
+  and the drawn part are 0 to 10,000.
+- **Outline.** On a closed shape it lies inside the edge, so the size is the
+  size a person sees. On a line, the outline width is the thickness and the
+  outline colour is the colour. A partly drawn outline runs clockwise from the
+  top, or from the top left corner of a rectangle. An arrow head travels with
+  the drawn tip and is smaller while there is no room for all of it.
+- **Operations.** `AddShapeClip` and `SetShapeKind`. The look is
+  changed with the effect operations, `SetEffectParam` and the key operations
+  among them. An add without a `shape` effect gets the plain look: 40% of the
+  shorter side, white.
+- **Copies.** Copy attributes leaves the look behind when the target is not a
+  shape. Saved moves hold motion only, so they carry the `transform` keys of a
+  shape and not its look. A template field can hold a shape's fill or its
+  outline colour.
+
+### Drawing
+
+`shape.wgsl` cuts the square of each output pixel along the edges of the shape
+and measures what is left, after the clip's transform. A curved edge is cut
+along its tangents. There is no picture to enlarge, so an edge is one pixel
+soft at 360p and at 4K. Everything is decided in output pixels, so a shape may
+be stretched unevenly or slanted by any amount, and be thinner than a pixel.
+The shape's numbers go to the shader in one 496 byte buffer. Clips that are not
+shapes share one zeroed buffer, and their pixels are the same as before.
+
+`shape_reference.rs` is the same drawing on the processor. The tests hold the
+two together, up to the largest and flattest sizes at 4K. They hold the
+reference to a third method that shares no code with it: counting which of 256
+points in a pixel are inside the shape. That test covers every kind evenly
+scaled, unevenly scaled and slanted. These limits were set before the first
+run.
+
+| Compared | Limit |
+|---|---|
+| Shader and reference, linear light | 0.001 |
+| Shader and reference, monitor codes | 2 |
+| Reference and counted points, 99 of 100 edge pixels | 0.06 |
+| Reference and counted points, corners | 0.25 |
+| 360p preview and averaged 4K, mean | 0.02 |
+| 360p preview and averaged 4K, worst pixel | 0.1 |
+| Preview and exported H.264, mean | 2 codes |
+| Preview and exported H.264, 99 of 100 channels | 24 codes |
+
+### On the picture
+
+The Shape menu sits beside the Layer menu. Choosing an entry arms it: a drag on
+the picture draws the shape, and a click places one at the default size, as
+does a drag that ends within a few points of its start. Shift makes the sides
+equal, or turns a line in eighths of a circle. A selected shape has handles for
+its sides, its corners and its corner radius, and a line has one at each end.
+One drag is one undo step. A handle on a keyed parameter writes a key.
+
+Pressing the button pauses playback, and the edit goes on the frame that was on
+screen then. Escape, leaving the window, another project or shot, a picture
+that goes away, and a deleted clip all end the drawing or the drag. What a
+handle did until then stays.
+
+In the Inspector a colour has one key per frame for its three channels. Keys
+can be moved, eased, recoloured and deleted. A new colour at the playhead gives
+every channel a key there, and a channel that had none gets keys with its old
+value on the other key frames, so their colour stays.
+
 ## R Rule→gate trace
 
 - [core] R1–R8 (model/ops/format) → gates 1–7, 11 + Part-A contract tests.

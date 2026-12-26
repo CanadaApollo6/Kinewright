@@ -56,6 +56,7 @@ mod replay_budget;
 mod scopes;
 mod screen_key;
 pub mod script_takes;
+mod shape;
 mod sound_match;
 mod text_move;
 mod time;
@@ -344,6 +345,11 @@ pub use scopes::{
 };
 pub use screen_key::{
     KEY_METHOD_PARAMETER, KEY_METHOD_SCREEN, is_screen_color, over_white, unkeyed_picture,
+};
+pub use shape::{
+    ARROW_HEAD_LENGTH, ARROW_HEAD_WIDTH, LineEnd, POLYGON_SIDES, SHAPE_CORNER_RADIUS, SHAPE_DRAWN,
+    SHAPE_EFFECT, SHAPE_FILL, SHAPE_FILL_OPACITY, SHAPE_HEIGHT, SHAPE_OUTLINE, SHAPE_OUTLINE_WIDTH,
+    SHAPE_WIDTH, ShapeKind, ShapeLook, length_in, shape_effect,
 };
 pub use sound_match::{
     LONGEST_SOUND_MATCH_HOURS, SoundMatch, SoundOffset, sound_match_reference, sound_match_too_long,

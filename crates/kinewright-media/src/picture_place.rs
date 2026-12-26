@@ -32,19 +32,40 @@ impl Canvas {
         [[0.0; 2], [f64::from(self.size.0), f64::from(self.size.1)]]
     }
 
-    /// The texels a crop leaves of the picture, as the shader tests it at their
+    /// A zero inset leaves the whole side of a generated shape intact.
+    fn crop(&self, [left, right, top, bottom]: [f32; 4]) -> [f32; 4] {
+        let (width, height) = self.picture;
+        let (x, y) = self.margin;
+        let (across, down) = self.size;
+        let inset = |cut: f32, picture: u32, pad: u32, size: u32| {
+            if cut > 0.0 {
+                (f64::from(cut) * f64::from(picture) + f64::from(pad)) / f64::from(size)
+            } else {
+                0.0
+            }
+        };
+        single([
+            inset(left, width, x, across),
+            inset(right, width, across - width - x, across),
+            inset(top, height, y, down),
+            inset(bottom, height, down - height - y, down),
+        ])
+    }
+
+    /// The texels a crop leaves of the canvas, as the shader tests it at their
     /// centres. Never none.
-    pub(super) fn part(&self, [left, right, top, bottom]: [f32; 4]) -> [[f64; 2]; 2] {
-        let side = |start: f32, end: f32, length: u32, margin: u32| {
-            let (length, margin) = (f64::from(length), f64::from(margin));
+    pub(super) fn part(&self, insets: [f32; 4]) -> [[f64; 2]; 2] {
+        let [left, right, top, bottom] = self.crop(insets);
+        let side = |start: f32, end: f32, length: u32| {
+            let length = f64::from(length);
             let low = (f64::from(start) * length - 0.5)
                 .ceil()
                 .clamp(0.0, length - 1.0);
             let high = ((1.0 - f64::from(end)) * length + 0.5).floor();
-            (margin + low, margin + high.clamp(low + 1.0, length))
+            (low, high.clamp(low + 1.0, length))
         };
-        let across = side(left, right, self.picture.0, self.margin.0);
-        let down = side(top, bottom, self.picture.1, self.margin.1);
+        let across = side(left, right, self.size.0);
+        let down = side(top, bottom, self.size.1);
         [[across.0, down.0], [across.1, down.1]]
     }
 
@@ -139,6 +160,7 @@ impl Canvas {
             f64::from(params.mask_height) / down.0,
         ];
         let [mask_center_x, mask_center_y, mask_width, mask_height] = single(mask);
+        let [crop_left, crop_right, crop_top, crop_bottom] = self.crop(params.crop_insets());
         let [scale_x, scale_y, anchor_x, anchor_y, offset_x, offset_y] = single([
             f64::from(params.scale_x) * across.0,
             f64::from(params.scale_y) * down.0,
@@ -150,6 +172,10 @@ impl Canvas {
         LayerParams {
             offset_x,
             offset_y,
+            crop_left,
+            crop_right,
+            crop_top,
+            crop_bottom,
             mask_center_x,
             mask_center_y,
             mask_width,

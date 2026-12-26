@@ -18286,15 +18286,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (560_468, 5_660),
+            (577_332, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 372_371,
+            registry_metrics.input_schema_bytes, 383_886,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 158_292,
+            registry_metrics.description_bytes, 163_297,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -24552,14 +24552,15 @@ mod tests {
     /// `set_title_animation` and `set_template_fields`, and adds `list_graphics` and `plan_graphic`.
     /// `plan_angle_cuts` adds one inspector planner. MO5
     /// generates `set_clip_track_matte`. M13 generates `set_project_format`.
+    /// Shapes generate `add_shape_clip` and `set_shape_kind`.
     /// Layer parenting generates `set_clip_parent`.
     /// `queue_transparent_export` adds one more.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 181);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 183);
         assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 102);
-        assert_eq!(operation_tools().unwrap().len(), 77);
+        assert_eq!(operation_tools().unwrap().len(), 79);
         let generated = operation_tools().unwrap();
         for name in [
             "upsert_effect_keyframe",
@@ -24584,6 +24585,8 @@ mod tests {
             "set_clip_track_matte",
             "set_clip_parent",
             "set_title_animation",
+            "add_shape_clip",
+            "set_shape_kind",
         ] {
             assert!(
                 generated.iter().any(|tool| tool.tool.name == name),

@@ -122,7 +122,7 @@ fn primary(id: u64, parameters: &[(&str, i64)]) -> Effect {
 }
 
 /// One video track per clip, bottom-to-top; validated like every render.
-fn document_sized(resolution: (u32, u32), clips: Vec<Clip>) -> Document {
+pub(crate) fn document_sized(resolution: (u32, u32), clips: Vec<Clip>) -> Document {
     let document = Document {
         resolution,
         duration: TimeCode(9),

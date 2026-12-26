@@ -32,9 +32,11 @@ use crate::{
     viewer_tool::{ToolChoice, ViewerTool},
 };
 
+mod color_keys;
 pub(crate) mod key_card;
 pub(crate) mod mask_card;
 mod motion_graph;
+mod shape_section;
 pub(crate) use motion_graph::graph_has_focus;
 
 const INSPECTOR_MAX_HEIGHT: f32 = 360.0;
@@ -1214,7 +1216,7 @@ impl KinewrightApp {
                 ClipContent::Media => self.media_clip_inspector(ui, &clip),
                 ClipContent::Title(title) => self.title_inspector(ui, &clip, title),
                 ClipContent::Freeze(freeze) => self.freeze_clip_inspector(ui, &clip, freeze),
-                ClipContent::Adjustment | ClipContent::Solid(_) => {
+                ClipContent::Adjustment | ClipContent::Solid(_) | ClipContent::Shape(_) => {
                     self.generated_clip_inspector(ui, &clip);
                 }
                 ClipContent::Composite(shot) => self.shot_clip_inspector(ui, &clip, *shot),
@@ -1530,10 +1532,11 @@ impl KinewrightApp {
             ClipContent::Solid(color) => Some(color),
             _ => None,
         };
-        let kind = match solid {
-            Some(_) if crate::parent_ui::is_controller(clip) => "Controller",
-            Some(_) => "Solid",
-            None => "Adjustment",
+        let kind = match &clip.content {
+            ClipContent::Solid(_) if crate::parent_ui::is_controller(clip) => "Controller",
+            ClipContent::Solid(_) => "Solid",
+            ClipContent::Shape(shape) => shape.label(),
+            _ => "Adjustment",
         };
         ui.label(egui::RichText::new(kind).font(theme::semibold(type_size::BODY)));
         let duration = document.clip_duration(clip).unwrap_or(TimeCode::ZERO);
@@ -1548,6 +1551,9 @@ impl KinewrightApp {
                 .as_ref()
                 .and_then(|attachment| attachment.desired_solid_color(clip.id));
             solid_color_row(ui, clip.id, color, desired, &mut pending);
+        }
+        if let ClipContent::Shape(shape) = clip.content {
+            shape_section::shape_section(ui, clip, shape, playhead_local, duration, &mut pending);
         }
         let availability = &self.focused().lut_availability;
         let qc_clipping = self.color_qc.node_clipping();
@@ -1926,7 +1932,7 @@ fn effects_section(
         }
         // MO1 R22: motion effects live on MOTION cards, whose sliders
         // auto-key; the generic static slider would write shadowed statics.
-        if is_motion_effect(&effect.name) {
+        if is_motion_effect(&effect.name) || effect.name == kinewright_core::SHAPE_EFFECT {
             continue;
         }
 
@@ -4504,6 +4510,43 @@ pub(crate) const fn interpolation_label(interpolation: KeyframeInterpolation) ->
     }
 }
 
+/// Return a selection only when the user changes the easing. A colour row
+/// can combine keys whose easing differs.
+fn interpolation_choice(
+    ui: &mut egui::Ui,
+    current: Option<KeyframeInterpolation>,
+) -> Option<KeyframeInterpolation> {
+    let mut chosen = current;
+    let combo = egui::ComboBox::from_id_salt("interpolation")
+        .selected_text(current.map_or("Mixed", interpolation_label))
+        .width(76.0)
+        .show_ui(ui, |ui| {
+            for option in KEYFRAME_INTERPOLATIONS {
+                let label = interpolation_label(option);
+                let choice = ui.selectable_value(&mut chosen, Some(option), label);
+                crate::mixer_ui::record_strip_rect(label, choice.rect);
+            }
+        });
+    crate::mixer_ui::record_strip_rect("keyframe_row_easing", combo.response.rect);
+    chosen.filter(|_| chosen != current)
+}
+
+/// N5 K4: the frame of the key a lane diamond click chose on this clip.
+fn focused_key_frame(ui: &egui::Ui, clip: ClipId) -> Option<TimeCode> {
+    ui.data(|data| {
+        data.get_temp::<(ClipId, TimeCode)>(egui::Id::new(
+            crate::timeline_ui::KEYFRAME_FOCUS_MEMORY_ID,
+        ))
+    })
+    .filter(|(focused_clip, _)| *focused_clip == clip)
+    .map(|(_, frame)| frame)
+}
+
+fn show_focused_key(ui: &egui::Ui, row: egui::Rect) {
+    ui.scroll_to_rect(row, None);
+    (ui.painter()).rect_filled(row.expand(2.0), theme::radius::SM, color::ACCENT_WASH);
+}
+
 /// AU4 §5.4 rule 114: one editable keyframe — `{frame} {value}
 /// {interpolation}` and a remove button.
 ///
@@ -4553,23 +4596,10 @@ pub(crate) fn keyframe_row(
                 },
             ));
             crate::mixer_ui::record_strip_rect("keyframe_row_value", level.rect);
-            egui::ComboBox::from_id_salt("interpolation")
-                .selected_text(interpolation_label(interpolation))
-                .width(76.0)
-                .show_ui(ui, |ui| {
-                    for option in KEYFRAME_INTERPOLATIONS {
-                        if ui
-                            .selectable_value(
-                                &mut interpolation,
-                                option,
-                                interpolation_label(option),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                    }
-                });
+            if let Some(easing) = interpolation_choice(ui, Some(interpolation)) {
+                interpolation = easing;
+                changed = true;
+            }
             let remove = ui.small_button("×").on_hover_text("Remove this key.");
             crate::mixer_ui::record_strip_rect("keyframe_row_remove", remove.rect);
             action.removed = remove.clicked();
@@ -4581,12 +4611,7 @@ pub(crate) fn keyframe_row(
         });
     });
     if focused {
-        ui.scroll_to_rect(outer.response.rect, None);
-        ui.painter().rect_filled(
-            outer.response.rect.expand(2.0),
-            theme::radius::SM,
-            color::ACCENT_WASH,
-        );
+        show_focused_key(ui, outer.response.rect);
     }
     if changed {
         let edited = Keyframe {
@@ -4624,6 +4649,28 @@ impl CurveWrite {
     }
 }
 
+fn bounded_key_frame(
+    curve: &AutomationCurve,
+    index: usize,
+    requested: TimeCode,
+    min_frame: i64,
+) -> TimeCode {
+    let low = index
+        .checked_sub(1)
+        .and_then(|previous| curve.keyframes.get(previous))
+        .map_or(min_frame, |key| key.at.0.saturating_add(1));
+    let high = curve
+        .keyframes
+        .get(index + 1)
+        .map_or(i64::MAX, |key| key.at.0.saturating_sub(1));
+    let at = if low > high {
+        low
+    } else {
+        requested.0.clamp(low, high)
+    };
+    TimeCode(at.max(min_frame))
+}
+
 /// AU4 §5.4 rule 114 and §5.5: fold one [`KeyframeRowAction`] into the whole
 /// curve its row belongs to. Pure; provable without a window.
 ///
@@ -4659,23 +4706,10 @@ pub(crate) fn apply_keyframe_row_action(
     if index >= curve.keyframes.len() {
         return None;
     }
-    let low = index
-        .checked_sub(1)
-        .and_then(|previous| curve.keyframes.get(previous))
-        .map_or(min_frame, |key| key.at.0.saturating_add(1));
-    let high = curve
-        .keyframes
-        .get(index + 1)
-        .map_or(i64::MAX, |key| key.at.0.saturating_sub(1));
-    let at = if low > high {
-        low
-    } else {
-        edited.at.0.clamp(low, high)
-    };
     let stored = &curve.keyframes[index];
     let mut keyframes = curve.keyframes.clone();
     keyframes[index] = Keyframe {
-        at: TimeCode(at.max(min_frame)),
+        at: bounded_key_frame(curve, index, edited.at, min_frame),
         value: edited.value.clamp(*range.start(), *range.end()),
         interpolation: edited.interpolation,
         tangent_in: stored.tangent_in,
@@ -5060,14 +5094,7 @@ fn motion_curve_list(
     let mut removed_at: Option<TimeCode> = None;
     let mut live = false;
     // N5 K4: a lane diamond click focuses its key's row here.
-    let focus = ui
-        .data(|data| {
-            data.get_temp::<(ClipId, TimeCode)>(egui::Id::new(
-                crate::timeline_ui::KEYFRAME_FOCUS_MEMORY_ID,
-            ))
-        })
-        .filter(|(focused_clip, _)| *focused_clip == clip)
-        .map(|(_, frame)| frame);
+    let focus = focused_key_frame(ui, clip);
     if let Some(curve) = curve {
         next = motion_timing_control(ui, curve);
         for index in 0..curve.keyframes.len() {
@@ -5944,7 +5971,10 @@ pub(crate) fn is_effect_insertable(name: &str) -> bool {
     kinewright_core::effect_descriptor(name).is_some()
         && !is_audio_effect(name)
         && !is_legacy_display_effect(name)
-        && !matches!(name, "cube_lut" | "look_lut")
+        && !matches!(
+            name,
+            "cube_lut" | "look_lut" | kinewright_core::SHAPE_EFFECT
+        )
 }
 
 /// Keep internal, high-precision reframe storage out of the generic inspector

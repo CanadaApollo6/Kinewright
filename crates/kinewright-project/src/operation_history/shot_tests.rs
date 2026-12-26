@@ -132,6 +132,7 @@ fn a_folded_shot_keeps_its_field_selection_across_a_reset() {
     let named = TemplateFields::Selected(vec![TemplateField {
         clip,
         name: "Accent colour".into(),
+        outline: false,
     }]);
     let mut previous = TemplateFields::All;
     for fields in [named, TemplateFields::Selected(vec![]), TemplateFields::All] {

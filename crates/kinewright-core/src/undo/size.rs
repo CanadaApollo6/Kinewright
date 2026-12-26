@@ -293,6 +293,7 @@ pub(super) fn reservation(
         | O::SetClipBlendMode { .. }
         | O::SetClipTrackMatte { .. }
         | O::SetSolidColor { .. }
+        | O::SetShapeKind { .. }
         | O::SetAssetColorDescription { .. }
         | O::SetColorContext { .. }
         | O::SetPanLaw { .. } => DocumentBound {
@@ -338,6 +339,7 @@ pub(super) fn reservation(
         | O::AddFreezeFrame { .. }
         | O::AddAdjustmentClip { .. }
         | O::AddSolidClip { .. }
+        | O::AddShapeClip { .. }
         | O::AddComposite { .. }
         | O::RenameComposite { .. }
         | O::AddCompositeClip { .. }

@@ -99,6 +99,48 @@ fn mo5_a_matte_needs_the_second_file_format() {
     assert_eq!(required_format_version(&document, None), 2);
 }
 
+/// Neither is a shape.
+#[test]
+fn a_shape_needs_the_second_file_format() {
+    let mut document = Document::default();
+    let shape = kinewright_core::ClipContent::Shape(kinewright_core::ShapeKind::Ellipse);
+    for operation in [
+        Operation::AddTrack {
+            track: Track {
+                id: TrackId(1),
+                kind: TrackKind::Video,
+                name: None,
+                sync_lock: true,
+                clips: Vec::new(),
+            },
+        },
+        Operation::AddTitle {
+            track: TrackId(1),
+            at: TimeCode(0),
+            duration: TimeCode(30),
+            title: kinewright_core::Title::default(),
+        },
+    ] {
+        operation.apply(&mut document).unwrap();
+    }
+    assert_eq!(required_format_version(&document, None), 1);
+    let added = Operation::AddShapeClip {
+        track: TrackId(1),
+        timeline_start: TimeCode(30),
+        duration: TimeCode(30),
+        shape: kinewright_core::ShapeKind::Ellipse,
+        effects: Vec::new(),
+    };
+    added.apply(&mut document).unwrap();
+    assert_eq!(document.tracks[0].clips[1].content, shape);
+    assert_eq!(required_format_version(&document, None), 2);
+
+    let directory = TempDirectory::new("shape-format");
+    let path = directory.path("edit.kinewright");
+    write_project_document(&document, &path, None).unwrap();
+    assert_eq!(load_document(&path).unwrap().0, document);
+}
+
 /// Footage with an old mask and an old key is format 1. A window or a screen
 /// key on it is not something a reader of format 1 knows, whether it is stored
 /// as a value or as a key. The file says so, comes back as it was, and is

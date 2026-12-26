@@ -27,6 +27,8 @@ use crate::color_pipeline::{
     Matte, apply_color_nodes_at, decode_bt709, encode_bt709, resolve_color_nodes_with,
 };
 use crate::lut::{CubeLut, parse_cube_lut};
+use crate::shape::ShapeParams;
+use crate::shape_reference;
 
 type Rgba = [f32; 4];
 
@@ -294,6 +296,7 @@ fn shade(
     mask: Option<&Matte>,
 ) -> Rgba {
     let (mut rgb, mut alpha) = ([r, g, b], (a * p.opacity).clamp(0.0, 1.0));
+    let within = uv.map(|v| v.clamp(0.0, 1.0));
     if p.legacy_stage_active > 0.5 {
         rgb = legacy(p, rgb, cube);
     }
@@ -329,10 +332,10 @@ fn shade(
     if present <= 0.0 && rgb.iter().all(|v| v.is_finite()) {
         rgb = [0.0; 3];
     }
-    if uv[0] < p.crop_left
-        || uv[0] > 1.0 - p.crop_right
-        || uv[1] < p.crop_top
-        || uv[1] > 1.0 - p.crop_bottom
+    if within[0] < p.crop_left
+        || within[0] > 1.0 - p.crop_right
+        || within[1] < p.crop_top
+        || within[1] > 1.0 - p.crop_bottom
     {
         alpha = 0.0;
     }
@@ -515,7 +518,6 @@ fn render_sampled<F: CompositorInput>(
         }
         let adjustment = matches!(layer.mode.role, LayerRole::Adjustment);
         let mut p = params_for(layer.effects, layer.transition);
-        p.input_linear = f32::from(u8::from(F::LINEAR || adjustment));
         p.legacy_stage_active = f32::from(u8::from(legacy_stage_active(layer.effects)));
         p.frame_aspect = h / w;
         p.blend_mode = blend_word(layer.mode.blend);
@@ -527,34 +529,40 @@ fn render_sampled<F: CompositorInput>(
             .rfind(|effect| effect.enabled && effect.name == "mask")
             .and_then(kinewright_core::mask_windows)
             .and_then(|windows| Matte::from_params(&windows));
-        let source = if adjustment {
-            d0
+        let shape =
+            (layer.frame.shape()).map(|kind| ShapeParams::new(kind, layer.effects, &p, resolution));
+        p.input_linear = f32::from(u8::from(F::LINEAR || adjustment || shape.is_some()));
+        let (source, size) = if adjustment || shape.is_some() {
+            (d0, resolution)
         } else {
-            Texture::of(layer.frame)
+            (
+                Texture::of(layer.frame),
+                (layer.frame.width(), layer.frame.height()),
+            )
         };
+        let reframe = p.reframe(size);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let mode = p.blend_mode as u32;
         for (i, texel) in accumulator.iter_mut().enumerate() {
-            if !rasterized(&p, [w, h], [i % width, i / width]) {
-                continue;
-            }
+            let pixel = [i % width, i / width];
             let screen = centre(i);
             let uv = quad_uv(&p, [screen[0] * 2.0 - 1.0, 1.0 - screen[1] * 2.0]);
-            let mut sample_uv = uv;
-            if p.reframe_aspect > 0.0 {
-                let aspect = source.width as f32 / source.height.max(1) as f32;
-                let visible = (p.reframe_aspect / aspect).min(aspect / p.reframe_aspect);
-                let (axis, focus) = if aspect > p.reframe_aspect {
-                    (0, p.reframe_focus_x)
-                } else {
-                    (1, p.reframe_focus_y)
-                };
-                if aspect != p.reframe_aspect {
-                    let start = (focus - visible * 0.5).clamp(0.0, 1.0 - visible);
-                    sample_uv[axis] = start + uv[axis] * visible;
-                }
+            let covered = match &shape {
+                Some(shape) if reframe.is_none() => shape_reference::covers(shape, uv),
+                _ => rasterized(&p, [w, h], pixel),
+            };
+            if !covered {
+                continue;
             }
-            let [r, g, b, a] = source.sample(sample_uv, filtering, subtexel);
+            let [r, g, b, a] = if let Some(shape) = &shape {
+                shape_reference::color(shape, pixel)
+            } else {
+                let mut sample_uv = uv;
+                if let Some(crop) = reframe {
+                    sample_uv[crop.axis] = crop.start + uv[crop.axis] * crop.visible;
+                }
+                source.sample(sample_uv, filtering, subtexel)
+            };
             // ME11: the sampled alpha's bits, before `shade` clamps them.
             let source_alpha_invalid = !a.is_finite();
             let mut rgb = [r, g, b];

@@ -171,6 +171,8 @@ pub enum EffectUniform {
     /// Every control of a blur, a glow or a drop shadow. The compositor reads
     /// them through [`crate::PictureEffect`] and draws passes of their own.
     PictureEffect,
+    /// Read by the shape drawing, never by the `LayerParams` uniform block.
+    Shape,
 }
 
 /// The accepted integer domain and neutral value for one effect parameter.
@@ -2370,6 +2372,10 @@ pub const EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
                 uniform: EffectUniform::DeclickLookahead,
             },
         ],
+    },
+    EffectDescriptor {
+        name: crate::shape::SHAPE_EFFECT,
+        parameters: crate::shape::SHAPE_PARAMETERS,
     },
 ];
 

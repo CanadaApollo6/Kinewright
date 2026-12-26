@@ -10,6 +10,7 @@ fn field(clip: u64, name: &str) -> TemplateField {
     TemplateField {
         clip: ClipId(clip),
         name: name.to_owned(),
+        outline: false,
     }
 }
 

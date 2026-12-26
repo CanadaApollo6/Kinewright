@@ -526,6 +526,7 @@ impl<'a> Stage<'a> {
             TemplateField {
                 clip: ClipId(id),
                 name,
+                outline: false,
             },
         ));
     }

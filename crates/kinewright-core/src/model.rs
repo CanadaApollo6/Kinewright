@@ -369,6 +369,8 @@ pub enum ClipContent {
     /// own frames and may run past its contents. On an audio track it plays
     /// the shot's sound.
     Composite(CompositeId),
+    /// A drawn shape over a project-frame span. Its look is its `shape` effect.
+    Shape(crate::ShapeKind),
 }
 
 /// MO2 R3: a solid clip's display-coded sRGB colour.
@@ -445,7 +447,8 @@ impl ClipContent {
             | Self::Freeze(_)
             | Self::Adjustment
             | Self::Solid(_)
-            | Self::Composite(_) => None,
+            | Self::Composite(_)
+            | Self::Shape(_) => None,
             Self::Title(title) => Some(title),
         }
     }

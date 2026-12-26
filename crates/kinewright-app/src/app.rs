@@ -3264,6 +3264,7 @@ impl KinewrightApp {
                     ClipContent::Composite(shot) => {
                         document.composite_name(*shot).map(str::to_owned)
                     }
+                    ClipContent::Shape(shape) => Some(shape.label().to_owned()),
                     ClipContent::Adjustment | ClipContent::Solid(_) => None,
                 }
             }
@@ -4732,6 +4733,7 @@ impl eframe::App for KinewrightApp {
             return;
         }
         self.take_timeline_step(ui.ctx());
+        self.end_shape_gestures(ui.ctx());
         self.update_edit_loop(ui.ctx());
         if self.interchange_dialog.is_none()
             && !self.import_report_open
@@ -5523,6 +5525,12 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
             format!("Added adjustment layer to track {track}")
         }
         Operation::AddSolidClip { track, .. } => format!("Added solid to track {track}"),
+        Operation::AddShapeClip { track, shape, .. } => {
+            format!("Added {} to track {track}", shape.label().to_lowercase())
+        }
+        Operation::SetShapeKind { clip, shape } => {
+            format!("Changed clip {clip} to {}", shape.label().to_lowercase())
+        }
         Operation::SetSolidColor { clip, .. } => format!("Set solid {clip} colour"),
         Operation::SetClipTrackMatte { clip, matte } => match matte {
             Some(matte) => format!("Shaped clip {clip} by track {}", matte.track),

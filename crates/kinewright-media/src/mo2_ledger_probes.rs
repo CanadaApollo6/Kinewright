@@ -601,7 +601,11 @@ fn waits_for_completion(wait: &wgpu::PollType) -> bool {
 /// Every charge a retained frame still holds.
 fn owned(r: &FrameResources) -> u64 {
     let layers = r.layers.iter().map(|l| {
-        l.source.as_ref().map_or(0, |(_, t)| t.1) + l._uniform.1 + l._grade.1 + l._staging.1
+        l.source.as_ref().map_or(0, |(_, t)| t.1)
+            + l._uniform.1
+            + l._grade.1
+            + l._staging.1
+            + l._shape.as_ref().map_or(0, |b| b.1)
     });
     layers.sum::<u64>()
         + r.snapshots.iter().map(|(_, t)| t.1).sum::<u64>()
@@ -637,6 +641,7 @@ pub(super) fn inventory(c: &Compositor) -> u64 {
     }
     c.dummy_accumulator.1.1
         + c.dummy_validity.1
+        + c.no_shape.1
         + c.upload_ring.lock().unwrap().charged_bytes()
         + atlases.iter().map(|a| a.texture.1).sum::<u64>()
         + bytes

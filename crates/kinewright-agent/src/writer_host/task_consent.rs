@@ -216,6 +216,8 @@ fn class_name(name: &str) -> Option<&'static str> {
         | "add_adjustment_clip"
         | "add_solid_clip"
         | "set_solid_color"
+        | "add_shape_clip"
+        | "set_shape_kind"
         | "set_track_sync_lock"
         | "set_track_mix"
         | "set_track_automation"
@@ -235,6 +237,7 @@ fn inverse_class(op: &Operation) -> Option<&'static str> {
         | "add_composite_clip"
         | "add_title"
         | "add_solid_clip"
+        | "add_shape_clip"
         | "add_adjustment_clip"
         | "add_freeze_frame" => "clip_removal",
         "delete_clip" | "ripple_delete_clip" | "remove_track" | "remove_composite"

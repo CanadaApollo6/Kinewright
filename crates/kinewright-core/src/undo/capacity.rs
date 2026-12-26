@@ -100,6 +100,7 @@ inline!(
     PanLaw,
     LutAssetKind,
     SolidColor,
+    crate::ShapeKind,
     FreezeFrame,
     InterchangeFormat,
     LossCode,
@@ -450,7 +451,11 @@ fields!(OpenComposite {
     name,
     template_fields
 });
-fields!(TemplateField { clip, name });
+fields!(TemplateField {
+    clip,
+    name,
+    outline
+});
 impl Heap for TemplateFields {
     fn measured(&self, layout: Allocation) -> Result<u64, Error> {
         match self {
@@ -585,7 +590,8 @@ impl Heap for ClipContent {
             | Self::Freeze(_)
             | Self::Adjustment
             | Self::Solid(_)
-            | Self::Composite(_) => Ok(0),
+            | Self::Composite(_)
+            | Self::Shape(_) => Ok(0),
         }
     }
 }
@@ -615,6 +621,7 @@ impl Preserve for ClipContent {
             Self::Freeze(v) => Self::Freeze(v.copied(layout)),
             Self::Solid(v) => Self::Solid(v.copied(layout)),
             Self::Composite(v) => Self::Composite(v.copied(layout)),
+            Self::Shape(v) => Self::Shape(v.copied(layout)),
         }
     }
 }
@@ -1043,6 +1050,22 @@ impl Heap for Operation {
                 clips,
                 remove,
             } => sum([clips.measured(layout), remove.measured(layout)]),
+            Self::AddShapeClip {
+                track,
+                timeline_start,
+                duration,
+                shape,
+                effects,
+            } => sum([
+                track.measured(layout),
+                timeline_start.measured(layout),
+                duration.measured(layout),
+                shape.measured(layout),
+                effects.measured(layout),
+            ]),
+            Self::SetShapeKind { clip, shape } => {
+                sum([clip.measured(layout), shape.measured(layout)])
+            }
             Self::SetProjectFormat {
                 resolution: _,
                 fps,

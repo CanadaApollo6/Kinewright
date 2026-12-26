@@ -109,15 +109,17 @@ fn filled(
     let template = graphic.build(size, fps, &graphic.fields())?.shot;
     let changes = changes_by_layer(&template, changes)?;
     let mut fields = graphic.fields();
-    for (layer, change) in changes {
+    for (part, change) in changes {
         // Field `n` is layer `n + 1` of a graphic with every field in it.
-        let field = usize::try_from(layer.0 - 1)
+        let field = usize::try_from(part.clip.0 - 1)
             .ok()
             .and_then(|index| fields.get_mut(index))
             .ok_or("This field is not in the graphic.")?;
         field.value = match change {
             Field::Text { value, .. } => GraphicValue::Text(value.clone()),
-            Field::Color { value, .. } => GraphicValue::Color(*value),
+            Field::Color { value, .. } | Field::Outline { value, .. } => {
+                GraphicValue::Color(*value)
+            }
         };
     }
     if !fields.iter().any(has_words) {

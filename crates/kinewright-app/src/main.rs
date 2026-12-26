@@ -50,6 +50,8 @@ mod retirement;
 mod screenshot;
 mod selection;
 mod settings_ui;
+mod shape_handles;
+mod shapes_ui;
 mod shots;
 mod slash;
 mod solo_ui;

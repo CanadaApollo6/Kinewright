@@ -12,10 +12,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::composite::Timeline;
 use crate::{
     Clip, ClipContent, ClipId, CompositeId, Document, Effect, EffectId, MAIN_TIMELINE, ParamValue,
-    Parents, TimeCode, Track, TrackKind, is_matte_capable_color_node, mask_window_parameter_names,
-    matte_window_parameter_names, title_layout, window_count_parameter,
+    Parents, ShapeLook, TimeCode, Track, TrackKind, is_matte_capable_color_node,
+    mask_window_parameter_names, matte_window_parameter_names, title_layout,
+    window_count_parameter,
 };
-use carried::{Carried, carried, first_frame};
+use carried::{Carriers, carried, carrier_at, refitted, uses_resized_side};
 use mattes::{MattePair, matte_groups, matte_pairs};
 
 const SHAPE: &str = "target_aspect_basis_points";
@@ -104,7 +105,8 @@ pub fn size_change(document: &Document, to: (u32, u32), keep_shapes: bool) -> Si
         }
     }
     let mut after = Vec::with_capacity(layers.len());
-    let carried = carried(document, to, keep_shapes);
+    let fitted = refitted(document, to, keep_shapes);
+    let parents = carried(document, fitted.as_ref().unwrap_or(document), to);
     for layer in &layers {
         let remedy = remedies.get(&layer.key());
         if remedy.is_some() {
@@ -118,7 +120,11 @@ pub fn size_change(document: &Document, to: (u32, u32), keep_shapes: bool) -> Si
             remedy.apply(&mut clip);
         }
         if layer.resized() {
-            (change.placed).extend(layer.placed(&clip, carried.get(&layer.key())));
+            let chain = clip
+                .parent
+                .as_ref()
+                .and_then(|_| parents.get(&layer.timeline.id));
+            (change.placed).extend(layer.placed(&clip, chain));
         }
         let cannot_crop = keep_shapes && matches!(remedy, Some(Err(_)));
         for check in layer.checks(&clip, cannot_crop) {
@@ -155,8 +161,11 @@ pub fn layer_places(
         let parents = Parents::of(timeline, wanted.iter().copied());
         for clip in wanted {
             let view = View::of(clip, TimeCode::ZERO);
-            let by = first_frame(&parents, clip, timeline.resolution);
-            places.insert(clip.id, view.place(timeline.resolution, by));
+            let by = carrier_at(&parents, clip, TimeCode::ZERO);
+            places.insert(
+                clip.id,
+                view.place(clip, TimeCode::ZERO, timeline.resolution, by),
+            );
         }
     }
     places
@@ -344,15 +353,38 @@ impl Layer<'_> {
         View::of(clip, at).map(shape(self.picture[size]), pixels(self.frame[size]))
     }
 
-    fn placed(&self, after: &Clip, carried: Option<&Carried>) -> Option<PlacedLayer> {
+    fn placed(&self, after: &Clip, parents: Option<&Carriers<'_>>) -> Option<PlacedLayer> {
         let views = [self.clip, after].map(|clip| View::of(clip, TimeCode::ZERO));
-        let moves = moves(self.clip) || carried.is_some_and(|carried| carried.moves);
-        if !moves && carried.is_none() && views.iter().all(View::fills_the_frame) {
+        let is_shape = matches!(self.clip.content, ClipContent::Shape(_));
+        let parent_moves = parents.is_some_and(|pair| pair[0].above(self.clip).any(moves));
+        let moves =
+            parent_moves || moves(self.clip) || (is_shape && drawing_curves(self.clip).any(varies));
+        if !moves && !is_shape && parents.is_none() && views.iter().all(View::fills_the_frame) {
             return None;
         }
-        let by = carried.map_or([Affine::NOTHING; 2], |carried| carried.by);
-        let [old, new] = [0, 1].map(|index| views[index].place(self.frame[index], by[index]));
-        (old != new).then_some(PlacedLayer {
+        let places = |at| {
+            [0, 1].map(|index| {
+                let view = if at == TimeCode::ZERO {
+                    views[index]
+                } else {
+                    View::of([self.clip, after][index], at)
+                };
+                let by = parents.map_or(Affine::NOTHING, |pair| {
+                    carrier_at(&pair[index], self.clip, at)
+                });
+                view.place(self.clip, at, self.frame[index], by)
+            })
+        };
+        let [old, new] = places(TimeCode::ZERO);
+        let differs_later = || {
+            is_shape
+                && moves
+                && self.shape_changes(parents, |at| {
+                    let [before, resized] = places(at);
+                    before != resized
+                })
+        };
+        (old != new || differs_later()).then_some(PlacedLayer {
             timeline: self.timeline.id,
             clip: self.clip.id,
             position: [old.0, new.0],
@@ -361,17 +393,81 @@ impl Layer<'_> {
         })
     }
 
+    /// Without a crop, a drawing uses the short side. Only offsets and
+    /// off-centre anchors use the individual sides, even through a rotation.
+    fn shape_changes(
+        &self,
+        parents: Option<&Carriers<'_>>,
+        differs: impl Fn(TimeCode) -> bool,
+    ) -> bool {
+        const MAX_FRAMES: usize = 512;
+        let [(width, height), (new_width, new_height)] = self.frame;
+        let family = || {
+            std::iter::once(self.clip).chain(
+                parents
+                    .into_iter()
+                    .flat_map(|pair| pair[0].above(self.clip)),
+            )
+        };
+        let resized = [width != new_width, height != new_height];
+        let refitted = parents.is_some_and(|[old, new]| {
+            old.above(self.clip)
+                .zip(new.above(self.clip))
+                .any(|(a, b)| view_effects(a, "transform").ne(view_effects(b, "transform")))
+        });
+        if width.min(height) == new_width.min(new_height)
+            && !refitted
+            && view_effects(self.clip, "reframe").next().is_none()
+            && !family().any(|clip| uses_resized_side(clip, resized))
+        {
+            return false;
+        }
+
+        let duration = self.timeline.clip_duration(self.clip).unwrap_or_default();
+        let last = (duration.0 - 1).max(0);
+        let drawing = drawing_curves(self.clip).map(|curve| (0, curve));
+        let transforms = family().flat_map(|clip| {
+            let shift = clip.timeline_start.0 - self.clip.timeline_start.0;
+            view_curves(clip, "transform").map(move |curve| (shift, curve))
+        });
+        let mut checked = BTreeSet::new();
+        for (shift, curve) in drawing.chain(transforms) {
+            let local = |at: TimeCode| at.0.saturating_add(shift).clamp(0, last);
+            for keys in curve.keyframes.windows(2) {
+                let start = local(keys[0].at);
+                let end = local(keys[1].at);
+                if keys[0].value == keys[1].value || start >= end {
+                    continue;
+                }
+                let first = if keys[0].interpolation == crate::KeyframeInterpolation::Hold {
+                    end
+                } else {
+                    start + 1
+                };
+                // A rounded pixel can differ for a single frame. Report an
+                // unresolved animation rather than miss it or walk the timeline.
+                for at in first..=end {
+                    if checked.insert(at) && (checked.len() > MAX_FRAMES || differs(TimeCode(at))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Whether it is drawn anew for the new frame, so that its parts move.
     fn redrawn(&self) -> bool {
         self.picture[0] != self.picture[1]
     }
 
-    /// Whether what it shows moves inside it: text, or the layers of a shot.
+    /// Whether what it shows moves inside it: text, a shape, or the layers of
+    /// a shot.
     fn redrawn_inside(&self) -> bool {
         self.redrawn()
             && matches!(
                 self.clip.content,
-                ClipContent::Title(_) | ClipContent::Composite(_)
+                ClipContent::Title(_) | ClipContent::Shape(_) | ClipContent::Composite(_)
             )
     }
 
@@ -601,17 +697,43 @@ fn track_checks(
     }
 }
 
-/// Whether its own keys move, turn or scale a clip.
+fn varies(curve: &crate::AutomationCurve) -> bool {
+    let mut keys = curve.keyframes.iter().map(|key| key.value);
+    keys.next()
+        .is_some_and(|first| keys.any(|key| key != first))
+}
+
+/// Only the transform is passed on to children.
 fn moves(clip: &Clip) -> bool {
-    (clip.effects.iter())
-        .filter(|effect| effect.name == "transform" && may_apply(effect))
-        .any(|effect| {
-            (effect.keyframes.values().chain(&effect.enabled_curve)).any(|curve| {
-                let mut keys = curve.keyframes.iter().map(|key| key.value);
-                keys.next()
-                    .is_some_and(|first| keys.any(|key| key != first))
-            })
-        })
+    view_curves(clip, "transform").any(varies)
+}
+
+fn view_effects<'a>(clip: &'a Clip, name: &'a str) -> impl Iterator<Item = &'a Effect> {
+    clip.effects
+        .iter()
+        .filter(move |effect| effect.name == name && may_apply(effect))
+}
+
+fn view_curves<'a>(
+    clip: &'a Clip,
+    name: &'a str,
+) -> impl Iterator<Item = &'a crate::AutomationCurve> {
+    view_effects(clip, name)
+        .flat_map(|effect| effect.keyframes.values().chain(&effect.enabled_curve))
+}
+
+/// Reframe and the dimensions measured by `ShapeLook::size_in` affect the
+/// drawing's placement. Colour keys, for example, do not.
+fn drawing_curves(clip: &Clip) -> impl Iterator<Item = &crate::AutomationCurve> {
+    let height = if matches!(clip.content, ClipContent::Shape(kind) if kind.is_line()) {
+        crate::SHAPE_OUTLINE_WIDTH
+    } else {
+        crate::SHAPE_HEIGHT
+    };
+    let dimensions = [crate::SHAPE_WIDTH, height]
+        .into_iter()
+        .filter_map(|name| crate::shape_effect(clip)?.keyframes.get(name));
+    dimensions.chain(view_curves(clip, "reframe"))
 }
 
 fn may_apply(effect: &Effect) -> bool {
@@ -689,6 +811,16 @@ struct View {
     focus: [f64; 2],
 }
 
+impl Clip {
+    /// The top left and size of the source region that Reframe shows at
+    /// clip-local frame `at`, as fractions of the source width and height.
+    /// Pass the width divided by the height of the uncropped picture.
+    #[must_use]
+    pub fn reframe_window(&self, at: TimeCode, source_aspect: f64) -> ([f64; 2], [f64; 2]) {
+        View::of(self, at).window(source_aspect)
+    }
+}
+
 impl View {
     /// `at` is a frame of the clip.
     fn of(clip: &Clip, at: TimeCode) -> Self {
@@ -745,27 +877,51 @@ impl View {
     }
 
     /// The middle of the layer, from the middle of the frame, and its size,
-    /// after its parents carried it.
-    fn place(self, frame: (u32, u32), carrier: Affine) -> ([i64; 2], [i64; 2]) {
+    /// after its parents carried it. A shape uses its drawn size at `at`.
+    fn place(
+        self,
+        clip: &Clip,
+        at: TimeCode,
+        frame: (u32, u32),
+        carrier: Affine,
+    ) -> ([i64; 2], [i64; 2]) {
+        let drawn = match clip.content {
+            ClipContent::Shape(kind) => Some(ShapeLook::at(clip, at).size_in(kind, frame)),
+            _ => None,
+        };
         let frame = pixels(frame);
-        // Without its crop, the picture is the whole layer.
-        let view = Self { crop: None, ..self };
-        let whole = carrier.after(view.map(1.0, frame));
-        (
-            whole.apply([0.5; 2]).map(rounded),
-            whole.lengths().map(rounded),
-        )
+        // A shape is measured by the drawing inside the layer. Other
+        // pictures are measured by the layer that the crop fills.
+        let map = if drawn.is_some() {
+            self.map(frame[0] / frame[1], frame)
+        } else {
+            Self { crop: None, ..self }.map(1.0, frame)
+        };
+        let whole = carrier.after(map);
+        (whole.apply([0.5; 2]).map(rounded), {
+            let lengths = whole.lengths();
+            let scaled = drawn.map_or(lengths, |drawn| {
+                [0, 1].map(|axis| lengths[axis] * drawn[axis] / frame[axis])
+            });
+            scaled.map(rounded)
+        })
+    }
+
+    fn window(&self, picture: f64) -> ([f64; 2], [f64; 2]) {
+        let Some(crop) = self.crop.filter(|_| picture.is_finite() && picture > 0.0) else {
+            return ([0.0; 2], [1.0; 2]);
+        };
+        let part = [(crop / picture).min(1.0), (picture / crop).min(1.0)];
+        let start = [0, 1].map(|axis| {
+            (self.focus[axis] - part[axis] / 2.0).clamp(0.0, (1.0 - part[axis]).max(0.0))
+        });
+        (start, part)
     }
 
     /// From a picture of this shape, 0 to 1 each way, to pixels from the middle
     /// of a frame.
     fn map(&self, picture: f64, frame: [f64; 2]) -> Affine {
-        // The part of the picture the crop leaves, and where it starts.
-        let crop = self.crop.unwrap_or(picture);
-        let part = [(crop / picture).min(1.0), (picture / crop).min(1.0)];
-        let start = [0, 1].map(|axis| {
-            (self.focus[axis] - part[axis] / 2.0).clamp(0.0, (1.0 - part[axis]).max(0.0))
-        });
+        let (start, part) = self.window(picture);
         let (sin, cos) = self.rotation.sin_cos();
         let [x, y] = [0, 1].map(|axis| self.scale[axis] * frame[axis] / part[axis]);
         let turn = [[x * cos, -y * sin], [x * sin, y * cos]];

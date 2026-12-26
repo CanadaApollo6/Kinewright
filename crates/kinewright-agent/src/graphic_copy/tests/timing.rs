@@ -770,3 +770,199 @@ fn letter_spacing_keys_move_with_the_part_they_are_in() {
     checked(&document, 21);
     checked(&document, 90);
 }
+
+#[test]
+fn retimed_arrow_and_title_keep_their_own_parent_and_named_fields() {
+    use kinewright_core::{SHAPE_DRAWN, SHAPE_EFFECT, ShapeKind};
+
+    let mut document = card(tracks(2).chain([
+        Operation::AddShapeClip {
+            track: TrackId(2),
+            timeline_start: TimeCode::ZERO,
+            duration: TimeCode(60),
+            shape: ShapeKind::ARROW,
+            effects: vec![effect(
+                1,
+                SHAPE_EFFECT,
+                SHAPE_DRAWN,
+                &[(50, 10_000), (59, 0)],
+            )],
+        },
+        still_title(3, 0, 60),
+        Operation::SetClipParent {
+            clip: NAME,
+            parent: Some(BAR),
+            keep_at: None,
+            offset: None,
+        },
+    ]));
+    let names = |arrow, title| [(arrow, "Accent"), (title, "Label")];
+    choose(&mut document, &names(BAR, NAME));
+    let mut source = CARD;
+    for (name, at, length, color) in [("Ada", 100, 80, TEAL), ("Bo", 200, 40, RED)] {
+        let shot = document.composite(source).unwrap();
+        let edits = |clip, title| [Field::Color { clip, value: color }, title_text(title, name)];
+        let changes = edits(
+            named_part(shot, "Accent").unwrap().clip,
+            named_part(shot, "Label").unwrap().clip,
+        );
+        let copy = plan(
+            &document,
+            source,
+            name,
+            TimeCode(at),
+            None,
+            &changes,
+            Some(TimeCode(length)),
+        )
+        .unwrap();
+        let after = applied(&document, &copy);
+        after.validate().unwrap();
+        assert_eq!(after.composite(source), Some(shot));
+        assert_eq!(after.composite(CARD), document.composite(CARD));
+
+        let made = after.composite(copy.composite).unwrap();
+        let arrow = &made.tracks[0].clips[0];
+        let title = &made.tracks[1].clips[0];
+        assert_eq!(made.name, name);
+        assert_eq!(made.duration, TimeCode(length));
+        assert!(layers(shot).all(|old| ![arrow.id, title.id].contains(&old.id)));
+        assert_eq!(title.parent_clip(), Some(arrow.id));
+        assert_eq!(made.template_fields, selected(&names(arrow.id, title.id)));
+        assert_eq!(
+            fields(&after, copy.composite).unwrap(),
+            edits(arrow.id, title.id)
+        );
+        assert_eq!(
+            arrow.effects[0].keyframes[SHAPE_DRAWN],
+            curve(&[(length - 10, 10_000), (length - 1, 0)])
+        );
+        source = copy.composite;
+        document = after;
+    }
+}
+
+fn animated_fill() -> Operation {
+    use kinewright_core::{SHAPE_EFFECT, SHAPE_FILL, ShapeKind};
+
+    let fill = effect(1, SHAPE_EFFECT, SHAPE_FILL[0], &[(0, 10), (59, 200)]);
+    Operation::AddShapeClip {
+        track: TrackId(2),
+        timeline_start: TimeCode::ZERO,
+        duration: TimeCode(60),
+        shape: ShapeKind::Rectangle,
+        effects: vec![fill],
+    }
+}
+
+#[test]
+fn replacing_a_named_animated_fill_allows_a_different_length() {
+    use kinewright_core::{SHAPE_FILL, ShapeLook};
+
+    let mut document = card(tracks(1).chain([animated_fill()]));
+    choose(&mut document, &[(BAR, "Accent")]);
+    let shot = document.composite(CARD).unwrap();
+    let original = &shot.tracks[0].clips[0];
+    let accent = |value| Field::Color {
+        clip: named_part(shot, "Accent").unwrap().clip,
+        value,
+    };
+    let place = |field, length| {
+        plan(
+            &document,
+            CARD,
+            "Copy",
+            TimeCode(100),
+            None,
+            &[field],
+            Some(TimeCode(length)),
+        )
+    };
+    let same = accent(ShapeLook::at(original, TimeCode::ZERO).fill);
+    assert!(place(same.clone(), 80).is_err());
+    let plan = place(same, 60).unwrap();
+    let after = applied(&document, &plan);
+    assert_eq!(
+        after.composite(plan.composite).unwrap().tracks[0].clips[0].effects,
+        original.effects
+    );
+
+    let plan = place(accent(TEAL), 80).unwrap();
+    let after = applied(&document, &plan);
+    after.validate().unwrap();
+    assert_eq!(after.composite(CARD), Some(shot));
+    let made = after.composite(plan.composite).unwrap();
+    assert_eq!(made.duration, TimeCode(80));
+    let back = &made.tracks[0].clips[0];
+    assert!(!back.effects[0].keyframes.contains_key(SHAPE_FILL[0]));
+    for frame in [0, 59, 79] {
+        assert_eq!(ShapeLook::at(back, TimeCode(frame)).fill, TEAL);
+    }
+    let hold = hold_with_fields(shot, &[accent(TEAL)]).unwrap();
+    assert_eq!(
+        (hold.start, hold.end, hold.minimum_duration),
+        (TimeCode(0), TimeCode(60), TimeCode(1))
+    );
+    let one_frame = place(accent(TEAL), 1).unwrap();
+    applied(&document, &one_frame).validate().unwrap();
+}
+
+#[test]
+fn a_recoloured_parent_keeps_its_exit_and_its_titles_word_reveal() {
+    let mut exit = effect(2, "transform", "x_percent", &[(50, 0), (59, 100)]);
+    fit(&mut exit, 0, 9, 60);
+    let title = Title {
+        text: "Guest".into(),
+        words_revealed_curve: Some(Box::new(curve(&[(0, 0), (14, 1)]))),
+        ..Title::default()
+    };
+    let document = card(tracks(2).chain([
+        animated_fill(),
+        Operation::AddEffect {
+            clip: BAR,
+            effect: exit,
+        },
+        words(3, 0, 60, title),
+        Operation::SetClipParent {
+            clip: NAME,
+            parent: Some(BAR),
+            keep_at: None,
+            offset: None,
+        },
+    ]));
+    let changes = [
+        Field::Color {
+            clip: BAR,
+            value: RED,
+        },
+        title_text(NAME, "Ada King Lovelace"),
+    ];
+    let shot = document.composite(CARD).unwrap();
+    let hold = hold_with_fields(shot, &changes).unwrap();
+    assert_eq!((hold.start, hold.end), (TimeCode(14), TimeCode(50)));
+    let plan = plan(
+        &document,
+        CARD,
+        "Copy",
+        TimeCode(100),
+        None,
+        &changes,
+        Some(TimeCode(80)),
+    )
+    .unwrap();
+    let after = applied(&document, &plan);
+    after.validate().unwrap();
+    assert_eq!(after.composite(CARD), Some(shot));
+    let copy = after.composite(plan.composite).unwrap();
+    let parent = &copy.tracks[0].clips[0];
+    let child = &copy.tracks[1].clips[0];
+    assert_eq!(child.parent_clip(), Some(parent.id));
+    let exit = &parent.effects[1].keyframes["x_percent"];
+    assert_eq!(exit.keyframes, curve(&[(70, 0), (79, 100)]).keyframes);
+    assert!(exit.motion.is_some());
+    let title = child.content.title().unwrap();
+    assert_eq!(
+        title.words_revealed_curve.as_deref(),
+        Some(&curve(&[(0, 0), (14, 3)]))
+    );
+}

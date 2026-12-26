@@ -1,6 +1,6 @@
 use kinewright_core::{
-    Clip, Effect, EffectId, Marker, MarkerId, ParamValue, Rational, SolidColor, TemplateField,
-    Title, TitleAlignment, Track, TrackId, TrackKind,
+    Clip, ClipId, Effect, EffectId, Marker, MarkerId, ParamValue, Rational, SolidColor,
+    TemplateField, Title, TitleAlignment, Track, TrackId, TrackKind,
 };
 
 use super::*;
@@ -135,6 +135,7 @@ fn card() -> Document {
         fields.push(TemplateField {
             clip: ClipId(id),
             name: name.to_owned(),
+            outline: false,
         });
         let words = ClipContent::Title(Title {
             text: text.into(),
@@ -255,6 +256,20 @@ impl Bench {
             .map(|(_, rect)| *rect)
     }
 
+    /// Everything drawn under this name, in order.
+    pub(crate) fn rects(&self, name: &str) -> Vec<egui::Rect> {
+        (self.rects.iter().filter(|(held, _)| held == name))
+            .map(|(_, rect)| *rect)
+            .collect()
+    }
+
+    /// Give the Program viewer a picture this many pixels big.
+    pub(crate) fn show_picture(&mut self, size: [usize; 2]) {
+        let picture = egui::ColorImage::filled(size, egui::Color32::GRAY);
+        let options = egui::TextureOptions::LINEAR;
+        self.app.texture = Some(self.ctx.load_texture("picture", picture, options));
+    }
+
     pub(crate) fn press(&mut self, name: &str, draw: Draw) {
         // A window's first frames only measure and place it.
         for _ in 0..3 {
@@ -272,12 +287,6 @@ impl Bench {
     }
 
     pub(crate) fn drag(&mut self, from: egui::Pos2, to: egui::Pos2, draw: Draw) {
-        let button = |pos, pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
         self.frame(vec![egui::Event::PointerMoved(from)], draw);
         self.frame(vec![button(from, true)], draw);
         if from != to {
@@ -414,6 +423,16 @@ impl Bench {
                 color_token: 0,
             },
         });
+    }
+}
+
+/// The first mouse button going down or up here.
+pub(crate) fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
     }
 }
 
@@ -1196,6 +1215,7 @@ fn a_pasted_name_and_colour_check_the_length_again() {
     let named = |clip, name: &str| TemplateField {
         clip,
         name: name.to_owned(),
+        outline: false,
     };
     shot.template_fields =
         TemplateFields::Selected(vec![named(PERSON, "Guest"), named(BAR, "Bar")]);
@@ -1428,10 +1448,14 @@ fn a_warning_that_comes_and_goes_does_not_scroll_the_fields() {
 fn layers_are_named_by_track_clip_and_words() {
     let document = project();
     let template = document.composite(TEMPLATE).unwrap();
-    let person = layer_label(template, PERSON);
+    let own = |clip| Part {
+        clip,
+        outline: false,
+    };
+    let person = layer_label(template, own(PERSON));
     assert!(person.contains("layer 11"), "{person}");
     assert!(person.contains("“Jane Doe”"), "{person}");
-    let bar = layer_label(template, BAR);
+    let bar = layer_label(template, own(BAR));
     assert!(bar.contains("layer 10 · solid colour"), "{bar}");
 }
 
@@ -1497,4 +1521,43 @@ fn clearing_the_last_row_to_arrive_shortens_the_least_length() {
     assert!(shorter < whole, "{shorter} of {whole}");
     bench.fill("graphic_copy_length", &shorter.to_string());
     assert!(bench.dialog().planned.as_ref().unwrap().plan.is_ok());
+}
+
+#[test]
+fn replacing_an_animated_fill_unlocks_the_length_control() {
+    use kinewright_core::{ShapeKind, ShapeLook};
+
+    let mut document = project();
+    let bar = &mut document.composites[0].tracks[0].clips[0];
+    bar.content = ClipContent::Shape(ShapeKind::Rectangle);
+    bar.effects.push(
+        serde_json::from_value(serde_json::json!({
+            "id": 1, "name": "shape", "parameters": {"fill_red": 10},
+            "keyframes": {"fill_red": {"keyframes": [
+                {"at": 0, "value": 10, "interpolation": "linear"},
+                {"at": 59, "value": 200, "interpolation": "linear"}
+            ]}}
+        }))
+        .unwrap(),
+    );
+    document.validate().unwrap();
+    let mut bench = Bench::open_on(document);
+    let before = bench.document();
+    bench.frame(Vec::new(), DIALOG);
+    assert!(bench.rect("graphic_copy_length").is_none());
+    bench.write("graphic_copy_red:10", "250");
+    assert!(bench.rect("graphic_copy_length").is_some());
+    bench.write("graphic_copy_red:10", "10");
+    assert!(bench.rect("graphic_copy_length").is_none());
+    bench.write("graphic_copy_red:10", "250");
+    bench.write("graphic_copy_length", "80");
+    bench.place();
+    let after = bench.document();
+    assert_eq!(after.composites[0], before.composites[0]);
+    let copy = &after.composites[3];
+    assert_eq!(copy.duration, TimeCode(80));
+    assert_eq!(
+        ShapeLook::at(&copy.tracks[0].clips[0], TimeCode(79)).fill.r,
+        250
+    );
 }

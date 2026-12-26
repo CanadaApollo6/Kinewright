@@ -111,7 +111,7 @@ impl<'a> ShotOverlayPlacer<'a> {
         match picture {
             ShotPicture::Title | ShotPicture::HiddenByMatte => true,
             ShotPicture::Media { asset, .. } => self.is_image(*asset),
-            ShotPicture::Solid => false,
+            ShotPicture::Solid | ShotPicture::Shape => false,
         }
     }
 
@@ -210,6 +210,7 @@ fn blend_mode(layer: &TimelineVisualLayer) -> BlendMode {
         TimelineVisualLayer::Adjustment(layer) => layer.blend_mode,
         TimelineVisualLayer::Composite(layer) => layer.blend_mode,
         TimelineVisualLayer::Matted(matted) => blend_mode(&matted.layer),
+        TimelineVisualLayer::Shape(layer) => layer.blend_mode,
     }
 }
 
