@@ -239,6 +239,13 @@ fn certified_interruption_restarts_at_the_next_pair_and_cancellation_stops_decod
             AudioMixer::open_with_inputs(&doc, TimeCode::ZERO, 48_000, 2, None, Some(&inputs))
                 .unwrap();
         let mut heard = mixer.next_chunk().unwrap().unwrap();
+        // The source still holds the remainder of the first synthesis chunk.
+        let cancelled = kinewright_core::AgentCancel::default();
+        cancelled.cancel();
+        assert_eq!(
+            cancelled.scope(|| mixer.next_chunk()),
+            Err(MediaError::Cancelled)
+        );
         lease.go_away(1, 1);
         let mut lost = false;
         loop {
