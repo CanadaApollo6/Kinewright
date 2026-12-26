@@ -199,6 +199,36 @@ fn hidden_frames_without_a_move_are_refused() {
     assert!(loaded.validate().is_err());
 }
 
+#[test]
+fn the_schema_states_the_limits_and_defaults_of_a_move() {
+    let schema = serde_json::to_value(schemars::schema_for!(TextMove)).unwrap();
+    let defaults: TextOffsets = serde_json::from_str("{}").unwrap();
+    assert_eq!(defaults, TextOffsets::REST);
+    let found = |name: &str| {
+        let fields = [
+            &schema["properties"],
+            &schema["$defs"]["TextOffsets"]["properties"],
+        ];
+        let field = fields.into_iter().find_map(|fields| fields.get(name));
+        field
+            .unwrap_or_else(|| panic!("no {name} in {schema}"))
+            .clone()
+    };
+    let rest = |name: &str| match name {
+        "scale_percent" | "opacity_percent" => Some(100),
+        "delay_hundredths" | "length_frames" => None,
+        _ => Some(0),
+    };
+    for (name, range) in TEXT_MOVE_LIMITS {
+        let field = found(name);
+        assert_eq!(field["minimum"], *range.start(), "{name}");
+        assert_eq!(field["maximum"], *range.end(), "{name}");
+        if let Some(rest) = rest(name) {
+            assert_eq!(field["default"], rest, "{name}");
+        }
+    }
+}
+
 /// Letters whose own width is less than what the tightest spacing takes away.
 #[test]
 fn tight_narrow_letters_stay_in_their_block() {

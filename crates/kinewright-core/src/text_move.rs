@@ -52,20 +52,26 @@ pub enum TextOrder {
 pub struct TextOffsets {
     /// Hundredths of the font size. Positive is right.
     #[serde(skip_serializing_if = "is_zero")]
+    #[schemars(range(min = -2_000, max = 2_000), extend("default" = 0))]
     pub x_hundredths: i32,
     /// Hundredths of the font size. Positive is down.
     #[serde(skip_serializing_if = "is_zero")]
+    #[schemars(range(min = -2_000, max = 2_000), extend("default" = 0))]
     pub y_hundredths: i32,
     #[serde(skip_serializing_if = "is_whole")]
+    #[schemars(range(min = 0, max = 1_000), extend("default" = 100))]
     pub scale_percent: i32,
     /// Hundredths of a degree, clockwise.
     #[serde(skip_serializing_if = "is_zero")]
+    #[schemars(range(min = -72_000, max = 72_000), extend("default" = 0))]
     pub rotation_centidegrees: i32,
     #[serde(skip_serializing_if = "is_whole")]
+    #[schemars(range(min = 0, max = 100), extend("default" = 100))]
     pub opacity_percent: i32,
     /// Extra distance from the side or middle the line is aligned to, as a
     /// percentage of the distance at rest.
     #[serde(skip_serializing_if = "is_zero")]
+    #[schemars(range(min = -100, max = 400), extend("default" = 0))]
     pub spread_percent: i32,
 }
 

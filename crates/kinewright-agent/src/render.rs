@@ -651,17 +651,21 @@ fn render_lettering(title: &Title) -> String {
         " letter_spacing_curve=",
         lettering.spacing_curve.as_ref(),
     ));
-    for (name, text_move, hidden) in [
-        ("entrance", &lettering.entrance, lettering.hidden_before.0),
-        ("exit", &lettering.exit, lettering.hidden_after.0),
-    ] {
+    for (name, text_move) in [("entrance", &lettering.entrance), ("exit", &lettering.exit)] {
         if let Some(text_move) = text_move {
             // The same JSON the operation takes, so it can be sent back.
             let json = serde_json::to_string(text_move).unwrap_or_default();
             let _ = write!(out, " {name}={json}");
-            if hidden > 0 {
-                let _ = write!(out, " {name}_frames_cut={hidden}");
-            }
+        }
+    }
+    // Either count can matter to a move at the other end, so neither is left
+    // out with its own move.
+    for (name, hidden) in [
+        ("before", lettering.hidden_before.0),
+        ("after", lettering.hidden_after.0),
+    ] {
+        if hidden > 0 {
+            let _ = write!(out, " frames_cut_{name}={hidden}");
         }
     }
     out
@@ -2740,11 +2744,18 @@ assets:
         }));
         let shown = render_title(&title);
         assert!(shown.contains(" letter_spacing=120 entrance={"), "{shown}");
-        assert!(shown.ends_with("} entrance_frames_cut=4"), "{shown}");
+        assert!(shown.ends_with("} frames_cut_before=4"), "{shown}");
         let (_, after) = shown.split_once("entrance=").unwrap();
         let mut json = serde_json::Deserializer::from_str(after).into_iter();
         let read: kinewright_core::TextMove = json.next().unwrap().unwrap();
         assert_eq!(read, entrance, "an agent can send back what it reads");
+
+        // What a cut hid at the end without a move still sets the pace.
+        let lettering = title.lettering.as_mut().unwrap();
+        lettering.hidden_after = TimeCode(7);
+        let shown = render_title(&title);
+        let cut = "} frames_cut_before=4 frames_cut_after=7";
+        assert!(shown.ends_with(cut), "{shown}");
     }
 
     /// A name is the person's text, so it cannot add a field of its own.

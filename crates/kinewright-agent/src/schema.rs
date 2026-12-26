@@ -5,7 +5,7 @@ use kinewright_core::{
     COLOR_CURVE_MIN_POINTS, COLOR_CURVE_WHITE_BASIS_POINTS, ColorCurveChannel, EFFECT_DESCRIPTORS,
     EffectParameterDescriptor, LUT_ASSET_ID_PARAMETER, LUT_INPUT_ENCODING_PARAMETER,
     MATTE_HUE_WIDTH_DISABLE_CENTIDEGREES, MATTE_MIX_BASIS_POINTS_MAX, MATTE_PARAMETER_COUNT,
-    MATTE_WINDOW_LIMIT, Operation, Rational, TITLE_PARAMETER_DESCRIPTORS,
+    MATTE_WINDOW_LIMIT, Operation, Rational, TEXT_MOVE_LIMITS, TITLE_PARAMETER_DESCRIPTORS,
     TRACK_AUTOMATION_PARAMETERS, TRANSITION_DESCRIPTORS, TextMovePreset, TimelineRevision,
     is_lut_color_node, is_matte_capable_color_node, is_matte_parameter, is_noise_profile_parameter,
     matte_parameters, matte_window_parameters,
@@ -1104,7 +1104,14 @@ bypass=0..=1, neutral 0. Prefer plan_color_curves, which accepts [[x, y], ...] l
 /// The rules of a text move and the ready-made ones, as Core has them.
 fn title_animation_documentation() -> String {
     let mut out = String::from(
-        " Titles only. Sets one of entrance, exit and letter_spacing; null removes it. A move plays the text one unit (letter, word or line) after another. An entrance starts with the clip and an exit ends with it, through trims and new words, and both play faster when they do not fit. offsets say where a unit comes from or goes to: x and y in hundredths of the font size, down is positive. An exit plays easing backwards. Ready-made entrances at 30 fps, as unit, delay_hundredths, length_frames, offsets, easing (scale the two times for other rates; for an exit negate x, y and rotation):",
+        " Titles only. Sets one of entrance, exit and letter_spacing; null removes it. A move plays the text one unit (letter, word or line) after another. An entrance starts with the clip and an exit ends with it, through trims and new words, and both play faster when they do not fit. offsets say where a unit comes from or goes to: x and y in hundredths of the font size, down is positive. An exit plays easing backwards. Limits:",
+    );
+    for (name, range) in TEXT_MOVE_LIMITS {
+        let _ = write!(out, " {name}={}..={},", range.start(), range.end());
+    }
+    out.pop();
+    out.push_str(
+        ". Offsets left out are 100 for scale_percent and opacity_percent and 0 for the rest. Ready-made entrances at 30 fps, as unit, delay_hundredths, length_frames, offsets, easing (scale the two times for other rates; for an exit negate x, y and rotation):",
     );
     let fps = Rational::new(30, 1).unwrap_or_default();
     for preset in TextMovePreset::ALL {
@@ -1160,6 +1167,29 @@ fn camel_to_snake(value: &str) -> String {
 mod tests {
     use super::*;
     use kinewright_core::{AssetId, ClipId, TimeCode, TrackId};
+
+    #[test]
+    fn the_text_move_tool_states_every_limit_and_default() {
+        let tools = operation_tools().unwrap();
+        let definition = tools
+            .iter()
+            .find(|definition| definition.tool.name == "set_title_animation")
+            .unwrap();
+        let description = definition.tool.description.as_deref().unwrap();
+        for limit in [
+            "delay_hundredths=0..=10000",
+            "length_frames=1..=10000",
+            "x_hundredths=-2000..=2000",
+            "y_hundredths=-2000..=2000",
+            "scale_percent=0..=1000",
+            "rotation_centidegrees=-72000..=72000",
+            "opacity_percent=0..=100",
+            "spread_percent=-100..=400",
+            "100 for scale_percent and opacity_percent",
+        ] {
+            assert!(description.contains(limit), "{limit}: {description}");
+        }
+    }
 
     #[test]
     fn every_operation_variant_produces_a_valid_object_tool_schema() {
