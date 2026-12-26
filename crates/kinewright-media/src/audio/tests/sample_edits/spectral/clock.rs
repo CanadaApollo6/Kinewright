@@ -267,3 +267,196 @@ fn projection_phase_repeats_even_when_the_filter_cycle_is_a_second() {
         check_seeks(&split, rate, &wet);
     }
 }
+
+fn long_recording(title: &str) -> (GeneratedMedia, Document) {
+    crate::initialize_ffmpeg().unwrap();
+    let file = GeneratedMedia::ffmpeg(
+        title,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.25*sin(2*PI*3000*t)|0.25*sin(2*PI*(400*t+t*t)):s=48000:n=960:d=64",
+            "-c:a",
+            "pcm_s16le",
+            "-metadata",
+            &format!("title={title}"),
+            "-cluster_time_limit",
+            "100",
+        ],
+        "mkv",
+    );
+    let mut doc = fixture(file.path(), false);
+    doc.fps = Rational::new(25, 1).unwrap();
+    doc.media_pool[0].duration = TimeCode(64 * 25);
+    put_recording(&mut doc, 0, 0..64 * 48_000, 64 * 48_000);
+    (file, doc)
+}
+
+fn live_chunk(doc: &Document, frame: i64) -> Result<Vec<f32>, MediaError> {
+    AudioMixer::open(doc, TimeCode(frame), 48_000, 2, None)?
+        .next_chunk()
+        .map(Option::unwrap)
+}
+
+fn check_cold_start(title: &str, repaired_shot: bool) {
+    use packet_index::tests::{Point, hooked, named, scans};
+    let (file, mut doc) = long_recording(title);
+    let name = named(file.path(), None).for_edits();
+    assert!(matches!(INDEXES.find(&name), Found::Missing));
+    let repair = correction(0..12_000);
+    if repaired_shot {
+        set(&mut doc, 1, repair.clone());
+        Operation::MakeComposite {
+            composite: CompositeId(1),
+            name: "Repair".into(),
+            clips: vec![ClipId(1)],
+        }
+        .apply(&mut doc)
+        .unwrap();
+    }
+    let start = || {
+        let packets = Arc::new(AtomicU32::new(0));
+        let count = packets.clone();
+        let heard = hooked(
+            move |point| {
+                if point == Point::Packet {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            || live_chunk(&doc, 0),
+        )
+        .unwrap();
+        let reads = packets.load(Ordering::Relaxed);
+        eprintln!("{title} first chunk read {reads} packets on the playback thread");
+        assert!(reads < 32, "{reads} reads before first sound");
+        assert_eq!(heard.len(), 2 * MIX_CHUNK_SAMPLE_FRAMES);
+        heard
+    };
+    let heard = start();
+    packet_index::wait_for_background_count(&name);
+    check_pcm(&start(), &heard);
+    assert_eq!(scans(file.path()), 1);
+    let dry = read_positioned_stereo(file.path(), None, 0..16_000, &ExportCancellation::default())
+        .unwrap()
+        .samples;
+    let expected = if repaired_shot {
+        reference(&dry, &repair)
+    } else {
+        dry
+    };
+    check_pcm(&heard, &expected[..heard.len()]);
+}
+
+#[test]
+fn cold_dry_playback_starts_before_a_whole_file_scan() {
+    check_cold_start("cold-dry", false);
+}
+
+#[test]
+fn cold_repaired_shot_starts_before_a_whole_file_scan() {
+    check_cold_start("cold-repaired-shot", true);
+}
+
+#[test]
+fn pending_edit_index_allows_sequential_play_but_never_an_approximate_seek() {
+    use packet_index::tests::{Point, hooked, named};
+    let (file, mut doc) = long_recording("busy-edit");
+    let name = named(file.path(), None).for_edits();
+    let counting = INDEXES.claim(&name).unwrap();
+    let mut waited = false;
+    let (first, late) = hooked(
+        move |point| {
+            if point == Point::Wait {
+                assert!(!waited, "playback kept waiting for the count");
+                waited = true;
+            }
+        },
+        || {
+            set(&mut doc, 1, correction(0..12_000));
+            (live_chunk(&doc, 0), live_chunk(&doc, 31 * 25))
+        },
+    );
+    drop(counting);
+    assert_eq!(late, Err(positioned::uncertain()));
+    check_pcm(&first.unwrap(), &live_chunk(&doc, 0).unwrap());
+    packet_index::wait_for_background_count(&name);
+    let expected = read_positioned_stereo(
+        file.path(),
+        None,
+        31 * 48_000..31 * 48_000 + 1024,
+        &ExportCancellation::default(),
+    )
+    .unwrap();
+    check_pcm(&live_chunk(&doc, 31 * 25).unwrap(), &expected.samples);
+}
+
+#[test]
+fn measured_recording_skips_only_the_pairs_before_picture() {
+    crate::initialize_ffmpeg().unwrap();
+    let file = GeneratedMedia::ffmpeg(
+        "early-numbered",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=(n+1)/32768|-(24000-n)/32768:s=48000:n=960:d=0.5",
+            "-itsoffset",
+            "0.2",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=32x32:r=5:d=1",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    let cancel = ExportCancellation::default();
+    let pcm = (0_i16..24_000)
+        .flat_map(|n| [f32::from(n + 1) / 32768., f32::from(n - 24_000) / 32768.])
+        .collect::<Vec<_>>();
+    let full =
+        decode_audio_samples_with_source(file.path(), 0..24_000, true, 48_000, 2, &cancel, None)
+            .unwrap();
+    check_pcm(&full, &pcm);
+    let expected = &pcm[9600 * 2..];
+    let measured = decoded_audio_frames(file.path(), &cancel).unwrap();
+    assert_eq!(measured, 14_400);
+    let positioned = read_positioned_stereo(file.path(), None, 0..24_000, &cancel).unwrap();
+    assert_eq!(positioned.source_frames, Some(measured));
+    check_pcm(&positioned.samples, expected);
+    let mut doc = fixture(file.path(), false);
+    doc.media_pool[0].duration = TimeCode(25);
+    put_recording(&mut doc, 0, 0..measured, measured);
+    let check = |doc: &Document, expected: &[f32]| {
+        check_pcm(&delivered(doc), expected);
+        for frame in 0..doc.duration.0 {
+            let start = frame_to_samples(TimeCode(frame), 48_000, doc.fps);
+            check_pcm(
+                &playback(doc, frame, 48_000),
+                &expected[2 * usize::try_from(start).unwrap()..],
+            );
+        }
+    };
+    check(&doc, expected);
+    let repair = correction(0..14_400);
+    set(&mut doc, 1, repair.clone());
+    check(&doc, &reference(expected, &repair));
+
+    let mut stale = fixture(file.path(), false);
+    stale.media_pool[0].duration = TimeCode(25);
+    put_recording(&mut stale, 0, 0..24_000, 24_000);
+    assert_eq!(
+        crate::export::mix_audio(&stale, &parity_settings(stale.fps)),
+        Err(short_recording())
+    );
+    assert_eq!(
+        AudioMixer::open(&stale, TimeCode::ZERO, 48_000, 2, None)
+            .unwrap()
+            .render_remaining(),
+        Err(short_recording())
+    );
+}

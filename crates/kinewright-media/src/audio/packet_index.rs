@@ -951,3 +951,9 @@ fn count(
 #[cfg(test)]
 #[path = "packet_index_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+pub(super) fn wait_for_background_count(recording: &Recording) {
+    INDEXES.wait(recording, Duration::from_secs(60));
+    assert!(matches!(INDEXES.find(recording), Found::Ready(_)));
+}
