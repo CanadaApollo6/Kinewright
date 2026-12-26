@@ -2481,13 +2481,9 @@ assets:
             kind: TrackKind::Video,
             name: None,
             sync_lock: false,
-            clips: vec![Clip {
-                enabled: true,
-                enabled_curve: None,
-                id: ClipId(12),
-                asset: AssetId::default(),
-                source_range: TimeCode(0)..TimeCode(60),
-                content: ClipContent::Title(Title {
+            clips: vec![Clip::showing(
+                ClipId(12),
+                ClipContent::Title(Title {
                     text: "Lower third".into(),
                     font_size_token: 2,
                     color_token: 2,
@@ -2497,21 +2493,9 @@ assets:
                     fade_out_frames: TimeCode(9),
                     ..Title::default()
                 }),
-                timeline_start: TimeCode(30),
-                effects: Vec::new(),
-                transition_in: None,
-                link: None,
-                picture_only: false,
-                audio_gain_tenth_db: 0,
-                audio_fade_in_frames: TimeCode::ZERO,
-                audio_fade_out_frames: TimeCode::ZERO,
-                speed_percent: 100,
-                audio_gain_curve: None,
-                blend_mode: kinewright_core::BlendMode::Normal,
-                track_matte: None,
-                parent: None,
-                time_remap: None,
-            }],
+                TimeCode(0)..TimeCode(60),
+                TimeCode(30),
+            )],
         });
         document.tracks.push(Track {
             id: TrackId(9),

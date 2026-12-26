@@ -1285,7 +1285,7 @@ mod tests {
     }
 
     #[test]
-    fn every_operation_variant_produces_a_valid_object_tool_schema() {
+    fn operation_tools_keep_their_names_and_order() {
         let tools = operation_tools().unwrap();
         let names = tools
             .iter()
@@ -1383,7 +1383,11 @@ mod tests {
                 "set_shape_kind",
             ]
         );
-        for definition in tools {
+    }
+
+    #[test]
+    fn every_operation_variant_produces_a_valid_object_tool_schema() {
+        for definition in operation_tools().unwrap() {
             assert!(
                 definition.tool.input_schema.contains_key("type")
                     || definition.tool.input_schema.contains_key("$ref")
