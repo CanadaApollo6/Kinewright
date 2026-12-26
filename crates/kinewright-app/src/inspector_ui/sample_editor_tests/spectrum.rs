@@ -451,3 +451,31 @@ fn resizing_a_partly_visible_repair_respects_both_time_limits() {
     ui.click("Apply");
     assert!(ui.audio(0).spectral_repair().is_none());
 }
+
+#[test]
+fn spectral_draft_survives_a_loop_without_reusing_its_old_plot() {
+    let mut ui = draft();
+    ui.click("Go to selection");
+    let at = (ui.audio(0).at + 30113 - ui.audio(0).source.start).to_string();
+    ui.assert_cursor(&at);
+    ui.click("Loop");
+    assert!(ui.app.edit_loop.is_some(), "{}", ui.app.status);
+    assert!(!plot_visible(&mut ui));
+    assert!(ui.audio(0).spectral_repair().is_none());
+    ui.start_click("Stop loop");
+    assert!(ui.app.edit_loop.is_none());
+    resume_draft(&mut ui);
+    ui.assert_cursor(&at);
+}
+
+#[test]
+fn spectral_draft_drops_a_queued_plot_when_comparison_ends() {
+    let mut ui = draft();
+    let next = ui.rect("spectral_next").center();
+    ui.click_at(next);
+    drop(std::mem::take(&mut ui.app.media_workers));
+    ui.app.branch_review_generation += 1;
+    // No Inspector repaint happened during the comparison. The old reader
+    // already queued success, which must not publish in this generation.
+    resume_draft(&mut ui);
+}
