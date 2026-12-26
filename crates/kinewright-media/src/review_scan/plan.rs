@@ -605,6 +605,13 @@ impl<'a> Plan<'a> {
     pub(super) fn has_backdrop(&self, part: &VideoPart<'_>, frame: u64) -> bool {
         use crate::timeline::{TimelineVisualLayer as Layer, visual_layers_at};
 
+        // Layers have already resolved automation at this frame. The grading
+        // pass skips bypassed, neutral, zero-mix and matte-excluded nodes.
+        let changes_pixels = |effects: &[kinewright_core::Effect]| {
+            effects
+                .iter()
+                .any(|effect| kinewright_core::color_node_inactive_reason(effect).is_none())
+        };
         let project = self.project_frame(frame);
         if self.pictures.as_ref().is_some_and(|pictures| {
             !pictures
@@ -629,8 +636,9 @@ impl<'a> Plan<'a> {
             }
             match layer.unmatted() {
                 Layer::Title(_) if self.titles_masked => {}
-                Layer::Adjustment(a) if a.effects.is_empty() => {}
-                Layer::Composite(shot) if shot.layers.is_empty() && shot.effects.is_empty() => {}
+                Layer::Adjustment(a) if !changes_pixels(&a.effects) => {}
+                Layer::Composite(shot)
+                    if shot.layers.is_empty() && !changes_pixels(&shot.effects) => {}
                 _ => return true,
             }
         }
