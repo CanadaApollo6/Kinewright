@@ -981,3 +981,56 @@ fn pq_input_clipping_survives_a_cached_mask_and_sdr_attribution() {
     }
     in1_shutdown(&mut app);
 }
+
+#[test]
+fn studio_sdr_qc_retires_current_and_undrained_reports_on_revocation() {
+    use kinewright_core::MediaSourceOrigin;
+    for pending in [false, true] {
+        let mut doc = white();
+        doc.color_context = ColorContext::sdr_rec709();
+        let (_root, mut app, ctx) = dialog(doc);
+        let origin = MediaSourceOrigin::new_project();
+        let ui_thread = thread::current().id();
+        let authority = ReadAuthority::new(
+            origin.legacy_media().unwrap(),
+            "sdr-qc".into(),
+            Arc::new(move || {
+                assert_ne!(ui_thread, thread::current().id(), "owner check on paint");
+                Ok(())
+            }),
+        );
+        let document = Arc::clone(&app.focused().document);
+        let inputs = thread::spawn(move || {
+            solid_inputs(document)
+                .with_read_authority(authority)
+                .unwrap()
+        })
+        .join()
+        .unwrap();
+        app.focused_mut().studio.manual_inputs = Some(Arc::new(inputs));
+        let revision = app.focused().revision;
+        measure(&mut app, &ctx);
+        assert!(app.color_qc.current().is_some());
+        if pending {
+            app.color_qc.set_per_node(true);
+            click(&mut app, &ctx, "Measure current frame");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !app.color_qc.active.as_ref().unwrap().is_finished() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(app.color_qc.is_pending());
+        }
+        app.color_qc.open = false;
+        origin.revoke_legacy_media();
+        app.color_qc.poll(revision);
+        draw(&mut app, &ctx);
+        assert!(app.color_qc.current().is_none(), "pending={pending}");
+        assert!(!app.color_qc.is_pending());
+        app.color_qc.open = true;
+        draw(&mut app, &ctx);
+        assert!(app.color_qc.current().is_none());
+        assert_eq!(app.focused().revision, revision);
+        in1_shutdown(&mut app);
+    }
+}
