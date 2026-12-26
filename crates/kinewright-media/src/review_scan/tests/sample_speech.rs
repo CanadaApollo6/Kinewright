@@ -240,24 +240,7 @@ fn a_shot_starts_one_second_into_the_recordings_fade() {
     assert_pass("cropped fade", &report.speech);
     assert!(!report.defects.has(gain_changed), "{:?}", report.defects);
 
-    let path = sources.directory.path("resampled.mp4");
-    run_ffmpeg(
-        &[
-            "-i",
-            encoded.path.to_str().unwrap(),
-            "-c:v",
-            "copy",
-            "-ar",
-            "44100",
-            "-c:a",
-            "aac",
-        ],
-        &path,
-    );
-    let timing =
-        crate::inspect_review_output(File::open(&path).unwrap(), &ExportCancellation::default())
-            .unwrap();
-    let report = review(&sources, &doc, &expected, &Encoded { path, timing });
+    let report = review(&sources, &doc, &expected, &resample(&sources, &encoded));
     assert_eq!(report.speech.result, ReviewRowResult::Unknown);
     assert!(
         report.defects.findings.iter().any(|finding| {
@@ -317,4 +300,96 @@ fn spectral_attenuation_is_part_of_the_expected_sound_on_main_and_in_a_shot() {
         missing.has(|k| matches!(k, FindingKind::WordMissing { word_index: 5, .. })),
         "{missing:?}"
     );
+}
+
+fn resample(sources: &Sources, encoded: &Encoded) -> Encoded {
+    let path = sources.directory.path("resampled.mp4");
+    run_ffmpeg(
+        &[
+            "-i",
+            encoded.path.to_str().unwrap(),
+            "-c:v",
+            "copy",
+            "-ar",
+            "44100",
+            "-c:a",
+            "aac",
+        ],
+        &path,
+    );
+    let timing =
+        crate::inspect_review_output(File::open(&path).unwrap(), &ExportCancellation::default())
+            .unwrap();
+    Encoded { path, timing }
+}
+
+#[test]
+fn resampled_review_uses_the_exact_trim_to_decide_if_a_repair_is_audible() {
+    let sources = recording("0");
+    let (base, mut expected) = sample_cut(&sources, &standard_cut(), &[ClipId(1)]);
+    let instant = |frame: u64| {
+        kinewright_core::ExactMicros::new(u128::from(frame) * 1_000_000, 48_000).unwrap()
+    };
+    let at = instant(48_001);
+    let segment = &mut expected.segments[0];
+    segment.source.start = at;
+    segment.output.start = at;
+    segment.project.start = TimeCode(30);
+    for (stop, overlap) in [(48_001, false), (48_002, true)] {
+        let mut doc = base.clone();
+        for edit in [
+            AudioEdit::SpectralRepair {
+                repair: Some(kinewright_core::SpectralCorrection {
+                    frames: 0..stop,
+                    band_hz: 0..24_000,
+                    attenuation_tenth_db: 300,
+                    enabled: true,
+                }),
+            },
+            AudioEdit::Trim {
+                source: 48_001..96_000,
+            },
+        ] {
+            Operation::EditSampleAudio {
+                clip: ClipId(1),
+                edit,
+            }
+            .apply(&mut doc)
+            .unwrap();
+        }
+        let encoded = encode_mix(&sources, &doc, &mix_cut(&sources, &doc));
+        let file = resample(&sources, &encoded);
+        let inputs = ReviewScanInputs {
+            timing: &file.timing,
+            expectations: &expected,
+            document: &doc,
+            settings: &settings(&doc, false),
+            sources: &sources.pinned,
+        };
+        let plan = crate::review_scan::plan::Plan::new(&inputs);
+        let scan = crate::review_scan::sound::scan(
+            &File::open(&file.path).unwrap(),
+            &inputs,
+            &plan,
+            &TechnicalScanConfig::default(),
+            &ExportCancellation::default(),
+        )
+        .unwrap();
+        assert_eq!(scan.output.unwrap().rate, 44_100);
+        let measured = &scan.sources;
+        assert_eq!(
+            measured.failed.len(),
+            usize::from(overlap),
+            "{:?}",
+            measured.failed
+        );
+        assert_eq!(measured.hops.iter().any(|hop| hop.part == 0), !overlap);
+        if overlap {
+            assert!(
+                measured.failed[0].1.contains("spectral comparison"),
+                "{:?}",
+                measured.failed
+            );
+        }
+    }
 }
