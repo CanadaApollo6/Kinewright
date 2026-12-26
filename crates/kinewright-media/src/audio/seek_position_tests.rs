@@ -356,6 +356,15 @@ fn rounded_matroska_stamps_agree_across_the_gap() {
     }
 }
 
+fn sequential_stereo(path: &Path) -> Vec<f32> {
+    let mut decoder = AudioDecoder::open(path, 48_000, 2, 0, u64::MAX).unwrap();
+    let mut samples = Vec::new();
+    while let Some(chunk) = decoder.next_chunk().unwrap() {
+        samples.extend(chunk);
+    }
+    samples
+}
+
 #[test]
 fn positioned_audio_keeps_coarse_stamps_and_late_opus_packets_contiguous() {
     crate::initialize_ffmpeg().unwrap();
@@ -364,17 +373,97 @@ fn positioned_audio_keeps_coarse_stamps_and_late_opus_packets_contiguous() {
         "late-packets-opus-speech.webm",
     ] {
         let path = stored(name);
-        let mut decoder = AudioDecoder::open(&path, 48_000, 2, 0, u64::MAX).unwrap();
-        let mut expected = Vec::new();
-        while let Some(chunk) = decoder.next_chunk().unwrap() {
-            expected.extend(chunk);
-        }
+        let expected = sequential_stereo(&path);
         let whole =
             read_positioned_stereo(&path, None, 0..10 * 48_000, &ExportCancellation::default())
                 .unwrap();
         assert_eq!(whole.source_frames, Some(expected.len() as u64 / 2));
         assert!(whole.samples == expected, "{name}");
     }
+}
+
+/// Each stereo pair encodes its frame number in base 30,000. Neither
+/// channel is zero, so a silent frame can only come from the edit clock.
+fn assert_drifting_restart(filter: &str, gap: usize) {
+    crate::initialize_ffmpeg().unwrap();
+    let steady = GeneratedMedia::ffmpeg(
+        "spectral-restart",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            r"aevalsrc=(1+mod(n\,30000))/32768|-(1+floor(n/30000))/32768:s=48000:n=960:d=32",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    // Make each packet seekable. A long cluster gives the predictor
+    // several extra seconds to catch up before the 22 ms stamp.
+    let file = copied(
+        steady.path(),
+        &[],
+        &["-bsf:a", filter, "-cluster_time_limit", "1"],
+        "mkv",
+    );
+    let mut expected = sequential_stereo(steady.path());
+    assert_eq!(expected.len(), 2 * 32 * 48_000);
+    expected.splice(96_000..96_000, std::iter::repeat_n(0.0, 2 * gap));
+    let end = 32 * 48_000 + gap;
+    let restart = 30 * 48_000;
+    // Playback absorbs a 30 ms gap. Exercise each order of cache population.
+    let playback = |path: &Path| read(path, 48_000, 1_440_000..1_441_920);
+    if gap != 0 && filter.contains("-floor") {
+        assert_eq!(playback(file.path()), playback(steady.path()));
+    }
+    for range in [
+        0..49_441,
+        24_000..restart + 24_000,
+        restart..restart + 1,
+        restart - 1..end + 1,
+    ] {
+        let read = read_positioned_stereo(
+            file.path(),
+            None,
+            range.start as u64..range.end as u64,
+            &ExportCancellation::default(),
+        )
+        .unwrap();
+        let reference = &expected[2 * range.start..2 * range.end.min(end)];
+        for (i, (actual, wanted)) in read
+            .samples
+            .chunks_exact(2)
+            .zip(reference.chunks_exact(2))
+            .enumerate()
+        {
+            assert_eq!(actual, wanted, "{filter} at frame {}", range.start + i);
+        }
+        assert_eq!(read.samples.len(), reference.len());
+        assert_eq!(read.source_frames, (range.end > end).then_some(end as u64));
+    }
+    if gap != 0 {
+        assert_eq!(playback(file.path()), playback(steady.path()));
+    }
+}
+
+#[test]
+fn negative_drift_crosses_the_jitter_limit_at_restart() {
+    assert_drifting_restart("setts=ts=TS-floor(TS/1320)", 0);
+}
+
+#[test]
+fn positive_drift_crosses_the_jitter_limit_at_restart() {
+    assert_drifting_restart("setts=ts=TS+floor(TS/1320)", 0);
+}
+
+#[test]
+fn negative_drift_does_not_hide_an_earlier_gap_at_restart() {
+    assert_drifting_restart(r"setts=ts=TS+gte(TS\,1000)*30-floor(TS/1250)", 1_440);
+}
+
+#[test]
+fn positive_drift_does_not_move_an_earlier_gap_at_restart() {
+    assert_drifting_restart(r"setts=ts=TS+gte(TS\,1000)*30+floor(TS/1250)", 1_440);
 }
 
 #[test]
@@ -402,6 +491,26 @@ fn gradual_timestamp_drift_does_not_break_a_continuous_run() {
         .unwrap()
     };
     let expected = read(steady.path());
+    // A second short edit only needs preroll and its own packets.
+    let mut packets = 0;
+    let late = packet_index::tests::hooked(
+        move |point| {
+            if point == packet_index::tests::Point::Packet {
+                packets += 1;
+                assert!(packets < 500, "read over ten seconds for a cached seek");
+            }
+        },
+        || {
+            read_positioned_stereo(
+                steady.path(),
+                None,
+                124 * 48_000..124 * 48_000 + 960,
+                &ExportCancellation::default(),
+            )
+            .unwrap()
+        },
+    );
+    assert!(late.samples == expected.samples[..1_920]);
     for drift in ["1.0008", "0.9992"] {
         let filter = format!("setts=ts=TS*{drift}");
         let drifting = copied(steady.path(), &[], &["-bsf:a", &filter], "mkv");
