@@ -2,6 +2,7 @@ use super::*;
 use kinewright_core::{AudioEdit, Operation, SampleGain};
 
 mod history;
+mod spectral;
 
 fn fixture(source: &Path, lookahead: bool) -> Document {
     let fps = Rational::new(30_000, 1001).unwrap();
