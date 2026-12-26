@@ -197,11 +197,11 @@ fn cc8_s4_hlg_and_pq_sources_encode_hlg_high10() {
         let out = dir.path("delivery.mp4");
         let report = write(&doc, &out, &job).unwrap();
         let light = report.programme_light.unwrap();
-        assert!(light.is_complete_for(&doc, &job, None));
+        assert!(legacy_programme_light_matches(&light, &doc, &job).unwrap());
         assert_eq!(light.frames_measured, 4);
         let mut changed = doc.clone();
         changed.media_pool[0].source_fingerprint.content_sha256 = Some("0".repeat(64));
-        assert!(!light.is_complete_for(&changed, &job, None));
+        assert!(!legacy_programme_light_matches(&light, &changed, &job).unwrap());
         assert!((light.max_cll_nits - 1000.0).abs() < 0.5, "{light:?}");
         assert!((light.max_fall_nits - 1000.0).abs() < 0.5);
         for (actual, target) in verify(&doc, &out, &job).into_iter().zip(expected) {
@@ -245,7 +245,7 @@ fn cc8_s4_hdr_to_both_sdr_depths_and_refuse_wrong_staged_file() {
         let out = dir.path("sdr.mp4");
         let report = write(&doc, &out, &job).unwrap();
         let light = report.programme_light.unwrap();
-        assert!(light.is_complete_for(&doc, &job, None));
+        assert!(legacy_programme_light_matches(&light, &doc, &job).unwrap());
         assert!((light.max_cll_nits - 100.0).abs() < 0.5, "{light:?}");
         let codes = verify(&doc, &out, &job);
         let scale = if depth == DeliveryEncodeDepth::Eight {

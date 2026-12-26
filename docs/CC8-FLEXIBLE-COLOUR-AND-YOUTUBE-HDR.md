@@ -575,6 +575,14 @@ active_area: Rect, transform_id: String, complete: bool }` plus a QC cache
 keyed by the binding tuple; a read-only inspector never edits. CC9 re-measures
 through its own rendering (§18).
 
+For local files, export records file identity and timestamps for the visible
+pictures. Before reusing a report, `legacy_programme_light_matches` checks
+those identities, re-reads the files against the project fingerprints and
+checks the identities again. Run it on a worker with media access. An
+unverified file can contribute to a measurement but prevents reuse. An edit
+made entirely of generated pictures needs no file check. Studio uses the
+certified byte and stream identities from its admitted inputs.
+
 Distinguishing programme fixture (Edit 8): frame A = uniform 203-nit
 Rec.2020 red; frame B = 25% 400-nit Rec.2020 green + 75% black. Pinned:
 **MaxCLL = 400, MaxFALL = 203, max frame-mean luminance = 67.8** (frame means:

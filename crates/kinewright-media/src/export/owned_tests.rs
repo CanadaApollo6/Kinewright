@@ -1626,7 +1626,10 @@ fn cc8_s4_owned_hlg_retains_audio_and_matches_ordinary() {
         assert_eq!(receipt.report.audio, report.audio);
         let ordinary_light = report.programme_light.unwrap();
         let pinned_light = receipt.report.programme_light.unwrap();
-        assert!(ordinary_light.is_complete_for(&fixture.document, &settings, None));
+        assert!(
+            crate::legacy_programme_light_matches(&ordinary_light, &fixture.document, &settings)
+                .unwrap()
+        );
         assert!(pinned_light.is_complete_for(
             &fixture.document,
             &settings,

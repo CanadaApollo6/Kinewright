@@ -176,6 +176,8 @@ impl ProgrammeLight {
     }
 
     /// Can a full-programme query use this result for the current job?
+    /// External pictures require a fresh source binding supplied by Media.
+    /// A fingerprint saved with the project cannot identify the file now.
     #[must_use]
     pub fn is_complete_for(
         &self,
@@ -195,13 +197,7 @@ impl ProgrammeLight {
             && (pinned_sources.is_some()
                 || settings
                     .delivery_visual_assets(document, TimeCode::ZERO..document.duration)
-                    .is_ok_and(|ids| {
-                        ids.into_iter().all(|id| {
-                            document
-                                .asset(id)
-                                .is_some_and(|asset| asset.source_fingerprint.is_verified())
-                        })
-                    }))
+                    .is_ok_and(|ids| ids.is_empty()))
             && Self::for_export(
                 document,
                 settings,

@@ -91,7 +91,7 @@ impl Output {
             Some(DeliveryLane::PreviewSdr) => unreachable!("preview cannot be selected for export"),
         };
         let assets = settings.delivery_visual_assets(document, range.clone())?;
-        for id in assets {
+        for &id in &assets {
             checks.check()?;
             let asset = document.asset(id).ok_or_else(|| {
                 MediaError::InvalidDocument(Box::new(kinewright_core::OpError::MissingAsset(id)))
@@ -99,9 +99,11 @@ impl Output {
             crate::render::resolve_input(&document.color_context.management, asset)?;
         }
         let light = if lane.is_some() {
-            let pinned = checks
-                .inputs
-                .map(PlaybackInputs::programme_light_source_digest);
+            let pinned = if let Some(inputs) = checks.inputs {
+                Some(inputs.programme_light_source_digest())
+            } else {
+                super::legacy_light::source_binding(document, settings, &assets)?
+            };
             Some(Box::new(ProgrammeLight::for_export(
                 document, settings, range, pinned,
             )?))
