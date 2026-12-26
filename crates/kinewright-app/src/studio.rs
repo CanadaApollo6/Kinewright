@@ -1012,7 +1012,13 @@ impl KinewrightApp {
                                 ui.allocate_rect(rect, egui::Sense::hover());
                                 self.studio_timeline(ui, rect);
                             }
-                            Tab::Compare => self.studio_compare(ui),
+                            Tab::Compare => {
+                                let still_height = ui.available_height() * 0.5;
+                                egui::ScrollArea::vertical()
+                                    .id_salt("studio-compare")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| self.compare_stills(ui, still_height));
+                            }
                             _ => self.studio_rail_content(ui),
                         }
                     });
@@ -2087,6 +2093,9 @@ impl KinewrightApp {
         self.focused_mut().studio.compare_diff = None;
     }
     pub(crate) fn studio_compare(&mut self, ui: &mut egui::Ui) {
+        self.compare_stills(ui, f32::INFINITY);
+    }
+    fn compare_stills(&mut self, ui: &mut egui::Ui, still_height: f32) {
         ui.columns(2, |columns| {
             for (slot, column) in columns.iter_mut().enumerate() {
                 column.label(if slot == 0 {
@@ -2096,7 +2105,8 @@ impl KinewrightApp {
                 });
                 if let Some(still) = &self.focused().studio.stills[slot] {
                     column.add(
-                        egui::Image::new(still.image.image()).max_width(column.available_width()),
+                        egui::Image::new(still.image.image())
+                            .max_size(egui::vec2(column.available_width(), still_height)),
                     );
                     if let Some(context) = &still.cell.context
                         && !still.cell.stale

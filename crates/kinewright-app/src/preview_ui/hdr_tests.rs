@@ -381,14 +381,21 @@ fn comparison_stills_keep_their_own_certified_preview_after_switch_and_suspend()
             },
             |ui| app.studio_layout(ui),
         );
-        let captions:Vec<_>=narrow.shapes.iter().filter_map(|shape| {
-            let egui::Shape::Text(text)=&shape.shape else {return None};
-            if !text.galley.text().contains("SDR preview") { return None }
-            let rect=shape.shape.visual_bounding_rect();
-            assert!(rail.contains_rect(rect)&&shape.clip_rect.contains_rect(rect),
-                "at width {width}, still caption {rect:?} must fit in {rail:?}, clipped to {:?}",shape.clip_rect);
-            Some(text.galley.text())
-        }).collect();
+        let mut captions = Vec::new();
+        for shape in &narrow.shapes {
+            let egui::Shape::Text(text) = &shape.shape else {
+                continue;
+            };
+            if text.galley.text().contains("SDR preview") {
+                let rect = shape.shape.visual_bounding_rect();
+                let clip = shape.clip_rect;
+                assert!(
+                    rail.contains_rect(rect) && clip.contains_rect(rect),
+                    "at width {width}, caption {rect:?} must fit the rail {rail:?} and clip {clip:?}"
+                );
+                captions.push(text.galley.text());
+            }
+        }
         assert_eq!(captions.len(), 2, "{width} pt, {captions:?}");
         assert!(captions[0].contains("125 nits") && captions[1].contains("725 nits"));
     }
