@@ -2129,6 +2129,8 @@ fn signed_round(value: f64) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    mod hdr;
+
     use std::{
         collections::BTreeMap,
         path::{Path, PathBuf},
@@ -2147,6 +2149,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct StubAnalysis {
         frames: BTreeMap<TimeCode, RgbaImage>,
+        working: BTreeMap<TimeCode, Result<kinewright_core::WorkingProof, MediaError>>,
         /// CC5 §4.3: the coverage raster this double scopes to. `None` keeps
         /// the trait's real `NotImplemented` default.
         coverage: Option<RgbaImage>,
@@ -2176,6 +2179,14 @@ mod tests {
 
         fn thumbnail_at(&self, at: TimeCode, _max_width: u32) -> Result<RgbaImage, MediaError> {
             Ok(self.frame(at))
+        }
+
+        fn working_proof_for_document(
+            &self,
+            _document: Arc<Document>,
+            at: TimeCode,
+        ) -> Result<kinewright_core::WorkingProof, MediaError> {
+            self.working[&at].clone()
         }
 
         fn matte_proof_for_document(
@@ -2716,6 +2727,7 @@ mod tests {
         let document = Arc::new(two_shot_document());
         let original = (*document).clone();
         let analysis = StubAnalysis {
+            working: BTreeMap::new(),
             coverage: None,
             frames: BTreeMap::from([
                 (
@@ -2847,6 +2859,7 @@ mod tests {
         };
         let plan = |candidate: RgbaImage| {
             let analysis = StubAnalysis {
+                working: BTreeMap::new(),
                 coverage: None,
                 frames: BTreeMap::from([
                     (TimeCode(0), base(128, 128, 128)),
@@ -2969,6 +2982,7 @@ mod tests {
             });
         let document = Arc::new(document);
         let analysis = StubAnalysis {
+            working: BTreeMap::new(),
             coverage: None,
             frames: BTreeMap::from([
                 (
@@ -3151,6 +3165,7 @@ mod tests {
             pixels: vec![128, 128, 128, 255, 128, 128, 128, 255],
         };
         let analysis = StubAnalysis {
+            working: BTreeMap::new(),
             coverage: None,
             frames: BTreeMap::from([(TimeCode(0), frame.clone()), (TimeCode(30), frame)]),
         };
@@ -3193,6 +3208,7 @@ mod tests {
     fn shot_match_rejects_more_than_the_candidate_cap_before_rendering() {
         let document = Arc::new(two_shot_document());
         let analysis = StubAnalysis {
+            working: BTreeMap::new(),
             coverage: None,
             frames: BTreeMap::from([(TimeCode(0), image())]),
         };
@@ -3226,6 +3242,7 @@ mod tests {
     fn shot_match_marks_a_proxy_sample_at_every_level() {
         let document = Arc::new(two_shot_document());
         let analysis = StubAnalysis {
+            working: BTreeMap::new(),
             coverage: None,
             frames: BTreeMap::from([
                 (
@@ -3314,6 +3331,7 @@ mod tests {
     fn temporal_shot_analysis_and_proxy_provenance_are_explicit() {
         let document = Arc::new(two_shot_document());
         let analysis = StubAnalysis {
+            working: BTreeMap::new(),
             coverage: None,
             frames: BTreeMap::from([
                 (
@@ -3425,6 +3443,7 @@ mod tests {
     fn evidence_payloads_stay_small_by_default() {
         let document = Arc::new(two_shot_document());
         let analysis = StubAnalysis {
+            working: BTreeMap::new(),
             coverage: None,
             frames: BTreeMap::from([
                 (
@@ -3584,6 +3603,7 @@ mod tests {
         let document = Arc::new(matte_scope_document());
         let grey = || raster_4x2(|_, _| [128, 128, 128, 255]);
         let covering = |columns: u32| StubAnalysis {
+            working: BTreeMap::new(),
             frames: BTreeMap::from([(TimeCode(0), grey())]),
             coverage: Some(raster_4x2(|x, _| {
                 let code = if x < columns { 255 } else { 0 };
@@ -3674,6 +3694,7 @@ mod tests {
     fn matte_scoped_scopes_measure_exactly_the_covered_population() {
         let document = Arc::new(matte_scope_document());
         let analysis = StubAnalysis {
+            working: BTreeMap::new(),
             frames: BTreeMap::from([(TimeCode(0), raster_4x2(|_, _| [128, 128, 128, 255]))]),
             coverage: Some(raster_4x2(|x, _| {
                 let code = if x < 2 { 255 } else { 0 };
@@ -3751,6 +3772,7 @@ mod tests {
     fn matte_scoped_scopes_intersect_with_an_explicit_roi() {
         let document = Arc::new(matte_scope_document());
         let analysis = StubAnalysis {
+            working: BTreeMap::new(),
             frames: BTreeMap::from([(TimeCode(0), raster_4x2(|_, _| [128, 128, 128, 255]))]),
             coverage: Some(raster_4x2(|x, _| {
                 let code = if x < 1 { 255 } else { 0 };
@@ -3807,6 +3829,7 @@ mod tests {
     fn matte_scoped_scopes_refuse_when_the_coverage_cannot_be_rendered() {
         let document = Arc::new(matte_scope_document());
         let analysis = StubAnalysis {
+            working: BTreeMap::new(),
             frames: BTreeMap::from([(TimeCode(0), raster_4x2(|_, _| [128, 128, 128, 255]))]),
             coverage: None,
         };
@@ -3856,6 +3879,7 @@ mod tests {
     fn matte_scoped_scopes_refuse_a_coverage_raster_of_a_different_size() {
         let document = Arc::new(matte_scope_document());
         let analysis = StubAnalysis {
+            working: BTreeMap::new(),
             frames: BTreeMap::from([(TimeCode(0), raster_4x2(|_, _| [128, 128, 128, 255]))]),
             coverage: Some(RgbaImage {
                 width: 2,
@@ -3901,6 +3925,7 @@ mod tests {
     fn unscoped_scopes_carry_no_matte_region_key() {
         let document = Arc::new(matte_scope_document());
         let analysis = StubAnalysis {
+            working: BTreeMap::new(),
             frames: BTreeMap::from([(TimeCode(0), raster_4x2(|_, _| [128, 128, 128, 255]))]),
             coverage: Some(raster_4x2(|_, _| [255, 255, 255, 255])),
         };
