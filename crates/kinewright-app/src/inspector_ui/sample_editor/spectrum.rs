@@ -224,6 +224,15 @@ impl Editor {
                 let response = plot.show(ui, HEIGHT, &mut selection);
                 record_strip_rect("spectral_plot", response.rect);
                 if response.changed() {
+                    if let Some(area) = &mut selection
+                        && area.frames.end - area.frames.start > MAX_QUERY_FRAMES
+                    {
+                        if area.frames.start < self.visible.start {
+                            area.frames.end = area.frames.start + MAX_QUERY_FRAMES;
+                        } else {
+                            area.frames.start = area.frames.end - MAX_QUERY_FRAMES;
+                        }
+                    }
                     self.fields.set(selection.as_ref());
                 }
             }
