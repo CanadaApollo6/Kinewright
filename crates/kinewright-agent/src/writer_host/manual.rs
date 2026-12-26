@@ -15,6 +15,7 @@ pub(super) fn command_client(command: &HostCommand) -> Option<&str> {
         HostCommand::AcquireManual { client }
         | HostCommand::CommitHistory { client, .. }
         | HostCommand::PrepareOwnedMedia { client, .. }
+        | HostCommand::PrepareVoiceTake { client, .. }
         | HostCommand::PrepareMediaInterpretation { client, .. }
         | HostCommand::BeginRecovery { client, .. }
         | HostCommand::ConfirmSwitch { client, .. } => Some(client.as_str()),
@@ -118,6 +119,9 @@ impl HostCommandOwner {
         };
         let checked = (|| -> Result<_, HostError> {
             let client = self.operation_client(&command, editor)?;
+            if matches!(command, HostCommand::PrepareVoiceTake { .. }) {
+                command.check_snapshot_capacity()?;
+            }
             let digest = super::protocol::json_digest(&(&command, &roots))?;
             let acquiring =
                 self.manual.is_none() && matches!(command, HostCommand::AcquireManual { .. });

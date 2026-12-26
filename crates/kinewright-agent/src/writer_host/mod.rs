@@ -263,7 +263,8 @@ impl HostClient {
             }
             return Err(refusal.into());
         }
-        let response = self.post("host", &body)?;
+        drop(request);
+        let response = self.post_owned("host", body)?;
         let reply: HostReply = serde_json::from_slice(&response)?;
         if operation.is_some()
             && let Some(error) = &reply.error
@@ -309,6 +310,9 @@ impl HostClient {
         Ok(self.with_roots(reply.status.admitted_roots))
     }
     fn post(&self, route: &str, body: &[u8]) -> Result<Vec<u8>, HostError> {
+        self.post_owned(route, body.to_vec())
+    }
+    fn post_owned(&self, route: &str, body: Vec<u8>) -> Result<Vec<u8>, HostError> {
         let roots = self.bootstrap.roots.wire_header()?;
         let response = reqwest::blocking::Client::builder()
             .timeout(HOST_REQUEST_TIMEOUT)
@@ -322,7 +326,7 @@ impl HostClient {
             .header("x-kinewright-protocol", HOST_PROTOCOL.to_string())
             .header("x-kinewright-roots", roots)
             .header("content-type", "application/json")
-            .body(body.to_vec())
+            .body(body)
             .send()
             .map_err(|_| {
                 HostError::Protocol(
@@ -950,6 +954,7 @@ async fn host_request(State(state): State<Arc<HttpState>>, request: Request) -> 
     if bytes.len() > request.command.ingress_bytes() {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
+    drop(bytes);
     #[cfg(target_os = "linux")]
     let permit = if waits_for_startup(&state, &bearer, &request) {
         // Recovery owns no command slot while this exact request waits. Reads,
@@ -2647,6 +2652,14 @@ impl HostCommandOwner {
                 snapshot,
             } => {
                 self.prepare_owned_media(&client, &path, asset_id, &snapshot, roots, reply)?;
+            }
+            HostCommand::PrepareVoiceTake {
+                client,
+                target,
+                wav_base64,
+                snapshot,
+            } => {
+                self.prepare_voice_take(&client, target, wav_base64, &snapshot, reply)?;
             }
             HostCommand::PrepareMediaInterpretation {
                 client,

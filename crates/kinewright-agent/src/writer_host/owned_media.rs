@@ -3,7 +3,9 @@ use super::{
     HostAuth, HostCommandOwner, HostError, HostOrigin, HostRefusal, HostReply, HostSnapshot,
     HostSourceBinding, PinnedPath, RemoteSource, SessionRoots,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use kinewright_core::AssetId;
+use kinewright_project::editing_session::VoiceTakeTarget;
 use kinewright_project::source_boundary::BorrowedSourceReader;
 use std::path::Path;
 
@@ -142,6 +144,25 @@ impl HostCommandOwner {
         prepared.asset.path = path.to_path_buf();
         self.grant_owned_inputs(client, prepared, generations, reply)?;
         self.message = "Media is checked and ready to import. Saving is pending.".into();
+        Ok(())
+    }
+
+    pub(super) fn prepare_voice_take(
+        &mut self,
+        client: &str,
+        target: VoiceTakeTarget,
+        wav_base64: String,
+        snapshot: &HostSnapshot,
+        reply: &mut HostReply,
+    ) -> Result<(), HostError> {
+        let generations = self.check_input_editor(client, snapshot)?;
+        let wav = STANDARD
+            .decode(wav_base64)
+            .map_err(|_| super::protocol::invalid_voice_take())?;
+        let prepared = self.owner_mut()?.prepare_voice_take(&target, &wav)?;
+        self.grant_owned_inputs(client, prepared, generations, reply)?;
+        reply.owned_voice_take = Some(target);
+        self.message = "Voice take ready. Saving is pending.".into();
         Ok(())
     }
 

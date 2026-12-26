@@ -101,6 +101,7 @@ fn snapshot_selection_doors_refuse_every_agent_attachment_before_install() {
 enum Door {
     FirstSave,
     PrepareOwnedMedia,
+    PrepareVoiceTake,
     PrepareMediaInterpretation,
     RefreshUnsavedInputs,
     Save,
@@ -120,7 +121,7 @@ enum Door {
     ConfirmSwitch,
 }
 impl Door {
-    const COUNT: usize = 19;
+    const COUNT: usize = 20;
     #[allow(
         clippy::match_same_arms,
         reason = "each command is classified on its own line"
@@ -129,6 +130,7 @@ impl Door {
         match command {
             HostCommand::FirstSave { .. } => Some(Self::FirstSave),
             HostCommand::PrepareOwnedMedia { .. } => Some(Self::PrepareOwnedMedia),
+            HostCommand::PrepareVoiceTake { .. } => Some(Self::PrepareVoiceTake),
             HostCommand::PrepareMediaInterpretation { .. } => {
                 Some(Self::PrepareMediaInterpretation)
             }
@@ -214,7 +216,8 @@ impl Door {
         match door {
             None => Some(Self::FirstSave),
             Some(Self::FirstSave) => Some(Self::PrepareOwnedMedia),
-            Some(Self::PrepareOwnedMedia) => Some(Self::PrepareMediaInterpretation),
+            Some(Self::PrepareOwnedMedia) => Some(Self::PrepareVoiceTake),
+            Some(Self::PrepareVoiceTake) => Some(Self::PrepareMediaInterpretation),
             Some(Self::PrepareMediaInterpretation) => Some(Self::RefreshUnsavedInputs),
             Some(Self::RefreshUnsavedInputs) => Some(Self::Save),
             Some(Self::Save) => Some(Self::SaveAs),
@@ -285,6 +288,19 @@ impl DoorSamples<'_> {
                 asset_id: kinewright_core::AssetId(1),
                 snapshot,
             },
+            Door::PrepareVoiceTake => HostCommand::prepare_voice_take(
+                client,
+                kinewright_project::editing_session::VoiceTakeTarget {
+                    revision: kinewright_core::TimelineRevision(0),
+                    timeline: kinewright_core::MAIN_TIMELINE,
+                    clip: kinewright_core::ClipId(1),
+                    source: kinewright_core::AssetId(1),
+                    frames: 0..4_800,
+                    fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
+                },
+                &kinewright_media::voice_take::wav(&vec![0.125; 9_600]).unwrap(),
+                snapshot,
+            ),
             Door::PrepareMediaInterpretation => HostCommand::PrepareMediaInterpretation {
                 client,
                 operation: kinewright_core::Operation::SetTrackSyncLock {
@@ -542,6 +558,7 @@ fn snapshot_doors_admit_a_long_history_past_the_envelope_cap() {
     for door in [
         Door::RefreshUnsavedInputs,
         Door::PrepareOwnedMedia,
+        Door::PrepareVoiceTake,
         Door::PrepareMediaInterpretation,
         Door::BeginRecovery,
         Door::PublishBarrier,
@@ -1365,4 +1382,60 @@ fn snapshot_door_caps_against_a_large_realistic_session() {
         headroom(CONFIRM_BARRIER_SNAPSHOT_BYTES),
     );
     assert!(CONFIRM_BARRIER_SNAPSHOT_BYTES >= 4 * escaped);
+}
+
+#[test]
+fn voice_take_reserves_the_encoded_audio_without_shrinking_save() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let core = Core::for_test(Document::default()).unwrap();
+    let snapshot = HostSnapshot::capture(&core).unwrap();
+    let wav = kinewright_media::voice_take::wav(&vec![0.125; 2_880_000]).unwrap();
+    let encoded = STANDARD.encode(wav);
+    let bytes = encoded.len() as u64;
+    let mut command: HostCommand = serde_json::from_value(serde_json::json!({
+        "command": "prepare_voice_take", "client": "a".repeat(64),
+        "target": {
+            "revision": 0, "timeline": 0, "clip": 1, "source": 1,
+            "frames": {"start": 0, "end": 1_440_000}, "fingerprint": {}
+        },
+        "wav_base64": encoded, "snapshot": snapshot,
+    }))
+    .unwrap();
+    let cap = SNAPSHOT_DOOR_BYTES - bytes;
+    assert_eq!(command.snapshot_door().unwrap().cap, cap);
+    command.check_snapshot_capacity().unwrap();
+    if let HostCommand::PrepareVoiceTake { snapshot: sent, .. } = &mut command {
+        *sent = sized_snapshot(&snapshot, cap + 1);
+    }
+    assert_eq!(
+        command.check_snapshot_capacity().unwrap_err().code,
+        "snapshot_capacity"
+    );
+    if let HostCommand::PrepareVoiceTake {
+        snapshot: sent,
+        wav_base64,
+        ..
+    } = &mut command
+    {
+        *sent = snapshot.clone();
+        // One extra decoded byte fits the same padded base64 length.
+        assert_eq!(wav_base64.pop(), Some('='));
+        wav_base64.push('A');
+    }
+    assert_eq!(
+        command.check_snapshot_capacity().unwrap_err().code,
+        "voice_take"
+    );
+    assert_eq!(
+        HostCommand::Save { snapshot }.snapshot_door().unwrap().cap,
+        SNAPSHOT_DOOR_BYTES
+    );
+    let legacy = serde_json::to_value(HostReply::default()).unwrap();
+    assert!(legacy.get("owned_voice_take").is_none());
+    assert!(
+        serde_json::from_value::<HostReply>(legacy)
+            .unwrap()
+            .owned_voice_take
+            .is_none()
+    );
 }
