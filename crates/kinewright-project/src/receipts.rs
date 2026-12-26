@@ -519,6 +519,8 @@ impl ProjectBundle {
                 ReceiptLookup::IdPayloadConflict
             });
         }
+        #[cfg(test)]
+        crate::io_observer::check_failure("receipt_ledger_read", &self.store.resolved_root()?)?;
         let records = self.rescue_records()?;
         for record in &records {
             if let Some(result) = record.lookup(&envelope.id, &digest) {

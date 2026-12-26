@@ -759,3 +759,47 @@ fn uncertain_import_after_recovering_the_first_save_can_be_saved_again() {
     let reopened = Ja1EditingSession::open(&path, core.history_pool()).unwrap();
     assert_eq!(reopened.current_document().unwrap(), after);
 }
+
+#[test]
+fn the_live_take_survives_a_failed_receipt_read_only_after_publication() {
+    for lookup in [1, 2] {
+        let (dir, mut owner, target) = fixture(MAIN_TIMELINE);
+        let before = owner.current_document().unwrap();
+        let before_issuers = owner.active_bundle().unwrap().issuers.len();
+        let bytes = take();
+        let result = crate::io_observer::fail_nth("receipt_ledger_read", lookup, || {
+            owner.apply_voice_take(&target, &bytes)
+        });
+        if lookup == 1 {
+            assert!(result.is_err());
+            assert_eq!(owner.current_document().unwrap(), before);
+            assert_saved_media(&owner);
+            assert_eq!(owner.active_bundle().unwrap().issuers.len(), before_issuers);
+            owner.apply_voice_take(&target, &bytes).unwrap();
+        }
+        let after = owner.current_document().unwrap();
+        assert_eq!(after.media_pool.len(), 2);
+        let samples = owner
+            .store()
+            .unwrap()
+            .manual_playback_inputs(after.clone(), owner.current_inputs_ref())
+            .unwrap()
+            .test_audio_samples()
+            .unwrap();
+        assert!(samples.iter().any(|sample| *sample < -0.3));
+        assert_saved_media(&owner);
+        if lookup == 2 {
+            result.unwrap();
+        }
+        assert_eq!(
+            owner.active_bundle().unwrap().issuers.len(),
+            before_issuers + 1
+        );
+        let pool = owner.core().history_pool().clone();
+        drop(owner);
+        let reopened = Ja1EditingSession::open(&dir.path("sound.kinewright"), &pool).unwrap();
+        assert_eq!(reopened.current_document().unwrap(), after);
+        edit(&reopened, Command::Undo);
+        assert_eq!(reopened.current_document().unwrap(), before);
+    }
+}
