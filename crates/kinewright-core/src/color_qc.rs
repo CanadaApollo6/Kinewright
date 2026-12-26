@@ -912,7 +912,8 @@ pub fn measure_color_qc(
     }
 
     let bits = request.delivery_bit_depth.bits();
-    let measure_skin = request.checks.contains(&ColorQcCheck::Skin);
+    let skin_requested = request.checks.contains(&ColorQcCheck::Skin);
+    let measure_skin = skin_requested && proof.metadata.encoding == crate::WORKING_PROOF_ENCODING;
     let skin_capacity = if measure_skin {
         let area = u64::from(pixel_roi.width).saturating_mul(u64::from(pixel_roi.height));
         let bound = request.matte_region.as_ref().map_or(area, |scope| {
@@ -997,6 +998,18 @@ pub fn measure_color_qc(
         provenance: ColorQcProvenance::default(),
     };
     report.exceptions = report_exceptions(&report);
+    if skin_requested && !measure_skin {
+        report.exceptions.push(ColorQcException {
+            code: "skin_sdr_only".to_owned(),
+            severity: QaSeverity::Info,
+            message: "Skin diagnostics require SDR Rec.709 working colour.".to_owned(),
+            field: Some("encoding".to_owned()),
+            observed: Some(proof.metadata.encoding.clone()),
+            allowed: Some(crate::WORKING_PROOF_ENCODING.to_owned()),
+            clip: None,
+            effect: None,
+        });
+    }
     finish(&mut report);
     Ok(report)
 }

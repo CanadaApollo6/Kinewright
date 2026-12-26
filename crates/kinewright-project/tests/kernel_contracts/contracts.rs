@@ -1366,7 +1366,10 @@ fn project_colour_context_reset_is_typed_journaled_undoable_and_redoable() {
         panic!("colour context reset should be journaled");
     };
     assert_eq!(actual, operation);
-    assert!(matches!(core.request(command()).unwrap(), Event::RevisionConflict { .. }));
+    assert!(matches!(
+        core.request(command()).unwrap(),
+        Event::RevisionConflict { .. }
+    ));
     assert_eq!(changed.color_context, target);
 
     let Event::DocumentChanged { doc: undone, .. } = core.request(Command::Undo).unwrap() else {

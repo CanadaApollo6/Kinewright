@@ -6420,6 +6420,11 @@ fn validate_timeline(
                 validate_lut_node_references(doc, clip.id, effect)?;
                 validate_color_curve_points(effect)?;
                 validate_effect_automation(clip.id, clip_duration, effect)?;
+                if doc.color_context.management.working_reference.space
+                    == crate::WorkingSpace::Hdr2020
+                {
+                    crate::color_domain::validate_qualifier(clip, effect, clip_duration)?;
+                }
             }
             crate::shape::validate(clip)?;
             let color_nodes = crate::managed_color_node_count(&clip.effects);

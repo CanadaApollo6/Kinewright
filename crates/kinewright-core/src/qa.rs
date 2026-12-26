@@ -985,6 +985,7 @@ fn matte_band_inversion(effect: &Effect) -> Option<MatteBandInversion> {
                 | "matte_luma_low_basis_points"
                 | "matte_luma_high_basis_points"
                 | "matte_qualifier_enabled"
+                | "matte_domain_token"
                 | "matte_enabled"
                 | crate::COLOR_NODE_BYPASS_PARAMETER
         ) {

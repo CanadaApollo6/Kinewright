@@ -2233,11 +2233,19 @@ fn mo1_per_node_candidates_skip_disabled_effects() {
 
 #[test]
 fn skin_diagnostics_require_the_sdr_working_encoding() {
-    let mut proof=single_pixel_proof([0.7,0.4,0.2]);
-    let request=ColorQcRequest{checks:vec![ColorQcCheck::Skin],..ColorQcRequest::default()};
-    assert!(measure_color_qc(&proof,&request).unwrap().skin.is_some());
-    proof.metadata.encoding="scene_linear_bt2020_f32".into();
-    let report=measure_color_qc(&proof,&request).unwrap();
+    let mut proof = single_pixel_proof([0.7, 0.4, 0.2]);
+    let request = ColorQcRequest {
+        checks: vec![ColorQcCheck::Skin],
+        ..ColorQcRequest::default()
+    };
+    assert!(measure_color_qc(&proof, &request).unwrap().skin.is_some());
+    proof.metadata.encoding = "scene_linear_bt2020_f32".into();
+    let report = measure_color_qc(&proof, &request).unwrap();
     assert!(report.skin.is_none());
-    assert!(report.exceptions.iter().any(|item|item.code=="skin_sdr_only" && item.severity==QaSeverity::Info));
+    assert!(
+        report
+            .exceptions
+            .iter()
+            .any(|item| item.code == "skin_sdr_only" && item.severity == QaSeverity::Info)
+    );
 }

@@ -617,9 +617,12 @@ pub struct LinearRgbaImage {
 /// vocabulary, two consumers (CC6 §2.1).
 pub const WORKING_PROOF_STAGE: &str = "working_linear_post_composite";
 
-/// Always `"scene_linear_bt709_f32"`: BT.709 primaries, D65, linear light, no
+/// SDR working proofs use `"scene_linear_bt709_f32"`: BT.709 primaries, D65, linear light, no
 /// clamp.
 pub const WORKING_PROOF_ENCODING: &str = "scene_linear_bt709_f32";
+
+/// Scene-linear Rec.2020 working RGB, before monitoring or delivery.
+pub const HDR_WORKING_PROOF_ENCODING: &str = "scene_linear_bt2020_f32";
 
 /// Provenance for one full-raster scene-linear working proof.
 ///
@@ -635,7 +638,7 @@ pub struct WorkingProofMetadata {
     pub render: MonitorProofMetadata,
     /// Always [`WORKING_PROOF_STAGE`].
     pub stage: String,
-    /// Always [`WORKING_PROOF_ENCODING`].
+    /// [`WORKING_PROOF_ENCODING`] or [`HDR_WORKING_PROOF_ENCODING`].
     pub encoding: String,
     /// Rendered raster aspect ratio (`width / height`) in millionths.
     pub raster_aspect_millionths: i64,

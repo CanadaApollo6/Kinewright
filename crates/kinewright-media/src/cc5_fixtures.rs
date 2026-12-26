@@ -2041,6 +2041,7 @@ fn control_sweep_spec(name: &str, value: i64) -> Option<MatteSpec> {
         Some(spec)
     };
     match name {
+        "matte_domain_token" => return qualifier_only(Some(qualifier)),
         "matte_qualifier_enabled" => {
             return qualifier_only((value >= 1).then_some(qualifier));
         }
@@ -2128,11 +2129,11 @@ fn production_matte(spec: &MatteSpec) -> Option<Matte> {
 /// Both sides evaluate the same written formulas; the only difference is the
 /// working precision and the f32-rounded `(cosT, sinT)` pair both consume, so
 /// this is an f32 round-off budget, not a modelling tolerance. Measured worst
-/// divergence over all 47 controls × 3 bounds × 9 probes is recorded in the
+/// divergence over all 48 controls × 3 bounds × 9 probes is recorded in the
 /// evidence payload.
 const CONTROL_SWEEP_TOLERANCE: f64 = 4.0e-6;
 
-/// CC5 §9.0.2. Every one of the 47 `matte_*` controls, at its descriptor
+/// CC5 §9.0.2. Every one of the 48 `matte_*` controls, at its descriptor
 /// minimum, an interior value, and its descriptor maximum, evaluated by the
 /// production `Matte::coverage` and by the independent f64 transcription, at
 /// nine probe pixels — plus hand-derived literal anchors for the non-trivial
@@ -2145,7 +2146,7 @@ fn cc5_every_matte_control_bound_matches_a_hand_derived_expected_value() {
     let descriptor = effect_descriptor("color_wheels").expect("the descriptor exists");
     let names = matte_parameter_names();
     assert_eq!(names.len(), MATTE_PARAMETER_COUNT);
-    assert_eq!(MATTE_PARAMETER_COUNT, 47);
+    assert_eq!(MATTE_PARAMETER_COUNT, 48);
 
     let mut worst_divergence = 0.0_f64;
     let mut worst_label = String::new();
@@ -2179,7 +2180,11 @@ fn cc5_every_matte_control_bound_matches_a_hand_derived_expected_value() {
                 inactive_bounds.push(label);
                 continue;
             };
-            let resolved = production_matte(&spec)
+            let mut swept = gain_wheels(1, 1_500, Some(&spec));
+            swept
+                .parameters
+                .insert(name.to_owned(), kinewright_core::ParamValue::Integer(value));
+            let resolved = Matte::from_params(&MatteParams::from_effect(&swept))
                 .unwrap_or_else(|| panic!("{label}: the swept matte must stay active"));
             for (x, y) in CONTROL_PROBE_PIXELS {
                 let index = (y * CC5_RASTER_WIDTH + x) as usize;
@@ -2214,7 +2219,7 @@ fn cc5_every_matte_control_bound_matches_a_hand_derived_expected_value() {
         vec!["matte_enabled=0".to_owned()],
         "exactly one control bound may resolve the matte inactive"
     );
-    assert_eq!(swept_values, 129);
+    assert_eq!(swept_values, 131);
 
     let off_frame_left = WindowSpec {
         cx: -10_000,
@@ -3839,7 +3844,7 @@ fn cc5_gpu_compositor_matches_the_cpu_reference_on_hardware() {
     assert_cc5_gpu_parity(&hardware_gpu());
 }
 
-/// Every one of the 47 `matte_*` parameters at its descriptor neutral.
+/// Every one of the 48 `matte_*` parameters at its descriptor neutral.
 ///
 /// This is what a CC5 inspector writes when it resets a matte, and what a
 /// migrated CC4 project acquires the first time anyone touches the section.
@@ -3872,8 +3877,8 @@ fn cc5_migration_is_bit_identical_and_the_mask_never_interacts() {
 
     let cc4_era = gain_wheels(1, 1_500, None);
     assert_eq!(
-        MATTE_PARAMETER_COUNT, 47,
-        "CC5 §2.2 defines 47 matte parameters per matte-capable node"
+        MATTE_PARAMETER_COUNT, 48,
+        "CC5 §2.2 defines 48 matte parameters per matte-capable node"
     );
     let mut stored_neutral = vec![("gain_master_thousandths".to_owned(), 1_500_i64)];
     stored_neutral.extend(neutral_matte_parameters("color_wheels"));
@@ -6247,8 +6252,8 @@ fn cc5_manifest_declares_every_required_fixture_and_constant() {
     let names = matte_parameter_names();
     let controls = manifest["matte_controls"]
         .as_array()
-        .expect("the manifest must declare the 15 matte controls");
-    assert_eq!(controls.len(), 15);
+        .expect("the manifest must declare the 16 matte controls");
+    assert_eq!(controls.len(), 16);
     let windows = manifest["matte_window_controls"]
         .as_array()
         .expect("the manifest must declare the 8 window controls");

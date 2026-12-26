@@ -29,6 +29,7 @@ pub mod cc7_scenarios;
 mod cc8_kernel;
 mod clipboard;
 mod color;
+mod color_domain;
 mod color_management;
 mod color_qc;
 mod composite;
@@ -280,10 +281,10 @@ pub use media::{
     BeatStatus, BusLevels, DeliveryAudioVerification, Export, ExportAudioReport,
     ExportCancellation, ExportLutPreflightIssue, ExportLutPreflightReport,
     ExportMediaPreflightIssue, ExportMediaPreflightReport, ExportProgress, ExportReport,
-    ExportSettings, FrameStamp, FrameTexture, LinearRgbaImage, LiveAudioChange, LoudnessSnapshot,
-    LutAvailabilityKind, LutAvailabilityStatus, MATTE_COVERAGE_ENCODING,
-    MATTE_COVERAGE_HISTOGRAM_BUCKETS, MATTE_COVERAGE_SCALE, MatteCoverageError,
-    MatteCoverageStatistics, MatteProof, MatteProofError, MatteProofMetadata,
+    ExportSettings, FrameStamp, FrameTexture, HDR_WORKING_PROOF_ENCODING, LinearRgbaImage,
+    LiveAudioChange, LoudnessSnapshot, LutAvailabilityKind, LutAvailabilityStatus,
+    MATTE_COVERAGE_ENCODING, MATTE_COVERAGE_HISTOGRAM_BUCKETS, MATTE_COVERAGE_SCALE,
+    MatteCoverageError, MatteCoverageStatistics, MatteProof, MatteProofError, MatteProofMetadata,
     MediaAvailabilityKind, MediaAvailabilityStatus, MediaCacheClearResult, MediaCacheFamily,
     MediaCacheFamilyStatus, MediaCacheInventory, MediaError, MediaEvent, MixLevelReport,
     MixLevelRequest, MixNoiseProfileRequest, MixPeaks, MixSpectrumPoint, MixSpectrumReport,
