@@ -95,9 +95,8 @@ fn check_work(
             (work.mixers, work.leaves, work.opened_feeds, work.edges),
             (depth + 1, 1, 2, 0)
         );
-    } else if work.leaves > depth + 1
-        || work.opened_feeds > 2 * (depth + 1)
-        || work.mixers > (depth + 1) * (depth + 2) / 2
+    } else if (work.mixers, work.leaves, work.opened_feeds) != (depth + 1, 1, 2)
+        || work.edges > depth
     {
         excess.push((rate, depth, work));
     }
@@ -176,13 +175,9 @@ fn limited_picture(limit: &Effect, rate: u32, context: &[f32], picture: &mut [f3
         .flat_map(|&[left, right]| [left, right, 0.0625])
         .collect();
     let gains = process_buffer_static(limit, rate, 3, &probe).unwrap();
-    assert!(gains.chunks_exact(3).any(|frame| frame[2] < 0.0625));
-    for (pair, gain) in picture
-        .as_chunks_mut::<2>()
-        .0
-        .iter_mut()
-        .zip(gains.chunks_exact(3))
-    {
+    let gains = gains.as_chunks::<3>().0;
+    assert!(gains.iter().any(|frame| frame[2] < 0.0625));
+    for (pair, gain) in picture.as_chunks_mut::<2>().0.iter_mut().zip(gains) {
         for sample in pair {
             *sample *= gain[2] * 16.0;
         }
