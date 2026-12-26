@@ -117,7 +117,7 @@ struct Position {
 
 enum BlockEnd {
     Filled,
-    Gap,
+    Reopen,
     Eof(u64),
     RetryAt(u64),
 }
@@ -199,7 +199,7 @@ impl Stream {
                     }
                     return Ok(None);
                 }
-                BlockEnd::Gap => return Ok(None),
+                BlockEnd::Reopen => return Ok(None),
                 BlockEnd::Eof(end) => return Ok(Some(end)),
                 BlockEnd::RetryAt(earlier) if earlier < from => {
                     output.fill(0.0);
@@ -224,10 +224,16 @@ impl AudioDecoder {
         let range = i64::try_from(range.start).map_err(backend)?
             ..i64::try_from(range.end).map_err(backend)?;
         let mut window = Window {
+            // An exact packet boundary may also be the physical end. A
+            // resumed decoder can report EOF without yielding another frame.
+            through: if state.previous_end.is_some() {
+                range.start
+            } else {
+                0
+            },
             range,
             output: output.as_chunks_mut::<2>().0,
             run_start: state.run_start,
-            through: 0,
             offset,
         };
         // A backward seek can land on picture in the gap. The packet index
@@ -248,7 +254,7 @@ impl AudioDecoder {
                 if self.eof_sent {
                     self.finish_run(&mut window)?;
                     return Ok(if window.through > window.range.end {
-                        BlockEnd::Filled
+                        BlockEnd::Reopen
                     } else {
                         BlockEnd::Eof(u64::try_from(window.through).unwrap_or(0))
                     });
@@ -306,7 +312,7 @@ impl AudioDecoder {
                     return Err(uncertain());
                 }
                 if window.run_start >= window.range.end || window.through > window.range.end {
-                    return Ok(BlockEnd::Gap);
+                    return Ok(BlockEnd::Reopen);
                 }
                 self.start_resampler(&decoded)?;
                 self.clock = Some(self.aligned_clock(&decoded, first)?);
@@ -322,7 +328,7 @@ impl AudioDecoder {
                     // A rare oversized packet can be decoded again instead
                     // of retaining an unbounded buffer between mix chunks.
                     if converted.samples() > 32_768 {
-                        return Ok(BlockEnd::Gap);
+                        return Ok(BlockEnd::Reopen);
                     }
                     state.tail = Some((start, converted));
                 }
