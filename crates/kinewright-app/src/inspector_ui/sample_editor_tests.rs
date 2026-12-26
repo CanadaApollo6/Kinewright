@@ -773,6 +773,7 @@ fn sample_editor_drops_a_checked_split_when_its_target_or_access_changes() {
         "revision",
         "session",
         "authority",
+        "comparison",
         "playing",
         "cancel",
     ] {
@@ -797,6 +798,7 @@ fn sample_editor_drops_a_checked_split_when_its_target_or_access_changes() {
             }
             "session" => ui.app.focused_mut().id += 1,
             "authority" => ui.app.focused().source_admission.revoke_legacy_media(),
+            "comparison" => ui.app.branch_review_generation += 1,
             "playing" => ui.app.playing = true,
             "cancel" => ui.start_click("Cancel"),
             _ => unreachable!(),
@@ -807,4 +809,33 @@ fn sample_editor_drops_a_checked_split_when_its_target_or_access_changes() {
         ui.finish_worker();
         assert_eq!(ui.doc().tracks[1].clips.len(), 1, "{change}");
     }
+}
+
+#[test]
+fn sample_editor_refresh_during_measurement_keeps_the_conversion() {
+    let mut ui = Inspector::new(|_| {});
+    ui.start_click("Edit in samples");
+    drop(std::mem::take(&mut ui.app.media_workers));
+    let asset = ui.doc().media_pool[0].clone();
+    ui.app.force_source_edit_media_revalidation(&asset).unwrap();
+    ui.frame(vec![]);
+    ui.finish_worker();
+    ui.finish_worker();
+    ui.finish_worker();
+    assert!(ui.doc().clip(AUDIO).unwrap().sample_audio().is_some());
+}
+
+#[test]
+fn sample_editor_refresh_during_verification_keeps_the_split() {
+    let mut ui = Inspector::new(converted);
+    ui.click("+1");
+    ui.start_click("Split");
+    drop(std::mem::take(&mut ui.app.media_workers));
+    let asset = ui.doc().media_pool[0].clone();
+    ui.app.force_source_edit_media_revalidation(&asset).unwrap();
+    ui.frame(vec![]);
+    ui.finish_worker();
+    ui.finish_worker();
+    ui.finish_worker();
+    assert_eq!(ui.doc().tracks[1].clips.len(), 2);
 }
