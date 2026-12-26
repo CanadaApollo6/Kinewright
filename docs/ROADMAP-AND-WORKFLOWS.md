@@ -87,7 +87,7 @@ As of 2026-12-26, in the same order. Each row still needs a real edit by Riel.
 | Compositing | Composite shots, [track mattes, multi-window masks and screen keying](MO5-MATTES-AND-KEYS.md), [shape layers](MO2-BLEND-ADJUSTMENT-TRANSITIONS-SOLIDS.md#16-shapes), [layer parenting](MO3-COMPOSITE-SHOTS.md#layer-parenting), [blur, glow and drop shadow](BLUR-GLOW-SHADOW.md) | — |
 | Editorial depth | [Synced cameras](AGENT-EDITING-REVIEW.md#cut-between-synced-cameras), [copy and paste](M13-EDITING-ERGONOMICS.md#copy-cut-paste-and-duplicate), [picture size and frame rate](M13-EDITING-ERGONOMICS.md#picture-size-and-frame-rate), [the same sound from any start point](AGENT-EDITING-REVIEW.md#hear-the-same-samples-from-any-start-point) and [speed ramps, freezes and reverse playback](MO4-SPEED-RAMPS.md) | Long-sequence playback |
 | Colour finishing | Compare and match SDR shots, track colour windows, [grade HDR and export HLG or SDR](HDR-EDITING.md) | Verify YouTube HDR recognition and finish the precision and hardware checks |
-| Audio post | Mixing, repair and loudness | Dialogue isolation, spectral repair, sample-accurate edits |
+| Audio post | Mixing, loudness and [sample editing](AU7-SAMPLE-EDITING.md) | Dialogue isolation and spectral repair |
 | 3D and visual effects | A [design](BL1-3D-LAYERS.md) | Particles, then models drawn by Kinewright |
 | Agent intelligence | Agents find [every complete take of every script line](JA4-TAKE-CHOICE.md#what-is-built) in transcribed recordings | Story intent, project style and continuity |
 
