@@ -20,7 +20,7 @@ use wgpu::util::DeviceExt as _;
 use super::{
     Below, CompositorInput, CompositorLayer, Effect, FrameResources, LayerBindings, LayerMode,
     LayerParams, LayerRole, LutLibrary, MediaError, OUTPUT_FORMAT, PREMULTIPLIED_INPUT, Staging,
-    Step, TRACK_MATTE_INVERT, TexturePoolKey, draw_step, draw_word, params_for,
+    Step, TRACK_MATTE_INVERT, TexturePoolKey, draw_word, params_for,
     picture_place::{Canvas, ratio, single},
     pixel_coverage_edge,
 };
@@ -508,10 +508,9 @@ impl super::Compositor {
         self.bind_last(layer.mode, raster, bindings, staging, last, lit)?;
         staging.pictures.push(job);
         let index = staging.layers.len() - 1;
-        let reads = layer.mode.is_special() || lit || bindings.clear_below;
         Ok(Some(Staged {
             job: Step::Picture(staging.pictures.len() - 1),
-            draw: draw_step(index, reads, bindings.below != Below::Opaque),
+            draw: bindings.step(index),
             lit,
         }))
     }
@@ -953,7 +952,7 @@ impl Stages<'_, '_, '_> {
     fn stage_word(&self, matte: Option<&(wgpu::TextureView, f32)>) -> f32 {
         let lit = if self.lit { LIT_INPUT } else { 0.0 };
         let clear = if self.bindings.domain.is_hdr() {
-            super::CLEAR_BELOW + super::TRANSPARENT_BELOW
+            super::TRANSPARENT_BELOW
         } else {
             0.0
         };
@@ -1000,7 +999,7 @@ impl Stages<'_, '_, '_> {
         params.blend_mode = self.stage_word(matte.as_ref());
         let bindings = LayerBindings {
             matte: matte.as_ref().map(|(view, word)| (view, *word)),
-            accumulator: &self.compositor.dummy_accumulator.0,
+            accumulator: None,
             below: Below::Opaque,
             part: Some(Part {
                 params,

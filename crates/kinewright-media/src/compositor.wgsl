@@ -59,9 +59,8 @@ struct LayerParams {
     anchor_y: f32,
     // MO2 R14: 0 = `Normal` (no snapshot), 1..6 = Multiply,
     // Screen, Overlay, Darken, Lighten, Add against the accumulator
-    // snapshot, 7 = the R13 Push backdrop, 8 = a `Normal` layer that is an
-    // adjustment or has light around it, validated against the snapshot (under Push too: its covered pixels'
-    // backdrop is the unshifted `D0(x)`, R21). Coverage keeps screen `< edge`
+    // snapshot, 7 = the R13 Push backdrop, 8 = `Normal` blended against
+    // the snapshot. Coverage keeps screen `< edge`
     // (on = 1) or `>= edge` (on = 2) along x (axis 0) or y (axis 1).
     blend_mode: f32,
     coverage_edge: f32,
@@ -1414,8 +1413,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     if mode == 0u {
         // A first layer over black or transparent can finish blending here.
         // This also covers each intermediate canvas of a picture effect.
-        let clear = (word & 4096u) != 0u;
-        if clear || (params.grade_max > 0.0 && alpha == 1.0 && !lit) {
+        if params.grade_max > 0.0 {
             let stored = f16_rte(output_linear * alpha);
             let coverage = select(1.0, alpha * (1.0 - light), transparent_below);
             if non_finite(output_linear) || non_finite(stored)

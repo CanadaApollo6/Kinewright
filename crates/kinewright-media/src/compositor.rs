@@ -564,8 +564,7 @@ const fn blend_word(blend: BlendMode) -> f32 {
 /// MO2 R13: the selector of the full-raster Push backdrop draw.
 const PUSH_BACKDROP_WORD: f32 = 7.0;
 
-/// MO2 R10: a `Normal` layer blended and validated against the accumulator: an
-/// adjustment, or one with light around it that adds to what is below.
+/// MO2 R10: a `Normal` layer blended and validated against the accumulator.
 const VALIDATED_NORMAL_WORD: f32 = 8.0;
 
 /// MO3: added to a draw's word when what lies below it may be transparent, as
@@ -586,23 +585,13 @@ const TRACK_MATTE: f32 = 64.0;
 const TRACK_MATTE_LUMA: f32 = 128.0;
 const TRACK_MATTE_INVERT: f32 = 256.0;
 
-/// Over a cleared raster the HDR shader can round the premultiplied result
-/// itself without taking an accumulator snapshot.
-const CLEAR_BELOW: f32 = 4096.0;
-
 /// The word that tells the shader how a layer meets what lies below it.
 fn draw_word(mode: LayerMode, bindings: &LayerBindings<'_>, lit: bool) -> f32 {
-    let adjustment = mode.role == LayerRole::Adjustment;
-    // MO2 R10: a `Normal` adjustment is validated against its snapshot, and so
-    // is light, which adds to what is below.
-    let mut word = if (adjustment || lit) && mode.blend.is_normal() {
+    let mut word = if bindings.accumulator.is_some() && mode.blend.is_normal() {
         VALIDATED_NORMAL_WORD
     } else {
         blend_word(mode.blend)
     };
-    if bindings.clear_below {
-        word += CLEAR_BELOW;
-    }
     if lit {
         word += picture_passes::LIT_INPUT;
     }
@@ -611,18 +600,17 @@ fn draw_word(mode: LayerMode, bindings: &LayerBindings<'_>, lit: bool) -> f32 {
         if bindings.below == Below::Lit {
             word += picture_passes::LIT_BELOW;
         }
-        if adjustment {
+        if mode.role == LayerRole::Adjustment {
             word += REPLACES_BELOW;
         }
     }
     word
 }
 
-/// The step that draws a layer. Inside a shot one that reads what lies below
-/// blends in the shader and is stored as it is; the frame's own opaque emission
-/// passes through the fixed-function blend unchanged.
-const fn draw_step(index: usize, reads: bool, inside_shot: bool) -> Step {
-    if reads && inside_shot {
+/// Store a shader composite directly inside a shot. The frame's opaque
+/// emission passes through the fixed-function blend unchanged.
+const fn draw_step(index: usize, blended: bool, inside_shot: bool) -> Step {
+    if blended && inside_shot {
         Step::Replace(index)
     } else {
         Step::Draw(index)
@@ -1408,7 +1396,6 @@ enum Below {
 /// What one draw reads besides its own uniforms.
 struct LayerBindings<'a> {
     domain: GradeDomain,
-    clear_below: bool,
     /// Mask and original raster for the stage that places the layer.
     mask: Option<(&'a Effect, (u32, u32))>,
     /// MO2 R18: an adjustment's source, the snapshot of the layers below it;
@@ -1417,8 +1404,8 @@ struct LayerBindings<'a> {
     /// MO3: `source` carries transparency, multiplied into its colour.
     premultiplied: bool,
     below: Below,
-    /// The accumulator snapshot a special blend reads, else the placeholder.
-    accumulator: &'a wgpu::TextureView,
+    /// The backdrop to blend in the shader, if the raster needs a snapshot.
+    accumulator: Option<&'a wgpu::TextureView>,
     /// The validity slot and its byte offset.
     validity: (&'a wgpu::Buffer, u64),
     /// MO5: the picture that shapes this draw, at this raster's size, and how
@@ -1431,6 +1418,11 @@ struct LayerBindings<'a> {
 }
 
 impl LayerBindings<'_> {
+    fn step(&self, index: usize) -> Step {
+        let blended = self.domain.is_hdr() || self.accumulator.is_some();
+        draw_step(index, blended, self.below != Below::Opaque)
+    }
+
     fn input_mode<F: CompositorInput>(&self, effects: &[Effect]) -> Result<f32, MediaError> {
         let linear = F::LINEAR || self.source.is_some();
         if self.domain.is_hdr() {
@@ -2465,6 +2457,7 @@ impl Compositor {
     ) -> Result<(Vec<Step>, bool), MediaError> {
         let Raster { width, height, .. } = raster;
         let inside_shot = raster.shot_slot.is_some();
+        let hdr = raster.domain.is_hdr();
         let adjustment =
             |layer: &CompositorLayer<'_, F>| matches!(layer.mode.role, LayerRole::Adjustment);
         let snapshots = if layers
@@ -2473,7 +2466,7 @@ impl Compositor {
         {
             2
         } else {
-            usize::from(layers.iter().any(reads_below))
+            usize::from((hdr && layers.len() > 1) || layers.iter().any(reads_below))
         };
         let key = TexturePoolKey {
             width,
@@ -2482,11 +2475,10 @@ impl Compositor {
             drawn: false,
         };
         let mut views = Vec::with_capacity(snapshots);
-        for _ in 0..snapshots {
-            views.push(self.snapshot(key, staging));
+        for slot in 0..snapshots {
+            views.push(self.snapshot(key, staging, hdr.then_some(slot)));
         }
-        // MO2 R12: an all-Normal frame stages today's storage only — one
-        // exact layer-resource allocation, no schedule, snapshot or flags.
+        // MO2 R12: an all-Normal SDR frame needs no schedule or snapshots.
         let backdrops = layers
             .iter()
             .filter(|layer| layer.transition.backdrop.is_some());
@@ -2525,18 +2517,16 @@ impl Compositor {
             let lit = !adjustment(layer)
                 && (shot.as_ref().is_some_and(|(_, lit)| *lit)
                     || picture_passes::has_glow(layer.effects));
-            let special = layer.mode.is_special() || lit;
-            if lit && views.is_empty() {
-                views.push(self.snapshot(key, staging));
+            // A graded HDR source can exceed f16 even when its contribution
+            // fits. Only the first draw knows the backdrop without reading it.
+            let special = layer.mode.is_special() || lit || (hdr && index != 0);
+            if special && views.is_empty() {
+                views.push(self.snapshot(key, staging, hdr.then_some(0)));
             }
-            if special || reads_below(layer) {
+            if special || layer.transition.backdrop.is_some() {
                 schedule(Step::Snapshot(views[0].0));
             }
-            let mut accumulator = if special {
-                &views[0].1
-            } else {
-                &self.dummy_accumulator.0
-            };
+            let mut accumulator = special.then(|| &views[0].1);
             if let Some(shift) = layer.transition.backdrop {
                 staging
                     .layers
@@ -2546,12 +2536,11 @@ impl Compositor {
                 if special {
                     let target = &views[usize::from(adjustment(layer))];
                     schedule(Step::Snapshot(target.0));
-                    accumulator = &target.1;
+                    accumulator = Some(&target.1);
                 }
             }
             let bindings = LayerBindings {
                 domain: raster.domain,
-                clear_below: index == 0 && raster.domain.is_hdr(),
                 mask: clip_matte::last(layer.effects, "mask").map(|mask| (mask, (width, height))),
                 source: if adjustment(layer) {
                     Some(&views[0].1)
@@ -2600,8 +2589,7 @@ impl Compositor {
                 &bindings,
                 staging.upload_batch,
             )?);
-            let reads = layer.mode.is_special() || bindings.lit || bindings.clear_below;
-            schedule(draw_step(staging.layers.len() - 1, reads, inside_shot));
+            schedule(bindings.step(staging.layers.len() - 1));
         }
         Ok((steps, lit_below))
     }
@@ -2611,7 +2599,23 @@ impl Compositor {
         &self,
         key: TexturePoolKey,
         staging: &mut Staging<'_>,
+        reuse: Option<usize>,
     ) -> (usize, wgpu::TextureView) {
+        // Shots finish before their parent starts. Their copy targets can
+        // serve the same slot again, unlike their drawn pictures.
+        if let Some(slot) = reuse
+            && let Some((index, (_, texture))) = staging
+                .snapshots
+                .iter()
+                .enumerate()
+                .filter(|(_, (shape, _))| *shape == key)
+                .nth(slot)
+        {
+            return (
+                index,
+                texture.create_view(&wgpu::TextureViewDescriptor::default()),
+            );
+        }
         let texture = self.acquire_layer_texture(key);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         staging.snapshots.push((key, texture));
@@ -2739,7 +2743,6 @@ impl Compositor {
         let grade = grade_buffer_bytes_for(&[], None, (width, height), None)?;
         let bindings = LayerBindings {
             domain: raster.domain,
-            clear_below: false,
             mask: None,
             source: Some(snapshot),
             premultiplied: transparent_below,
@@ -2748,7 +2751,7 @@ impl Compositor {
             } else {
                 Below::Opaque
             },
-            accumulator: snapshot,
+            accumulator: Some(snapshot),
             validity: (&*self.dummy_validity, 0),
             matte: None,
             lit: false,
@@ -3279,7 +3282,9 @@ impl Compositor {
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
-                        resource: wgpu::BindingResource::TextureView(bindings.accumulator),
+                        resource: wgpu::BindingResource::TextureView(
+                            bindings.accumulator.unwrap_or(&self.dummy_accumulator.0),
+                        ),
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,
