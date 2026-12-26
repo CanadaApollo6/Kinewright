@@ -416,10 +416,56 @@ fn actual_capacity_charges_metadata_spare_storage_and_maps() {
     let locked_size = document_capacity_bytes(&doc).unwrap();
     assert!(locked_size > before);
     let records = &mut doc.media_pool[0].hdr_source_metadata;
+    let previous = records.capacity();
     records.reserve(500);
-    records[0].fields.values_mut().next().unwrap().reserve(4096);
+    let added = records.capacity() - previous;
+    let field=records[0].fields.values_mut().next().unwrap();
+    let old=field.capacity();
+    field.reserve(4096);
+    let extra = field.capacity()-old;
     assert!(
         document_capacity_bytes(&doc).unwrap()
-            >= locked_size + 499 * size_of::<HdrMetadataRecord>() as u64 + 4096
+            >= locked_size + (added * size_of::<HdrMetadataRecord>() + extra) as u64
     );
+}
+
+#[test]
+fn skin_domain_refuses_only_coincident_active_frames_in_hdr() {
+    let case=history_oracle::operation_cases().remove("AddEffect").unwrap();
+    let mut doc=case.document;
+    let Operation::AddEffect{clip,mut effect}=case.operation else {unreachable!()};
+    for name in ["matte_enabled","matte_qualifier_enabled","matte_domain_token"] {
+        effect.parameters.insert(name.into(),ParamValue::Integer(1));
+    }
+    let id=effect.id;
+    Operation::AddEffect{clip,effect}.apply(&mut doc).unwrap();
+    let before=doc.clone();
+    let choose=Operation::SetColorContext{color_context:ColorContext::hdr_rec2020()};
+    let err=choose.apply(&mut doc).unwrap_err();
+    assert!(matches!(err,OpError::UnsupportedColorNodeDomain{clip:c,effect:e,..} if c==clip && e==id));
+    assert_eq!(doc,before);
+    for control in ["matte_domain_token","matte_enabled","matte_qualifier_enabled","matte_mix_basis_points"] {
+        let mut muted=before.clone();
+        Operation::SetEffectParam{clip,effect:id,name:control.into(),value:ParamValue::Integer(0)}.apply(&mut muted).unwrap();
+        choose.apply(&mut muted).unwrap();
+    }
+    let step=|at,from,to| serde_json::from_value(json!({"keyframes":[
+        {"at":0,"value":from,"interpolation":"hold"},{"at":at,"value":to,"interpolation":"hold"}
+    ]})).unwrap();
+    let mut partial=before.clone();
+    let node=&mut partial.tracks[0].clips[0].effects[0];
+    node.keyframes.insert("matte_domain_token".into(),step(10,1,0));
+    node.keyframes.insert("matte_enabled".into(),step(10,0,1));
+    choose.apply(&mut partial).unwrap();
+    partial.tracks[0].clips[0].effects[0].keyframes.insert("matte_enabled".into(), step(9,0,1));
+    assert!(matches!(partial.validate(),Err(OpError::UnsupportedColorNodeDomain{..})));
+    partial.tracks[0].clips[0].enabled=false;
+    partial.validate().unwrap();
+    let mut animated=before;
+    let node=&mut animated.tracks[0].clips[0].effects[0];
+    node.enabled_curve=Some(serde_json::from_value(json!({"keyframes":[
+        {"at":0,"value":0,"interpolation":"linear"},{"at":20,"value":1,"interpolation":"linear"}
+    ]})).unwrap());
+    node.keyframes.insert("matte_domain_token".into(),step(12,1,0));
+    assert!(matches!(choose.apply(&mut animated),Err(OpError::UnsupportedColorNodeDomain{..})));
 }
