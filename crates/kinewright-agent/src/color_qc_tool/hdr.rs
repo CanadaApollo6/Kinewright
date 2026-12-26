@@ -193,10 +193,14 @@ pub(super) fn inspect(
     report["non_finite_pixel_count"] = json!(measured.region.non_finite_pixel_count);
     report["tags"] = json!(tags);
     report["node_domains"] = json!(domains);
-    if let Some(light) = analysis
-        .programme_light_for_document(Arc::clone(document), &settings)
-        .map_err(|error| media_refusal(&error, "programme_light"))?
-    {
+    // A full export may depend on footage outside this proof. Preserve
+    // cancellation and admission refusals while omitting unverifiable peaks.
+    let light = match analysis.programme_light_for_document(Arc::clone(document), &settings) {
+        Ok(light) => light,
+        Err(MediaError::Backend(_) | MediaError::OwnedExportInputUnavailable { .. }) => None,
+        Err(error) => return Err(media_refusal(&error, "programme_light")),
+    };
+    if let Some(light) = light {
         assumptions.push("Programme peaks cover the complete source-master export at project rate and size before signal encoding. The frame ROI and matte do not restrict them.");
         report["programme_light"] = json!(light);
     }
