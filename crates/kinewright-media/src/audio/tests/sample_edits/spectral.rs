@@ -551,3 +551,92 @@ fn delivery_keeps_neutral_bypassed_and_trimmed_away_samples_dry() {
     check_pcm(&delivered(&doc), &dry[..2 * 14_999]);
     check_pcm(&playback(&doc, 0, 48_000), &dry[..2 * 14_999]);
 }
+
+#[test]
+fn simultaneous_dry_recordings_hold_separate_cursor_reservations() {
+    use crate::owned_io::{ManifestFonts, PlaybackInputs, is_capacity_error};
+    let (file, mut doc) = recording(48_000);
+    doc.media_pool[0].source_fingerprint = crate::decode::probe_path(file.path(), AssetId(1))
+        .unwrap()
+        .source_fingerprint;
+    doc.tracks.push(Track {
+        id: TrackId(2),
+        kind: TrackKind::Audio,
+        name: None,
+        sync_lock: true,
+        clips: vec![],
+    });
+    Operation::AddSampleAudio {
+        track: TrackId(2),
+        asset: AssetId(1),
+        at: 1,
+        source: 0..23_999,
+        decoded_frames: 24_000,
+    }
+    .apply(&mut doc)
+    .unwrap();
+    doc.validate().unwrap();
+    for (rate, channels, working) in [
+        (48_000, 2, 384 * 1024),
+        (44_100, 2, 1024 * 1024),
+        (48_000, 16, 1024 * 1024),
+    ] {
+        for available in [1, 2] {
+            let held = Arc::new(());
+            let source = packet_index::tests::certify(
+                file.path(),
+                Arc::new({
+                    let held = held.clone();
+                    move |bytes| {
+                        if bytes != working {
+                            return Ok(Arc::new(()));
+                        }
+                        if Arc::strong_count(&held) >= 2 + available {
+                            return Err("positioned cursor limit".to_owned());
+                        }
+                        Ok(held.clone())
+                    }
+                }),
+            );
+            let inputs = PlaybackInputs::admit(
+                Arc::new(doc.clone()),
+                BTreeMap::from([(AssetId(1), source)]),
+                Arc::new(crate::LutLibrary::default()),
+                Arc::new(()),
+                ManifestFonts::bind([]),
+            )
+            .unwrap();
+            let _deny = crate::locator::DenyLocatorOpens::enter();
+            let mut mixer = AudioMixer::prerolled(
+                &doc,
+                TimeCode::ZERO..doc.duration,
+                MixerSetup {
+                    output_rate: rate,
+                    output_channels: channels,
+                    inputs: Some(&inputs),
+                    cancel: None,
+                    live: None,
+                    has_effects: false,
+                    depth: 0,
+                },
+            )
+            .unwrap();
+            let chunk = mixer.mix_next(2048);
+            if available == 1 {
+                assert!(
+                    matches!(chunk,Err(ref error) if is_capacity_error(error)),
+                    "{rate} Hz, {channels} channels should refuse a second cursor"
+                );
+            } else {
+                assert!(chunk.unwrap().unwrap().iter().any(|&v| v != 0.0));
+                assert_eq!(Arc::strong_count(&held), 4, "two overlapping recordings");
+            }
+            drop(mixer);
+            assert_eq!(
+                Arc::strong_count(&held),
+                2,
+                "retired cursors must release the holds"
+            );
+        }
+    }
+}

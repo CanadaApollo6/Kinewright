@@ -1624,6 +1624,7 @@ fn spectral_review_budget_reserves_synthesis_only_for_active_repairs() {
 }
 
 fn check_sample_reservation(edits: &[kinewright_core::AudioEdit], bytes: u64) {
+    const CURSOR: u64 = 384 * 1024;
     let fixture = Fixture::new();
     let settings = fixture.settings();
     let mut doc = (*fixture.document).clone();
@@ -1664,6 +1665,14 @@ fn check_sample_reservation(edits: &[kinewright_core::AudioEdit], bytes: u64) {
         working_bytes(doc, &settings, STAGING_BYTES)
             - working_bytes(reference, &settings, STAGING_BYTES)
     };
+    let dry_bytes = |project: &Document| {
+        sample_processing_bytes(project.timeline(), false, &mut HashMap::new())
+    };
+    assert_eq!(
+        dry_bytes(&reference),
+        CURSOR,
+        "direct cursors are sequential"
+    );
     let flat = difference(&doc, &reference);
     for timeline in [&mut doc, &mut reference] {
         Operation::MakeComposite {
@@ -1677,6 +1686,7 @@ fn check_sample_reservation(edits: &[kinewright_core::AudioEdit], bytes: u64) {
     }
     assert_eq!(flat, bytes, "root sounds mix one at a time");
     assert_eq!(difference(&doc, &reference), 2 * bytes);
+    assert_eq!(dry_bytes(&reference), 2 * CURSOR);
 
     for timeline in [&mut doc, &mut reference] {
         let placed = &timeline.tracks.last().unwrap().clips[0];
@@ -1699,6 +1709,7 @@ fn check_sample_reservation(edits: &[kinewright_core::AudioEdit], bytes: u64) {
         timeline.validate().unwrap();
     }
     assert_eq!(difference(&doc, &reference), 4 * bytes);
+    assert_eq!(dry_bytes(&reference), 4 * CURSOR);
     for timeline in [&mut doc, &mut reference] {
         Operation::SetClipEnabled {
             clip: timeline.tracks.last().unwrap().clips[0].id,
@@ -1709,4 +1720,5 @@ fn check_sample_reservation(edits: &[kinewright_core::AudioEdit], bytes: u64) {
         timeline.validate().unwrap();
     }
     assert_eq!(difference(&doc, &reference), 0);
+    assert_eq!(dry_bytes(&reference), 0);
 }
