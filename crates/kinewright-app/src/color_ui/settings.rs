@@ -88,8 +88,11 @@ fn settings_button(
                     context: current.clone(),
                     ..Draft::default()
                 });
+            // Allow the HDR form to outgrow the popup's remembered SDR height.
+            let height = (ui.ctx().content_rect().height() - 132.0).clamp(96.0, 560.0);
             let error = egui::ScrollArea::vertical()
-                .max_height((ui.ctx().content_rect().height() - 132.0).max(96.0))
+                .min_scrolled_height(height)
+                .max_height(height)
                 .show(ui, |ui| {
                     ui.add_enabled_ui(!blocked, |ui| draft.controls(ui, current, asset))
                         .inner
@@ -168,12 +171,11 @@ impl Numbers {
         })
         .inner
         .labelled_by(ui.label("nits").id);
-        match text.parse() {
-            Ok(parsed) => *value = parsed,
-            Err(_) => {
-                self.text.insert(id, text);
-                self.invalid = true;
-            }
+        if let Ok(parsed) = text.parse() {
+            *value = parsed;
+        } else {
+            self.text.insert(id, text);
+            self.invalid = true;
         }
     }
 
@@ -253,7 +255,7 @@ fn project_controls(ui: &mut egui::Ui, draft: &mut Draft, current: &ColorContext
     ] {
         ui.separator();
         ui.push_id(lane as u8, |ui| {
-            target_controls(ui, management, lane, &mut draft.numbers)
+            target_controls(ui, management, lane, &mut draft.numbers);
         });
     }
 }

@@ -187,7 +187,9 @@ fn opening_sdr_is_read_only_and_a_space_change_is_one_revision_checked_undo() {
     assert_eq!(serde_json::to_vec(&editor.document).unwrap(), bytes);
     editor.click("Project color · SDR");
     editor.click("HDR Rec.2020");
-    assert!(editor.text().contains("88.2 nits"));
+    let hdr = editor.text();
+    assert!(hdr.contains("88.2 nits"), "{hdr}");
+    assert!(hdr.contains("YouTube HLG"), "{hdr}");
     editor.click("Apply");
     assert_eq!(editor.commands.len(), 1);
     let command = editor.commands.pop().unwrap();
