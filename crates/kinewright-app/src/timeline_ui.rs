@@ -5,12 +5,13 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use eframe::egui;
 use kinewright_core::{
-    Analysis, AutomationCurve, Clip, ClipContent, ClipId, ClipMove, ClipTimeMap, Document,
-    ENVELOPE_DISPLAY_MIN_TENTH_DB, EffectId, FrameRounding, IncidentCode, IncidentSubject,
-    Keyframe, KeyframeInterpolation, LabelIncident, MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId,
-    MediaAsset, MediaKind, Operation, ParamValue, Rational, SceneStatus, SilenceStatus,
-    TRACK_MIX_GAIN_MAX, TRACK_MIX_GAIN_MIN, TimeCode, Title, TrackId, TrackKind, Transition,
-    WaveformData, envelope_coalesce_key, map_frames_with_rounding, map_source_range_to_project,
+    AUDIO_EDIT_RATE, Analysis, AutomationCurve, Clip, ClipContent, ClipId, ClipMove, ClipTimeMap,
+    Document, ENVELOPE_DISPLAY_MIN_TENTH_DB, EffectId, FrameRounding, IncidentCode,
+    IncidentSubject, Keyframe, KeyframeInterpolation, LabelIncident, MARKER_COLOR_TOKEN_COUNT,
+    Marker, MarkerId, MediaAsset, MediaKind, Operation, ParamValue, Rational, SceneStatus,
+    SilenceStatus, TRACK_MIX_GAIN_MAX, TRACK_MIX_GAIN_MIN, TimeCode, Title, TrackId, TrackKind,
+    Transition, WaveformPeak, envelope_coalesce_key, frame_to_samples, map_frames_with_rounding,
+    map_source_range_to_project,
 };
 use kinewright_media::{RoomToneStore, timeline_source_at};
 
@@ -2356,18 +2357,14 @@ impl KinewrightApp {
                                     paint_clip(
                                         &painter,
                                         ui.clip_rect(),
-                                        &mut self.visual_cache,
+                                        self,
                                         analysis.as_ref(),
                                         asset,
-                                        band_kind(clip, asset),
-                                        speed_ramps::Shown::of(clip),
+                                        clip,
                                         draw_rect,
                                         body.hovered() || left.hovered() || right.hovered(),
                                         selected,
                                         dragging,
-                                        clip.transition_in
-                                            .as_ref()
-                                            .map(|transition| transition.duration),
                                         pixels_per_frame,
                                         duration,
                                         document.fps,
@@ -3443,20 +3440,20 @@ fn paint_project_marker(
 fn paint_clip(
     painter: &egui::Painter,
     clip_bounds: egui::Rect,
-    visual_cache: &mut VisualCache,
+    app: &mut KinewrightApp,
     media: &dyn Analysis,
     asset: &MediaAsset,
-    band_kind: MediaKind,
-    shown: speed_ramps::Shown<'_>,
+    clip: &Clip,
     rect: egui::Rect,
     hovered: bool,
     selected: bool,
     dragging: bool,
-    transition_duration: Option<TimeCode>,
     pixels_per_frame: f32,
     project_duration: TimeCode,
     project_fps: Rational,
 ) {
+    let shown = speed_ramps::Shown::of(clip);
+    let band_kind = band_kind(clip, asset);
     painter.rect_filled(rect, radius::SM, color::SURFACE);
     if rect.intersects(clip_bounds)
         && matches!(asset.kind, MediaKind::Video | MediaKind::AudioVideo)
@@ -3464,7 +3461,7 @@ fn paint_clip(
         paint_filmstrip(
             painter,
             clip_bounds,
-            visual_cache,
+            &mut app.visual_cache,
             media,
             asset,
             shown,
@@ -3477,18 +3474,50 @@ fn paint_clip(
     {
         // A strong scrim keeps waveforms legible over saturated footage.
         painter.rect_filled(band, radius::XS, color::MEDIA_SCRIM_78);
-        if let Some(waveform) = visual_cache.waveform(media, asset) {
-            paint_waveform(
-                painter,
-                clip_bounds,
-                waveform.as_ref(),
-                asset,
-                shown,
-                waveform_rect,
-                selected,
-            );
+        if let Some(audio) = clip.sample_audio() {
+            if let Some(peaks) = app.sample_peaks(painter.ctx(), media, asset, audio.decoded_frames)
+            {
+                let per_pixel = f64::from(AUDIO_EDIT_RATE) * f64::from(project_fps.denominator())
+                    / (f64::from(project_fps.numerator()) * f64::from(pixels_per_frame));
+                let start = frame_to_samples(clip.timeline_start, AUDIO_EDIT_RATE, project_fps);
+                let lead = audio.at.saturating_sub(start);
+                let source_at = |x: f32| {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let samples = (f64::from(x - rect.left()) * per_pixel).floor() as u64;
+                    audio
+                        .source
+                        .start
+                        .saturating_add(samples.saturating_sub(lead))
+                        .min(audio.source.end)
+                };
+                paint_waveform(painter, clip_bounds, waveform_rect, selected, |x| {
+                    peaks.peak(audio, source_at(x)..source_at(x + 1.0))
+                });
+            }
+        } else if let Some(waveform) = app.visual_cache.waveform(media, asset)
+            && !waveform.peaks.is_empty()
+            && asset.duration.0 > 0
+        {
+            paint_waveform(painter, clip_bounds, waveform_rect, selected, |x| {
+                let ratio =
+                    ((x - waveform_rect.left()) / waveform_rect.width().max(1.0)).clamp(0.0, 1.0);
+                let source_frame = shown.place(f64::from(ratio));
+                let count = waveform.peaks.len();
+                #[allow(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss
+                )]
+                let index =
+                    ((source_frame / asset.duration.0 as f64) * count as f64).floor() as usize;
+                Some(waveform.peaks[index.min(count - 1)])
+            });
         }
     }
+    let transition_duration = clip
+        .transition_in
+        .as_ref()
+        .map(|transition| transition.duration);
     paint_transition_affordance(painter, rect, transition_duration, pixels_per_frame);
 
     let label_strip = egui::Rect::from_min_max(
@@ -4115,15 +4144,10 @@ fn paint_filmstrip(
 fn paint_waveform(
     painter: &egui::Painter,
     clip_bounds: egui::Rect,
-    waveform: &WaveformData,
-    asset: &MediaAsset,
-    shown: speed_ramps::Shown<'_>,
     rect: egui::Rect,
     selected: bool,
+    peak_at: impl Fn(f32) -> Option<WaveformPeak>,
 ) {
-    if waveform.peaks.is_empty() || asset.duration.0 <= 0 {
-        return;
-    }
     let visible = rect.intersect(clip_bounds);
     if !visible.is_positive() {
         return;
@@ -4131,14 +4155,9 @@ fn paint_waveform(
     let columns = visible.width().ceil().max(1.0) as usize;
     let center = rect.center().y;
     let amplitude = rect.height() / 2.0;
-    let peak_count = waveform.peaks.len();
     for column in 0..columns {
         let x = visible.left() + column as f32;
-        let clip_ratio = ((x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-        let source_frame = shown.place(f64::from(clip_ratio));
-        let peak_index =
-            ((source_frame / asset.duration.0 as f64) * peak_count as f64).floor() as usize;
-        let peak = waveform.peaks[peak_index.min(peak_count.saturating_sub(1))];
+        let Some(peak) = peak_at(x) else { continue };
         let minimum = f32::from(peak.minimum) / f32::from(i16::MAX);
         let maximum = f32::from(peak.maximum) / f32::from(i16::MAX);
         painter.line_segment(
