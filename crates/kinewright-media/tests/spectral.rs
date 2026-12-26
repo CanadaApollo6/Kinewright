@@ -177,6 +177,7 @@ fn exact_chunks_and_overlapping_seeks_with_only_the_declared_guard() {
         [tone(frame, 3_000.0), tone(frame + 2, 3_019.0)]
     });
     let whole = edit.apply(excerpt(&samples), 0..11_111).unwrap();
+    assert_eq!(whole.len(), samples.len());
     assert_eq!(
         edit.required_input(11_111, 3_000..4_000).unwrap(),
         1_280..5_888
@@ -193,6 +194,7 @@ fn exact_chunks_and_overlapping_seeks_with_only_the_declared_guard() {
     ] {
         let read = edit.required_input(11_111, range.clone()).unwrap();
         let part = edit.apply(guarded(&samples, read), range.clone()).unwrap();
+        assert_eq!(part.len(), slice(&whole, range.clone()).len());
         assert!(part.iter().all(|s| s.is_finite()));
         assert!(
             part.iter()
@@ -215,6 +217,7 @@ fn full_band_impulses_keep_their_time_and_channel_at_both_source_ends() {
         attenuation_tenth_db: 200,
     };
     let result = edit.apply(excerpt(&samples), edit.frames.clone()).unwrap();
+    assert_eq!(result.len(), samples.len());
     for (before, after) in samples.iter().zip(&result) {
         assert!((after - 0.1 * before).abs() < 1e-7);
     }
@@ -241,6 +244,21 @@ fn no_step_in_constant_audio_and_no_click_for_a_one_frame_edit() {
         .fold(0.0_f32, f32::max);
     eprintln!("maximum unit DC step {peak_step:.7}");
     assert!(peak_step < 0.0066);
+    // A 5 ms fade covers 240 stereo frames, sampled at their centres.
+    for step in [0_u32, 119, 120, 239, 240] {
+        let phase = ((f64::from(step) + 0.5) / 240.0).min(1.0);
+        let expected = 1.0 - (1.0 - 1e-6) * (phase * TAU / 4.0).sin().powi(2);
+        for frame in [
+            edit.frames.start + u64::from(step),
+            edit.frames.end - 1 - u64::from(step),
+        ] {
+            let pair = slice(&output, frame..frame + 1);
+            assert!(
+                (f64::from(pair[0]) - expected).abs() < 1e-7,
+                "frame {frame}"
+            );
+        }
+    }
     assert!(output[48_000].abs() < 0.000_002);
     assert!(
         output
@@ -345,17 +363,27 @@ fn last_partial_column_and_repair_work_near_the_source_clock_limit() {
     };
     let read = edit.required_input(end, view.clone()).unwrap();
     assert!(end - read.start <= 2_049);
-    let pcm = vec![0.5; 2 * usize::try_from(end - read.start).unwrap()];
+    let pcm = stereo(7_167, |frame| [tone(frame, 3_017.0), tone(frame, 7_030.0)]);
+    let origin = end - 7_167;
+    assert_eq!(origin % HOP, 0);
     let input = StereoExcerpt {
         start: read.start,
         source_frames: end,
-        samples: &pcm,
+        samples: slice(&pcm, read.start - origin..7_167),
     };
     let graph = spectrogram(input, view.clone()).unwrap();
     assert_eq!(graph.column_frames(0), Some(view.clone()));
     let repaired = edit.apply(input, view).unwrap();
     assert_eq!(repaired.len(), 4);
     assert!(repaired.iter().all(|x| x.is_finite()));
+    let local = 7_165..7_167;
+    let near_zero = spectrogram(excerpt(&pcm), local.clone()).unwrap();
+    assert_eq!(graph.columns, near_zero.columns);
+    let short = SpectralRepair {
+        frames: 0..7_167,
+        ..edit
+    };
+    assert_eq!(repaired, short.apply(excerpt(&pcm), local).unwrap());
 }
 
 #[test]

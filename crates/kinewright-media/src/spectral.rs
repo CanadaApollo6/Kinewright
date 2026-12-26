@@ -223,7 +223,8 @@ pub struct SpectralRepair {
     /// Lower and upper edges in Hz, between DC and Nyquist. Reduction
     /// tapers to zero over three bins beyond each edge.
     pub band_hz: Range<u32>,
-    /// Positive reduction, 0 (bypass) through 1200 (120 dB).
+    /// Reduction per in-band FFT bin, 0 (bypass) through 1200 (120 dB).
+    /// Very narrow bands can leave part of a tone in neighbouring bins.
     pub attenuation_tenth_db: u16,
 }
 
