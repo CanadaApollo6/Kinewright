@@ -14,6 +14,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "target/w3"
 BASE = "d33cf274a6d8eb4a6fd03bcccddcba3968cbeaef"
+# BASE plus the test-only renderer and project fixtures.
+CONTROL = "8b06add827d0f2c6e751e0f742676063bda4c057"
 TESTGEN = Path(os.environ.get(
     "KINEWRIGHT_FFMPEG_TESTGEN_DIR", ROOT / "third_party/ffmpeg-testgen"
 )) / "bin"
@@ -25,6 +27,27 @@ def output(*command):
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def checkout():
+    return (output("git", "rev-parse", "HEAD"),
+            output("git", "status", "--porcelain", "--untracked-files=normal"))
+
+
+def require_control(revision, changes):
+    # The comparison script and its guide can evolve independently of the
+    # source, build inputs and Rust fixtures used to make the reference.
+    message = f"Expected a clean SDR control with the build inputs of {CONTROL}."
+    if changes != "" or not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{40}", revision):
+        raise SystemExit(message)
+    inputs = [".cargo", "Cargo.toml", "Cargo.lock", "crates",
+              "scripts/build-ffmpeg.py", "scripts/ffmpeg-profile.json"]
+    diff = subprocess.run(
+        ["git", "diff", "--quiet", "--no-ext-diff", CONTROL, revision, "--", *inputs],
+        cwd=ROOT, stderr=subprocess.DEVNULL,
+    )
+    if diff.returncode:
+        raise SystemExit(message)
 
 
 def environment():
@@ -125,8 +148,10 @@ def main():
     args = parser.parse_args()
     baseline = args.baseline.resolve()
     WORK.mkdir(parents=True, exist_ok=True)
+    revision, changes = checkout()
     if args.action == "capture":
-        if baseline.parent != WORK or baseline.exists():
+        require_control(revision, changes)
+        if baseline.parent != WORK.resolve() or baseline.exists():
             raise SystemExit("Capture needs a new directory directly under target/w3.")
         run = baseline
         run.mkdir()
@@ -134,12 +159,13 @@ def main():
         if not (baseline / "manifest.json").is_file():
             raise SystemExit(f"No complete baseline at {baseline}")
         reference = json.loads((baseline / "manifest.json").read_text())
-        if reference["action"] != "capture" or reference["base"] != BASE:
+        if reference.get("action") != "capture" or reference.get("base") != BASE:
             raise SystemExit("Expected a CC8 S0 capture.")
+        require_control(reference.get("revision"), reference.get("changes"))
         run = Path(tempfile.mkdtemp(prefix="compare-", dir=WORK))
     print(f"CC8 {args.action} outputs and logs: {run}", flush=True)
-    manifest = dict(action=args.action, base=BASE, revision=output("git", "rev-parse", "HEAD"),
-                    changes=output("git", "status", "--porcelain"), environment=environment())
+    manifest = dict(action=args.action, base=BASE, revision=revision, changes=changes,
+                    environment=environment())
     render(run, args.adapter)
     files = run / "files"
     manifest["environment"]["adapter"] = json.loads((files / "adapter.json").read_text())
@@ -156,6 +182,8 @@ def main():
     for case in manifest["cases"]:
         if not (files / f"{case['project']:02}.kinewright").is_file():
             raise SystemExit("Missing project output.")
+    if args.action == "capture" and checkout() != (revision, changes):
+        raise SystemExit("The SDR control changed during capture.")
     (run / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
     if args.action == "compare":
         compare(baseline, run, reference, manifest)

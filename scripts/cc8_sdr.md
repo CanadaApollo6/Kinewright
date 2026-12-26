@@ -4,10 +4,13 @@ Use a Linux checkout with the [build dependencies and testgen tools](../docs/BUI
 already provisioned, Python 3 and `taskset`. Run from the repository root.
 On a shared host, use the same build wrapper for each Python command.
 
-On the pre-HDR control (base `d33cf274` plus the test changes), capture once.
-Use the local lavapipe ICD path.
+Capture once on a clean pre-HDR checkout. Capture and comparison check
+the reference's Rust sources, fixtures and build inputs against `8b06add8`
+(base `d33cf274` plus the tests). Keep both commits and the capture revision
+in the local Git history. Use the local lavapipe ICD path.
 
 ```sh
+source ./scripts/setup-ffmpeg.sh
 export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
 export VK_ICD_FILENAMES="$VK_DRIVER_FILES"
 baseline="$PWD/target/w3/sdr-lavapipe"
@@ -19,6 +22,7 @@ In the candidate checkout, keep the same environment and use the **original
 absolute path** for `baseline`.
 
 ```sh
+source ./scripts/setup-ffmpeg.sh
 python3 scripts/cc8_sdr.py compare "$baseline"
 ```
 
