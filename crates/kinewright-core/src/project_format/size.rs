@@ -157,7 +157,10 @@ pub fn layer_places(
         for clip in wanted {
             let view = View::of(clip, TimeCode::ZERO);
             let by = first_frame(&parents, clip, timeline.resolution);
-            places.insert(clip.id, view.place(clip, timeline.resolution, by));
+            places.insert(
+                clip.id,
+                view.place(clip, TimeCode::ZERO, timeline.resolution, by),
+            );
         }
     }
     places
@@ -347,19 +350,38 @@ impl Layer<'_> {
 
     fn placed(&self, after: &Clip, carried: Option<&Carried>) -> Option<PlacedLayer> {
         let views = [self.clip, after].map(|clip| View::of(clip, TimeCode::ZERO));
-        let moves = moves(self.clip)
-            || shape_placement_changes(self.clip)
-            || carried.is_some_and(|carried| carried.moves);
         let is_shape = matches!(self.clip.content, ClipContent::Shape(_));
+        let parent_moves = carried.is_some_and(|parent| parent.moves);
+        let moves =
+            parent_moves || moves(self.clip) || (is_shape && drawing_curves(self.clip).any(varies));
         if !moves && !is_shape && carried.is_none() && views.iter().all(View::fills_the_frame) {
             return None;
         }
         let by = carried.map_or([Affine::NOTHING; 2], |carried| carried.by);
-        let [old, new] =
-            [0, 1].map(|index| views[index].place(self.clip, self.frame[index], by[index]));
-        // A shape can start at zero size in both frames and grow to different
-        // sizes later. Keep the first-frame measurements for animated shapes.
-        (old != new || (is_shape && moves)).then_some(PlacedLayer {
+        let places = |at| {
+            [0, 1].map(|index| {
+                let view = if at == TimeCode::ZERO {
+                    views[index]
+                } else {
+                    View::of([self.clip, after][index], at)
+                };
+                view.place(self.clip, at, self.frame[index], by[index])
+            })
+        };
+        let [old, new] = places(TimeCode::ZERO);
+        // A shape can start at zero width and grow differently after a crop.
+        // Conversely, a wider frame can keep the same short side and leave
+        // every keyed size unchanged. Still report its first-frame values.
+        let differs_later = || {
+            is_shape
+                && moves
+                && (parent_moves
+                    || shape_frames(self.clip).any(|at| {
+                        let [before, resized] = places(at);
+                        before != resized
+                    }))
+        };
+        (old != new || differs_later()).then_some(PlacedLayer {
             timeline: self.timeline.id,
             clip: self.clip.id,
             position: [old.0, new.0],
@@ -617,38 +639,47 @@ fn varies(curve: &crate::AutomationCurve) -> bool {
 
 /// Only the transform is passed on to children.
 fn moves(clip: &Clip) -> bool {
-    changes(clip, "transform")
+    view_curves(clip, "transform").any(varies)
 }
 
-fn changes(clip: &Clip, name: &str) -> bool {
-    (clip.effects.iter())
-        .filter(|effect| effect.name == name && may_apply(effect))
-        .any(|effect| {
-            effect
-                .keyframes
-                .values()
-                .chain(&effect.enabled_curve)
-                .any(varies)
-        })
+fn view_curves<'a>(
+    clip: &'a Clip,
+    name: &'a str,
+) -> impl Iterator<Item = &'a crate::AutomationCurve> {
+    clip.effects
+        .iter()
+        .filter(move |effect| effect.name == name && may_apply(effect))
+        .flat_map(|effect| effect.keyframes.values().chain(&effect.enabled_curve))
 }
 
-/// The crop moves the drawing within its layer. Its size comes from
-/// the two dimensions that `ShapeLook::size_in` reports at frame zero.
-fn shape_placement_changes(clip: &Clip) -> bool {
-    let ClipContent::Shape(kind) = clip.content else {
-        return false;
-    };
-    let height = if kind.is_line() {
+/// Reframe and the dimensions measured by `ShapeLook::size_in` affect the
+/// drawing's placement. Colour keys, for example, do not.
+fn drawing_curves(clip: &Clip) -> impl Iterator<Item = &crate::AutomationCurve> {
+    let height = if matches!(clip.content, ClipContent::Shape(kind) if kind.is_line()) {
         crate::SHAPE_OUTLINE_WIDTH
     } else {
         crate::SHAPE_HEIGHT
     };
-    changes(clip, "reframe")
-        || crate::shape_effect(clip).is_some_and(|look| {
-            [crate::SHAPE_WIDTH, height]
-                .iter()
-                .any(|&name| look.keyframes.get(name).is_some_and(varies))
+    let dimensions = [crate::SHAPE_WIDTH, height]
+        .into_iter()
+        .filter_map(|name| crate::shape_effect(clip)?.keyframes.get(name));
+    dimensions.chain(view_curves(clip, "reframe"))
+}
+
+/// Compare the ends and middle of animated stretches without walking a
+/// potentially long timeline. A trim can leave either key outside the clip.
+fn shape_frames(clip: &Clip) -> impl Iterator<Item = TimeCode> + '_ {
+    let last = (clip.source_range.end.0 - clip.source_range.start.0 - 1).max(0);
+    drawing_curves(clip)
+        .chain(view_curves(clip, "transform"))
+        .flat_map(|curve| curve.keyframes.windows(2))
+        .filter(|pair| pair[0].value != pair[1].value)
+        .flat_map(move |pair| {
+            let start = pair[0].at.0.clamp(0, last);
+            let end = pair[1].at.0.clamp(0, last);
+            [start, start.midpoint(end), end].map(TimeCode)
         })
+        .filter(|at| *at != TimeCode::ZERO)
 }
 
 fn may_apply(effect: &Effect) -> bool {
@@ -792,12 +823,16 @@ impl View {
     }
 
     /// The middle of the layer, from the middle of the frame, and its size,
-    /// after its parents carried it. A shape uses its drawn size at frame zero.
-    fn place(self, clip: &Clip, frame: (u32, u32), carrier: Affine) -> ([i64; 2], [i64; 2]) {
+    /// after its parents carried it. A shape uses its drawn size at `at`.
+    fn place(
+        self,
+        clip: &Clip,
+        at: TimeCode,
+        frame: (u32, u32),
+        carrier: Affine,
+    ) -> ([i64; 2], [i64; 2]) {
         let drawn = match clip.content {
-            ClipContent::Shape(kind) => {
-                Some(ShapeLook::at(clip, TimeCode::ZERO).size_in(kind, frame))
-            }
+            ClipContent::Shape(kind) => Some(ShapeLook::at(clip, at).size_in(kind, frame)),
             _ => None,
         };
         let frame = pixels(frame);

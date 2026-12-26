@@ -526,6 +526,17 @@ fn primary_release(ui: &egui::Ui, response: &egui::Response, held: bool) -> Opti
     })
 }
 
+/// A held handle follows the pointer up to the release that ends its drag.
+pub(crate) fn drag_sample(ui: &egui::Ui, response: &egui::Response) -> Option<(egui::Pos2, bool)> {
+    if let Some(end) = primary_release(ui, response, true) {
+        return Some((end.to, end.shift));
+    }
+    Some((
+        response.interact_pointer_pos()?,
+        ui.input(|input| input.modifiers.shift),
+    ))
+}
+
 /// Where the button went down on this widget, in the frame it did.
 pub(crate) fn pressed_at(ui: &egui::Ui, response: &egui::Response) -> Option<egui::Pos2> {
     if !ui.input(|input| input.pointer.primary_pressed()) {

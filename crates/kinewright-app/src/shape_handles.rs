@@ -15,7 +15,7 @@ use crate::{
     },
     parent_ui::Carrying,
     preview_ui::transform_geometry,
-    shapes_ui::{WHOLE, centidegrees, length, pressed_at, snapped, whole},
+    shapes_ui::{WHOLE, centidegrees, drag_sample, length, pressed_at, snapped, whole},
     theme::color,
 };
 
@@ -441,12 +441,11 @@ impl KinewrightApp {
         }
         if is_live_drag(response)
             && gesture_value_changed(response)
-            && let Some(pointer) = response.interact_pointer_pos()
             && let Some(drag) = &self.focused().shapes.drag
+            && let Some((pointer, even)) = drag_sample(ui, response)
             && (drag.timeline, drag.clip.id) == (timeline, clip.id)
             && let Some(pointer) = drag.layout.carrying.own(pointer)
         {
-            let even = ui.input(|input| input.modifiers.shift);
             drag.follow(clip, drag.writes(pointer, even), &mut pending);
         }
         if !response.is_pointer_button_down_on() {
