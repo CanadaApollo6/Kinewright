@@ -1267,20 +1267,14 @@ fn oversized_nut_releases_the_table_before_cancellation_and_keeps_no_proof() {
         .count_with(missing(&name).unwrap(), Some(&source))
         .unwrap();
     reader.count.as_mut().unwrap().packet_limit = 8;
-    let mut polls = 0;
-    let mut held = 0;
-    let result = reader.finish_count(|| {
-        polls += 1;
-        if polls == 5 {
-            held = room.now.load(Ordering::Acquire);
-        }
-        if polls == 16 {
-            let released = held - room.now.load(Ordering::Acquire);
-            assert_eq!(released, (GROWTH * size_of::<(u64, i64)>()) as u64);
-            return Err(MediaError::Cancelled);
-        }
-        Ok(())
-    });
+    reader.next_chunk().unwrap().unwrap();
+    let held = room.now.load(Ordering::Acquire);
+    for _ in 0..8 {
+        reader.next_chunk().unwrap().unwrap();
+    }
+    let released = held - room.now.load(Ordering::Acquire);
+    assert_eq!(released, (GROWTH * size_of::<(u64, i64)>()) as u64);
+    let result = reader.finish_count(|| Err(MediaError::Cancelled));
     assert_eq!(result.err(), Some(MediaError::Cancelled));
     drop(reader);
     assert!(matches!(INDEXES.find(&name), Found::Missing));
