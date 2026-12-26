@@ -341,21 +341,26 @@ fn split_sound_keeps_its_cut_when_a_freeze_moves_it() {
 
 #[test]
 fn split_sound_holds_the_clamped_picture_on_the_right_of_the_cut() {
-    let mut document = curved(&[(0, 0, LINEAR), (99, 100_005, LINEAR)], 100);
-    document.media_pool[0].duration = TimeCode(100);
-    for track in &mut document.tracks {
-        track.clips[0].timeline_start = TimeCode::ZERO;
-        track.clips[0].source_range = TimeCode(0)..TimeCode(100);
+    for (last, at, edge) in [(100_005, 99, 99), (100_999, 0, 129)] {
+        let mut document = curved(&[(0, 0, LINEAR), (99, last, LINEAR)], 100);
+        document.media_pool[0].duration = TimeCode(100);
+        for track in &mut document.tracks {
+            track.clips[0].timeline_start = TimeCode::ZERO;
+            track.clips[0].source_range = TimeCode(0)..TimeCode(100);
+        }
+        document.recompute_duration().unwrap();
+        document.validate().unwrap();
+        let right = split_sound(&mut document, SOUND, 99);
+        let mut freeze = line(&document);
+        assert!(freeze.freeze(TimeCode(at), 30));
+        let edited = edit_linked(&document, &freeze, &[SOUND, right]);
+        assert_eq!(start(&edited, right.0), edge);
+        assert_eq!(shown(&edited, SOUND), during(&edited, PICTURE, 0..edge));
+        assert_eq!(
+            shown(&edited, right),
+            vec![99; usize::try_from(130 - edge).unwrap()]
+        );
     }
-    document.recompute_duration().unwrap();
-    document.validate().unwrap();
-    let right = split_sound(&mut document, SOUND, 99);
-    let mut freeze = line(&document);
-    assert!(freeze.freeze(TimeCode(99), 30));
-    let edited = edit_linked(&document, &freeze, &[SOUND, right]);
-    assert_eq!(start(&edited, right.0), 99);
-    assert_eq!(shown(&edited, SOUND), during(&edited, PICTURE, 0..99));
-    assert_eq!(shown(&edited, right), [99; 31]);
 }
 
 #[test]

@@ -192,3 +192,18 @@ fn freezing_a_deeply_trimmed_curve_only_pins_visible_frames() {
         FrameSampling::Blend,
     );
 }
+
+#[test]
+fn freezing_a_trimmed_end_keeps_the_pictures_a_trim_can_restore() {
+    let keys = [(-4, 1_235, Shape::EaseInOut), (1, 100_000, Shape::Linear)];
+    let document = film(&keys, 1, FrameSampling::Blend);
+    let clip = document.clip(PICTURE).unwrap();
+    let before = clip.time_remap.as_ref().unwrap();
+    let mut line = SpeedLine::of(&document, clip).unwrap();
+    assert!(line.freeze(TimeCode(1), 30));
+    let after = line.remap();
+    for at in -4..=0 {
+        let at = TimeCode(at);
+        assert_eq!(after.position(at), before.position(at), "frame {at:?}");
+    }
+}
