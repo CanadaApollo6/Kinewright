@@ -129,6 +129,17 @@ fn cancel_requested(ui: &mut egui::Ui, label: &str) -> bool {
 }
 
 impl View {
+    fn show_status(&self, ui: &mut egui::Ui, reason: Option<&String>, refreshing: bool) {
+        if let Some(reason) = reason.or(self.error.as_ref()) {
+            ui.colored_label(color::STATUS_DANGER, reason);
+        } else if refreshing
+            && matches!(self.dispatch, Dispatch::Idle)
+            && !matches!(self.state, State::Frames(Some(_)))
+        {
+            ui.label(SourceDisplayState::Checking.label());
+        }
+    }
+
     fn current(&self, project: &ProjectSession) -> bool {
         self.revision == project.revision
             && self.document.ptr_eq(&Arc::downgrade(project.view()))
@@ -417,6 +428,27 @@ impl KinewrightApp {
         }
     }
 
+    fn sample_view(&mut self, selected: ClipId, clip: &Clip) -> View {
+        let project = self.focused();
+        let target = Target {
+            session: project.id,
+            review_generation: self.branch_review_generation,
+            timeline: project.open_timeline(),
+            selected,
+            recording: clip.id,
+        };
+        let previous = self
+            .sample_editor
+            .view
+            .take()
+            .filter(|view| view.target == target);
+        let project = self.focused();
+        match previous {
+            Some(view) if view.current(project) => view,
+            old => View::open(project, target, clip, old.as_ref()),
+        }
+    }
+
     pub(super) fn sample_controls(&mut self, ui: &mut egui::Ui, selected: ClipId, clip: &Clip) {
         let project = self.focused();
         let document = Arc::clone(project.view());
@@ -434,23 +466,7 @@ impl KinewrightApp {
         let Some(asset) = document.asset(clip.asset) else {
             return;
         };
-        let target = Target {
-            session: project.id,
-            review_generation: self.branch_review_generation,
-            timeline: project.open_timeline(),
-            selected,
-            recording: clip.id,
-        };
-        let previous = self
-            .sample_editor
-            .view
-            .take()
-            .filter(|view| view.target == target);
-        let project = self.focused();
-        let mut view = match previous {
-            Some(view) if view.current(project) => view,
-            old => View::open(project, target, clip, old.as_ref()),
-        };
+        let mut view = self.sample_view(selected, clip);
         view.drawn = ui.ctx().cumulative_pass_nr();
         let access = self.sample_access(ui.ctx(), asset, &view);
         let refreshing = matches!(access, Ok(SourceDisplayState::Checking));
@@ -464,7 +480,7 @@ impl KinewrightApp {
         let unavailable = reason.is_some() || looping;
         let blocked = unavailable || refreshing || !matches!(view.dispatch, Dispatch::Idle);
         let action = ui
-            .push_id(("sample", target, view.revision), |ui| {
+            .push_id(("sample", view.target, view.revision), |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(space::ONE, space::HALF);
                 match (&mut view.state, clip.sample_audio()) {
                     (State::Frames(_), None)
@@ -523,14 +539,7 @@ impl KinewrightApp {
             Err(e) => view.error = Some(e),
             _ => self.poll_sample_edit(ui, &mut view, asset, unavailable, refreshing),
         }
-        if let Some(reason) = reason.as_ref().or(view.error.as_ref()) {
-            ui.colored_label(color::STATUS_DANGER, reason);
-        } else if refreshing
-            && matches!(view.dispatch, Dispatch::Idle)
-            && !matches!(view.state, State::Frames(Some(_)))
-        {
-            ui.label(SourceDisplayState::Checking.label());
-        }
+        view.show_status(ui, reason.as_ref(), refreshing);
         if clip.sample_audio().is_some() {
             ui.separator();
         }
