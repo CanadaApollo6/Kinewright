@@ -473,3 +473,27 @@ fn changing_an_sdr_transfer_keeps_the_selected_insertion() {
     assert_eq!(source.description.transfer, ColorTransfer::Bt1886);
     assert_eq!(source.input_intent.id, IntentId::SceneMatching);
 }
+
+#[test]
+fn an_existing_sdr_project_can_clear_a_saved_preview_ceiling() {
+    let mut editor = Editor::default();
+    editor
+        .document
+        .color_context
+        .management
+        .preview
+        .tone_intent
+        .params = IntentParams::Eetf {
+        source_ceiling_nits: Some(1000),
+    };
+    editor.document.color_context.validate_management().unwrap();
+    editor.click("Project color · SDR");
+    editor.write("1000", "2000");
+    editor.click("Apply");
+    assert!(editor.commands.is_empty());
+    editor.click("Reset HDR preview");
+    editor.apply();
+    let management = &editor.document.color_context.management;
+    assert_eq!(management.working_reference.peak_nits, 2000);
+    assert_eq!(management.preview, OutputTarget::default());
+}

@@ -215,6 +215,7 @@ fn project_controls(ui: &mut egui::Ui, draft: &mut Draft, current: &ColorContext
     if space != context.management.working_reference.space {
         switch_space(context, space);
         if space == current.management.working_reference.space {
+            context.management.preview = current.management.preview;
             context
                 .management
                 .sources
@@ -243,8 +244,15 @@ fn project_controls(ui: &mut egui::Ui, draft: &mut Draft, current: &ColorContext
         }
     }
     if space == WorkingSpace::Sdr709 {
-        if !current.management.outputs.is_empty() {
-            ui.colored_label(color::STATUS_WARNING, "Reset HDR delivery targets");
+        if !current.management.outputs.is_empty()
+            || (current.management.working_reference.space == WorkingSpace::Hdr2020
+                && current.management.preview != OutputTarget::default())
+        {
+            ui.colored_label(color::STATUS_WARNING, "Reset HDR targets");
+        }
+        if management.preview != OutputTarget::default() && ui.button("Reset HDR preview").clicked()
+        {
+            management.preview = OutputTarget::default();
         }
         return;
     }

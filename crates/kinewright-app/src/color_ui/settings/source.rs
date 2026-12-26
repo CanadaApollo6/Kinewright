@@ -3,8 +3,8 @@ use crate::{color_ui::color_description_summary, theme::color};
 use eframe::egui;
 use kinewright_core::{
     ColorContext, ColorManagement, ColorPrimaries, ColorTransfer, ColorWhitePoint, HdrMetadataKind,
-    HdrMetadataStatus, Insertion, IntentId, IntentParams, MediaAsset, OpError, ResolvedSource,
-    SourceInterpretation, VersionedIntent, WorkingSpace,
+    HdrMetadataStatus, Insertion, IntentId, IntentParams, MediaAsset, OpError, OutputTarget,
+    ResolvedSource, SourceInterpretation, VersionedIntent, WorkingSpace,
 };
 
 pub(super) fn switch_space(context: &mut ColorContext, space: WorkingSpace) {
@@ -13,6 +13,7 @@ pub(super) fn switch_space(context: &mut ColorContext, space: WorkingSpace) {
     context.working.primaries = match space {
         WorkingSpace::Sdr709 => {
             management.outputs.clear();
+            management.preview = OutputTarget::default();
             ColorPrimaries::Bt709
         }
         WorkingSpace::Hdr2020 => ColorPrimaries::Bt2020,
@@ -48,13 +49,18 @@ fn placement(transfer: &ColorTransfer, space: WorkingSpace) -> VersionedIntent {
 
 pub(super) fn lock(management: &mut ColorManagement, asset: &MediaAsset, transfer: ColorTransfer) {
     let reference = management.working_reference;
-    let (ref_white_nits, ref_peak_nits) = match management.sources.get(&asset.id) {
+    let (ref_white_nits, ref_peak_nits, prior) = match management.sources.get(&asset.id) {
         Some(SourceInterpretation::Explicit {
             ref_white_nits,
             ref_peak_nits,
+            insertion,
             ..
-        }) => (*ref_white_nits, *ref_peak_nits),
-        _ => (reference.reference_white_nits, reference.peak_nits),
+        }) => (*ref_white_nits, *ref_peak_nits, *insertion),
+        _ => (
+            reference.reference_white_nits,
+            reference.peak_nits,
+            Insertion::default(),
+        ),
     };
     let primaries = match transfer {
         ColorTransfer::Smpte2084 | ColorTransfer::AribStdB67 => ColorPrimaries::Bt2020,
@@ -63,19 +69,21 @@ pub(super) fn lock(management: &mut ColorManagement, asset: &MediaAsset, transfe
         }
         _ => ColorPrimaries::Bt709,
     };
-    management.sources.insert(
-        asset.id,
-        SourceInterpretation::Explicit {
-            input_intent: placement(&transfer, reference.space),
-            transfer,
-            primaries,
-            white: ColorWhitePoint::D65,
-            ref_white_nits,
-            ref_peak_nits,
-            gamma_rule_version: 1,
-            insertion: Insertion::default(),
-        },
-    );
+    let input_intent = placement(&transfer, reference.space);
+    let mut source = SourceInterpretation::Explicit {
+        input_intent,
+        transfer,
+        primaries,
+        white: ColorWhitePoint::D65,
+        ref_white_nits,
+        ref_peak_nits,
+        gamma_rule_version: 1,
+        insertion: Insertion::default(),
+    };
+    if input_intent.id == IntentId::AppearancePreserving {
+        set_insertion(&mut source, prior);
+    }
+    management.sources.insert(asset.id, source);
 }
 
 pub(super) fn set_insertion(source: &mut SourceInterpretation, choice: Insertion) {
