@@ -81,12 +81,14 @@ pub(crate) struct InspectorEdits {
     /// The card that released an A/B hold itself this frame, which retires the
     /// app's mirror without a second restore.
     ab_released: Option<(ClipId, EffectId)>,
-    /// The matte section that was expanded this frame, if any (CC5 §6).
+    /// The matte sections expanded this frame (CC5 §6).
     ///
     /// The viewer renders before the inspector, so it reads the previous
     /// frame's report: a card that stops rendering therefore stops the overlay
     /// on the next frame rather than leaving the viewer eating pointer input.
-    matte_expanded: Option<MatteTarget>,
+    matte_expanded: Vec<MatteTarget>,
+    matte_choice: Option<MatteTarget>,
+    track_window: Option<(MatteTarget, usize)>,
     /// The window a card asked the overlay to select, with the window count
     /// the card could see, so the overlay can clamp the request (CC5 §6).
     matte_selected_window: Option<(usize, usize)>,
@@ -266,7 +268,7 @@ impl InspectorEdits {
 
     /// Report that this frame drew an expanded matte section (CC5 §6).
     fn record_matte_expanded(&mut self, target: MatteTarget) {
-        self.matte_expanded = Some(target);
+        self.matte_expanded.push(target);
     }
 
     /// Ask the overlay to draw handles on one window (CC5 §6).
@@ -294,9 +296,12 @@ impl InspectorEdits {
         self.viewer_tool_report
     }
 
-    #[cfg(test)]
-    const fn matte_expanded(&self) -> Option<MatteTarget> {
-        self.matte_expanded
+    // Several cards can stay open. Keep the chosen node when a later
+    // card in the stack also reports its open section.
+    fn active_matte(&self, current: Option<MatteTarget>) -> Option<MatteTarget> {
+        self.matte_choice
+            .or_else(|| current.filter(|node| self.matte_expanded.contains(node)))
+            .or_else(|| self.matte_expanded.last().copied())
     }
 
     #[cfg(test)]
@@ -1031,12 +1036,15 @@ impl KinewrightApp {
         {
             self.look_ab_hold = None;
         }
-        if let Some(target) = edits.matte_expanded {
+        if let Some(target) = edits.active_matte(self.matte_overlay.colour_target()) {
             self.matte_overlay.report_expanded(target);
         }
         self.follow_viewer_tool(&edits);
         if let Some((window, window_count)) = edits.matte_selected_window {
             self.matte_overlay.select_window(window, window_count);
+        }
+        if let Some((node, window)) = edits.track_window {
+            self.open_window_tracking(node, window);
         }
         // Appendix B row 62, the second dynamic site. Typing it at the
         // producer is what fixes the live bug the sink could not see: the loop
@@ -2946,11 +2954,6 @@ const MATTE_QUALIFIER_LABELS: [&str; 9] = [
 /// The label of the tracking control (CC5 §6).
 pub(crate) const MATTE_TRACK_BUTTON_LABEL: &str = "Track window…";
 
-/// Why the tracking control is present but disabled (CC5 §6).
-pub(crate) const MATTE_TRACK_BUTTON_TOOLTIP: &str = "Tracking is agent-driven in CC5: ask the \
-     agent to run track_matte_window. The app has no agent-tool call path, so this button would \
-     pretend to work. Once the prepared plan is committed, its keyframes appear on this card.";
-
 /// CC5 defers manual keyframe authoring, and says so rather than implying it.
 const MATTE_KEYFRAME_NOTE: &str = "Automation is shown and clearable here. Setting keyframes by \
      hand is deferred in CC5 (§11); editing a keyframed control writes its static value.";
@@ -3275,6 +3278,7 @@ fn matte_section(
 ) {
     let params = MatteParams::from_effect(effect);
     let id = matte_section_id(clip.id, effect.id);
+    let was_open = matte_section_is_open(ui, id);
     egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
         .show_header(ui, |ui| {
             ui.label(egui::RichText::new("Matte (this correction)").strong());
@@ -3291,7 +3295,11 @@ fn matte_section(
             );
         });
     if matte_section_is_open(ui, id) {
-        pending.record_matte_expanded(MatteTarget::new(clip.id, effect.id));
+        let node = MatteTarget::new(clip.id, effect.id);
+        if !was_open {
+            pending.matte_choice = Some(node);
+        }
+        pending.record_matte_expanded(node);
     }
 }
 
@@ -3385,11 +3393,6 @@ fn matte_section_body(
                 ));
             }
         }
-        ui.add_enabled(
-            matte_track_button_enabled(),
-            egui::Button::new(MATTE_TRACK_BUTTON_LABEL),
-        )
-        .on_disabled_hover_text(MATTE_TRACK_BUTTON_TOOLTIP);
     });
 
     for index in 0..params.window_count {
@@ -3463,12 +3466,6 @@ fn matte_section_body(
     ui.colored_label(color::TEXT_MUTED, MATTE_KEYFRAME_NOTE);
 }
 
-/// Whether the tracking control is interactive. It never is in CC5 (§6).
-#[must_use]
-pub(crate) const fn matte_track_button_enabled() -> bool {
-    false
-}
-
 /// One window's row: shape, geometry, feather, invert, select, remove.
 #[allow(clippy::too_many_lines)]
 fn matte_window_row(
@@ -3502,7 +3499,17 @@ fn matte_window_row(
                 .on_hover_text("Draw this window's handles on the Program viewer.")
                 .clicked()
             {
+                pending.matte_choice = Some(MatteTarget::new(clip.id, effect.id));
                 pending.record_matte_window_selection(index, params.window_count);
+            }
+            if matches!(clip.content, ClipContent::Media)
+                && ui.small_button(MATTE_TRACK_BUTTON_LABEL).clicked()
+            {
+                let target = MatteTarget::new(clip.id, effect.id);
+                pending.matte_choice = Some(target);
+                pending.record_matte_window_selection(index, params.window_count);
+                pending.choose_viewer_tool(ToolChoice::Close);
+                pending.track_window = Some((target, index));
             }
             if ui.add_enabled(!linked_windows, egui::Button::new("Remove").small())
                 .on_disabled_hover_text("Detach the colour windows on this effect in Saved tracks before removing a window.")
@@ -10574,21 +10581,57 @@ mod tests {
         assert_eq!(mix.coalesce_key(), None);
     }
 
-    /// CC5 §6: the tracking control exists so the workflow is discoverable, and
-    /// is disabled so it cannot pretend to work.
     #[test]
-    fn the_track_window_control_is_present_but_disabled() {
-        assert!(
-            !matte_track_button_enabled(),
-            "CC5 has no agent-tool call path from the app"
+    fn track_window_selects_the_clicked_window_without_writing_keys() {
+        use crate::ix1_tests::{click_text, layout_text_position};
+
+        let mut document = matte_document("primary_correction");
+        for _ in 0..2 {
+            let clip = &document.tracks[0].clips[0];
+            let add = matte_add_window_operations(clip.id, &clip.effects[0]);
+            apply(&mut document, &add, "add a window");
+        }
+        let clip = &document.tracks[0].clips[0];
+        let effect = &clip.effects[0];
+        let params = MatteParams::from_effect(effect);
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut edits = InspectorEdits::default();
+        let mut draw = |ui: &mut egui::Ui| {
+            matte_window_row(ui, clip, effect, 1, &params, false, &mut edits);
+        };
+        let output = ctx.run_ui(egui::RawInput::default(), &mut draw);
+        let at = layout_text_position(&output, |label| label == MATTE_TRACK_BUTTON_LABEL);
+        let _ = click_text(&ctx, at, egui::PointerButton::Primary, draw);
+        assert_eq!(edits.matte_selected_window(), Some((1, 2)));
+        assert_eq!(
+            edits.track_window,
+            Some((MatteTarget::new(clip.id, effect.id), 1))
         );
-        assert_eq!(MATTE_TRACK_BUTTON_LABEL, "Track window…");
-        assert!(
-            MATTE_TRACK_BUTTON_TOOLTIP.contains("agent-driven")
-                && MATTE_TRACK_BUTTON_TOOLTIP.contains("track_matte_window")
-                && MATTE_TRACK_BUTTON_TOOLTIP.contains("committed"),
-            "the tooltip must say tracking is agent-driven and that committed keyframes appear here"
-        );
+        assert!(edits.operations().is_empty());
+
+        let node = MatteTarget::new(clip.id, effect.id);
+        let (mut app, _engine) = crate::app::in1_tests::in1_harness(document.clone());
+        app.focused_mut().selected_clip = Some(node.clip);
+        app.submit_inspector_edits(edits);
+        app.assert_tracking_setup(node, 1);
+        assert_eq!(*app.focused().document, document);
+        crate::app::in1_tests::in1_shutdown(&mut app);
+    }
+
+    #[test]
+    fn the_chosen_node_stays_active_until_its_card_closes_or_another_is_selected() {
+        let first = MatteTarget::new(ClipId(1), EffectId(7));
+        let second = MatteTarget::new(ClipId(1), EffectId(8));
+        let mut edits = InspectorEdits::default();
+        edits.record_matte_expanded(first);
+        edits.record_matte_expanded(second);
+        assert_eq!(edits.active_matte(Some(first)), Some(first));
+        edits.matte_choice = Some(second);
+        assert_eq!(edits.active_matte(Some(first)), Some(second));
+        let mut collapsed = InspectorEdits::default();
+        collapsed.record_matte_expanded(first);
+        assert_eq!(collapsed.active_matte(Some(second)), Some(first));
     }
 
     /// The window writer and the parameter table agree on order, so a shift
@@ -10683,7 +10726,7 @@ mod tests {
             matte_section(ui, &Document::default(), &clip, &effect, &mut edits);
         });
         assert_eq!(
-            edits.matte_expanded(),
+            edits.active_matte(None),
             None,
             "a collapsed section leaves the viewer alone"
         );
@@ -10707,7 +10750,7 @@ mod tests {
             let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
                 matte_section(ui, &Document::default(), &clip, &effect, &mut edits);
             });
-            if let Some(target) = edits.matte_expanded() {
+            if let Some(target) = edits.active_matte(None) {
                 assert!(
                     edits.operations().is_empty(),
                     "an expanded section still writes nothing on its own"
@@ -10776,7 +10819,7 @@ mod tests {
         for _ in 0..20 {
             let mut edits = InspectorEdits::default();
             let _ = ctx.run_ui(egui::RawInput::default(), |ui| draw(ui, &mut edits));
-            if let Some(target) = edits.matte_expanded() {
+            if let Some(target) = edits.active_matte(None) {
                 return Some(target);
             }
         }
@@ -10892,11 +10935,10 @@ mod tests {
         CC7_A_OPERATIONS, CC7_B1_OPERATIONS, CC7_B2_OPERATIONS, CC7_D_OPERATIONS,
         CC7_D2_OPERATIONS, CC7_LOG_CUBE_BYTES_REPORTED, CC7_LOG_CUBE_SIZE, CC7_LOG_CUBE_TITLE,
         CC7_LUT_ASSET_ID, CC7_MATCH_PROPOSAL_B, CC7_MATCH_PROPOSAL_C1, CC7_MATCH_PROPOSAL_C2,
-        CC7_SCENARIOS, CC7_SECONDARY_SATURATION_PERCENT, CC7_SOURCE_FPS, CC7_SOURCE_FRAMES,
-        CC7_SOURCE_HEIGHT, CC7_SOURCE_WIDTH, CC7_TRACK_PERSON_PATH_REASON, Cc7Operation,
-        Cc7PersonPath, Cc7Scenario, cc7_b1_canonical_operations, cc7_canonical_operations,
-        cc7_d2_canonical_operations, cc7_log_lut_asset, cc7_lut_backed_canonical_operations,
-        cc7_spec, cc7_target_clip,
+        CC7_SECONDARY_SATURATION_PERCENT, CC7_SOURCE_FPS, CC7_SOURCE_FRAMES, CC7_SOURCE_HEIGHT,
+        CC7_SOURCE_WIDTH, Cc7Operation, Cc7Scenario, cc7_b1_canonical_operations,
+        cc7_canonical_operations, cc7_d2_canonical_operations, cc7_log_lut_asset,
+        cc7_lut_backed_canonical_operations, cc7_spec, cc7_target_clip,
     };
 
     /// The CC7 §2.3.4 / §2.3.5 document a scenario's canonical batch applies
@@ -11662,7 +11704,7 @@ mod tests {
         let painted = cc7_painted_matte_body(&clip, &effect);
         cc7_assert_painted(
             &painted,
-            &["Enable matte", "Add window", MATTE_TRACK_BUTTON_LABEL],
+            &["Enable matte", "Add window"],
             "the matte section",
         );
         let row = {
@@ -11696,6 +11738,7 @@ mod tests {
                 "Feather",
                 "Invert",
                 "Select in viewer",
+                MATTE_TRACK_BUTTON_LABEL,
                 "Remove",
             ],
             "the window row",
@@ -11769,51 +11812,45 @@ mod tests {
         assert_eq!(resolved.qualifier, MatteQualifierParams::NEUTRAL);
     }
 
-    /// CC7 §6 (f): the person path does not exist, and the code says why.
-    ///
-    /// Asserted rather than commented, so a later slice that enables the
-    /// button has to come back and revisit CC7 §6's 5-of-6 scorecard line
-    /// instead of silently changing what the app can do.
     #[test]
-    fn cc7_f_the_person_path_is_not_available_and_says_so() {
-        assert!(
-            !matte_track_button_enabled(),
-            "CC5 §6: the tracking control is never interactive"
-        );
-        assert!(MATTE_TRACK_BUTTON_TOOLTIP.contains("track_matte_window"));
-        assert!(
-            MATTE_TRACK_BUTTON_TOOLTIP.starts_with(CC7_TRACK_PERSON_PATH_REASON),
-            "the reason CC7 records must be the tooltip the app shows:\n\
-             {MATTE_TRACK_BUTTON_TOOLTIP}"
-        );
+    fn cc7_f_a_person_can_track_a_colour_window() {
+        use kinewright_agent::{matte_tracking, tracked_graphics::TrackingProgress};
+        use kinewright_core::{
+            Analysis,
+            cc7_scenarios::{
+                CC7_NODE_EFFECT_ID, CC7_TRACK_STEP_FRAMES, CC7_TRACK_SURVIVING_SAMPLE_FRAMES,
+            },
+        };
+        use kinewright_media::{
+            FfmpegMediaEngine, cc7_sources::cc7_tracked_source, test_support::single_clip_document,
+        };
 
-        // Exactly one of the six scenarios is person-N/A, and it is (f).
-        let not_applicable: Vec<&str> = CC7_SCENARIOS
-            .iter()
-            .map(|scenario| cc7_spec(*scenario))
-            .filter(|spec| spec.person_path != Cc7PersonPath::Expressible)
-            .map(|spec| spec.id)
-            .collect();
-        assert_eq!(not_applicable, vec!["f"]);
-        assert_eq!(
-            cc7_spec(Cc7Scenario::TrackedSecondary).person_path,
-            Cc7PersonPath::NotApplicable {
-                reason: CC7_TRACK_PERSON_PATH_REASON
-            }
-        );
-
+        let source = cc7_tracked_source();
+        let media = FfmpegMediaEngine::legacy_fixture().unwrap();
+        let mut document = single_clip_document(media.probe(source.path()).unwrap());
         let scenario = Cc7Scenario::TrackedSecondary;
-        let node: Vec<Operation> = cc7_canonical_operations(scenario)
-            .into_iter()
-            .filter(|operation| matches!(operation, Operation::InsertEffect { .. }))
-            .collect();
-        let (_document, clip, effect) = cc7_seeded(scenario, &node);
-        let painted = cc7_painted_matte_body(&clip, &effect);
-        cc7_assert_painted(
-            &painted,
-            &[MATTE_TRACK_BUTTON_LABEL],
-            "the matte section of a tracked node",
-        );
+        let expected = cc7_canonical_operations(scenario);
+        apply(&mut document, &expected[..1], "seed the correction");
+        let clip = &document.tracks[0].clips[0];
+        let painted = cc7_painted_matte_body(clip, &clip.effects[0]);
+        cc7_assert_painted(&painted, &[MATTE_TRACK_BUTTON_LABEL], "tracked window");
+        // Stop at the final visible sample, before the square disappears.
+        let range = matte_tracking::Range {
+            first: CC7_TRACK_SURVIVING_SAMPLE_FRAMES[0],
+            last: *CC7_TRACK_SURVIVING_SAMPLE_FRAMES.last().unwrap(),
+            step: CC7_TRACK_STEP_FRAMES,
+        };
+        let plan = matte_tracking::plan(
+            &document,
+            &media,
+            cc7_target_clip(scenario),
+            CC7_NODE_EFFECT_ID,
+            0,
+            range,
+            &TrackingProgress::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.operations, expected[1..]);
     }
 
     fn envelope_fixture() -> AutomationCurve {

@@ -17,6 +17,7 @@ mod speed_ramps;
 mod storyboards;
 pub mod tracked_graphics;
 mod tracking;
+pub use tracking::matte_tracking;
 mod transparent_export;
 
 pub use self::audio_planning::MIX_MEASUREMENT_SAMPLE_RATE;
@@ -6457,6 +6458,7 @@ mod tests {
     include!("dialogue_measurement_tests.rs");
     include!("dialogue_rehearsal_tests.rs");
     include!("server/tracked_graphics_tests.rs");
+    include!("server/matte_tracking_tests.rs");
     include!("server/paste_clips_tests.rs");
     include!("server/speed_ramps_tests.rs");
     use super::*;

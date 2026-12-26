@@ -140,6 +140,9 @@ mod cc6_fixtures;
 #[cfg(test)]
 mod cc7_fixtures;
 
+#[cfg(test)]
+mod cc8_sdr;
+
 /// AU5 §5.4's seam lanes. They live in `src/` rather than in
 /// `tests/au5_fixtures.rs` for exactly AU5 §0 R62's reason and are recorded as
 /// R100: the seam pin compares `export::mix_audio`'s samples against a
@@ -296,6 +299,7 @@ pub use lut_store::{
     LUT_MAX_FILE_BYTES, LUT_STORE_LUTS_DIRECTORY, LUT_STORE_SUFFIX, LutAssetImport, LutLibrary,
     LutStore, LutStoreError, LutStoreErrorCode, metadata_mismatch,
 };
+pub use render::thumbnail_resolution;
 pub use review_geometry::{
     OverlayGeometry, layer_coordinates_at, project_text_box, review_layer_can_disturb_below,
     review_layer_can_reshape_below, review_layer_disturbs_below_at, review_layer_reshapes_below_at,

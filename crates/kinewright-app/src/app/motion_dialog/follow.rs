@@ -22,10 +22,10 @@ mod saved;
 
 static WORKER_RUNNING: AtomicBool = AtomicBool::new(false);
 
-struct WorkerPermit;
+pub(in crate::app) struct WorkerPermit;
 
 impl WorkerPermit {
-    fn acquire() -> Option<Self> {
+    pub(in crate::app) fn acquire() -> Option<Self> {
         WORKER_RUNNING
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()
