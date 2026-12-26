@@ -59,6 +59,7 @@ use crate::{
     timeline::{SoundSegment, SoundSource, sound_segments},
 };
 
+mod edge_mix;
 mod edit_clock;
 pub(crate) mod packet_index;
 mod positioned;
@@ -66,7 +67,8 @@ pub(crate) use positioned::{MAX_SEEK_FRAME, read_positioned_stereo};
 mod sample_clock;
 mod sample_gain;
 mod spectral_mix;
-use edit_clock::{EditClock, MixRun};
+use edge_mix::EdgeMix;
+use edit_clock::{EditClock, Input, MixRun};
 use packet_index::{
     Counting, Found, INDEXES, LiveRun, PacketCount, PacketCursor, PacketIndex, Recording,
 };
@@ -1333,7 +1335,7 @@ impl DenoiseState {
     }
 
     /// AU5 §3.2 rule 37: one block, per channel.
-    fn run_block(&mut self) {
+    fn run_block(&mut self, gains: Option<&[Vec<f64>]>) {
         let window = self.window;
         let bins = window / 2 + 1;
         let mut minimum = 1.0_f64;
@@ -1344,17 +1346,23 @@ impl DenoiseState {
             }
             forward_fft(&mut self.scratch);
             for bin in 0..bins {
-                let magnitude = self.scratch[bin].re.hypot(self.scratch[bin].im);
-                let floor = self.bin_floor_power[bin].sqrt();
-                let raw = ((magnitude - self.floor_scale * floor) / magnitude.max(f64::EPSILON))
-                    .clamp(self.gain_floor, 1.0);
-                let previous = self.smoother[channel][bin];
-                let gain = if self.smoother_primed {
-                    self.alpha.mul_add(raw - previous, previous)
+                let gain = if let Some(shared) = gains {
+                    shared[channel][bin]
                 } else {
-                    raw
+                    let magnitude = self.scratch[bin].re.hypot(self.scratch[bin].im);
+                    let floor = self.bin_floor_power[bin].sqrt();
+                    let raw = ((magnitude - self.floor_scale * floor)
+                        / magnitude.max(f64::EPSILON))
+                    .clamp(self.gain_floor, 1.0);
+                    let previous = self.smoother[channel][bin];
+                    let gain = if self.smoother_primed {
+                        self.alpha.mul_add(raw - previous, previous)
+                    } else {
+                        raw
+                    };
+                    self.smoother[channel][bin] = gain;
+                    gain
                 };
-                self.smoother[channel][bin] = gain;
                 self.scratch[bin].re *= gain;
                 self.scratch[bin].im *= gain;
                 let mirror = window - bin;
@@ -1387,12 +1395,12 @@ impl DenoiseState {
     /// AU5 §3.2 rule 36, step 3: the block clock, which runs on **every** frame
     /// including `direct` ones, so the grid stays anchored at project sample 0
     /// and a switch never re-phases it. Only the transform differs.
-    fn advance_block_clock(&mut self, direct_now: bool) {
+    fn advance_block_clock(&mut self, direct_now: bool, gains: Option<&[Vec<f64>]>) {
         self.since_block += 1;
         if self.since_block >= self.hop {
             self.since_block = 0;
             if !direct_now {
-                self.run_block();
+                self.run_block(gains);
             }
         }
     }
@@ -1420,13 +1428,22 @@ impl DenoiseState {
     fn step_ola_only(&mut self, samples: &mut [f32]) {
         let channels = samples.len().min(self.ring.len());
         self.write_ring(samples, channels);
-        self.advance_block_clock(false);
+        self.advance_block_clock(false, None);
         self.pop_accumulator(samples, channels);
     }
 
     /// AU5 §3.2 rule 36: one sample frame, in the order the rule fixes.
-    #[allow(clippy::cast_possible_truncation)]
     fn step(&mut self, samples: &mut [f32], direct_now: bool) {
+        self.step_with_gains(samples, direct_now, None);
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn step_with_gains(
+        &mut self,
+        samples: &mut [f32],
+        direct_now: bool,
+        gains: Option<&[Vec<f64>]>,
+    ) {
         let channels = samples.len().min(self.ring.len());
         if channels == 0 {
             return;
@@ -1448,7 +1465,7 @@ impl DenoiseState {
         self.bypass_scratch[..channels].copy_from_slice(&samples[..channels]);
         self.bypass_delay
             .process(&mut self.bypass_scratch[..channels]);
-        self.advance_block_clock(direct_now);
+        self.advance_block_clock(direct_now, gains);
         let mut emit = std::mem::take(&mut self.emit_scratch);
         self.pop_accumulator(&mut emit, channels);
         self.output_pad.process(&mut emit[..channels]);
@@ -1694,6 +1711,25 @@ impl DeclickLine {
         #[allow(clippy::cast_possible_truncation)]
         let slot = (index % self.frames as u64) as usize * self.channels + channel;
         self.buffer.get(slot).copied()
+    }
+
+    fn repair(&mut self, channel: usize, span: ClickSpan) {
+        let (start, end) = span;
+        let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
+            self.get(start.wrapping_sub(2), channel),
+            self.get(start.wrapping_sub(1), channel),
+            self.get(end + 1, channel),
+            self.get(end + 2, channel),
+        ) else {
+            return;
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let steps = (end - start + 2) as f32;
+        for frame in start..=end {
+            #[allow(clippy::cast_precision_loss)]
+            let position = (frame - start + 1) as f32 / steps;
+            self.set(frame, channel, catmull_rom(p0, p1, p2, p3, steps, position));
+        }
     }
 
     fn set(&mut self, index: u64, channel: usize, value: f32) {
@@ -2000,7 +2036,17 @@ impl AudioEffectRuntime {
         Some((-20.0 * gain.max(f32::MIN_POSITIVE).log10()).max(0.0))
     }
 
-    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn apply_reduction(samples: &mut [f32], program: Option<(&mut Self, &mut [f32])>, gain: f32) {
+        for sample in samples {
+            *sample *= gain;
+        }
+        if let Some((_, signal)) = program {
+            for sample in signal {
+                *sample *= gain;
+            }
+        }
+    }
+
     fn process_frame(
         &mut self,
         samples: &mut [f32],
@@ -2008,6 +2054,31 @@ impl AudioEffectRuntime {
         project_at: TimeCode,
         sample_rate: u32,
     ) {
+        self.process_linked(samples, sidechain, project_at, sample_rate, None);
+    }
+
+    // A shot edge supplies a second signal. Both paths use the same decisions,
+    // but each keeps its own filter memories, delay lines and repair samples.
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn process_linked(
+        &mut self,
+        samples: &mut [f32],
+        sidechain: &[f32],
+        project_at: TimeCode,
+        sample_rate: u32,
+        mut program: Option<(&mut Self, &mut [f32])>,
+    ) {
+        if let Some((node, signal)) = &mut program {
+            match &mut node.state {
+                AudioEffectState::Compressor(state) => state.delay.process(signal),
+                AudioEffectState::TruePeakLimiter(state) => state.delay.process(signal),
+                AudioEffectState::Gate(_)
+                | AudioEffectState::Ducking(_)
+                | AudioEffectState::Denoise(_)
+                | AudioEffectState::Declick(_) => {}
+                _ => node.process_frame(signal, sidechain, project_at, sample_rate),
+            }
+        }
         let bypassed = self.bypassed(project_at);
         let parameter_epoch = self.parameter_epoch;
         match (&*self.effect.name, &mut self.state) {
@@ -2160,9 +2231,7 @@ impl AudioEffectRuntime {
                 }
                 state.minimum_gain = state.minimum_gain.min(state.envelope.min(1.0));
                 let envelope = state.envelope;
-                for sample in samples {
-                    *sample *= envelope * makeup;
-                }
+                Self::apply_reduction(samples, program, envelope * makeup);
             }
             ("audio_gate", AudioEffectState::Gate(state)) => {
                 let level = samples
@@ -2200,9 +2269,7 @@ impl AudioEffectRuntime {
                 }
                 state.minimum_gain = state.minimum_gain.min(state.envelope.min(1.0));
                 let envelope = state.envelope;
-                for sample in samples {
-                    *sample *= envelope;
-                }
+                Self::apply_reduction(samples, program, envelope);
             }
             ("audio_limiter", AudioEffectState::Stateless) => {
                 if bypassed {
@@ -2268,9 +2335,7 @@ impl AudioEffectRuntime {
                     return;
                 }
                 state.minimum_gain = state.minimum_gain.min(gain.min(1.0));
-                for sample in samples {
-                    *sample *= gain;
-                }
+                Self::apply_reduction(samples, program, gain);
             }
             ("audio_ducking", AudioEffectState::Ducking(state)) => {
                 let sidechain_level = sidechain
@@ -2304,9 +2369,7 @@ impl AudioEffectRuntime {
                 }
                 state.minimum_gain = state.minimum_gain.min(state.envelope.min(1.0));
                 let envelope = state.envelope;
-                for sample in samples {
-                    *sample *= envelope;
-                }
+                Self::apply_reduction(samples, program, envelope);
             }
             ("audio_denoise", AudioEffectState::Denoise(state)) => {
                 if state.derived_epoch != parameter_epoch {
@@ -2317,6 +2380,11 @@ impl AudioEffectRuntime {
                 }
                 let direct_now = bypassed || state.profile_neutral || state.reduction_tenth_db == 0;
                 state.step(samples, direct_now);
+                if let Some((node, signal)) = program
+                    && let AudioEffectState::Denoise(output) = &mut node.state
+                {
+                    output.step_with_gains(signal, direct_now, Some(&state.smoother));
+                }
             }
             ("audio_hum_removal", AudioEffectState::HumRemoval(state)) => {
                 if bypassed {
@@ -2359,6 +2427,10 @@ impl AudioEffectRuntime {
                         (ratio, ceiling)
                     }
                 };
+                let mut output = program.and_then(|(node, signal)| match &mut node.state {
+                    AudioEffectState::Declick(other) => Some((&mut other.line, signal)),
+                    _ => None,
+                });
                 let index = state.index;
                 let guard = state.guard_frames;
                 let channels = samples.len().min(state.detectors.len());
@@ -2371,29 +2443,16 @@ impl AudioEffectRuntime {
                     if bypassed {
                         continue;
                     }
-                    let (start, end) = span;
-                    let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
-                        state.line.get(start.wrapping_sub(2), channel),
-                        state.line.get(start.wrapping_sub(1), channel),
-                        state.line.get(end + 1, channel),
-                        state.line.get(end + 2, channel),
-                    ) else {
-                        continue;
-                    };
-                    #[allow(clippy::cast_precision_loss)]
-                    let steps = (end - start + 2) as f32;
-                    for frame in start..=end {
-                        #[allow(clippy::cast_precision_loss)]
-                        let position = (frame - start + 1) as f32 / steps;
-                        state.line.set(
-                            frame,
-                            channel,
-                            catmull_rom(p0, p1, p2, p3, steps, position),
-                        );
+                    state.line.repair(channel, span);
+                    if let Some((line, _)) = &mut output {
+                        line.repair(channel, span);
                     }
                 }
                 state.index += 1;
                 state.line.process(samples);
+                if let Some((line, signal)) = output {
+                    line.process(signal);
+                }
             }
             _ => {}
         }
@@ -2588,8 +2647,6 @@ struct AudioBusRuntime {
     /// AU2 §3.6: the alignment pad that brings this chain's own node delays up
     /// to the bus stage's latency, so every bus leaves the stage aligned.
     pad: DelayLine,
-    /// Interleaved range still to exclude from this bus before the master sum.
-    excluded_samples: std::ops::Range<usize>,
 }
 
 impl AudioBusRuntime {
@@ -2623,7 +2680,6 @@ impl AudioBusRuntime {
                 project_fps,
             ),
             pad: DelayLine::new(bus_stage_frames.saturating_sub(node_frames), channels),
-            excluded_samples: 0..0,
         }
     }
 
@@ -3667,20 +3723,16 @@ impl AudioMixProcessor {
         self.mix(track_buffers, start_sample, sample_frames, true)
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn mix<B: AsRef<[f32]>>(
+    fn stage_tracks<B: AsRef<[f32]>>(
         &mut self,
         track_buffers: &HashMap<TrackId, B>,
         start_sample: u64,
-        sample_frames: usize,
+        sample_count: usize,
         collect_stems: bool,
-    ) -> Result<MixChunkStems, MediaError> {
-        let sample_count = sample_frames
-            .checked_mul(self.channels)
-            .ok_or_else(|| MediaError::Backend("audio mix chunk is too large".to_owned()))?;
+    ) -> Vec<f32> {
         let channels = self.channels.max(1);
+        let sample_frames = sample_count / channels;
         let ramp_frames = self.ramp_frames;
-
         for index in 0..self.track_order.len() {
             let track = self.track_order[index];
             let Some(samples) = track_buffers.get(&track).map(AsRef::as_ref) else {
@@ -3724,25 +3776,56 @@ impl AudioMixProcessor {
         }
         self.unrouted_delay.process_buffer(&mut master, channels);
 
+        master
+    }
+
+    fn bus_input<B>(
+        &self,
+        index: usize,
+        track_buffers: &HashMap<TrackId, B>,
+        sample_count: usize,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let bus = &self.buses[index];
+        let mut signal = vec![0.0_f32; sample_count];
+        for track in &bus.tracks {
+            if track_buffers.contains_key(track)
+                && !self.key_tracks.contains(track)
+                && let Some(index) = self.track_order.iter().position(|id| id == track)
+            {
+                add_signal(&mut signal, &self.staged[index]);
+            }
+        }
+        let mut sidechain = vec![0.0_f32; sample_count];
+        for track in &bus.sidechain_tracks {
+            if track_buffers.contains_key(track)
+                && let Some(index) = self.track_order.iter().position(|id| id == track)
+            {
+                add_signal(&mut sidechain, &self.staged[index]);
+            }
+        }
+        (signal, sidechain)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn mix<B: AsRef<[f32]>>(
+        &mut self,
+        track_buffers: &HashMap<TrackId, B>,
+        start_sample: u64,
+        sample_frames: usize,
+        collect_stems: bool,
+    ) -> Result<MixChunkStems, MediaError> {
+        let sample_count = sample_frames
+            .checked_mul(self.channels)
+            .ok_or_else(|| MediaError::Backend("audio mix chunk is too large".to_owned()))?;
+        let channels = self.channels.max(1);
+        let ramp_frames = self.ramp_frames;
+
+        let mut master =
+            self.stage_tracks(track_buffers, start_sample, sample_count, collect_stems);
         let mut bus_stems = Vec::new();
-        for bus in &mut self.buses {
-            let mut signal = vec![0.0_f32; sample_count];
-            for track in &bus.tracks {
-                if track_buffers.contains_key(track)
-                    && !self.key_tracks.contains(track)
-                    && let Some(index) = self.track_order.iter().position(|id| id == track)
-                {
-                    add_signal(&mut signal, &self.staged[index]);
-                }
-            }
-            let mut sidechain = vec![0.0_f32; sample_count];
-            for track in &bus.sidechain_tracks {
-                if track_buffers.contains_key(track)
-                    && let Some(index) = self.track_order.iter().position(|id| id == track)
-                {
-                    add_signal(&mut sidechain, &self.staged[index]);
-                }
-            }
+        for index in 0..self.buses.len() {
+            let (mut signal, sidechain) = self.bus_input(index, track_buffers, sample_count);
+            let bus = &mut self.buses[index];
             for frame in 0..sample_frames {
                 let start = frame * self.channels;
                 let end = start + self.channels;
@@ -3763,13 +3846,6 @@ impl AudioMixProcessor {
             bus.gain
                 .apply(&mut signal, channels, ramp_frames, start_sample);
             bus.pad.process_buffer(&mut signal, channels);
-            if !bus.excluded_samples.is_empty() {
-                let start = bus.excluded_samples.start.min(sample_count);
-                let end = bus.excluded_samples.end.min(sample_count);
-                signal[start..end].fill(0.0);
-                bus.excluded_samples.start -= start;
-                bus.excluded_samples.end -= end;
-            }
             for effect in &mut bus.effects {
                 if let Some(reduction) = effect.take_gain_reduction()
                     && let Some(meters) = &self.meters
@@ -3930,6 +4006,7 @@ pub(crate) const SPECTRAL_REPAIR_BYTES: u64 = 1024 * 1024;
 
 pub(crate) struct AudioMixSource {
     recording: Option<Box<spectral_mix::Recording>>,
+    input: Input,
     exact: bool,
     legacy_media: Option<kinewright_core::LegacyMediaGrant>,
     track: TrackId,
@@ -4308,6 +4385,7 @@ fn filter_seek_start(effect: &Effect, mut end: u64, rate: u32, fps: Rational) ->
 }
 
 pub(crate) struct AudioMixer {
+    edge: Option<Box<EdgeMix>>,
     clock: EditClock,
     legacy_media: Option<kinewright_core::LegacyMediaGrant>,
     sources: Vec<AudioMixSource>,
@@ -4438,8 +4516,24 @@ fn mixer_runs(
             run.span.project_start < input.end
                 && (heard.contains(&run.segment.track.id) || keys.contains(&run.segment.track.id))
         });
-        if !runs.iter().any(|run| heard.contains(&run.segment.track.id)) {
+        if !runs
+            .iter()
+            .any(|run| run.input != Input::Detector && heard.contains(&run.segment.track.id))
+        {
             runs.clear();
+        }
+        if clock.edge().is_some() {
+            // A child need only plan the part of its shot this processor reads.
+            // Its own lookahead is added by the nested mixer.
+            for run in &mut runs {
+                if let SoundSource::Shot(_) = run.segment.source {
+                    let span = &mut run.span;
+                    let length = input.end.min(span.project_end) - span.project_start;
+                    span.source_end = span
+                        .source_end
+                        .min(span.source_start.saturating_add(length));
+                }
+            }
         }
     }
     Ok(runs)
@@ -4465,6 +4559,7 @@ impl MixRun<'_> {
             .clip_duration(segment.clip)
             .map_err(|error| MediaError::Backend(error.to_string()))?;
         Ok(AudioMixSource {
+            input: self.input,
             recording: segment
                 .clip
                 .sample_audio()
@@ -4733,7 +4828,17 @@ impl AudioMixer {
         let runs = mixer_runs(timeline, shot, decode_from..end_sample, output_rate, clock)?;
         let mut processor =
             AudioMixProcessor::new(timeline, output_rate, usize::from(output_channels), None);
-        clock.prepare_buses(audio_mix, &mut processor, &runs, decode_from);
+        let mut edge = clock
+            .edge()
+            .filter(|_| runs.iter().any(|run| run.input == Input::Detector))
+            .map(|edge| {
+                Box::new(EdgeMix::new(
+                    edge,
+                    timeline,
+                    output_rate,
+                    usize::from(output_channels),
+                ))
+            });
         let mut sources = Vec::with_capacity(runs.len());
         for run in runs {
             let samples = run.span.from_sample(decode_from);
@@ -4743,8 +4848,12 @@ impl AudioMixer {
         }
         if let Some(kind) = shot {
             [_, processor.key_tracks] = shot_track_roles(timeline, kind);
+            if let Some(edge) = &mut edge {
+                edge.detector.key_tracks.clone_from(&processor.key_tracks);
+            }
         }
         Ok(Self {
+            edge,
             clock,
             legacy_media: crate::locator::capture(),
             processor,
@@ -4798,6 +4907,9 @@ impl AudioMixer {
     /// chain, and the pan law — to a running mixer and the shots it plays.
     pub(crate) fn update_audio_mix(&mut self, timeline: Timeline<'_>) {
         self.processor.update_audio_mix(timeline);
+        if let Some(edge) = &mut self.edge {
+            edge.detector.update_audio_mix(timeline);
+        }
         for source in &mut self.sources {
             if let SoundFeed::Shot { composite, mixer } = &mut source.feed
                 && let Some(shot) = timeline.project.composite_timeline(*composite)
@@ -4842,12 +4954,15 @@ impl AudioMixer {
                 segment,
                 span,
                 child,
-                ..
+                input,
             },
             source,
         ) in segments.iter().zip(&mut self.sources)
         {
-            if segment.clip.id != source.clip || segment.track.id != source.track {
+            if segment.clip.id != source.clip
+                || segment.track.id != source.track
+                || *input != source.input
+            {
                 return false;
             }
             let samples = span.from_sample(self.decode_from);
@@ -4942,11 +5057,19 @@ impl AudioMixer {
             self.unfinished = Some((sample_frames, track_buffers));
             return Err(error);
         }
-        let mixed = self.processor.mix_chunk(
-            &track_buffers,
-            self.cursor_sample.saturating_sub(offset),
-            sample_frames,
-        )?;
+        let start = self.cursor_sample.saturating_sub(offset);
+        let mixed = if let Some(edge) = &mut self.edge {
+            edge.mix(
+                &mut self.processor,
+                track_buffers,
+                self.cursor_sample,
+                start,
+                sample_frames,
+            )?
+        } else {
+            self.processor
+                .mix_chunk(&track_buffers, start, sample_frames)?
+        };
         self.cursor_sample = chunk_end;
         Ok(Some(mixed))
     }
@@ -4977,7 +5100,12 @@ impl AudioMixer {
                 .unwrap_or(usize::MAX)
                 .saturating_mul(self.output_channels)
                 .min(sample_count);
-            let track = track_buffers
+            let tracks = match (&mut self.edge, source.input) {
+                (Some(edge), Input::Detector) => &mut edge.context,
+                (Some(edge), Input::Program) => &mut edge.program,
+                _ => &mut *track_buffers,
+            };
+            let track = tracks
                 .entry(source.track)
                 .or_insert_with(|| vec![0.0; sample_count]);
             source.add_samples(&mut track[start..end])?;

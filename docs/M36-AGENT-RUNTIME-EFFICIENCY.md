@@ -575,6 +575,14 @@ The revised `relink_media` description adds 60 B. Stage 2a grows the registry by
 serialized, 996 B of schema and 506 B of description. The served quad remains
 7 / 5,660 B / 3,510 B / 998 B.
 
+AU7 adds sample placement to `plan_sound_cue`. The same 186 capabilities
+occupy 592,208 B, including 396,436 B of input schemas and 165,126 B of
+descriptions. The cue descriptor fell from 2,421 B to 2,363 B. Its schema
+shrank by 28 B and its description by 30 B. The served surface stays at
+7 tools, 5,660 B total, 3,510 B of input schemas and 998 B of descriptions.
+The planner measures the recording before it proposes a sample edit.
+Generic edit plans cannot supply their own decoded length.
+
 ## Token telemetry
 
 `AgentEvent::Cost`, the chat UI, JSONL eval records, suite totals, and the
