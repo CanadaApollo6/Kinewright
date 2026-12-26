@@ -773,3 +773,57 @@ fn hdr_technical_lut_import_preserves_the_selected_stage() {
         }
     );
 }
+
+#[test]
+fn a_held_look_keeps_the_missing_base_reachable_in_sdr_and_hdr() {
+    use crate::media_workflow::{LutImportIntent, lut_import_operations};
+    for context in [ColorContext::default(), ColorContext::hdr_rec2020()] {
+        let mut doc = keyed_look();
+        doc.color_context = context;
+        let mut node = lut_effect(1, "creative_look", 2, None);
+        let curve = step(1, 10, 1);
+        node.keyframes
+            .insert(LUT_ASSET_ID_PARAMETER.into(), curve.clone());
+        doc.tracks[0].clips[0].effects[0] = node;
+        doc.validate().unwrap();
+        let drawn = look_text(&doc, 15);
+        assert!(drawn.contains("First look"), "{drawn}");
+        assert!(
+            drawn.contains("Lost look") && drawn.contains("Replace…"),
+            "{drawn}"
+        );
+        assert!(matches!(
+            look_action(&doc, 15, &["Locate file…"]),
+            LookRequest::Locate {
+                lut_asset: LutAssetId(2)
+            }
+        ));
+        let LookRequest::Replace(target) = look_action(&doc, 15, &["Replace…"]) else {
+            panic!("expected a base replacement")
+        };
+        assert_eq!(target.asset, LutAssetId(2));
+        let intent = LutImportIntent::Retarget {
+            target,
+            expected: kinewright_core::TimelineRevision(0),
+        };
+        let batch = lut_import_operations(&doc, cube(), WorkingSpace::Sdr709, &intent).unwrap();
+        let core = Core::for_test(doc.clone()).unwrap();
+        let changed = submit_look(&core, &intent, batch);
+        let effect = &changed.tracks[0].clips[0].effects[0];
+        assert_eq!(
+            LutNodeParams::from_effect(effect).lut_asset_id,
+            LutAssetId(3)
+        );
+        assert_eq!(effect.keyframes[LUT_ASSET_ID_PARAMETER], curve);
+        for at in [0, 15, 24] {
+            let after = look_text(&changed, at);
+            assert!(
+                after.contains("First look") && !after.contains("Replace…"),
+                "{after}"
+            );
+        }
+        assert!(lut_import_operations(&changed, cube(), WorkingSpace::Sdr709, &intent).is_err());
+        assert_eq!(undo(&core), doc);
+        assert_eq!(redo(&core), changed);
+    }
+}
