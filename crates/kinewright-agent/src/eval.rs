@@ -1,6 +1,8 @@
 //! Budgeted, typed evaluation support for installed editing-agent harnesses.
 
+pub mod hdr;
 mod sentence_pauses;
+pub use hdr::{HdrAssertion, HdrEvalEvidence, HdrEvalRequest};
 use sentence_pauses::sentence_pauses;
 
 use std::{
@@ -192,6 +194,7 @@ pub struct SourceRangeExclusion {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvalAssertion {
+    Hdr(HdrAssertion),
     TimelineNonEmpty,
     ClipCount {
         minimum: usize,
@@ -582,6 +585,7 @@ const MATTE_ENABLED_PARAMETER: &str = "matte_enabled";
 /// scenario never pays for a proof render it does not read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColorEvalRequest {
+    pub hdr: Option<HdrEvalRequest>,
     /// The project frame every proof render is taken at.
     pub project_frame: i64,
     /// Achromatic patch rectangles for `neutral_spread_max_code`.
@@ -623,6 +627,7 @@ pub struct ColorEvalRequest {
 impl Default for ColorEvalRequest {
     fn default() -> Self {
         Self {
+            hdr: None,
             project_frame: 0,
             neutral_patch_rois: Vec::new(),
             chart_luma_roi: None,
@@ -655,6 +660,10 @@ impl ColorEvalRequest {
         let mut colored = false;
         for assertion in assertions {
             match assertion {
+                EvalAssertion::Hdr(_) => {
+                    colored = true;
+                    request.hdr = Some(HdrEvalRequest::two_frame_chart());
+                }
                 EvalAssertion::ColorQcTechnicalPass { frame, checks, .. } => {
                     colored = true;
                     request.project_frame = *frame;
@@ -727,6 +736,7 @@ pub struct EffectSummary {
 /// the exporter were still alive.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ColorEvalEvidence {
+    pub hdr: Option<HdrEvalEvidence>,
     /// Worst `max(|R−G|, |G−B|)` over the requested achromatic patches.
     pub neutral_spread_max_code: Option<i64>,
     /// `mean(luma at candidate frame) − mean(luma at reference frame)` over
@@ -759,6 +769,7 @@ pub struct ColorEvalEvidence {
 /// other eleven patches measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ColorEvidenceQuantity {
+    Hdr(HdrAssertion),
     NeutralSpread,
     ChartLuma,
     Qc,
@@ -4793,7 +4804,8 @@ fn evaluate_assertion(
                 |steps| format!("original restored after {steps} undos"),
             ),
         ),
-        EvalAssertion::ColorQcTechnicalPass { .. }
+        EvalAssertion::Hdr(_)
+        | EvalAssertion::ColorQcTechnicalPass { .. }
         | EvalAssertion::DeliveryVerificationWithinBudgets { .. }
         | EvalAssertion::NeutralPatchSpreadAtMost { .. }
         | EvalAssertion::ReferenceClipUntouched { .. }
@@ -4821,15 +4833,16 @@ struct ColorAssertionOutcome {
     measurement: EvalMeasurement,
 }
 
-/// The eight colour variants, written as an **exhaustive** match rather than
+/// The colour variants, written as an **exhaustive** match rather than
 /// a `matches!`.
 ///
-/// A ninth colour variant added later must be classified here or the build
+/// A new colour variant added later must be classified here or the build
 /// fails; under a `matches!` it would compile, emit no `EvalMeasurement`, and
 /// fall through `color_assertion_outcome`'s generic arm at run time.
 const fn is_color_assertion(assertion: &EvalAssertion) -> bool {
     match assertion {
-        EvalAssertion::ColorQcTechnicalPass { .. }
+        EvalAssertion::Hdr(_)
+        | EvalAssertion::ColorQcTechnicalPass { .. }
         | EvalAssertion::DeliveryVerificationWithinBudgets { .. }
         | EvalAssertion::NeutralPatchSpreadAtMost { .. }
         | EvalAssertion::ReferenceClipUntouched { .. }
@@ -4954,6 +4967,7 @@ const fn is_audio_assertion(assertion: &EvalAssertion) -> bool {
         | EvalAssertion::ReframeStability { .. }
         | EvalAssertion::QaExportReady
         | EvalAssertion::UndoIntegrity
+        | EvalAssertion::Hdr(_)
         | EvalAssertion::ColorQcTechnicalPass { .. }
         | EvalAssertion::DeliveryVerificationWithinBudgets { .. }
         | EvalAssertion::NeutralPatchSpreadAtMost { .. }
@@ -5494,6 +5508,7 @@ fn color_assertion_outcome(
 ) -> ColorAssertionOutcome {
     let evidence = outcome.color.as_ref();
     match assertion {
+        EvalAssertion::Hdr(quantity) => quantity.score(evidence),
         EvalAssertion::ColorQcTechnicalPass {
             clip_id,
             frame,
@@ -14786,7 +14801,3 @@ mod tests {
         assert_eq!(pending.tasks_reviewed, 0);
     }
 }
-
-#[cfg(test)]
-#[path = "eval/hdr/tests.rs"]
-mod hdr_tests;
