@@ -1,0 +1,235 @@
+use super::*;
+
+fn eq() -> Effect {
+    audio_effect(2, "audio_eq", &[("low_gain_tenth_db", -240)])
+}
+
+fn check_split(rate: u32, edge: usize) {
+    let (_media, doc) = mixed_bed(rate, false, 0..0);
+    let dry = playback(&doc, 0, rate);
+    check_pcm(&dry[2 * edge..2 * edge + 2], &[0.25, -0.125]);
+    let filtered = run_chain(&chain_document(vec![eq()]), rate, 2, &dry, None);
+    assert!((0.015..0.017).contains(&filtered[edge * 2]));
+    assert_eq!(filtered[edge * 2 + 1], -0.5 * filtered[edge * 2]);
+    for order in [0, 1] {
+        let mut whole = doc.clone();
+        let mut effects = limiter();
+        effects.insert(order, eq());
+        whole.composites[0].audio_mix.master.effects = effects;
+        whole.validate().unwrap();
+        check_pcm(&playback(&whole, 0, rate), &filtered);
+        for (left, right) in [(-60, 0), (0, -60)] {
+            let mut cut = whole.clone();
+            split_shot(&mut cut, 1);
+            cut.tracks[0].clips[0].audio_gain_tenth_db = left;
+            cut.tracks[0].clips[1].audio_gain_tenth_db = right;
+            let mut expected = filtered.clone();
+            let (before, after) = expected.split_at_mut(edge * 2);
+            for (samples, gain) in [(before, left), (after, right)] {
+                for sample in samples {
+                    *sample *= db_gain(i64::from(gain));
+                }
+            }
+            check_seeks(&cut, rate, &expected, &[0, 1]);
+        }
+    }
+}
+
+#[test]
+fn master_eq_and_transparent_limiter_split_at_44100() {
+    check_split(44_100, 1470);
+}
+
+#[test]
+fn master_eq_and_transparent_limiter_split_at_48000() {
+    check_split(48_000, 1601);
+}
+
+#[test]
+fn master_eq_and_transparent_limiter_split_at_96000() {
+    check_split(96_000, 3202);
+}
+
+// Both recordings read the same constant stereo bed. The shorter one feeds a
+// separate bus. The frame clip supplies the sidechain or digital silence.
+fn tail_mix(rate: u32, short: u32, nested: bool) -> (GeneratedMedia, Document) {
+    let loud = if nested {
+        0
+    } else {
+        usize::try_from(short * rate / 48_000).unwrap()
+    };
+    let (media, mut doc) = unwrapped_bed(rate, false, 0..loud);
+    doc.tracks.push(Track {
+        id: TrackId(3),
+        clips: vec![],
+        ..doc.tracks[1].clone()
+    });
+    Operation::AddSampleAudio {
+        track: TrackId(3),
+        asset: AssetId(1),
+        at: 0,
+        source: 24_000..24_000 + u64::from(short),
+        decoded_frames: 48_000,
+    }
+    .apply(&mut doc)
+    .unwrap();
+    if nested {
+        Operation::MakeComposite {
+            composite: CompositeId(1),
+            name: "One picture".into(),
+            clips: vec![ClipId(3)],
+        }
+        .apply(&mut doc)
+        .unwrap();
+    }
+    Operation::MakeComposite {
+        composite: CompositeId(2),
+        name: "Filtered recording".into(),
+        clips: doc.tracks.iter().map(|t| t.clips[0].id).collect(),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    let shot = doc.composites.last_mut().unwrap();
+    let mut bus = part_b_bus(1, vec![shot.tracks[2].id.0], vec![eq()]);
+    if nested {
+        shot.audio_mix.master.effects = limiter();
+    } else {
+        bus.effects.push(duck());
+        bus.ducking_sidechain_tracks = vec![shot.tracks[0].id];
+    }
+    shot.audio_mix.buses.push(bus);
+    doc.validate().unwrap();
+    (media, doc)
+}
+
+fn duck() -> Effect {
+    audio_effect(1, "audio_ducking", &[("reduction_tenth_db", 120)])
+}
+
+fn check_tail_mix(rate: u32, edge: usize, nested: bool) {
+    let short = if nested { 1601 } else { 1599 };
+    let (_media, mut doc) = tail_mix(rate, short, nested);
+    let whole = playback(&doc, 0, rate);
+    let stop = usize::try_from(short * rate / 48_000).unwrap();
+    let mut input = vec![0.0; whole.len()];
+    input[..2 * stop]
+        .as_chunks_mut::<2>()
+        .0
+        .fill([0.25, -0.125]);
+    let mut keys = vec![0.0; whole.len()];
+    keys[..2 * stop].as_chunks_mut::<2>().0.fill([0.75, -0.375]);
+    let tail = run_chain(&chain_document(vec![eq()]), rate, 2, &input, None);
+    assert!(tail[2 * edge] < -0.20);
+    let filtered = if nested {
+        assert_eq!(edge, stop);
+        tail
+    } else {
+        let ducked = run_chain(
+            &chain_document(vec![eq(), duck()]),
+            rate,
+            2,
+            &input,
+            Some(&keys),
+        );
+        let gain = ducked[2 * edge] / tail[2 * edge];
+        assert!((0.3..0.5).contains(&gain));
+        ducked
+    };
+    let mut expected = vec![0.0; whole.len()];
+    for (out, sample) in expected[2 * edge..]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(filtered[2 * edge..].as_chunks::<2>().0)
+    {
+        *out = [0.25 + sample[0], -0.125 + sample[1]];
+    }
+    check_pcm(&whole[2 * edge..], &expected[2 * edge..]);
+    let mut split = doc.clone();
+    split_shot(&mut split, 1);
+    check_seeks(&split, rate, &whole, &[0, 1]);
+    trim(&mut doc, 1, 2);
+    check_seeks(&doc, rate, &expected, &[0, 1]);
+}
+
+#[test]
+fn ducking_keys_the_eq_tail_after_the_recording_ends_at_44100() {
+    check_tail_mix(44_100, 1470, false);
+}
+
+#[test]
+fn ducking_keys_the_eq_tail_after_the_recording_ends_at_96000() {
+    check_tail_mix(96_000, 3202, false);
+}
+
+#[test]
+fn nested_recording_tail_reaches_the_master_limiter_at_44100() {
+    check_tail_mix(44_100, 1470, true);
+}
+
+#[test]
+fn nested_recording_tail_reaches_the_master_limiter_at_96000() {
+    check_tail_mix(96_000, 3202, true);
+}
+
+#[test]
+fn recording_tails_at_48000() {
+    check_tail_mix(48_000, 1601, false);
+    check_tail_mix(48_000, 1601, true);
+}
+
+fn limited(rate: u32, mut input: Vec<f32>) -> Vec<f32> {
+    let chain = chain_document(limiter());
+    let delay = 2 * latency_offset(&chain, rate);
+    input.resize(input.len() + delay, 0.0);
+    run_chain(&chain, rate, 2, &input, None)[delay..].to_vec()
+}
+
+#[test]
+fn shared_limiter_controls_the_recording_eq_in_either_order() {
+    for (rate, edge, frame) in [CUT_44100, CUT_96000] {
+        let stop = usize::try_from(1599 * rate / 48_000).unwrap();
+        let (_media, mut doc) = mixed_bed(rate, false, 0..stop);
+        let both = playback(&doc, 0, rate);
+        check_pcm(&both[..2], &[1.0, -0.5]);
+        let mut bed = both.clone();
+        bed.as_chunks_mut::<2>().0.fill([0.25, -0.125]);
+        let filter =
+            |samples: &[f32]| run_chain(&chain_document(vec![eq()]), rate, 2, samples, None);
+        for order in [0, 1] {
+            let mut effects = limiter();
+            effects.insert(order, eq());
+            doc.composites[0].audio_mix.master.effects = effects;
+            let mut expected = playback(&doc, 0, rate);
+            let reference = if order == 0 {
+                let mut context = filter(&both);
+                context[2 * edge..2 * frame].copy_from_slice(&filter(&bed)[2 * edge..2 * frame]);
+                limited(rate, context)
+            } else {
+                // The left channel is exactly 1.0 before the step and 0.25
+                // afterwards, so the division recovers the exact applied gain.
+                let mut recording = limited(rate, both.clone());
+                for (pair, input) in recording
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(both.as_chunks::<2>().0)
+                {
+                    let gain = pair[0] / input[0];
+                    *pair = [0.25 * gain, -0.125 * gain];
+                }
+                filter(&recording)
+            };
+            assert!(
+                (0.006..0.015).contains(&reference[2 * edge]),
+                "{rate} Hz, EQ at {order}, got {}",
+                reference[2 * edge]
+            );
+            expected[..2 * edge].fill(0.0);
+            expected[2 * edge..2 * frame].copy_from_slice(&reference[2 * edge..2 * frame]);
+            let mut cut = doc.clone();
+            trim(&mut cut, 1, 2);
+            check_seeks(&cut, rate, &expected, &[0, 1]);
+        }
+    }
+}

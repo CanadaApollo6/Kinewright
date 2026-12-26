@@ -1,6 +1,7 @@
 use super::*;
 
 mod buses;
+mod edges;
 
 fn limiter() -> Vec<Effect> {
     vec![audio_effect(
@@ -225,7 +226,7 @@ fn a_split_keeps_one_limiter_for_two_signals_on_the_same_sample() {
 const CUT_44100: (u32, usize, usize) = (44_100, 1470, 1471);
 const CUT_96000: (u32, usize, usize) = (96_000, 3202, 3203);
 
-fn mixed_bed(
+fn unwrapped_bed(
     rate: u32,
     frame_bed: bool,
     burst: std::ops::Range<usize>,
@@ -270,6 +271,15 @@ fn mixed_bed(
     }
     .apply(&mut doc)
     .unwrap();
+    (media, doc)
+}
+
+fn mixed_bed(
+    rate: u32,
+    frame_bed: bool,
+    burst: std::ops::Range<usize>,
+) -> (GeneratedMedia, Document) {
+    let (media, mut doc) = unwrapped_bed(rate, frame_bed, burst);
     Operation::MakeComposite {
         composite: CompositeId(1),
         name: "Mixed release".into(),
