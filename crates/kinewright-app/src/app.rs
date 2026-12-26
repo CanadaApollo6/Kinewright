@@ -3258,7 +3258,7 @@ impl KinewrightApp {
                         let prefix: String = title.text.chars().take(32).collect();
                         (!prefix.is_empty()).then_some(prefix)
                     }
-                    ClipContent::Media | ClipContent::Freeze(_) => {
+                    ClipContent::Media | ClipContent::SampleAudio(_) | ClipContent::Freeze(_) => {
                         document.asset(clip.asset).map(|asset| asset.name.clone())
                     }
                     ClipContent::Composite(shot) => {
@@ -5350,6 +5350,8 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
             source_frame,
             ..
         } => format!("Added freeze frame {source_frame} from asset {asset}"),
+        Operation::AddSampleAudio { asset, .. } => format!("Added sound from asset {asset}"),
+        Operation::EditSampleAudio { clip, .. } => format!("Edited sound on clip {clip}"),
         Operation::SplitClip { clip, at } => format!("Split clip {clip} at frame {at}"),
         Operation::TrimClip { clip, .. } | Operation::TrimRemappedClip { clip, .. } => {
             format!("Trimmed clip {clip}")

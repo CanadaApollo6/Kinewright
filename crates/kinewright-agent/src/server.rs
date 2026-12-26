@@ -16948,6 +16948,8 @@ mod tests {
             "RelinkAsset",
             "SetMotionTrack",
             "PasteClips",
+            "AddSampleAudio",
+            "EditSampleAudio",
         ] {
             assert!(!offers(blocked), "{blocked} cannot be planned");
         }

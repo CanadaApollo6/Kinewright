@@ -551,6 +551,9 @@ pub(crate) fn shot_edit_operation(value: Value) -> Result<Value, String> {
 pub(crate) fn written_by_a_planner(operation: &Operation) -> Option<&'static str> {
     match operation.edit() {
         Operation::SetMotionTrack { .. } => Some("Manage saved tracks through motion_track."),
+        Operation::AddSampleAudio { .. } | Operation::EditSampleAudio { .. } => {
+            Some("Sample edits require a measured recording.")
+        }
         Operation::PasteClips { .. } => Some("Paste clips through plan_paste_clips."),
         _ => None,
     }

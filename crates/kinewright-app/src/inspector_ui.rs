@@ -1219,7 +1219,9 @@ impl KinewrightApp {
         {
             self.publish_viewer_tool(ui.ctx(), &clip);
             match &clip.content {
-                ClipContent::Media => self.media_clip_inspector(ui, &clip),
+                ClipContent::Media | ClipContent::SampleAudio(_) => {
+                    self.media_clip_inspector(ui, &clip)
+                }
                 ClipContent::Title(title) => self.title_inspector(ui, &clip, title),
                 ClipContent::Freeze(freeze) => self.freeze_clip_inspector(ui, &clip, freeze),
                 ClipContent::Adjustment | ClipContent::Solid(_) | ClipContent::Shape(_) => {

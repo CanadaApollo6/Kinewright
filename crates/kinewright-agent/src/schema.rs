@@ -150,7 +150,10 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 103] = [
 /// - `OverwriteMove` is the timeline drag gesture. Agents use explicit edits.
 /// - `SetMotionTrack` records samples and link ownership through `motion_track`.
 /// - `PasteClips` carries whole clips, which `plan_paste_clips` copies exactly.
-pub const UNGENERATED_OPERATION_VARIANTS: [&str; 6] = [
+/// - Sample edits require a measured recording length.
+pub const UNGENERATED_OPERATION_VARIANTS: [&str; 8] = [
+    "AddSampleAudio",
+    "EditSampleAudio",
     "RelinkAsset",
     "AddLutAsset",
     "ConvertLegacyLook",
@@ -372,6 +375,8 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::InComposite { .. } => "in_composite",
         Operation::SetClipTrackMatte { .. } => "set_clip_track_matte",
         Operation::PasteClips { .. } => "paste_clips",
+        Operation::AddSampleAudio { .. } => "add_sample_audio",
+        Operation::EditSampleAudio { .. } => "edit_sample_audio",
         Operation::SetProjectFormat { .. } => "set_project_format",
         Operation::SetClipTimeRemap { .. } => "set_clip_time_remap",
         Operation::TrimRemappedClip { .. } => "trim_remapped_clip",
@@ -416,7 +421,13 @@ fn describe_shot_edit(input: &mut Value) {
 pub(crate) fn allowed_in_plan(name: &str) -> bool {
     !matches!(
         name,
-        "RelinkAsset" | "AddLutAsset" | "OverwriteMove" | "SetMotionTrack" | "PasteClips"
+        "RelinkAsset"
+            | "AddLutAsset"
+            | "OverwriteMove"
+            | "SetMotionTrack"
+            | "PasteClips"
+            | "AddSampleAudio"
+            | "EditSampleAudio"
     )
 }
 
