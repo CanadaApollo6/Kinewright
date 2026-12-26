@@ -552,3 +552,41 @@ fn a_split_charges_the_entrance_on_the_original_and_the_left_piece() {
     let entrance = name.len() as u64;
     assert_eq!(observations(&fading) - plain, 2 * entrance);
 }
+
+#[test]
+fn split_observations_retain_the_parent_link_on_all_three_clips() {
+    use crate::{ClipId, ParentLink, TimeCode};
+
+    let mut original = Clip::showing(
+        ClipId(1),
+        ClipContent::Media,
+        TimeCode::ZERO..TimeCode(30),
+        TimeCode::ZERO,
+    );
+    let observations = |clip: &Clip| {
+        let mut left = clip.clone();
+        left.source_range.end = TimeCode(10);
+        let mut right = clip.clone();
+        right.id = ClipId(2);
+        right.source_range.start = TimeCode(10);
+        right.timeline_start = TimeCode(10);
+        identity_owned_bytes(
+            &vec![right.id],
+            &Vec::new(),
+            &Vec::new(),
+            &vec![(right.id, ClipContent::Media)],
+            Some(clip),
+            &vec![left, right],
+        )
+        .unwrap()
+    };
+    let plain = observations(&original);
+    original.parent = Some(Box::new(ParentLink {
+        clip: Some(ClipId(3)),
+        ..ParentLink::default()
+    }));
+    assert_eq!(
+        observations(&original) - plain,
+        3 * (size_of::<ParentLink>() as u64 + 16)
+    );
+}
