@@ -122,14 +122,67 @@ mod tests {
         let source = dir.path("current");
         fs::write(&source, b"green").unwrap();
         let expected = source_fingerprint(&source).unwrap();
+        let mut rendered = false;
         let result = with_verified_recording(&source, &expected, |pinned| {
-            fs::write(&source, b"replacement").unwrap();
-            Ok(fs::read(pinned).unwrap())
+            fs::write(&source, b"black").unwrap();
+            assert_eq!(fs::read(pinned).unwrap(), b"black");
+            rendered = true;
+            Ok(())
         });
+        assert!(rendered);
         assert!(result.is_err());
         with_verified_recording(&source, &expected, |_| -> Result<(), MediaError> {
             panic!("replacement reached the renderer")
         })
         .unwrap_err();
+    }
+
+    #[test]
+    fn a_decode_refusal_names_the_original_recording() {
+        use kinewright_core::{AssetId, ColorDescription, ColorPrimaries, ColorSourceError};
+
+        let dir = TempDirectory::new("match-diagnostics");
+        let source = dir.path("camera-b.mov");
+        fs::write(&source, b"green").unwrap();
+        let expected = source_fingerprint(&source).unwrap();
+        for reason in [
+            MediaError::SourceColor(ColorSourceError::UnsupportedPrimaries(
+                ColorPrimaries::Unknown,
+            )),
+            MediaError::UnsupportedDecoderFormat {
+                path: source.clone().into_boxed_path(),
+                format: "unsupported".into(),
+                declared_bit_depth: None,
+                decoder_bit_depth: None,
+                reason: "unknown format".into(),
+            },
+            MediaError::Backend("read failed".into()),
+        ] {
+            let result = with_verified_recording(&source, &expected, |pinned| {
+                let mut reason = reason;
+                if let MediaError::UnsupportedDecoderFormat { path, .. } = &mut reason {
+                    *path = pinned.into();
+                }
+                Err::<(), _>(crate::render::contextual_managed_decode_error(
+                    AssetId(7),
+                    pinned,
+                    &ColorDescription::unknown(),
+                    None,
+                    reason,
+                ))
+            })
+            .unwrap_err();
+            let message = result.to_string();
+            assert!(message.contains(&source.display().to_string()), "{message}");
+            assert!(!message.contains("/proc/self/fd/"), "{message}");
+            match result {
+                MediaError::SourceColorForAsset(refusal) => assert_eq!(refusal.path, source),
+                MediaError::UnsupportedDecoderFormat { path, .. } => {
+                    assert_eq!(path.as_ref(), source)
+                }
+                MediaError::Backend(_) => (),
+                other => panic!("{other}"),
+            }
+        }
     }
 }
