@@ -88,10 +88,24 @@ impl SessionMedia {
             read
         } else {
             let _access = self.locator_access()?;
-            read_legacy(asset, frames, cancellation)?
+            self.check_spectral_asset(asset)?;
+            let read = read_legacy(asset, frames, cancellation)?;
+            self.check_spectral_asset(asset)?;
+            read
         };
         check_cancel(cancellation)?;
         Ok(read)
+    }
+
+    fn check_spectral_asset(&self, asset: &MediaAsset) -> Result<(), MediaError> {
+        let document = self
+            .document
+            .read()
+            .map_err(|_| MediaError::MediaAdmissionRequired)?;
+        if document.asset(asset.id) != Some(asset) {
+            return Err(MediaError::MediaAdmissionRequired);
+        }
+        Ok(())
     }
 }
 
