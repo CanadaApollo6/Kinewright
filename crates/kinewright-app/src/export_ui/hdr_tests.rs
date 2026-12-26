@@ -316,7 +316,11 @@ fn deliver(
 #[test]
 fn hlg_requires_an_hdr_working_space_and_ignores_monitor_settings() {
     let mut document = Document::default();
-    let rejected = export_conformance(&document, None, MovieDelivery::YoutubeHlg, 50, 50).unwrap();
+    let rejected = export_conformance(
+        &document,
+        tests::master_key(&document, MovieDelivery::YoutubeHlg),
+    )
+    .unwrap();
     assert!(!rejected.export_ready());
     let mut dialog = tests::fresh_export_dialog();
     dialog.follow_delivery(1, &document);

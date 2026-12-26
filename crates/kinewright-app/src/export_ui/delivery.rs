@@ -56,8 +56,6 @@ pub(crate) struct DeliveryPreview {
 pub(crate) struct MovieReview {
     key: ConformanceKey,
     output: String,
-    fps: (u32, u32),
-    normalize: bool,
     pub(super) picture: Option<ExportVerification>,
     pub(super) light: Option<Box<kinewright_core::ProgrammeLight>>,
 }
@@ -100,6 +98,8 @@ impl ExportDialog {
             width: self.width,
             height: self.height,
             delivery: self.delivery(),
+            fps: (self.fps_numerator, self.fps_denominator),
+            normalize: self.normalize_loudness,
         }
     }
 
@@ -107,8 +107,6 @@ impl ExportDialog {
         self.verification = Some(MovieReview {
             key: self.conformance_key(project, revision),
             output: self.output.clone(),
-            fps: (self.fps_numerator, self.fps_denominator),
-            normalize: self.normalize_loudness,
             picture: None,
             light: None,
         });
@@ -120,8 +118,6 @@ impl ExportDialog {
         self.verification.as_ref().filter(|review| {
             review.key == self.conformance_key(project, revision)
                 && review.output == self.output
-                && review.fps == (self.fps_numerator, self.fps_denominator)
-                && review.normalize == self.normalize_loudness
                 && (review.picture.is_some()
                     || self.audio_verification.is_some()
                     || review.light.is_some())

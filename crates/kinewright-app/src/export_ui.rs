@@ -14,8 +14,8 @@ use kinewright_core::{
     ExportProgress, ExportReport, ExportSettings, IncidentObservation, IncidentSubject,
     LabelIncident, LoudnessTarget, LutAsset, LutAssetSource, LutAvailabilityKind,
     LutAvailabilityStatus, MediaError, Operation, QaIssue, QaSeverity, Rational, TimeCode,
-    TimelineRevision, delivery_conformance, document_for_delivery_variant,
-    export_lut_preflight_with, export_media_preflight, srt, vtt,
+    TimelineRevision, delivery_conformance_for_settings, document_for_delivery_profile,
+    document_for_delivery_variant, export_lut_preflight_with, export_media_preflight, srt, vtt,
 };
 use kinewright_media::{BuiltinLook, LutStore, LutStoreError, LutStoreErrorCode};
 
@@ -122,6 +122,8 @@ pub(crate) struct ConformanceKey {
     width: u32,
     height: u32,
     delivery: MovieDelivery,
+    fps: (u32, u32),
+    normalize: bool,
 }
 
 /// One finished export: where it went, whether it encoded and what the encode
@@ -353,54 +355,34 @@ fn cached_conformance(
     conformance
 }
 
-/// Run the exact structural, pipeline, and source-colour contract the export
-/// will render against.
-#[allow(clippy::similar_names)]
-fn export_conformance(
-    document: &Document,
-    aspect: Option<DeliveryAspect>,
-    delivery: MovieDelivery,
-    focus_x_percent: u8,
-    focus_y_percent: u8,
-) -> Result<ExportConformance, DeliveryVariantError> {
-    let profile = export_delivery_profile(aspect);
-    let report = delivery_conformance(
-        document,
-        profile,
-        delivery.depth(),
-        focus_x_percent,
-        focus_y_percent,
-    )?;
-    let mut conformance = ExportConformance::from_report(&report);
-    let settings = delivery.settings(profile, document, ExportCancellation::default());
-    if let Err(error) = settings.managed_lane(document)
-        && conformance.export_ready()
-    {
-        conformance.blocking.push(QaIssue {
-            severity: QaSeverity::Error,
-            code: error
-                .recovery_code()
-                .unwrap_or("unsupported_delivery_color")
-                .to_owned(),
-            message: error.to_string(),
-            asset: None,
-            track: None,
-            clip: None,
-            range: None,
-        });
+impl ConformanceKey {
+    fn settings(
+        self,
+        document: &Document,
+        fps: Rational,
+        cancellation: ExportCancellation,
+    ) -> ExportSettings {
+        let mut settings =
+            self.delivery
+                .settings(export_delivery_profile(self.aspect), document, cancellation);
+        settings.fps = fps;
+        settings.resolution = export_frame_size(self.aspect, self.width, self.height);
+        settings.loudness_normalization = export_loudness_target(self.normalize, self.aspect);
+        settings
     }
-    Ok(conformance)
 }
 
-/// The already-materialized delivery document re-checked as a master.
-///
-/// No reframe is applied twice and the colour contract is measured on the exact
-/// rendered document.
-fn export_conformance_report(
+/// Check the materialized picture and the exact grid that will sample it.
+fn export_conformance(
     document: &Document,
-    depth: DeliveryEncodeDepth,
-) -> Result<DeliveryConformanceReport, DeliveryVariantError> {
-    delivery_conformance(document, DeliveryProfile::SourceMaster, depth, 50, 50)
+    key: ConformanceKey,
+) -> Result<ExportConformance, DeliveryVariantError> {
+    let fps = Rational::new(key.fps.0, key.fps.1)
+        .map_err(|_| kinewright_core::OpError::InvalidProjectRate)?;
+    let settings = key.settings(document, fps, ExportCancellation::default());
+    let report =
+        delivery_conformance_for_settings(document, export_delivery_profile(key.aspect), &settings);
+    Ok(ExportConformance::from_report(&report))
 }
 
 /// Re-check every fail-closed gate on the worker, against the exact documents
@@ -826,13 +808,9 @@ fn dialog_export_settings(
     fps: Rational,
     cancellation: ExportCancellation,
 ) -> ExportSettings {
-    let profile = export_delivery_profile(dialog.delivery_aspect);
-    let mut settings = dialog.delivery().settings(profile, document, cancellation);
-    settings.fps = fps;
-    settings.resolution = export_frame_size(dialog.delivery_aspect, dialog.width, dialog.height);
-    settings.loudness_normalization =
-        export_loudness_target(dialog.normalize_loudness, dialog.delivery_aspect);
-    settings
+    dialog
+        .conformance_key(0, 0)
+        .settings(document, fps, cancellation)
 }
 
 /// The `Loudness` checkbox's label for one delivery profile (AU3 §6.5).
@@ -1671,13 +1649,14 @@ impl KinewrightApp {
         } else {
             Arc::clone(&self.focused().document)
         };
-        let conformance = match export_conformance(
-            &self.focused().document,
-            self.export_dialog.delivery_aspect,
-            self.export_dialog.delivery(),
-            self.export_dialog.focus_x_percent,
-            self.export_dialog.focus_y_percent,
-        ) {
+        let key = self
+            .export_dialog
+            .conformance_key(self.focused().id, self.focused().revision.0);
+        let conformance = match document
+            .validate()
+            .map_err(DeliveryVariantError::from)
+            .and_then(|()| export_conformance(&document, key))
+        {
             Ok(conformance) => conformance,
             // Appendix B row 51.
             Err(error) => {
@@ -1743,7 +1722,7 @@ impl KinewrightApp {
     /// The conformance report for the dialog's current settings, recomputed
     /// only when one of its inputs actually changes.
     ///
-    /// `delivery_conformance` clones the document, materializes the delivery
+    /// Conformance clones the document, materializes the delivery
     /// reframe, and touches the filesystem once per source asset. An open
     /// dialog repaints continuously, so running it unconditionally put all of
     /// that on the UI thread every frame. `start_export` re-validates
@@ -1773,13 +1752,13 @@ impl KinewrightApp {
             return cached.clone();
         }
         let result = cached_conformance(cache, key, |key| {
-            export_conformance(
+            let delivery = document_for_delivery_profile(
                 &document,
-                key.aspect,
-                key.delivery,
+                export_delivery_profile(key.aspect),
                 key.focus_x_percent,
                 key.focus_y_percent,
-            )
+            )?;
+            export_conformance(&delivery, key)
         });
         if let Err(error) = &result {
             let revision = self.focused().revision;
@@ -1841,6 +1820,7 @@ impl KinewrightApp {
             return;
         };
         let depth = self.export_dialog.delivery().depth();
+        let profile = export_delivery_profile(self.export_dialog.delivery_aspect);
         let settings =
             dialog_export_settings(&document, &self.export_dialog, fps, cancellation.clone());
         let (progress_tx, progress_rx) = crossbeam_channel::unbounded();
@@ -1865,9 +1845,8 @@ impl KinewrightApp {
                 let verify_settings = settings.clone();
                 let result = settings
                     .managed_lane(&worker_document)
-                    .and_then(|_| {
-                        export_conformance_report(&worker_document, depth)
-                            .map_err(|error| MediaError::Backend(error.to_string()))
+                    .map(|_| {
+                        delivery_conformance_for_settings(&worker_document, profile, &settings)
                     })
                     .and_then(|report| {
                         run_export_after_preflight(
@@ -2268,10 +2247,7 @@ mod tests {
         let check = |document: &Document| {
             export_conformance(
                 document,
-                None,
-                MovieDelivery::Sdr(DeliveryEncodeDepth::Eight),
-                50,
-                50,
+                master_key(document, MovieDelivery::Sdr(DeliveryEncodeDepth::Eight)),
             )
             .expect("source colour findings are reported, not returned as an error")
         };
@@ -2339,10 +2315,7 @@ mod tests {
 
         let conformance = export_conformance(
             &document,
-            None,
-            MovieDelivery::Sdr(DeliveryEncodeDepth::Eight),
-            50,
-            50,
+            master_key(&document, MovieDelivery::Sdr(DeliveryEncodeDepth::Eight)),
         )
         .expect("conformance must run");
 
@@ -2462,7 +2435,7 @@ mod tests {
     fn conformance_report_shell() -> DeliveryConformanceReport {
         let mut document = document_with_hdr_source();
         document.media_pool[0].color_description = ColorContext::sdr_rec709().delivery;
-        delivery_conformance(
+        kinewright_core::delivery_conformance(
             &document,
             DeliveryProfile::SourceMaster,
             DeliveryEncodeDepth::Eight,
@@ -3371,6 +3344,8 @@ mod tests {
             focus_y_percent: 50,
             width: 1920,
             height: 1080,
+            fps: (30, 1),
+            normalize: false,
             delivery: MovieDelivery::Sdr(DeliveryEncodeDepth::Eight),
         };
         let ten = ConformanceKey {
@@ -3442,6 +3417,8 @@ mod tests {
             focus_y_percent: 50,
             width: 1920,
             height: 1080,
+            fps: (30, 1),
+            normalize: false,
             delivery: MovieDelivery::Sdr(DeliveryEncodeDepth::Eight),
         };
         let computed = Cell::new(0_usize);
@@ -3879,6 +3856,21 @@ mod tests {
     ///
     /// The raster and the rate are read from `Document` rather than
     /// transcribed, so a re-defaulted project moves the fixture with it.
+    pub(super) fn master_key(document: &Document, delivery: MovieDelivery) -> ConformanceKey {
+        ConformanceKey {
+            project: 1,
+            revision: 0,
+            aspect: None,
+            focus_x_percent: 50,
+            focus_y_percent: 50,
+            width: document.resolution.0,
+            height: document.resolution.1,
+            fps: (document.fps.numerator(), document.fps.denominator()),
+            normalize: false,
+            delivery,
+        }
+    }
+
     pub(super) fn fresh_export_dialog() -> ExportDialog {
         let document = Document::default();
         ExportDialog {
