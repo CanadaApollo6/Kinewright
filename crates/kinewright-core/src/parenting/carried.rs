@@ -233,8 +233,8 @@ impl<'a> Change<'a> {
                 (
                     !same_parent,
                     !stationary_cut,
-                    self.taken(track, originals, cut),
                     !meets_cut,
+                    self.taken(track, originals, cut),
                     cut.start.0.abs_diff(layer.timeline_start.0),
                 )
             })
@@ -269,11 +269,33 @@ impl<'a> Change<'a> {
         Some((whole, adjoining, cut..cut.checked_add(b.duration)?))
     }
 
+    // A new parent can be another cut on this track. Check whether its
+    // source matches here, and resolve its origin only after we know
+    // which intervals the other pieces need.
+    fn possible_parent(&self, whole: &Clip, piece: &Clip) -> bool {
+        let (Some(a), Some(b)) = (whole.parent.as_deref(), piece.parent.as_deref()) else {
+            return whole.parent == piece.parent;
+        };
+        let (Some(old), Some(new)) = (a.clip, b.clip) else {
+            return a == b;
+        };
+        if self.old.clip(new).is_some() {
+            return self.same_link(*a, *b);
+        }
+        let (Some(left), Some(right)) = (self.old.clip(old), self.new.clip(new)) else {
+            return false;
+        };
+        a.offset == b.offset
+            && shows_the_same(left, right)
+            && match (&left.time_remap, &right.time_remap) {
+                (Some(old), Some(new)) => ramp_offset(old, new).is_some(),
+                (old, new) => old == new,
+            }
+    }
+
     fn taken(&self, track: usize, originals: &[&'a Clip], cut: &Range<TimeCode>) -> bool {
-        if !self.taken.borrow().contains_key(&track) {
-            // Comparing parent pieces may look up another origin on this
-            // track. Let that lookup proceed without interval hints.
-            self.taken.borrow_mut().insert(track, Vec::new());
+        let mut taken = self.taken.borrow_mut();
+        let ranges = taken.entry(track).or_insert_with(|| {
             let mut unique = Vec::new();
             for piece in &self.new.timeline.tracks[track].clips {
                 if piece.time_remap.is_none() || self.old.clip(piece.id).is_some() {
@@ -284,7 +306,7 @@ impl<'a> Change<'a> {
                     .filter_map(|whole| self.part_of(whole, piece));
                 if let Some((whole, _, range)) = fits.next()
                     && fits.next().is_none()
-                    && self.same_parent(whole, piece)
+                    && self.possible_parent(whole, piece)
                 {
                     unique.push(range);
                 }
@@ -296,10 +318,8 @@ impl<'a> Change<'a> {
                 end = end.max(range.end);
                 range.end = end;
             }
-            self.taken.borrow_mut().insert(track, unique);
-        }
-        let taken = self.taken.borrow();
-        let ranges = &taken[&track];
+            unique
+        });
         let past = ranges.partition_point(|range| range.start < cut.end);
         past != 0 && ranges[past - 1].end > cut.start
     }
