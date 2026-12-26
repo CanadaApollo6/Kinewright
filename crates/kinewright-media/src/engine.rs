@@ -4796,6 +4796,96 @@ mod tests {
     }
 
     #[test]
+    fn cc8_domains_follow_two_placements_at_different_child_frames() {
+        use crate::{
+            mo2_fixtures::{document_sized, effect, solid},
+            mo3_fixtures::{grouped, shot_clip},
+        };
+        use kinewright_core::{BlendMode, ColorContext, NodeDomainReport, NodeDomainStage};
+
+        let mut primary = effect(2, "primary_correction", &[]);
+        primary.keyframes.insert(
+            "exposure_milli_stops".into(),
+            AutomationCurve {
+                motion: None,
+                keyframes: [(1, 1000), (5, -1000)]
+                    .map(|(at, value)| Keyframe {
+                        at: TimeCode(at),
+                        value,
+                        interpolation: KeyframeInterpolation::Linear,
+                        tangent_in: 0,
+                        tangent_out: 0,
+                    })
+                    .into(),
+            },
+        );
+        let grade = vec![
+            primary,
+            effect(3, "color_curves", &[("master_y1", 5000)]),
+            wheels_node(4, CENTERED_RECT),
+        ];
+        let mut off = solid(20, [255; 3], BlendMode::Normal, vec![wheels_node(5, &[])]);
+        off.enabled = false;
+        let flat = document_sized(
+            (64, 36),
+            vec![solid(10, [255; 3], BlendMode::Normal, grade), off],
+        );
+        let mut document = grouped(&flat, 1, &[10]);
+        let mut second = shot_clip(&mut document, 1).clone();
+        second.id = ClipId(90);
+        second.source_range = TimeCode(4)..TimeCode(9);
+        document.tracks.push(Track {
+            id: document.next_track_id().unwrap(),
+            clips: vec![second],
+            ..document.tracks[0].clone()
+        });
+        let engine = FfmpegMediaEngine::new_with_test_data_dir(
+            fallback_gpu().context(),
+            TempDirectory::new("cc8-domains"),
+        )
+        .unwrap();
+        let at = TimeCode(1);
+        assert!(matches!(
+            engine.working_proof_with_domains_for_document(Arc::new(document.clone()), at),
+            Err(MediaError::MediaAdmissionRequired)
+        ));
+        let session = engine.into_legacy_fixture();
+        let measured = |doc: Document| {
+            doc.validate().unwrap();
+            let doc = Arc::new(doc);
+            let (proof, reports) = session
+                .working_proof_with_domains_for_document(Arc::clone(&doc), at)
+                .unwrap();
+            assert!(proof.metadata.render.full_resolution);
+            assert_eq!(proof, session.working_proof_for_document(doc, at).unwrap());
+            reports.expect("the production renderer measures node domains")
+        };
+        assert!(measured(document.clone()).is_empty());
+        document.color_context = ColorContext::hdr_rec2020();
+
+        // White reaches Curves at working 2 and 0.5. The half-slope master
+        // puts both back below white before the windowed Wheels draw.
+        let row = |id, stage, evaluated_pixels, above_pixels| NodeDomainReport {
+            clip: ClipId(10),
+            effect: EffectId(id),
+            project_frame: 1,
+            stage,
+            evaluated_pixels,
+            below_pixels: 0,
+            above_pixels,
+            outside_pixels: above_pixels,
+        };
+        assert_eq!(
+            measured(document),
+            [
+                row(2, NodeDomainStage::PrimaryTonal, 4608, 2304),
+                row(3, NodeDomainStage::Curves, 4608, 2304),
+                row(4, NodeDomainStage::Wheels, 1152, 0),
+            ]
+        );
+    }
+
+    #[test]
     fn cc8_working_proof_identifies_the_composited_signal_before_monitor_conversion() {
         use kinewright_core::{ColorContext, HDR_WORKING_PROOF_ENCODING};
 

@@ -3700,6 +3700,12 @@ mod tests {
         );
         assert_eq!(
             analysis
+                .working_proof_with_domains_for_document(Arc::clone(&document), TimeCode::ZERO)
+                .err(),
+            Some(MediaError::NotImplemented)
+        );
+        assert_eq!(
+            analysis
                 .verify_delivery_output(
                     document,
                     Path::new("never-read.mp4"),
