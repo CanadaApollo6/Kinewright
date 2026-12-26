@@ -2280,6 +2280,7 @@ pub(super) fn matte_parameter_object(matte: &kinewright_core::MatteParams) -> se
         "matte_invert": matte.invert,
         "matte_mix_basis_points": matte.mix_bp,
         "matte_qualifier_enabled": matte.qualifier.enabled,
+        "matte_domain_token": matte.domain_token,
         "matte_hue_center_centidegrees": matte.qualifier.hue_center_cd,
         "matte_hue_width_centidegrees": matte.qualifier.hue_width_cd,
         "matte_hue_softness_centidegrees": matte.qualifier.hue_softness_cd,

@@ -129,7 +129,9 @@ impl BranchError {
         revision: TimelineRevision,
     ) -> IncidentObservation {
         let evidence = match self {
-            Self::InvalidBase(error) => return IncidentObservation::from_op_error(error,subject,revision),
+            Self::InvalidBase(error) => {
+                return IncidentObservation::from_op_error(error, subject, revision);
+            }
             Self::CoreDisconnected(_)
             | Self::UnexpectedResponse
             | Self::Actor(_)

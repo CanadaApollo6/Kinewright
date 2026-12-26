@@ -9541,7 +9541,7 @@ mod tests {
             size: 17,
             byte_len: 1_024,
             domain_min_millionths: [0; 3],
-            authored_space: Default::default(),
+            authored_space: kinewright_core::WorkingSpace::Sdr709,
             domain_max_millionths: [1_000_000; 3],
             source: kinewright_core::LutAssetSource::Builtin {
                 name: "neutral".to_owned(),
@@ -9682,9 +9682,10 @@ mod tests {
                 .unwrap()
                 .contains("Mask (layer alpha)")
         );
-        // The full 47 integers, as a compact object.
+        // All 48 matte controls in one object.
         let resolved = &structured["resolved_matte_parameters"];
         assert_eq!(resolved["matte_enabled"], 1);
+        assert_eq!(resolved["matte_domain_token"], 0);
         assert_eq!(resolved["matte_window_count"], 1);
         assert_eq!(resolved["matte_mix_basis_points"], 10_000);
         assert_eq!(resolved["matte_hue_width_centidegrees"], 18_000);
@@ -17322,7 +17323,7 @@ mod tests {
     /// §9 clause 2's core test is what proves the table is exhaustive over the
     /// enum, and this test inherits that proof rather than repeating it.
     #[test]
-    // The loop is six nested axes over 18 944 shapes plus the pinned fixture;
+    // The loop is six nested axes over 18 688 shapes plus the pinned fixture;
     // splitting it would put the measurement and its assertions in different
     // functions, which is exactly what makes a pin easy to weaken by accident.
     #[allow(clippy::too_many_lines)]
@@ -17479,10 +17480,7 @@ mod tests {
             "the saturated name must reach the wire: named worst {named_worst} vs unnamed worst {unnamed_worst}"
         );
         assert_eq!(POLICY.len(), 73);
-        // Part A's thirteen classifier variants are thirteen of the 74 rows
-        // after erratum `IN1b`-R4, and the loop above measured every one of
-        // them: the ceiling did not widen by dropping the colour codes it was
-        // originally set from.
+        // The ceiling includes every source-colour code.
         assert_eq!(
             POLICY
                 .iter()
@@ -17722,17 +17720,24 @@ mod tests {
                 op_number: Some(usize::MAX),
                 message: in1b_worst_op_error().to_string(),
             },
-            Code::ColorNodeDomainUnsupported | Code::ColorContextInvalid => IncidentEvidence::ColorManagement {
-                field: "reference_white_nits".to_owned(),
-                observed: format!("{:?}",kinewright_core::ColorContext::hdr_rec2020().working),
-                allowed: "linear RGB, full range, float16, D65 and working-space primaries".to_owned(),
-                reason: if code==Code::ColorNodeDomainUnsupported {kinewright_core::ColorFailureKind::Qualifier} else {kinewright_core::ColorFailureKind::Settings},
-                asset: Some(kinewright_core::AssetId(u64::MAX)),
-                frame: Some(kinewright_core::TimeCode(i64::MIN)),
-                clip: Some(kinewright_core::ClipId(u64::MAX)),
-                effect: Some(kinewright_core::EffectId(u64::MAX)),
-                op_number: Some(usize::MAX),
-            },
+            Code::ColorNodeDomainUnsupported | Code::ColorContextInvalid => {
+                IncidentEvidence::ColorManagement {
+                    field: "reference_white_nits".to_owned(),
+                    observed: format!("{:?}", kinewright_core::ColorContext::hdr_rec2020().working),
+                    allowed: "linear RGB, full range, float16, D65 and working-space primaries"
+                        .to_owned(),
+                    reason: if code == Code::ColorNodeDomainUnsupported {
+                        kinewright_core::ColorFailureKind::Qualifier
+                    } else {
+                        kinewright_core::ColorFailureKind::Settings
+                    },
+                    asset: Some(kinewright_core::AssetId(u64::MAX)),
+                    frame: Some(kinewright_core::TimeCode(i64::MIN)),
+                    clip: Some(kinewright_core::ClipId(u64::MAX)),
+                    effect: Some(kinewright_core::EffectId(u64::MAX)),
+                    op_number: Some(usize::MAX),
+                }
+            }
             Code::LutAssetPolicy | Code::Rejection(RejectionIncident::EditPlan) => {
                 IncidentEvidence::OpError {
                     family: IncidentFamily::Malformed,
@@ -20563,7 +20568,7 @@ mod tests {
                 size: 2,
                 byte_len: 64,
                 domain_min_millionths: [0; 3],
-                authored_space: Default::default(),
+                authored_space: kinewright_core::WorkingSpace::Sdr709,
                 domain_max_millionths: [1_000_000; 3],
                 source: kinewright_core::LutAssetSource::Imported {
                     source_path: "vendor.cube".to_owned(),

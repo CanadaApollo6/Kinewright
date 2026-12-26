@@ -973,7 +973,11 @@ const COLOR_CURVES_EFFECT_NAME: &str = "color_curves";
 /// enumerating it teaches an agent nothing it can act on.
 fn lut_node_pattern_documentation(parameters: &[EffectParameterDescriptor]) -> String {
     let mut documentation = String::new();
-    for (index, parameter) in parameters.iter().enumerate() {
+    for (index, parameter) in parameters
+        .iter()
+        .filter(|parameter| !is_matte_parameter(parameter.name))
+        .enumerate()
+    {
         if index != 0 {
             documentation.push_str(", ");
         }
@@ -996,10 +1000,10 @@ fn lut_node_pattern_documentation(parameters: &[EffectParameterDescriptor]) -> S
     documentation
 }
 
-/// The 47 CC5 matte parameters in one compact legend (CC5 §2.2, M36).
+/// The 48 CC5 matte parameters in one compact legend (CC5 §2.2, M36).
 ///
 /// **Normative:** this must never enumerate the 32 `matte_window{j}_*`
-/// parameters. Four matte-capable descriptors × 47 entries is several
+/// parameters. Four matte-capable descriptors × 48 entries is several
 /// kilobytes on every `AddEffect`/`SetEffectParam` tool description — the same
 /// M36 runtime-efficiency argument that gave `color_curves` its pattern form.
 ///
@@ -1027,8 +1031,8 @@ fn matte_pattern_documentation() -> String {
     };
     let last_window = MATTE_WINDOW_LIMIT.saturating_sub(1);
     format!(
-        "matte_* is the CC5 secondary, {MATTE_PARAMETER_COUNT} parameters summarised once: \
-matte_enabled/matte_qualifier_enabled/matte_invert/matte_combine_token={token}, neutral 0, combine 0 union 1 intersection; \
+        "matte_* CC5 secondary, {MATTE_PARAMETER_COUNT} parameters: \
+matte_enabled/matte_qualifier_enabled/matte_invert/matte_combine_token/matte_domain_token={token}, neutral 0, combine 0 union 1 intersection, domain 1 SDR skin only; \
 matte_window_count={count}, neutral 0; \
 matte_mix_basis_points={mix}, neutral {MATTE_MIX_BASIS_POINTS_MAX}; \
 matte_hue_center_centidegrees={hue_center}, neutral 0; \
@@ -2395,7 +2399,7 @@ audio_true_peak_limiter.",
     /// `matte_window{j}_*` parameters per kind. It emits one shared legend,
     /// the same special case `color_curves` already receives.
     #[test]
-    fn matte_documentation_is_one_compact_legend_not_47_entries_per_kind() {
+    fn matte_documentation_is_one_compact_legend_per_kind() {
         let legend = matte_pattern_documentation();
         // The per-kind cost of the legend, which four descriptors each pay.
         assert!(
@@ -2419,6 +2423,8 @@ audio_true_peak_limiter.",
             legend.len()
         );
 
+        assert!(legend.contains("matte_domain_token"));
+        assert!(!effect_documentation().contains("matte_window0_shape_token"));
         assert!(legend.contains("matte_window{j}_*"));
         assert!(legend.contains("j=0..=3"));
         assert!(legend.contains("shape_token=1..=2"));

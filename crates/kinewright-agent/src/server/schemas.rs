@@ -2208,7 +2208,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "inspect_grade_matte",
-            "Measure one colour node's matte coverage at one exact project frame: covered/full/partial pixel counts, covered_basis_points, a 16-bucket coverage histogram, the tightest bounding box, the coverage-weighted centroid, the resolved 47 matte integers, active/inactive_reason, full renderer provenance, and a PNG of the coverage itself. A mask or chroma_key effect id measures that layer alpha instead: 255 is kept, 0 is removed. Read-only. A node that is inactive, carries no matte, or that this build cannot proof fails typed rather than returning a blank frame.",
+            "Measure one colour node's matte coverage at one exact project frame: covered/full/partial pixel counts, covered_basis_points, a 16-bucket coverage histogram, the tightest bounding box, the coverage-weighted centroid, the resolved 48 matte integers, active/inactive_reason, full renderer provenance, and a PNG of the coverage itself. A mask or chroma_key effect id measures that layer alpha instead: 255 is kept, 0 is removed. Read-only. A node that is inactive, carries no matte, or that this build cannot proof fails typed rather than returning a blank frame.",
             schema_object::<InspectGradeMatteArgs>(),
         )
         .with_annotations(read_only()),

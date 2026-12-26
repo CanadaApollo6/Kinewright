@@ -9854,7 +9854,7 @@ mod tests {
         }
     }
 
-    /// CC5 §6: the 47 matte integers never reach the generic slider loop, on
+    /// CC5 §6: the 48 matte integers never reach the generic slider loop, on
     /// any of the four kinds that carry them.
     #[test]
     fn the_generic_loop_hides_every_matte_parameter() {
@@ -9874,7 +9874,7 @@ mod tests {
             assert_eq!(
                 hidden,
                 kinewright_core::MATTE_PARAMETER_COUNT,
-                "{name} must carry all 47 matte parameters"
+                "{name} must carry all 48 matte parameters"
             );
         }
         // The node's own controls are untouched by the matte rule.
@@ -9986,7 +9986,7 @@ mod tests {
     }
 
     /// CC5 §2.2: an omitted matte parameter already resolves to its neutral, so
-    /// resetting a node that never carried a matte must not write 47 entries
+    /// resetting a node that never carried a matte must not write 48 entries
     /// into a CC4-era project's JSON. The bound the reviewer cared about is the
     /// stored size, so that is what this measures.
     #[test]
