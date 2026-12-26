@@ -246,13 +246,16 @@ pub(crate) fn reach(layer: &[Effect], height: usize) -> usize {
 /// Add every glow and lay every shadow under, each made from `shape`.
 /// `has_light` says whether light without cover came with it.
 pub(crate) fn halos(shape: &Picture, layer: &[Effect], has_light: bool) -> Picture {
+    halos_over(shape, layer, has_light, shape.clone())
+}
+
+fn halos_over(shape: &Picture, layer: &[Effect], has_light: bool, mut all: Picture) -> Picture {
     #[allow(clippy::cast_precision_loss)]
     let height = shape.size[1] as f64;
     let linear = |color: [f64; 3]| {
         #[allow(clippy::cast_possible_truncation)]
         color.map(|value| f64::from(decode_bt709(value as f32)))
     };
-    let mut all = shape.clone();
     for effect in layer {
         if let Some(PictureEffect::Glow(glow)) = PictureEffect::of(effect, None) {
             let (tint, [threshold, ..]) = (linear(glow.tint), linear([glow.threshold; 3]));
@@ -363,6 +366,10 @@ pub(crate) fn layer(picture: &Picture, stack: &[Effect]) -> Picture {
 /// The same for a source of another shape, which is stretched over the frame:
 /// `aspect` is its own width for one of height. A blur is round in the source.
 pub(crate) fn layer_of(picture: &Picture, aspect: f64, stack: &[Effect]) -> Picture {
+    halos(&silhouette(picture, aspect, stack), stack, false)
+}
+
+fn silhouette(picture: &Picture, aspect: f64, stack: &[Effect]) -> Picture {
     let params = params(stack);
     #[allow(clippy::cast_precision_loss)]
     let size = picture.size.map(|side| side as f64);
@@ -403,7 +410,7 @@ pub(crate) fn layer_of(picture: &Picture, aspect: f64, stack: &[Effect]) -> Pict
             [r / whole, g / whole, b / whole, a]
         });
     }
-    let placed = picture.map(|[x, y], _| {
+    picture.map(|[x, y], _| {
         #[allow(clippy::cast_precision_loss)]
         let there = position_in_layer(&params, size, [x as f64 + 0.5, y as f64 + 0.5]);
         if !fades && there.iter().any(|share| !(0.0..=1.0).contains(share)) {
@@ -417,8 +424,7 @@ pub(crate) fn layer_of(picture: &Picture, aspect: f64, stack: &[Effect]) -> Pict
         }
         let kept = kept(&params, there, fades);
         value.map(|value| value * kept)
-    });
-    halos(&placed, stack, false)
+    })
 }
 
 /// How far a texel is there, from its cover or its light, and its colour as far
@@ -479,34 +485,39 @@ pub(crate) fn blended(
     })
 }
 
-/// The frame while a layer dips from `colour`, `mix` of it left. Where the
-/// layer itself lies, all of it is mixed with the colour and nothing shows
-/// through. What it casts outside itself comes in as the colour goes.
+/// The frame while a layer dips from `colour`, `mix` of it left. The mask
+/// stays in place as the colour gives way to the picture and its shadow.
 pub(crate) fn dipped(
-    layer: &Picture,
+    picture: &Picture,
     stack: &[Effect],
     (mix, colour): (f64, f64),
     below: [f64; 3],
 ) -> LinearRgbaImage {
     let params = params(stack);
     #[allow(clippy::cast_precision_loss)]
-    let size = layer.size.map(|side| side as f64);
-    image(layer.size, |[x, y]| {
+    let size = picture.size.map(|side| side as f64);
+    let shape = silhouette(picture, size[0] / size[1], stack);
+    let coverage = |[x, y]: [i64; 2]| {
         #[allow(clippy::cast_precision_loss)]
         let there = position_in_layer(&params, size, [x as f64 + 0.5, y as f64 + 0.5]);
         let inside = there.iter().all(|share| (0.0..=1.0).contains(share));
-        let own = if inside {
+        if inside {
             kept(&params, there, false)
         } else {
             0.0
-        };
-        let texel = layer.at([x, y]).map(|value| value * (1.0 - mix));
-        let seen = (1.0 - own) * (1.0 - texel[3]);
+        }
+    };
+    let receiving = shape.map(|at, [r, g, b, a]| [r, g, b, a.max(coverage(at))]);
+    let layer = halos_over(&shape, stack, false, receiving);
+    image(layer.size, |at| {
+        let own = coverage(at);
+        let finished = layer.at(at);
+        let seen = (1.0 - own) * mix + (1.0 - finished[3]) * (1.0 - mix);
         std::array::from_fn(|channel| {
             if channel == 3 {
                 1.0
             } else {
-                texel[channel] + own * mix * colour + seen * below[channel]
+                finished[channel] * (1.0 - mix) + own * mix * colour + seen * below[channel]
             }
         })
     })

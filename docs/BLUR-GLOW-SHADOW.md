@@ -53,7 +53,8 @@ What follows from that:
 - A track matte shapes the clip and does not cut its glow or shadow. It ends at the frame,
   so outside the frame an inverted one leaves the clip whole and any other leaves nothing.
 - The first frame of a dip is the plain colour over the clip's own rectangle, crop, mask and
-  matte. What the clip casts outside that comes in as the colour goes.
+  matte. A soft mask keeps the same coverage throughout the dip. What the clip casts
+  outside that mask comes in as the colour goes.
 - Several blurs work as one. Several glows or shadows each come from the clip itself and
   not from one another.
 

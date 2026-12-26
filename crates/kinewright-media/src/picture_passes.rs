@@ -657,7 +657,7 @@ impl Stages<'_, '_, '_> {
             let whole = canvas.part([0.0; 4]);
             self.blur(&canvas, blur, ratio(self.raster), whole);
         }
-        let canvas = self.halos(&canvas, effects);
+        let canvas = self.halos(&canvas, effects, None);
         Ok((canvas, whole.placed(false), true))
     }
 
@@ -685,7 +685,7 @@ impl Stages<'_, '_, '_> {
         let outline =
             (picture.as_ref()).map_or(bare, |(picture, params)| picture.expanded(*params));
         let margins = self.halo_margins(&outline, effects);
-        let mut canvas = self.canvas(Place::Shape, self.raster, margins);
+        let canvas = self.canvas(Place::Shape, self.raster, margins);
         self.frame_matte(&canvas);
         if let Some((picture, params)) = picture {
             let exact = picture.picture == self.raster && params.sits_still();
@@ -693,13 +693,18 @@ impl Stages<'_, '_, '_> {
         } else {
             self.draw_source(layer, &canvas, shape(bare), true)?;
         }
-        canvas = self.halos(&canvas, effects);
-        if dips {
-            let veil = LayerParams {
+        let veil = if dips {
+            let colour = LayerParams {
                 fade_mix: 1.0,
                 ..shape(whole.placed(false))
             };
-            canvas = self.dip(canvas, veil, whole.fade_mix)?;
+            Some(self.veil(&canvas, colour)?)
+        } else {
+            None
+        };
+        let mut canvas = self.halos(&canvas, effects, veil.as_ref());
+        if let Some(veil) = veil {
+            canvas = self.dip(canvas, &veil, whole.fade_mix);
         }
         let last = LayerParams {
             opacity: bare.opacity,
@@ -712,9 +717,8 @@ impl Stages<'_, '_, '_> {
         Ok((canvas, last, false))
     }
 
-    /// Cover the finished layer with a plain colour where the layer itself
-    /// lies, `mix` of it.
-    fn dip(&mut self, canvas: Canvas, veil: LayerParams, mix: f32) -> Result<Canvas, MediaError> {
+    /// The plain colour of the dip, cut to the layer's own shape.
+    fn veil(&mut self, canvas: &Canvas, veil: LayerParams) -> Result<Canvas, MediaError> {
         let plain = Canvas {
             view: self.compositor.dummy_accumulator.0.clone(),
             size: (1, 1),
@@ -726,10 +730,14 @@ impl Stages<'_, '_, '_> {
             ..canvas.clone()
         };
         self.draw_canvas(&plain, &colour, veil, false)?;
-        let whole = Plane::of(&colour, &colour.view, colour.all(), true);
+        Ok(colour)
+    }
+
+    fn dip(&mut self, canvas: Canvas, colour: &Canvas, mix: f32) -> Canvas {
+        let whole = Plane::of(colour, &colour.view, colour.all(), true);
         let mut pass = Pass::reading(&whole, [0.0; 2], [1.0; 2]);
         pass.strength = mix;
-        Ok(self.onto(canvas, Filter::Dip, &colour.view, &pass))
+        self.onto(canvas, Filter::Dip, &colour.view, &pass)
     }
 
     /// Give the track matte the shape's own room. Outside the frame it has
@@ -987,7 +995,12 @@ impl Stages<'_, '_, '_> {
 
     /// Add the glows and lay the shadows under. Each is made from the canvas as
     /// it came, so none of them sees another.
-    fn halos(&mut self, canvas: &Canvas, effects: &PictureEffects) -> Canvas {
+    fn halos(
+        &mut self,
+        canvas: &Canvas,
+        effects: &PictureEffects,
+        veil: Option<&Canvas>,
+    ) -> Canvas {
         let height = f64::from(self.raster.1);
         let [low, high] = canvas.all();
         let whole = Plane::of(canvas, &canvas.view, [low, high], true);
@@ -1014,6 +1027,12 @@ impl Stages<'_, '_, '_> {
             // picture can hold.
             [pass.strength] = single([glow.strength]);
             result = self.onto(result, Filter::Glow, &blurred.view, &pass);
+        }
+        // A transparent part of the picture may receive a shadow. Reserve
+        // the dip's coverage before laying it underneath. Only the original
+        // picture casts it, and the colour itself comes in at the end.
+        if let Some(veil) = veil.filter(|_| !effects.shadows.is_empty()) {
+            result = self.dip(result, veil, 0.0);
         }
         for shadow in &effects.shadows {
             let shift = shadow.offset.map(|share| share * height);

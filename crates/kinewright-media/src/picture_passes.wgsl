@@ -213,15 +213,12 @@ fn shadow(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     return stored(picture + vec4<f32>(job.color.rgb * there, there));
 }
 
-// A plain colour laid over the finished picture, `strength` of it. Where the
-// colour lies nothing shows through, and what the picture casts outside it
-// comes in as the colour goes.
+// The colour and the picture share a mask. Keep that coverage once,
+// bringing in any extra coverage from the shadow as the colour goes.
 @fragment
 fn dip(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let picture = textureLoad(below, vec2<i32>(position.xy), 0) * (1.0 - job.strength);
+    let picture = textureLoad(below, vec2<i32>(position.xy), 0);
     let plain = textureLoad(source, vec2<i32>(position.xy), 0);
-    return stored(vec4<f32>(
-        picture.rgb + plain.rgb * job.strength,
-        plain.a + (1.0 - plain.a) * picture.a,
-    ));
+    let finished = vec4<f32>(picture.rgb, max(plain.a, picture.a));
+    return stored(mix(finished, plain, job.strength));
 }
