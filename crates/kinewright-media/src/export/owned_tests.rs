@@ -1607,7 +1607,7 @@ fn cc8_s4_owned_hlg_retains_audio_and_matches_ordinary() {
         assert_eq!(report.audio, control.audio);
         assert_eq!(report.audio.is_some(), normalize);
         let packets = aac_packets(&out);
-        assert!(packets == aac_packets(&baseline));
+        assert_eq!(packets, aac_packets(&baseline));
         audio.push(packets);
         let probe = probe_path(&out, AssetId(90)).unwrap();
         assert_eq!(
@@ -1641,7 +1641,7 @@ fn cc8_s4_owned_hlg_retains_audio_and_matches_ordinary() {
             ordinary_light.max_cll_nits.to_bits(),
             pinned_light.max_cll_nits.to_bits()
         );
-        assert!(fs::read(&out).unwrap() == fs::read(pinned).unwrap());
+        assert_eq!(fs::read(&out).unwrap(), fs::read(pinned).unwrap());
     }
-    assert!(audio[0] != audio[1]);
+    assert_ne!(audio[0], audio[1]);
 }

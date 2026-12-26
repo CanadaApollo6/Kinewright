@@ -316,7 +316,7 @@ fn cc8_s4_production_preflight_includes_only_visible_stills_and_freezes() {
         matches!(err, MediaError::SourceColorForAsset(ref refusal) if refusal.asset == AssetId(2)),
         "{err}"
     );
-    assert!(original == fs::read(&out).unwrap());
+    assert_eq!(original, fs::read(&out).unwrap());
     assert!(!temporary_output(&out).exists());
 }
 
