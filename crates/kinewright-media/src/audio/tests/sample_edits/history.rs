@@ -62,7 +62,7 @@ fn a_fade_before_project_zero_reaches_the_shot_detector() {
     Operation::EditSampleAudio {
         clip: reference.composites[0].tracks[0].clips[0].id,
         edit: AudioEdit::Shape {
-            fade_in: 8000,
+            fade_in: 8050,
             fade_out: 0,
             gain: Vec::new(),
         },
@@ -86,7 +86,9 @@ fn a_fade_before_project_zero_reaches_the_shot_detector() {
     .unwrap();
     cut.validate().unwrap();
     for rate in [48_000, 96_000, 44_100] {
-        let from = usize::try_from(frame_to_samples(TimeCode(5), rate, dry.fps)).unwrap() * 2;
+        // This edit moves the child origin to -8008 on the 48 kHz timeline.
+        // Project zero is -floor(-8008 * rate / 48000) device pairs later.
+        let from = usize::try_from((8008 * u64::from(rate)).div_ceil(48_000)).unwrap() * 2;
         let whole = playback(&reference, 0, rate);
         let plain = playback(&dry, 0, rate);
         let actual = playback(&cut, 0, rate);
