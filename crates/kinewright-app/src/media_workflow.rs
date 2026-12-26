@@ -3464,6 +3464,8 @@ mod tests {
         drop(app);
         drop(engine);
     }
+    mod lut_routes;
+
     fn sample_import() -> LutAssetImport {
         LutAssetImport {
             sha256: "a".repeat(64),

@@ -420,6 +420,8 @@ mod tests {
 
     use super::*;
 
+    mod lut_routes;
+
     fn clip_with(effects: Vec<Effect>) -> Clip {
         Clip {
             enabled: true,
