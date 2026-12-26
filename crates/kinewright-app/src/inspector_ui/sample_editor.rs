@@ -1,5 +1,6 @@
 //! The Inspector edits one recording even when its linked picture is selected.
 mod controls;
+mod spectrum;
 mod waveform;
 
 use std::sync::{Arc, Weak};
@@ -54,6 +55,7 @@ struct View {
     inputs: Option<Weak<PlaybackInputs>>,
     drawn: u64,
     state: State,
+    spectrum: spectrum::Section,
     error: Option<String>,
     dispatch: Dispatch,
 }
@@ -174,6 +176,9 @@ impl View {
             inputs: project.studio.manual_inputs.as_ref().map(Arc::downgrade),
             drawn: 0,
             state,
+            spectrum: previous
+                .map(|view| view.spectrum.reopen())
+                .unwrap_or_default(),
             error: None,
             dispatch: Dispatch::Idle,
         }
@@ -466,8 +471,16 @@ impl KinewrightApp {
                             .add_enabled_ui(!blocked, |ui| {
                                 wave.show(self, ui, asset, audio, panel, reason.is_some());
                                 let cut = panel.cuts(ui, track, index, audio);
+                                let repair = view.spectrum.show(
+                                    self,
+                                    ui,
+                                    asset,
+                                    audio,
+                                    panel,
+                                    reason.is_some(),
+                                );
                                 let shape = panel.shape(ui, audio);
-                                cut.or(shape)
+                                cut.or(repair).or(shape)
                             })
                             .inner;
                         header.or(edit).transpose().map_err(String::from)
