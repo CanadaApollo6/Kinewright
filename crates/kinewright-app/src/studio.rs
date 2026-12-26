@@ -913,6 +913,8 @@ impl KinewrightApp {
         {
             self.focused_mut().studio.manual_failure = None;
             self.focused_mut().studio.manual_inputs = Some(Arc::clone(&inputs));
+            // An earlier check may have run before admission and cached Unreadable.
+            self.refresh_media_statuses_for_focused_project();
             if self.focused().studio.selection.is_none()
                 && let Some(inputs) = self.focused().certified_view(inputs)
             {

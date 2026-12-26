@@ -499,6 +499,7 @@ pub(crate) struct KinewrightApp {
     /// review; an off-UI reply of an older one is discarded.
     pub(crate) cache_inventory_generation: u64,
     pub(crate) branch_review_generation: u64,
+    pub(crate) sample_editor: crate::inspector_ui::SampleEditor,
     pub(crate) edit_loop: Option<crate::edit_loop::EditLoop>,
     pub(crate) comparison: Option<crate::comparison::Review>,
     pub(crate) comparison_cache: crate::comparison::Cache,
@@ -791,6 +792,7 @@ impl KinewrightApp {
             media_workers: Vec::new(),
             cache_inventory_generation: 0,
             branch_review_generation: 0,
+            sample_editor: crate::inspector_ui::SampleEditor::default(),
             edit_loop: None,
             comparison: None,
             comparison_cache: crate::comparison::Cache::default(),
@@ -2683,6 +2685,7 @@ impl KinewrightApp {
     }
 
     fn join_native_owners(&mut self) {
+        self.sample_editor.close();
         self.edit_loop = None;
         self.multicam = crate::sync_cameras_ui::Multicam::default();
         self.comparison = None;
@@ -3373,7 +3376,7 @@ impl KinewrightApp {
     }
 
     /// Allocate the next correlation token (`IN1b` §4 rule 6).
-    fn next_command_token(&mut self) -> CommandToken {
+    pub(crate) fn next_command_token(&mut self) -> CommandToken {
         let token = CommandToken(self.next_command_token);
         self.next_command_token = self.next_command_token.wrapping_add(1);
         token
@@ -3981,6 +3984,8 @@ impl KinewrightApp {
                 dialog.observe_reply(self.projects[project_index].id, &notification);
             }
             self.observe_paste_reply(project_index, &notification);
+            self.sample_editor
+                .observe_reply(self.projects[project_index].id, &notification);
             if let Some(dialog) = &mut self.project_settings {
                 dialog.observe_reply(self.projects[project_index].id, &notification);
             }
@@ -4788,6 +4793,7 @@ impl eframe::App for KinewrightApp {
         self.show_transparent_export(ui.ctx());
         self.show_solo_dialog(ui.ctx());
         self.show_sync_dialog(ui.ctx());
+        self.sample_editor.finish_frame(ui.ctx());
         self.finish_edit_loop_frame(ui.ctx());
         if let Some(code) = self.screenshot_exit_code(ui.ctx()) {
             std::process::exit(code);
@@ -7661,6 +7667,7 @@ pub(crate) mod in1_tests {
             media_workers: Vec::new(),
             cache_inventory_generation: 0,
             branch_review_generation: 0,
+            sample_editor: crate::inspector_ui::SampleEditor::default(),
             edit_loop: None,
             comparison: None,
             comparison_cache: crate::comparison::Cache::default(),
@@ -13061,6 +13068,7 @@ mod in2b_tests {
             media_workers: Vec::new(),
             cache_inventory_generation: 0,
             branch_review_generation: 0,
+            sample_editor: crate::inspector_ui::SampleEditor::default(),
             edit_loop: None,
             comparison: None,
             comparison_cache: crate::comparison::Cache::default(),
