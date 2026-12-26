@@ -131,7 +131,7 @@
         }
       ],
       "human_question": "Are any visible corrections distracting?",
-      "person_path": "NotApplicable"
+      "person_path": "Expressible"
     }
   ],
   "raster": {
@@ -1987,7 +1987,7 @@
       "e": 1,
       "f": 1
     },
-    "person_agent_parity": "5 of 6 scenarios have a person path; (f) is person-N/A by construction",
+    "person_agent_parity": "6 of 6 scenarios have a person path",
     "generalization_matrix": "six scenarios x three execution paths (media fixture, scripted agent, person builders)"
   },
   "m36": {
@@ -2368,7 +2368,7 @@
     },
     {
       "item": "31f",
-      "test": "cc7_f_the_person_path_is_not_available_and_says_so",
+      "test": "cc7_f_a_person_can_track_a_colour_window",
       "owner": "app/inspector_ui"
     },
     {
@@ -2599,7 +2599,7 @@
         "cc7_c_a_person_can_import_and_bind_the_technical_lut",
         "cc7_d_a_person_can_author_the_product_qualifier_by_hand",
         "cc7_d2_a_person_can_author_the_window_only_matte_by_hand",
-        "cc7_f_the_person_path_is_not_available_and_says_so",
+        "cc7_f_a_person_can_track_a_colour_window",
         "cc7_e_a_person_can_add_the_built_in_warm_look"
       ],
       "CC7_EVAL_TESTS": [

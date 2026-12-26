@@ -50,6 +50,7 @@ use crate::{
 mod motion_dialog;
 mod motion_library;
 mod studio_copy;
+mod window_tracking;
 
 /// Whether two project files keep their media in the same assets directory.
 /// The directory takes the file's stem, so `edit.json` shares `edit.kinewright`'s.
@@ -435,6 +436,7 @@ pub(crate) struct KinewrightApp {
     pub(crate) clip_clipboard: crate::clip_clipboard::ClipClipboard,
     /// MO1 R25: the open plan-a-move dialog, if any.
     pub(crate) motion_plan_dialog: Option<MotionPlanDialog>,
+    window_tracking: Option<window_tracking::Dialog>,
     pub(crate) sound_cue_dialog: Option<crate::sound_cue_ui::SoundCueDialog>,
     pub(crate) graphic_copy_dialog: Option<crate::graphic_copy_ui::GraphicCopyDialog>,
     pub(crate) template_fields_dialog: Option<crate::template_fields_ui::TemplateFieldsDialog>,
@@ -765,6 +767,7 @@ impl KinewrightApp {
             clip_attributes_clipboard: None,
             clip_clipboard: crate::clip_clipboard::ClipClipboard::default(),
             motion_plan_dialog: None,
+            window_tracking: None,
             sound_cue_dialog: None,
             graphic_copy_dialog: None,
             template_fields_dialog: None,
@@ -4782,6 +4785,7 @@ impl eframe::App for KinewrightApp {
         }
         self.show_ja1(ui.ctx());
         self.show_motion_plan_dialog(ui.ctx());
+        self.show_window_tracking(ui.ctx());
         self.show_sound_cue_dialog(ui.ctx());
         self.show_template_dialogs(ui.ctx());
         self.show_project_settings(ui.ctx());
@@ -7633,6 +7637,7 @@ pub(crate) mod in1_tests {
             clip_attributes_clipboard: None,
             clip_clipboard: crate::clip_clipboard::ClipClipboard::default(),
             motion_plan_dialog: None,
+            window_tracking: None,
             sound_cue_dialog: None,
             graphic_copy_dialog: None,
             template_fields_dialog: None,
@@ -13033,6 +13038,7 @@ mod in2b_tests {
             clip_attributes_clipboard: None,
             clip_clipboard: crate::clip_clipboard::ClipClipboard::default(),
             motion_plan_dialog: None,
+            window_tracking: None,
             sound_cue_dialog: None,
             graphic_copy_dialog: None,
             template_fields_dialog: None,

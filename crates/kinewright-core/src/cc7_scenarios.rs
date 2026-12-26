@@ -1541,9 +1541,6 @@ pub enum Cc7PersonPath {
     NotApplicable { reason: &'static str },
 }
 
-/// The `Track window…` tooltip, verbatim (`inspector_ui.rs:2868-2872`).
-pub const CC7_TRACK_PERSON_PATH_REASON: &str = "Tracking is agent-driven in CC5: ask the agent to run track_matte_window. The app has no agent-tool call path, so this button would pretend to work.";
-
 /// Everything CC7 pins about one scenario.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Cc7ScenarioSpec {
@@ -1683,9 +1680,7 @@ pub const CC7_SCENARIO_SPECS: [Cc7ScenarioSpec; 6] = [
         clips: &CC7_F_CLIPS,
         canonical_operations: &CC7_F_OPERATIONS,
         human_question: Some("Are any visible corrections distracting?"),
-        person_path: Cc7PersonPath::NotApplicable {
-            reason: CC7_TRACK_PERSON_PATH_REASON,
-        },
+        person_path: Cc7PersonPath::Expressible,
     },
 ];
 
