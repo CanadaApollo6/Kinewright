@@ -417,6 +417,7 @@ pub(crate) struct KinewrightApp {
     /// the document records it so a second import finishing in the same frame
     /// cannot be built against the same pre-import document (CC4 §7).
     pub(crate) lut_import_reservation: Option<crate::media_workflow::LutImportReservation>,
+    pub(crate) lut_import_choice: Option<crate::media_workflow::LutImportChoice>,
     pub(crate) look_browser: Option<crate::look_browser_ui::LookBrowserState>,
     pub(crate) media_status_tx: mpsc::Sender<crate::media_workflow::MediaStatusResponse>,
     pub(crate) media_status_rx: mpsc::Receiver<crate::media_workflow::MediaStatusResponse>,
@@ -754,6 +755,7 @@ impl KinewrightApp {
             lut_restore_rx,
             lut_worker_pending: 0,
             lut_import_reservation: None,
+            lut_import_choice: None,
             look_browser: None,
             media_status_tx,
             media_status_rx,
@@ -4593,12 +4595,9 @@ impl KinewrightApp {
 
     /// The CC4 §7 `Look` menu: import a `.cube` and browse the catalogue.
     ///
-    /// Both entries need a saved project, because an imported look is bytes
-    /// the project owns and an unsaved project has nowhere to own them
-    /// (CC4 §2.2). A look applies to a clip, so both entries also need a
-    /// selected media clip; without one, `Import LUT…` still registers the
-    /// asset so the operator can bind it afterwards.
-    fn look_menu(&mut self, ui: &mut egui::Ui) {
+    /// Import needs a saved project for the LUT store. Without a selected
+    /// media clip it registers the asset alone. Browse needs a media clip.
+    pub(crate) fn look_menu(&mut self, ui: &mut egui::Ui, pick: impl FnOnce() -> Option<PathBuf>) {
         ui.menu_button("Look", |ui| {
             let unavailable = self.focused().lut_store_unavailable_reason();
             let selected_clip = self.selected_media_clip();
@@ -4610,15 +4609,7 @@ impl KinewrightApp {
                 }));
             if import.clicked() {
                 ui.close();
-                if let Some(path) = crate::media_workflow::choose_lut_file() {
-                    self.start_lut_import(
-                        path,
-                        crate::media_workflow::LutImportIntent::Apply {
-                            clip: selected_clip,
-                            stage: kinewright_core::ColorStage::Look,
-                        },
-                    );
-                }
+                self.import_picked_look(pick(), selected_clip);
                 return;
             }
             let browse = ui
@@ -4739,6 +4730,7 @@ impl eframe::App for KinewrightApp {
         if self.interchange_dialog.is_none()
             && !self.import_report_open
             && self.project_settings.is_none()
+            && self.lut_import_choice.is_none()
         {
             self.keyboard_shortcuts(ui.ctx());
             self.import_dropped_files(ui.ctx());
@@ -4768,7 +4760,8 @@ impl eframe::App for KinewrightApp {
         self.show_settings_dialog(ui.ctx());
         self.show_media_cache_dialog(ui.ctx());
         self.show_color_qc_window(ui.ctx());
-        self.look_browser(ui.ctx());
+        self.look_browser(ui.ctx(), crate::media_workflow::choose_lut_file);
+        self.show_lut_import_choice(ui.ctx());
         self.show_legacy_relink_confirmation(ui.ctx());
         self.show_interchange(ui.ctx());
         self.show_help(ui.ctx());
@@ -4833,7 +4826,7 @@ impl KinewrightApp {
                     ui.menu_button("Edit", |ui| self.clipboard_menu(ui));
                     ui.menu_button("Project", |ui| self.project_menu(ui));
                     self.view_menu(ui);
-                    self.look_menu(ui);
+                    self.look_menu(ui, crate::media_workflow::choose_lut_file);
                     if ui
                         .add_enabled(
                             self.export_job.is_none(),
@@ -7623,6 +7616,7 @@ pub(crate) mod in1_tests {
             lut_restore_rx,
             lut_worker_pending: 0,
             lut_import_reservation: None,
+            lut_import_choice: None,
             look_browser: None,
             media_status_tx,
             media_status_rx,
@@ -13028,6 +13022,7 @@ mod in2b_tests {
             lut_restore_rx,
             lut_worker_pending: 0,
             lut_import_reservation: None,
+            lut_import_choice: None,
             look_browser: None,
             media_status_tx,
             media_status_rx,

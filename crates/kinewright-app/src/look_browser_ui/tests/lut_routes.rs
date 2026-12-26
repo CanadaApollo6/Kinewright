@@ -70,7 +70,7 @@ fn click_first(project_first: bool, position: i64, action: &str, deselect: bool)
     app.focused_mut().selected_clip = Some(ClipId(10));
     app.focused_mut().position = TimeCode(position);
     app.open_look_browser(ClipId(10), Some(EffectId(2)));
-    let mut draw = |ui: &mut egui::Ui| app.look_browser(ui.ctx());
+    let mut draw = |ui: &mut egui::Ui| app.look_browser(ui.ctx(), || None);
     let _ = ctx.run_ui(egui::RawInput::default(), &mut draw);
     let output = ctx.run_ui(egui::RawInput::default(), draw);
     let text = theme::painted_text(&output).join("\n");
@@ -80,7 +80,7 @@ fn click_first(project_first: bool, position: i64, action: &str, deselect: bool)
         app.focused_mut().selected_clip = None;
     }
     click_text(&ctx, button, egui::PointerButton::Primary, |ui| {
-        app.look_browser(ui.ctx());
+        app.look_browser(ui.ctx(), || None);
     });
     let core = &app.focused().core;
     let history = core.export_history().unwrap();

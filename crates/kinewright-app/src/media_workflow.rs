@@ -31,6 +31,9 @@ use crate::{
     theme::{self, color, space, type_size},
 };
 
+mod lut_choice;
+pub(crate) use lut_choice::{LutImportChoice, lut_space_buttons};
+
 #[derive(Debug)]
 pub(crate) struct RelinkProbeResponse {
     session_id: u64,
@@ -1815,24 +1818,18 @@ impl KinewrightApp {
     }
 }
 
-/// One finished `.cube` import, delivered from the worker thread.
+/// One file or a group of dropped cubes, in the order the user chose them.
 ///
 /// Parsing, hashing, and the store write are the same worker-thread shape M41
 /// established for the relink probe: a 65³ `.cube` is about 7.5 MB of text and
 /// hashing it on the UI thread would stutter (CC4 §13).
 #[derive(Debug)]
 pub(crate) struct LutImportResponse {
-    pub(crate) session_id: u64,
-    pub(crate) path: PathBuf,
-    /// What the caller wanted the imported bytes for, carried through the
-    /// worker so a conversion cannot be mistaken for a plain import.
-    pub(crate) intent: LutImportIntent,
-    pub(crate) authored_space: WorkingSpace,
-    /// The store the worker actually wrote into, captured when the import
-    /// started. A Save As that completes mid-import moves the session's root,
-    /// so the handler has to compare and re-place the bytes (CC4 §2.2).
-    pub(crate) store: LutStore,
-    pub(crate) result: Result<LutAssetImport, MediaError>,
+    context: LutEditContext,
+    intent: LutImportIntent,
+    /// Save As may have moved the project since the worker wrote these bytes.
+    store: LutStore,
+    result: Result<Vec<(LutAssetImport, WorkingSpace)>, (PathBuf, MediaError)>,
 }
 
 /// One finished `Locate file…` restore, delivered from the worker thread.
@@ -2085,6 +2082,27 @@ pub(crate) fn lut_import_operations(
     Ok(batch)
 }
 
+fn plan_lut_imports(
+    mut document: Arc<Document>,
+    imports: Vec<(LutAssetImport, WorkingSpace)>,
+    intent: &LutImportIntent,
+) -> Result<Vec<LutImportBatch>, String> {
+    let mut batches = Vec::with_capacity(imports.len());
+    let mut imports = imports.into_iter();
+    while let Some((import, space)) = imports.next() {
+        let batch = lut_import_operations(&document, import, space, intent)?;
+        // The next file must see the asset and effect IDs allocated by this one.
+        if !imports.as_slice().is_empty() {
+            for op in &batch.operations {
+                op.apply_to_unpublished(Arc::make_mut(&mut document))
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        batches.push(batch);
+    }
+    Ok(batches)
+}
+
 /// What one successful import submits, and whether the node it was meant for
 /// survived the round trip.
 ///
@@ -2255,9 +2273,24 @@ impl KinewrightApp {
         }
     }
 
-    /// Parse, hash, and store one `.cube` on a named worker thread (CC4 §7).
-    pub(crate) fn start_lut_import(&mut self, path: PathBuf, intent: LutImportIntent) {
-        self.start_lut_import_as(path, WorkingSpace::Sdr709, intent);
+    fn lut_import_store(&mut self) -> Option<LutStore> {
+        if self.focused().studio_host_managed() {
+            self.status =
+                "Importing a look is unavailable in Studio until its bytes can be admitted.".into();
+            return None;
+        }
+        if self.refuse_ja1_manual_edit() {
+            return None;
+        }
+        let Some(store) = self.focused().lut_store.clone() else {
+            let reason = self
+                .focused()
+                .lut_store_unavailable_reason()
+                .unwrap_or_else(|| PROJECT_NOT_SAVED_MESSAGE.to_owned());
+            self.note_label(LabelIncident::Look, IncidentSubject::Project, reason);
+            return None;
+        };
+        Some(store)
     }
 
     pub(crate) fn start_lut_import_as(
@@ -2266,31 +2299,37 @@ impl KinewrightApp {
         authored_space: WorkingSpace,
         intent: LutImportIntent,
     ) {
-        if self.focused().studio_host_managed() {
-            self.status =
-                "Importing a look is unavailable in Studio until its bytes can be admitted.".into();
-            return;
-        }
-        let Some(store) = self.focused().lut_store.clone() else {
-            // Appendix B row 94: the store root is the project's.
-            let reason = self
-                .focused()
-                .lut_store_unavailable_reason()
-                .unwrap_or_else(|| PROJECT_NOT_SAVED_MESSAGE.to_owned());
-            self.note_label(LabelIncident::Look, IncidentSubject::Project, reason);
+        self.start_lut_import_batch(vec![(path, authored_space)], intent);
+    }
+
+    fn start_lut_import_batch(
+        &mut self,
+        files: Vec<(PathBuf, WorkingSpace)>,
+        intent: LutImportIntent,
+    ) {
+        let Some(store) = self.lut_import_store() else {
             return;
         };
-        let session_id = self.focused().id;
+        let Some((path, _)) = files.first() else {
+            return;
+        };
+        let context = self.lut_edit_context();
         let result_tx = self.lut_import_tx.clone();
         self.lut_worker_pending = self.lut_worker_pending.saturating_add(1);
         self.status = format!("Importing look {}…", path.display());
         let spawn = self.spawn_media_worker("kinewright-lut-import", move || {
-            let result = store.import_lut_asset(&path);
+            let result = files
+                .into_iter()
+                .map(|(path, space)| {
+                    store
+                        .import_lut_asset(&path)
+                        .map(|import| (import, space))
+                        .map_err(|error| (path, error))
+                })
+                .collect();
             let _ = result_tx.send(LutImportResponse {
-                session_id,
-                path,
+                context,
                 intent,
-                authored_space,
                 store,
                 result,
             });
@@ -2368,40 +2407,26 @@ impl KinewrightApp {
         }
     }
 
-    fn handle_lut_import_response(&mut self, response: LutImportResponse) {
-        self.lut_worker_pending = self.lut_worker_pending.saturating_sub(1);
-        let Some(project_index) = session_index_by_id(response.session_id, &self.projects) else {
-            return;
-        };
-        if self.projects[project_index].studio_host_managed() {
-            self.status = "Importing a look is unavailable in Studio until its bytes can be admitted. Your current looks are unchanged.".into();
-            return;
-        }
-        if self.projects[project_index].ja1_read_only() {
-            self.status = "Look import is paused while the save or recovery is resolved.".into();
-            return;
-        }
-        let import = match response.result {
-            Ok(import) => import,
-            // Appendix B row 99, amended by erratum `IN1b`-C-R52: the import
-            // that would have minted a `LutAssetId` is the thing that failed,
-            // so there is no look to state this against and the store root is
-            // the project's. `MediaError` evidence, and `look_unclassified`
-            // until cut item 2 lands the per-variant `LutStoreErrorCode` codes
-            // (`IN1b` §12).
-            Err(error) => {
-                let observation = self.lut_media_observation(
-                    IncidentSubject::Project,
-                    lut_failure_message(&response.path, &error),
-                    &error,
-                );
-                self.note_observation(observation);
-                return;
-            }
-        };
-        let title = import.title.clone();
-        // The clip's own timeline: the person may have stepped out of it.
+    fn lut_import_project(&mut self, response: &LutImportResponse) -> Option<usize> {
+        let project_index = session_index_by_id(response.context.session_id, &self.projects)?;
         let project = &self.projects[project_index];
+        if project.studio_host_managed() {
+            self.status = "Importing a look is unavailable in Studio until its bytes can be admitted. Your current looks are unchanged.".into();
+            return None;
+        }
+        if project.ja1_read_only() {
+            self.status = "Look import is paused while the save or recovery is resolved.".into();
+            return None;
+        }
+        let reference = project.document.color_context.management.working_reference;
+        if matches!(response.intent, LutImportIntent::Apply { .. })
+            && (reference.space != response.context.space
+                || (reference.space == WorkingSpace::Hdr2020
+                    && self.lut_edit_context() != response.context))
+        {
+            self.status = "Look import cancelled. The project or selection changed.".into();
+            return None;
+        }
         if let LutImportIntent::Retarget { target, expected } = response.intent
             && project.revision != expected
         {
@@ -2410,8 +2435,30 @@ impl KinewrightApp {
                 expected,
                 project.revision,
             ));
-            return;
+            return None;
         }
+        Some(project_index)
+    }
+
+    fn handle_lut_import_response(&mut self, response: LutImportResponse) {
+        self.lut_worker_pending = self.lut_worker_pending.saturating_sub(1);
+        let Some(project_index) = self.lut_import_project(&response) else {
+            return;
+        };
+        let imports = match response.result {
+            Ok(imports) => imports,
+            Err((path, error)) => {
+                let observation = self.lut_media_observation(
+                    IncidentSubject::Project,
+                    lut_failure_message(&path, &error),
+                    &error,
+                );
+                self.note_observation(observation);
+                return;
+            }
+        };
+        // The clip's own timeline: the person may have stepped out of it.
+        let project = &self.projects[project_index];
         let timeline = response
             .intent
             .clip()
@@ -2420,41 +2467,50 @@ impl KinewrightApp {
         let document = project
             .timeline_view(timeline)
             .unwrap_or_else(|| Arc::clone(&project.document));
-        let batch = match lut_import_operations(
-            &document,
-            import,
-            response.authored_space,
-            &response.intent,
-        ) {
-            Ok(batch) => batch,
-            // Appendix B row 100, amended by erratum `IN1b`-C-R52: the plan
-            // that mints the id is the thing that was refused.
+        let batches = match plan_lut_imports(document, imports, &response.intent) {
+            Ok(batches) => batches,
             Err(error) => {
                 self.note_label(LabelIncident::Look, IncidentSubject::Project, error);
                 return;
             }
         };
-        let store_unavailable = self.projects[project_index].lut_store_unavailable_reason();
-        let realignment = import_realignment_failure(
-            &title,
-            &response.store,
-            self.projects[project_index].lut_store.as_ref(),
-            store_unavailable.as_deref(),
-            &batch.asset,
-        );
-        // From here the batch names the look it registers, so every refusal
-        // below is that look's (Appendix B rows 101-103).
-        let lut_asset = batch.asset.id;
-        if let Some(message) = realignment {
-            // Appendix B row 101.
-            self.note_label(
-                LabelIncident::Look,
-                IncidentSubject::LutAsset(lut_asset),
-                message,
-            );
-            return;
+        let store_unavailable = project.lut_store_unavailable_reason();
+        for batch in &batches {
+            if let Some(message) = import_realignment_failure(
+                &batch.asset.title,
+                &response.store,
+                project.lut_store.as_ref(),
+                store_unavailable.as_deref(),
+                &batch.asset,
+            ) {
+                self.note_label(
+                    LabelIncident::Look,
+                    IncidentSubject::LutAsset(batch.asset.id),
+                    message,
+                );
+                return;
+            }
         }
-        let command = response.intent.command(batch.operations);
+        let Some(last) = batches.last() else {
+            return;
+        };
+        let lut_asset = last.asset.id;
+        let title = last.asset.title.clone();
+        let lost = last.target_lost.clone();
+        let operations = batches
+            .into_iter()
+            .flat_map(|batch| batch.operations)
+            .collect();
+        let command = if matches!(response.intent, LutImportIntent::Apply { .. }) {
+            // HDR requires the original revision above. Independent SDR imports
+            // can follow one another as each reservation clears.
+            Command::DoBatchIfRevision {
+                expected: project.revision,
+                operations,
+            }
+        } else {
+            response.intent.command(operations)
+        };
         if let Err(error) = self.projects[project_index].send_manual_to(timeline, command, None) {
             // Appendix B row 102.
             self.note_manual_send_error(
@@ -2465,10 +2521,10 @@ impl KinewrightApp {
             return;
         }
         self.lut_import_reservation = Some(LutImportReservation {
-            session_id: response.session_id,
-            asset: batch.asset.id,
+            session_id: response.context.session_id,
+            asset: lut_asset,
         });
-        if let Some(lost) = batch.target_lost {
+        if let Some(lost) = lost {
             // Appendix B row 103: `look_incomplete`, because the look **was**
             // registered and only its application is missing — a degraded
             // result, not a blocked one.
@@ -3406,15 +3462,13 @@ mod tests {
         let imported = store.import_lut_asset(&cube).unwrap();
         app.projects[0].lut_store = Some(store.clone());
         app.handle_lut_import_response(LutImportResponse {
-            session_id: app.projects[0].id,
-            path: temp.path("look.cube"),
-            authored_space: WorkingSpace::Sdr709,
+            context: app.lut_edit_context(),
             intent: LutImportIntent::Apply {
                 clip: None,
                 stage: ColorStage::Look,
             },
             store,
-            result: Ok(imported),
+            result: Ok(vec![(imported, WorkingSpace::Sdr709)]),
         });
         assert!(app.status.contains("Importing a look is unavailable"));
         assert!(app.lut_import_reservation.is_none());

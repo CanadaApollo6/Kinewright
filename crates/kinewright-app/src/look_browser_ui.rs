@@ -197,7 +197,11 @@ impl KinewrightApp {
         });
     }
 
-    pub(crate) fn look_browser(&mut self, ctx: &egui::Context) {
+    pub(crate) fn look_browser(
+        &mut self,
+        ctx: &egui::Context,
+        pick: impl FnOnce() -> Option<std::path::PathBuf>,
+    ) {
         let Some(browser) = &self.look_browser else {
             return;
         };
@@ -232,11 +236,6 @@ impl KinewrightApp {
             .resizable(true)
             .default_width(360.0)
             .show(ctx, |ui| {
-                ui.colored_label(
-                    color::TEXT_MUTED,
-                    "Built-in looks first, then this project's imported LUT assets.",
-                );
-                ui.add_space(space::ONE);
                 if ui
                     .add_enabled(
                         store_unavailable.is_none(),
@@ -274,15 +273,7 @@ impl KinewrightApp {
             self.look_browser = None;
         }
         if import {
-            if let Some(path) = crate::media_workflow::choose_lut_file() {
-                self.start_lut_import(
-                    path,
-                    crate::media_workflow::LutImportIntent::Apply {
-                        clip: Some(clip_id),
-                        stage: ColorStage::Look,
-                    },
-                );
-            }
+            self.import_picked_look(pick(), Some(clip_id));
             return;
         }
         match pending {

@@ -2250,14 +2250,9 @@ fn lut_insert_button(
     if looks.is_hdr() {
         let mut choice = None;
         ui.menu_button(label, |ui| {
-            for (space, name) in [
-                (WorkingSpace::Sdr709, "Authored in Rec.709"),
-                (WorkingSpace::Hdr2020, "Authored in Rec.2020"),
-            ] {
-                if ui.button(name).clicked() {
-                    choice = Some(space);
-                    ui.close();
-                }
+            choice = crate::media_workflow::lut_space_buttons(ui);
+            if choice.is_some() {
+                ui.close();
             }
         });
         return choice;
