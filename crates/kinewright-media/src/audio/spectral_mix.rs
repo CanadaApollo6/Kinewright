@@ -74,6 +74,15 @@ impl Selection {
             return Ok(None);
         };
         if rate != AUDIO_EDIT_RATE {
+            // The request is in output samples. Compare half-open boundaries
+            // without rounding a neighbouring repair into a dry segment.
+            let source = |n: u64| u128::from(n) * u128::from(rate);
+            let output = |n: u64| u128::from(n) * u128::from(AUDIO_EDIT_RATE);
+            if source(repair.frames.end) <= output(range.start)
+                || output(range.end) <= source(repair.frames.start)
+            {
+                return Ok(None);
+            }
             return Err(MediaError::Backend(
                 "spectral comparison requires 48 kHz audio".into(),
             ));
