@@ -828,6 +828,7 @@ pub struct FfmpegMediaEngine {
     data_dir: PathBuf,
     gpu: GpuContext,
     export_document: Arc<RwLock<Arc<Document>>>,
+    programme_light: programme_light::Cache,
     /// Every verified lattice any open project has published, by content hash.
     ///
     /// Shared with the playback worker, so the worker, a proof, and an export
@@ -860,7 +861,7 @@ impl FfmpegMediaEngine {
         settings: &ExportSettings,
         progress: &ProgressSink,
     ) -> Result<crate::OwnedExport, crate::OwnedExportError> {
-        self.decoders.scope(|| {
+        let outcome = self.decoders.scope(|| {
             crate::export::export_owned_document(
                 inputs,
                 target,
@@ -868,7 +869,10 @@ impl FfmpegMediaEngine {
                 progress,
                 self.gpu.clone(),
             )
-        })
+        })?;
+        self.programme_light
+            .record_owned(inputs, settings, &outcome);
+        Ok(outcome)
     }
 
     /// Run L14 with/without-overlay verification against a verified review artifact using this
@@ -1269,6 +1273,7 @@ impl FfmpegMediaEngine {
             test_data_owner: None,
             gpu,
             export_document: Arc::new(RwLock::new(Arc::new(Document::default()))),
+            programme_light: programme_light::Cache::default(),
             lut_lattices,
             transcripts: TranscriptService::new(data_dir)?,
             visual_assets,
@@ -2562,6 +2567,14 @@ impl Analysis for SessionMedia {
         )
     }
 
+    fn programme_light_for_document(
+        &self,
+        document: Arc<Document>,
+        settings: &ExportSettings,
+    ) -> Result<Option<kinewright_core::ProgrammeLight>, MediaError> {
+        self.cached_programme_light(&document, settings)
+    }
+
     fn verify_delivery_audio(
         &self,
         path: &Path,
@@ -2810,28 +2823,12 @@ impl Export for SessionMedia {
         settings: ExportSettings,
         progress: ProgressSink,
     ) -> Result<(), MediaError> {
-        let _access = self.locator_access()?;
         let document = self
             .document
             .read()
             .map_err(|_| MediaError::Backend("export document lock was poisoned".to_owned()))?
             .clone();
-        let library = self.document_lut_library(&document)?;
-        self.decoders
-            .scope(|| {
-                crate::export::export_document_with_luts(
-                    &document,
-                    out,
-                    &settings,
-                    &progress,
-                    self.gpu.clone(),
-                    crate::export::LegacyRenderContext {
-                        library,
-                        grant: self.legacy_grant()?,
-                    },
-                )
-            })
-            .map(|_| ())
+        self.export_document(document, out, settings, progress)
     }
 
     fn export_document(
@@ -2857,7 +2854,8 @@ impl Export for SessionMedia {
     ) -> Result<ExportReport, MediaError> {
         let _access = self.locator_access()?;
         let library = self.document_lut_library(&document)?;
-        self.decoders.scope(|| {
+        let grant = self.legacy_grant()?;
+        let report = self.decoders.scope(|| {
             crate::export::export_document_with_luts(
                 &document,
                 out,
@@ -2866,10 +2864,13 @@ impl Export for SessionMedia {
                 self.gpu.clone(),
                 crate::export::LegacyRenderContext {
                     library,
-                    grant: self.legacy_grant()?,
+                    grant: grant.clone(),
                 },
             )
-        })
+        })?;
+        self.programme_light
+            .record_legacy(&document, &settings, &grant, &report);
+        Ok(report)
     }
 
     fn export_transparent(
