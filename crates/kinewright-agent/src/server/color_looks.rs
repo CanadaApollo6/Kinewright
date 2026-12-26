@@ -1597,8 +1597,18 @@ impl KinewrightMcp {
             manifest["color_context"]["working_reference"] =
                 serde_json::json!(management.working_reference);
             manifest["color_context"]["preview"] = serde_json::json!(preview);
+            let tone = if preview.tone_intent.id == kinewright_core::IntentId::HardClipInspect {
+                "Hard clip"
+            } else {
+                "EETF"
+            };
+            let gamut = if preview.gamut_intent.id == kinewright_core::IntentId::HardClipInspect {
+                "Clip gamut"
+            } else {
+                "Compress gamut"
+            };
             format!(
-                "HDR colour proof · SDR preview · {} nits",
+                "HDR colour proof · SDR preview · {} nits · {tone} · {gamut}",
                 preview.target_peak_nits.unwrap_or(100)
             )
         } else {
