@@ -204,7 +204,7 @@ fn hdr_refuses_only_participating_legacy_effects_and_sdr_qualifiers() {
 
 // Closed form of the affine cube below, evaluated with independent f64 transfers.
 fn expected_look(
-    input: [f32; 3],
+    input: [f64; 3],
     working: WorkingSpace,
     authored: WorkingSpace,
     token: i64,
@@ -225,7 +225,7 @@ fn expected_look(
             .unwrap()
         }
     };
-    let rgb = convert(input.map(f64::from), working);
+    let rgb = convert(input, working);
     let (a, toe, cut) = if token == 0 {
         (1.099, 0.018, 0.081)
     } else {
@@ -276,7 +276,13 @@ fn lut_spaces_encodings_and_excursions_match_affine_oracle() {
                         let expected = if mix == 0.0 {
                             input.map(f64::from)
                         } else {
-                            expected_look(input, reference.space, authored, token, mix)
+                            expected_look(
+                                input.map(f64::from),
+                                reference.space,
+                                authored,
+                                token,
+                                mix,
+                            )
                         };
                         let nodes = resolve_color_nodes_with(stack, library).unwrap();
                         let cpu =
@@ -368,7 +374,7 @@ fn sixteen_nodes_stay_fused_including_four_foreign_luts() {
 #[derive(Clone, Copy)]
 struct Picture<'a> {
     pixels: &'a WorkingFrame,
-    shot: Option<(&'a Self, &'a [Effect])>,
+    shot: Option<&'a [CompositorLayer<'a, Self>]>,
     matte: Option<(&'a Self, &'a [Effect])>,
     shape: Option<ShapeKind>,
 }
@@ -402,9 +408,12 @@ impl CompositorInput for Picture<'_> {
         self.shape
     }
     fn composite(&self) -> Option<CompositeSource<'_, Self>> {
-        self.shot.map(|(source, effects)| CompositeSource {
+        self.shot.map(|layers| CompositeSource {
             resolution: (self.width(), self.height()),
-            layers: vec![layer(source, effects)],
+            layers: layers
+                .iter()
+                .map(|entry| CompositorLayer { ..*entry })
+                .collect(),
         })
     }
     fn matte(&self) -> Option<MatteSource<'_, Self>> {
@@ -427,13 +436,15 @@ fn hdr_nested_shots_matte_and_adjustment_keep_alpha_and_grade_domain() {
         "primary_correction",
         &[("saturation_percent", -100)],
     )];
+    let layers = [layer(&leaf, &mono)];
     let shot = Picture {
-        shot: Some((&leaf, &mono)),
+        shot: Some(&layers),
         ..leaf
     };
     let part = [exposure(2, -1000)];
+    let layers = [layer(&shot, &part)];
     let outer = Picture {
-        shot: Some((&shot, &part)),
+        shot: Some(&layers),
         ..leaf
     };
     let transparent = |layers: &[CompositorLayer<'_, Picture<'_>>]| {
@@ -701,8 +712,11 @@ fn hdr_normal_overlay_keeps_nested_grades_and_fractional_coverage() {
     let frame = working(4, 4, [32768.0, -32768.0, 0.5, 0.25]);
     let leaf = Picture::new(&frame);
     let inner = [exposure(1, 1000)];
+    let clear = working(4, 4, [0.0; 4]);
+    let clear = Picture::new(&clear);
+    let inner_layers = [layer(&clear, &[]), layer(&leaf, &inner)];
     let shot = Picture {
-        shot: Some((&leaf, &inner)),
+        shot: Some(&inner_layers),
         ..leaf
     };
     let outer = [exposure(2, 1000)];
@@ -714,6 +728,31 @@ fn hdr_normal_overlay_keeps_nested_grades_and_fractional_coverage() {
         .unwrap()
         .image;
     assert_eq!(image.pixels, [32768.0, -32768.0, 1.25, 0.625].repeat(16));
+    assert_eq!(c.accumulator_copies(), 2);
+    let raster = Raster {
+        domain: GradeDomain::new(hdr()).unwrap(),
+        ..Raster::frame(4, 4)
+    };
+    let mut staged = FrameResources::default();
+    c.stage_frame(raster, &layers, None, None, &mut staged)
+        .unwrap();
+    let copies = staged.snapshots.iter().filter(|(shape, _)| !shape.drawn);
+    assert_eq!(copies.count(), 1);
+    c.release_layer_textures(staged);
+}
+
+#[test]
+fn hdr_normal_overlay_rounds_ungraded_midpoints_to_even() {
+    let Some(c) = fallback() else { return };
+    let ulp = 1.0 / 1024.0;
+    let below = linear_frame([1.0, 1.0, -1.0]);
+    let frame = working(4, 4, [1.0 + ulp, 1.0 + 3.0 * ulp, -1.0 - 3.0 * ulp, 0.5]);
+    let layers = [layer(&below, &[]), layer(&frame, &[])];
+    let image = c
+        .render_working_with_reference((4, 4), &layers, None, hdr())
+        .unwrap();
+    let even = 1.0 + 2.0 * ulp;
+    assert_eq!(image.pixels, [1.0, even, -even, 1.0].repeat(16));
 }
 
 #[test]
@@ -734,4 +773,99 @@ fn hdr_normal_overlay_checks_the_rounded_sum_even_when_hidden() {
         .render_working_with_reference((4, 4), &layers, None, hdr())
         .unwrap();
     assert_eq!(image.pixels, [65504.0, 32736.0, 32736.0, 1.0].repeat(16));
+
+    // 65512 rounds down to the largest finite half. The hidden 65520 above
+    // instead rounds up to infinity.
+    let below = linear_frame([65440.0; 3]);
+    let frame = working(4, 4, [32768.0, 0.0, 0.0, 0.75]);
+    let layers = [layer(&below, &[]), layer(&frame, &grade)];
+    let image = c
+        .render_working_with_reference((4, 4), &layers, None, hdr())
+        .unwrap();
+    assert_eq!(image.pixels, [65504.0, 16360.0, 16360.0, 1.0].repeat(16));
+}
+
+#[test]
+fn hdr_feathered_mask_multiplies_the_graded_overlay_and_its_alpha() {
+    let Some(c) = fallback() else { return };
+    let frame = working(8, 8, [4.0, -0.5, 0.125, 0.5]);
+    let clear = working(8, 8, [0.0; 4]);
+    let effects = [
+        exposure(1, 1000),
+        effect_with(
+            2,
+            "mask",
+            &[
+                ("shape_token", 1),
+                ("width_percent", 50),
+                ("height_percent", 100),
+                ("feather_percent", 100),
+            ],
+        ),
+    ];
+    let layers = [layer(&clear, &[]), layer(&frame, &effects)];
+    let mask = c
+        .render_matte_with_reference(
+            (8, 8),
+            &layers,
+            None,
+            MatteRenderTarget {
+                layer_index: 1,
+                clip: ClipId(1),
+                effect: EffectId(2),
+            },
+            hdr(),
+        )
+        .unwrap();
+    let image = c
+        .render_transparent_with_reference((8, 8), &layers, None, hdr())
+        .unwrap()
+        .image;
+    let row = 3 * 8;
+    assert_eq!(&mask[row..row + 8], &[0, 0, 128, 255, 255, 128, 0, 0]);
+    for x in [2, 5] {
+        let offset = 4 * (row + x);
+        assert_eq!(
+            &image.pixels[offset..offset + 4],
+            &[2.0, -0.25, 0.0625, 0.25]
+        );
+    }
+}
+
+#[test]
+fn four_affine_foreign_looks_round_only_after_the_last_mix() {
+    let Some(c) = fallback() else { return };
+    let source = mapped_cube(2, |[r, g, b]| [0.25 + 0.5 * b, 0.875 - 0.75 * g, 0.5 * r]);
+    let luts = TestLuts::build("cc8-repeated", &[source]);
+    let effects: Vec<_> = (1..=4).map(|id| creative_look(id, 1, 1, 3750)).collect();
+    let input = [-0.25, 2.0, 0.0625];
+    let gpu = render(&c, input, &effects, Some(luts.library()), hdr()).unwrap();
+    let look = |v| expected_look(v, WorkingSpace::Hdr2020, WorkingSpace::Sdr709, 1, 0.375);
+    let store = |rgb: [f64; 3]| rgb.map(|x| f16::from_f64(x).to_f64());
+    let mut fused = input.map(f64::from);
+    let mut rounded_each = fused;
+    for _ in &effects {
+        fused = look(fused);
+        rounded_each = store(look(rounded_each));
+    }
+    let expected = store(fused);
+    assert!((rounded_each[1] - expected[1]).abs() >= 1.0 / 1024.0);
+    close(gpu, expected, 0.0);
+}
+
+#[test]
+fn hdr_normal_overlay_blends_the_finished_blur_once() {
+    let Some(c) = fallback() else { return };
+    let frame = working(4, 4, [32768.0, 0.0, 0.5, 0.5]);
+    let below = working(4, 4, [0.0, 1.0, 0.0, 0.5]);
+    let effects = [
+        exposure(1, 1000),
+        effect_with(2, "gaussian_blur", &[("radius_basis_points", 2000)]),
+    ];
+    let layers = [layer(&below, &[]), layer(&frame, &effects)];
+    let image = c
+        .render_transparent_with_reference((4, 4), &layers, None, hdr())
+        .unwrap()
+        .image;
+    assert_eq!(image.pixels, [32768.0, 0.25, 0.5, 0.75].repeat(16));
 }
