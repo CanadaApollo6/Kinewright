@@ -85,6 +85,15 @@ fn audible_center(source: &Range<u64>, area: &Range<u64>) -> Option<u64> {
     (start < end).then(|| start.midpoint(end))
 }
 
+pub(super) fn toggle(saved: &SpectralCorrection) -> AudioEdit {
+    AudioEdit::SpectralRepair {
+        repair: Some(SpectralCorrection {
+            enabled: !saved.enabled,
+            ..saved.clone()
+        }),
+    }
+}
+
 fn edit(repair: Option<SpectralCorrection>) -> Action {
     Action::Edit(AudioEdit::SpectralRepair { repair })
 }
@@ -98,11 +107,13 @@ impl Section {
         }
     }
 
-    pub(super) fn reopen(&self) -> Self {
-        Self {
-            open: self.open,
-            editor: None,
+    pub(super) fn reopen(mut self, keep_draft: bool) -> Self {
+        if keep_draft {
+            self.discard_read();
+        } else {
+            self.editor = None;
         }
+        self
     }
 
     pub(super) fn show(
@@ -123,10 +134,7 @@ impl Section {
                     || audible_center(&audio.source, &saved.frames).is_some();
                 let label = if saved.enabled { "Bypass" } else { "Enable" };
                 if ui.add_enabled(allowed, egui::Button::new(label)).clicked() {
-                    action = Some(edit(Some(SpectralCorrection {
-                        enabled: !saved.enabled,
-                        ..saved.clone()
-                    })));
+                    action = Some(Action::Edit(toggle(saved)));
                 }
                 if ui.button("Remove").clicked() {
                     action = Some(edit(None));

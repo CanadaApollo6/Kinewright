@@ -69,6 +69,10 @@ enum Dispatch {
         recheck_studio: bool,
     },
     Sent(CommandToken),
+    Toggled {
+        revision: TimelineRevision,
+        document: Weak<Document>,
+    },
 }
 
 enum State {
@@ -157,12 +161,34 @@ impl View {
             }
     }
 
+    fn accepted_toggle(&self, op: &Operation, next: &Document) -> bool {
+        let Some(previous) = self.document.upgrade() else {
+            return false;
+        };
+        let Some(clip) = previous.clip(self.target.recording) else {
+            return false;
+        };
+        let Some(saved) = clip
+            .sample_audio()
+            .and_then(|audio| audio.spectral_repair())
+        else {
+            return false;
+        };
+        previous.asset(clip.asset) == next.asset(clip.asset)
+            && op.timeline(next.timeline_id()) == self.target.timeline
+            && op.edit()
+                == &Operation::EditSampleAudio {
+                    clip: clip.id,
+                    edit: spectrum::toggle(saved),
+                }
+    }
+
     fn open(
         project: &ProjectSession,
         target: Target,
         review_generation: u64,
         clip: &Clip,
-        previous: Option<&Self>,
+        previous: Option<Self>,
     ) -> Self {
         let state = if let Some(audio) = clip.sample_audio() {
             let end = audio.at + (audio.source.end - audio.source.start);
@@ -176,7 +202,7 @@ impl View {
             if let Some(Self {
                 state: State::Samples(panel, wave),
                 ..
-            }) = previous
+            }) = previous.as_ref()
             {
                 cursor = panel.position(audio).unwrap_or(cursor);
                 waveform.zoom = wave.zoom;
@@ -195,7 +221,14 @@ impl View {
             drawn: 0,
             state,
             spectrum: previous
-                .map(|view| view.spectrum.reopen())
+                .map(|view| {
+                    let keep_draft = matches!(view.dispatch,
+                        Dispatch::Toggled { revision, document }
+                            if revision == project.revision
+                                && document.ptr_eq(&Arc::downgrade(&project.document))
+                    );
+                    view.spectrum.reopen(keep_draft)
+                })
                 .unwrap_or_default(),
             error: None,
             dispatch: Dispatch::Idle,
@@ -229,6 +262,19 @@ impl SampleEditor {
             Ok(Event::MutationRefused { token, reason }) => (*token, Some(reason.to_string())),
             Ok(Event::RevisionConflict { token, .. }) => {
                 (*token, Some("Timeline changed. Retry the edit.".into()))
+            }
+            Ok(Event::DocumentChanged {
+                token,
+                doc,
+                revision,
+                last_op: Some(op),
+                ..
+            }) if *token == Some(sent) && view.accepted_toggle(op, doc) => {
+                view.dispatch = Dispatch::Toggled {
+                    revision: *revision,
+                    document: Arc::downgrade(doc),
+                };
+                return;
             }
             Ok(Event::DocumentChanged { token, .. }) => (*token, None),
             Err(refusal) => (refusal.token, Some(refusal.to_string())),
@@ -489,7 +535,7 @@ impl KinewrightApp {
                 }
                 view
             }
-            old => View::open(project, target, generation, clip, old.as_ref()),
+            old => View::open(project, target, generation, clip, old),
         }
     }
 

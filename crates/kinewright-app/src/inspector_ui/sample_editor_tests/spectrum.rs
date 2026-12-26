@@ -276,6 +276,10 @@ fn studio_repairs_the_admitted_recording_even_after_its_locator_changes() {
     draw(&mut ui);
     ui.click("Apply");
     assert_eq!(ui.audio(0).spectral_repair().unwrap().band_hz, 2930..3070);
+    ui.enter("spectral_db", "9.");
+    ui.click("Bypass");
+    assert!(!ui.audio(0).spectral_repair().unwrap().enabled);
+    assert_field(&mut ui, "spectral_db", "9.");
 }
 
 fn press_space(ui: &mut Inspector, playing: bool) {
@@ -548,4 +552,24 @@ fn outstanding_spectrum_finishes_across_source_revalidation() {
         "the original read must finish without restarting"
     );
     assert_field(&mut ui, "spectral_db", "21.5");
+}
+
+#[test]
+fn replacement_does_not_follow_a_toggle_into_undo_redo_or_another_selection() {
+    let mut ui = Inspector::new(saved);
+    ui.click("Spectral repair");
+    ui.enter("spectral_db", "12.");
+    ui.click("Bypass");
+    ui.app.undo();
+    ui.settle();
+    ui.app.redo();
+    ui.settle();
+    assert!(!ui.audio(0).spectral_repair().unwrap().enabled);
+    assert_field(&mut ui, "spectral_db", "30.0");
+    ui.enter("spectral_db", "12.");
+    ui.click("Enable");
+    ui.app.focused_mut().selected_clip = Some(AUDIO);
+    assert!(!plot_visible(&mut ui));
+    ui.click("Spectral repair");
+    assert_field(&mut ui, "spectral_db", "30.0");
 }
