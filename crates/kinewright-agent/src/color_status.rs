@@ -5630,6 +5630,10 @@ mod tests {
             0
         );
         assert_eq!(value["ordered_stage_names"].as_array().unwrap().len(), 8);
+        assert_eq!(
+            value["ordered_stage_names"][3],
+            "primaries_white_point_to_working_bt709"
+        );
     }
 
     /// MO1 N3: stills reach the source-colour incident path — the managed
@@ -5777,6 +5781,20 @@ mod tests {
         assert_eq!(active(&doc), true);
         doc.tracks[0].clips[0].enabled = false;
         assert_eq!(active(&doc), false);
+        doc.tracks[0].clips[0].enabled = true;
+        // The look is enabled only at local frame 50.
+        for (source, visible) in [(0..50, false), (50..51, true), (51..100, false)] {
+            doc.duration = TimeCode(source.end - source.start);
+            doc.tracks[0].clips[0].source_range = TimeCode(source.start)..TimeCode(source.end);
+            assert_eq!(active(&doc), visible, "{source:?}");
+        }
+        let mut replay = doc.tracks[0].clips[0].clone();
+        replay.id = ClipId(3);
+        replay.timeline_start = doc.duration;
+        replay.source_range = TimeCode(50)..TimeCode(51);
+        doc.tracks[0].clips.push(replay);
+        doc.duration.0 += 1;
+        assert_eq!(active(&doc), true);
     }
 
     #[test]
@@ -5800,6 +5818,10 @@ mod tests {
         );
         document.validate().unwrap();
         let value = color_context_value(TimelineRevision(1), &document);
+        assert_eq!(
+            value["ordered_stage_names"][3],
+            "primaries_white_point_to_working_bt2020"
+        );
         let source = &value["assets"][0]["source"];
         assert_eq!(source["raw_description"]["white_point"], "unknown");
         assert_eq!(

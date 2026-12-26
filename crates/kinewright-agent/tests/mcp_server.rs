@@ -196,10 +196,8 @@ async fn cc8_proof_follows_the_locked_input_and_labels_the_preview() {
         assert!(title.contains(expected), "{title}");
         let fingerprint = hdr_proof_hashes(manifest, locked);
         hashes.push(
-            fingerprint["before_rgba8_pixels_sha256"]
-                .as_str()
-                .unwrap()
-                .to_owned(),
+            ["before_rgba8_pixels_sha256", "after_rgba8_pixels_sha256"]
+                .map(|name| fingerprint[name].as_str().unwrap().to_owned()),
         );
         let qc = invoke_capability(
             &client,
@@ -214,9 +212,11 @@ async fn cc8_proof_follows_the_locked_input_and_labels_the_preview() {
         client.cancel().await.unwrap();
         server.shutdown();
     }
-    assert_ne!(hashes[0], hashes[1]);
-    assert_eq!(hashes[0], hashes[2]);
-    assert_ne!(hashes[0], hashes[3]);
+    for (position, image) in ["before", "after"].iter().enumerate() {
+        assert_ne!(hashes[0][position], hashes[1][position], "lock {image}");
+        assert_eq!(hashes[0][position], hashes[2][position], "restored {image}");
+        assert_ne!(hashes[0][position], hashes[3][position], "preview {image}");
+    }
     assert_ne!(measurements[0], measurements[1]);
     assert_eq!(measurements[0], measurements[2]);
     assert_eq!(measurements[0], measurements[3]);
@@ -258,6 +258,10 @@ fn proof_hlg_source() -> GeneratedMedia {
 fn hdr_proof_hashes(manifest: &serde_json::Value, locked: bool) -> &serde_json::Value {
     let profile = if locked { "pq_rec2020" } else { "hlg_rec2020" };
     assert_eq!(manifest["source_profile"], profile);
+    assert_eq!(
+        manifest["ordered_stage_names"][3],
+        "primaries_white_point_to_working_bt2020"
+    );
     assert_eq!(
         manifest["source"]["raw_description"]["transfer"],
         "arib_std_b67"
