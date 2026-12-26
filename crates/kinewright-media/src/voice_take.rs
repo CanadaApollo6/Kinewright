@@ -120,6 +120,21 @@ fn verify(
     check(cancel)
 }
 
+/// Encode a processed cut as 48 kHz stereo float WAV for project admission.
+///
+/// # Errors
+/// Refuses partial pairs, lengths outside 100 ms to 30 seconds, nonfinite
+/// samples and values outside the full-scale range.
+pub fn wav(samples: &[f32]) -> Result<Vec<u8>, MediaError> {
+    if !(9_600..=2_880_000).contains(&samples.len())
+        || !samples.len().is_multiple_of(2)
+        || !samples.iter().all(|s| (-1.0..=1.0).contains(s))
+    {
+        return Err(backend("Invalid voice take samples"));
+    }
+    Ok(stereo_wav_bytes(samples))
+}
+
 /// Save a 48 kHz interleaved stereo take for a local project. The returned
 /// asset has ID zero until the editor assigns or reuses the imported ID.
 ///
@@ -131,12 +146,7 @@ pub fn store(
     cancellation: &ExportCancellation,
 ) -> Result<MediaAsset, MediaError> {
     check(cancellation)?;
-    if !(9_600..=2_880_000).contains(&samples.len())
-        || !samples.len().is_multiple_of(2)
-        || !samples.iter().all(|s| (-1.0..=1.0).contains(s))
-    {
-        return Err(backend("Invalid voice take samples"));
-    }
+    let bytes = wav(samples)?;
     if !project.is_file() {
         return Err(backend("Save the project before isolating speech"));
     }
@@ -147,7 +157,6 @@ pub fn store(
             .ok_or_else(|| backend("Missing project folder"))?,
     )
     .map_err(backend)?;
-    let bytes = stereo_wav_bytes(samples);
     let digest = sha256_bytes(&bytes);
     check(cancellation)?;
     let assets = subdirectory(

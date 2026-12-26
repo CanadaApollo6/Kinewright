@@ -45,6 +45,7 @@ fn a_voice_take_ends_on_the_last_stereo_pair_and_reopens_as_normal_media() {
         crate::audio::read_positioned_stereo(&asset.path, None, 0..4_802, &cancel).unwrap();
     assert_eq!(actual.source_frames, Some(4_801));
     assert_eq!(&actual.samples[..2 * 4_801], &pcm);
+    assert_eq!(fs::read(&asset.path).unwrap(), wav(&pcm).unwrap());
     assert_eq!(fs::read(&project).unwrap(), b"unchanged");
 }
 
@@ -90,6 +91,7 @@ fn cancelled_invalid_and_out_of_range_takes_make_no_files() {
         (9_600, -1.01),
     ] {
         let pcm = vec![sample; len];
+        assert!(wav(&pcm).is_err());
         assert!(store(&file, &pcm, &ExportCancellation::default()).is_err());
     }
     let cancel = ExportCancellation::default();
