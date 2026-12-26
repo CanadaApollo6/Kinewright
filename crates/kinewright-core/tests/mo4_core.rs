@@ -2102,3 +2102,93 @@ fn speed_prefix_equal_fractional_origins_cancel_before_storing_sound_positions()
         })
     );
 }
+
+#[test]
+fn speed_prefix_the_linked_recording_keeps_its_saved_rounded_positions() {
+    let mut doc = project();
+    doc.fps = Rational::new(24000, 1001).unwrap();
+    for asset in &mut doc.media_pool {
+        asset.fps = Rational::new(5, 1).unwrap();
+    }
+    let picture = place(&mut doc, V1, 1, 0, 100);
+    let sound = place(&mut doc, A1, 2, 0, 100);
+    let mut exact = line(&[(-1, -209), (23, 4796), (959, 199991)], 959);
+    exact.fractions = Some(Box::new(TimeRemapFractions {
+        divisor: 24,
+        remainders: vec![11; 3],
+    }));
+    ramp(&mut doc, picture, &exact);
+    let rounded = line(&[(-1, -208), (23, 4797), (959, 199992)], 959);
+    ramp(&mut doc, sound, &rounded);
+    apply(
+        &mut doc,
+        &Operation::LinkClips {
+            clips: vec![picture, sound],
+        },
+    );
+    let original = doc.clone();
+    let before = shown(&doc);
+    assert_ne!(before[&(A1, 398)].1, before[&(V1, 398)].1);
+    edit_speed_line(&mut doc, |line| {
+        line.add_point(TimeCode(400)).unwrap();
+    });
+    let after = shown(&doc);
+    assert_eq!(after[&(A1, 398)], before[&(A1, 398)]);
+    assert_eq!(after, before);
+    let audio = &doc
+        .clip(sound)
+        .unwrap()
+        .time_remap
+        .as_ref()
+        .unwrap()
+        .curve
+        .keyframes;
+    assert!(audio.iter().any(|key| key.at == TimeCode(400)));
+    remove_speed_point(&mut doc, 400);
+    assert_eq!(doc, original);
+}
+
+#[test]
+fn speed_prefix_a_faster_linked_recording_cancels_fractional_origins_after_conversion() {
+    let mut doc = project();
+    doc.media_pool[0].fps = doc.fps;
+    doc.media_pool[1].fps = Rational::new(90, 1).unwrap();
+    let picture = place(&mut doc, V1, 1, 0, 5);
+    let sound = place(&mut doc, A1, 2, 1, 10);
+    for (clip, start, len, end) in [(picture, 0, 5, 2002), (sound, -1, 4, 6006)] {
+        let mut remap = line(&[(start, 0), (start + 4, end)], len);
+        remap.fractions = Some(Box::new(TimeRemapFractions {
+            divisor: u64::MAX,
+            remainders: vec![1; 2],
+        }));
+        ramp(&mut doc, clip, &remap);
+    }
+    apply(
+        &mut doc,
+        &Operation::LinkClips {
+            clips: vec![picture, sound],
+        },
+    );
+    let before = shown(&doc);
+    edit_speed_line(&mut doc, |line| {
+        line.add_point(TimeCode(2)).unwrap();
+    });
+    assert_eq!(shown(&doc), before);
+    let curve = doc.clip(sound).unwrap().time_remap.as_ref().unwrap();
+    assert_eq!(
+        curve
+            .curve
+            .keyframes
+            .iter()
+            .map(|key| (key.at.0, key.value))
+            .collect::<Vec<_>>(),
+        [(-1, 0), (1, 3003), (3, 6006)]
+    );
+    assert_eq!(
+        curve.fractions.as_deref(),
+        Some(&TimeRemapFractions {
+            divisor: u64::MAX,
+            remainders: vec![1; 3]
+        })
+    );
+}
