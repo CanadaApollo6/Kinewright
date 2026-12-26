@@ -1,0 +1,405 @@
+use super::*;
+use crate::{
+    bundle::BundleWriteAdmission, media_sandbox::observe_confined_probes, operation_actor::Core,
+    owned_inputs::OwnedInputRef,
+};
+use kinewright_core::{Command, Event, MAIN_TIMELINE, Track, TrackId, TrackKind};
+use kinewright_media::{
+    test_support::{TempDirectory, workspace_target_dir},
+    voice_take::wav,
+};
+use std::io::Read as _;
+
+fn edit(owner: &Ja1EditingSession, command: Command) {
+    let event = owner.core().request(command).unwrap();
+    assert!(matches!(event, Event::DocumentChanged { .. }), "{event:?}");
+}
+
+fn fixture(timeline: CompositeId) -> (TempDirectory, Ja1EditingSession, VoiceTakeTarget) {
+    let dir = TempDirectory::new_in(&workspace_target_dir(), "studio-voice");
+    let path = dir.path("sound.kinewright");
+    let core = Core::for_test(Document::default()).unwrap();
+    let mut owner =
+        Ja1EditingSession::activate(&path, BundleWriteAdmission::new_document(), &core, None)
+            .unwrap();
+    owner.save_active().unwrap();
+    let source = dir.path("recording.wav");
+    std::fs::write(&source, wav(&vec![0.25; 19_200]).unwrap()).unwrap();
+    let (asset, _) = owner.import_owned_media(&source).unwrap();
+    std::fs::remove_file(source).unwrap();
+    if timeline != MAIN_TIMELINE {
+        edit(
+            &owner,
+            Command::Do(Operation::AddComposite {
+                composite: timeline,
+                name: "Interview".into(),
+            }),
+        );
+    }
+    let frames = 101..4902;
+    edit(
+        &owner,
+        Command::DoBatch(vec![
+            Operation::AddTrack {
+                track: Track {
+                    id: TrackId(1),
+                    kind: TrackKind::Audio,
+                    clips: vec![],
+                    name: None,
+                    sync_lock: true,
+                },
+            }
+            .inside(timeline),
+            Operation::AddSampleAudio {
+                track: TrackId(1),
+                asset: asset.id,
+                at: 3203,
+                source: frames.clone(),
+                decoded_frames: 9600,
+            }
+            .inside(timeline),
+        ]),
+    );
+    owner.save_active().unwrap();
+    let target = VoiceTakeTarget {
+        timeline,
+        revision: core.change_id().unwrap().revision,
+        clip: ClipId(1),
+        source: asset.id,
+        frames,
+        fingerprint: asset.source_fingerprint,
+    };
+    (dir, owner, target)
+}
+
+fn take() -> Vec<u8> {
+    wav(&vec![-0.375; 9602]).unwrap()
+}
+
+#[test]
+fn nested_take_reopens_and_one_undo_restores_the_whole_cut() {
+    let (dir, mut owner, target) = fixture(CompositeId(1));
+    let before = owner.current_document().unwrap();
+    let bytes = take();
+    let (result, probes) = observe_confined_probes(|| owner.apply_voice_take(&target, &bytes));
+    result.unwrap();
+    assert!(probes > 0);
+    assert!(!owner.dirty().unwrap());
+    let after = owner.current_document().unwrap();
+    assert_eq!(after.media_pool.len(), 2);
+    assert_eq!(after.asset(target.source), before.asset(target.source));
+    let shot = after.composite_timeline(target.timeline).unwrap();
+    let clip = &shot.tracks[0].clips[0];
+    assert_eq!(clip.id, target.clip);
+    let audio = clip.sample_audio().unwrap();
+    assert_eq!(audio.at, 3203);
+    assert_eq!(audio.source, 0..4801);
+    assert_eq!(audio.decoded_frames, 4801);
+    let asset = after.asset(clip.asset).unwrap();
+    assert_ne!(asset.id, target.source);
+    assert_eq!(asset.kind, kinewright_core::MediaKind::Audio);
+    assert_eq!(
+        asset.source_fingerprint.content_sha256,
+        Some(kinewright_media::sha256_bytes(&bytes))
+    );
+    let pool = owner.core().history_pool().clone();
+    drop(owner);
+    let path = dir.path("sound.kinewright");
+    let mut reopened = Ja1EditingSession::open(&path, &pool).unwrap();
+    assert_eq!(reopened.current_document().unwrap(), after);
+    edit(&reopened, Command::Undo);
+    assert_eq!(reopened.current_document().unwrap(), before);
+    reopened.save_active().unwrap();
+    drop(reopened);
+    let reopened = Ja1EditingSession::open(&path, &pool).unwrap();
+    edit(&reopened, Command::Redo);
+    assert_eq!(reopened.current_document().unwrap(), after);
+    let inputs = reopened.current_inputs_ref().clone();
+    let manifest = reopened
+        .store()
+        .unwrap()
+        .read_input_manifest(&inputs)
+        .unwrap();
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|e| e.matches_media_asset(asset))
+        .unwrap()
+        .clone();
+    let mut lease = reopened
+        .store()
+        .unwrap()
+        .lease_input(&OwnedInputRef {
+            manifest_ref: inputs,
+            entry,
+        })
+        .unwrap();
+    let mut actual = vec![];
+    lease.read_to_end(&mut actual).unwrap();
+    assert_eq!(actual, bytes);
+}
+
+#[test]
+fn preparation_pins_the_extension_until_the_manual_lease_takes_over() {
+    let (_dir, mut owner, target) = fixture(MAIN_TIMELINE);
+    let document = owner.current_document().unwrap();
+    let inputs = owner.current_inputs_ref().clone();
+    let root = owner.root_sha256().unwrap();
+    let prepared = owner.prepare_voice_take(&target, &take()).unwrap();
+    assert_eq!(owner.current_document().unwrap(), document);
+    assert_eq!(owner.current_inputs_ref(), &inputs);
+    assert_eq!(owner.root_sha256().unwrap(), root);
+    assert_eq!(prepared.manifest.entries.len(), 2);
+    let asset = &prepared.asset;
+    assert!(asset.path.starts_with("studio/voice"));
+    assert!(asset.name.starts_with("Isolated voice"));
+    let operations = target.operations(&document, asset).unwrap();
+    assert_eq!(
+        operations,
+        vec![
+            Operation::AddAsset {
+                asset: asset.clone()
+            },
+            Operation::EditSampleAudio {
+                clip: target.clip,
+                edit: AudioEdit::ReplaceTake {
+                    asset: asset.id,
+                    decoded_frames: 4801
+                },
+            }
+        ]
+    );
+    owner
+        .active_bundle_mut()
+        .unwrap()
+        .collect_after_ack()
+        .unwrap();
+    let lease = owner
+        .issue_manual_lease_for_inputs("v".repeat(64), "t".repeat(64), &prepared)
+        .unwrap();
+    assert_eq!(lease.inputs, prepared.inputs_ref);
+    drop(prepared);
+    owner
+        .active_bundle_mut()
+        .unwrap()
+        .collect_after_ack()
+        .unwrap();
+    assert_eq!(owner.current_document().unwrap(), document);
+    assert_eq!(owner.current_inputs_ref(), &lease.inputs);
+    assert_eq!(owner.manual_input_context().unwrap().entries.len(), 2);
+}
+
+#[test]
+fn malformed_or_mismatched_wavs_never_reach_the_probe() {
+    let (_dir, mut owner, target) = fixture(MAIN_TIMELINE);
+    let root = owner.root_sha256().unwrap();
+    let inputs = owner.current_inputs_ref().clone();
+    let before = owner.core().change_id().unwrap();
+    let ((), probes) = observe_confined_probes(|| {
+        let mut refuse = |bytes: &[u8]| {
+            assert!(matches!(
+                owner.apply_voice_take(&target, bytes),
+                Err(BundleError::Unsupported(_))
+            ));
+        };
+        refuse(&[]);
+        refuse(&wav(&vec![0.25; 9600]).unwrap());
+        let mut bytes = take();
+        for offset in [0, 4, 8, 12, 16, 20, 22, 24, 28, 32, 34, 36, 40] {
+            bytes[offset] ^= 1;
+            refuse(&bytes);
+            bytes[offset] ^= 1;
+        }
+        bytes.push(0);
+        refuse(&bytes);
+        bytes.pop();
+        for sample in [f32::NAN, f32::INFINITY, 1.01, -1.01] {
+            bytes[44..48].copy_from_slice(&sample.to_le_bytes());
+            refuse(&bytes);
+        }
+    });
+    assert_eq!(probes, 0);
+    assert_eq!(owner.root_sha256().unwrap(), root);
+    assert_eq!(owner.current_inputs_ref(), &inputs);
+    assert_eq!(owner.core().change_id().unwrap(), before);
+}
+
+#[test]
+fn target_must_still_name_the_same_cut_in_the_live_saved_document() {
+    let (dir, mut owner, target) = fixture(MAIN_TIMELINE);
+    let root = owner.root_sha256().unwrap();
+    let bytes = take();
+    for changed in [
+        VoiceTakeTarget {
+            revision: TimelineRevision(0),
+            ..target.clone()
+        },
+        VoiceTakeTarget {
+            timeline: CompositeId(7),
+            ..target.clone()
+        },
+        VoiceTakeTarget {
+            clip: ClipId(7),
+            ..target.clone()
+        },
+        VoiceTakeTarget {
+            source: AssetId(7),
+            ..target.clone()
+        },
+        VoiceTakeTarget {
+            frames: 102..4903,
+            ..target.clone()
+        },
+        VoiceTakeTarget {
+            fingerprint: MediaSourceFingerprint::default(),
+            ..target.clone()
+        },
+    ] {
+        assert!(matches!(
+            owner.prepare_voice_take(&changed, &bytes),
+            Err(BundleError::HistoryChanged)
+        ));
+    }
+    let cut = owner.freeze_manual_barrier().unwrap();
+    assert!(owner.apply_voice_take(&target, &bytes).is_err());
+    owner.resume_manual_barrier(&cut).unwrap();
+    assert_eq!(owner.root_sha256().unwrap(), root);
+    let core = Core::for_test(owner.current_document().unwrap()).unwrap();
+    let mut unsaved = Ja1EditingSession::new(
+        dir.root(),
+        &core,
+        crate::storage_budget::StorageLimits::default(),
+    )
+    .unwrap();
+    assert!(
+        unsaved
+            .prepare_voice_take(
+                &VoiceTakeTarget {
+                    revision: core.change_id().unwrap().revision,
+                    ..target
+                },
+                &bytes
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn replaced_owned_recording_aborts_the_take_before_issuer_publication() {
+    let (dir, mut owner, target) = fixture(MAIN_TIMELINE);
+    let object = dir
+        .path("sound.kinewright-assets/studio/objects")
+        .join(target.fingerprint.content_sha256.as_ref().unwrap());
+    let mut different = std::fs::read(&object).unwrap();
+    different[44] ^= 1;
+    let root = owner.root_sha256().unwrap();
+    let inputs = owner.current_inputs_ref().clone();
+    let before = owner.core().change_id().unwrap();
+    let result = crate::io_observer::at_barrier(
+        "import_chunk_streamed",
+        move || {
+            std::fs::write(&object, &different).unwrap();
+        },
+        || owner.apply_voice_take(&target, &take()),
+    );
+    assert!(result.is_err());
+    assert!(owner.prepare_voice_take(&target, &take()).is_err());
+    assert_eq!(owner.core().change_id().unwrap(), before);
+    assert_eq!(owner.root_sha256().unwrap(), root);
+    assert_eq!(owner.current_inputs_ref(), &inputs);
+}
+
+#[test]
+fn refused_replacement_does_not_publish_an_asset_or_an_issuer() {
+    let (_dir, mut owner, mut target) = fixture(MAIN_TIMELINE);
+    edit(
+        &owner,
+        Command::Do(Operation::EditSampleAudio {
+            clip: target.clip,
+            edit: AudioEdit::SpectralRepair {
+                repair: Some(kinewright_core::SpectralCorrection {
+                    frames: 180..240,
+                    band_hz: 110..250,
+                    attenuation_tenth_db: 80,
+                    enabled: true,
+                }),
+            },
+        }),
+    );
+    owner.save_active().unwrap();
+    let before = owner.core().change_id().unwrap();
+    target.revision = before.revision;
+    let inputs = owner.current_inputs_ref().clone();
+    let root = owner.root_sha256().unwrap();
+    assert!(owner.apply_voice_take(&target, &take()).is_err());
+    assert_eq!(owner.core().change_id().unwrap(), before);
+    assert_eq!(owner.current_document().unwrap().media_pool.len(), 1);
+    assert_eq!(owner.current_inputs_ref(), &inputs);
+    assert_eq!(owner.root_sha256().unwrap(), root);
+}
+
+#[test]
+fn identical_takes_have_distinct_asset_ids_and_share_owned_bytes() {
+    let (_dir, mut owner, target) = fixture(MAIN_TIMELINE);
+    let bytes = take();
+    owner.apply_voice_take(&target, &bytes).unwrap();
+    let before = owner.current_document().unwrap();
+    let first = before
+        .asset(before.clip(target.clip).unwrap().asset)
+        .unwrap();
+    let next = VoiceTakeTarget {
+        revision: owner.core().change_id().unwrap().revision,
+        source: first.id,
+        fingerprint: first.source_fingerprint.clone(),
+        frames: 0..4801,
+        ..target
+    };
+    owner.apply_voice_take(&next, &bytes).unwrap();
+    let after = owner.current_document().unwrap();
+    let second = after.asset(after.clip(next.clip).unwrap().asset).unwrap();
+    assert_ne!(first.id, second.id);
+    assert_eq!(first.path, second.path);
+    assert_eq!(first.name, second.name);
+    let inputs = owner.manual_input_context().unwrap();
+    let object = |asset| {
+        &inputs
+            .entries
+            .iter()
+            .find(|entry| entry.matches_media_asset(asset))
+            .unwrap()
+            .object
+    };
+    assert_eq!(object(first), object(second));
+    edit(&owner, Command::Undo);
+    assert_eq!(owner.current_document().unwrap(), before);
+}
+
+#[test]
+fn an_edit_during_import_survives_without_a_partial_take() {
+    let (_dir, mut owner, mut target) = fixture(MAIN_TIMELINE);
+    let root = owner.root_sha256().unwrap();
+    let inputs = owner.current_inputs_ref().clone();
+    let core = owner.core().clone();
+    let result = crate::io_observer::at_barrier(
+        "import_chunk_streamed",
+        move || {
+            let change = Operation::SetTrackSyncLock {
+                track: TrackId(1),
+                locked: false,
+            };
+            assert!(matches!(
+                core.request(Command::Do(change)).unwrap(),
+                Event::DocumentChanged { .. }
+            ));
+        },
+        || owner.apply_voice_take(&target, &take()),
+    );
+    assert!(matches!(result, Err(BundleError::HistoryChanged)));
+    let edited = owner.current_document().unwrap();
+    assert!(!edited.tracks[0].sync_lock);
+    assert_eq!(edited.media_pool.len(), 1);
+    target.revision = owner.core().change_id().unwrap().revision;
+    assert!(owner.apply_voice_take(&target, &take()).is_err());
+    assert_eq!(owner.root_sha256().unwrap(), root);
+    assert_eq!(owner.current_inputs_ref(), &inputs);
+}

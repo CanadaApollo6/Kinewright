@@ -26,6 +26,8 @@ mod manual;
 mod ordinary_copy;
 pub use ordinary_copy::{OrdinaryCopy, OrdinaryCopyError};
 mod owned_media;
+mod voice_take;
+pub use voice_take::VoiceTakeTarget;
 mod release;
 pub use manual::{ManualAuthority, ManualHistoryCommit, ManualRecoveryEndpoint};
 mod recovery;
