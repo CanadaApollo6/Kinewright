@@ -780,9 +780,9 @@ fn long_split_and_slip_share_the_interior_and_read_only_the_missing_ends() {
 fn a_trim_reads_its_opening_once_even_if_the_edge_reservation_merges_overview_peaks() {
     use kinewright_media::test_support::wav_f32;
 
-    let mut pcm = vec![0.; 524_288];
-    pcm[..4].copy_from_slice(&[-1., 0.75, 0., -0.5]);
-    let file = GeneratedMedia::from_bytes("timeline-edge", "wav", &wav_f32(&pcm, 48_000, 1));
+    let mut pcm = vec![0.; 524_288 * 2];
+    pcm[..8].copy_from_slice(&[-1., 1., 0.75, 0., 0., 0., 0., -0.5]);
+    let file = GeneratedMedia::from_bytes("timeline-edge", "wav", &wav_f32(&pcm, 48_000, 2));
     let mut doc = sample_document(std::slice::from_ref(&file), 524_288);
     let original = doc.tracks[0].clips[0].clone();
     Operation::EditSampleAudio {
