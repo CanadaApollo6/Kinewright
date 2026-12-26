@@ -441,7 +441,7 @@ impl RoomToneStore {
         let frames = requested_sample_frames / ROOM_TONE_SAMPLE_FRAMES_PER_ASSET_FRAME;
         let sample_frames = frames * ROOM_TONE_SAMPLE_FRAMES_PER_ASSET_FRAME;
         let kept = usize::try_from(sample_frames * channels).unwrap_or(samples.len());
-        let bytes = room_tone_wav_bytes(&samples[..kept]);
+        let bytes = stereo_wav_bytes(&samples[..kept]);
         let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let sha256 = sha256_bytes(&bytes);
         let destination = self.path_for(&sha256)?;
@@ -736,7 +736,7 @@ const fn milliseconds_of(sample_frames: u64) -> u64 {
 /// equivalence with the fixture helper is pinned by
 /// `the_store_wav_is_byte_identical_to_the_fixture_writer`.
 #[must_use]
-fn room_tone_wav_bytes(samples: &[f32]) -> Vec<u8> {
+pub(crate) fn stereo_wav_bytes(samples: &[f32]) -> Vec<u8> {
     let data_length = u32::try_from(samples.len() * 4).unwrap_or(u32::MAX);
     let channels = ROOM_TONE_CHANNELS;
     let rate = ROOM_TONE_SAMPLE_RATE;
@@ -1147,7 +1147,7 @@ mod tests {
         let kept = usize::try_from(MINIMUM_CAPTURE_SAMPLE_FRAMES).unwrap() * 2;
         assert_eq!(
             fs::read(&capture.path).unwrap(),
-            room_tone_wav_bytes(&samples[..kept]),
+            stereo_wav_bytes(&samples[..kept]),
         );
     }
 
@@ -1170,7 +1170,7 @@ mod tests {
     fn the_store_wav_is_byte_identical_to_the_fixture_writer() {
         let samples = capture_samples(MINIMUM_CAPTURE_SAMPLE_FRAMES);
         assert_eq!(
-            room_tone_wav_bytes(&samples),
+            stereo_wav_bytes(&samples),
             wav_f32(&samples, ROOM_TONE_SAMPLE_RATE, ROOM_TONE_CHANNELS),
             "the store and the fixture helper must write the same bytes, or the seam \
              lanes would be measuring a different file from the one the product writes",
@@ -1301,10 +1301,7 @@ mod tests {
         let again = store.write_capture(&samples).unwrap();
         assert_eq!(again.sha256, capture.sha256);
         assert!(!again.already_present);
-        assert_eq!(
-            fs::read(&capture.path).unwrap(),
-            room_tone_wav_bytes(&samples)
-        );
+        assert_eq!(fs::read(&capture.path).unwrap(), stereo_wav_bytes(&samples));
         assert_eq!(
             store.availability(&capture.sha256).kind,
             RoomToneAvailabilityKind::Verified
@@ -1389,7 +1386,7 @@ mod tests {
         assert!(!capture.already_present);
 
         let channels = usize::from(ROOM_TONE_CHANNELS);
-        let expected = room_tone_wav_bytes(&samples[48_000 * channels..144_000 * channels]);
+        let expected = stereo_wav_bytes(&samples[48_000 * channels..144_000 * channels]);
         assert_eq!(fs::read(&capture.path).unwrap(), expected);
         assert_eq!(capture.sha256, sha256_bytes(&expected));
 
@@ -1488,8 +1485,8 @@ mod tests {
         fs::create_dir_all(store.room_tone_dir()).unwrap();
         let outside = temporary.path("outside.wav");
         let samples = capture_samples(MINIMUM_CAPTURE_SAMPLE_FRAMES);
-        fs::write(&outside, room_tone_wav_bytes(&samples)).unwrap();
-        let digest = crate::sha256::sha256_bytes(&room_tone_wav_bytes(&samples));
+        fs::write(&outside, stereo_wav_bytes(&samples)).unwrap();
+        let digest = crate::sha256::sha256_bytes(&stereo_wav_bytes(&samples));
         std::os::unix::fs::symlink(&outside, store.path_for(&digest).unwrap()).unwrap();
 
         assert_eq!(
