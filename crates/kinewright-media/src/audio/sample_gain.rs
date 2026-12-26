@@ -16,9 +16,11 @@ impl SampleGain {
     pub(super) fn new(audio: &SampleAudio, rate: u32) -> Option<Self> {
         let shape = audio.envelope()?;
         Some(Self {
-            origin: rescale_audio_sample(audio.at, rate),
+            // Anchor the original envelope, even if a moved piece puts its
+            // beginning before project zero.
+            origin: rescale_audio_sample(audio.at.saturating_sub(shape.offset), rate),
             length: shape.length,
-            offset: shape.offset,
+            offset: shape.offset.saturating_sub(audio.at),
             fade_in: shape.fade_in,
             fade_out: shape.fade_out,
             anchors: shape

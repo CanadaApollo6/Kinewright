@@ -251,15 +251,18 @@ fn certified_recording_count_and_late_seek_do_not_need_a_locator() {
     assert!(lease.was_missed());
 }
 
-fn device_recording() -> GeneratedMedia {
+fn device_recording(seconds: u32) -> (GeneratedMedia, Document) {
     crate::initialize_ffmpeg().unwrap();
-    let pcm = (0..48_000)
+    let pcm = (0..48_000 * seconds)
         .flat_map(|n| {
             let value = f32::from(u8::try_from(n % 239 + 1).unwrap()) / 512.0;
             [value, -value]
         })
         .collect::<Vec<_>>();
-    GeneratedMedia::from_bytes("device-split", "wav", &wav_f32(&pcm, 48_000, 2))
+    let media = GeneratedMedia::from_bytes("device-split", "wav", &wav_f32(&pcm, 48_000, 2));
+    let mut doc = fixture(media.path(), false);
+    doc.media_pool[0].duration = TimeCode(25 * i64::from(seconds));
+    (media, doc)
 }
 
 fn playback(doc: &Document, frame: i64, rate: u32) -> Vec<f32> {
@@ -270,9 +273,7 @@ fn playback(doc: &Document, frame: i64, rate: u32) -> Vec<f32> {
 }
 
 fn check_device_split(at: u64, source: std::ops::Range<u64>, cut: u64, rate: u32, shaped: bool) {
-    let recording = device_recording();
-    let mut doc = fixture(recording.path(), false);
-    doc.media_pool[0].duration = TimeCode(25);
+    let (_recording, mut doc) = device_recording(1);
     put_recording(&mut doc, at, source, 48_000);
     if shaped {
         edit(
@@ -294,6 +295,10 @@ fn check_device_split(at: u64, source: std::ops::Range<u64>, cut: u64, rate: u32
             },
         );
     }
+    compare_split(doc, cut, rate, &[0, 1, 2, 7, 8]);
+}
+
+fn compare_split(mut doc: Document, cut: u64, rate: u32, seeks: &[i64]) {
     let whole = playback(&doc, 0, rate);
     assert!(whole.iter().any(|&v| v > 0.1));
     let compare = |doc: &Document, frame| {
@@ -301,21 +306,18 @@ fn check_device_split(at: u64, source: std::ops::Range<u64>, cut: u64, rate: u32
         let expected = &whole[2 * start..];
         let actual = playback(doc, frame, rate);
         assert_eq!(expected.len(), actual.len());
-        for (i, (a, b)) in expected
-            .chunks_exact(2)
-            .zip(actual.chunks_exact(2))
-            .enumerate()
-        {
+        for (i, (a, b)) in expected.iter().zip(&actual).enumerate() {
             assert_eq!(
-                a,
-                b,
-                "{rate} Hz, cut {cut}, seek {frame}, sample {}",
-                start + i
+                a.to_bits(),
+                b.to_bits(),
+                "{rate} Hz, cut {cut}, seek {frame}, sample {}, channel {}: {a} vs {b}",
+                start + i / 2,
+                i % 2
             );
         }
     };
     edit(&mut doc, 1, AudioEdit::Split { at: cut });
-    for frame in [0, 1, 2, 7, 8] {
+    for &frame in seeks {
         compare(&doc, frame);
     }
     edit(&mut doc, 1, AudioEdit::Join { right: ClipId(2) });
@@ -351,6 +353,39 @@ fn device_split_preserves_offsets_at_all_rates() {
 }
 
 #[test]
+fn device_split_after_a_trim_and_move_keeps_the_fade_on_a_late_seek() {
+    let (_recording, mut doc) = device_recording(2);
+    put_recording(&mut doc, 0, 0..96_000, 96_000);
+    edit(
+        &mut doc,
+        1,
+        AudioEdit::Shape {
+            fade_in: 72_000,
+            fade_out: 24_000,
+            gain: Vec::new(),
+        },
+    );
+    edit(
+        &mut doc,
+        1,
+        AudioEdit::Trim {
+            source: 1803..96_000,
+        },
+    );
+    edit(
+        &mut doc,
+        1,
+        AudioEdit::Move {
+            track: TrackId(1),
+            at: 1,
+        },
+    );
+    for rate in [44_100, 48_000, 96_000] {
+        compare_split(doc.clone(), 64_064, rate, &[0, 39, 40, 41, 55]);
+    }
+}
+
+#[test]
 fn device_split_keeps_one_sample_pieces_around_an_impulse() {
     crate::initialize_ffmpeg().unwrap();
     let mut pcm = vec![0.0; 8009 * 2];
@@ -378,9 +413,7 @@ fn device_split_keeps_one_sample_pieces_around_an_impulse() {
 
 #[test]
 fn device_interval_rounding_to_zero_does_not_add_a_picture_of_silence() {
-    let recording = device_recording();
-    let mut doc = fixture(recording.path(), false);
-    doc.media_pool[0].duration = TimeCode(25);
+    let (_recording, mut doc) = device_recording(1);
     put_recording(&mut doc, 0, 0..1, 48_000);
     assert!(playback(&doc, 0, 44_100).is_empty());
     assert_eq!(playback(&doc, 0, 48_000).len(), 2);

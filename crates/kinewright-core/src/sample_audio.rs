@@ -234,16 +234,24 @@ impl AudioSampleSpan {
                     .at
                     .saturating_add(audio.source.end.saturating_sub(audio.source.start)),
             );
-            let first = project_start.clamp(start, end);
+            // The covering picture can start later on the device clock than
+            // its first edit sample. Only a shorter request trims the start.
+            let first = if project.start == clip.timeline_start {
+                start
+            } else {
+                project_start.clamp(start, end)
+            };
             let last = project_end.clamp(first, end);
-            let origin = scale(audio.source.start);
+            // A cut advances both clocks equally. Scale their displacement
+            // once so both pieces read the same source at their shared edge.
+            let project_origin = scale(audio.at.saturating_sub(audio.source.start));
+            let source_origin = scale(audio.source.start.saturating_sub(audio.at));
+            let source_at = |sample: u64| source_origin.saturating_add(sample - project_origin);
             return Self {
                 project_start: first,
                 project_end: last,
-                source_start: origin.saturating_add(first - start),
-                source_end: origin
-                    .saturating_add(last - start)
-                    .min(scale(audio.source.end)),
+                source_start: source_at(first),
+                source_end: source_at(last),
             };
         }
         Self {
@@ -315,9 +323,13 @@ impl Timeline<'_> {
                 let Ok(span) = audio.project() else {
                     return boundary;
                 };
-                last = last.max(rescale_audio_sample(span.end, output_rate));
+                last = last.max(span.end);
             }
         }
-        if last == 0 { boundary } else { last }
+        if last == 0 {
+            boundary
+        } else {
+            rescale_audio_sample(last, output_rate)
+        }
     }
 }
