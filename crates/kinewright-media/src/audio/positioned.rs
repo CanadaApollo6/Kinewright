@@ -19,6 +19,7 @@ pub(crate) const MAX_SEEK_FRAME: u64 = i64::MAX as u64 / 1_000_000 * RATE;
 // Give history-dependent codecs (notably AAC noise synthesis) the same
 // preroll for a frame regardless of the requested rectangle.
 const BLOCK: u64 = 30 * RATE;
+pub(super) const MAX_TAIL_BYTES: u64 = 256 * 1024;
 
 pub(crate) struct PositionedStereo {
     pub samples: Vec<f32>,
@@ -225,7 +226,11 @@ impl Stream {
                 }
                 BlockEnd::Reopen => return Ok(None),
                 BlockEnd::Eof(end) => return Ok(Some(end)),
-                BlockEnd::RetryAt(earlier) if earlier < from => {
+                // A disputed landing must never turn a late edit into
+                // a synchronous decode of the entire recording.
+                BlockEnd::RetryAt(earlier)
+                    if earlier < from && target.saturating_sub(earlier) <= BLOCK =>
+                {
                     output.fill(0.0);
                     from = earlier;
                     options.run_origin = Some(earlier);
@@ -321,7 +326,12 @@ impl AudioDecoder {
                 {
                     return Err(uncertain());
                 }
-                if window.run_start >= window.range.end || window.through > window.range.end {
+                // A future packet proves silence. Keep it for the next
+                // chunk so a long gap does not restart the codec repeatedly.
+                if window.through > window.range.end
+                    || (window.run_start >= window.range.end
+                        && window.range.end == self.end_sample.cast_signed())
+                {
                     return Ok(BlockEnd::Reopen);
                 }
                 self.start_resampler(&decoded)?;
@@ -337,7 +347,7 @@ impl AudioDecoder {
                 {
                     // A rare oversized packet can be decoded again instead
                     // of retaining an unbounded buffer between mix chunks.
-                    if converted.samples() > 32_768 {
+                    if converted.data(0).len() as u64 * 2 > MAX_TAIL_BYTES {
                         return Ok(BlockEnd::Reopen);
                     }
                     state.tail = Some((start, converted));
