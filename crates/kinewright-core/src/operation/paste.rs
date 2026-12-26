@@ -106,7 +106,10 @@ pub(super) fn apply(
 }
 
 /// Where the first clip starts, and how long all of them last together.
-fn extent(timeline: Timeline<'_>, pasted: &[PastedClip]) -> Result<(TimeCode, TimeCode), OpError> {
+pub(crate) fn extent(
+    timeline: Timeline<'_>,
+    pasted: &[PastedClip],
+) -> Result<(TimeCode, TimeCode), OpError> {
     let mut start = TimeCode(i64::MAX);
     let mut end = TimeCode::ZERO;
     for PastedClip { clip, .. } in pasted {
