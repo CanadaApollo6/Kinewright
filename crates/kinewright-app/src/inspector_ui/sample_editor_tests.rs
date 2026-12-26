@@ -64,6 +64,7 @@ fn linked(root: &TempDirectory) -> Document {
             kind: MediaKind::AudioVideo,
             resolution: Some((160, 90)),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         }],
         fps,
