@@ -154,6 +154,12 @@ A mask that never shows a window, by its stored count or by keys on it, takes no
 `window3_*` or `combine_token`: nothing would show it until windows appeared. An edit that writes
 one is refused and asks for `window_count` first, and copying a mask leaves such values behind.
 
+The last window takes all of these values with it, by value and by keys. That is any edit after
+which neither the stored count nor a key on it shows a window: a count of 0, keys that are all 0,
+or the last such key removed. One undo brings them back. Lowering the count to 1 or more keeps
+the values of the windows above it, as colour windows do. Values that a project file holds
+without showing them stay as they are until the mask gets windows, and are dropped then.
+
 **Older masks do not change.** A mask without `window_count` is saved and drawn as before.
 Adding a window to one, or dragging it in the viewer, first turns its shape into window 0
 in the same undo step. The window looks like the shape at every frame, not only at the keys.
@@ -168,7 +174,8 @@ in the same undo step. The window looks like the shape at every frame, not only 
   keys, and keys hold whole numbers. While a value moves, the window can be off by half a
   percent of what that value measures, plus two hundredths of a percent. At rest it is off by
   one hundredth of a percent at most, the smallest step a window can store.
-- Window 0 starts upright, not inverted and joined by union, whatever an older one left there.
+- Window 0 starts upright, not inverted and joined by union. Nothing that older windows left on
+  the mask is kept.
 
 ### Following a track
 
@@ -190,7 +197,8 @@ to soften its edge. "Matte" shows the mask itself, white where the clip is there
 with keys is keyed at the playhead. One drag is one undo step.
 
 The open tool is kept for each project and is not saved. It closes when its clip or effect goes,
-and never passes to another effect that is given the same number. A drag ends when another
+and never passes to another effect that is given the same number, by an edit or by undoing or
+redoing one. Other edits, before and after such a one, leave it open. A drag ends when another
 project takes the focus.
 
 ### For an agent
