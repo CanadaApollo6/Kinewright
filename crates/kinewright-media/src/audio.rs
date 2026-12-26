@@ -5508,7 +5508,9 @@ impl OpenedStream {
                 .then(|| Recording::new(path, options.source, None, 0))
                 .flatten();
             let opened = Self::open(path, output_rate, start_sample, options)?;
-            if opened.seek == 0 || !opened.stream.needs_index {
+            // A backward stamp can dispute an edit even in the first packet.
+            // Playback still opens directly at the start of the file.
+            if !opened.stream.needs_index || (!options.positioned && opened.seek == 0) {
                 return Ok((opened, None));
             }
             let Some(recording) = recording else {
@@ -5661,6 +5663,17 @@ impl AudioDecoder {
     ) -> Result<Self, MediaError> {
         let (mut opened, index) =
             OpenedStream::open_indexed(path, output_rate, range.start, options)?;
+        if options.positioned
+            && let Some(first) = index.as_ref().and_then(|i| i.disputed_from)
+        {
+            let base = ffmpeg::Rational(1, i32::try_from(opened.stream.rate).map_err(backend)?);
+            let boundary = nearest_sample(first, base, output_rate)
+                .checked_add(opened.edit_offset.unwrap_or(0))
+                .ok_or_else(positioned::uncertain)?;
+            if boundary < i64::try_from(range.end).map_err(backend)? {
+                return Err(positioned::uncertain());
+            }
+        }
         // A zero seek can discard codec preroll (including AAC's first
         // overlap frame). Opening at the beginning must decode those packets.
         let mut begun = Begun::AtStart;

@@ -36,8 +36,9 @@ use crate::{
 // Bump for any change to how packets are counted or stored.
 const VERSION: u32 = 1;
 const MAGIC: &[u8; 8] = b"KWPKTS01";
-// Same encoding, different sample positions. The source names are hex digests.
-const EDIT_PREFIX: &str = "spectral-v1-";
+const DISPUTED_MAGIC: &[u8; 8] = b"KWPKTE02";
+// The edit index uses a separate clock and can record a backward timestamp.
+const EDIT_PREFIX: &str = "spectral-v2-";
 const MAX_FILES: usize = 512;
 const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 /// A day of 20 ms packets, or 64 MiB. A file with more is placed by its
@@ -61,20 +62,30 @@ const MAX_WORKERS: usize = 2;
 /// The sample number at the end of every audio packet, by its byte position.
 /// Empty when the packets cannot be counted, so timestamps have to do.
 #[derive(Default)]
-pub(super) struct PacketIndex(Vec<(u64, i64)>);
+pub(super) struct PacketIndex {
+    ends: Vec<(u64, i64)>,
+    /// First native sample for which two packets can claim the same time.
+    pub(super) disputed_from: Option<i64>,
+}
 
 impl PacketIndex {
     pub(super) fn bytes(&self) -> u64 {
-        std::mem::size_of_val(self.0.as_slice()) as u64
+        std::mem::size_of_val(self.ends.as_slice()) as u64
     }
 
     /// Steady packets repeat their length, so most entries take three bytes.
     /// `None` for timestamps so absurd that they cannot be told apart.
     fn encode(&self) -> Option<Vec<u8>> {
-        let mut bytes = MAGIC.to_vec();
-        push_number(&mut bytes, self.0.len() as u64);
+        let mut bytes = if let Some(first) = self.disputed_from {
+            let mut header = DISPUTED_MAGIC.to_vec();
+            push_number(&mut header, zigzag(first));
+            header
+        } else {
+            MAGIC.to_vec()
+        };
+        push_number(&mut bytes, self.ends.len() as u64);
         let (mut position, mut end, mut length) = (0, 0, 0);
-        for (next, next_end) in &self.0 {
+        for (next, next_end) in &self.ends {
             let next_length = next_end.checked_sub(end)?;
             push_number(&mut bytes, next.checked_sub(position)?);
             push_number(&mut bytes, zigzag(next_length.checked_sub(length)?));
@@ -84,7 +95,12 @@ impl PacketIndex {
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
-        let mut rest = bytes.strip_prefix(MAGIC)?;
+        let (mut rest, disputed_from) = if let Some(mut rest) = bytes.strip_prefix(DISPUTED_MAGIC) {
+            let first = unzigzag(take_number(&mut rest)?);
+            (rest, Some(first))
+        } else {
+            (bytes.strip_prefix(MAGIC)?, None)
+        };
         let count = usize::try_from(take_number(&mut rest)?).ok()?;
         if count > MAX_PACKETS || count > rest.len() / 2 {
             return None;
@@ -97,7 +113,10 @@ impl PacketIndex {
             end = end.checked_add(length)?;
             entries.push((position, end));
         }
-        rest.is_empty().then_some(Self(entries))
+        rest.is_empty().then_some(Self {
+            ends: entries,
+            disputed_from,
+        })
     }
 }
 
@@ -161,17 +180,17 @@ impl PacketCursor {
         let next = if self.began {
             self.at.map(|at| at + 1)
         } else {
-            Some(self.index.0.partition_point(|(at, _)| *at < position))
+            Some(self.index.ends.partition_point(|(at, _)| *at < position))
         };
         self.began = true;
         self.at = next.filter(|next| {
-            (self.index.0.get(*next)).is_some_and(|(expected, _)| *expected == position)
+            (self.index.ends.get(*next)).is_some_and(|(expected, _)| *expected == position)
         });
     }
 
     /// The sample number just after the last packet noted.
     pub(super) fn end(&self) -> Option<i64> {
-        self.index.0.get(self.at?).map(|(_, end)| *end)
+        self.index.ends.get(self.at?).map(|(_, end)| *end)
     }
 }
 
@@ -705,7 +724,7 @@ struct Packet {
 enum PacketClock {
     Playback(SampleClock),
     Edit(Run),
-    Ambiguous,
+    Ambiguous(i64),
 }
 
 /// Numbers packets while a read from the start of the file passes them.
@@ -843,15 +862,21 @@ impl PacketCount {
                 start.saturating_add(samples)
             }
             PacketClock::Edit(run) => {
-                // A later overlap cannot move the samples we already placed.
-                // Leave the suffix unnumbered so reads reaching it refuse.
+                // A packet can move back into the preceding packet. A read
+                // ending there may never decode this conflicting packet.
                 let Ok(end) = run.advance(packet.stamp, samples) else {
-                    *clock = PacketClock::Ambiguous;
+                    let next = ends.last().map_or(i64::MIN, |&(_, end)| end);
+                    *clock = PacketClock::Ambiguous(packet.stamp.unwrap_or(next).min(next));
                     return Ok(());
                 };
                 end
             }
-            PacketClock::Ambiguous => return Ok(()),
+            PacketClock::Ambiguous(first) => {
+                if let Some(stamp) = packet.stamp {
+                    *first = (*first).min(stamp);
+                }
+                return Ok(());
+            }
         };
         let ordered = ends.last().is_none_or(|(last, _)| *last <= packet.position);
         if packet.position == u64::MAX || !ordered || ends.len() == MAX_PACKETS {
@@ -875,7 +900,14 @@ impl PacketCount {
         let ends = self.ends.filter(|_| self.clock.is_some());
         let mut ends = ends.unwrap_or_default();
         ends.shrink_to_fit();
-        self.counting.finish(PacketIndex(ends))
+        let disputed_from = match self.clock {
+            Some((PacketClock::Ambiguous(first), _)) => Some(first),
+            _ => None,
+        };
+        self.counting.finish(PacketIndex {
+            ends,
+            disputed_from,
+        })
     }
 }
 

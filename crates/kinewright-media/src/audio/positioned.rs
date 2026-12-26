@@ -25,7 +25,7 @@ pub(crate) struct PositionedStereo {
     pub source_frames: Option<u64>,
 }
 
-fn uncertain() -> MediaError {
+pub(super) fn uncertain() -> MediaError {
     MediaError::Backend("Cannot determine audio sample position".into())
 }
 
