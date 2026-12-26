@@ -729,6 +729,7 @@ impl NumericFamily {
                 resolution: None,
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             });
             let mut clip = document.tracks[0].clips.remove(0);

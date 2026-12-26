@@ -32,7 +32,7 @@ use ffmpeg_next as ffmpeg;
 use kinewright_core::{
     AssetId, ColorBitDepth, ColorDescription, DECODED_RANGE_EXCEPTION_BASIS_POINTS,
     DELIVERY_RGB_EXTREMES_NOTE, DeliveryBudgets, DeliveryChannelDifference, DeliveryColorError,
-    DeliveryComparison, DeliveryEncodeDepth, DeliveryTagCheck, DeliveryTagSource,
+    DeliveryComparison, DeliveryEncodeDepth, DeliveryLane, DeliveryTagCheck, DeliveryTagSource,
     DeliveryVerification, DeliveryVerificationError, DeliveryVerificationRequest, Document,
     ExportSettings, FrameRounding, MediaError, PlaneLegalExcursion, QaSeverity, Rational, TimeCode,
     YCBCR_CHROMA_LEGAL_HIGH, YCBCR_LUMA_LEGAL_HIGH, YCBCR_LUMA_OFFSET, YCbCrLegalReport,
@@ -512,7 +512,7 @@ impl DeliveryDecoder {
             })?;
             sink_context.sink().frame(&mut converted).map_err(|error| {
                 MediaError::Backend(format!(
-                    "managed BT.709 limited-range verification decode failed: {error}"
+                    "managed limited-range verification decode failed: {error}"
                 ))
             })?;
         }
@@ -774,7 +774,7 @@ pub(crate) fn verify_delivery_output(
     request: &DeliveryVerificationRequest,
 ) -> Result<DeliveryVerification, MediaError> {
     context.grant.check()?;
-    let depth = requested_lane(settings, request)?;
+    let depth = requested_lane(document, settings, request)?;
     let bits = depth.bits();
 
     let probed_asset = probe_path(path, AssetId(0))?;
@@ -783,7 +783,7 @@ pub(crate) fn verify_delivery_output(
     let expected_frames = implied_frame_count(document, settings)?;
 
     let mut decoder = DeliveryDecoder::open(path, settings.fps, &probed)?;
-    let expected_pixel_format = depth.pixel_format();
+    check_format(decoder.pixel_format(), depth)?;
 
     let presented_frames = decoder.presented_frame_count(expected_frames)?;
     if presented_frames != expected_frames {
@@ -807,20 +807,11 @@ pub(crate) fn verify_delivery_output(
         &mut decoder,
         document,
         settings,
-        bits,
+        depth,
         &samples,
     )?;
 
     let decoded_pixel_format = decoder.pixel_format().to_owned();
-    if decoded_pixel_format != expected_pixel_format {
-        return Err(MediaError::DeliveryColor(
-            DeliveryColorError::PixelFormatDepthMismatch {
-                observed: decoded_pixel_format,
-                allowed: expected_pixel_format.to_owned(),
-            },
-        ));
-    }
-
     let scale = code_scale(bits);
     let budgets = request.budgets;
     let luma = measured.luma.difference(1);
@@ -883,10 +874,21 @@ pub(crate) fn verify_delivery_output(
     })
 }
 
+fn check_format(observed: &str, depth: DeliveryEncodeDepth) -> Result<(), MediaError> {
+    if observed != depth.pixel_format() {
+        return Err(DeliveryColorError::PixelFormatDepthMismatch {
+            observed: observed.to_owned(),
+            allowed: depth.pixel_format().to_owned(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// The delivery lane one request is a well-formed question about.
 ///
-/// Both refusals here are about the *request*, not about the file, so they are
-/// made before anything is opened and a malformed request never costs a decode.
+/// Validate the sample count, budgets and complete expected job description
+/// before opening the file. A probe cannot verify a declared white point.
 ///
 /// # Errors
 ///
@@ -900,6 +902,7 @@ pub(crate) fn verify_delivery_output(
 /// verdict and publish it as a pass against a gate nobody chose (§6.3: a
 /// caller may not invent a looser set).
 fn requested_lane(
+    document: &Document,
     settings: &ExportSettings,
     request: &DeliveryVerificationRequest,
 ) -> Result<DeliveryEncodeDepth, MediaError> {
@@ -913,6 +916,24 @@ fn requested_lane(
                 allowed: format!("{lane_budgets:?}"),
             },
         ));
+    }
+    let lane = settings
+        .managed_lane(document)?
+        .unwrap_or(DeliveryLane::SdrFromHdr);
+    if let Some(mismatch) = lane
+        .delivery_color_mismatches(&request.expected_delivery)
+        .into_iter()
+        .next()
+    {
+        return Err(DeliveryColorError::UnsupportedField(mismatch).into());
+    }
+    if request.expected_delivery.bit_depth != settings.delivery_color.bit_depth {
+        return Err(DeliveryColorError::UnsupportedField(DeliveryColorMismatch {
+            field: "bit_depth".to_owned(),
+            observed: format!("{:?}", request.expected_delivery.bit_depth),
+            allowed: format!("{:?}", settings.delivery_color.bit_depth),
+        })
+        .into());
     }
     Ok(depth)
 }
@@ -986,9 +1007,10 @@ fn measure_samples(
     decoder: &mut DeliveryDecoder,
     document: &Document,
     settings: &ExportSettings,
-    bits: u8,
+    depth: DeliveryEncodeDepth,
     samples: &[u64],
 ) -> Result<SampleMeasurements, MediaError> {
+    let bits = depth.bits();
     let scale = code_scale(bits);
     let ceiling = code_ceiling(bits);
     let luma_low = i64::from(YCBCR_LUMA_OFFSET) * scale;
@@ -997,6 +1019,7 @@ fn measure_samples(
     let chroma_low = luma_low;
     let chroma_high = i64::from(YCBCR_CHROMA_LEGAL_HIGH) * scale;
     let reference_scale = RenderScale::FullResolution;
+    let lane = settings.managed_lane(document)?;
     let mut measured = SampleMeasurements {
         frames: Vec::with_capacity(samples.len()),
         luma: DifferenceHistogram::new(bits),
@@ -1012,7 +1035,11 @@ fn measure_samples(
     };
 
     for output_frame in samples.iter().copied() {
+        if settings.cancellation.is_cancelled() {
+            return Err(MediaError::Cancelled);
+        }
         let sample = decoder.sample(output_frame)?;
+        check_format(&sample.native.pixel_format, depth)?;
         let requested = i64::try_from(output_frame).unwrap_or(i64::MAX);
         if sample.at != requested {
             return Err(MediaError::from(
@@ -1039,6 +1066,7 @@ fn measure_samples(
             settings,
             project_at,
             reference_scale,
+            lane,
         )?;
         if (reference.width, reference.height) != (sample.width, sample.height) {
             return Err(MediaError::Backend(format!(
@@ -1047,7 +1075,7 @@ fn measure_samples(
             )));
         }
 
-        accumulate_frame(&reference, &sample, bits, ceiling, &mut measured);
+        accumulate_frame(&reference, &sample, bits, ceiling, lane, &mut measured);
         for code in &sample.native.luma {
             measured.luma_legal.push(i64::from(*code));
         }
@@ -1074,14 +1102,57 @@ fn delivery_reference(
     settings: &ExportSettings,
     project_at: TimeCode,
     scale: RenderScale,
+    lane: Option<DeliveryLane>,
 ) -> Result<DeliveryFrame, MediaError> {
-    let reference = renderer.render_delivery(
-        document,
-        project_at,
-        settings.resolution,
-        scale,
-        DecodeStrategy::Seek,
-    )?;
+    let reference = if let Some(lane) = lane {
+        let (width, height) = settings.resolution;
+        let stride = width as usize * 8;
+        let len = stride
+            .checked_mul(height as usize)
+            .ok_or_else(|| MediaError::Backend("delivery reference size overflow".into()))?;
+        let mut rgba64le = Vec::new();
+        rgba64le
+            .try_reserve_exact(len)
+            .map_err(crate::decode::backend)?;
+        rgba64le.resize(len, 0);
+        match lane {
+            DeliveryLane::SdrFromHdr => renderer.render_delivery_into(
+                document,
+                project_at,
+                settings.resolution,
+                scale,
+                DecodeStrategy::Seek,
+                &mut rgba64le,
+                stride,
+            )?,
+            DeliveryLane::YoutubeHlg => {
+                renderer.render_output_into(
+                    document,
+                    project_at,
+                    settings.resolution,
+                    scale,
+                    DecodeStrategy::Seek,
+                    Some(lane),
+                    &mut rgba64le,
+                    stride,
+                )?;
+            }
+            DeliveryLane::PreviewSdr => unreachable!("a preview cannot be a delivery reference"),
+        }
+        DeliveryFrame {
+            width,
+            height,
+            rgba64le,
+        }
+    } else {
+        renderer.render_delivery(
+            document,
+            project_at,
+            settings.resolution,
+            scale,
+            DecodeStrategy::Seek,
+        )?
+    };
     let claim = gpu.monitor_proof_metadata_for(
         scale,
         (reference.width, reference.height),
@@ -1108,6 +1179,7 @@ fn accumulate_frame(
     sample: &DecodedSample,
     bits: u8,
     ceiling: i64,
+    lane: Option<DeliveryLane>,
     measured: &mut SampleMeasurements,
 ) {
     let denominator = f64::from(DELIVERY_REFERENCE_DENOMINATOR);
@@ -1136,14 +1208,13 @@ fn accumulate_frame(
                 measured.channels[channel].push(difference);
                 measured.combined.push(difference);
             }
-            let reference_luma = bt709_limited_ycbcr(
-                [
-                    encoded[0].clamp(0.0, 1.0),
-                    encoded[1].clamp(0.0, 1.0),
-                    encoded[2].clamp(0.0, 1.0),
-                ],
-                bits,
-            )[0]
+            let rgb = encoded.map(|v| v.clamp(0.0, 1.0));
+            let reference_luma = if lane == Some(DeliveryLane::YoutubeHlg) {
+                let [r, g, b] = rgb;
+                64.0 + 876.0 * (0.2627 * r + 0.6780 * g + 0.0593 * b)
+            } else {
+                bt709_limited_ycbcr(rgb, bits)[0]
+            }
             .round() as i64;
             let decoded_luma = i64::from(sample.native.luma[pixel]);
             measured.luma.push(reference_luma - decoded_luma);
@@ -1500,6 +1571,35 @@ mod tests {
         let mut decoder = DeliveryDecoder::open(path, asset.fps, &asset.color_description)
             .expect("the fixture file should open for verification");
         decoder.sample(0).expect("frame 0 should decode").native
+    }
+
+    #[test]
+    fn cc8_s4_verification_refuses_stale_or_invalid_job_descriptions() {
+        let document = Document {
+            color_context: ColorContext::hdr_rec2020(),
+            ..Document::default()
+        };
+        let depth = DeliveryEncodeDepth::Ten;
+        let mut settings = kinewright_core::DeliveryProfile::SourceMaster.export_settings(
+            &document,
+            depth,
+            ExportCancellation::default(),
+        );
+        let mut request = DeliveryVerificationRequest::new(depth, settings.delivery_color.clone());
+        let check = |settings: &ExportSettings, request: &DeliveryVerificationRequest, field| {
+            let error = requested_lane(&document, settings, request).unwrap_err();
+            let MediaError::DeliveryColor(error) = error else {
+                panic!("{error:?}")
+            };
+            assert_eq!(error.field(), field);
+        };
+        request.expected_delivery.bit_depth = ColorBitDepth::Eight;
+        check(&settings, &request, "bit_depth");
+        settings.delivery_color = ColorDescription::youtube_hlg();
+        check(&settings, &request, "primaries");
+        request.expected_delivery = settings.delivery_color.clone();
+        request.expected_delivery.white_point = kinewright_core::ColorWhitePoint::D50;
+        check(&settings, &request, "white_point");
     }
 
     #[test]
@@ -1997,6 +2097,7 @@ mod tests {
             &settings,
             TimeCode::ZERO,
             RenderScale::FullResolution,
+            None,
         )
         .expect("a full-resolution delivery reference is accepted");
         assert_eq!((full.width, full.height), settings.resolution);
@@ -2007,6 +2108,7 @@ mod tests {
             &settings,
             TimeCode::ZERO,
             RenderScale::Proxy { max_width: 16 },
+            None,
         )
         .expect_err("a proxy raster may never be labelled a delivery reference");
         let MediaError::DeliveryVerification(error) = error else {
@@ -2137,7 +2239,7 @@ mod tests {
             &mut honest,
             &document,
             &settings,
-            8,
+            DeliveryEncodeDepth::Eight,
             &[1],
         )
         .expect("a frame that is the frame that was asked for is measured");
@@ -2166,7 +2268,7 @@ mod tests {
                 &mut overshooting,
                 &document,
                 &settings,
-                8,
+                DeliveryEncodeDepth::Eight,
                 &[1],
             )
             .err()

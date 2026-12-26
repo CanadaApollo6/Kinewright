@@ -1,6 +1,8 @@
 #[cfg(test)]
 #[path = "../../kinewright-job-sys/test_support/deadline.rs"]
 mod deadline;
+#[path = "../../kinewright-media/src/decode/hdr_metadata.rs"]
+mod hdr_metadata;
 
 use crate::{avio::Input, metadata, still};
 use ffmpeg_next as ffmpeg;
@@ -136,10 +138,12 @@ pub fn probe(
     let mut duration = metadata::duration_us_to_frames(duration_microseconds, fps);
     let mut resolution = None;
     let mut color = ColorDescription::unknown();
+    let mut hdr_source_metadata = Vec::new();
     let mut retained_video = None;
     let mut retained_audio = None;
     if let Some(index) = video {
         let stream = input.format.stream(index).ok_or(Error::UnsupportedMedia)?;
+        hdr_source_metadata = hdr_metadata::stream_records(&stream);
         let time_base = stream.time_base();
         let stream_duration = stream.duration();
         let mut rotation =
@@ -180,6 +184,7 @@ pub fn probe(
             }
         }
         input.check_frame(index, &decoder, &frame, budget)?;
+        hdr_metadata::append_first_frame(&mut hdr_source_metadata, &frame);
         if still_image {
             if let Some(orientation) = still::still_bytes_orientation(&input.header) {
                 rotation = orientation.rotation;
@@ -221,6 +226,7 @@ pub fn probe(
         fps: [fps.numerator(), fps.denominator()],
         kind,
         resolution,
+        hdr_source_metadata,
         color: Color {
             primaries: color.primaries,
             transfer: color.transfer,

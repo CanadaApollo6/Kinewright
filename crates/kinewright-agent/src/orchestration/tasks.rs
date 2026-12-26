@@ -8,7 +8,7 @@
 #![allow(clippy::missing_errors_doc)]
 use super::{
     orchestration_records::{AttemptId, EndpointId, RunId, TaskBrief, TaskId},
-    policy::TaskPolicy,
+    policy::{TaskBatchError, TaskPolicy},
 };
 use kinewright_core::{Document, Operation};
 use kinewright_project::operation_actor::Core;
@@ -347,8 +347,16 @@ impl TaskEndpoint {
         document: &Document,
         operations: &[Operation],
     ) -> Result<(), String> {
-        self.check_live()?;
-        self.0.policy.validate_batch(document, operations)
+        self.validate_batch_typed(document, operations)
+            .map_err(|error| error.to_string())
+    }
+    pub(crate) fn validate_batch_typed(
+        &self,
+        document: &Document,
+        operations: &[Operation],
+    ) -> Result<(), TaskBatchError> {
+        self.check_live().map_err(TaskBatchError::Refused)?;
+        self.0.policy.validate_batch_typed(document, operations)
     }
     pub(crate) fn admit_capability(&self, name: &str) -> Result<(), String> {
         self.check_live()?;

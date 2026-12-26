@@ -3,11 +3,14 @@
 //! to a place on the shape. `shape.wgsl` does the rest.
 
 use kinewright_core::{
-    ARROW_HEAD_LENGTH, ARROW_HEAD_WIDTH, Effect, LineEnd, ShapeKind, ShapeLook, SolidColor,
-    length_in,
+    ARROW_HEAD_LENGTH, ARROW_HEAD_WIDTH, Effect, LineEnd, MediaError, ShapeKind, ShapeLook,
+    SolidColor, length_in,
 };
 
-use crate::{color_pipeline::decode_srgb, compositor::LayerParams};
+use crate::{
+    color_pipeline::{GradeDomain, decode_srgb},
+    compositor::LayerParams,
+};
 
 const MAX_CORNERS: usize = *kinewright_core::POLYGON_SIDES.end() as usize;
 /// Room around the shape for its smoothed edge, in screen pixels.
@@ -51,6 +54,15 @@ impl ShapeParams {
             }
         }
         self
+    }
+
+    pub(crate) fn in_domain(mut self, domain: GradeDomain) -> Result<Self, MediaError> {
+        for color in [&mut self.fill, &mut self.outline_color] {
+            let [r, g, b, alpha] = *color;
+            let [r, g, b] = domain.insert_graphic([r, g, b])?;
+            *color = [r, g, b, alpha];
+        }
+        Ok(self)
     }
 
     pub(crate) const BYTES: usize = (7 + 2 * MAX_CORNERS) * size_of::<Vec4>();

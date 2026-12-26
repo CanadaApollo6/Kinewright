@@ -448,3 +448,32 @@ fn a_saved_project_keeps_the_font_a_shot_needs() {
         2
     );
 }
+
+#[test]
+fn project_colour_choices_survive_shot_commands_and_folding() {
+    let mut story = with_shot();
+    let Operation::AddAsset { mut asset } = case("AddAsset").1 else {
+        unreachable!()
+    };
+    asset
+        .hdr_source_metadata
+        .push(kinewright_core::HdrMetadataRecord {
+            scope: kinewright_core::HdrMetadataScope::Frame(2),
+            kind: kinewright_core::HdrMetadataKind::ContentLight,
+            fields: [("max_content".into(), "1000".into())].into(),
+        });
+    let mut context = kinewright_core::ColorContext::hdr_rec2020();
+    context
+        .management
+        .sources
+        .insert(asset.id, kinewright_core::SourceInterpretation::Auto);
+    story.run(inside(Operation::AddAsset {
+        asset: asset.clone(),
+    }));
+    story.run(inside(Operation::SetColorContext {
+        color_context: context.clone(),
+    }));
+    story.fold();
+    assert_eq!(story.document().color_context, context);
+    assert_eq!(story.document().asset(asset.id), Some(&asset));
+}

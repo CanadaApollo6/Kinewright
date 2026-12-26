@@ -732,6 +732,7 @@ pub(super) mod tests {
             fps: [30, 1],
             kind: Kind::Image,
             resolution: Some([16, 16]),
+            hdr_source_metadata: Vec::new(),
             color: Color {
                 primaries: ColorPrimaries::Unknown,
                 transfer: ColorTransfer::Unknown,

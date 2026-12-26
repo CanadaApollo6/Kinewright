@@ -1,8 +1,8 @@
 //! Colour context, LUT store/import/conversion, look proofs, video scopes, colour QC, and shot matching.
 
 use super::{
-    AnalyzeColorShotArgs, Arc, AssetId, BASE64, CC1_STAGE_NAMES, CallToolResult, ClipContent,
-    ClipId, ColorContextArgs, ColorNodeKind, ColorNodePlan, ColorNodePlanError, ColorProofError,
+    AnalyzeColorShotArgs, Arc, AssetId, BASE64, CallToolResult, ClipContent, ClipId,
+    ColorContextArgs, ColorNodeKind, ColorNodePlan, ColorNodePlanError, ColorProofError,
     ColorQcArgs, ColorSourceError, Command, ContentBlock, ConvertLegacyLookArgs, Document, Effect,
     Event, ImportLutAssetArgs, KinewrightMcp, LegacyLookConversion, LookAssetContext,
     LookComparison, LutAsset, MAIN_TIMELINE, MATTE_INVERT_PARAMETER, MatteComparison, McpError,
@@ -211,8 +211,12 @@ impl KinewrightMcp {
             .ok()
             .filter(std::fs::Metadata::is_file)
             .map(|metadata| metadata.len());
+        let primaries = match args.authored_space {
+            kinewright_core::WorkingSpace::Sdr709 => "Rec.709",
+            kinewright_core::WorkingSpace::Hdr2020 => "Rec.2020",
+        };
         let description = format!(
-            "The agent wants to import the LUT file {} ({}) into this project's LUT store at {}. The bytes are copied under the project directory and registered as an undoable AddLutAsset operation.",
+            "Import {} ({}) as a {primaries} LUT into {}?",
             args.path.display(),
             observed_bytes.map_or_else(
                 || "size unknown".to_owned(),
@@ -239,11 +243,9 @@ impl KinewrightMcp {
             Ok(import) => import,
             Err(error) => return Ok(lut_store_error_result("import_lut_asset", &error)),
         };
-        if let Some(existing) = document
-            .lut_assets
-            .iter()
-            .find(|asset| asset.sha256 == import.sha256)
-        {
+        if let Some(existing) = document.lut_assets.iter().find(|asset| {
+            asset.sha256 == import.sha256 && asset.authored_space == args.authored_space
+        }) {
             let looks = self.look_context(&document);
             return Ok(success_structured(
                 format!(
@@ -276,6 +278,7 @@ impl KinewrightMcp {
         };
         let store_path = store.path_for(&import.sha256).ok();
         let mut asset = import.into_lut_asset(lut_asset_id);
+        asset.authored_space = args.authored_space;
         if let Some(title) = args.title.as_ref().map(|title| title.trim())
             && !title.is_empty()
         {
@@ -283,6 +286,7 @@ impl KinewrightMcp {
         }
         let summary = serde_json::json!({
             "lut_asset_id": asset.id.0,
+            "authored_space": asset.authored_space,
             "title": asset.title,
             "sha256": asset.sha256,
             "kind": asset.kind.as_str(),
@@ -600,11 +604,10 @@ impl KinewrightMcp {
             Err(error) => return Err(lut_store_error_result("convert_legacy_look", &error)),
         };
         // Content addressing again: the same bytes are the same asset.
-        if let Some(existing) = document
-            .lut_assets
-            .iter()
-            .find(|asset| asset.sha256 == import.sha256)
-        {
+        if let Some(existing) = document.lut_assets.iter().find(|asset| {
+            asset.sha256 == import.sha256
+                && asset.authored_space == kinewright_core::WorkingSpace::Sdr709
+        }) {
             return Ok((existing.clone(), None, true, store.root().to_path_buf()));
         }
         let lut_asset_id = match document.next_lut_asset_id() {
@@ -833,18 +836,14 @@ impl KinewrightMcp {
             }
         };
         let look_comparison = args.look_comparison.unwrap_or(LookComparison::After);
-        if !document.color_context.is_managed_sdr_compatible() {
+        if let Err(error) = kinewright_media::validate_managed_context(&document) {
             return Ok(color_proof_error_result(
                 ColorProofError::PipelineIncompatible {
-                    reason: format!(
-                        "pipeline_state={:?}, working={:?}, monitoring={:?}",
-                        document.color_context.pipeline_state,
-                        document.color_context.working,
-                        document.color_context.monitoring,
-                    ),
+                    reason: error.to_string(),
                 },
             ));
         }
+        let management = &document.color_context.management;
         if args.timecode < TimeCode::ZERO || args.timecode >= document.duration {
             return Ok(color_proof_error_result(
                 ColorProofError::ProjectFrameOutOfRange {
@@ -1078,8 +1077,11 @@ impl KinewrightMcp {
                     }));
                 }
             };
-            let (layer_source_status, layer_source_error) =
-                active_layer_source_classification(&timeline_asset.color_description);
+            let interpretation = management.resolve_source(timeline_asset).ok();
+            let (layer_source_status, layer_source_error) = active_layer_source_classification(
+                &timeline_asset.color_description,
+                interpretation.as_ref(),
+            );
             if let Some(error) = layer_source_error
                 && blocking_layer_source.is_none()
             {
@@ -1100,6 +1102,7 @@ impl KinewrightMcp {
                 "timeline_end": video_layer.source.timeline_end.0,
                 "source": {
                     "raw_description": timeline_asset.color_description,
+                    "interpretation": interpretation,
                     "provenance": timeline_asset.color_description.provenance,
                     "confidence_basis_points": timeline_asset.color_description.confidence_basis_points,
                     "status": layer_source_status,
@@ -1476,6 +1479,7 @@ impl KinewrightMcp {
                     "asset_id": active_asset.id.0,
                     "source": {
                         "raw_description": active_asset.color_description,
+                        "interpretation": management.resolve_source(active_asset).ok(),
                         "provenance": active_asset.color_description.provenance,
                         "confidence_basis_points": active_asset.color_description.confidence_basis_points,
                     },
@@ -1489,6 +1493,7 @@ impl KinewrightMcp {
             "source_profile": plan.source_profile.id(),
             "source": {
                 "raw_description": asset.color_description,
+                "interpretation": management.resolve_source(asset).ok(),
                 "provenance": asset.color_description.provenance,
                 "confidence_basis_points": asset.color_description.confidence_basis_points,
                 "profile_assumption": profile_assumption,
@@ -1508,7 +1513,7 @@ impl KinewrightMcp {
             "full_resolution": before.metadata.full_resolution,
             "cpu_reference": false,
             "decoded_delivery": false,
-            "ordered_stage_names": CC1_STAGE_NAMES,
+            "ordered_stage_names": crate::color_status::ordered_stage_names(management.working_reference.space),
             "legacy_stage_warnings": legacy_stage_warnings(clip),
             "color_context": {
                 "pipeline_state": document.color_context.pipeline_state,
@@ -1589,6 +1594,31 @@ impl KinewrightMcp {
             "next": "Review the mapped BEFORE/AFTER cells and exact unapplied operations; submit through prepare_edit_plan at the same revision only if the edit is requested.",
         });
         let mut manifest = manifest;
+        let title = if management.working_reference.space == kinewright_core::WorkingSpace::Hdr2020
+        {
+            let preview = management
+                .resolve_output(kinewright_core::DeliveryLane::PreviewSdr)
+                .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            manifest["color_context"]["working_reference"] =
+                serde_json::json!(management.working_reference);
+            manifest["color_context"]["preview"] = serde_json::json!(preview);
+            let tone = if preview.tone_intent.id == kinewright_core::IntentId::HardClipInspect {
+                "Hard clip"
+            } else {
+                "EETF"
+            };
+            let gamut = if preview.gamut_intent.id == kinewright_core::IntentId::HardClipInspect {
+                "Clip gamut"
+            } else {
+                "Compress gamut"
+            };
+            format!(
+                "HDR colour proof · SDR preview · {} nits · {tone} · {gamut}",
+                preview.target_peak_nits.unwrap_or(100)
+            )
+        } else {
+            "CC1 colour proof".to_owned()
+        };
         if let Some(matte_comparison) = matte_comparison_manifest
             && let Some(object) = manifest.as_object_mut()
         {
@@ -1596,7 +1626,7 @@ impl KinewrightMcp {
         }
         let mut result = CallToolResult::success(vec![
             ContentBlock::text(format!(
-                "CC1 colour proof clip={} asset={} project_frame={} revision={} BEFORE|AFTER",
+                "{title} clip={} asset={} project_frame={} revision={} BEFORE|AFTER",
                 args.clip_id, asset.id, args.timecode, actual_revision
             )),
             ContentBlock::image(BASE64.encode(png), "image/png"),
@@ -1640,10 +1670,15 @@ impl KinewrightMcp {
         args: &VideoScopesV2Args,
     ) -> Result<CallToolResult, McpError> {
         let (revision, document) = self.snapshot()?;
+        let label = if args.stage == kinewright_core::hdr_scopes::STAGE {
+            "HDR scopes in nits"
+        } else {
+            "CC2 scopes"
+        };
         match video_scopes_v2(&document, revision, self.analysis.as_ref(), args) {
             Ok(value) => Ok(success_structured(
                 format!(
-                    "CC2 scopes at timeline revision {revision}: {} sample(s), stage={}",
+                    "{label} at timeline revision {revision}: {} sample(s), stage={}",
                     value["temporal"]["sample_count"], value["stage"]
                 ),
                 value,
@@ -1669,7 +1704,7 @@ impl KinewrightMcp {
         }
     }
 
-    /// CC6 §7: measure the working stage and publish evidence, nothing else.
+    /// Measure a single working frame for SDR or HDR delivery.
     ///
     /// The revision is read once and republished; nothing on this path can
     /// advance it, and the response says so at the top level.
@@ -1678,7 +1713,14 @@ impl KinewrightMcp {
         match get_color_qc(&document, revision, self.analysis.as_ref(), args) {
             Ok(value) => Ok(success_structured(
                 format!(
-                    "evidence-only CC6 colour QC at timeline revision {revision}, stage={}, project frame {}; no operation was applied",
+                    "evidence-only {} colour QC at timeline revision {revision}, stage={}, project frame {}; no operation was applied",
+                    if document.color_context.management.working_reference.space
+                        == kinewright_core::WorkingSpace::Hdr2020
+                    {
+                        "HDR frame"
+                    } else {
+                        "CC6"
+                    },
                     value["stage"]
                         .as_str()
                         .unwrap_or(kinewright_core::WORKING_PROOF_STAGE),

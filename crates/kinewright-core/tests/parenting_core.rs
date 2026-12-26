@@ -380,6 +380,7 @@ fn a_new_clip_never_becomes_a_parent_by_taking_its_id() {
         resolution: Some((1920, 1080)),
         source_fingerprint: MediaSourceFingerprint::unknown(),
         color_description: ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     };
     edit(&mut document, &Operation::AddAsset { asset }).unwrap();

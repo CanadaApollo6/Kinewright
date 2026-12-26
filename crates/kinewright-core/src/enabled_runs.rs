@@ -26,6 +26,21 @@ pub(crate) fn enabled_runs(
         runs.walk(keys, start.0, end.0);
         return runs.0;
     }
+    positive_runs(curve, start, end)
+}
+
+/// Validated, ordered, non-negative controls (switches and node mix).
+/// Only crossings of zero change whether a control participates.
+pub(crate) fn positive_runs(
+    curve: &AutomationCurve,
+    start: TimeCode,
+    end: TimeCode,
+) -> Vec<(TimeCode, TimeCode)> {
+    let keys = &curve.keyframes;
+    let mut runs = Runs(Vec::new());
+    let ([first, ..], [.., last]) = (keys.as_slice(), keys.as_slice()) else {
+        return runs.0;
+    };
     if is_on(first.value) {
         runs.add(start.0, end.0.min(first.at.0));
     }

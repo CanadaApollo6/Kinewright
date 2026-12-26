@@ -148,6 +148,7 @@ impl Assets {
             resolution: valid_resolution(media.resolution),
             source_fingerprint: MediaSourceFingerprint::unknown(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         match availability {

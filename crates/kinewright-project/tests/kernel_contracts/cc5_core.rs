@@ -65,6 +65,7 @@ fn managed_document() -> Document {
         resolution: Some((1_920, 1_080)),
         source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
         color_description: supported_source_description(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     };
     Document {
@@ -117,6 +118,7 @@ fn imported_asset(id: u64) -> LutAsset {
         size: 33,
         byte_len: 1_174_896,
         domain_min_millionths: [0, 0, 0],
+        authored_space: kinewright_core::WorkingSpace::Sdr709,
         domain_max_millionths: [1_000_000, 1_000_000, 1_000_000],
         source: LutAssetSource::Imported {
             source_path: format!("/looks/look{id}.cube"),
@@ -242,6 +244,7 @@ fn expected_matte_parameters() -> Vec<(String, i64, i64, i64)> {
         ("matte_luma_low_basis_points".to_owned(), 0, 10_000, 0),
         ("matte_luma_high_basis_points".to_owned(), 0, 10_000, 10_000),
         ("matte_luma_softness_basis_points".to_owned(), 0, 10_000, 0),
+        ("matte_domain_token".to_owned(), 0, 1, 0),
     ];
     for window in 0..4 {
         expected.push((format!("matte_window{window}_shape_token"), 1, 2, 1));
@@ -286,13 +289,13 @@ fn expected_matte_parameters() -> Vec<(String, i64, i64, i64)> {
     expected
 }
 
-/// CC5 §2.2: 47 parameters generated from two patterns, identical on all four
+/// CC5 §2.2: 48 parameters generated from two patterns, identical on all four
 /// matte-capable kinds and appended after each kind's own controls.
 #[test]
-fn every_matte_capable_kind_carries_the_forty_seven_generated_parameters() {
+fn every_matte_capable_kind_carries_the_forty_eight_generated_parameters() {
     let expected = expected_matte_parameters();
-    assert_eq!(expected.len(), 47, "15 controls plus 4 x 8 window controls");
-    assert_eq!(MATTE_PARAMETER_COUNT, 47);
+    assert_eq!(expected.len(), 48, "16 controls plus 4 x 8 window controls");
+    assert_eq!(MATTE_PARAMETER_COUNT, 48);
     assert_eq!(MATTE_WINDOW_LIMIT, 4);
     assert_eq!(MATTE_WINDOW_PARAMETER_COUNT, 8);
     assert_eq!(MATTE_HUE_WIDTH_DISABLE_CENTIDEGREES, 18_000);
@@ -302,8 +305,8 @@ fn every_matte_capable_kind_carries_the_forty_seven_generated_parameters() {
         let descriptor = effect_descriptor(name).expect("a matte-capable kind is registered");
         assert_eq!(
             descriptor.parameters.len(),
-            base + 47,
-            "{name} keeps its own controls and gains 47"
+            base + 48,
+            "{name} keeps its own controls and gains 48"
         );
         for (parameter, (expected_name, min, max, neutral)) in
             descriptor.parameters[base..].iter().zip(&expected)
@@ -329,15 +332,15 @@ fn every_matte_capable_kind_carries_the_forty_seven_generated_parameters() {
     }
 
     // The §2.2 descriptor sizes, written out.
-    assert_eq!(PRIMARY_CORRECTION_DESCRIPTOR_PARAMETER_COUNT, 57);
-    assert_eq!(COLOR_WHEELS_DESCRIPTOR_PARAMETER_COUNT, 60);
-    assert_eq!(COLOR_CURVES_DESCRIPTOR_PARAMETER_COUNT, 180);
-    assert_eq!(CREATIVE_LOOK_DESCRIPTOR_PARAMETER_COUNT, 51);
+    assert_eq!(PRIMARY_CORRECTION_DESCRIPTOR_PARAMETER_COUNT, 58);
+    assert_eq!(COLOR_WHEELS_DESCRIPTOR_PARAMETER_COUNT, 61);
+    assert_eq!(COLOR_CURVES_DESCRIPTOR_PARAMETER_COUNT, 181);
+    assert_eq!(CREATIVE_LOOK_DESCRIPTOR_PARAMETER_COUNT, 52);
     for (name, size) in [
-        ("primary_correction", 57),
-        ("color_wheels", 60),
-        ("color_curves", 180),
-        ("creative_look", 51),
+        ("primary_correction", 58),
+        ("color_wheels", 61),
+        ("color_curves", 181),
+        ("creative_look", 52),
     ] {
         assert_eq!(
             effect_descriptor(name)
@@ -394,8 +397,8 @@ fn every_matte_capable_kind_carries_the_forty_seven_generated_parameters() {
 #[test]
 fn the_matte_name_helpers_list_exactly_the_generated_parameters() {
     let expected = expected_matte_parameters();
-    assert_eq!(matte_parameter_names().len(), 47);
-    assert_eq!(matte_parameters().len(), 47);
+    assert_eq!(matte_parameter_names().len(), 48);
+    assert_eq!(matte_parameters().len(), 48);
     for (name, (expected_name, _, _, _)) in matte_parameter_names().iter().zip(&expected) {
         assert_eq!(*name, expected_name.as_str());
     }
@@ -641,6 +644,7 @@ fn matte_tokens_and_counts_accept_only_hold_keyframes() {
             "matte_combine_token".to_owned(),
             "matte_invert".to_owned(),
             "matte_qualifier_enabled".to_owned(),
+            "matte_domain_token".to_owned(),
         ];
         for window in 0..4 {
             names.push(format!("matte_window{window}_shape_token"));
@@ -648,7 +652,7 @@ fn matte_tokens_and_counts_accept_only_hold_keyframes() {
         }
         names
     };
-    assert_eq!(hold_only.len(), 13);
+    assert_eq!(hold_only.len(), 14);
     for name in &hold_only {
         assert!(is_hold_only_matte_parameter(name), "{name} is Hold-only");
     }

@@ -16,6 +16,13 @@ use crate::{
     sha256::source_fingerprint_observed,
 };
 
+pub(crate) mod hdr_metadata;
+mod input;
+#[cfg(test)]
+mod input_tests;
+mod signal;
+pub(crate) use input::{InputCounts, InputTransform, ResolvedInput};
+
 const AV_TIME_BASE: i64 = 1_000_000;
 const COLOR_COVERAGE_PER_FIELD_BASIS_POINTS: u16 = 2_000;
 
@@ -81,6 +88,7 @@ pub(crate) fn probe_path_observed(
         }
     };
 
+    let mut hdr_source_metadata = Vec::new();
     let (fps, resolution, duration, color_description, kind) = if let Some(stream) = video {
         let timing = analyze_video_packets(
             path,
@@ -107,7 +115,7 @@ pub(crate) fn probe_path_observed(
         // one-frame video, exactly as before) so the audio never strands.
         let still =
             audio.is_none() && is_still_image_codec(decoder.id()) && timing.packet_count == 1;
-        if still {
+        let (fps, resolution, duration, kind) = if still {
             let orientation = crate::still_orientation::still_file_orientation(path);
             let rotation = orientation.map_or(rotation, |found| found.rotation);
             let resolution = rotation.display_dimensions(decoder.width(), decoder.height());
@@ -125,27 +133,13 @@ pub(crate) fn probe_path_observed(
                     resolution.1,
                 )));
             }
-            // G3: untagged stills keep the decoder-known range and matrix
-            // (PNG: full + RGB; JPEG: full + BT.601) — never reset to
-            // fully unknown. The unknown primaries/transfer still route
-            // them into the source-colour incident path, while the kept
-            // fields let the recovery refuse honestly (rule 37) instead
-            // of crushing full-range stills with a limited expansion.
-            let color_description = color_description_from_decoder(
-                &decoder,
-                negotiated_pixel_format(path, stream.index(), &probe_io),
-            );
             (
                 Rational::default(),
-                Some(resolution),
+                resolution,
                 TimeCode(1),
-                color_description,
                 MediaKind::Image,
             )
         } else {
-            let negotiated_pixel_format = negotiated_pixel_format(path, stream.index(), &probe_io);
-            let color_description =
-                color_description_from_decoder(&decoder, negotiated_pixel_format);
             let stream_duration =
                 timestamp_to_grid_ceil(stream.duration(), stream.time_base(), rate);
             let packet_duration = timing.duration.map_or(0, |duration| {
@@ -159,8 +153,21 @@ pub(crate) fn probe_path_observed(
                 container_duration
             });
             let resolution = rotation.display_dimensions(decoder.width(), decoder.height());
-            (rate, Some(resolution), duration, color_description, av_kind)
-        }
+            (rate, resolution, duration, av_kind)
+        };
+        hdr_source_metadata = hdr_metadata::stream_records(&stream);
+        let pixel_format = first_video_frame(path, stream.index(), &probe_io).map(|frame| {
+            hdr_metadata::append_first_frame(&mut hdr_source_metadata, &frame);
+            frame.format()
+        });
+        // G3: untagged stills keep the decoder-known range and matrix
+        // (PNG: full + RGB; JPEG: full + BT.601) — never reset to
+        // fully unknown. The unknown primaries/transfer still route
+        // them into the source-colour incident path, while the kept
+        // fields let the recovery refuse honestly (rule 37) instead
+        // of crushing full-range stills with a limited expansion.
+        let color_description = color_description_from_decoder(&decoder, pixel_format);
+        (fps, Some(resolution), duration, color_description, kind)
     } else {
         let rate = Rational::default();
         (
@@ -197,6 +204,7 @@ pub(crate) fn probe_path_observed(
         resolution,
         source_fingerprint,
         color_description,
+        hdr_source_metadata,
         assumed_from: None,
     })
 }
@@ -230,17 +238,17 @@ pub(crate) fn color_description_from_decoder(
     }
 }
 
-/// Return the pixel format negotiated by the first decoded frame.
+/// Probe the first decoded frame for its negotiated format and side data.
 ///
 /// Some codecs leave `AVCodecContext::pix_fmt` at `AV_PIX_FMT_NONE` until the
 /// first decoded frame. Probe-time color metadata uses the negotiated frame
 /// format when available and preserves `Unknown` when the stream never yields
 /// one.
-fn negotiated_pixel_format(
+fn first_video_frame(
     path: &Path,
     stream_index: usize,
     probe_io: &ProbeIo<'_>,
-) -> Option<ffmpeg::format::Pixel> {
+) -> Option<ffmpeg::frame::Video> {
     let mut input = probe_io.open(path).ok()?;
     let mut decoder = {
         let stream = input
@@ -257,17 +265,15 @@ fn negotiated_pixel_format(
         }
         decoder.send_packet(&packet).ok()?;
         match decoder.receive_frame(&mut frame) {
-            Ok(()) => return Some(frame.format()),
+            Ok(()) => return Some(frame),
             Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {}
             Err(_) => return None,
         }
     }
 
     decoder.send_eof().ok()?;
-    match decoder.receive_frame(&mut frame) {
-        Ok(()) => Some(frame.format()),
-        Err(_) => None,
-    }
+    decoder.receive_frame(&mut frame).ok()?;
+    Some(frame)
 }
 
 /// Score how completely the probe described the source rather than claiming
@@ -644,6 +650,22 @@ fn validate_managed_decoder_depth(
             "managed decoder depth could not be identified",
         ));
     };
+    if source.needs_native_planes() {
+        // An implicit conversion between RGB and YUV would quantize and
+        // clip the signal before range expansion and our own NCL matrix.
+        let name = decoder_format_name(decoder.format());
+        let gray = name.starts_with("gray") || name.starts_with("ya");
+        let rgb = name.contains("rgb") || name.contains("bgr") || name.starts_with("gbr");
+        if !gray && rgb != managed_filter_is_rgb(&source.description) {
+            return Err(unsupported_decoder_format(
+                path,
+                decoder.format(),
+                Some(declared_depth),
+                Some(decoded_bits),
+                "source matrix and decoded pixel family disagree",
+            ));
+        }
+    }
     if declared_depth != decoded_bits {
         return Err(unsupported_decoder_format(
             path,
@@ -1668,17 +1690,29 @@ pub(crate) struct ManagedSource {
     conversion: Conversion,
 }
 
+fn source_color(error: ColorSourceError) -> MediaError {
+    MediaError::SourceColor(error)
+}
+
 impl ManagedSource {
-    /// PF1 X-2: the production dispatch; a refusal is today's classify error.
+    #[cfg(test)]
     pub(crate) fn with_conversion(
         description: &ColorDescription,
         assumption: Option<ColorSourceProfileAssumption>,
     ) -> Result<Self, ColorSourceError> {
+        Self::from_input(&ResolvedInput::legacy(description, assumption))
+    }
+
+    fn from_input(input: &ResolvedInput) -> Result<Self, ColorSourceError> {
         Ok(Self {
-            conversion: select_conversion(description, assumption)?,
-            description: description.clone(),
-            assumption,
+            conversion: select_conversion(&input.description, input.assumption, input.transform)?,
+            description: input.description.clone(),
+            assumption: input.assumption,
         })
+    }
+
+    fn needs_native_planes(&self) -> bool {
+        matches!(self.conversion, Conversion::PerPixel(Some(_)))
     }
 }
 
@@ -2150,6 +2184,7 @@ fn fill_direct_yuv420_scaled(
 fn managed_filter_matrix(description: &ColorDescription) -> &'static str {
     match description.matrix {
         ColorMatrix::Rgb | ColorMatrix::Identity => "gbr",
+        ColorMatrix::Bt2020Ncl => "bt2020nc",
         _ => "bt709",
     }
 }
@@ -2172,6 +2207,26 @@ pub(crate) fn managed_filter_graph(
     scaled_width: u32,
     scaled_height: u32,
     description: &ColorDescription,
+) -> Result<ffmpeg::filter::Graph, MediaError> {
+    filter_graph(
+        path,
+        decoder,
+        stream_time_base,
+        scaled_width,
+        scaled_height,
+        description,
+        false,
+    )
+}
+
+fn filter_graph(
+    path: &Path,
+    decoder: &ffmpeg::codec::decoder::Video,
+    stream_time_base: ffmpeg::Rational,
+    scaled_width: u32,
+    scaled_height: u32,
+    description: &ColorDescription,
+    planar: bool,
 ) -> Result<ffmpeg::filter::Graph, MediaError> {
     let source_filter = ffmpeg::filter::find("buffer").ok_or_else(|| {
         MediaError::Backend(format!(
@@ -2211,13 +2266,24 @@ pub(crate) fn managed_filter_graph(
         source_matrix,
         source_range,
     );
+    let (output, out_range) = if planar {
+        // The admitted integer formats carry alpha as component two
+        // (YA) or four (YUVA / RGBA). RGB0 padding is not a component.
+        let alpha = decoder
+            .format()
+            .descriptor()
+            .is_some_and(|d| matches!(d.nb_components(), 2 | 4));
+        (signal::format_name(description, alpha)?, source_range)
+    } else {
+        ("rgba64le".to_owned(), "jpeg")
+    };
     let scale_args = if rgb_source {
         format!(
-            "w={scaled_width}:h={scaled_height}:flags=bicubic:in_range={source_range}:out_range=jpeg"
+            "w={scaled_width}:h={scaled_height}:flags=bicubic:in_range={source_range}:out_range={out_range}"
         )
     } else {
         format!(
-            "w={scaled_width}:h={scaled_height}:flags=bicubic:in_color_matrix=bt709:out_color_matrix=bt709:in_range={source_range}:out_range=jpeg"
+            "w={scaled_width}:h={scaled_height}:flags=bicubic:in_color_matrix={source_matrix}:out_color_matrix={source_matrix}:in_range={source_range}:out_range={out_range}"
         )
     };
     let mut graph = ffmpeg::filter::Graph::new();
@@ -2238,10 +2304,10 @@ pub(crate) fn managed_filter_graph(
             ))
         })?;
     let mut format_context = graph
-        .add(&format_filter, "format", "pix_fmts=rgba64le")
+        .add(&format_filter, "format", &format!("pix_fmts={output}"))
         .map_err(|error| {
             MediaError::Backend(format!(
-                "could not configure managed RGBA64 format filter for {}: {error}",
+                "could not configure managed {output} format filter for {}: {error}",
                 path.display()
             ))
         })?;
@@ -2256,7 +2322,7 @@ pub(crate) fn managed_filter_graph(
     format_context.link(0, &mut sink_context, 0);
     graph.validate().map_err(|error| {
         MediaError::Backend(format!(
-            "could not validate managed colour conversion for {} (scale_args={scale_args:?}, matrix={source_matrix}, range={source_range}, rgb_source={rgb_source}, output=rgba64le/full): {error}",
+            "could not validate managed colour conversion for {} (scale_args={scale_args:?}, matrix={source_matrix}, range={source_range}, rgb_source={rgb_source}, output={output}/{out_range}): {error}",
             path.display()
         ))
     })?;
@@ -2274,13 +2340,14 @@ pub(crate) trait DecoderFrame: CachedFrame {
         None
     }
 
-    fn from_rgba_frame(
+    fn from_filtered_frame(
         rgba: &ffmpeg::frame::Video,
         width: u32,
         height: u32,
         rotation: VideoRotation,
         flip_horizontal: bool,
         managed_source: Option<&ManagedSource>,
+        counts: &mut InputCounts,
     ) -> Result<Self, MediaError>;
 
     /// PF1 S2c C-4: replace one sample with NaN (the test-only shared-path
@@ -2290,13 +2357,14 @@ pub(crate) trait DecoderFrame: CachedFrame {
 }
 
 impl DecoderFrame for FrameTexture {
-    fn from_rgba_frame(
+    fn from_filtered_frame(
         rgba: &ffmpeg::frame::Video,
         width: u32,
         height: u32,
         rotation: VideoRotation,
         flip_horizontal: bool,
         managed_source: Option<&ManagedSource>,
+        _counts: &mut InputCounts,
     ) -> Result<Self, MediaError> {
         if managed_source.is_some() {
             return Err(MediaError::Backend(
@@ -2360,19 +2428,31 @@ impl DecoderFrame for WorkingFrame {
         }))
     }
 
-    fn from_rgba_frame(
+    fn from_filtered_frame(
         rgba: &ffmpeg::frame::Video,
         width: u32,
         height: u32,
         rotation: VideoRotation,
         flip_horizontal: bool,
         managed_source: Option<&ManagedSource>,
+        counts: &mut InputCounts,
     ) -> Result<Self, MediaError> {
         let source = managed_source.ok_or_else(|| {
             MediaError::Backend(
-                "managed RGBA64 decoder output is missing source colour metadata".to_owned(),
+                "managed decoder output is missing source colour metadata".to_owned(),
             )
         })?;
+        if let Conversion::PerPixel(Some(transform)) = source.conversion {
+            return signal::working_frame(
+                rgba,
+                (width, height),
+                rotation,
+                flip_horizontal,
+                &source.description,
+                transform,
+                counts,
+            );
+        }
         if let Conversion::Separable(table) = &source.conversion {
             let plane = (rgba.data(0), rgba.stride(0));
             return fill_managed_plane(
@@ -2401,6 +2481,76 @@ impl DecoderFrame for WorkingFrame {
     #[cfg(test)]
     fn poison_sample(&mut self) {
         Arc::make_mut(&mut self.pixels)[2] = half::f16::NAN; // pixel 0, blue
+    }
+}
+
+/// Cache the conversion counts with the exact picture they describe.
+/// A decode window can fill multiple grid positions from one picture, or
+/// convert more pictures after the one a layer requested.
+#[derive(Clone)]
+pub(crate) struct SourceFrame {
+    pub(crate) frame: WorkingFrame,
+    pub(crate) counts: InputCounts,
+}
+
+impl CachedFrame for SourceFrame {
+    fn byte_len(&self) -> usize {
+        self.frame.byte_len()
+    }
+
+    fn shared_buffer_id(&self) -> usize {
+        self.frame.shared_buffer_id()
+    }
+
+    fn recycle(self) {
+        self.frame.recycle();
+    }
+}
+
+impl DecoderFrame for SourceFrame {
+    fn from_direct_yuv420(
+        decoded: &ffmpeg::frame::Video,
+        scaled: (u32, u32),
+        rotation: VideoRotation,
+        flip_horizontal: bool,
+        source: Option<&ManagedSource>,
+    ) -> Option<Result<Self, MediaError>> {
+        // Only the separable SDR path can bypass the filter graph.
+        let converted =
+            WorkingFrame::from_direct_yuv420(decoded, scaled, rotation, flip_horizontal, source)?;
+        Some(converted.map(|frame| Self {
+            frame,
+            counts: InputCounts::default(),
+        }))
+    }
+
+    fn from_filtered_frame(
+        rgba: &ffmpeg::frame::Video,
+        width: u32,
+        height: u32,
+        rotation: VideoRotation,
+        flip_horizontal: bool,
+        source: Option<&ManagedSource>,
+        counts: &mut InputCounts,
+    ) -> Result<Self, MediaError> {
+        let frame = WorkingFrame::from_filtered_frame(
+            rgba,
+            width,
+            height,
+            rotation,
+            flip_horizontal,
+            source,
+            counts,
+        )?;
+        Ok(Self {
+            frame,
+            counts: *counts,
+        })
+    }
+
+    #[cfg(test)]
+    fn poison_sample(&mut self) {
+        self.frame.poison_sample();
     }
 }
 
@@ -2532,6 +2682,7 @@ impl VideoDecoder {
     /// share; synchronous decoders keep min(P, 16)). Amendment R43 (RS-1):
     /// a reader passes its `stop` flag, which interrupts the open's IO and
     /// every later seek and read.
+    #[cfg(test)]
     pub(crate) fn open_managed_threads(
         path: &Path,
         fps: Rational,
@@ -2541,7 +2692,25 @@ impl VideoDecoder {
         threads: usize,
         stop: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Self, MediaError> {
-        let managed = Self::admit_managed_source(path, description, assumption)?;
+        Self::open_resolved_threads(
+            path,
+            fps,
+            max_width,
+            &ResolvedInput::legacy(description, assumption),
+            threads,
+            stop,
+        )
+    }
+
+    pub(crate) fn open_resolved_threads(
+        path: &Path,
+        fps: Rational,
+        max_width: Option<u32>,
+        input: &ResolvedInput,
+        threads: usize,
+        stop: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Self, MediaError> {
+        let managed = Self::admit_managed_source(path, input)?;
         Self::open_scaled_internal(
             path,
             fps,
@@ -2553,6 +2722,7 @@ impl VideoDecoder {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn open_certified(
         path: &Path,
         fps: Rational,
@@ -2562,22 +2732,39 @@ impl VideoDecoder {
         source: &crate::owned_io::CertifiedSource,
         stop: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Self, MediaError> {
-        let managed = Self::admit_managed_source(path, description, assumption)?;
+        Self::open_resolved_certified(
+            path,
+            fps,
+            max_width,
+            &ResolvedInput::legacy(description, assumption),
+            source,
+            stop,
+        )
+    }
+
+    pub(crate) fn open_resolved_certified(
+        path: &Path,
+        fps: Rational,
+        max_width: Option<u32>,
+        input: &ResolvedInput,
+        source: &crate::owned_io::CertifiedSource,
+        stop: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Self, MediaError> {
+        let managed = Self::admit_managed_source(path, input)?;
         Self::open_scaled_internal(path, fps, max_width, Some(managed), 1, stop, Some(source))
     }
 
     fn admit_managed_source(
         path: &Path,
-        description: &ColorDescription,
-        assumption: Option<ColorSourceProfileAssumption>,
+        input: &ResolvedInput,
     ) -> Result<ManagedSource, MediaError> {
+        let description = &input.description;
         // IN1 §4.2 rule 8: the typed refusal leaves the decoder intact. The
         // contextual sentence this site used to build by hand is rebuilt by
         // `SourceColorRefusal`'s `#[error(...)]` template once
         // `contextual_managed_decode_error` has added the asset and the path,
         // so no caller sees a different string.
-        let source = ManagedSource::with_conversion(description, assumption)
-            .map_err(MediaError::SourceColor)?;
+        let source = ManagedSource::from_input(input).map_err(source_color)?;
         let _declared_depth = declared_integer_depth(description).map_err(|error| {
             unsupported_decoder_format(
                 path,
@@ -2624,7 +2811,7 @@ impl VideoDecoder {
         };
         let stream_index = stream.index();
         let stream_time_base = stream.time_base();
-        let stream_start = normalized_start(stream.start_time());
+        let stream_start = input.picture_start(&stream, certified)?;
         ensure_decoder(&stream, "video", path)?;
         let mut rotation = stream_rotation(&stream).map_err(|error| {
             MediaError::Backend(format!(
@@ -2723,13 +2910,14 @@ impl VideoDecoder {
             {
                 VideoConverter::Managed(None)
             } else {
-                VideoConverter::Managed(Some(managed_filter_graph(
+                VideoConverter::Managed(Some(filter_graph(
                     path,
                     &decoder,
                     stream_time_base,
                     scaled_width,
                     scaled_height,
                     &source.description,
+                    source.needs_native_planes(),
                 )?))
             }
         } else {
@@ -3172,10 +3360,10 @@ impl VideoDecoder {
             self.probe.window_conversion = true;
         }
         let frame = if kept.times.is_empty() {
-            self.convert::<T>(&kept.value.decoded)
+            self.convert::<T>(&kept.value.decoded, TimeCode(at))
         } else {
             let copy = kept.value.decoded.clone();
-            self.convert::<T>(&copy)
+            self.convert::<T>(&copy, TimeCode(at))
         };
         #[cfg(test)]
         {
@@ -3616,7 +3804,7 @@ impl VideoDecoder {
             {
                 self.probe.converting_pts = pending.decoded.as_ref().and_then(|d| d.timestamp());
             }
-            let texture = self.convert::<T>(&decoded)?;
+            let texture = self.convert::<T>(&decoded, TimeCode(first))?;
             for index in first..=last {
                 cache.insert(TimeCode(index), texture.clone());
             }
@@ -3688,16 +3876,17 @@ impl VideoDecoder {
         } else {
             let source = self.managed_source.as_ref().ok_or_else(|| {
                 MediaError::Backend(
-                    "managed RGBA64 decoder output is missing source colour metadata".to_owned(),
+                    "managed decoder output is missing source colour metadata".to_owned(),
                 )
             })?;
-            let built = managed_filter_graph(
+            let built = filter_graph(
                 &self.path,
                 &self.decoder,
                 self.stream_time_base,
                 self.scaled_width,
                 self.scaled_height,
                 &source.description,
+                source.needs_native_planes(),
             )?;
             graph_slot.insert(built)
         };
@@ -3725,8 +3914,17 @@ impl VideoDecoder {
         let mut sink = sink_context.sink();
         sink.frame(rgba).map_err(|error| {
             MediaError::Backend(format!(
-                "managed colour conversion failed for {} (output=rgba64le/full): {error}",
-                self.path.display()
+                "managed colour conversion failed for {} (output={}): {error}",
+                self.path.display(),
+                if self
+                    .managed_source
+                    .as_ref()
+                    .is_some_and(ManagedSource::needs_native_planes)
+                {
+                    "native planar"
+                } else {
+                    "rgba64le/full"
+                }
             ))
         })
     }
@@ -3734,6 +3932,7 @@ impl VideoDecoder {
     fn convert<T: DecoderFrame>(
         &mut self,
         decoded: &ffmpeg::frame::Video,
+        at: TimeCode,
     ) -> Result<T, MediaError> {
         let mut rgba = ffmpeg::frame::Video::empty();
         #[cfg(test)]
@@ -3762,21 +3961,35 @@ impl VideoDecoder {
             crate::pf1_clock::thread_cpu_ns().saturating_sub(clock.1),
         );
         #[cfg(test)]
-        if matches!(self.converter, VideoConverter::Managed(_)) {
+        if matches!(self.converter, VideoConverter::Managed(_))
+            && rgba.format() == ffmpeg::format::Pixel::RGBA64LE
+        {
             self.probe.tap_conversion(
                 self.probe.converting_pts,
                 &mut rgba,
                 (self.scaled_width, self.scaled_height),
             );
         }
-        let frame = T::from_rgba_frame(
+        let mut counts = InputCounts::default();
+        let frame = T::from_filtered_frame(
             &rgba,
             self.scaled_width,
             self.scaled_height,
             self.rotation,
             self.flip_horizontal,
             self.managed_source.as_ref(),
-        )?;
+            &mut counts,
+        )
+        .map_err(|mut error| {
+            if let MediaError::ColorContextInvalid {
+                location: Some(location),
+                ..
+            } = &mut error
+            {
+                location.frame = Some(at);
+            }
+            error
+        })?;
         #[cfg(test)]
         crate::pf1_clock::converted(
             self.probe.window_conversion,
@@ -4730,7 +4943,7 @@ mod tests {
         !crc
     }
 
-    fn png_chunk(kind: [u8; 4], data: &[u8]) -> Vec<u8> {
+    pub(super) fn png_chunk(kind: [u8; 4], data: &[u8]) -> Vec<u8> {
         let mut chunk = u32::try_from(data.len()).unwrap().to_be_bytes().to_vec();
         chunk.extend_from_slice(&kind);
         chunk.extend_from_slice(data);
@@ -4741,7 +4954,7 @@ mod tests {
     }
 
     /// Insert `chunk` after IHDR in the PNG at `path`, in place.
-    fn insert_png_chunk_after_ihdr(path: &std::path::Path, chunk: &[u8]) {
+    pub(super) fn insert_png_chunk_after_ihdr(path: &std::path::Path, chunk: &[u8]) {
         let bytes = std::fs::read(path).expect("fixture PNG should read");
         assert_eq!(&bytes[12..16], b"IHDR", "fixture must be a PNG");
         let mut out = bytes[..33].to_vec();
@@ -4751,7 +4964,7 @@ mod tests {
     }
 
     /// Minimal little-endian TIFF header with IFD0 carrying Orientation.
-    fn tiff_orientation(orientation: u8) -> Vec<u8> {
+    pub(super) fn tiff_orientation(orientation: u8) -> Vec<u8> {
         let mut header = b"II*\0\x08\0\0\0".to_vec();
         header.extend_from_slice(&1_u16.to_le_bytes());
         header.extend_from_slice(&0x0112_u16.to_le_bytes());
@@ -5524,7 +5737,7 @@ mod tests {
         ManagedSource {
             description: source.description.clone(),
             assumption: source.assumption,
-            conversion: Conversion::PerPixel,
+            conversion: Conversion::PerPixel(None),
         }
     }
 
@@ -5535,15 +5748,23 @@ mod tests {
         flip: bool,
         source: &ManagedSource,
     ) -> Result<(u32, u32, Vec<u16>), String> {
-        WorkingFrame::from_rgba_frame(frame, width, height, rotation, flip, Some(source))
-            .map(|f| {
-                (
-                    f.width,
-                    f.height,
-                    f.pixels.iter().map(|v| v.to_bits()).collect(),
-                )
-            })
-            .map_err(|error| error.to_string())
+        WorkingFrame::from_filtered_frame(
+            frame,
+            width,
+            height,
+            rotation,
+            flip,
+            Some(source),
+            &mut InputCounts::default(),
+        )
+        .map(|f| {
+            (
+                f.width,
+                f.height,
+                f.pixels.iter().map(|v| v.to_bits()).collect(),
+            )
+        })
+        .map_err(|error| error.to_string())
     }
 
     fn described(
@@ -5683,8 +5904,8 @@ mod tests {
     }
 
     /// PF1 X-2 (I1): every descriptor tuple through the production dispatch.
-    /// Accepted tuples decode all 65,536 codes on every channel exactly as
-    /// today's per-pixel path; rejected tuples return today's classify error.
+    /// All 65,536 patterns use the scalar SDR reference or the native HDR
+    /// range and light anchors. Rejections retain the classifier's exact cause.
     #[rustfmt::skip]
     #[test]
     fn input_tables_match_every_accepted_descriptor() {
@@ -5707,7 +5928,7 @@ mod tests {
         let decode = |source: &ManagedSource| {
             decode_bits(&frame, (256, 256), VideoRotation::None, false, source)
         };
-        let (mut separable, mut rejected) = (0_usize, 0_usize);
+        let (mut separable, mut coupled, mut rejected) = (0_usize, 0_usize, 0_usize);
         for pr in &primaries { for wp in &white_points { for mx in &matrices { for rg in &ranges {
         for bd in &depths { for tf in &transfers {
         for a in [None, Some(ColorSourceProfileAssumption::D65)] {
@@ -5723,15 +5944,25 @@ mod tests {
                 Ok(source) => source,
             };
             assert!(expected.is_ok(), "{desc:?}");
-            separable += usize::from(matches!(source.conversion, Conversion::Separable(_)));
-            // Review A F2: each accepted tuple gets its own reference decode,
-            // never one shared through the production key.
-            let actual = decode(&source);
-            assert!(actual.is_ok(), "{desc:?}");
-            assert_eq!(actual, decode(&per_pixel(&source)), "{desc:?} {a:?}");
+            if expected.unwrap().is_hdr() {
+                let Conversion::PerPixel(Some(transform)) = source.conversion else {
+                    panic!("HDR reached the SDR path for {desc:?}");
+                };
+                super::signal::check_hdr_descriptor(&desc, transform);
+                coupled += 1;
+            } else {
+                assert!(matches!(source.conversion, Conversion::Separable(_)), "{desc:?}");
+                separable += 1;
+                // Each accepted tuple gets its own reference decode, never one
+                // shared through the production key.
+                let actual = decode(&source);
+                assert!(actual.is_ok(), "{desc:?}");
+                assert_eq!(actual, decode(&per_pixel(&source)), "{desc:?} {a:?}");
+            }
         }
         } } } } } }
-        assert!(separable > 0 && rejected > 0, "{separable} {rejected}");
+        assert_eq!((separable, coupled), (442, 240));
+        assert!(rejected > 0);
     }
 
     fn random_yuv420p_frame(width: u32, height: u32, seed: u64) -> ffmpeg::frame::Video {
@@ -5820,13 +6051,14 @@ mod tests {
             let mut rgba = ffmpeg::frame::Video::empty();
             graph.get("sink").unwrap().sink().frame(&mut rgba).unwrap();
 
-            let reference = WorkingFrame::from_rgba_frame(
+            let reference = WorkingFrame::from_filtered_frame(
                 &rgba,
                 width,
                 height,
                 VideoRotation::None,
                 false,
                 Some(&managed),
+                &mut InputCounts::default(),
             )
             .expect("reference WorkingFrame");
             let direct = WorkingFrame::from_direct_yuv420(

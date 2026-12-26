@@ -173,20 +173,19 @@ use crate::{
         plan_shot_match, video_scopes_v2,
     },
     color_status::{
-        CC1_STAGE_NAMES, ColorContextArgs, ColorCurvesPlanArgs, ColorNodePlan, ColorNodePlanError,
-        ColorProofError, ColorWheelsPlanArgs, LegacyLookConversion, LookAssetContext,
-        LookComparison, LutNodePlanArgs, MatteComparison, PrimaryCorrectionPlanArgs,
-        PrimaryPlanError, RenderColorProofArgs, SecondaryCorrectionPlanArgs,
-        active_layer_source_classification, color_context_value_with_assumptions,
-        color_context_value_with_options, color_curves_request_summary, color_node_manifest,
-        color_wheels_parameter_summary, effect_chain_manifest, legacy_look_conversion,
-        legacy_stage_warnings, look_assets_value, lut_node_parameter_summary,
-        matte_legend_reference, plan_color_curves, plan_color_wheels, plan_creative_look,
-        plan_primary_correction, plan_secondary_correction, plan_technical_lut,
+        ColorContextArgs, ColorCurvesPlanArgs, ColorNodePlan, ColorNodePlanError, ColorProofError,
+        ColorWheelsPlanArgs, LegacyLookConversion, LookAssetContext, LookComparison,
+        LutNodePlanArgs, MatteComparison, PrimaryCorrectionPlanArgs, PrimaryPlanError,
+        RenderColorProofArgs, SecondaryCorrectionPlanArgs, active_layer_source_classification,
+        color_context_value_with_assumptions, color_context_value_with_options,
+        color_curves_request_summary, color_node_manifest, color_wheels_parameter_summary,
+        effect_chain_manifest, legacy_look_conversion, legacy_stage_warnings, look_assets_value,
+        lut_node_parameter_summary, matte_legend_reference, plan_color_curves, plan_color_wheels,
+        plan_creative_look, plan_primary_correction, plan_secondary_correction, plan_technical_lut,
         primary_parameter_summary, raw_only_conflict,
     },
     export_queue::{
-        ExportJobId, ExportJobRecord, ExportQueue, ExportQueueError, QueueExportRequest,
+        ExportJobId, ExportJobRecord, ExportQueue, ExportQueueError, MovieLane, QueueExportRequest,
         media_refusal_code,
     },
     motion::{MotionPlanArgs, MotionPlanError},
@@ -2050,20 +2049,15 @@ impl KinewrightMcp {
             "prepare_edit_plan" => {
                 let args: PrepareEditPlanArgs = decode_args("prepare_edit_plan", arguments)?;
                 let (actual_revision, document) = self.snapshot()?;
-                let plan: Result<PreparedEditPlan, String> = if args.expected_revision
-                    == actual_revision
-                {
-                    match decode_plan_operations(args.operations) {
-                        Ok(operations) => {
-                            self.prepare_operations(args.expected_revision, &document, operations)
-                        }
-                        Err(error) => Err(error.to_string()),
-                    }
+                let plan = if args.expected_revision == actual_revision {
+                    decode_plan_operations(args.operations).and_then(|operations| {
+                        self.prepare_edit_plan(args.expected_revision, &document, operations)
+                    })
                 } else {
-                    Err(format!(
-                        "timeline revision conflict: expected {}, actual {}",
-                        args.expected_revision, actual_revision
-                    ))
+                    Err(crate::runtime::PreparePlanError::RevisionConflict {
+                        expected: args.expected_revision,
+                        actual: actual_revision,
+                    })
                 };
                 Ok(match plan {
                     Ok(plan) => success_structured(
@@ -2076,7 +2070,12 @@ impl KinewrightMcp {
                             "preview": plan.preview,
                         }),
                     ),
-                    Err(error) => error_text(error),
+                    Err(error) => match &error {
+                        crate::runtime::PreparePlanError::InvalidPlan(batch) => {
+                            self.batch_refusal(batch, actual_revision, &document, error.to_string())
+                        }
+                        _ => error_text(error.to_string()),
+                    },
                 })
             }
             "commit_edit_plan" => {
@@ -3209,10 +3208,20 @@ impl KinewrightMcp {
                     revision,
                 ))
             }
-            Ok(Event::OpRejected { error, .. }) => error_text(match hint {
-                Some(hint) => format!("{error}. {hint}"),
-                None => error.to_string(),
-            }),
+            Ok(Event::OpRejected { error, .. }) => {
+                let observation = kinewright_core::IncidentObservation::from_op_error(
+                    &error,
+                    kinewright_core::IncidentSubject::Project,
+                    expected_revision,
+                );
+                self.color_edit_refusal(&observation, before.as_ref().map(|(_, doc)| doc.as_ref()))
+                    .unwrap_or_else(|| {
+                        error_text(match hint {
+                            Some(hint) => format!("{error}. {hint}"),
+                            None => error.to_string(),
+                        })
+                    })
+            }
             Ok(Event::BatchRejected { error, .. }) => error_text(error.to_string()),
             Ok(Event::RevisionConflict {
                 expected, actual, ..
@@ -3379,9 +3388,12 @@ impl KinewrightMcp {
                     serde_json::json!({"revision":revision,"affected_scope":committed_scope(&before,&doc,operations)}),
                 )
             }
-            Event::BatchRejected { error, .. } => {
-                error_text(render_plan_outcomes(operations, Some(&error), None))
-            }
+            Event::BatchRejected { error, .. } => self.batch_refusal(
+                &error,
+                expected_revision,
+                &before,
+                render_plan_outcomes(operations, Some(&error), None),
+            ),
             Event::RevisionConflict {
                 expected, actual, ..
             } => revision_conflict_text(expected, actual),
@@ -3677,10 +3689,18 @@ impl KinewrightMcp {
                 "loudness_target": profile.loudness_target(),
             })
         });
-        let structured = serde_json::json!({
+        let mut structured = serde_json::json!({
             "timeline_revision": revision,
             "profiles": profiles,
         });
+        if document.color_context.management.working_reference.space
+            == kinewright_core::WorkingSpace::Hdr2020
+        {
+            structured["delivery_lanes"] = serde_json::json!([
+                {"id": kinewright_core::DeliveryLane::SdrFromHdr, "delivery_bit_depths": DeliveryEncodeDepth::ALL},
+                {"id": kinewright_core::DeliveryLane::YoutubeHlg, "delivery_bit_depths": [DeliveryEncodeDepth::Ten]},
+            ]);
+        }
         Ok(success_structured(
             serde_json::to_string_pretty(&structured)
                 .map_err(|error| McpError::internal_error(error.to_string(), None))?,
@@ -3693,22 +3713,32 @@ impl KinewrightMcp {
         args: &DeliveryConformanceArgs,
     ) -> Result<CallToolResult, McpError> {
         let (revision, document) = self.snapshot()?;
-        let report = match delivery_conformance(
+        let (lane, depth) =
+            match MovieLane::select(&document, args.delivery_lane, args.delivery_bit_depth) {
+                Ok(selection) => selection,
+                Err(error) => return Ok(delivery_selection_error(&error)),
+            };
+        let delivery = match document_for_delivery_profile(
             &document,
             args.profile,
-            args.delivery_bit_depth,
             args.focus_x_percent,
             args.focus_y_percent,
         ) {
-            Ok(report) => report,
+            Ok(delivery) => delivery,
             Err(error) => return Ok(error_text(error.to_string())),
         };
-        let structured = serde_json::json!({
+        let settings = lane.settings(&delivery, args.profile, depth);
+        let report =
+            kinewright_core::delivery_conformance_for_settings(&delivery, args.profile, &settings);
+        let mut structured = serde_json::json!({
             "timeline_revision": revision,
             "export_ready": report.export_ready(),
             "delivery_color": report.delivery_color,
             "report": report,
         });
+        if let Some(lane) = lane.id() {
+            structured["delivery_lane"] = serde_json::json!(lane);
+        }
         Ok(success_structured(
             serde_json::to_string_pretty(&structured)
                 .map_err(|error| McpError::internal_error(error.to_string(), None))?,
@@ -3915,6 +3945,11 @@ impl KinewrightMcp {
                 "refusing to export over a source media asset used by this project",
             ));
         }
+        let (lane, depth) =
+            match MovieLane::select(&document, args.delivery_lane, args.delivery_bit_depth) {
+                Ok(selection) => selection,
+                Err(error) => return Ok(delivery_selection_error(&error)),
+            };
         if args.overwrite {
             let description = format!(
                 "The agent wants permission to replace the regular file at {} if it exists when this queued export starts.",
@@ -3925,8 +3960,12 @@ impl KinewrightMcp {
                     "refused destructive tool queue_export: {reason}"
                 )));
             }
+            let (current_revision, _) = self.snapshot()?;
+            if current_revision != actual_revision {
+                return Ok(revision_conflict_text(actual_revision, current_revision));
+            }
         }
-        let record = match queue.enqueue(
+        let record = match queue.enqueue_with_lane(
             &document,
             QueueExportRequest {
                 output_path: args.output_path,
@@ -3935,9 +3974,10 @@ impl KinewrightMcp {
                 focus_y_percent: args.focus_y_percent,
                 overwrite: args.overwrite,
                 verify: args.verify,
-                delivery_bit_depth: args.delivery_bit_depth,
+                delivery_bit_depth: depth,
                 normalize_loudness: args.normalize_loudness,
             },
+            lane,
         ) {
             Ok(record) => record,
             Err(error) => return Ok(export_queue_error_result(error)),
@@ -4790,6 +4830,14 @@ fn export_job_lines(jobs: &[ExportJobRecord]) -> String {
     let mut lines = vec![format!("{} retained export job(s)", jobs.len())];
     for job in jobs {
         lines.extend(transparent_export::job_line(job));
+        if let (Some(lane), Some(depth)) = (job.delivery_lane, job.delivery_bit_depth) {
+            lines.push(format!(
+                "job {} delivery_lane={} delivery_bit_depth={}",
+                job.id.0,
+                lane.as_str(),
+                depth.as_str(),
+            ));
+        }
         if let Some(audio) = &job.audio_verification {
             lines.push(format!(
                 "job {} audio lufs={} true_peak={} lra={} target={} ceiling={} \
@@ -4848,6 +4896,90 @@ fn error_structured(text: impl Into<String>, value: serde_json::Value) -> CallTo
     let mut result = error_text(text);
     result.structured_content = Some(value);
     result
+}
+
+impl KinewrightMcp {
+    fn batch_refusal(
+        &self,
+        error: &kinewright_core::BatchError,
+        revision: TimelineRevision,
+        document: &Document,
+        text: String,
+    ) -> CallToolResult {
+        let observation = kinewright_core::IncidentObservation::from_batch_error(
+            error,
+            kinewright_core::IncidentSubject::Project,
+            revision,
+        );
+        self.color_edit_refusal(&observation, Some(document))
+            .unwrap_or_else(|| error_text(text))
+    }
+
+    fn color_edit_refusal(
+        &self,
+        event: &kinewright_core::IncidentObservation,
+        document: Option<&Document>,
+    ) -> Option<CallToolResult> {
+        use kinewright_core::RecoveryKind;
+        let kinewright_core::IncidentEvidence::ColorManagement {
+            field,
+            observed,
+            allowed,
+            op_number,
+            asset,
+            clip,
+            effect,
+            ..
+        } = &event.evidence
+        else {
+            return None;
+        };
+        let mut recoveries =
+            kinewright_core::policy_recovery(event.code, event.subject, &event.evidence);
+        let mut recovery = kinewright_core::explain_body(event.code).to_owned();
+        if self.task_endpoint.is_some() {
+            let count = recoveries.len();
+            recoveries.retain(|action| match &action.kind {
+                RecoveryKind::Explain(_) => true,
+                RecoveryKind::Operation(op) => document.is_some_and(|doc| {
+                    self.validate_task_edit(event.revision, doc, std::slice::from_ref(op))
+                        .is_ok()
+                }),
+            });
+            if recoveries.len() < count {
+                recovery.push_str(" This task cannot apply the recovery edit.");
+            }
+        }
+        Some(error_structured(
+            format!("{}: {}. {recovery}", event.code.code(), event.observed),
+            serde_json::json!({
+                "code": event.code.code(), "field": field, "observed": observed, "allowed": allowed,
+                "op_number": op_number, "asset": asset, "clip": clip, "effect": effect,
+                "recovery_action": recovery, "recoveries": recoveries,
+            }),
+        ))
+    }
+}
+
+fn delivery_selection_error(error: &kinewright_core::DeliveryColorError) -> CallToolResult {
+    error_structured(
+        error.to_string(),
+        serde_json::json!({
+            "code": error.code(),
+            "message": error.to_string(),
+            "details": {
+                "field": error.field(),
+                "observed": error.observed(),
+                "allowed": error.allowed_values(),
+                "recovery_action": if error.field() == "delivery_bit_depth" {
+                    "Omit delivery_bit_depth or select ten."
+                } else {
+                    "Omit delivery_lane for the timeline default."
+                },
+            },
+            "applied": false,
+        }),
+    )
 }
 
 /// Turn one export-queue refusal into the structured result the agent reads.
@@ -6467,6 +6599,8 @@ mod tests {
     include!("server/matte_tracking_tests.rs");
     include!("server/paste_clips_tests.rs");
     include!("server/speed_ramps_tests.rs");
+    include!("server/tests/hdr_queue_tests.rs");
+    include!("server/tests/hdr_lut_tests.rs");
     use super::*;
     #[test]
     fn dq1_word_search_normalises_model_spelling() {
@@ -7107,6 +7241,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let document = Document {
@@ -7282,6 +7417,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint,
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         }
     }
@@ -7370,6 +7506,7 @@ mod tests {
             resolution: Some((1_920, 1_080)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let music = MediaAsset {
@@ -7383,6 +7520,7 @@ mod tests {
             resolution: Some((1_920, 1_080)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let document = Document {
@@ -7449,6 +7587,7 @@ mod tests {
             resolution: Some((1_920, 1_080)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let music = MediaAsset {
@@ -7462,6 +7601,7 @@ mod tests {
             resolution: None,
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let media_clip = |id, asset, track_start| Clip {
@@ -7530,6 +7670,7 @@ mod tests {
             resolution: None,
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let document = Document {
@@ -9542,6 +9683,7 @@ mod tests {
             size: 17,
             byte_len: 1_024,
             domain_min_millionths: [0; 3],
+            authored_space: kinewright_core::WorkingSpace::Sdr709,
             domain_max_millionths: [1_000_000; 3],
             source: kinewright_core::LutAssetSource::Builtin {
                 name: "neutral".to_owned(),
@@ -9682,9 +9824,10 @@ mod tests {
                 .unwrap()
                 .contains("Mask (layer alpha)")
         );
-        // The full 47 integers, as a compact object.
+        // All 48 matte controls in one object.
         let resolved = &structured["resolved_matte_parameters"];
         assert_eq!(resolved["matte_enabled"], 1);
+        assert_eq!(resolved["matte_domain_token"], 0);
         assert_eq!(resolved["matte_window_count"], 1);
         assert_eq!(resolved["matte_mix_basis_points"], 10_000);
         assert_eq!(resolved["matte_hue_width_centidegrees"], 18_000);
@@ -12169,6 +12312,7 @@ mod tests {
             resolution: Some((TRACKED_SHOT_WIDTH, TRACKED_SHOT_HEIGHT)),
             source_fingerprint: MediaSourceFingerprint::default(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let document = Document {
@@ -13344,6 +13488,7 @@ mod tests {
             resolution: None,
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let room_tone = MediaAsset {
@@ -13357,6 +13502,7 @@ mod tests {
             resolution: None,
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let clip = |id: u64, at: i64| Clip {
@@ -14550,6 +14696,7 @@ mod tests {
             resolution: None,
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         document.media_pool.push(MediaAsset {
@@ -14563,6 +14710,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         let core = Core::for_test(document).unwrap();
@@ -15065,7 +15213,8 @@ mod tests {
                 profile: DeliveryProfile::SourceMaster,
                 focus_x_percent: 50,
                 focus_y_percent: 50,
-                delivery_bit_depth: DeliveryEncodeDepth::Eight,
+                delivery_bit_depth: Some(DeliveryEncodeDepth::Eight),
+                delivery_lane: None,
             })
             .unwrap();
         let conformance = conformance.structured_content.unwrap();
@@ -15709,7 +15858,8 @@ mod tests {
         }
 
         let mut incompatible_document = proof_document.clone();
-        incompatible_document.color_context.working.transfer = ColorTransfer::Bt709;
+        incompatible_document.color_context = kinewright_core::ColorContext::hdr_rec2020();
+        incompatible_document.color_context.monitoring.transfer = ColorTransfer::Smpte2084;
         let incompatible = KinewrightMcp::new(
             Core::for_test(incompatible_document).unwrap(),
             Arc::new(NoopMedia::default()),
@@ -17319,7 +17469,7 @@ mod tests {
     /// §9 clause 2's core test is what proves the table is exhaustive over the
     /// enum, and this test inherits that proof rather than repeating it.
     #[test]
-    // The loop is six nested axes over 18 944 shapes plus the pinned fixture;
+    // The loop is six nested axes over 18 688 shapes plus the pinned fixture;
     // splitting it would put the measurement and its assertions in different
     // functions, which is exactly what makes a pin easy to weaken by accident.
     #[allow(clippy::too_many_lines)]
@@ -17460,7 +17610,7 @@ mod tests {
         );
         assert_eq!(
             measured,
-            71 * 8 * 2 * 2 * 4 * 2,
+            73 * 8 * 2 * 2 * 4 * 2,
             "IN2 §4.2 rule 11's shapes, with the probe axis erratum A-R9 adds and the IN2B §10 rule 5 name arm"
         );
         // N5/G1: exactly half the shapes carry a name saturated at the
@@ -17475,11 +17625,8 @@ mod tests {
             named_worst > unnamed_worst,
             "the saturated name must reach the wire: named worst {named_worst} vs unnamed worst {unnamed_worst}"
         );
-        assert_eq!(POLICY.len(), 71);
-        // Part A's thirteen classifier variants are thirteen of the 74 rows
-        // after erratum `IN1b`-R4, and the loop above measured every one of
-        // them: the ceiling did not widen by dropping the colour codes it was
-        // originally set from.
+        assert_eq!(POLICY.len(), 73);
+        // The ceiling includes every source-colour code.
         assert_eq!(
             POLICY
                 .iter()
@@ -17719,6 +17866,25 @@ mod tests {
                 op_number: Some(usize::MAX),
                 message: in1b_worst_op_error().to_string(),
             },
+            Code::ColorNodeDomainUnsupported | Code::ColorContextInvalid => {
+                IncidentEvidence::ColorManagement {
+                    field: "reference_white_nits".to_owned(),
+                    observed: format!("{:?}", kinewright_core::ColorContext::hdr_rec2020().working),
+                    allowed: "linear RGB, full range, float16, D65 and working-space primaries"
+                        .to_owned(),
+                    reason: if code == Code::ColorNodeDomainUnsupported {
+                        kinewright_core::ColorFailureKind::Qualifier
+                    } else {
+                        kinewright_core::ColorFailureKind::Settings
+                    },
+                    asset: Some(kinewright_core::AssetId(u64::MAX)),
+                    frame: Some(kinewright_core::TimeCode(i64::MIN)),
+                    clip: Some(kinewright_core::ClipId(u64::MAX)),
+                    effect: Some(kinewright_core::EffectId(u64::MAX)),
+                    disable_in: Some(kinewright_core::CompositeId(u64::MAX)),
+                    op_number: Some(usize::MAX),
+                }
+            }
             Code::LutAssetPolicy | Code::Rejection(RejectionIncident::EditPlan) => {
                 IncidentEvidence::OpError {
                     family: IncidentFamily::Malformed,
@@ -17818,6 +17984,7 @@ mod tests {
                 resolution: Some((320, 180)),
                 source_fingerprint: MediaSourceFingerprint::default(),
                 color_description,
+                hdr_source_metadata: Vec::new(),
                 assumed_from: assumed.then(in1_untagged_webm_probe),
             }],
             ..Document::default()
@@ -18283,6 +18450,13 @@ mod tests {
     ///   estimated-source relink description move the registry only.
     /// - **Transparent export: +1 906 / +923 / +811.** One registry-only
     ///   action, `queue_transparent_export`. Served quad unchanged.
+    /// - CC8 S2 adds 645 schema bytes to `add_asset`, 3,348 to
+    ///   `set_color_context` and 3,993 to `apply_edit_plan`. The shorter
+    ///   matte legend includes the domain token. Removing the duplicate
+    ///   creative LUT matte listing saves a net 2,496 description bytes on
+    ///   each of the five effect tools. The registry moves from 592,266 to
+    ///   587,772 bytes (+7,986 schema, −12,480 descriptions). The seven
+    ///   served tools stay at 5,660 bytes.
     /// - Sample cue placement reduces the registry by 58 bytes. The two
     ///   new fields and shorter descriptions save 28 schema bytes and
     ///   30 tool description bytes. The served tools stay unchanged.
@@ -18313,15 +18487,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (592_208, 5_660),
+            (588_081, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 396_436,
+            registry_metrics.input_schema_bytes, 405_179,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 165_126,
+            registry_metrics.description_bytes, 152_256,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -18345,6 +18519,34 @@ mod tests {
             catalog
                 .iter()
                 .any(|capability| capability.name == "get_timeline_storyboard")
+        );
+    }
+
+    #[test]
+    fn cc8_invalid_colour_operation_keeps_the_typed_refusal() {
+        let (core, playback, analysis) = fixture();
+        let service = KinewrightMcp::new(core, playback, analysis, ConfirmationBroker::default());
+        let mut context = kinewright_core::ColorContext::hdr_rec2020();
+        context.management.working_reference.peak_nits = 399;
+        let rejected = service
+            .call_blocking(
+                CallToolRequestParams::new("set_color_context").with_arguments(
+                    json!({"expected_revision": 0, "color_context":context})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .unwrap();
+        assert_eq!(rejected.is_error, Some(true));
+        let body = rejected.structured_content.unwrap();
+        assert_eq!(body["code"], "color_context_invalid");
+        assert_eq!(body["field"], "peak_nits");
+        assert_eq!(body["observed"], "399");
+        assert_eq!(body["allowed"], "400..=10000");
+        assert_eq!(
+            body["recoveries"][0]["label"],
+            "Reset colour settings to SDR"
         );
     }
 
@@ -18627,6 +18829,7 @@ mod tests {
                 resolution: None,
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             },
         }))
@@ -19204,6 +19407,7 @@ mod tests {
                 resolution: None,
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             },
         }))
@@ -19473,6 +19677,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let transcript = AssetTranscript {
@@ -19549,6 +19754,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let transcript = AssetTranscript {
@@ -19607,6 +19813,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let transcript = AssetTranscript {
@@ -19669,6 +19876,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let transcript = AssetTranscript {
@@ -20545,6 +20753,7 @@ mod tests {
                 size: 2,
                 byte_len: 64,
                 domain_min_millionths: [0; 3],
+                authored_space: kinewright_core::WorkingSpace::Sdr709,
                 domain_max_millionths: [1_000_000; 3],
                 source: kinewright_core::LutAssetSource::Imported {
                     source_path: "vendor.cube".to_owned(),
@@ -21924,6 +22133,8 @@ mod tests {
             )
             .ok(),
             delivery_bit_depth: Some(DeliveryEncodeDepth::Eight),
+            delivery_lane: None,
+            programme_light: None,
             error: None,
             verification: None,
             verification_unavailable_reason: None,
@@ -21949,6 +22160,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: MediaSourceFingerprint::default(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let clip = |id: u64| Clip {
@@ -22820,6 +23032,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: MediaSourceFingerprint::default(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         document.tracks.push(Track {
@@ -23331,6 +23544,7 @@ mod tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             markers: Vec::new(),

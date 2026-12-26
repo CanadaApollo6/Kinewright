@@ -25,6 +25,7 @@ fn asset(id: AssetId, kind: MediaKind, fps: Rational, duration: i64) -> MediaAss
         resolution: Some((1_280, 720)),
         source_fingerprint: crate::MediaSourceFingerprint::default(),
         color_description: crate::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     }
 }

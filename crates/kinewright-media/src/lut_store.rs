@@ -20,7 +20,7 @@ use std::{
 
 use kinewright_core::{
     LutAsset, LutAssetId, LutAssetKind, LutAssetSource, LutAvailabilityKind, LutAvailabilityStatus,
-    MediaError,
+    MediaError, WorkingSpace,
 };
 
 use crate::{
@@ -242,6 +242,7 @@ impl LutAssetImport {
             size: self.size,
             byte_len: self.byte_len,
             domain_min_millionths: self.domain_min_millionths,
+            authored_space: kinewright_core::WorkingSpace::Sdr709,
             domain_max_millionths: self.domain_max_millionths,
             source: LutAssetSource::Imported {
                 source_path: self.source_path,
@@ -1128,6 +1129,7 @@ pub fn metadata_mismatch(
 /// name, the hash is the identity (CC4 §2.4).
 #[derive(Debug, Clone)]
 struct LibraryEntry {
+    authored_space: WorkingSpace,
     sha256: String,
     lut: Arc<CubeLut>,
 }
@@ -1166,6 +1168,7 @@ impl LutLibrary {
                 entries.insert(
                     asset.id,
                     LibraryEntry {
+                        authored_space: asset.authored_space,
                         sha256: asset.sha256.clone(),
                         lut,
                     },
@@ -1217,6 +1220,7 @@ impl LutLibrary {
                     entries.insert(
                         asset.id,
                         LibraryEntry {
+                            authored_space: asset.authored_space,
                             sha256: asset.sha256.clone(),
                             lut,
                         },
@@ -1232,6 +1236,12 @@ impl LutLibrary {
     #[must_use]
     pub fn get(&self, id: LutAssetId) -> Option<&Arc<CubeLut>> {
         self.entries.get(&id).map(|entry| &entry.lut)
+    }
+
+    pub(crate) fn get_with_space(&self, id: LutAssetId) -> Option<(&Arc<CubeLut>, WorkingSpace)> {
+        self.entries
+            .get(&id)
+            .map(|entry| (&entry.lut, entry.authored_space))
     }
 
     /// Every admitted entry as `(id, sha256, lattice)`, in ascending id order.

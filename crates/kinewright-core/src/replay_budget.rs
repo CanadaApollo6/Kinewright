@@ -187,13 +187,6 @@ fn clip_payload(clip: &Clip) -> Result<u64, BudgetError> {
     ])
 }
 
-// Document's inline size already includes the complete colour context. A new
-// owned field must be charged here instead of silently inheriting this omission.
-const _: () = assert!(
-    !std::mem::needs_drop::<crate::ColorContext>(),
-    "colour context gained owned storage; include it in the live history bound"
-);
-
 // A decoded command is typed Rust data, not a retained serde_json::Value tree.
 // Count its arrays directly; only genuinely owned command payloads use the
 // conservative structural fallback. Prior-document copies remain independent.

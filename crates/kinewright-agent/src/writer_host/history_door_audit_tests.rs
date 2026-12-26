@@ -1242,6 +1242,7 @@ fn snapshot_door_caps_against_a_large_realistic_session() {
             resolution: Some((3840, 2160)),
             source_fingerprint: MediaSourceFingerprint::unknown(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         })
         .collect();

@@ -927,6 +927,7 @@ mod tests {
             resolution: Some((1_920, 1_080)),
             source_fingerprint: MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let track = Track {

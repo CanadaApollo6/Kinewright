@@ -133,6 +133,9 @@ impl EditLoop {
                 ui,
                 egui::Rect::from_center_size(rect.center(), size * scale),
             );
+            if let Some(preview) = crate::preview_ui::hdr::Preview::resolve(&self.document) {
+                preview.show(ui);
+            }
             return;
         }
         let range = self.range();

@@ -121,9 +121,17 @@ impl TempDirectory {
     /// Panics if the fixture directory cannot be created.
     #[must_use]
     pub fn new_in(parent: &Path, label: &str) -> Self {
+        Self::try_new_in(parent, label).expect("temporary test directory should be created")
+    }
+
+    /// Create scratch space for a measurement that can report an I/O failure.
+    ///
+    /// # Errors
+    /// Returns the filesystem error if the directory cannot be created.
+    pub fn try_new_in(parent: &Path, label: &str) -> std::io::Result<Self> {
         let path = parent.join(unique_stem(label));
-        fs::create_dir_all(&path).expect("temporary test directory should be created");
-        Self(path)
+        fs::create_dir_all(&path)?;
+        Ok(Self(path))
     }
 
     #[must_use]
@@ -146,6 +154,37 @@ impl Drop for TempDirectory {
 pub struct GeneratedMedia(PathBuf);
 
 impl GeneratedMedia {
+    /// A neutral PQ patch above the SDR input ceiling, 64 × 36 before scaling.
+    #[must_use]
+    pub fn pq_highlight() -> Self {
+        Self::ffmpeg(
+            "pq-highlight",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=white:size=64x36:rate=24",
+                "-frames:v",
+                "65",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-color_primaries",
+                "bt2020",
+                "-color_trc",
+                "smpte2084",
+                "-colorspace",
+                "bt2020nc",
+                "-color_range",
+                "tv",
+                "-x264-params",
+                "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+            ],
+            "mp4",
+        )
+    }
+
     #[must_use]
     pub fn ffmpeg(label: &str, arguments: &[&str], extension: &str) -> Self {
         let output = std::env::temp_dir().join(format!("{}.{}", unique_stem(label), extension));
@@ -362,6 +401,29 @@ pub fn single_clip_document(asset: MediaAsset) -> Document {
         resolution,
         duration,
     }
+}
+
+/// Distinct held frames in reverse source order exercise the QC report limit.
+///
+/// # Panics
+/// Requires the fixture from [`GeneratedMedia::pq_highlight`].
+#[must_use]
+pub fn pq_highlight_stack(asset: MediaAsset) -> Document {
+    let mut doc = single_clip_document(asset);
+    let template = doc.tracks.remove(0);
+    for frame in (0..65).rev() {
+        let mut layer = template.clone();
+        let id = u64::try_from(frame + 1).unwrap();
+        layer.id = TrackId(id);
+        layer.clips[0].id = ClipId(id);
+        layer.clips[0].content =
+            kinewright_core::ClipContent::Freeze(kinewright_core::FreezeFrame {
+                source_frame: TimeCode(frame),
+            });
+        doc.tracks.push(layer);
+    }
+    doc.validate().unwrap();
+    doc
 }
 
 #[must_use]

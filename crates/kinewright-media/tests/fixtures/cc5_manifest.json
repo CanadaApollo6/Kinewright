@@ -18,12 +18,12 @@
   },
   "descriptor_sizes": {
     "technical_lut": 4,
-    "primary_correction": 57,
-    "color_wheels": 60,
-    "color_curves": 180,
-    "creative_look": 51
+    "primary_correction": 58,
+    "color_wheels": 61,
+    "color_curves": 181,
+    "creative_look": 52
   },
-  "matte_parameter_count": 47,
+  "matte_parameter_count": 48,
   "matte_window_limit": 4,
   "matte_controls": [
     {
@@ -114,6 +114,12 @@
       "name": "matte_luma_softness_basis_points",
       "min": 0,
       "max": 10000,
+      "neutral": 0
+    },
+    {
+      "name": "matte_domain_token",
+      "min": 0,
+      "max": 1,
       "neutral": 0
     }
   ],
@@ -586,7 +592,7 @@
           "owner": "kinewright-project",
           "scope": "Core operation and native actor contracts, in crates/kinewright-project/tests/kernel_contracts/cc5_core.rs",
           "tests": [
-            "every_matte_capable_kind_carries_the_forty_seven_generated_parameters",
+            "every_matte_capable_kind_carries_the_forty_eight_generated_parameters",
             "technical_lut_carries_no_matte_parameter",
             "matte_bounds_accept_the_extremes_and_reject_one_step_beyond",
             "matte_tokens_and_counts_accept_only_hold_keyframes",

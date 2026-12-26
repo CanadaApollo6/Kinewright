@@ -73,17 +73,22 @@ pub(crate) fn raw_only_conflict(args: &ColorContextArgs) -> Option<Value> {
     }))
 }
 
-/// Canonical CC1 stage names exposed to human and agent evidence surfaces.
-pub(crate) const CC1_STAGE_NAMES: [&str; 8] = [
-    "source_range_expansion",
-    "source_matrix_decode",
-    "source_transfer_decode",
-    "primaries_white_point_to_working_bt709",
-    "primary_correction_nodes",
-    "linear_light_layer_compositing",
-    "monitoring_or_delivery_transfer",
-    "final_clamp_quantization",
-];
+/// The source transform targets the project's working primaries.
+pub(crate) fn ordered_stage_names(space: kinewright_core::WorkingSpace) -> [&'static str; 8] {
+    [
+        "source_range_expansion",
+        "source_matrix_decode",
+        "source_transfer_decode",
+        match space {
+            kinewright_core::WorkingSpace::Sdr709 => "primaries_white_point_to_working_bt709",
+            kinewright_core::WorkingSpace::Hdr2020 => "primaries_white_point_to_working_bt2020",
+        },
+        "primary_correction_nodes",
+        "linear_light_layer_compositing",
+        "monitoring_or_delivery_transfer",
+        "final_clamp_quantization",
+    ]
+}
 
 /// Arguments for the evidence-only primary-correction planner.
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
@@ -874,10 +879,10 @@ impl PrimaryPlanError {
     }
 }
 
-/// The 47 CC5 matte parameters, summarised in one legend (CC5 §2.2, M36).
+/// The 48 CC5 matte parameters, summarised in one legend (CC5 §2.2, M36).
 ///
 /// Normative: no agent surface may enumerate the 32 `matte_window{j}_*`
-/// parameters per kind. Four matte-capable descriptors × 47 parameters is
+/// parameters per kind. Four matte-capable descriptors × 48 parameters is
 /// several kilobytes on every `AddEffect`/`SetEffectParam` description and on
 /// every planner rejection, for a control surface an agent should reach
 /// through `plan_secondary_correction` anyway.
@@ -907,7 +912,7 @@ pub(crate) fn matte_parameter_legend() -> String {
     };
     format!(
         "matte_* CC5 secondary, {count} parameters: \
-matte_enabled/matte_qualifier_enabled/matte_invert/matte_combine_token={token}, neutral 0, combine 0 union 1 intersection; \
+matte_enabled/matte_qualifier_enabled/matte_invert/matte_combine_token/matte_domain_token={token}, neutral 0, combine 0 union 1 intersection, domain 1 SDR skin only; \
 matte_window_count={count_range}, neutral 0; \
 matte_mix_basis_points={mix}, neutral {mix_neutral}; \
 matte_hue_center_centidegrees={hue_center}, neutral 0; \
@@ -983,7 +988,7 @@ pub(crate) fn effect_carries_matte_parameters(effect: &str) -> bool {
     kinewright_core::is_matte_capable_color_node(effect)
 }
 
-/// One descriptor's controls with the 47 matte parameters removed (CC5 §2.2).
+/// One descriptor's controls with the 48 matte parameters removed (CC5 §2.2).
 ///
 /// Every enumerating surface — tool descriptions, planner summaries, planner
 /// rejection evidence, and a plan's `resolved_parameters` — reads its control
@@ -997,11 +1002,11 @@ fn non_matte_parameters(
         .filter(|parameter| !kinewright_core::is_matte_parameter(parameter.name))
 }
 
-/// Drop the 47 matte parameters a caller did not explicitly name (CC5 §2.2).
+/// Drop the 48 matte parameters a caller did not explicitly name (CC5 §2.2).
 ///
 /// A plan's `resolved_parameters` is an enumerating surface, so it obeys the
 /// same rule as every other: the matte is described by
-/// [`matte_parameter_legend`], not by 47 integers nobody asked for. A
+/// [`matte_parameter_legend`], not by 48 integers nobody asked for. A
 /// `matte_*` control the caller *did* name is kept, because a proposal must
 /// never hide a parameter it would write.
 fn retain_requested_matte_parameters(
@@ -1097,18 +1102,27 @@ pub(crate) fn color_context_value_with_options(
     looks: &LookAssetContext,
 ) -> Value {
     let referenced_visual_assets = referenced_visual_assets(document);
+    let management = &document.color_context.management;
+    let hdr = management.working_reference.space == kinewright_core::WorkingSpace::Hdr2020;
     let assets = document
         .media_pool
         .iter()
         .map(|asset| {
             let referenced = referenced_visual_assets.contains(&asset.id);
+            let interpretation = management.resolve_source(asset).ok();
+            let lock = interpretation
+                .as_ref()
+                .filter(|source| source.locked && !raw_only);
+            let description = lock.map_or(&asset.color_description, |source| &source.description);
             let explicit_assumption_applies = profile_assumption.is_some()
                 && (assumption_asset_ids.is_empty() || assumption_asset_ids.contains(&asset.id));
             let (assumption, assumption_source) = if raw_only {
                 (None, None)
+            } else if lock.is_some() {
+                (None, Some("explicit_interpretation"))
             } else if explicit_assumption_applies {
                 (profile_assumption, Some("explicit"))
-            } else if normative_d65_assumption(&asset.color_description).is_some() {
+            } else if normative_d65_assumption(description).is_some() {
                 (
                     Some(ColorSourceProfileAssumption::D65),
                     Some("application_profile_assumption"),
@@ -1116,10 +1130,10 @@ pub(crate) fn color_context_value_with_options(
             } else {
                 (None, None)
             };
-            let source_status =
-                source_status(&asset.color_description, assumption, assumption_source);
+            let source_status = source_status(description, assumption, assumption_source);
+            let transform = management.requires_source_transform(asset);
             let blocking = source_status["status"] == "needs_color_override" && referenced;
-            json!({
+            let mut value = json!({
                 "id": asset.id.0,
                 "name": asset.name,
                 "referenced_visual": referenced,
@@ -1135,7 +1149,20 @@ pub(crate) fn color_context_value_with_options(
                         },
                     },
                 },
-            })
+            });
+            if !raw_only && (hdr || transform || management.sources.contains_key(&asset.id)) {
+                value["source"]["interpretation"] = json!(interpretation);
+                value["source"]["transform_available"] = json!(interpretation.is_some());
+            }
+            if hdr || transform || !asset.hdr_source_metadata.is_empty() {
+                use kinewright_core::HdrMetadataKind::{ContentLight, MasteringDisplay};
+                value["source"]["hdr_metadata"] = json!({
+                    "raw":asset.hdr_source_metadata,
+                    "mastering_display":asset.hdr_metadata_report(MasteringDisplay),
+                    "content_light":asset.hdr_metadata_report(ContentLight),
+                });
+            }
+            value
         })
         .collect::<Vec<_>>();
 
@@ -1152,6 +1179,16 @@ pub(crate) fn color_context_value_with_options(
                 .flat_map(move |(z_order, track)| {
                     track.clips.iter().map(move |clip| {
                         let mut status = clip_status(track.id.0, z_order, clip, looks);
+                        if hdr
+                            && matches!(
+                                clip.content,
+                                ClipContent::Title(_)
+                                    | ClipContent::Solid(_)
+                                    | ClipContent::Shape(_)
+                            )
+                        {
+                            status["authored_signal"] = json!("sdr709");
+                        }
                         if timeline.id != MAIN_TIMELINE {
                             status["inside_composite"] = json!(timeline.id.0);
                         }
@@ -1166,7 +1203,7 @@ pub(crate) fn color_context_value_with_options(
     let working = &document.color_context.working;
     let monitoring = &document.color_context.monitoring;
     let delivery = &document.color_context.delivery;
-    let value = json!({
+    let mut value = json!({
         "timeline_revision": revision.0,
         "color_context": {
             "pipeline_state": document.color_context.pipeline_state,
@@ -1188,7 +1225,7 @@ pub(crate) fn color_context_value_with_options(
                 },
             },
         },
-        "ordered_stage_names": CC1_STAGE_NAMES,
+        "ordered_stage_names": ordered_stage_names(management.working_reference.space),
         "proof": {
             "status": "on_demand",
             "available": true,
@@ -1218,6 +1255,39 @@ pub(crate) fn color_context_value_with_options(
             .filter_map(|asset| asset["id"].as_u64())
             .collect::<Vec<_>>(),
     });
+    if management != &kinewright_core::ColorManagement::default() {
+        use kinewright_core::DeliveryLane::{PreviewSdr, SdrFromHdr, YoutubeHlg};
+        let resolved = [PreviewSdr, SdrFromHdr, YoutubeHlg]
+            .into_iter()
+            .filter_map(|lane| management.resolve_output(lane).ok())
+            .collect::<Vec<_>>();
+        value["color_context"]["management"] = json!(management);
+        value["color_context"]["resolved_targets"] = json!(resolved);
+        value["color_context"]["gamma"] = json!(management.working_reference.gamma().ok());
+    }
+    if hdr
+        || document
+            .lut_assets
+            .iter()
+            .any(|lut| lut.authored_space == kinewright_core::WorkingSpace::Hdr2020)
+    {
+        let active = document.active_video_luts().ok();
+        value["color_context"]["lut_spaces"] = json!(
+            document
+                .lut_assets
+                .iter()
+                .map(|lut| json!({
+                    "lut_asset_id": lut.id, "authored_space": lut.authored_space,
+                    "requires_wrap": lut.authored_space != management.working_reference.space,
+                    "active_in_enabled_timeline": active.as_ref().map(|seen|seen.contains(&lut.id)),
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+    if kinewright_media::validate_managed_context(document).is_err() {
+        value["proof"] =
+            json!({"status":"unavailable","available":false,"reason":"unsupported_color_pipeline"});
+    }
     value
 }
 
@@ -1313,23 +1383,22 @@ fn source_status(
 /// claim and must be reported rather than silently assumed supported.
 #[must_use]
 pub(crate) fn active_layer_source_classification(
-    description: &ColorDescription,
+    raw: &ColorDescription,
+    resolved: Option<&kinewright_core::ResolvedSource>,
 ) -> (Value, Option<ColorSourceError>) {
+    let description = resolved.map_or(raw, |source| &source.description);
     let assumption = normative_d65_assumption(description);
-    let assumption_source = assumption.map(|_| "application_profile_assumption");
+    let assumption_source = if resolved.is_some_and(|source| source.locked) {
+        Some("explicit_interpretation")
+    } else {
+        assumption.map(|_| "application_profile_assumption")
+    };
     let status = source_status(description, assumption, assumption_source);
     let error = classify_source_with_assumption(description, assumption).err();
     (status, error)
 }
 
-fn normative_d65_assumption(
-    description: &ColorDescription,
-) -> Option<ColorSourceProfileAssumption> {
-    (description.white_point == ColorWhitePoint::Unknown
-        && classify_source_with_assumption(description, Some(ColorSourceProfileAssumption::D65))
-            .is_ok())
-    .then_some(ColorSourceProfileAssumption::D65)
-}
+use kinewright_core::normative_d65_assumption;
 
 fn managed_source_profile(
     description: &ColorDescription,
@@ -1421,7 +1490,7 @@ pub(crate) fn effect_chain_manifest(effects: &[Effect]) -> Vec<Value> {
 /// Every descriptor control resolved against the stored effect, falling back
 /// to the descriptor neutral for controls the effect does not carry.
 ///
-/// CC5 §2.2/§7: the 47 `matte_*` controls are filtered out for the same reason
+/// CC5 §2.2/§7: the 48 `matte_*` controls are filtered out for the same reason
 /// [`resolved_descriptor_parameters`] filters them — this feeds
 /// `effect_chain[].primary_parameters`, which is an enumerating surface, and
 /// the matte is described by the `color_nodes[].matte` object instead.
@@ -1709,6 +1778,11 @@ fn managed_color_clip(
             asset: asset.id,
             kind: asset.kind,
         });
+    }
+    if let Ok(source) = document.color_context.management.resolve_source(asset)
+        && source.locked
+    {
+        return Ok((clip, source.profile, source.profile_assumption));
     }
     let (source_profile, applied_assumption) =
         managed_source_profile(&asset.color_description, profile_assumption).map_err(|error| {
@@ -3308,6 +3382,7 @@ pub(crate) fn matte_manifest_value(effect: &Effect) -> Option<Value> {
         "mix_basis_points": matte.mix_bp,
         "qualifier": {
             "enabled": matte.qualifier.is_enabled(),
+            "domain_token": matte.domain_token,
             "hue_leg_disabled": matte.qualifier.hue_leg_disabled(),
             "hue_center_centidegrees": matte.qualifier.hue_center_cd,
             "hue_width_centidegrees": matte.qualifier.hue_width_cd,
@@ -3373,7 +3448,7 @@ pub(crate) fn color_node_manifest(effects: &[Effect], looks: &LookAssetContext) 
 /// Every descriptor control resolved against the stored effect, falling back
 /// to the descriptor neutral for controls the effect does not carry.
 ///
-/// CC5 §2.2/§7: the 47 `matte_*` controls are filtered out. This is an
+/// CC5 §2.2/§7: the 48 `matte_*` controls are filtered out. This is an
 /// enumerating surface, so it obeys the module rule — the matte is described
 /// by the sibling `matte` manifest object, which CC5 §7 makes absent entirely
 /// when the node carries no matte, so every CC4 manifest stays byte-unchanged.
@@ -3615,6 +3690,7 @@ impl LookAssetContext {
     pub(crate) fn asset_summary(&self, asset: &LutAsset) -> Value {
         json!({
             "lut_asset_id": asset.id.0,
+            "authored_space": asset.authored_space,
             "title": asset.title,
             "sha256": asset.sha256,
             "kind": asset.kind.as_str(),
@@ -5384,10 +5460,10 @@ pub(crate) fn legacy_look_conversion(
             let token = stored_parameter(Some(effect), "preset_token", 0);
             let builtin = kinewright_media::BuiltinLook::from_preset_token(token)
                 .ok_or(LegacyLookConversionError::InvalidPresetToken { observed: token })?;
-            let existing = document
-                .lut_assets
-                .iter()
-                .find(|asset| asset.sha256 == builtin.pinned_sha256());
+            let existing = document.lut_assets.iter().find(|asset| {
+                asset.sha256 == builtin.pinned_sha256()
+                    && asset.authored_space == kinewright_core::WorkingSpace::Sdr709
+            });
             let (lut_asset, register) = if let Some(asset) = existing {
                 (asset.id, None)
             } else {
@@ -5467,6 +5543,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: MediaSourceFingerprint::default(),
             color_description: description(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         Document {
@@ -5533,6 +5610,10 @@ mod tests {
             0
         );
         assert_eq!(value["ordered_stage_names"].as_array().unwrap().len(), 8);
+        assert_eq!(
+            value["ordered_stage_names"][3],
+            "primaries_white_point_to_working_bt709"
+        );
     }
 
     /// MO1 N3: stills reach the source-colour incident path — the managed
@@ -5585,6 +5666,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: MediaSourceFingerprint::default(),
             color_description: ColorDescription::unknown(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         document.media_pool[0].color_description = ColorDescription::unknown();
@@ -5592,6 +5674,163 @@ mod tests {
         assert_eq!(value["assets"][0]["managed_blocking"], true);
         assert_eq!(value["assets"][1]["managed_blocking"], false);
         assert_eq!(value["managed_blocking_asset_ids"], json!([1]));
+    }
+
+    #[test]
+    fn cc8_status_reports_active_wrapping_and_allows_proof_on_video() {
+        let mut lut = cc4_lut_asset(1, "HDR look", 'a');
+        lut.authored_space = kinewright_core::WorkingSpace::Hdr2020;
+        let node = cc4_effect(1, "creative_look", &[(LUT_ASSET_ID_PARAMETER, 1)]);
+        let mut doc = cc4_document(vec![node.clone()], vec![lut]);
+        let active = |doc: &Document| {
+            let value = color_context_value(TimelineRevision(0), doc);
+            assert_eq!(
+                value["color_context"]["lut_spaces"][0]["requires_wrap"],
+                true
+            );
+            assert_eq!(value["proof"]["available"], true);
+            value["color_context"]["lut_spaces"][0]["active_in_enabled_timeline"]
+                .as_bool()
+                .unwrap()
+        };
+        doc.validate().unwrap();
+        assert!(active(&doc));
+        for (name, value) in [(COLOR_NODE_BYPASS_PARAMETER, 1), (LUT_MIX_PARAMETER, 0)] {
+            let mut inactive = doc.clone();
+            inactive.tracks[0].clips[0].effects[0]
+                .parameters
+                .insert(name.into(), ParamValue::Integer(value));
+            assert!(!active(&inactive), "{name}");
+        }
+        let mut masked = doc.clone();
+        for (name, value) in [("matte_enabled", 1), ("matte_mix_basis_points", 0)] {
+            masked.tracks[0].clips[0].effects[0]
+                .parameters
+                .insert(name.into(), ParamValue::Integer(value));
+        }
+        masked.validate().unwrap();
+        assert!(!active(&masked));
+        doc.tracks[0].clips[0].effects[0].enabled = false;
+        assert!(!active(&doc));
+        doc.tracks[0].clips[0].effects[0] = node;
+        doc.tracks[0].clips[0].enabled = false;
+        assert!(!active(&doc));
+        doc.tracks[0].clips[0].enabled = true;
+        doc.tracks[0].kind = TrackKind::Audio;
+        assert!(!active(&doc));
+        doc.tracks[0].kind = TrackKind::Video;
+        doc.tracks[0].clips[0].effects.clear();
+        assert!(!active(&doc));
+    }
+
+    #[test]
+    fn cc8_status_proves_active_luts_across_keyframes_and_shots() {
+        let mut hdr = cc4_lut_asset(1, "HDR look", 'a');
+        hdr.authored_space = kinewright_core::WorkingSpace::Hdr2020;
+        let sdr = cc4_lut_asset(2, "SDR look", 'b');
+        let step = |at, from, to| {
+            serde_json::from_value(json!({"keyframes":[
+                {"at":0,"value":from,"interpolation":"hold"},
+                {"at":at,"value":to,"interpolation":"hold"}
+            ]}))
+            .unwrap()
+        };
+        let mut node = cc4_effect(1, "creative_look", &[(LUT_ASSET_ID_PARAMETER, 2)]);
+        node.keyframes
+            .insert(LUT_ASSET_ID_PARAMETER.into(), step(50, 2, 1));
+        node.enabled_curve = Some(step(50, 1, 0));
+        let mut doc = cc4_document(vec![node], vec![hdr, sdr]);
+        let active = |doc: &Document| {
+            doc.validate().unwrap();
+            let value = color_context_value(TimelineRevision(0), doc);
+            assert_eq!(value["proof"]["available"], true);
+            value["color_context"]["lut_spaces"][0]["active_in_enabled_timeline"]
+                .as_bool()
+                .unwrap()
+        };
+        assert!(!active(&doc));
+        doc.tracks[0].clips[0].effects[0].enabled_curve = Some(step(51, 1, 0));
+        assert!(active(&doc));
+        apply_batch(
+            &mut doc,
+            &[Operation::MakeComposite {
+                composite: kinewright_core::CompositeId(1),
+                name: "look".into(),
+                clips: vec![ClipId(1)],
+            }],
+        )
+        .unwrap();
+        assert!(active(&doc));
+        doc.tracks[0].clips[0].enabled = false;
+        assert!(!active(&doc));
+        doc.tracks[0].clips[0].enabled = true;
+        // The look is enabled only at local frame 50.
+        for (source, visible) in [(0..50, false), (50..51, true), (51..100, false)] {
+            doc.duration = TimeCode(source.end - source.start);
+            doc.tracks[0].clips[0].source_range = TimeCode(source.start)..TimeCode(source.end);
+            assert_eq!(active(&doc), visible, "{source:?}");
+        }
+        let mut replay = doc.tracks[0].clips[0].clone();
+        replay.id = ClipId(3);
+        replay.timeline_start = doc.duration;
+        replay.source_range = TimeCode(50)..TimeCode(51);
+        doc.tracks[0].clips.push(replay);
+        doc.duration.0 += 1;
+        assert!(active(&doc));
+    }
+
+    #[test]
+    fn cc8_status_distinguishes_the_probe_from_a_locked_reference() {
+        use kinewright_core::{Insertion, IntentId, SourceInterpretation, VersionedIntent};
+        let mut document = document();
+        document.color_context = ColorContext::hdr_rec2020();
+        document.media_pool[0].color_description.white_point = ColorWhitePoint::Unknown;
+        document.color_context.management.sources.insert(
+            AssetId(1),
+            SourceInterpretation::Explicit {
+                transfer: ColorTransfer::Bt709,
+                primaries: ColorPrimaries::Bt709,
+                white: ColorWhitePoint::D65,
+                ref_white_nits: 200,
+                ref_peak_nits: 4000,
+                gamma_rule_version: 1,
+                insertion: Insertion::SceneMatching,
+                input_intent: VersionedIntent::new(IntentId::SceneMatching),
+            },
+        );
+        document.validate().unwrap();
+        let value = color_context_value(TimelineRevision(1), &document);
+        assert_eq!(
+            value["ordered_stage_names"][3],
+            "primaries_white_point_to_working_bt2020"
+        );
+        let source = &value["assets"][0]["source"];
+        assert_eq!(source["raw_description"]["white_point"], "unknown");
+        assert_eq!(
+            source["interpretation"]["description"]["white_point"],
+            "d65"
+        );
+        assert_eq!(source["interpretation"]["reference_mismatch"], true);
+        assert_eq!(source["interpretation"]["locked"], true);
+        assert_eq!(source["interpretation"]["reference"]["peak_nits"], 4000);
+        assert_eq!(source["hdr_metadata"]["content_light"]["status"], "missing");
+        assert_eq!(
+            value["color_context"]["resolved_targets"][2]["target_peak_nits"],
+            1000
+        );
+        assert_eq!(source["transform_available"], true);
+        assert_eq!(value["assets"][0]["managed_blocking"], false);
+        assert_eq!(value["proof"]["available"], true);
+        let raw = color_context_value_with_options(
+            TimelineRevision(1),
+            &document,
+            None,
+            &[],
+            true,
+            &LookAssetContext::default(),
+        );
+        assert_eq!(raw["assets"][0]["managed_blocking"], true);
+        assert!(raw["assets"][0]["source"].get("interpretation").is_none());
     }
 
     #[test]
@@ -6901,6 +7140,7 @@ mod tests {
             size: 33,
             byte_len: 1_174_896,
             domain_min_millionths: [0, 0, 0],
+            authored_space: kinewright_core::WorkingSpace::Sdr709,
             domain_max_millionths: [1_000_000, 1_000_000, 1_000_000],
             source: LutAssetSource::Imported {
                 source_path: "/looks/k2383.cube".to_owned(),
@@ -7980,6 +8220,7 @@ mod tests {
             size: 17,
             byte_len: 1_024,
             domain_min_millionths: [0; 3],
+            authored_space: kinewright_core::WorkingSpace::Sdr709,
             domain_max_millionths: [1_000_000; 3],
             source: LutAssetSource::Builtin {
                 name: "neutral".to_owned(),
@@ -8632,7 +8873,7 @@ mod tests {
         assert_eq!(value["matte"]["degenerate_bands"], json!(["saturation"]));
     }
 
-    /// CC5 §2.2, M36: no planner surface enumerates the 47 matte parameters,
+    /// CC5 §2.2, M36: no planner surface enumerates the 48 matte parameters,
     /// and the legend states every bound the descriptors carry.
     #[test]
     fn planner_listings_summarise_the_matte_and_never_enumerate_it() {

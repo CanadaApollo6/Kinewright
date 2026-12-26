@@ -218,7 +218,7 @@ fn export_with_cleanup(
         }
         let report = encoded?;
         file.sync_all().map_err(backend)?;
-        drop(file);
+        super::output::check_staged(file, settings)?;
 
         let mut invoked = false;
         let mut installed = false;
@@ -514,6 +514,7 @@ impl Stage {
         }
         let path = destination.with_file_name(name);
         let file = OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .open(&path)

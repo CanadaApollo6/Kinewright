@@ -140,6 +140,7 @@ impl Fixture {
                     byte_len: Some(source.byte_length),
                 },
                 color_description: interpretation.effective_color,
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             ..Document::default()

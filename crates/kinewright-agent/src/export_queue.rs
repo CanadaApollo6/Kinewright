@@ -13,19 +13,21 @@ use std::{
 use crossbeam_channel::{Receiver, Sender};
 use kinewright_core::{
     Analysis, AssetId, DELIVERY_VERIFICATION_FRAME_COUNT, DeliveryAudioVerification,
-    DeliveryBudgets, DeliveryConformanceReport, DeliveryEncodeDepth, DeliveryProfile,
+    DeliveryBudgets, DeliveryConformanceReport, DeliveryEncodeDepth, DeliveryLane, DeliveryProfile,
     DeliveryVerification, DeliveryVerificationRequest, Document, Export, ExportAudioReport,
     ExportCancellation, ExportLutPreflightReport, ExportMediaPreflightIssue,
     ExportMediaPreflightReport, ExportProgress, ExportSettings, LoudnessTarget,
-    MediaAvailabilityKind, MediaError, MediaSourceFingerprint, delivery_conformance,
-    document_for_delivery_profile, export_lut_preflight_with, export_media_preflight,
-    lut_node_may_be_active,
+    MediaAvailabilityKind, MediaError, MediaSourceFingerprint, ProgrammeLight,
+    delivery_conformance_for_settings, document_for_delivery_profile, export_lut_preflight_with,
+    export_media_preflight, lut_node_may_be_active,
 };
 use kinewright_media::LutStore;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod movie;
+pub(crate) use movie::MovieLane;
 mod transparent;
 pub use transparent::TransparentExportJob;
 use transparent::TransparentWork;
@@ -121,7 +123,13 @@ pub struct ExportJobRecord {
     pub progress: ExportJobProgress,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conformance: Option<DeliveryConformanceReport>,
-    /// The delivery lane this job encoded at.
+    /// The output transform on an HDR timeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_lane: Option<DeliveryLane>,
+    /// Rendered light before transfer encoding, independent of decoded verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub programme_light: Option<Box<ProgrammeLight>>,
+    /// The delivery depth this job encoded at.
     ///
     /// Defaulted on read, so a job record written before CC6 deserializes as
     /// the 8-bit lane, which is what it meant (CC6 §9.3). Null for an export
@@ -418,15 +426,10 @@ struct WorkItem {
     id: ExportJobId,
     document: Arc<Document>,
     output_path: PathBuf,
-    profile: DeliveryProfile,
     overwrite: bool,
-    /// CC6 §6.5: run the post-encode decoded comparison.
     verify: bool,
-    /// CC6 §4.1: the delivery lane the settings are materialized at.
     depth: DeliveryEncodeDepth,
-    /// AU3 §6.1: normalize the finished master to the profile's target.
-    normalize_loudness: bool,
-    cancellation: ExportCancellation,
+    settings: ExportSettings,
     /// The live source identity observed when this job passed preflight.
     ///
     /// Verifying only before the encode is a time-of-check/time-of-use gap: a
@@ -743,11 +746,19 @@ impl ExportQueue {
     ///
     /// Returns an error for an unsafe path, invalid delivery document,
     /// conformance failure, id exhaustion, or stopped worker.
-    #[allow(clippy::too_many_lines)]
     pub fn enqueue(
         &self,
         document: &Document,
         request: QueueExportRequest,
+    ) -> Result<ExportJobRecord, ExportQueueError> {
+        self.enqueue_with_lane(document, request, MovieLane::default_for(document))
+    }
+
+    pub(crate) fn enqueue_with_lane(
+        &self,
+        document: &Document,
+        request: QueueExportRequest,
+        lane: MovieLane,
     ) -> Result<ExportJobRecord, ExportQueueError> {
         self.runtime.check_admission()?;
         let QueueExportRequest {
@@ -779,21 +790,16 @@ impl ExportQueue {
             });
         }
         let output_path = normalize_output_path(&requested_output, overwrite)?;
-        let conformance = delivery_conformance(
-            document,
-            profile,
-            delivery_bit_depth,
-            focus_x_percent,
-            focus_y_percent,
-        )
-        .map_err(|error| ExportQueueError::InvalidDelivery(error.to_string()))?;
-        if !conformance.export_ready() {
-            return Err(ExportQueueError::Conformance(Box::new(conformance)));
-        }
         let delivery_document = Arc::new(
             document_for_delivery_profile(document, profile, focus_x_percent, focus_y_percent)
                 .map_err(|error| ExportQueueError::InvalidDelivery(error.to_string()))?,
         );
+        let mut settings = lane.settings(&delivery_document, profile, delivery_bit_depth);
+        settings.loudness_normalization = normalize_loudness.then(|| profile.loudness_target());
+        let conformance = delivery_conformance_for_settings(&delivery_document, profile, &settings);
+        if !conformance.export_ready() {
+            return Err(ExportQueueError::Conformance(Box::new(conformance)));
+        }
         let (media_preflight, verified_sources) =
             preflight_with_source_identities(&delivery_document, self.state.analysis.as_ref());
         if !media_preflight.export_ready() {
@@ -814,6 +820,8 @@ impl ExportQueue {
                 state: ExportJobState::Queued,
                 progress: ExportJobProgress::default(),
                 conformance: Some(conformance),
+                delivery_lane: lane.id(),
+                programme_light: None,
                 delivery_bit_depth: Some(delivery_bit_depth),
                 error: None,
                 verification: None,
@@ -824,16 +832,15 @@ impl ExportQueue {
                 audio_verification_unavailable_reason: None,
                 transparent: None,
             };
+            settings.cancellation = cancellation;
             let work = WorkItem {
                 id,
                 document: delivery_document,
                 output_path,
-                profile,
                 overwrite,
                 verify,
                 depth: delivery_bit_depth,
-                normalize_loudness,
-                cancellation,
+                settings,
                 verified_sources,
             };
             (record, Work::Delivery(work))
@@ -988,7 +995,7 @@ fn worker_loop(state: &Arc<QueueState>, work_rx: &Receiver<Work>) {
 }
 
 fn run_work_item(state: &Arc<QueueState>, work: &WorkItem) {
-    if work.cancellation.is_cancelled() || !mark_running(state, work.id) {
+    if work.settings.cancellation.is_cancelled() || !mark_running(state, work.id) {
         mark_cancelled(state, work.id, None, None);
         return;
     }
@@ -1013,23 +1020,16 @@ fn run_work_item(state: &Arc<QueueState>, work: &WorkItem) {
         return;
     }
 
-    let mut settings =
-        work.profile
-            .export_settings(&work.document, work.depth, work.cancellation.clone());
-    settings.loudness_normalization = work
-        .normalize_loudness
-        .then(|| work.profile.loudness_target());
-    let verification_settings = settings.clone();
     let result = with_progress(state, work.id, |progress| {
         state.exporter.export_document_reporting(
             Arc::clone(&work.document),
             &work.output_path,
-            settings,
+            work.settings.clone(),
             progress,
         )
     });
 
-    if work.cancellation.is_cancelled() {
+    if work.settings.cancellation.is_cancelled() {
         mark_cancelled(
             state,
             work.id,
@@ -1041,7 +1041,7 @@ fn run_work_item(state: &Arc<QueueState>, work: &WorkItem) {
     }
     match result {
         // The file is written: re-check the source identity, then measure it.
-        Ok(Ok(report)) => verify_and_settle(state, work, &verification_settings, report.audio),
+        Ok(Ok(report)) => verify_and_settle(state, work, report),
         Ok(Err(MediaError::Cancelled)) => mark_cancelled(state, work.id, None, None),
         Ok(Err(error)) => mark_failed(state, work.id, error.to_string()),
         Err(payload) => mark_failed(
@@ -1065,8 +1065,7 @@ fn run_work_item(state: &Arc<QueueState>, work: &WorkItem) {
 fn verify_and_settle(
     state: &Arc<QueueState>,
     work: &WorkItem,
-    verification_settings: &ExportSettings,
-    audio_report: Option<ExportAudioReport>,
+    report: kinewright_core::ExportReport,
 ) {
     if let Some(reason) = source_identity_drift(
         &work.document,
@@ -1091,14 +1090,14 @@ fn verify_and_settle(
         work.depth,
         &work.output_path,
         Arc::clone(&work.document),
-        verification_settings,
+        &work.settings,
     );
     let audio = verify_audio_output(
         state,
         &work.output_path,
-        verification_settings.loudness_normalization,
+        work.settings.loudness_normalization,
     );
-    mark_completed(state, work.id, outcome, audio, audio_report);
+    mark_completed(state, work.id, outcome, audio, report);
 }
 
 /// Run a backend call while its progress is copied to the job's record.
@@ -1311,7 +1310,7 @@ fn mark_completed(
     id: ExportJobId,
     verification: VerificationOutcome,
     audio: AudioVerificationOutcome,
-    audio_report: Option<ExportAudioReport>,
+    report: kinewright_core::ExportReport,
 ) {
     let mut jobs = lock_jobs(state);
     let Some(job) = jobs.get_mut(&id) else {
@@ -1345,7 +1344,8 @@ fn mark_completed(
                 job.record.audio_verification_unavailable_reason = Some(reason);
             }
         }
-        job.record.audio_report = audio_report;
+        job.record.audio_report = report.audio;
+        job.record.programme_light = report.programme_light;
         if job.record.progress.total_frames > 0 {
             job.record.progress.completed_frames = job.record.progress.total_frames;
         }
@@ -2086,6 +2086,15 @@ mod tests {
 
     #[test]
     fn running_cancellation_reaches_the_backend_token() {
+        assert_running_cancel(None);
+    }
+
+    #[test]
+    fn running_hlg_cancellation_reaches_the_backend_token() {
+        assert_running_cancel(Some(DeliveryLane::YoutubeHlg));
+    }
+
+    fn assert_running_cancel(selected: Option<DeliveryLane>) {
         let (started_tx, started_rx) = crossbeam_channel::bounded(1);
         let (finished_tx, finished_rx) = crossbeam_channel::bounded(1);
         let queue = queue(Arc::new(CancellableExporter {
@@ -2093,12 +2102,17 @@ mod tests {
             finished_tx,
         }));
         let directory = test_directory("running-cancel");
-        let job = queue
-            .enqueue(
-                &renderable_document(10),
-                request(directory.join("cancel.mp4"), false),
-            )
-            .unwrap();
+        let mut document = renderable_document(10);
+        let mut request = request(directory.join("cancel.mp4"), false);
+        let job = if selected.is_some() {
+            document.color_context = ColorContext::hdr_rec2020();
+            let (lane, depth) = MovieLane::select(&document, selected, None).unwrap();
+            request.delivery_bit_depth = depth;
+            queue.enqueue_with_lane(&document, request, lane)
+        } else {
+            queue.enqueue(&document, request)
+        }
+        .unwrap();
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
         assert_eq!(
@@ -2108,10 +2122,11 @@ mod tests {
         finished_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("backend must observe cancellation token");
-        assert_eq!(
-            wait_for_terminal(&queue, job.id).state,
-            ExportJobState::Cancelled
-        );
+        let cancelled = wait_for_terminal(&queue, job.id);
+        assert_eq!(cancelled.state, ExportJobState::Cancelled);
+        assert_eq!(cancelled.delivery_lane, selected);
+        assert!(cancelled.programme_light.is_none());
+        assert!(cancelled.verification.is_none());
         cleanup_directory(&directory);
     }
 
@@ -2486,6 +2501,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: MediaSourceFingerprint::unknown(),
             color_description: ColorContext::sdr_rec709().delivery,
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         }
     }
@@ -2643,6 +2659,7 @@ mod tests {
             fs::write(out, self.bytes).unwrap();
             settings.cancellation.cancel();
             Ok(ExportReport {
+                programme_light: None,
                 audio: Some(au3_audio_report(
                     DeliveryProfile::SourceMaster.loudness_target(),
                 )),
@@ -3167,6 +3184,14 @@ mod tests {
         // Strip every key CC6 added, which is exactly what a pre-CC6 record is.
         let mut legacy = serde_json::to_value(&finished).unwrap();
         let object = legacy.as_object_mut().unwrap();
+        assert!(!object.contains_key("delivery_lane"));
+        assert!(!object.contains_key("programme_light"));
+        object
+            .get_mut("conformance")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("delivery_bit_depth");
         object.remove("delivery_bit_depth");
         object.remove("verification");
         object.remove("verification_unavailable_reason");
@@ -3338,6 +3363,7 @@ mod tests {
         let target = DeliveryProfile::SourceMaster.loudness_target();
         let report = au3_audio_report(target);
         let exporter = Arc::new(ReportingExporter::new(ExportReport {
+            programme_light: None,
             audio: Some(report.clone()),
         }));
         let analysis = Arc::new(AvailabilityAnalysis::with_audio_verification(
@@ -3510,6 +3536,7 @@ mod tests {
         ));
         let queue = au3_queue(
             Arc::new(ReportingExporter::new(ExportReport {
+                programme_light: None,
                 audio: Some(ExportAudioReport {
                     on_target: false,
                     limiter_passes: 2,
@@ -3719,6 +3746,7 @@ mod tests {
             size: 17,
             byte_len: kinewright_media::BuiltinLook::Warm.byte_len(),
             domain_min_millionths: [-1_000_000; 3],
+            authored_space: kinewright_core::WorkingSpace::Sdr709,
             domain_max_millionths: [2_000_000; 3],
             source: kinewright_core::LutAssetSource::Imported {
                 source_path: "/looks/warm.cube".to_owned(),

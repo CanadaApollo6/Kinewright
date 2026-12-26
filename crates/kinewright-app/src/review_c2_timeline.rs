@@ -135,6 +135,7 @@ fn linked_fixture_like(clip: Clip) -> kinewright_core::Document {
             resolution: Some((1920, 1080)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         }],
         markers: Vec::new(),

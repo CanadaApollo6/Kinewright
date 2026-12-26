@@ -1,17 +1,16 @@
 # CC8 — Flexible colour pipeline + YouTube HDR (HLG) delivery: design
 
-Status: **accepted design** (recipe v2; worker rev 3 2026-09-25 + lead
-promotion edits P1–P8 from the rev-3 completeness check, §0.3; verification
-findings + Edits 1–8 accepted as written, N6 binding).
+**Linux implementation available.** See [the editing guide](HDR-EDITING.md)
+for the workflow and [§16](#16-exit-gates) for current evidence and open gates.
+The following sections record the accepted design, including its original
+platform assumptions. [BUILDING.md](BUILDING.md) defines current support.
+
 Conventions: prose cites symbols, never `file:line`. Rules **R1–R36** are
-numbered, testable, and each names its owning stage. Gates **G1–G10** are named
-behaviours that fail today, tagged **[new]** (new behaviour), **[regression]**
-(must-not-move evidence), or **[invariant]** (standing property re-asserted).
+numbered, testable, and each names its owning stage. Section 16 tracks the ten exit gates.
 Stages are sized by rules and gates, not line counts (line budgets withdrawn,
 Riel, 2026-10-20, §15); every rule owns at least one test. Base: main `6c2bdec` +
 AW1 serialisation (§15). **The numerical contract is approved at promotion
-(completeness check: promote-with-edits; P1–P8 incorporated) — S0 and S1 may
-start.**
+(completeness check: promote-with-edits; P1–P8 incorporated).**
 
 ## 0. Inputs and binding decisions
 
@@ -242,29 +241,22 @@ revision-gated, journalled):
 **R29 [S2].** These defaults, reference resolutions, and validation rules apply
 identically to operations, deserialization, replay, and rendering.
 
-The minimum-version predicate and compatibility ceiling below were withdrawn on 2026-11-10 by Riel’s decision; this build writes and reads one format version.
+**S2 format policy (R2, R3).** Riel withdrew the v1/v2 minimum-version
+predicate and compatibility ceiling on 2026-11-10. The shared project writer
+continues to save ordinary documents as v4 and retained Studio roots as v3.
+Omitting the new defaults preserves ordinary SDR bytes. The S2 writer
+control compares 87 historical documents with the pre-change writer.
 
-Format policy (after AW1 S1, through `kinewright-project`). v2 predicate =
-**any** of: `space=Hdr2020`; non-default white/peak; any source override;
-retained HDR source metadata; any non-default `OutputTarget`/intent selection;
-any `authored_space=Hdr2020` tag (B7/E5); nonempty HDR metadata and every
-nondefault new node-domain tag, incl. `matte_domain_token` (P4). No persisted programme derived
-records exist in CC8 (report/cache-only, R33 — rev-2 predicate item dropped).
-Minimal-version writing: v1 iff no v2-only content. Overwrite guard (N3):
-`can_overwrite_save` compares the retained file version against the
-**application's supported format ceiling** (max readable), never against the
-document's minimum-required version — removing the last HDR field re-enables
-saving; minimum-required is used **only when writing**. IN2B newer-file
-advisory-open/overwrite-refusal behaviour preserved; no new format code.
-Through AW1's shared serializer (sidecar-before-project, digests); cover
-save/reopen, undo, journals, eval loading, actual IN2B-era older-reader
-refusal. Stated: journal protection may reject even an SDR journal in an older
-build; Save As stays intentionally lossy (B7).
+**Using the model.** Start with `ColorContext::hdr_rec2020()` or
+`ColorContext::sdr_rec709()`. Submit the full context through
+`SetColorContext` at the expected revision. Add assets before referring to
+their IDs. To unlock a source, remove its map entry or select `Auto`.
+`get_color_context` reports the effective profile, reference mismatch and
+raw HDR records. S2 stores settings only. The legacy renderer refuses HDR
+working space, active sources requiring a transform and active HDR LUTs
+until the corresponding S3 adapters are available.
 
-**R2 [S2].** The enumerated v2 predicate, version separation, and wire
-round-trip behave as above; SDR saves stay v1 byte-identical. **R3 [S0+S2].**
-Ordinary SDR saves are byte-identical pre/post CC8 (same envelope, same v1
-bytes); the G2 corpus asserts it. **R4 [S2].** Changing working reference,
+**R4 [S2].** Changing working reference,
 white, peak, intents, or targets is undoable, revision-gated, journalled, and
 re-renders; it never rewrites source probe data (R7).
 
@@ -512,8 +504,23 @@ carry primaries/transfer, so tags go through the encoder's own params):
 
 | Lane | Codec/profile | Tags | Notes |
 |---|---|---|---|
-| `youtube_hlg` | H.264 High 10, `yuv420p10le` | bt2020 / arib-std-b67 / bt2020nc / tv | primary HDR lane; `DELIVERY_X264_PARAMS` lane-derived; HLG needs no static metadata |
+| `youtube_hlg` | H.264 High 10, `yuv420p10le` | bt2020 / arib-std-b67 / bt2020nc / tv | primary HDR lane with lane-specific x264 parameters, no static metadata required |
 | `sdr_from_hdr` | H.264 High / High 10 (depth lane as today) | bt709 / bt709 / bt709 / tv | `eetf_to_target` + `gamut_compress` at project defaults; SDR lanes byte-identical for SDR timelines |
+
+**Choosing an export.** On an HDR timeline, start with
+`DeliveryProfile::export_settings`. Keep its Rec.709 description for SDR at
+either depth. For HLG, set `settings.delivery_color = ColorDescription::youtube_hlg()`.
+This selects 10-bit output for that job. Check `settings.managed_lane(&document)`
+before export and pass the same job description to verification. The project
+and preview keep their own targets. PQ sources work with either output.
+PQ delivery and platform recognition remain outside this local check.
+
+The pinned FFmpeg build lacks `setparams`. The encoder stamps the RGB and
+Y′CbCr frames directly and selects the matching scale matrix, codec fields
+and x264 parameters. It checks the staged file before publication. Managed
+exports return rendered display measurements in `ExportReport.programme_light`.
+For full-programme use, call `is_complete_for` with the current document,
+job and certified source digest when available. Plain SDR omits the field.
 
 Why HLG first: tag-complete with no absolute mastering claim (honest without a
 calibrated HDR monitor); PQ lane is CC9 (§18). HLG-in-AVC is unusual but
@@ -523,7 +530,7 @@ stills-missing, enable-ignoring scan); preview/SDR-delivery share intent
 implementation with separate selection (R22/R34).
 
 **R18 [S4].** Tags lane-derived from one source of truth (codec context, scaler
-`out_color_matrix`, `setparams`, stamped frames cannot diverge); SDR params
+`out_color_matrix`, x264 parameters and stamped frames cannot diverge); SDR params
 byte-identical; exports re-probe exact or fail (never warn). **R19 [S4].**
 `delivery_color_mismatches` / `DeliveryColorError` widen **by lane** (order,
 shape, vocabulary unchanged): HDR-on-SDR refuses and vice versa; PQ on the HLG
@@ -566,6 +573,14 @@ max_fall_nits: f64, max_frame_mean_luminance_nits: f64, frames_measured: u64,
 active_area: Rect, transform_id: String, complete: bool }` plus a QC cache
 keyed by the binding tuple; a read-only inspector never edits. CC9 re-measures
 through its own rendering (§18).
+
+For local files, export records file identity and timestamps for the visible
+pictures. Before reusing a report, `legacy_programme_light_matches` checks
+those identities, re-reads the files against the project fingerprints and
+checks the identities again. Run it on a worker with media access. An
+unverified file can contribute to a measurement but prevents reuse. An edit
+made entirely of generated pictures needs no file check. Studio uses the
+certified byte and stream identities from its admitted inputs.
 
 Distinguishing programme fixture (Edit 8): frame A = uniform 203-nit
 Rec.2020 red; frame B = 25% 400-nit Rec.2020 green + 75% black. Pinned:
@@ -627,13 +642,12 @@ Refusal → code → policy mapping (Edit 7; no `Backend` strings for new refusa
 
 | Typed refusal | `incident_code()` | POLICY row / class / severity | Investigator |
 |---|---|---|---|
-| `ColorSourceError` (13 existing, R5) | existing source codes | existing rows | per existing decision |
+| `ColorSourceError` (12 existing, R5) | existing source codes | existing rows | per existing decision |
 | `DeliveryColorError` (4 existing, R19) | existing delivery codes | existing rows | per existing decision |
-| new `OpError::UnsupportedColorNodeDomain { node, space, supported }` (family `ColorPolicy` subject-hint + per-variant code override, IN1b §3.1r6 precedent) | new `color_node_domain_unsupported` | 75 / Explain / Blocks | **off** (restates card) |
-| new `OpError::InvalidColorManagement { field, observed, allowed }` (bad white/peak/intent id+version/lane dup/working contradiction; same family+override pattern) | new `color_context_invalid` | 76 / Explain / Blocks | **off** (restates card) |
-| `MediaError::ColorContextInvalid { field, observed, allowed }` (render-time context/intent; replaces `validate_managed_context` `Backend`) | `color_context_invalid` via explicit `from_media_error` arm | 76 | off |
+| new `OpError::UnsupportedColorNodeDomain { node, space, supported }` (family `ColorPolicy` subject-hint + per-variant code override, IN1b §3.1r6 precedent) | new `color_node_domain_unsupported` | 72 / Explain / Blocks | **off** (restates card) |
+| new `OpError::InvalidColorManagement { field, observed, allowed }` (bad white/peak/intent id+version/lane dup/working contradiction; same family+override pattern) | new `color_context_invalid` | 73 / Explain / Blocks | **off** (restates card) |
+| `MediaError::ColorContextInvalid { field, observed, allowed }` (render-time context/intent; replaces `validate_managed_context` `Backend`) | `color_context_invalid` via explicit `from_media_error` arm | 73 | off |
 | render-time colour failure with asset+frame (incl. non-finite, R35) | source cause → existing source code; else `color_context_invalid` with asset/frame in `observed` | per code | per code |
-| format v2 in v1 reader | existing `project_newer_format` | existing | existing |
 
 Recovery (P6 — repository payloads; replaces rev 3's invented action shapes).
 Both new codes use `PolicyClass::Explain`, `Blocks`, and investigator
@@ -656,11 +670,11 @@ Nothing executes automatically; no `use_range_qualifier`,
 `switch_timeline_space`, or `choose_compatible_override` shapes exist.
 Allowlist stays 54; `POLICY` count is not a design goal (B8).
 
-**R23 [S2].** `incident_family()` exhaustive with no wildcard over the grown
-enum (both new variants `ColorPolicy` + code overrides, covered by the
-override-agreement test); `from_code` round-trips over 76; exhaustiveness,
-headline, and serialised-size tests extended; both new codes asserted absent
-from the allowlist with reasons recorded.
+**R23 [S2].** `incident_family()` covers both new variants as `ColorPolicy`
+with per-variant code overrides. `from_code` round-trips all 73 current codes,
+including the 12 existing source codes. The exhaustiveness, headline and
+serialised-size tests cover both new rows. Both codes stay off the investigator
+allowlist because investigation would repeat the explanation.
 
 ## 12. Agent surface
 
@@ -830,7 +844,7 @@ after AW1 lifecycle (R25).
 |---|---|---|
 | S0 contract + SDR baseline | docs/test infra | R1, R3, R11 — unchanged SDR corpus captured pre-change (base = main + accepted AW1 cutover, stated); baseline detects an intentional pixel change |
 | S1 numeric kernel | core | R13–R15, R28, R30, R35 — App. N anchors (EETF 88.243641, U bounds, s_white, γ table) vs independent vectors; forward∘inverse identity; saturated primaries, seams, near-black, 10k peak, white extremes; wrong-transform controls fail; PB1–PB4; non-finite refusal |
-| S2 model, incidents, format | core + project | R2, R4–R5, R8, R17, R23, R29 — structs/precedence/atomicity/locks; save/reopen, undo/redo, journal replay, wire round trip, older-reader overwrite refusal (actual old reader), SDR saves byte-identical, family+code mapping |
+| S2 model, incidents, format | core + project | R2, R4–R5, R8, R17, R23, R29 — structs/precedence/atomicity/locks; save/reopen, undo/redo, journal replay, wire round trip, current v4 ordinary saves and v3 retained roots, SDR saves byte-identical, family+code mapping |
 | S3 input, render, preview | media | R6–R7, R9–R10, R12, R22, R28, R32, R36 — untouched-probe imports, insertion equality + both intents, full matrix, images/freezes/titles/disabled, legacy branch, transform-aware caches + warm renderer, wrapper tests, preview parity + unreachability from delivery |
 | S4 delivery | media + core delivery | R18–R19, R34 — lane table, refusal matrix, exact tags + native planes (**explicit legality assertions**, not warning-only `range_exceptions`, S9), real encode/decode, AU behaviour, SDR pre/post equality |
 | S5 QC, measurement, agent | core + agent | R16, R20–R21, R24–R25, R31, R33 — Edit-8 fixture 400/203/67.8, programme-vs-estimate, binding invalidation, report/cache-only storage, dual-triangle, 257-bin scopes + predicate, selector equations + nits units, exact eval outcomes + preserved old outcomes, served quad, re-pins |
@@ -838,37 +852,56 @@ after AW1 lifecycle (R25).
 | S7 evidence + closure | agent/eval/CI | R27, G-gates — lavapipe/3090/Windows measurements, YouTube artefact, manifest, roadmap status |
 
 Scoped checks in development, dependent-crate checks per boundary, full gate per
-stage. Final: workspace tests, fmt, clippy `-D warnings`, Windows/Linux media,
+stage. Final checks include workspace tests, fmt, clippy `-D warnings`, Linux media,
 admitted Kani lane (no float HDR proofs to populate it).
 
-## 16. Exit gates (tagged; all fail today)
+## 16. Exit gates
 
-- **G1 [new]** untouched-probe HDR round trip: tagged BT.2020 PQ/HLG imports
-  (`Unknown` white survives), previews labelled, exports HLG, one D65
-  assumption — fails today (managed decode refuses).
-- **G2 [regression]** SDR byte-identity pre/post: same fixtures/deps/OS/adapter,
-  bytes + full SDR exports equal before/after; per-environment baselines — red
-  today as missing evidence (S9).
-- **G3 [new]** YouTube-accepted HLG upload: **Riel uploads** (S6); implementer
-  supplies fixture + hash + manifest + checklist; `inconclusive/pending`
-  explicit. Fails today (no lane).
-- **G4 [new]** light levels match vectors (203/203/53.3281 + 400/203/67.8
-  fixtures); estimates refused — fails today (no measurement).
-- **G5 [new]** intent gates: EETF construction exact (10→10.0, 203→88.243641,
-  1000→100.0 at Cs=1000/Ct=100; clip+flag past Cs); Reinhard/sRGB/input-OOTF
-  substitutes fail — fails today.
-- **G6 [new]** SDR-from-HDR deliverable: legal tagged SDR file (explicit
-  native-plane assertions, S9) via pinned default intent; SDR exports unchanged
-  — fails today.
-- **G7 [new]** node table classified by measurement; qualifier above white per
-  equation; skin withheld on HDR; refusal typed — fails today.
-- **G8 [new]** preview *selection* independent of later HDR clips + enable; all
-  surfaces labelled; unreachable from delivery — fails today.
-- **G9 [new]** B1–B5 + PB1–PB4 with margins on lavapipe, RTX 3090, Windows —
-  fails today.
-- **G10 [new]** served quad unchanged; re-pinned post-AW1 (153/60/93) + ledger;
-  v1 identical; v2 refused by old reader — fails today. Standing
-  **[invariant]** re-assertions in S4/S5: tags, scope bytes, exhaustiveness.
+[Editing and export guide](HDR-EDITING.md) · [Linux build](BUILDING.md)
+
+The Linux editor offers HDR as a project choice. The default remains SDR.
+The local evidence below covers file production. **G3 and G9 remain open.**
+This update records the implementation against the accepted design. It leaves
+the numerical definitions and thresholds in §14 unchanged.
+
+| Gate | Evidence and remaining checks |
+| --- | --- |
+| G1 · Source to movie | Tests import tagged BT.2020 HLG and PQ, retain unknown white in the probe, resolve D65 once and exercise overrides. The viewer identifies the SDR rendition. Production export and independent decode cover HLG and SDR. |
+| G2 · SDR regression | On Linux, 82 comparisons per adapter matched the pre-HDR captures on both lavapipe and Intel integrated graphics. These include four projects, working frames, preview and delivery pixels, scopes, and complete H.264/AAC files. Compare each adapter against its own baseline. |
+| G3 · YouTube acceptance | **Pending.** Both silent 1080p24 movies passed local verification. Independent decoding of the 72-frame HLG candidate matched all 1,872 sampled triplets. The upload record still needs the movie hash, manifest, date and evidence from YouTube’s HDR rendition. See §17. |
+| G4 · Programme light | The red and green fixtures distinguish MaxCLL, MaxFALL and mean luminance. The two-frame sequence measured 400, 203 and 67.8 nits respectively. Estimates and failed exports cannot populate programme results. Reuse requires matching inputs and settings in the exporting engine. |
+| G5 · Rendering intent | The 1,000 to 100 nit tone transform maps 10, 203 and 1,000 nits to 10, 88.243641 and 100 nits. Tests check the ceiling, clipping flags and wrong-transform controls. |
+| G6 · SDR delivery | The SDR control decoded with limited-range Rec.709 tags. The sampled values differed from the reference by at most one code, with no native-plane excursions. The queue also exercises 10-bit SDR. |
+| G7 · Grade domains | Instrumented proofs measure inputs to curves, wheels, tonal weights and qualifiers, including repeated shot placements. Tests cover qualifiers above white, disabled skin controls and refusal of incompatible active effects on sampled frames. |
+| G8 · Preview | Offscreen tests cover the displayed A/B side, Studio stills, Loop Cut, masks and stale frames. Delivery uses its own target. Native display switching still needs a desktop check. |
+| G9 · Cost and precision | **Open.** See the measurements and precision limits below. The requested RTX 3090 measurements remain outstanding. The project now supports Linux only. Earlier Windows targets in this design are historical. |
+| G10 · Compatibility | The seven served tool descriptors retain their byte digest. The full registry changes are recorded in [M36](M36-AGENT-RUNTIME-EFFICIENCY.md). Project tests cover old SDR documents, explicit HDR data and format refusal. |
+
+### Precision and performance evidence
+
+The original S1 anchor patches pass. The expanded sweep includes all 20,826
+PB2 visits at or above the inclusive lower bound. PB2–PB4 pass using the S1
+CE7 definition, which measures HLG display light before fitting it to the
+destination gamut. A separate check after fitting exceeds 0.2% on 80 channels.
+The largest deviation is about 1% on saturated yellow with reference white
+203 nits and peak 7,004 nits. Keep the two measurements separate.
+
+Six expanded PB1 round trips at 0.001 nit miss the two-ULP limit. The
+[near-black tests](../crates/kinewright-core/tests/cc8_precision.rs) also
+cover limited-range 10-bit HLG code 65 at white and peak 400 nits. The
+two adjacent binary16 working values give 23.865 and 57.134 ULP of signal
+error. The nearer value still delivers code 65, with a display error of
+about 0.0000044 nit. Correct rounding at the working store alone cannot
+satisfy a universal two-ULP round trip. Uniform scaling would reduce the
+headroom available to bright PQ inputs.
+
+The Linux 1080p measurements used synthetic footage and matched SDR controls.
+The median added frame time was 83.4 ms for HLG and 303.6 ms for PQ on
+lavapipe, and 80.0 ms and 298.6 ms on Intel. Short HLG exports measured
+1.46 and 1.93 frames per second respectively. In a 90-frame software run the
+decoder retained 14 pictures and process memory grew by 1.2 MiB over the last
+30 frames. These figures describe the measured machines and workloads.
+They do not establish real-time performance.
 
 ## 17. Evidence plan
 
@@ -878,8 +911,7 @@ admitted Kani lane (no float HDR proofs to populate it).
 - **Wrong-transform controls**: Reinhard, sRGB-gamma decode, 709-luma
   saturation, pre-conversion MaxRGB, input-side HLG OOTF must FAIL
   R13–R15/R20/R28/R30.
-- **Platforms**: lavapipe + RTX 3090; Windows CI + scripted Riel checklist
-  (per-environment baselines only).
+- **Platforms**. Use per-environment Linux baselines for lavapipe and hardware Vulkan. Record the adapter and driver for the RTX 3090 check.
 - **Artefact**: G3 upload record (hash + manifest + client evidence + date, or
   explicit `inconclusive`); `ffprobe` necessary, never sufficient.
 
