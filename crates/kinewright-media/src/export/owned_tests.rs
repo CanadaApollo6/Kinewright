@@ -1597,7 +1597,8 @@ fn sample_review_budget_reserves_gain_anchors_for_each_sound_in_a_shot() {
 #[test]
 fn spectral_review_budget_reserves_synthesis_only_for_active_repairs() {
     use kinewright_core::{AudioEdit, SpectralCorrection};
-    const REPAIR_BYTES: u64 = 1024 * 1024;
+    // Both projects pay for dry input. The repair replaces that reservation.
+    const REPAIR_BYTES: u64 = (1024 - 384) * 1024;
     let correction = |enabled, reduction| AudioEdit::SpectralRepair {
         repair: Some(SpectralCorrection {
             frames: 0..9000,

@@ -386,7 +386,7 @@ fn peak_generated_layers(
 }
 
 /// Delivery mixes root segments in sequence. Inside one shot the mixer
-/// can retain a gain table and synthesis buffers per enabled run, including
+/// can retain a positioned reader, a gain table and synthesis buffers per run, including
 /// each use of a nested shot. Count the full child even for a trim or mute.
 fn sample_processing_bytes(
     timeline: Timeline<'_>,
@@ -406,11 +406,7 @@ fn sample_processing_bytes(
                         && repair.frames.start < audio.source.end
                         && audio.source.start < repair.frames.end
                 });
-                if synthesis {
-                    gains.saturating_add(crate::audio::SPECTRAL_REPAIR_BYTES)
-                } else {
-                    gains
-                }
+                gains.saturating_add(crate::audio::recording_bytes(true, synthesis))
             }
             ClipContent::Composite(id) => {
                 if let Some(known) = shots.get(id) {

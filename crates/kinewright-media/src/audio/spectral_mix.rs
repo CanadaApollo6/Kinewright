@@ -13,7 +13,7 @@ use kinewright_core::{AUDIO_EDIT_RATE, AudioSampleSpan, Clip, MediaError};
 use std::{ops::Range, path::Path};
 
 const CHUNK: u64 = 2048;
-const DIRECT_CHUNK: u64 = 8192;
+pub(super) const DIRECT_CHUNK: u64 = 8192;
 const MAX_OUTPUT_SAMPLES: u64 = 16_384;
 const MAX_PROJECT_INPUT: usize = 4096;
 const MAX_PROJECT_OUTPUT: usize = 4096;
@@ -179,9 +179,13 @@ impl Recording {
                 .map_err(backend)?;
             until = until.max(tail.end).max(required.end);
         }
-        let excerpt = self
-            .input
-            .read(path, options, required, until, self.selection.is_some())?;
+        let excerpt = self.input.read(
+            path,
+            options,
+            required,
+            until,
+            super::recording_bytes(direct, self.selection.is_some()),
+        )?;
         if at(end - 1) >= excerpt.source_frames {
             return Err(short_recording());
         }
@@ -227,16 +231,15 @@ impl Input {
         options: &ReadOptions<'_>,
         frames: Range<u64>,
         until: u64,
-        repair: bool,
+        working_bytes: u64,
     ) -> Result<StereoExcerpt<'_>, MediaError> {
         // Delivery carries its cancellation signal into every nested shot
         // and reserves all runs up front. Playback and review pay as they go.
-        if repair
-            && options.cancel.is_none()
+        if options.cancel.is_none()
             && self.reservation.is_none()
             && let Some(source) = options.source
         {
-            self.reservation = Some(source.charge(super::SPECTRAL_REPAIR_BYTES)?);
+            self.reservation = Some(source.charge(working_bytes)?);
         }
         let drop = usize::try_from(frames.start.saturating_sub(self.start)).unwrap_or(usize::MAX);
         let skip = self.samples.len().min(drop.saturating_mul(2));
@@ -413,6 +416,12 @@ fn sixteen_channel_projection_fits_the_repair_reservation() {
                 let resampler = 512 * 1024;
                 planes + count * u64::from(channels) * 4 + resampler
             };
+            let dry_input = if guard == 0 { count * 8 } else { stereo };
+            let dry = retained + 2 * dry_input + device;
+            assert!(
+                dry <= super::recording_bytes(guard == 0, false),
+                "dry {rate} Hz, {channels} channels, {dry} bytes"
+            );
             let bytes = retained + guarded + stereo + synthesis.max(device);
             assert!(
                 bytes <= super::SPECTRAL_REPAIR_BYTES,

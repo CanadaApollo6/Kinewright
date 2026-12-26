@@ -4004,6 +4004,16 @@ fn check_cancel(cancel: Option<&Arc<AtomicBool>>) -> Result<(), MediaError> {
 /// output and resampling. Decoder and packet index charges are separate.
 pub(crate) const SPECTRAL_REPAIR_BYTES: u64 = 1024 * 1024;
 
+/// Direct 48 kHz stereo keeps one packet tail plus one input and one output block.
+/// Resampling or synthesis uses the larger cursor allowance for scratch space.
+pub(crate) const fn recording_bytes(direct: bool, repair: bool) -> u64 {
+    if direct && !repair {
+        positioned::MAX_TAIL_BYTES + 2 * spectral_mix::DIRECT_CHUNK * 2 * size_of::<f32>() as u64
+    } else {
+        SPECTRAL_REPAIR_BYTES
+    }
+}
+
 pub(crate) struct AudioMixSource {
     recording: Option<Box<spectral_mix::Recording>>,
     input: Input,
