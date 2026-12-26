@@ -6594,6 +6594,7 @@ mod tests {
     include!("server/paste_clips_tests.rs");
     include!("server/speed_ramps_tests.rs");
     include!("server/hdr_queue_tests.rs");
+    include!("server/hdr_lut_tests.rs");
     use super::*;
     #[test]
     fn dq1_word_search_normalises_model_spelling() {
