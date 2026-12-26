@@ -711,24 +711,53 @@ pub(crate) fn analyze_color_shot(
     }))
 }
 
-fn ensure_match_domain(document: &Document, clip: &Clip) -> Result<(), ScopeError> {
-    let management = &document.color_context.management;
-    let field = if management.working_reference.space == kinewright_core::WorkingSpace::Hdr2020 {
-        "working_space"
-    } else if document.asset(clip.asset).is_some_and(|asset| {
-        management
-            .resolve_source(asset)
-            .is_ok_and(|source| source.profile.is_hdr())
-    }) {
-        "source_profile"
-    } else {
-        return Ok(());
-    };
-    Err(ScopeError::new(
-        "scope_incomparable",
-        "Shot matching requires SDR footage on an SDR timeline.",
-    )
-    .with_details(json!({"field": field, "clip_id": clip.id.0, "asset_id": clip.asset.0})))
+fn ensure_match_domain(document: &Document, clip: &Clip, at: TimeCode) -> Result<(), ScopeError> {
+    use kinewright_media::TimelineVisualLayer as Layer;
+
+    fn check_source(document: &Document, clip: ClipId, id: AssetId) -> Result<(), ScopeError> {
+        let management = &document.color_context.management;
+        let field = if management.working_reference.space == kinewright_core::WorkingSpace::Hdr2020
+        {
+            "working_space"
+        } else if document.asset(id).is_some_and(|asset| {
+            management
+                .resolve_source(asset)
+                .is_ok_and(|source| source.profile.is_hdr())
+        }) {
+            "source_profile"
+        } else {
+            return Ok(());
+        };
+        Err(ScopeError::new(
+            "scope_incomparable",
+            "Shot matching requires SDR footage on an SDR timeline.",
+        )
+        .with_details(json!({"field": field, "clip_id": clip.0, "asset_id": id.0})))
+    }
+
+    fn check_layer(document: &Document, layer: &Layer) -> Result<(), ScopeError> {
+        match layer {
+            Layer::Video(video) => check_source(document, video.source.clip, video.source.asset),
+            Layer::Composite(shot) => shot
+                .layers
+                .iter()
+                .try_for_each(|child| check_layer(document, child)),
+            Layer::Matted(matted) => {
+                check_layer(document, &matted.layer)?;
+                if let Some(matte) = &matted.matte.source {
+                    check_layer(document, matte)?;
+                }
+                Ok(())
+            }
+            Layer::Title(_) | Layer::Shape(_) | Layer::Solid(_) | Layer::Adjustment(_) => Ok(()),
+        }
+    }
+
+    check_source(document, clip.id, clip.asset)?;
+    kinewright_media::visual_layers_at(document, at)
+        .map_err(|error| ScopeError::render(&error, at))?
+        .iter()
+        .try_for_each(|layer| check_layer(document, layer))
 }
 
 fn match_plan(
@@ -781,12 +810,12 @@ pub fn plan_measured_shot_match(
             return Err("Match requires full-resolution monitor frames without a matte.".into());
         }
         let clip = visual_clip(document, id).map_err(|error| error.to_string())?;
-        ensure_match_domain(document, clip).map_err(|error| error.to_string())?;
         let duration = document
             .clip_duration(clip)
             .map_err(|error| error.to_string())?;
         let at = TimeCode(*frame);
         ensure_frames_in_clip(&[at], clip, duration).map_err(|error| error.to_string())?;
+        ensure_match_domain(document, clip, at).map_err(|error| error.to_string())?;
         let local = TimeCode(at.0 - clip.timeline_start.0);
         if !clip.is_enabled_at(local) {
             return Err(format!("Clip {id} is disabled."));
@@ -847,8 +876,6 @@ pub(crate) fn plan_shot_match(
         ));
     }
     let reference_clip = visual_clip(document, reference.clip_id)?;
-    ensure_match_domain(document, reference_clip)?;
-    ensure_clip_available(document, analysis, reference_clip)?;
     let reference_frame = reference
         .timecode
         .unwrap_or(clip_midpoint(document, reference_clip)?.0);
@@ -857,6 +884,8 @@ pub(crate) fn plan_shot_match(
         reference_clip,
         clip_midpoint(document, reference_clip)?.1,
     )?;
+    ensure_match_domain(document, reference_clip, reference_frame)?;
+    ensure_clip_available(document, analysis, reference_clip)?;
     let request = build_scope_request(
         document,
         &args.stage,
@@ -894,12 +923,12 @@ pub(crate) fn plan_shot_match(
             ));
         }
         let clip = visual_clip(document, candidate.clip_id)?;
-        ensure_match_domain(document, clip)?;
-        ensure_clip_available(document, analysis, clip)?;
         let frame = candidate
             .timecode
             .unwrap_or(clip_midpoint(document, clip)?.0);
         ensure_frames_in_clip(&[frame], clip, clip_midpoint(document, clip)?.1)?;
+        ensure_match_domain(document, clip, frame)?;
+        ensure_clip_available(document, analysis, clip)?;
         let candidate_request = build_scope_request(
             document,
             &args.stage,

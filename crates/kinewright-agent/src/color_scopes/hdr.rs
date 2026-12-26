@@ -127,6 +127,32 @@ fn sample(frame: TimeCode, proof: &Value, evidence: &Evidence) -> Value {
     result
 }
 
+fn empty_sample(
+    frame: TimeCode,
+    proof: &Value,
+    matte: Option<&MatteProof>,
+) -> Result<Value, ScopeError> {
+    let mut result = json!({
+        "project_frame": frame.0, "provenance": proof, "statistics": null,
+        "code": Error::EmptyPopulation.code(),
+    });
+    if let Some(matte) = matte {
+        let coverage =
+            kinewright_core::matte_coverage_statistics(&matte.coverage).map_err(|_| {
+                refusal(Error::InvalidProof {
+                    field: "matte_region.coverage",
+                })
+            })?;
+        let region = kinewright_core::MatteRegionDescription::new(
+            matte.metadata.clip,
+            matte.metadata.effect,
+            coverage.covered_pixel_count,
+        );
+        attach_matte_region(&mut result, Some(&region));
+    }
+    Ok(result)
+}
+
 fn scope_request(
     document: &Document,
     args: &VideoScopesV2Args,
@@ -199,10 +225,9 @@ pub(super) fn scopes(
             };
             match measure(&single, frame.0, &proof, matte.as_ref()) {
                 Ok(evidence) => samples.push(sample(frame, &provenance, &evidence)),
-                Err(Error::EmptyPopulation) => samples.push(json!({
-                    "project_frame": frame.0, "provenance": provenance, "statistics": null,
-                    "code": Error::EmptyPopulation.code(),
-                })),
+                Err(Error::EmptyPopulation) => {
+                    samples.push(empty_sample(frame, &provenance, matte.as_ref())?);
+                }
                 Err(error) => return Err(refusal(error)),
             }
         }
