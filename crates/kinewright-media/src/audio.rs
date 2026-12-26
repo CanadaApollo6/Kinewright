@@ -3931,6 +3931,10 @@ fn check_cancel(cancel: Option<&Arc<AtomicBool>>) -> Result<(), MediaError> {
     }
 }
 
+/// Per active cursor. Includes packet overlap, input guards, synthesis,
+/// output and resampling. Decoder and packet index charges are separate.
+pub(crate) const SPECTRAL_REPAIR_BYTES: u64 = 1024 * 1024;
+
 pub(crate) struct AudioMixSource {
     repair: Option<Box<spectral_mix::Repair>>,
     exact: bool,

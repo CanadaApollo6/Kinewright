@@ -439,3 +439,96 @@ fn repair_places_delayed_audio_relative_to_picture() {
     let seek = playback(&doc, 3, 48_000);
     check_pcm(&seek[..(20_003 - 4804) * 2], &expected[4804 * 2..40_006]);
 }
+
+#[test]
+fn a_repair_needs_room_on_the_playback_cursor_only_when_audible() {
+    use crate::owned_io::{ManifestFonts, PlaybackInputs, is_capacity_error};
+    let (file, mut doc) = recording(48_000);
+    doc.media_pool[0].source_fingerprint = crate::decode::probe_path(file.path(), AssetId(1))
+        .unwrap()
+        .source_fingerprint;
+    let play = |doc: &Document, cancel: Option<&Arc<AtomicBool>>| {
+        let source = packet_index::tests::certify(
+            file.path(),
+            Arc::new(|bytes| {
+                if bytes == SPECTRAL_REPAIR_BYTES {
+                    Err("test repair budget exhausted".to_owned())
+                } else {
+                    Ok(Arc::new(()))
+                }
+            }),
+        );
+        let inputs = PlaybackInputs::admit(
+            Arc::new(doc.clone()),
+            BTreeMap::from([(AssetId(1), source)]),
+            Arc::new(crate::LutLibrary::default()),
+            Arc::new(()),
+            ManifestFonts::bind([]),
+        )
+        .unwrap();
+        let _deny = crate::locator::DenyLocatorOpens::enter();
+        AudioMixer::prerolled(
+            doc,
+            TimeCode::ZERO..doc.duration,
+            MixerSetup {
+                output_rate: 48_000,
+                output_channels: 2,
+                inputs: Some(&inputs),
+                cancel,
+                live: None,
+                has_effects: false,
+                depth: 0,
+            },
+        )?
+        .render_remaining()
+    };
+    let dry = delivered(&doc);
+    let mut repair = correction(4001..20_003);
+    repair.enabled = false;
+    set(&mut doc, 1, repair.clone());
+    check_pcm(&play(&doc, None).unwrap(), &dry);
+    repair.enabled = true;
+    set(&mut doc, 1, repair);
+    wrap_audio(&mut doc, 1);
+    wrap_audio(&mut doc, 2);
+    assert!(matches!(play(&doc, None), Err(ref error) if is_capacity_error(error)));
+    let cancel = ExportCancellation::default().shared_signal();
+    check_pcm(&play(&doc, Some(&cancel)).unwrap(), &delivered(&doc));
+}
+
+#[test]
+fn a_repair_beyond_physical_eof_refuses_playback_and_delivery() {
+    let (file, _) = recording(48_000);
+    let mut doc = fixture(file.path(), false);
+    put_recording(&mut doc, 0, 23_999..24_001, 24_001);
+    set(&mut doc, 1, correction(23_999..24_001));
+    assert_eq!(
+        crate::export::mix_audio(&doc, &parity_settings(doc.fps)),
+        Err(short_recording()),
+    );
+    assert_eq!(
+        AudioMixer::open(&doc, TimeCode::ZERO, 48_000, 2, None)
+            .unwrap()
+            .render_remaining(),
+        Err(short_recording()),
+    );
+}
+
+#[test]
+fn delivery_keeps_neutral_bypassed_and_trimmed_away_samples_dry() {
+    let (_media, mut doc) = recording(48_000);
+    let dry = delivered(&doc);
+    let mut repair = correction(15_000..20_003);
+    repair.enabled = false;
+    set(&mut doc, 1, repair.clone());
+    check_pcm(&delivered(&doc), &dry);
+    repair.enabled = true;
+    repair.attenuation_tenth_db = 0;
+    set(&mut doc, 1, repair.clone());
+    check_pcm(&delivered(&doc), &dry);
+    repair.attenuation_tenth_db = 300;
+    set(&mut doc, 1, repair);
+    edit(&mut doc, 1, AudioEdit::Trim { source: 0..14_999 });
+    check_pcm(&delivered(&doc), &dry[..2 * 14_999]);
+    check_pcm(&playback(&doc, 0, 48_000), &dry[..2 * 14_999]);
+}
