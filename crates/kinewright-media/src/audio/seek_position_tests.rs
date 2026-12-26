@@ -588,3 +588,68 @@ fn a_filter_tail_can_straddle_the_seek_boundary() {
     assert!(tail.samples[20] < -0.4);
     assert_eq!(read(boundary..boundary + 1).samples, tail.samples[2..4]);
 }
+
+/// An unplaceable packet at 35s must not prevent editing through 32s.
+fn check_later_overlap(codec: &str, filter: &str) {
+    crate::initialize_ffmpeg().unwrap();
+    let clean = GeneratedMedia::ffmpeg(
+        "spectral-overlap",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            r"aevalsrc=0.37*sin(2*PI*(150*t+3*t*t))|-0.21*sin(2*PI*230*t):s=48000:n=1920:d=37",
+            "-c:a",
+            codec,
+        ],
+        "mkv",
+    );
+    let remux = |stamps: &str| {
+        copied(
+            clean.path(),
+            &[],
+            &["-bsf:a", stamps, "-cluster_time_limit", "1"],
+            "mkv",
+        )
+    };
+    let reference = remux("setts=ts=TS");
+    let damaged = remux(filter);
+    let read = |path: &Path, seconds: u64| {
+        let start = seconds * 48_000;
+        read_positioned_stereo(
+            path,
+            None,
+            start..start + 48_000,
+            &ExportCancellation::default(),
+        )
+    };
+    for second in [2, 31] {
+        let expected = read(reference.path(), second).unwrap();
+        let actual = read(damaged.path(), second).unwrap();
+        assert_eq!(expected.samples.len(), 96_000);
+        assert!(expected.samples.iter().any(|sample| sample.abs() > 0.1));
+        assert!(actual.samples == expected.samples, "{codec} at {second}");
+        assert_eq!(actual.source_frames, None);
+    }
+    let Err(MediaError::Backend(reason)) = read(damaged.path(), 35) else {
+        panic!("the ambiguous edit must be refused for {codec}");
+    };
+    assert!(
+        reason.contains("Cannot determine audio sample position"),
+        "{reason}"
+    );
+    // A refusal at the overlap cannot invalidate the earlier read.
+    assert!(
+        read(damaged.path(), 31).unwrap().samples == read(reference.path(), 31).unwrap().samples
+    );
+}
+
+#[test]
+fn later_timestamp_overlap_does_not_reject_an_earlier_pcm_edit() {
+    check_later_overlap("pcm_s16le", r"setts=ts=TS-30*gte(TS\,35000)");
+}
+
+#[test]
+fn later_timestamp_overlap_does_not_reject_an_earlier_compressed_edit() {
+    check_later_overlap("aac", r"setts=ts=TS-max(0\,min(50\,(TS-35000)/2))");
+}
