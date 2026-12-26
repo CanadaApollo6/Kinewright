@@ -5,6 +5,7 @@ use crate::{
     OpError, TimeCode, TimeMappingError, Timeline, clip_time_map, map_frames_with_rounding,
 };
 
+mod shot;
 mod visibility;
 
 #[cfg(test)]
@@ -78,42 +79,19 @@ fn collect(
                     .composite_timeline(id)
                     .ok_or_else(|| invalid(OpError::MissingComposite(id)))?;
                 let map = clip_time_map(shot.fps, clip).map_err(invalid)?;
-                // Invert the shot clock one level at a time. A speed ramp may
-                // visit the same source interval several times or skip it.
-                let shown = |wanted: &Span| {
-                    #[cfg(test)]
-                    tests::clock_probe(settings);
-                    let at = |local| clip.timeline_start.checked_add(local).ok_or_else(overflow);
-                    for local in map
-                        .showing(&clip.source_range, wanted, timeline.fps)
-                        .map_err(invalid)?
-                    {
-                        check_cancelled(settings)?;
-                        if local.is_empty() {
-                            continue;
-                        }
-                        let start = at(local.start)?;
-                        let end = at(local.end)?;
-                        let first = runs.partition_point(|run| run.end <= start);
-                        for run in &runs[first..] {
-                            if run.start >= end {
-                                break;
-                            }
-                            if sampled(&(start.max(run.start)..end.min(run.end)))? {
-                                return Ok(true);
-                            }
-                        }
-                    }
-                    Ok(false)
-                };
-                collect(
-                    shot,
-                    &clip.source_range,
+                let clock = shot::Clock {
+                    clip,
+                    map,
+                    fps: timeline.fps,
                     settings,
-                    assets,
-                    depth + 1,
-                    &shown,
-                )?;
+                    sampled,
+                };
+                let segments = clock.segments(&runs)?;
+                let Some(range) = shot::bounds(&segments) else {
+                    continue;
+                };
+                let shown = |wanted: &Span| clock.shows(&segments, wanted);
+                collect(shot, &range, settings, assets, depth + 1, &shown)?;
             }
             _ => {}
         }

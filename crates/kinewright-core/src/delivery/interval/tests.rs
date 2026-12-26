@@ -123,7 +123,7 @@ fn bounced(keys: i64) -> Document {
 #[test]
 fn sparse_excerpt_limits_work_on_repeated_shot_clocks() {
     let doc = bounced(1024);
-    for (frame, visible) in [(0, false), (1, true)] {
+    for (frame, visible) in [(0, false), (1, true), (1023, true), (1024, false)] {
         PROBES.set(0);
         CANCEL_AT.set(64);
         let assets = job(&doc).delivery_visual_assets(&doc, TimeCode(frame)..TimeCode(frame + 1));
@@ -140,15 +140,17 @@ fn sparse_excerpt_limits_work_on_repeated_shot_clocks() {
 #[test]
 fn cancellation_interrupts_nested_shot_sampling() {
     let doc = bounced(32);
+    PROBES.set(0);
     CANCEL_AT.set(2);
     assert!(matches!(
         job(&doc).delivery_visual_assets(&doc, TimeCode::ZERO..doc.duration),
         Err(MediaError::Cancelled)
     ));
+    assert_eq!(PROBES.get(), 2);
 }
 
-fn enabled(points: &[(i64, i64)]) -> Box<AutomationCurve> {
-    Box::new(AutomationCurve {
+fn set_enabled(clip: &mut Clip, points: &[(i64, i64)]) {
+    clip.enabled_curve = Some(Box::new(AutomationCurve {
         motion: None,
         keyframes: points
             .iter()
@@ -157,7 +159,7 @@ fn enabled(points: &[(i64, i64)]) -> Box<AutomationCurve> {
                 ..key(at, value)
             })
             .collect(),
-    })
+    }));
 }
 
 fn explicit_sample(doc: &Document, mut frame: TimeCode) -> bool {
@@ -199,7 +201,7 @@ fn nested_visibility_matches_the_output_grid() {
     outer.source_range.start = TimeCode(1);
     outer.time_remap = None;
     outer.speed_percent = 175;
-    outer.enabled_curve = Some(enabled(&[(0, 1), (7, 0), (11, 1), (25, 0), (28, 1)]));
+    set_enabled(outer, &[(0, 1), (7, 0), (11, 1), (25, 0), (28, 1)]);
     let middle = &mut doc.composites[2];
     let shot = &mut middle.tracks[0].clips[0];
     shot.track_matte = Some(crate::TrackMatte {
@@ -214,6 +216,12 @@ fn nested_visibility_matches_the_output_grid() {
     let keys = &mut shot.time_remap.as_mut().unwrap().curve.keyframes;
     keys[1].interpolation = KeyframeInterpolation::EaseIn;
     keys[2].interpolation = KeyframeInterpolation::Hold;
+    keys[3].interpolation = KeyframeInterpolation::Bezier {
+        x1: 170,
+        y1: 56,
+        x2: 30,
+        y2: 235,
+    };
     keys[4].interpolation = KeyframeInterpolation::EaseInOut;
     keys[5].interpolation = KeyframeInterpolation::EaseOut;
     let mut matte = Clip::showing(
@@ -222,7 +230,7 @@ fn nested_visibility_matches_the_output_grid() {
         TimeCode::ZERO..middle.duration,
         TimeCode::ZERO,
     );
-    matte.enabled_curve = Some(enabled(&[(0, 0), (10, 1), (23, 0), (29, 1)]));
+    set_enabled(&mut matte, &[(0, 0), (10, 1), (23, 0), (29, 1)]);
     middle.tracks.push(track(matte));
     doc.duration = TimeCode(2 + doc.clip_duration(&doc.tracks[0].clips[0]).unwrap().0);
     doc.validate().unwrap();
@@ -267,7 +275,10 @@ fn nested_visibility_matches_the_output_grid() {
 fn conformance_rejects_unsupported_footage_only_when_the_shot_reaches_it() {
     let mut doc = bounced(8);
     for (frame, visible) in [(0, false), (1, true)] {
-        doc.tracks[0].clips[0].enabled_curve = Some(enabled(&[(0, 1 - frame), (1, frame), (2, 0)]));
+        set_enabled(
+            &mut doc.tracks[0].clips[0],
+            &[(0, 1 - frame), (1, frame), (2, 0)],
+        );
         let report = crate::delivery_conformance(
             &doc,
             DeliveryProfile::SourceMaster,
@@ -280,5 +291,27 @@ fn conformance_rejects_unsupported_footage_only_when_the_shot_reaches_it() {
             issue.code == "unsupported_source_color" && issue.asset == Some(AssetId(1))
         });
         assert_eq!(blocked, visible, "{:?}", report.issues);
+    }
+}
+
+#[test]
+fn a_long_ramp_only_reaches_the_insert_on_its_last_frame() {
+    let mut doc = bounced(2);
+    doc.duration = TimeCode(crate::TIME_REMAP_FRAMES_MAX);
+    let outer = doc.tracks[0].clips[0].time_remap.as_mut().unwrap();
+    outer.duration = doc.duration;
+    outer.curve.keyframes[1].at = TimeCode(doc.duration.0 - 1);
+    doc.validate().unwrap();
+
+    for (start, visible) in [(0, false), (1, true)] {
+        let mut settings = job(&doc);
+        settings.fps = Rational::new(12, 1).unwrap();
+        PROBES.set(0);
+        CANCEL_AT.set(256);
+        let assets = settings
+            .delivery_visual_assets(&doc, TimeCode(start)..doc.duration)
+            .expect("preflight scanned the length of the ramp");
+        assert_eq!(assets.contains(&AssetId(1)), visible);
+        eprintln!("long ramp from {start}: {} clock probes", PROBES.get());
     }
 }
