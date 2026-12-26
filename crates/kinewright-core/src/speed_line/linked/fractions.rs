@@ -36,7 +36,7 @@ pub(super) fn carry(
     start: i64,
     shared: Range<i64>,
 ) -> Result<(), OpError> {
-    let (old, new, own) = (leader.was.whole(), theirs.whole(), ours.whole());
+    let (mut old, mut new, mut own) = (leader.was.whole(), theirs.whole(), ours.whole());
     if old.fractions.is_none() && new.fractions.is_none() && own.fractions.is_none() {
         return Ok(());
     }
@@ -44,17 +44,28 @@ pub(super) fn carry(
     let top = u64::from(a.numerator()) * u64::from(b.denominator());
     let bottom = u64::from(a.denominator()) * u64::from(b.numerator());
     let factor = gcd(top, bottom);
-    let unit_in = common(unit(&old), unit(&new))?;
-    // Cancel the rate against the input unit before choosing the
-    // common denominator for the shared section and the untouched ends.
-    let cancel = gcd(top / factor, unit_in);
-    let converted = (unit_in / cancel)
-        .checked_mul(bottom / factor)
-        .ok_or(OpError::TimeOverflow)?;
-    let divisor = common(converted, unit(&own))?;
-    let scale = i128::from(top / factor / cancel)
-        .checked_mul(i128::from(divisor / converted))
-        .ok_or(OpError::TimeOverflow)?;
+    let scale_for = |old: &TimeRemap, new: &TimeRemap, own: &TimeRemap| -> Result<_, OpError> {
+        let unit_in = common(unit(old), unit(new))?;
+        // Cancel the rate against the input unit before choosing the
+        // common denominator for the shared section and the untouched ends.
+        let cancel = gcd(top / factor, unit_in);
+        let converted = (unit_in / cancel)
+            .checked_mul(bottom / factor)
+            .ok_or(OpError::TimeOverflow)?;
+        let divisor = common(converted, unit(own))?;
+        let scale = i128::from(top / factor / cancel)
+            .checked_mul(i128::from(divisor / converted))
+            .ok_or(OpError::TimeOverflow)?;
+        Ok((unit_in, divisor, scale))
+    };
+    // Keep the input precision for positions between keys. If their
+    // common unit overflows, first cancel redundant factors on all three.
+    let (unit_in, divisor, scale) = scale_for(&old, &new, &own).or_else(|_| {
+        old.reduce_units();
+        new.reduce_units();
+        own.reduce_units();
+        scale_for(&old, &new, &own)
+    })?;
     let meets = (-later).max(0);
     let from = anchor(leader.was, &old, meets, unit_in);
     let here = anchor(ours, &own, meets + later, divisor);

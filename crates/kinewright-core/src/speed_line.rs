@@ -536,13 +536,17 @@ impl SpeedLine {
             return false;
         }
         // Solving again from a rounded point can move the two outer keys.
-        if self.clock.is_some_and(|clock| {
+        if let Some(clock) = self.clock {
             let line = self.whole();
-            clock.matches(&line) || clock.matches_rounded(&line)
-        }) {
-            self.knots.remove(index);
-            self.stretches.remove(index);
-            return true;
+            let rounded = clock.matches_rounded(&line);
+            if rounded || clock.matches(&line) {
+                if rounded && line.fractions.is_some() && !self.rejoin_rounded(&line, index) {
+                    return false;
+                }
+                self.knots.remove(index);
+                self.stretches.remove(index);
+                return true;
+            }
         }
         let shown = self.shown();
         let gone = self.knots[index];
@@ -565,6 +569,59 @@ impl SpeedLine {
         self.knots.remove(index);
         self.stretches.remove(index);
         self.redraw(&[(index - 1, from, to, Stretch::SamePictures)], shown);
+        true
+    }
+
+    // Removing a saved anchor changes the chord on which more recent
+    // points lie. Move only those points onto the new chord, keeping the
+    // cut and every unrelated stretch intact.
+    fn rejoin_rounded(&mut self, line: &TimeRemap, index: usize) -> bool {
+        use crate::audible::gcd;
+        let anchors = line.rounded_anchors().collect::<Vec<_>>();
+        let Some(&[left, _, right]) = anchors.windows(3).find(|window| window[1] == index) else {
+            return true;
+        };
+        if right - left == 2 {
+            return true;
+        }
+        let (start, end) = (self.knots[left], self.knots[right]);
+        let span = u64::try_from(end.at - start.at).expect("in time order");
+        let distance = i128::from(end.place - start.place);
+        let reduced = self.knots[..=left]
+            .iter()
+            .chain(&self.knots[right..])
+            .fold(self.divisor, |factor, knot| gcd(factor, knot.remainder));
+        let outside = self.divisor / reduced;
+        let places = self.knots[left + 1..right]
+            .iter()
+            .map(|knot| {
+                let step = distance * i128::from(knot.at - start.at);
+                let whole = i64::try_from(step.div_euclid(i128::from(span)))
+                    .expect("between the two source positions");
+                let part =
+                    u64::try_from(step.rem_euclid(i128::from(span))).expect("less than the span");
+                (start.place + whole, part)
+            })
+            .collect::<Vec<_>>();
+        let factor = places
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| j + left + 1 != index)
+            .fold(span, |factor, (_, (_, part))| gcd(factor, *part));
+        let inside = span / factor;
+        let Some(unit) = (outside / gcd(outside, inside)).checked_mul(inside) else {
+            return false;
+        };
+        for (i, knot) in self.knots.iter_mut().enumerate() {
+            if i <= left || i >= right {
+                knot.remainder = knot.remainder / reduced * (unit / outside);
+            } else if i != index {
+                let (place, part) = places[i - left - 1];
+                knot.place = place;
+                knot.remainder = part / factor * (unit / inside);
+            }
+        }
+        self.divisor = unit;
         true
     }
 
@@ -650,7 +707,8 @@ impl SpeedLine {
         if from.at.0 == at || from.interpolation == KeyframeInterpolation::Hold {
             return;
         }
-        let prefix = freeze_prefix([from, to], at, first_frame);
+        let parts = [self.knots[index].remainder, self.knots[index + 1].remainder];
+        let prefix = freeze_prefix([from, to], parts, self.divisor, at, first_frame);
         let pins = prefix[1..]
             .iter()
             .map(|key| {
@@ -1085,25 +1143,52 @@ impl SpeedLine {
 
 /// End a stretch at its sampled position on `at`, keeping the positions
 /// playback rounds down to, including the thousandths used for blending.
-fn freeze_prefix(original: [Keyframe; 2], at: i64, first_frame: i64) -> Vec<Keyframe> {
+fn freeze_prefix(
+    original: [Keyframe; 2],
+    parts: [u64; 2],
+    divisor: u64,
+    at: i64,
+    first_frame: i64,
+) -> Vec<Keyframe> {
     let [from, to] = original;
+    let position = |pair: [Keyframe; 2], frame| {
+        let left = if pair[0].at == from.at { parts[0] } else { 0 };
+        let right = if pair[1].at == to.at { parts[1] } else { 0 };
+        if left == 0 && right == 0 {
+            source_position(&pair, frame)
+        } else {
+            TimeRemap::between(pair, [left, right], divisor, TimeCode(frame)).0
+        }
+    };
     let sample = |frame| Keyframe {
         at: TimeCode(frame),
-        value: source_position(&original, frame),
+        value: position(original, frame),
         ..from
     };
     let span = to.at.0 - from.at.0;
     let head = at - from.at.0;
     if from.interpolation == KeyframeInterpolation::Linear {
         let start = from.at.0.max(first_frame);
-        let rise = to.value - from.value;
-        // Carry the fractional part at the first visible frame into the hull.
-        let bias = (start - from.at.0) * rise.rem_euclid(span) % span;
-        let corners = linear_corners(rise, span, bias, at - start);
+        let unit = i128::from(divisor);
+        let span = i128::from(span);
+        let den = span * unit;
+        let rise =
+            i128::from(to.value - from.value) * unit + i128::from(parts[1]) - i128::from(parts[0]);
+        // The fractional origin and the travel to the first visible frame
+        // share a denominator. Even with a 64-bit divisor, the product
+        // of that denominator and a frame offset is below 2^119.
+        let bias = (i128::from(start - from.at.0) * rise.rem_euclid(den)
+            + i128::from(parts[0]) * span)
+            % den;
+        let corners = linear_corners(rise, den, bias, i128::from(at - start));
         return (start > from.at.0)
             .then_some(from)
             .into_iter()
-            .chain(corners.into_iter().map(|offset| sample(start + offset)))
+            .chain(
+                corners.into_iter().map(|offset| {
+                    sample(start + i64::try_from(offset).expect("within the stretch"))
+                }),
+            )
             .collect();
     }
 
@@ -1118,9 +1203,8 @@ fn freeze_prefix(original: [Keyframe; 2], at: i64, first_frame: i64) -> Vec<Keyf
         let first_sample = (start.at.0 + 1).max(first_frame);
         if start.value == end.value
             || (end.at.0 - first_sample < i64::try_from(TIME_REMAP_KEYS_MAX).unwrap()
-                && (first_sample..end.at.0).all(|frame| {
-                    source_position(&original, frame) == source_position(&[start, end], frame)
-                }))
+                && (first_sample..end.at.0)
+                    .all(|frame| position(original, frame) == position([start, end], frame)))
         {
             prefix.push(start);
             // Leave the excess point for TimeRemap::check to report.
@@ -1146,7 +1230,7 @@ fn freeze_prefix(original: [Keyframe; 2], at: i64, first_frame: i64) -> Vec<Keyf
 /// Corners of the upper hull of floor((rise * x + bias) / span) through
 /// `last`. Each chord stays above the sampled points and below the real line,
 /// so rounding it down reproduces every sample.
-fn linear_corners(rise: i64, span: i64, bias: i64, last: i64) -> Vec<i64> {
+fn linear_corners(rise: i128, span: i128, bias: i128, last: i128) -> Vec<i128> {
     // Remove the integer slope. Only the first frame of each level can be
     // a corner. Read those frames backwards with the axes swapped to reduce
     // the denominator by one step of Euclid's algorithm.

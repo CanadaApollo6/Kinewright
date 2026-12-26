@@ -258,12 +258,8 @@ impl SourceClock {
             .as_ref()
             .map_or(1, |parts| i128::from(parts.divisor));
         let mut start = 0;
-        for (i, key) in keys.iter().enumerate().skip(1) {
-            if remap.remainder(i) != 0
-                || key.value != source_position_up(&[*first, *last], key.at.0)
-            {
-                continue;
-            }
+        for i in remap.rounded_anchors().skip(1) {
+            let key = &keys[i];
             for j in start + 1..i {
                 let (base, travel, span) = position_parts(&[keys[start], *key], keys[j].at.0);
                 if i128::from(keys[j].value - base) != travel.div_euclid(span)
@@ -438,9 +434,18 @@ impl TimeRemap {
         (place, part)
     }
 
-    // A point between stored positions can require a finer unit. Cancel
-    // factors common to all the old points before expanding their unit.
-    pub(super) fn inserted_position(&mut self, at: TimeCode) -> Option<(i64, u64, u64, u64)> {
+    // The unrounded points were added later between the saved anchors.
+    pub(super) fn rounded_anchors(&self) -> impl Iterator<Item = usize> + '_ {
+        let keys = &self.curve.keyframes;
+        let ends = [keys[0], keys[keys.len() - 1]];
+        (0..keys.len()).filter(move |&i| {
+            self.remainder(i) == 0 && keys[i].value == source_position_up(&ends, keys[i].at.0)
+        })
+    }
+
+    // The divisor is shared by every point, so only a factor of all
+    // remainders can cancel without changing a position.
+    pub(super) fn reduce_units(&mut self) -> u64 {
         let mut reduce = 1;
         if let Some(parts) = &mut self.fractions {
             reduce = parts
@@ -455,6 +460,13 @@ impl TimeRemap {
                 }
             }
         }
+        reduce
+    }
+
+    // A point between stored positions can require a finer unit. Cancel
+    // factors common to all the old points before expanding their unit.
+    pub(super) fn inserted_position(&mut self, at: TimeCode) -> Option<(i64, u64, u64, u64)> {
+        let reduce = self.reduce_units();
         let (place, part, residue, span) = self.position_with_residue(at);
         let common = crate::time::gcd_i128(residue, span);
         let factor = u64::try_from(span / common).ok()?;
@@ -490,16 +502,33 @@ impl TimeRemap {
         if left.at == local {
             return (left.value, parts.remainders[next - 1], 0, 1);
         }
+        Self::between(
+            [left, right],
+            [parts.remainders[next - 1], parts.remainders[next]],
+            parts.divisor,
+            local,
+        )
+    }
+
+    pub(super) fn between(
+        [left, right]: [Keyframe; 2],
+        [first, last]: [u64; 2],
+        divisor: u64,
+        local: TimeCode,
+    ) -> (i64, u64, i128, i128) {
+        if local == right.at {
+            return (right.value, last, 0, 1);
+        }
         let span = i128::from(right.at.0 - left.at.0);
         let at = i128::from(local.0 - left.at.0);
         let (part, full) = progress(left.interpolation, at, span);
         let travel = i128::from(right.value - left.value) * part;
-        let unit = i128::from(parts.divisor);
+        let unit = i128::from(divisor);
         // Apply the same easing to each endpoint's fractional part.
         let weights = [
-            (travel.rem_euclid(full), parts.divisor),
-            (full - part, parts.remainders[next - 1]),
-            (part, parts.remainders[next]),
+            (travel.rem_euclid(full), divisor),
+            (full - part, first),
+            (part, last),
         ];
         let mut units = 0;
         let mut residue = 0;
@@ -693,6 +722,7 @@ impl TimeRemap {
     /// Returns why the curve cannot be turned round. A held stretch takes one
     /// more point backwards, and a point far before the clip lands after it.
     pub fn mirrored(&self) -> Result<Self, &'static str> {
+        self.check()?;
         let last = self.duration.0 - 1;
         let keys = &self.curve.keyframes;
         let mut keyframes = Vec::with_capacity(keys.len());
