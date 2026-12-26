@@ -128,6 +128,73 @@ async fn compact_runtime_applies_a_plan_and_rejects_direct_internal_tools() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn cc8_invalid_colour_plan_returns_typed_recovery_over_mcp() {
+    let original = Document {
+        color_context: kinewright_core::ColorContext::hdr_rec2020(),
+        ..Document::default()
+    };
+    let core = Core::for_test(original.clone()).unwrap();
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+
+    let mut invalid = original.color_context.clone();
+    invalid.management.working_reference.peak_nits = 399;
+    let invalid = json!(invalid);
+    assert!(serde_json::from_value::<kinewright_core::ColorContext>(invalid.clone()).is_err());
+    let mut saved = json!(original);
+    saved["color_context"] = invalid.clone();
+    assert!(serde_json::from_value::<Document>(saved).is_err());
+    let rejected = prepare_plan(
+        &client,
+        0,
+        json!([{"op":"set_color_context", "color_context": invalid}]),
+    )
+    .await;
+    assert_eq!(rejected.is_error, Some(true));
+    let body = rejected
+        .structured_content
+        .as_ref()
+        .unwrap_or_else(|| panic!("{rejected:?}"));
+    assert_eq!(body["code"], "color_context_invalid");
+    assert_eq!(body["field"], "peak_nits");
+    assert_eq!(body["observed"], "399");
+    assert_eq!(body["allowed"], "400..=10000");
+    assert_eq!(body["op_number"], 1);
+    assert!(body.get("plan_id").is_none());
+    let tagged = json!([{"SetColorContext":{"color_context":invalid}}]);
+    let stale = prepare_plan(&client, 1, tagged.clone()).await;
+    assert!(
+        stale.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("revision conflict")
+    );
+    let tagged = prepare_plan(&client, 0, tagged).await;
+    assert_eq!(tagged.structured_content.as_ref(), Some(body));
+    assert_eq!(query_document(&core), original);
+
+    let reset = &body["recoveries"][0]["kind"]["operation"];
+    let prepared = prepare_plan(&client, 0, json!([reset])).await;
+    assert_eq!(prepared.is_error, Some(false), "{prepared:?}");
+    let committed = client
+        .call_tool(commit_request(0, &prepared))
+        .await
+        .unwrap();
+    assert_eq!(committed.is_error, Some(false));
+    assert_eq!(
+        query_document(&core).color_context,
+        kinewright_core::ColorContext::sdr_rec709()
+    );
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn edit_plans_cross_the_real_mcp_server_atomically_with_one_confirmation() {
     let original = edit_plan_document();
     let core = Core::for_test(original.clone()).unwrap();

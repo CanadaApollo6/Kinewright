@@ -18373,6 +18373,34 @@ mod tests {
     }
 
     #[test]
+    fn cc8_invalid_colour_operation_keeps_the_typed_refusal() {
+        let (core, playback, analysis) = fixture();
+        let service = KinewrightMcp::new(core, playback, analysis, ConfirmationBroker::default());
+        let mut context = kinewright_core::ColorContext::hdr_rec2020();
+        context.management.working_reference.peak_nits = 399;
+        let rejected = service
+            .call_blocking(
+                CallToolRequestParams::new("set_color_context").with_arguments(
+                    json!({"expected_revision": 0, "color_context":context})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .unwrap();
+        assert_eq!(rejected.is_error, Some(true));
+        let body = rejected.structured_content.unwrap();
+        assert_eq!(body["code"], "color_context_invalid");
+        assert_eq!(body["field"], "peak_nits");
+        assert_eq!(body["observed"], "399");
+        assert_eq!(body["allowed"], "400..=10000");
+        assert_eq!(
+            body["recoveries"][0]["label"],
+            "Reset colour settings to SDR"
+        );
+    }
+
+    #[test]
     fn compact_prepare_and_commit_is_revision_gated_and_atomic() {
         let (core, playback, analysis) = fixture();
         let service = KinewrightMcp::configured(
