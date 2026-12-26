@@ -57,7 +57,7 @@ struct LayerParams {
     frame_aspect: f32,
     anchor_x: f32,
     anchor_y: f32,
-    // MO2 R14: 0 = `Normal` (fixed-function over only), 1..6 = Multiply,
+    // MO2 R14: 0 = `Normal` (no snapshot), 1..6 = Multiply,
     // Screen, Overlay, Darken, Lighten, Add against the accumulator
     // snapshot, 7 = the R13 Push backdrop, 8 = a `Normal` layer that is an
     // adjustment or has light around it, validated against the snapshot (under Push too: its covered pixels'
@@ -83,7 +83,8 @@ struct LayerParams {
     carrier_yy: f32,
     carrier_y: f32,
     carrier_on: f32,
-    carrier_padding: f32,
+    // Zero in legacy SDR, grade709(1 / s_white) in HDR.
+    grade_max: f32,
 };
 
 // `header.w` values past any colour node's index: show the layer's key or its
@@ -104,7 +105,7 @@ const MASK_VIEW: u32 = 0x10001u;
 // `words` begins at byte 16, so `words[0]` is the buffer's word 4 and node
 // record `i` occupies `words[i * 16 .. i * 16 + 16]`:
 //
-//   [kind, payload_word_offset, bypass, reserved, v0 .. v11]
+//   [kind, payload_word_offset, bypass, hdr_lut, v0 .. v11]
 //
 // `kind` and `payload_word_offset` are stored as f32 and read with
 // `u32(round(w))`; `bypass` is 0.0 or 1.0.  Every stored word offset is an
@@ -330,7 +331,10 @@ fn apply_primary_node(linear_rgb: vec3<f32>, values: u32) -> vec3<f32> {
         pivot + (corrected.g - pivot) * contrast_scale,
         pivot + (corrected.b - pivot) * contrast_scale,
     );
-    let luminance = dot(corrected, vec3<f32>(0.2126, 0.7152, 0.0722));
+    var luminance = dot(corrected, vec3<f32>(0.2126, 0.7152, 0.0722));
+    if params.grade_max > 0.0 {
+        luminance = dot(corrected, vec3<f32>(0.2627, 0.6780, 0.0593));
+    }
     let saturation_scale = 1.0 + saturation;
     return vec3<f32>(
         luminance + (corrected.r - luminance) * saturation_scale,
@@ -492,6 +496,23 @@ fn lut_tetrahedral(
     }
 }
 
+// CC8 R32. These rows match the Core D65 matrices. Both products stay in f32.
+fn to_709(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        dot(rgb, vec3<f32>(1.660491, -0.5876411, -0.07284986)),
+        dot(rgb, vec3<f32>(-0.12455048, 1.1328999, -0.008349422)),
+        dot(rgb, vec3<f32>(-0.018150764, -0.1005789, 1.1187297)),
+    );
+}
+
+fn to_2020(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        dot(rgb, vec3<f32>(0.6274039, 0.32928303, 0.043313067)),
+        dot(rgb, vec3<f32>(0.06909729, 0.9195404, 0.011362315)),
+        dot(rgb, vec3<f32>(0.01639144, 0.088013306, 0.89559525)),
+    );
+}
+
 // CC4 3.5: one `technical_lut` / `creative_look` node.  `values` is the word
 // index of `v0`:
 //
@@ -506,8 +527,21 @@ fn lut_tetrahedral(
 // The excursion is restored in the ENCODED domain and the mix happens in
 // linear light, so an over-range highlight stays recoverable and `mix = 0` and
 // `mix = 1` are the exact endpoints.  No RGB clamp survives this function.
-fn apply_lut_node(values: u32, rgb: vec3<f32>) -> vec3<f32> {
+fn apply_lut_node(values: u32, working: vec3<f32>) -> vec3<f32> {
     let mix_amount = grade_buffer.words[values + 1u];
+    if mix_amount == 0.0 {
+        return working;
+    }
+    let authored_hdr = grade_buffer.words[values - 1u] > 0.5;
+    let convert = authored_hdr != (params.grade_max > 0.0);
+    var rgb = working;
+    if convert {
+        if authored_hdr {
+            rgb = to_2020(working);
+        } else {
+            rgb = to_709(working);
+        }
+    }
     let encoding = u32(round(grade_buffer.words[values + 2u]));
     let dmin = vec3<f32>(
         grade_buffer.words[values + 3u],
@@ -540,7 +574,14 @@ fn apply_lut_node(values: u32, rgb: vec3<f32>) -> vec3<f32> {
     } else if encoding == 2u {
         decoded = vec3<f32>(grade709_decode(z.r), grade709_decode(z.g), grade709_decode(z.b));
     }
-    return rgb + (decoded - rgb) * mix_amount;
+    let mixed = rgb + (decoded - rgb) * mix_amount;
+    if convert {
+        if authored_hdr {
+            return to_709(mixed);
+        }
+        return to_2020(mixed);
+    }
+    return mixed;
 }
 
 // CC5 2.3: `smoothstep(A, B, x) = t*t*(3 - 2t)`, `t = clamp((x - A)/(B - A), 0, 1)`.
@@ -635,7 +676,10 @@ fn matte_qualifier_weight(base: u32, rgb_in: vec3<f32>) -> f32 {
         grade709_encode(rgb_in.g),
         grade709_encode(rgb_in.b),
     );
-    let c = clamp(e, vec3<f32>(0.0), vec3<f32>(1.0));
+    var c = clamp(e, vec3<f32>(0.0), vec3<f32>(1.0));
+    if params.grade_max > 0.0 {
+        c = clamp(e, vec3<f32>(0.0), vec3<f32>(params.grade_max)) / params.grade_max;
+    }
     let high = max(c.r, max(c.g, c.b));
     let low = min(c.r, min(c.g, c.b));
     let chroma = high - low;
@@ -643,7 +687,10 @@ fn matte_qualifier_weight(base: u32, rgb_in: vec3<f32>) -> f32 {
     if high > 0.0 {
         sat = chroma / high;
     }
-    let luma = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    var luma = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    if params.grade_max > 0.0 {
+        luma = 0.2627 * c.r + 0.6780 * c.g + 0.0593 * c.b;
+    }
     let hue_center = grade_buffer.words[base + 6u];
     let hue_width = grade_buffer.words[base + 7u];
     let hue_softness = grade_buffer.words[base + 8u];
@@ -790,6 +837,9 @@ fn apply_color_nodes(input_rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
                 let node = apply_node_kind(kind, base, values, corrected);
                 corrected = corrected + (node - corrected) * m;
             }
+        }
+        if params.grade_max > 0.0 && non_finite(corrected) {
+            return corrected;
         }
     }
     return corrected;
@@ -1089,7 +1139,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
     // MO2 R10 (ME11): the sampled alpha's bits, before clamp, fade or mask
     // can erase a NaN/±inf.
-    if non_finite(vec3<f32>(sampled.a)) {
+    if non_finite(vec3<f32>(sampled.a)) || (params.grade_max > 0.0 && non_finite(sampled.rgb)) {
         atomicStore(&validity, 1u);
     }
     // How far the picture is there. Light that covers nothing, as a glow around
@@ -1097,15 +1147,11 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let lit = (word & 512u) != 0u;
     let by_screen = params.key_threshold >= 0.0 && params.key_method > 0.5;
     var there = sampled.a;
-    var linear_rgb = vec3<f32>(
-        decode_bt709(sampled.r),
-        decode_bt709(sampled.g),
-        decode_bt709(sampled.b),
-    );
+    var linear_rgb = sampled.rgb;
     if params.input_linear > 1.5 {
         // MO3: a composite shot's picture is premultiplied; grade its colour.
         // Dividing by a stored alpha can step past what a frame can hold even
-        // though both numbers were fine, so the colour is held in range.
+        // though both numbers were fine. Only SDR bounds it before grading.
         linear_rgb = vec3<f32>(0.0);
         if lit {
             there = presence(sampled);
@@ -1117,20 +1163,26 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
             }
         }
         if there > 0.0 && !non_finite(sampled.rgb) {
-            linear_rgb = clamp(
-                sampled.rgb / there,
-                vec3<f32>(-65504.0),
-                vec3<f32>(65504.0),
-            );
+            linear_rgb = sampled.rgb / there;
+            if params.grade_max == 0.0 {
+                linear_rgb = clamp(linear_rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+            }
         } else if non_finite(sampled.rgb) {
             linear_rgb = sampled.rgb;
         }
-    } else if params.input_linear > 0.5 {
-        linear_rgb = sampled.rgb;
+    } else if params.input_linear <= 0.5 {
+        linear_rgb = vec3<f32>(
+            decode_bt709(sampled.r),
+            decode_bt709(sampled.g),
+            decode_bt709(sampled.b),
+        );
     }
     matte_debug_coverage = 0.0;
     if grade_buffer.header.x > 0u {
         linear_rgb = apply_color_nodes(linear_rgb, input.uv);
+        if params.grade_max > 0.0 && non_finite(linear_rgb) {
+            atomicStore(&validity, 1u);
+        }
     }
     // CC5 3.3: the matte-debug return happens immediately after the node
     // stack, BEFORE the legacy stage, the key, the fade, the crop, and the
@@ -1360,6 +1412,18 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         );
     }
     if mode == 0u {
+        // A first layer over black or transparent can finish blending here.
+        // This also covers each intermediate canvas of a picture effect.
+        let clear = (word & 4096u) != 0u;
+        if clear || (params.grade_max > 0.0 && alpha == 1.0 && !lit) {
+            let stored = f16_rte(output_linear * alpha);
+            let coverage = select(1.0, alpha * (1.0 - light), transparent_below);
+            if non_finite(output_linear) || non_finite(stored)
+                || non_finite(vec3<f32>(alpha, coverage, light)) {
+                atomicStore(&validity, 1u);
+            }
+            return vec4<f32>(stored, f16_rte(vec3<f32>(coverage)).x);
+        }
         // MO2 R10 (ME11): every layer flags on write. Over a stored (finite,
         // in-range) target, a finite in-range source stays in range, so a
         // `Normal` layer flags a non-finite source or alpha, or an over-f16

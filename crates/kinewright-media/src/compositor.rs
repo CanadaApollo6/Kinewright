@@ -14,17 +14,18 @@ use std::{
 use half::f16;
 use kinewright_core::{
     BlendMode, COLOR_NODE_LIMIT_PER_LAYER, ClipId, ColorContext, ColorCurveChannel,
-    ColorDescription, ColorNodeKind, ColorTransfer, ColorWheelChannel, ColorWheelsParams,
-    CurvePoints, Effect, EffectId, EffectParameterDescriptor, EffectUniform, FrameTexture,
-    LinearRgbaImage, LutNodeParams, MATTE_WINDOW_LIMIT, MatteChannel, MatteParams, MatteProofError,
-    MediaError, MonitorProofMetadata, MonitorProofRenderKind, ParamValue, ResolvedCurves,
-    ShapeKind, TrackId, TransitionAxis, classify_color_node, color_node_inactive_reason,
-    effect_descriptor, managed_color_node_count,
+    ColorDescription, ColorFailureKind, ColorNodeKind, ColorTransfer, ColorWheelChannel,
+    ColorWheelsParams, CurvePoints, Effect, EffectId, EffectParameterDescriptor, EffectUniform,
+    FrameTexture, LinearRgbaImage, LutNodeParams, MATTE_WINDOW_LIMIT, MatteChannel, MatteParams,
+    MatteProofError, MediaError, MonitorProofMetadata, MonitorProofRenderKind, ParamValue,
+    ResolvedCurves, ShapeKind, TrackId, TransitionAxis, WorkingReference, WorkingSpace,
+    classify_color_node, color_node_inactive_reason, effect_descriptor, managed_color_node_count,
 };
 
 use crate::{
     color_pipeline::{
-        PrimaryCorrection, encode_delivery_for_description, encode_monitor_rgba8_for_description,
+        GradeDomain, PrimaryCorrection, encode_delivery_for_description,
+        encode_monitor_rgba8_for_description,
     },
     conversion::{delivery_rgba16, monitor_rgba8},
     frame::WorkingFrame,
@@ -56,7 +57,7 @@ const UNIFORM_BYTES: usize = UNIFORM_FLOATS * 4;
 /// payload word offset, ABI version, reserved.
 const GRADE_HEADER_BYTES: usize = 16;
 /// Node record stride in words (CC3 3.2): `[kind, payload_word_offset,
-/// bypass, reserved, v0 .. v11]`.
+/// bypass, hdr_lut, v0 .. v11]`.
 const GRADE_NODE_WORDS: usize = 16;
 /// Node record stride in bytes.
 const GRADE_NODE_BYTES: usize = GRADE_NODE_WORDS * 4;
@@ -547,7 +548,7 @@ impl LayerMode {
     }
 }
 
-/// MO2 R14: the blend selector word (0 = `Normal`, fixed-function only).
+/// MO2 R14: the blend selector word (0 = `Normal` with no snapshot).
 const fn blend_word(blend: BlendMode) -> f32 {
     match blend {
         BlendMode::Normal => 0.0,
@@ -585,6 +586,10 @@ const TRACK_MATTE: f32 = 64.0;
 const TRACK_MATTE_LUMA: f32 = 128.0;
 const TRACK_MATTE_INVERT: f32 = 256.0;
 
+/// Over a cleared raster the HDR shader can round the premultiplied result
+/// itself without taking an accumulator snapshot.
+const CLEAR_BELOW: f32 = 4096.0;
+
 /// The word that tells the shader how a layer meets what lies below it.
 fn draw_word(mode: LayerMode, bindings: &LayerBindings<'_>, lit: bool) -> f32 {
     let adjustment = mode.role == LayerRole::Adjustment;
@@ -595,6 +600,9 @@ fn draw_word(mode: LayerMode, bindings: &LayerBindings<'_>, lit: bool) -> f32 {
     } else {
         blend_word(mode.blend)
     };
+    if bindings.clear_below {
+        word += CLEAR_BELOW;
+    }
     if lit {
         word += picture_passes::LIT_INPUT;
     }
@@ -689,6 +697,14 @@ fn matte_debug_active_index(
             }
             continue;
         };
+        if !effect.enabled {
+            if is_target {
+                return Err(MatteProofError::NodeInactive {
+                    reason: "disabled".to_owned(),
+                });
+            }
+            continue;
+        }
         if let Some(reason) = color_node_inactive_reason(effect) {
             if is_target {
                 return Err(MatteProofError::NodeInactive {
@@ -1350,6 +1366,7 @@ struct Staging<'f> {
 /// One raster to stage: the frame itself, or a composite shot's picture.
 #[derive(Clone, Copy)]
 struct Raster {
+    domain: GradeDomain,
     width: u32,
     height: u32,
     /// MO3: the validity slot of the layer showing this shot, which speaks
@@ -1364,6 +1381,7 @@ impl Raster {
             width,
             height,
             shot_slot: None,
+            domain: GradeDomain::Sdr709,
         }
     }
 }
@@ -1389,6 +1407,8 @@ enum Below {
 
 /// What one draw reads besides its own uniforms.
 struct LayerBindings<'a> {
+    domain: GradeDomain,
+    clear_below: bool,
     /// Mask and original raster for the stage that places the layer.
     mask: Option<(&'a Effect, (u32, u32))>,
     /// MO2 R18: an adjustment's source, the snapshot of the layers below it;
@@ -1408,6 +1428,29 @@ struct LayerBindings<'a> {
     lit: bool,
     /// This draw is only a stage of the layer.
     part: Option<picture_passes::Part>,
+}
+
+impl LayerBindings<'_> {
+    fn input_mode<F: CompositorInput>(&self, effects: &[Effect]) -> Result<f32, MediaError> {
+        let linear = F::LINEAR || self.source.is_some();
+        if self.domain.is_hdr() {
+            if !linear {
+                return Err(MediaError::ColorContextInvalid {
+                    field: "compositor_input",
+                    observed: "display-coded source".to_owned(),
+                    allowed: "linear Rec.2020 working pixels",
+                    reason: ColorFailureKind::Unavailable,
+                    location: None,
+                });
+            }
+            crate::color_pipeline::validate_hdr_effects(effects)?;
+        }
+        Ok(if self.premultiplied {
+            PREMULTIPLIED_INPUT
+        } else {
+            f32::from(linear)
+        })
+    }
 }
 
 struct CachedCubeLut {
@@ -1504,6 +1547,7 @@ pub(crate) struct LayerParams {
     /// when `carrier_on` is not 0.
     pub(crate) carrier: [f32; 6],
     pub(crate) carrier_on: f32,
+    grade_max: f32,
 }
 
 impl Default for LayerParams {
@@ -1575,6 +1619,7 @@ impl Default for LayerParams {
             key_screen_balance: 0.0,
             carrier: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             carrier_on: 0.0,
+            grade_max: 0.0,
         }
     }
 }
@@ -2064,6 +2109,24 @@ impl Compositor {
         library: Option<&LutLibrary>,
         target: MatteRenderTarget,
     ) -> Result<Vec<u8>, MediaError> {
+        self.render_matte_with_reference(
+            resolution,
+            layers,
+            library,
+            target,
+            WorkingReference::default(),
+        )
+    }
+
+    /// Raw coverage under the same working reference as the colour render.
+    pub(crate) fn render_matte_with_reference<F: CompositorInput>(
+        &self,
+        resolution: (u32, u32),
+        layers: &[CompositorLayer<'_, F>],
+        library: Option<&LutLibrary>,
+        target: MatteRenderTarget,
+        reference: WorkingReference,
+    ) -> Result<Vec<u8>, MediaError> {
         let layer = layers.get(target.layer_index).ok_or_else(|| {
             MediaError::Backend(format!(
                 "matte_proof_layer_not_found: layer {} was requested, {} were composited",
@@ -2091,15 +2154,16 @@ impl Compositor {
                 ..*layer
             }])
             .collect::<Vec<_>>();
-        let (output, mut frame, encoder) = self.composite(
-            width,
-            height,
+        let (output, mut frame, encoder) = self.composite_on(
+            Ground::Black,
+            resolution,
             &isolated,
             library,
             Some(MatteDebugSelection {
                 layer_index: below.len(),
                 view,
             }),
+            reference,
         )?;
         let readback = self.readback_matte(width, height, &output, encoder, &mut frame);
         self.finish_frame(output, frame);
@@ -2149,19 +2213,28 @@ impl Compositor {
         library: Option<&LutLibrary>,
         matte_debug: Option<MatteDebugSelection>,
     ) -> Result<(HeldTexture, FrameResources, wgpu::CommandEncoder), MediaError> {
-        self.composite_on(Ground::Black, width, height, layers, library, matte_debug)
+        self.composite_on(
+            Ground::Black,
+            (width, height),
+            layers,
+            library,
+            matte_debug,
+            WorkingReference::default(),
+        )
     }
 
     /// [`Self::composite`] on a stated [`Ground`].
     fn composite_on<F: CompositorInput>(
         &self,
         ground: Ground,
-        width: u32,
-        height: u32,
+        resolution: (u32, u32),
         layers: &[CompositorLayer<'_, F>],
         library: Option<&LutLibrary>,
         matte_debug: Option<MatteDebugSelection>,
+        reference: WorkingReference,
     ) -> Result<(HeldTexture, FrameResources, wgpu::CommandEncoder), MediaError> {
+        let (width, height) = resolution;
+        let domain = GradeDomain::new(reference)?;
         if width == 0 || height == 0 {
             return Err(MediaError::Backend(
                 "compositor output resolution must be non-zero".to_owned(),
@@ -2188,6 +2261,7 @@ impl Compositor {
         let mut frame = FrameResources::default();
         // A transparent frame is drawn as a composite shot is.
         let raster = Raster {
+            domain,
             shot_slot: (ground == Ground::Transparent).then_some(0),
             ..Raster::frame(width, height)
         };
@@ -2440,7 +2514,7 @@ impl Compositor {
                 .shot_slot
                 .unwrap_or(self.validity_stride * index as u64);
             let shot = shot_of(layer)
-                .map(|shot| self.stage_shot(&shot, library, validity, staging))
+                .map(|shot| self.stage_shot(&shot, library, validity, raster.domain, staging))
                 .transpose()?;
             let matte = (layer.frame.matte())
                 .map(|matte| {
@@ -2476,6 +2550,8 @@ impl Compositor {
                 }
             }
             let bindings = LayerBindings {
+                domain: raster.domain,
+                clear_below: index == 0 && raster.domain.is_hdr(),
                 mask: clip_matte::last(layer.effects, "mask").map(|mask| (mask, (width, height))),
                 source: if adjustment(layer) {
                     Some(&views[0].1)
@@ -2524,7 +2600,7 @@ impl Compositor {
                 &bindings,
                 staging.upload_batch,
             )?);
-            let reads = layer.mode.is_special() || bindings.lit;
+            let reads = layer.mode.is_special() || bindings.lit || bindings.clear_below;
             schedule(draw_step(staging.layers.len() - 1, reads, inside_shot));
         }
         Ok((steps, lit_below))
@@ -2550,6 +2626,7 @@ impl Compositor {
         shot: &CompositeSource<'_, F>,
         library: Option<&LutLibrary>,
         validity: u64,
+        domain: GradeDomain,
         staging: &mut Staging<'_>,
     ) -> Result<(wgpu::TextureView, bool), MediaError> {
         let (width, height) = shot.resolution;
@@ -2572,6 +2649,7 @@ impl Compositor {
             Raster {
                 width,
                 height,
+                domain,
                 shot_slot: Some(validity),
             },
             &shot.layers,
@@ -2614,7 +2692,7 @@ impl Compositor {
             resolution: (raster.width, raster.height),
             layers: vec![layer],
         };
-        let (view, lit) = self.stage_shot(&picture, library, validity, staging)?;
+        let (view, lit) = self.stage_shot(&picture, library, validity, raster.domain, staging)?;
         staged.insert(matte.track, (view.clone(), lit));
         Ok((view, read(lit)))
     }
@@ -2660,6 +2738,8 @@ impl Compositor {
         let atlas = self.lut_binding(&[], None)?.atlas;
         let grade = grade_buffer_bytes_for(&[], None, (width, height), None)?;
         let bindings = LayerBindings {
+            domain: raster.domain,
+            clear_below: false,
             mask: None,
             source: Some(snapshot),
             premultiplied: transparent_below,
@@ -2819,20 +2899,13 @@ impl Compositor {
         bindings: &LayerBindings<'_>,
         batch: &mut Option<upload_ring::UploadLease>,
     ) -> Result<LayerResources, MediaError> {
-        let binding = self.lut_binding(layer.effects, library)?;
+        let input_linear = bindings.input_mode::<F>(layer.effects)?;
+        let binding = self.lut_binding_in(layer.effects, library, bindings.domain)?;
         let mut params = params_for(layer.effects, layer.transition);
         external_lut_params(&mut params, &binding);
-        // MO2 R18: an adjustment re-enters the linear snapshot below it.
-        params.input_linear = if bindings.premultiplied {
-            PREMULTIPLIED_INPUT
-        } else {
-            f32::from(F::LINEAR || bindings.source.is_some())
-        };
-        params.legacy_stage_active = if legacy_stage_active(layer.effects) {
-            1.0
-        } else {
-            0.0
-        };
+        params.input_linear = input_linear;
+        params.legacy_stage_active =
+            f32::from(!bindings.domain.is_hdr() && legacy_stage_active(layer.effects));
         // MO1 R2/R3: the rotation correction needs the render aspect. All
         // `render_*` entries funnel through here with the output resolution,
         // and zero resolutions are refused above, so the quotient is exact.
@@ -2845,10 +2918,13 @@ impl Compositor {
             + bindings.matte.map_or(0.0, |(_, word)| word);
         let target =
             (bindings.part.as_ref()).map_or((width, height), |part| part.take(&mut params));
-        let shape = (layer.frame.shape()).map(|kind| {
-            ShapeParams::new(kind, layer.effects, &params, (width, height))
-                .on_canvas((width, height), target)
-        });
+        let shape = (layer.frame.shape())
+            .map(|kind| {
+                ShapeParams::new(kind, layer.effects, &params, (width, height))
+                    .on_canvas((width, height), target)
+                    .in_domain(bindings.domain)
+            })
+            .transpose()?;
         let mut grade_bytes = grade_buffer_bytes_for(
             layer.effects,
             library,
@@ -3157,6 +3233,10 @@ impl Compositor {
             mapped_at_creation: false,
         });
         let uniform = self.gpu.charge_buffer(uniform);
+        let mut params = *params;
+        if let GradeDomain::Hdr2020 { g_max, .. } = bindings.domain {
+            params.grade_max = g_max;
+        }
         self.gpu.queue.write_buffer(&uniform, 0, &params.as_bytes());
         let shape = shape.map(|shape| {
             let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -3265,9 +3345,19 @@ impl Compositor {
         effects: &[Effect],
         library: Option<&LutLibrary>,
     ) -> Result<LayerLutBinding, MediaError> {
-        let mut slots = managed_lut_slots(effects, library)?;
+        self.lut_binding_in(effects, library, GradeDomain::Sdr709)
+    }
+
+    fn lut_binding_in(
+        &self,
+        effects: &[Effect],
+        library: Option<&LutLibrary>,
+        domain: GradeDomain,
+    ) -> Result<LayerLutBinding, MediaError> {
+        let mut slots = managed_lut_slots(effects, library)?.slots;
         let legacy_z_origin = slots.iter().map(|slot| slot.lut.size).sum::<u32>();
-        let (legacy_lut, legacy_enabled) = self.cube_lut(effects)?;
+        let (legacy_lut, legacy_enabled) =
+            self.cube_lut(if domain.is_hdr() { &[] } else { effects })?;
         if legacy_enabled || slots.is_empty() {
             debug_assert!(slots.len() <= COMPOSITOR_LEGACY_LUT_SLOT);
             slots.push(LutAtlasSlot {
@@ -3406,7 +3496,7 @@ impl Compositor {
         let Some(effect) = effects
             .iter()
             .rev()
-            .find(|effect| effect.name == "cube_lut")
+            .find(|effect| effect.enabled && effect.name == "cube_lut")
         else {
             return Ok((Arc::clone(&self.identity_lut), false));
         };
@@ -3910,7 +4000,19 @@ impl Compositor {
         layers: &[CompositorLayer<'_, F>],
         library: Option<&LutLibrary>,
     ) -> Result<LinearRgbaImage, MediaError> {
-        self.render_linear(Ground::Black, resolution, layers, library)
+        self.render_working_with_reference(resolution, layers, library, WorkingReference::default())
+    }
+
+    /// HDR pixel sources must already be in the timeline's linear working space.
+    /// HDR pixel layers have already been converted to linear Rec.2020.
+    pub(crate) fn render_working_with_reference<F: CompositorInput>(
+        &self,
+        resolution: (u32, u32),
+        layers: &[CompositorLayer<'_, F>],
+        library: Option<&LutLibrary>,
+        reference: WorkingReference,
+    ) -> Result<LinearRgbaImage, MediaError> {
+        self.render_linear(Ground::Black, resolution, layers, library, reference)
             .map(|frame| frame.image)
     }
 
@@ -3922,7 +4024,23 @@ impl Compositor {
         layers: &[CompositorLayer<'_, F>],
         library: Option<&LutLibrary>,
     ) -> Result<LayerImage, MediaError> {
-        self.render_linear(Ground::Transparent, resolution, layers, library)
+        self.render_transparent_with_reference(
+            resolution,
+            layers,
+            library,
+            WorkingReference::default(),
+        )
+    }
+
+    /// Like [`Self::render_working_with_reference`] over transparent black.
+    pub(crate) fn render_transparent_with_reference<F: CompositorInput>(
+        &self,
+        resolution: (u32, u32),
+        layers: &[CompositorLayer<'_, F>],
+        library: Option<&LutLibrary>,
+        reference: WorkingReference,
+    ) -> Result<LayerImage, MediaError> {
+        self.render_linear(Ground::Transparent, resolution, layers, library, reference)
     }
 
     fn render_linear<F: CompositorInput>(
@@ -3931,10 +4049,11 @@ impl Compositor {
         resolution: (u32, u32),
         layers: &[CompositorLayer<'_, F>],
         library: Option<&LutLibrary>,
+        reference: WorkingReference,
     ) -> Result<LayerImage, MediaError> {
         let (width, height) = resolution;
         let (output, mut frame, encoder) =
-            self.composite_on(ground, width, height, layers, library, None)?;
+            self.composite_on(ground, resolution, layers, library, None, reference)?;
         let mut values = Vec::with_capacity(
             usize::try_from(width)
                 .unwrap_or_default()
@@ -4072,7 +4191,7 @@ impl LayerParams {
             self.carrier[4],
             self.carrier[5],
             self.carrier_on,
-            0.0,
+            self.grade_max,
         ];
         // Compile-forced: the word list and the uniform size agree, so a
         // field added to one side cannot silently desync the other.
@@ -4228,10 +4347,17 @@ fn active_lut_node_count(effects: &[Effect]) -> usize {
     effects
         .iter()
         .filter(|effect| {
-            classify_color_node(effect).is_some_and(ColorNodeKind::is_lut)
+            effect.enabled
+                && classify_color_node(effect).is_some_and(ColorNodeKind::is_lut)
                 && color_node_inactive_reason(effect).is_none()
         })
         .count()
+}
+
+/// Two assets can use identical cached samples in different authored spaces.
+struct ManagedLutSlots {
+    slots: Vec<LutAtlasSlot>,
+    spaces: [WorkingSpace; COMPOSITOR_LUT_SLOTS_PER_LAYER],
 }
 
 /// Assign atlas slots to the layer's active LUT nodes, in record order.
@@ -4250,7 +4376,7 @@ fn active_lut_node_count(effects: &[Effect]) -> usize {
 fn managed_lut_slots(
     effects: &[Effect],
     library: Option<&LutLibrary>,
-) -> Result<Vec<LutAtlasSlot>, MediaError> {
+) -> Result<ManagedLutSlots, MediaError> {
     let active = active_lut_node_count(effects);
     if active > COMPOSITOR_LUT_SLOTS_PER_LAYER {
         return Err(MediaError::Backend(format!(
@@ -4259,18 +4385,19 @@ fn managed_lut_slots(
         )));
     }
     let mut slots: Vec<LutAtlasSlot> = Vec::with_capacity(active);
+    let mut spaces = [WorkingSpace::Sdr709; COMPOSITOR_LUT_SLOTS_PER_LAYER];
     let mut z_origin = 0_u32;
     for effect in effects {
         let Some(kind) = classify_color_node(effect) else {
             continue;
         };
-        if !kind.is_lut() || color_node_inactive_reason(effect).is_some() {
+        if !effect.enabled || !kind.is_lut() || color_node_inactive_reason(effect).is_some() {
             continue;
         }
         let params = LutNodeParams::from_effect(effect);
         let asset = params.lut_asset_id;
-        let lut = library
-            .and_then(|library| library.get(asset))
+        let (lut, authored_space) = library
+            .and_then(|library| library.get_with_space(asset))
             .ok_or_else(|| {
                 MediaError::Backend(format!(
                     "missing_lut_asset: {} node {} references LUT asset {}, which is not in the \
@@ -4280,17 +4407,19 @@ fn managed_lut_slots(
                     asset.0
                 ))
             })?;
+        spaces[slots.len()] = authored_space;
         slots.push(LutAtlasSlot {
             z_origin,
             lut: Arc::clone(lut),
         });
         z_origin = z_origin.saturating_add(lut.size);
     }
-    Ok(slots)
+    Ok(ManagedLutSlots { slots, spaces })
 }
 
 /// One managed colour node resolved to the words the shader reads.
 struct GradeNodeRecord {
+    hdr_lut: bool,
     kind: ColorNodeKind,
     /// `v0 .. v11` of the node record. Primary uses `v0..v9` exactly as CC1
     /// wrote them; wheels use `v0..v2` slope, `v3..v5` offset, `v6..v8` power;
@@ -4372,7 +4501,7 @@ fn matte_block_words(matte: &MatteParams, raster_aspect: f32) -> [f32; MATTE_BLO
 /// ```text
 /// byte 0    header: [active_count, payload_word_offset, abi_version, 0] as u32
 /// byte 16   words[0]: node record 0, then record 1, ... stride 64 bytes
-///           record = [kind, payload_word_offset, bypass, reserved, v0 .. v11] as f32
+///           record = [kind, payload_word_offset, bypass, hdr_lut, v0 .. v11] as f32
 /// byte 16 + 64 * active_count
 ///           payload region, in node-record order; for one node the curve
 ///           payload comes first, then its CC5 matte block
@@ -4508,7 +4637,7 @@ pub(crate) fn grade_buffer_bytes_with_matte(
         let Some(kind) = classify_color_node(effect) else {
             continue;
         };
-        if color_node_inactive_reason(effect).is_some() {
+        if !effect.enabled || color_node_inactive_reason(effect).is_some() {
             continue;
         }
         let matte = MatteParams::from_effect(effect);
@@ -4517,18 +4646,21 @@ pub(crate) fn grade_buffer_bytes_with_matte(
             .then(|| matte_block_words(&matte, raster_aspect));
         records.push(match kind {
             ColorNodeKind::Primary => GradeNodeRecord {
+                hdr_lut: false,
                 kind,
                 values: primary_node_values(effect)?,
                 payload: Vec::new(),
                 matte: matte_block,
             },
             ColorNodeKind::Wheels => GradeNodeRecord {
+                hdr_lut: false,
                 kind,
                 values: wheels_node_values(&ColorWheelsParams::from_effect(effect)),
                 payload: Vec::new(),
                 matte: matte_block,
             },
             ColorNodeKind::Curves => GradeNodeRecord {
+                hdr_lut: false,
                 kind,
                 values: [0.0; GRADE_NODE_VALUE_WORDS],
                 payload: curve_payload_words(&ResolvedCurves::from_effect(effect)),
@@ -4537,12 +4669,13 @@ pub(crate) fn grade_buffer_bytes_with_matte(
             ColorNodeKind::TechnicalLut | ColorNodeKind::CreativeLook => {
                 let slot_index = next_lut_slot;
                 next_lut_slot += 1;
-                let slot = lut_slots.get(slot_index).ok_or_else(|| {
+                let slot = lut_slots.slots.get(slot_index).ok_or_else(|| {
                     MediaError::Backend(
                         "LUT slot assignment disagreed with the node record order".to_owned(),
                     )
                 })?;
                 GradeNodeRecord {
+                    hdr_lut: lut_slots.spaces[slot_index] == WorkingSpace::Hdr2020,
                     kind,
                     values: lut_node_values(&LutNodeParams::from_effect(effect), slot_index, slot),
                     payload: Vec::new(),
@@ -4585,7 +4718,7 @@ pub(crate) fn grade_buffer_bytes_with_matte(
             next_payload as f32
         };
         words[base + 2] = 0.0;
-        words[base + 3] = 0.0;
+        words[base + 3] = f32::from(record.hdr_lut);
         let values = base + GRADE_NODE_VALUE_OFFSET;
         words[values..values + GRADE_NODE_VALUE_WORDS].copy_from_slice(&record.values);
         if !record.payload.is_empty() {
@@ -4844,8 +4977,7 @@ pub(crate) fn params_for_at(
         // MO1 R4: callers pass keyframe-evaluated effects, whose `enabled`
         // is the resolved flag (`Effect::evaluated_at` snapshots it), so a
         // static-flag test is the whole skip. `evaluated_effects` filters
-        // first; this arm covers the `LayerParams` half for direct
-        // `Compositor` users (the grade/LUT byte path does not filter).
+        // first; direct compositor callers can also supply disabled effects.
         if !local.map_or(effect.enabled, |at| effect.is_enabled_at(at)) {
             continue;
         }
@@ -5091,6 +5223,8 @@ pub(crate) mod picture_twin;
 
 #[cfg(test)]
 mod tests {
+    mod cc8;
+
     use std::collections::BTreeMap;
 
     use std::fmt::Write as _;
@@ -6515,12 +6649,13 @@ mod tests {
             key_screen_balance: 61.0,
             carrier: [62.0, 63.0, 64.0, 65.0, 66.0, 67.0],
             carrier_on: 68.0,
+            grade_max: 69.0,
             ..LayerParams::default()
         };
         let bytes = params.as_bytes();
         assert_eq!((UNIFORM_BYTES, bytes.len()), (280, 280));
         let words = bytes.as_chunks::<4>().0.iter().enumerate();
-        for (word, value) in words.skip(52).take(17) {
+        for (word, value) in words.skip(52).take(18) {
             assert_eq!(
                 f32::from_le_bytes(*value).to_bits(),
                 f32::from(u16::try_from(word).unwrap()).to_bits()
@@ -6551,7 +6686,7 @@ mod tests {
             "carrier_yy",
             "carrier_y",
             "carrier_on",
-            "carrier_padding",
+            "grade_max",
         ];
         assert_eq!(fields[52..], tail);
     }
@@ -6667,8 +6802,12 @@ mod tests {
 
     impl TestLuts {
         /// Import each `.cube` text in order, allocating ids `1 ..= n`.
-        #[allow(clippy::cast_possible_truncation)]
         fn build(label: &str, sources: &[String]) -> Self {
+            Self::build_in(label, sources, WorkingSpace::Sdr709)
+        }
+
+        #[allow(clippy::cast_possible_truncation)]
+        fn build_in(label: &str, sources: &[String], space: WorkingSpace) -> Self {
             let directory = TempDirectory::new(label);
             let store = LutStore::for_project(&directory.path("project.kinewright"))
                 .expect("a temporary project path derives a store root");
@@ -6679,7 +6818,9 @@ mod tests {
                 let import = store
                     .import_lut_asset(&source)
                     .expect("the fixture LUT imports");
-                assets.push(import.into_lut_asset(LutAssetId(index as u64 + 1)));
+                let mut asset = import.into_lut_asset(LutAssetId(index as u64 + 1));
+                asset.authored_space = space;
+                assets.push(asset);
             }
             let (library, statuses) = LutLibrary::build(&assets, Some(&store));
             for (id, status) in &statuses {
