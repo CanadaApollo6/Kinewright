@@ -5,7 +5,7 @@ use super::{SpeedLine, fitted, rounded_up, without_held_ends};
 use crate::{
     AutomationCurve, Clip, ClipContent, ClipId, Document, FrameSampling, Keyframe, MILLI_FRAMES,
     OpError, Operation, REAL_TIME, TIME_REMAP_KEYS_MAX, TimeCode, TimeRemap, Track, TrackId,
-    time_remap::{range_at_one_speed, refused, source_position_up},
+    time_remap::{range_at_one_speed, refused, source_position_up, straight_clock},
 };
 use std::{collections::BTreeMap, ops::Range};
 
@@ -124,6 +124,14 @@ impl SpeedLine {
         }
         let constant = self.constant();
         let remap = self.playable(primary.clip, self.remap())?;
+        let plain_start = primary
+            .clip
+            .has_constant_clock(self.source_rate, document.fps);
+        let points_only = plain_start
+            && remap.duration == was.duration()
+            && remap.sampling == was.sampling
+            && straight_clock(&remap.curve.keyframes, remap.duration)
+                .is_some_and(|ends| Some(ends) == straight_clock(&was.keys(), was.duration()));
         let change = self.change(document, primary.clip, remap, constant, Timing::Primary)?;
         let leader = Leader {
             was: &was,
@@ -134,9 +142,6 @@ impl SpeedLine {
         let mixes_only = constant.is_none()
             && (&self.knots, &self.stretches, self.duration)
                 == (&was.knots, &was.stretches, was.duration);
-        let plain_start = primary
-            .clip
-            .has_constant_clock(self.source_rate, document.fps);
         let mut spans = vec![(primary, Some(change))];
         for id in members.iter().copied().filter(|id| *id != clip) {
             let span = Span::of(document, id)?;
@@ -175,18 +180,25 @@ impl SpeedLine {
                 if now.is_empty() {
                     return Err(OpError::ZeroProjectDuration(span.clip.id));
                 }
-                let remap = line.playable(span.clip, line.following(&leader, later, now))?;
+                let plain =
+                    plain_start && span.clip.has_constant_clock(line.source_rate, document.fps);
+                let same_clock = points_only
+                    && plain
+                    && primary.clip.speed_percent == span.clip.speed_percent
+                    && now == (-later..line.duration - later);
+                let following = if same_clock {
+                    line.with_points_of(span.clip, self, later)
+                } else {
+                    line.following(&leader, later, now)
+                };
+                let remap = line.playable(span.clip, following)?;
                 let speed = constant.filter(|speed| {
                     let speed = i64::from(*speed) * (REAL_TIME / 100);
                     line.plays_at(0..later, speed)
                         && line.plays_at(later + was.duration..line.duration, speed)
                 });
-                // Two plain clips starting together keep their exact first
-                // frames. Drawing the line can round one up a thousandth.
-                let first = if later == 0
-                    && plain_start
-                    && span.clip.has_constant_clock(line.source_rate, document.fps)
-                {
+                // Drawing a straight line can round its start up a thousandth.
+                let first = if same_clock || (plain && later == 0) {
                     span.clip.source_range.start.0.saturating_mul(MILLI_FRAMES)
                 } else {
                     remap.position(TimeCode::ZERO)
@@ -314,6 +326,48 @@ impl SpeedLine {
     fn anchor(&self, keys: &[Keyframe], at: i64) -> i64 {
         let place = source_position_up(keys, at);
         self.end.map_or(place, |end| place.min(end - 1))
+    }
+
+    /// Copy the times of unchanged points. Scaling their rounded source
+    /// positions would round twice when the recordings have different rates.
+    fn with_points_of(&self, clip: &Clip, leader: &Self, later: i64) -> TimeRemap {
+        let mut remap = self.whole();
+        let keys = &mut remap.curve.keyframes;
+        let [first, saved @ .., last] = keys.as_slice() else {
+            return remap;
+        };
+        // Keep points hidden by a trim and those outside the shared stretch.
+        let from = saved.partition_point(|key| key.at.0 < later);
+        let to = saved.partition_point(|key| key.at.0 < later + leader.duration);
+        let old = saved.iter().map(|key| key.at.0);
+        let times = old
+            .clone()
+            .take(from)
+            .chain(leader.points().map(|point| point.at.0 + later))
+            .chain(old.skip(to));
+
+        // The leader can have points beyond either end of this recording.
+        let speed = i64::from(clip.speed_percent) * (REAL_TIME / 100);
+        let start = clip.source_range.start.0.saturating_mul(MILLI_FRAMES);
+        let end = |at| Keyframe {
+            at: TimeCode(at),
+            value: start.saturating_add(self.moved(speed, at)),
+            ..*first
+        };
+        let ends = [
+            end(first.at.0.min(later - 1)),
+            end(last.at.0.max(later + leader.duration)),
+        ];
+        let points = times.map(|at| Keyframe {
+            at: TimeCode(at),
+            value: source_position_up(&ends, at),
+            ..*first
+        });
+        *keys = std::iter::once(ends[0])
+            .chain(points)
+            .chain([ends[1]])
+            .collect();
+        remap
     }
 
     /// The clip used to start `later` frames before its leader. Its new span

@@ -23,10 +23,14 @@ keeps them there, so pulling the edge out again brings the same pictures back.
 
 `source_range` spans the frames the curve shows, including a frame blended
 into the last one. At a constant speed, the last picture can fall several
-source frames before the cut. Adding a point without changing speed keeps
-that exact cut. The core checks that the line follows the stored
-`speed_percent` and the cut gives the same duration. Removing the last point
-then brings back the original clip, including its sound at 100%.
+source frames before the cut. Adding or removing points without changing
+speed keeps that exact cut. Each point takes its position from the original
+straight line, even between two other points. Linked clips use their own
+source rates at the same timeline frames.
+
+The core checks that the line follows the stored `speed_percent` and the cut
+gives the same duration. Removing the last point brings back the original
+clip, including its sound at 100%.
 
 A curve has at most 4,096 points, and its points have no tangents. It must stay
 inside its source over the whole clip, and may not overshoot between two points.

@@ -11,6 +11,7 @@ use crate::{
     OpError, Rational, TIME_REMAP_FRAMES_MAX, TIME_REMAP_KEYS_MAX, TimeCode, TimeRemap,
     time_remap::{
         EVEN_TIME, TIME_REMAP_POSITION_MAX, refused, source_position, source_position_up,
+        straight_clock,
     },
 };
 
@@ -344,7 +345,9 @@ impl SpeedLine {
         }
         let stretch = self.stretch_at(at)?;
         let speed = self.speed_at(TimeCode(at));
-        let place = source_position_up(&self.keys(), at);
+        let keys = self.keys();
+        let clock = straight_clock(&keys, self.duration());
+        let place = source_position_up(clock.as_ref().map_or(&keys[..], |ends| ends), at);
         let (from, to) = (self.knots[stretch], self.knots[stretch + 1]);
         let (left, right) = match self.stretches[stretch] {
             Stretch::Kept(shape) => {
@@ -489,6 +492,12 @@ impl SpeedLine {
     pub fn remove_point(&mut self, index: usize) -> bool {
         if index == 0 || index + 1 >= self.knots.len() {
             return false;
+        }
+        // Solving again from a rounded point can move the two outer keys.
+        if straight_clock(&self.keys(), self.duration()).is_some() {
+            self.knots.remove(index);
+            self.stretches.remove(index);
+            return true;
         }
         let shown = self.shown();
         let gone = self.knots[index];
