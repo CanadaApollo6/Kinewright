@@ -697,17 +697,18 @@ track could not be muted, soloed, panned, or set to a level without touching eve
 clip on it or wrapping it in an agent-authored bus, and the only meter was the
 master peak. AU1 closed that gap with per-track gain, pan, mute, and solo, a
 deterministic track stage, per-track/bus/master meters, and a Mixer panel that
-keeps playing while it is edited. The rest of the audit's findings stand. Buses
-still have no editable human surface. The EQ is two fixed one-pole crossovers, the
-compressor detects peaks with no knee, and the limiter is a clamp. Loudness is
-measured but never targeted, displayed, or verified on the delivered file. There
-is no repair, room tone, or clip-envelope workflow. The competitive audit scored
-audio depth at one star for exactly these reasons.
+keeps playing while it is edited. AU2–AU5 added bus controls, dynamics, loudness
+targets, decoded file checks, dialogue repair and envelopes.
+
+For a cut between pictures, select a recording and choose
+[**Edit in samples**](AU7-SAMPLE-EDITING.md) in the Inspector. Split, move,
+slip or trim at 48 kHz. Picture edits stay on frame boundaries. The waveform
+includes silence when a recording starts later than the picture.
 
 For a short effect, [place the hit on a cut](AGENT-EDITING-REVIEW.md#place-a-sound-effect-on-a-cut).
 Import the sound into the bin, set the impact time in the file and use the
-playhead to pick the target frame. The editor and agent both show the timing
-difference when the closest clip start puts the hit between frames.
+playhead to pick the target frame. Frame placement reports the timing
+difference. Sample placement can align the impact exactly.
 
 ### Audio architecture principles
 
@@ -740,6 +741,7 @@ difference when the closest clip start puts the hit between frames.
 | AU4 — Clip envelopes and automation | Keyframed clip gain envelopes with a rubber-band editor on the clip, track gain and pan automation, bus automation editing in the mixer, audio-aware trim behaviour, agent planners that propose envelopes | Envelope evaluation is integer-exact and identical in both paths; edited envelopes survive split/trim/slip/speed operations under a stated policy |
 | AU5 — Repair and room tone | Broadband noise reduction with a learned profile, hum removal, de-click, room-tone capture and fill for cut gaps, dialogue isolation where the model can measure improvement | Repair is measured on synthetic corruptions with pinned SNR gains; fills are seamless at 1e-4 across the join |
 | AU6 — Workflow evaluation | Two-person interview with music bed, podcast with uneven voices, noisy location dialogue, event/multicam with a master audio track, and encoded delivery at two loudness targets | Technical gates pass independently; blind human review is limited to balance and intelligibility questions |
+| AU7 — [Sample editing](AU7-SAMPLE-EDITING.md) | Edit a recording between picture boundaries, shape its gain and place a sound cue at an exact sample. | Verify stereo samples on the timeline, in nested shots, after seeks and before encoding. Reopen the project and undo the edit. |
 
 **Current status (2026-09-14): AU1–AU6 are implemented. The audio
 programme table AU1–AU6 is complete.** AU1–AU4 landed as before

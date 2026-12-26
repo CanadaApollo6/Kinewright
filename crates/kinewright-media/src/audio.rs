@@ -5910,7 +5910,8 @@ impl OpenedStream {
         let decoder = open_audio_decoder(&mut input, path, options.source, index, seek != 0)?;
         let rate = decoder.rate();
         let stream = input.stream(index).expect("selected audio stream exists");
-        let needs_index = sample_clock::needs_index(input.format().name(), &stream, rate);
+        let needs_index =
+            sample_clock::needs_index(input.format().name(), &stream, rate, options.positioned);
         let stream = IndexedStream {
             index,
             time_base,
