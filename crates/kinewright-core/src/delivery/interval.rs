@@ -79,6 +79,11 @@ fn collect(
                     .composite_timeline(id)
                     .ok_or_else(|| invalid(OpError::MissingComposite(id)))?;
                 let map = clip_time_map(shot.fps, clip).map_err(invalid)?;
+                if let crate::ClipTimeMap::Remap(remap) = map {
+                    remap
+                        .check()
+                        .map_err(|reason| invalid(crate::time_remap::refused(clip, reason)))?;
+                }
                 let clock = shot::Clock {
                     clip,
                     map,
