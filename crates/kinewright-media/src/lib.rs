@@ -79,6 +79,7 @@ pub use review_stills::{
     ReviewStillsConfig, UncoveredStillRegion, bounded_still_dimensions, decode_review_stills_page,
     plan_review_stills,
 };
+pub mod voice_isolation;
 pub mod voice_note;
 mod worker;
 
