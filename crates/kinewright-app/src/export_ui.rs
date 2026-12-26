@@ -390,8 +390,14 @@ fn worker_conformance(
     profile: DeliveryProfile,
     settings: &ExportSettings,
 ) -> Result<ExportConformance, MediaError> {
+    if settings.cancellation.is_cancelled() {
+        return Err(MediaError::Cancelled);
+    }
     settings.managed_lane(document)?;
     let report = delivery_conformance_for_settings(document, profile, settings);
+    if settings.cancellation.is_cancelled() {
+        return Err(MediaError::Cancelled);
+    }
     Ok(ExportConformance::from_report(&report))
 }
 
