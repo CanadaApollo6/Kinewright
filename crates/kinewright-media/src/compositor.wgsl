@@ -149,6 +149,7 @@ var<private> domain_base: u32;
 // Four disjoint bins per stage (inside, low, high, both). Each fragment
 // increments exactly one counter, even when different channels cross both ends.
 fn count_domain(offset: u32, rgb: vec3<f32>, low: f32, high: f32) {
+    if params.grade_max == 0.0 { return; }
     let bin = select(0u, 1u, any(rgb < vec3<f32>(low)))
             + select(0u, 2u, any(rgb > vec3<f32>(high)));
     atomicAdd(&validity[domain_base + offset + bin], 1u);

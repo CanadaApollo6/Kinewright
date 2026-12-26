@@ -11,8 +11,8 @@ use kinewright_core::NodeDomainStage;
 const STAGE_BYTES: usize = 4 * size_of::<u32>();
 const NODE_BYTES: usize = 2 * STAGE_BYTES;
 const _: () = assert!(
-    4 + NODE_BYTES * super::COLOR_NODE_LIMIT_PER_LAYER
-        <= super::COMPOSITOR_REQUIRED_STORAGE_BUFFER_BINDING_SIZE as usize
+    (4 + NODE_BYTES * super::COLOR_NODE_LIMIT_PER_LAYER) as u64
+        <= super::COMPOSITOR_REQUIRED_STORAGE_BUFFER_BINDING_SIZE
 );
 
 struct Draw {
@@ -36,17 +36,12 @@ impl Measurements {
         layer: usize,
         input: &CompositorLayer<'_, F>,
     ) -> Result<Option<wgpu::Buffer>, MediaError> {
+        super::validate_grade_count(input.effects)?;
         let nodes: Vec<_> = active_grade_nodes(input.effects)
             .map(|(effect, kind)| (effect.id, kind))
-            .take(super::COLOR_NODE_LIMIT_PER_LAYER + 1)
             .collect();
         if nodes.is_empty() {
             return Ok(None);
-        }
-        if nodes.len() > super::COLOR_NODE_LIMIT_PER_LAYER {
-            return Err(MediaError::Backend(
-                "too_many_color_nodes: HDR proof".into(),
-            ));
         }
         let clip = input
             .frame

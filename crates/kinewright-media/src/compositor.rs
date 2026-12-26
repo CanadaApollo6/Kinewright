@@ -3658,10 +3658,15 @@ impl Compositor {
         let flag_bytes = flags.map_or(0, |flags| flags.size());
         let counter_offset = pixel_bytes + flag_bytes;
         let size = if let Some(domains) = &frame.domains {
-            counter_offset
+            let Some(size) = counter_offset
                 .checked_add(domains.bytes)
                 .filter(|&n| n <= self.gpu.device.limits().max_buffer_size)
-                .ok_or_else(domains::overflow)?
+            else {
+                // Even before submission, staging may have queued uploads.
+                self.retire_failed(std::mem::take(frame), frame_poll);
+                return Err(domains::overflow());
+            };
+            size
         } else {
             counter_offset
         };
@@ -3732,7 +3737,8 @@ impl Compositor {
         let mapped = slice.get_mapped_range();
         let stride = usize::try_from(self.validity_stride).unwrap_or(usize::MAX);
         let pixel_bytes_usize = usize::try_from(pixel_bytes).unwrap_or_default();
-        let (pixels_and_flags, counters) = mapped.split_at(counter_offset as usize);
+        let (pixels_and_flags, counters) =
+            mapped.split_at(usize::try_from(counter_offset).expect("offset fits the mapped proof"));
         let invalid = pixels_and_flags[pixel_bytes_usize..]
             .chunks(stride)
             .position(|slot| slot[..4] != [0; 4]);
@@ -4693,6 +4699,17 @@ pub(crate) fn grade_buffer_bytes_for(
     )
 }
 
+fn validate_grade_count(effects: &[Effect]) -> Result<(), MediaError> {
+    let managed = managed_color_node_count(effects);
+    if managed > COLOR_NODE_LIMIT_PER_LAYER {
+        return Err(MediaError::Backend(format!(
+            "too_many_color_nodes: layer carries {managed} managed colour nodes, \
+             at most {COLOR_NODE_LIMIT_PER_LAYER} are allowed"
+        )));
+    }
+    Ok(())
+}
+
 /// The same evaluated order drives both the shader records and proof identities.
 fn active_grade_nodes(effects: &[Effect]) -> impl Iterator<Item = (&Effect, ColorNodeKind)> {
     effects.iter().filter_map(|effect| {
@@ -4725,13 +4742,7 @@ pub(crate) fn grade_buffer_bytes_with_matte(
     raster_aspect: f32,
     matte_debug_node: Option<usize>,
 ) -> Result<Vec<u8>, MediaError> {
-    let managed = managed_color_node_count(effects);
-    if managed > COLOR_NODE_LIMIT_PER_LAYER {
-        return Err(MediaError::Backend(format!(
-            "too_many_color_nodes: layer carries {managed} managed colour nodes, \
-             at most {COLOR_NODE_LIMIT_PER_LAYER} are allowed"
-        )));
-    }
+    validate_grade_count(effects)?;
     let lut_slots = managed_lut_slots(effects, library)?;
     let mut next_lut_slot = 0_usize;
     let mut records = Vec::new();
