@@ -1,0 +1,126 @@
+use kinewright_core::{AssetId, MediaKind, TimeCode};
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt as _, symlink},
+};
+
+use super::*;
+use crate::test_support::TempDirectory;
+
+fn project(dir: &TempDirectory) -> std::path::PathBuf {
+    let file = dir.path("First cut.kinewright");
+    fs::write(&file, b"unchanged").unwrap();
+    file
+}
+
+fn stereo() -> Vec<f32> {
+    let mut pcm = vec![0.0; 2 * 4_801];
+    pcm[0] = -0.125;
+    pcm[1] = 0.625;
+    pcm[9_600] = 0.25;
+    pcm[9_601] = -0.75;
+    pcm
+}
+
+#[test]
+fn a_voice_take_ends_on_the_last_stereo_pair_and_reopens_as_normal_media() {
+    crate::initialize_ffmpeg().unwrap();
+    let dir = TempDirectory::new("voice-length");
+    let project = project(&dir);
+    let pcm = stereo();
+    let cancel = ExportCancellation::default();
+    let asset = store(&project, &pcm, &cancel).unwrap();
+    let digest = asset.source_fingerprint.content_sha256.as_ref().unwrap();
+    assert_eq!(
+        asset.path,
+        dir.path("First cut.kinewright-assets/voice")
+            .join(format!("{digest}.wav"))
+    );
+    assert_eq!(asset.id, AssetId(0));
+    assert_eq!(asset.kind, MediaKind::Audio);
+    assert_eq!(asset.duration, TimeCode(4));
+    assert_eq!(asset.source_fingerprint.byte_len, Some(44 + 8 * 4_801));
+    let mut copy = crate::decode::probe_path(&asset.path, AssetId(0)).unwrap();
+    assert_eq!(copy.source_fingerprint, asset.source_fingerprint);
+    copy.name.clone_from(&asset.name);
+    assert_eq!(copy, asset);
+    let actual =
+        crate::audio::read_positioned_stereo(&asset.path, None, 0..4_802, &cancel).unwrap();
+    assert_eq!(actual.source_frames, Some(4_801));
+    assert_eq!(&actual.samples[..2 * 4_801], &pcm);
+    assert_eq!(fs::read(&project).unwrap(), b"unchanged");
+}
+
+#[test]
+fn identical_concurrent_takes_share_one_file_and_cannot_replace_different_bytes() {
+    let dir = TempDirectory::new("voice-collision");
+    let project = project(&dir);
+    let pcm = stereo();
+    let save = || store(&project, &pcm, &ExportCancellation::default()).unwrap();
+    let a = std::thread::scope(|scope| {
+        let handle = scope.spawn(save);
+        let first = save();
+        assert_eq!(first, handle.join().unwrap());
+        first
+    });
+    let meta = fs::metadata(&a.path).unwrap();
+    let same = save();
+    assert_eq!(meta.ino(), fs::metadata(&same.path).unwrap().ino());
+    let mut bytes = fs::read(&same.path).unwrap();
+    bytes[50] ^= 1;
+    fs::write(&same.path, &bytes).unwrap();
+    assert!(store(&project, &pcm, &ExportCancellation::default()).is_err());
+    assert_eq!(fs::read(&same.path).unwrap(), bytes);
+    assert_eq!(
+        fs::read_dir(same.path.parent().unwrap()).unwrap().count(),
+        1
+    );
+}
+
+#[test]
+fn cancelled_invalid_and_out_of_range_takes_make_no_files() {
+    let dir = TempDirectory::new("voice-invalid");
+    let file = project(&dir);
+    for (len, sample) in [
+        (0, 0.0),
+        (9_598, 0.0),
+        (9_601, 0.0),
+        (2_880_002, 0.0),
+        (9_600, f32::NAN),
+        (9_600, 1.01),
+        (9_600, -1.01),
+    ] {
+        let pcm = vec![sample; len];
+        assert!(store(&file, &pcm, &ExportCancellation::default()).is_err());
+    }
+    let cancel = ExportCancellation::default();
+    cancel.cancel();
+    assert!(matches!(
+        store(&file, &stereo(), &cancel),
+        Err(MediaError::Cancelled)
+    ));
+    assert_eq!(fs::read_dir(dir.root()).unwrap().count(), 1);
+}
+
+#[test]
+fn existing_links_never_redirect_or_supply_the_derived_recording() {
+    let dir = TempDirectory::new("voice-redirect");
+    let other = TempDirectory::new("voice-other");
+    let project = project(&dir);
+    let sample = stereo();
+    let write = || store(&project, &sample, &ExportCancellation::default());
+    let base = dir.path("First cut.kinewright-assets");
+    for path in [&base, &base.join("voice")] {
+        symlink(other.root(), path).unwrap();
+        assert!(write().is_err());
+        assert_eq!(fs::read_dir(other.root()).unwrap().count(), 0);
+        fs::remove_file(path).unwrap();
+        fs::create_dir(path).unwrap();
+    }
+    let file = write().unwrap().path;
+    let original = other.path("other.wav");
+    fs::rename(&file, &original).unwrap();
+    symlink(&original, &file).unwrap();
+    assert!(write().is_err());
+    assert!(file.is_symlink());
+}

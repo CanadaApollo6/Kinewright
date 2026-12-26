@@ -82,6 +82,7 @@ pub use review_stills::{
 };
 pub mod voice_isolation;
 pub mod voice_note;
+pub mod voice_take;
 mod worker;
 
 #[cfg(feature = "test-util")]
