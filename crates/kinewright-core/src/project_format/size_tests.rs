@@ -782,3 +782,21 @@ fn the_size_report_keeps_a_shape_that_grows_from_zero_width() {
     assert_eq!(placed.size, [[0, 432]; 2]);
     assert!(placed.moves);
 }
+
+#[test]
+fn a_shape_animated_in_the_same_pixels_is_absent_from_the_resize_report() {
+    for values in [[0, 4000], [2000, 4000], [4000, 5000]] {
+        let look = keyed(effect("shape", &[]), crate::SHAPE_WIDTH, values);
+        let clip = at_start(1, ClipContent::Shape(ShapeKind::Rectangle), 0, vec![look]);
+        let document = stack(vec![clip]);
+        document.validate().unwrap();
+        for to in [(2560, 1080), (1080, 1080)] {
+            let report = size_change(&document, to, false);
+            assert!(
+                report.placed.is_empty(),
+                "{values:?} to {to:?}: {:?}",
+                report.placed
+            );
+        }
+    }
+}

@@ -239,10 +239,21 @@ fn a_body_drag_stops_at_the_stored_position_limits() {
 fn shift_drag_arrow(bench: &mut Bench, end: f32, by: egui::Vec2, expected: egui::Vec2) {
     let fixed = spot(bench, Grip::End(-end));
     let from = spot(bench, Grip::End(end));
-    bench.drag(from, fixed + by, |app, ui| {
+    let to = fixed + by;
+    bench.frame(vec![egui::Event::PointerMoved(from)], PICTURE);
+    bench.frame(vec![button(from, true)], PICTURE);
+    bench.frame(vec![egui::Event::PointerMoved(to)], |app, ui| {
         ui.input_mut(|input| input.modifiers.shift = true);
         PICTURE(app, ui);
     });
+    // Mouse-up comes before Shift is released. The frame ends without Shift.
+    let release = egui::Event::PointerButton {
+        pos: to,
+        pressed: false,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::SHIFT,
+    };
+    bench.frame(vec![release], PICTURE);
     bench.settle();
     near(spot(bench, Grip::End(-end)), fixed);
     near(spot(bench, Grip::End(end)), fixed + expected);
@@ -650,4 +661,23 @@ fn a_line_is_held_as_near_at_every_scale() {
             assert_eq!(layout.grip_at(spot), grip, "{scale} {away}");
         }
     }
+}
+
+#[test]
+fn a_handle_stops_where_the_button_came_up() {
+    let mut bench = bench(ShapeKind::Ellipse, &BOX, &[]);
+    let from = image().center();
+    let to = from + egui::vec2(64.0, 36.0);
+    bench.frame(vec![egui::Event::PointerMoved(from)], PICTURE);
+    bench.frame(vec![button(from, true)], PICTURE);
+    bench.frame(
+        vec![egui::Event::PointerMoved(from + egui::vec2(35.0, 0.0))],
+        PICTURE,
+    );
+    bench.frame(
+        vec![button(to, false), egui::Event::PointerMoved(from)],
+        PICTURE,
+    );
+    bench.settle();
+    near(layout(&bench).seen(egui::Vec2::ZERO), to);
 }
