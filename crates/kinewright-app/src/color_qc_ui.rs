@@ -965,6 +965,7 @@ impl ColorQcState {
         key: ColorQcKey,
         request: ColorQcRequest,
     ) {
+        self.hdr_request = None;
         self.enqueue(key, move |_| {
             measure_on_worker(
                 source.as_ref(),
@@ -1310,6 +1311,9 @@ impl KinewrightApp {
             return;
         }
         self.color_qc.hdr_delivery = None;
+        if self.color_qc.hdr_request.is_some() {
+            self.color_qc.invalidate();
+        }
         let mut open = self.color_qc.open;
         let (roi, matte) = self.color_qc_region();
         let mut measure = false;

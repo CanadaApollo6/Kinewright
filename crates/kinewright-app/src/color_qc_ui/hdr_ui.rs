@@ -2,12 +2,15 @@ use std::sync::Arc;
 
 use eframe::egui;
 use kinewright_core::{
-    ColorGamutReport, ColorMatrix, DeliveryEncodeDepth, IntentParams, TimeCode, WorkingReference,
-    hdr_qc,
+    ColorContext, ColorGamutReport, ColorMatrix, DeliveryEncodeDepth, IntentParams, MediaError,
+    TimeCode, YCBCR_CHROMA_LEGAL_HIGH, YCBCR_LUMA_LEGAL_HIGH, YCBCR_LUMA_OFFSET, hdr_qc,
 };
 
+use crate::theme::{size, space};
+
 use super::{
-    ColorQcKey, ColorQcState, KinewrightApp, MatteTarget, Measurement, ScopeRoi, color,
+    ColorQcKey, ColorQcState, KinewrightApp, MatteTarget, Measurement, ScopeRoi, WorkerError,
+    color,
     hdr::{self, Delivery, Source},
     section_heading,
 };
@@ -86,12 +89,7 @@ impl KinewrightApp {
     }
 
     pub(super) fn show_hdr_qc(&mut self, ctx: &egui::Context) {
-        let reference = self
-            .focused()
-            .view()
-            .color_context
-            .management
-            .working_reference;
+        let document = Arc::clone(self.focused().view());
         let source = Source::for_session(self.focused());
         let block = self.hdr_qc_block(&source);
         let key = self.hdr_qc_key();
@@ -109,15 +107,22 @@ impl KinewrightApp {
         let mut measure = false;
         egui::Window::new("Colour QC")
             .open(&mut open)
-            .default_width(560.0)
+            .default_size([560.0, 670.0])
             .resizable(true)
             .show(ctx, |ui| {
-                measure = controls(ui, &mut self.color_qc, reference, key.frame, block);
+                ui.spacing_mut().item_spacing.y = space::ONE;
+                measure = controls(
+                    ui,
+                    &mut self.color_qc,
+                    &document.color_context,
+                    key.frame,
+                    block,
+                );
                 egui::ScrollArea::vertical()
-                    .max_height(480.0)
+                    .max_height(ui.available_height())
                     .show(ui, |ui| {
                         if let Some(measurement) = self.color_qc.current_hdr() {
-                            sections(ui, measurement);
+                            ui.scope(|ui| sections(ui, measurement));
                         }
                     });
             });
@@ -137,14 +142,14 @@ impl KinewrightApp {
 fn controls(
     ui: &mut egui::Ui,
     state: &mut ColorQcState,
-    reference: WorkingReference,
+    context: &ColorContext,
     frame: TimeCode,
     block: Option<&str>,
 ) -> bool {
+    let reference = context.management.working_reference;
     ui.horizontal_wrapped(|ui| {
-        ui.label("HDR · Rec.2020 · Post-grade");
+        ui.strong("HDR · Rec.2020 · Post-grade");
         ui.colored_label(color::TEXT_SECONDARY, format!("Frame {frame}"));
-        ui.colored_label(color::TEXT_SECONDARY, "Read only");
     });
     ui.horizontal_wrapped(|ui| {
         ui.colored_label(
@@ -155,6 +160,7 @@ fn controls(
             color::TEXT_SECONDARY,
             format!("Peak {} nits", reference.peak_nits),
         );
+        ui.colored_label(color::TEXT_SECONDARY, "Read only");
     });
     let mut choice = state.hdr_choice();
     ui.horizontal_wrapped(|ui| {
@@ -172,6 +178,27 @@ fn controls(
         ui.radio_value(&mut choice, Delivery::YoutubeHlg, "YouTube HLG · 10-bit");
     });
     state.select_hdr(choice);
+    let target = context.management.resolve_output(state.hdr_settings().0);
+    let block = match target {
+        Ok(target) => {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(peak) = target.target_peak_nits {
+                    ui.label(format!("Target {peak} nits"));
+                }
+                if let IntentParams::Eetf {
+                    source_ceiling_nits: Some(ceiling),
+                } = target.tone_intent.params
+                {
+                    ui.colored_label(
+                        color::TEXT_SECONDARY,
+                        format!("EETF ceiling {ceiling} nits"),
+                    );
+                }
+            });
+            block
+        }
+        Err(_) => Some("Invalid delivery settings"),
+    };
     let pending = state.is_pending();
     ui.horizontal_wrapped(|ui| {
         let clicked = ui
@@ -185,7 +212,16 @@ fn controls(
         } else if pending {
             ui.colored_label(color::STATUS_WARNING, "Measuring…");
         } else if let Some(error) = state.error() {
-            ui.colored_label(color::STATUS_DANGER, format!("QC unavailable · {error}"));
+            let cause = match error {
+                WorkerError::Media(MediaError::MediaAdmissionRequired) => {
+                    "Media access required".to_owned()
+                }
+                WorkerError::Media(MediaError::MediaReadTemporarilyUnavailable) => {
+                    "Waiting for media access".to_owned()
+                }
+                _ => error.to_string(),
+            };
+            ui.colored_label(color::STATUS_DANGER, format!("QC unavailable · {cause}"));
         }
         clicked
     })
@@ -193,10 +229,10 @@ fn controls(
 }
 
 fn sections(ui: &mut egui::Ui, measurement: &hdr::Measurement) {
+    ui.spacing_mut().interact_size.y = size::ICON_LG;
     let report = &measurement.report;
     let region = &report.region;
     let pixels = region.pixel_roi;
-    let target = report.target;
     let light = report.light_estimate;
     ui.separator();
     ui.horizontal_wrapped(|ui| {
@@ -216,26 +252,12 @@ fn sections(ui: &mut egui::Ui, measurement: &hdr::Measurement) {
             ));
         }
     });
-    ui.horizontal_wrapped(|ui| {
-        if let Some(peak) = target.target_peak_nits {
-            ui.label(format!("Target {peak} nits"));
-        }
-        if let IntentParams::Eetf {
-            source_ceiling_nits: Some(ceiling),
-        } = target.tone_intent.params
-        {
-            ui.colored_label(
-                color::TEXT_SECONDARY,
-                format!("Tone mapping · ceiling {ceiling} nits"),
-            );
-        }
-    });
     egui::Grid::new("hdr-qc-light")
         .striped(true)
         .show(ui, |ui| {
             for (label, value) in [
                 ("Peak RGB", light.max_rgb_nits),
-                ("Mean maxRGB", light.mean_max_rgb_nits),
+                ("Mean peak RGB", light.mean_max_rgb_nits),
                 ("Mean luminance", light.mean_luminance_nits),
             ] {
                 ui.label(label);
@@ -251,9 +273,17 @@ fn sections(ui: &mut egui::Ui, measurement: &hdr::Measurement) {
     section_heading(ui, "GAMUT");
     gamut(ui, "Working · Rec.2020", &report.working_gamut);
     gamut(ui, &format!("Output · {triangle}"), &report.output_gamut);
+    ui.colored_label(
+        color::TEXT_SECONDARY,
+        format!(
+            "Below black · working {} px · output {} px",
+            report.working_gamut.below_black_pixel_count,
+            report.output_gamut.below_black_pixel_count
+        ),
+    );
     ui.horizontal_wrapped(|ui| {
         for (label, count) in [
-            ("Tone clipped", report.eetf_clipped_pixels),
+            ("EETF clips", report.eetf_clipped_pixels),
             ("Gamut compressed", report.gamut_compressed_pixels),
             ("Luminance clamped", report.y_clamped_pixels),
         ] {
@@ -262,7 +292,8 @@ fn sections(ui: &mut egui::Ui, measurement: &hdr::Measurement) {
             } else {
                 color::STATUS_WARNING
             };
-            ui.colored_label(tint, format!("{label} {count} px"));
+            let text = egui::RichText::new(format!("{label} {count} px")).color(tint);
+            ui.add(egui::Label::new(text).extend());
         }
     });
     signal(ui, report, matrix);
@@ -278,7 +309,7 @@ fn sections(ui: &mut egui::Ui, measurement: &hdr::Measurement) {
             format!("Full resolution · {}×{}", report.raster.0, report.raster.1),
         );
         ui.colored_label(
-            color::TEXT_MUTED,
+            color::TEXT_SECONDARY,
             format!("{} · {}", render.backend, render.adapter),
         );
     });
@@ -291,10 +322,6 @@ fn gamut(ui: &mut egui::Ui, label: &str, gamut: &ColorGamutReport) {
             "{} px outside · {} bp",
             gamut.out_of_gamut_pixel_count, gamut.out_of_gamut_basis_points
         ));
-        ui.colored_label(
-            color::TEXT_SECONDARY,
-            format!("Below black {} px", gamut.below_black_pixel_count),
-        );
     })
     .response
     .on_hover_text(&gamut.definition);
@@ -311,8 +338,18 @@ fn signal(ui: &mut egui::Ui, report: &hdr_qc::Report, matrix: &str) {
     section_heading(
         ui,
         &format!(
-            "PREDICTED · {matrix} · {}-bit limited",
+            "PREDICTED Y′CbCr · {matrix} · {}-bit limited",
             prediction.bit_depth
+        ),
+    );
+    let scale = 1 << (prediction.bit_depth - 8);
+    let low = YCBCR_LUMA_OFFSET * scale;
+    ui.colored_label(
+        color::TEXT_SECONDARY,
+        format!(
+            "Legal codes · Y′ {low}–{} · Cb/Cr {low}–{}",
+            YCBCR_LUMA_LEGAL_HIGH * scale,
+            YCBCR_CHROMA_LEGAL_HIGH * scale
         ),
     );
     egui::Grid::new("hdr-qc-signal")

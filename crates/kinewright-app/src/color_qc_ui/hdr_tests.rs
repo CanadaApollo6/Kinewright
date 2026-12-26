@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use super::*;
 use crate::{
@@ -70,6 +73,9 @@ fn hdr_dialog_measures_delivery_light_only_on_request() {
     app.color_qc.set_per_node(true);
     let before = serde_json::to_vec(&**app.focused().view()).unwrap();
     let revision = app.focused().revision;
+    draw(&mut app, &ctx);
+    assert!(draw(&mut app, &ctx).contains("Target 100 nits"));
+    assert_eq!(app.color_qc.spawned_workers(), 0);
     let sdr = measure(&mut app, &ctx);
     assert!(sdr.contains("88.24 nits"), "{sdr}");
     assert!(sdr.contains("Frame estimate"), "{sdr}");
@@ -85,9 +91,27 @@ fn hdr_dialog_measures_delivery_light_only_on_request() {
     assert_eq!(current.report.raster, (64, 32));
     assert!(current.metadata.render.full_resolution);
     let proof = app.working_proof_cache.cached_proof().unwrap();
+    let mask_source = AnalysisColorQcSource::new(
+        app.focused().analysis(),
+        Arc::clone(&app.working_proof_cache),
+    );
+    let mask = app
+        .working_proof_cache
+        .proof(
+            &mask_source,
+            Arc::clone(app.focused().view()),
+            app.color_qc.hdr_request.as_ref().unwrap().1.proof_key(),
+        )
+        .unwrap();
+    assert!(Arc::ptr_eq(&proof, &mask));
     click(&mut app, &ctx, "YouTube HLG · 10-bit");
     assert!(app.color_qc.current_hdr().is_none());
     assert!(!app.color_qc.is_pending());
+    let ready = draw(&mut app, &ctx);
+    assert!(
+        !ready.contains("Frame estimate") && ready.contains("Target 1000 nits"),
+        "{ready}"
+    );
     assert_eq!(app.color_qc.spawned_workers(), 1);
     let hlg = measure(&mut app, &ctx);
     assert!(hlg.contains("203.00 nits"), "{hlg}");
@@ -103,6 +127,10 @@ fn hdr_dialog_measures_delivery_light_only_on_request() {
         51_200
     );
     assert_eq!(current.report.light_estimate.pixel_count, 2048);
+    assert!(
+        hlg.contains("Y′ 64–940") && hlg.contains("Cb/Cr 64–960"),
+        "{hlg}"
+    );
     assert!(app.color_qc.current().is_none());
     click(&mut app, &ctx, "SDR · 10-bit");
     assert!(app.color_qc.current_hdr().is_none());
@@ -186,7 +214,7 @@ fn hdr_graded_matte_intersects_the_roi_on_the_selected_frame() {
         .into(),
         enabled: true,
         enabled_curve: None,
-        keyframes: Default::default(),
+        keyframes: BTreeMap::new(),
     });
     let (_root, mut app, ctx) = dialog(document);
     app.focused_mut().position = TimeCode(2);
@@ -227,13 +255,22 @@ fn hdr_graded_matte_intersects_the_roi_on_the_selected_frame() {
     let (_, key) = app.color_qc.hdr_request.as_ref().unwrap();
     let document = app.focused().view();
     let proof = app.working_proof_cache.cached_proof().unwrap();
-    let mut matte = app
+    let matte = app
         .focused()
         .analysis()
         .matte_proof_for_document(Arc::clone(document), key.frame, target.clip, target.effect)
         .unwrap();
-    matte.metadata.effect = EffectId(9);
-    assert!(hdr::estimate(document, *key, &proof, Some(matte)).is_err());
+    for corrupt in [
+        |proof: &mut kinewright_core::MatteProof| proof.metadata.effect = EffectId(9),
+        |proof: &mut kinewright_core::MatteProof| proof.metadata.coverage_scale = 0,
+        |proof: &mut kinewright_core::MatteProof| proof.metadata.render.full_resolution = false,
+        |proof: &mut kinewright_core::MatteProof| proof.metadata.coverage_encoding.clear(),
+        |proof: &mut kinewright_core::MatteProof| proof.metadata.raster_aspect_millionths += 1,
+    ] {
+        let mut bad = matte.clone();
+        corrupt(&mut bad);
+        assert!(hdr::estimate(document, *key, &proof, Some(bad)).is_err());
+    }
     assert!(hdr::estimate(document, *key, &proof, None).is_err());
 
     roi.right = 1000;
@@ -352,7 +389,7 @@ fn hdr_frame_rejects_proxies_wrong_labels_and_incompatible_lanes() {
     for invalidate in [
         |proof: &mut WorkingProof| proof.metadata.render.full_resolution = false,
         |proof: &mut WorkingProof| {
-            proof.metadata.encoding = kinewright_core::WORKING_PROOF_ENCODING.into()
+            proof.metadata.encoding = kinewright_core::WORKING_PROOF_ENCODING.into();
         },
         |proof: &mut WorkingProof| proof.metadata.stage.clear(),
         |proof: &mut WorkingProof| proof.image.pixels[0] = f32::NAN,
@@ -438,7 +475,7 @@ fn studio_cache_hits_revalidate_on_the_worker_and_revoke_on_paint() {
     let inputs = thread::spawn(move || {
         PlaybackInputs::admit(
             document,
-            Default::default(),
+            BTreeMap::new(),
             Arc::default(),
             Arc::new(()),
             ManifestFonts::bind([]),
