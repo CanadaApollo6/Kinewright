@@ -83,3 +83,16 @@ fn edged_and_spaced_titles_keep_their_pixels() {
         "0de85fc3d86e5c32ef7932ad1243cd3c0b25b261cbb1ee642c18c9861df2469f"
     );
 }
+
+/// This oversized hashtag used to wrap between the two regional indicators.
+#[test]
+fn an_existing_social_caption_keeps_its_pixels_at_a_flag_boundary() {
+    let title = CaptionPreset::Social.title("#VancouverCanada🇨🇦");
+    let size = (1_080, 1_920);
+    let frame = TitleRasterizer::new().rasterize(&title, size).unwrap();
+    // RGBA from the pre-lettering renderer at 05a5dd11.
+    assert_eq!(
+        crate::sha256_bytes(&frame.rgba),
+        "504a645a975b3638f5992b5d5d2df362e72921a60c7e36a91bc1c90f3e53fd2f"
+    );
+}

@@ -570,7 +570,20 @@ impl Title {
                     .saturating_sub(at.0 + 1),
             );
         }
-        kept(still)
+        self.keep_layout(still)
+    }
+
+    // Even when a cut removes both moves, the still caption must wrap exactly
+    // where it did during the move. Only multi-character letters can differ.
+    fn keep_layout(&self, lettering: Lettering) -> Option<Box<Lettering>> {
+        kept(lettering).or_else(|| {
+            (self.caption_preset.is_some()
+                && self
+                    .text
+                    .graphemes(true)
+                    .any(|g| g.chars().nth(1).is_some()))
+            .then(Box::default)
+        })
     }
 
     /// Whether a move may be playing in a picture of some size. Moves that were
@@ -619,10 +632,10 @@ impl Title {
             && title_layout(&self, resolution)
                 .is_some_and(|layout| self.text_pieces(&layout.lines).is_none())
         {
-            self.set_lettering(|lettering| {
-                lettering.entrance = None;
-                lettering.exit = None;
-            });
+            let mut still = self.lettering.take().unwrap_or_default();
+            still.entrance = None;
+            still.exit = None;
+            self.lettering = self.keep_layout(*still);
         }
         self
     }
@@ -697,7 +710,7 @@ impl Title {
                 moves.hidden_after = TimeCode::ZERO;
             }
         }
-        self.lettering = kept(moves);
+        self.lettering = self.keep_layout(moves);
     }
 
     /// Start the entrance or the exit afresh after an edit moved that end of
@@ -725,17 +738,22 @@ impl Title {
                 moves.hidden_after = TimeCode::ZERO;
             }
         }
-        self.lettering = kept(*moves);
+        self.lettering = self.keep_layout(*moves);
     }
 
     /// Change the lettering, and drop it once it says nothing.
     pub(crate) fn set_lettering(&mut self, change: impl FnOnce(&mut Lettering)) {
-        let mut lettering = self
-            .lettering
-            .take()
-            .map_or_else(Lettering::default, |held| *held);
+        let before = self.lettering.take();
+        // A cut may have kept just the caption's wrapping. Setting a control
+        // to its current value must leave that layout intact.
+        let layout_only = before.as_deref() == Some(&Lettering::default());
+        let mut lettering = before.map_or_else(Lettering::default, |held| *held);
         change(&mut lettering);
-        self.lettering = kept(lettering);
+        self.lettering = if layout_only {
+            self.keep_layout(lettering)
+        } else {
+            kept(lettering)
+        };
     }
 
     /// Letter spacing at one clip-local frame.
@@ -752,6 +770,17 @@ impl Title {
     /// Replace one move. It plays whole from its own end of the clip, whatever
     /// an earlier cut had left of the one before it.
     pub(crate) fn set_move(&mut self, exit: bool, text_move: Option<TextMove>, duration: TimeCode) {
+        if text_move.is_none()
+            && self.lettering.as_deref().is_none_or(|moves| {
+                if exit {
+                    moves.exit.is_none()
+                } else {
+                    moves.entrance.is_none()
+                }
+            })
+        {
+            return;
+        }
         self.set_lettering(|lettering| {
             if exit {
                 lettering.exit = text_move;

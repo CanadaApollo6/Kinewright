@@ -701,7 +701,7 @@ pub fn title_layout(title: &Title, resolution: (u32, u32)) -> Option<TitleLayout
             .saturating_sub(horizontal_padding.saturating_mul(2))
             .max(1) as f32;
         let lines = if title.caption_preset.is_some() {
-            wrap_title_text(&scaled, spacing, &title.text, maximum_line_width)
+            wrap_title_text(&scaled, spacing, title, maximum_line_width)
         } else {
             explicit_title_lines(&title.text)
         };
@@ -835,11 +835,11 @@ fn explicit_title_lines(text: &str) -> Vec<String> {
 fn wrap_title_text(
     font: &PxScaleFont<&FontArc>,
     spacing: f32,
-    text: &str,
+    title: &Title,
     maximum_width: f32,
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    for paragraph in text.split('\n') {
+    for paragraph in title.text.split('\n') {
         if paragraph.is_empty() {
             lines.push(String::new());
             continue;
@@ -858,7 +858,14 @@ fn wrap_title_text(
             if !current.is_empty() {
                 lines.push(std::mem::take(&mut current));
             }
-            let mut pieces = wrap_long_word(font, spacing, word, maximum_width);
+            // Existing captions wrapped oversized words one Unicode scalar at a
+            // time. Lettering opts into a layout that moves whole graphemes.
+            let mut pieces = if title.lettering.is_some() {
+                wrap_long_word(font, spacing, word.graphemes(true), maximum_width)
+            } else {
+                let characters = word.char_indices().map(|(i, c)| &word[i..i + c.len_utf8()]);
+                wrap_long_word(font, spacing, characters, maximum_width)
+            };
             current = pieces.pop().unwrap_or_default();
             lines.extend(pieces);
         }
@@ -872,16 +879,15 @@ fn wrap_title_text(
     lines
 }
 
-fn wrap_long_word(
+fn wrap_long_word<'a>(
     font: &PxScaleFont<&FontArc>,
     spacing: f32,
-    word: &str,
+    letters: impl Iterator<Item = &'a str>,
     maximum_width: f32,
 ) -> Vec<String> {
     let mut pieces = Vec::new();
     let mut piece = String::new();
-    // A letter keeps its marks, and an emoji its parts, on one line.
-    for letter in word.graphemes(true) {
+    for letter in letters {
         let mut candidate = piece.clone();
         candidate.push_str(letter);
         if !piece.is_empty() && title_line_width(font, &candidate, spacing) > maximum_width {
