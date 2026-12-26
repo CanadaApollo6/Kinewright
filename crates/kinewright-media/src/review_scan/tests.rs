@@ -2573,7 +2573,9 @@ fn hdr_picture_review_excludes_only_translucent_frames_over_a_backdrop() {
     crate::initialize_ffmpeg().unwrap();
     let directory = TempDirectory::new("cc8-review-backdrop");
     let raw = directory.path("alpha.bgra");
-    let path = directory.path("white.mkv");
+    // NUT preserves the 30 Hz time base. Matroska's millisecond tick
+    // delays frame 5 (167 ms) past its sampling instant (166 2/3 ms).
+    let path = directory.path("white.nut");
     let pixels = [0_u8, 0, 128, 0, 255, 128].map(|a| [255, 255, 255, a].repeat(WIDTH * HEIGHT));
     std::fs::write(&raw, pixels.concat()).unwrap();
     run_ffmpeg(
@@ -2629,11 +2631,13 @@ fn hdr_picture_review_excludes_only_translucent_frames_over_a_backdrop() {
         g: 255,
         b: 255,
     });
+    // CC8 §6, 203 nits at white. Half coverage renders at
+    // 203 * (128/255)^1.2 nits, then maps to 65.61 nits for SDR.
     let movie = encode(
         &sources.directory,
         "review",
         &raw_frames(
-            [16, 224, 224, 224, 224, 191]
+            [16, 224, 224, 224, 224, 200]
                 .into_iter()
                 .map(|code| vec![code; WIDTH * HEIGHT]),
             false,
@@ -2672,5 +2676,11 @@ fn hdr_picture_review_excludes_only_translucent_frames_over_a_backdrop() {
     );
     assert!(scan.frames[0].mad < 0.01);
     assert!(scan.frames[4].mad < 0.03);
-    assert!(scan.frames[5].src.mean > 0.4 && scan.frames[5].src.mean < scan.frames[4].src.mean);
+    let partial = &scan.frames[5];
+    assert!(
+        (partial.src.mean - 0.83895).abs() < 0.003,
+        "half coverage gave {}",
+        partial.src.mean
+    );
+    assert!(partial.mad < 0.01, "half coverage error {}", partial.mad);
 }

@@ -302,7 +302,7 @@ impl Picture<'_, '_> {
                 part,
                 source_frame,
                 ref masked,
-            } => self.compare(part, source_frame, &out, masked, cancellation)?,
+            } => self.compare(index, part, source_frame, &out, masked, cancellation)?,
         };
         if !matches!(record.state, FrameState::Compared) {
             self.previous_src = None;
@@ -316,6 +316,7 @@ impl Picture<'_, '_> {
 
     fn compare(
         &mut self,
+        frame: u64,
         part: usize,
         source_frame: i64,
         out: &[f32],
@@ -351,7 +352,12 @@ impl Picture<'_, '_> {
             self.plan.raster,
             &mut self.scan.source_seeks,
         ) {
-            Ok(source) => source,
+            Ok(grid) if grid.uses_backdrop && self.plan.has_backdrop(video, frame) => {
+                return Ok(FrameRecord::new(FrameState::Excluded(
+                    ExclusionReason::Composited,
+                )));
+            }
+            Ok(grid) => grid.cells,
             Err(reason) => return Ok(not_compared(&mut self.scan, reason)),
         };
         let src_diff = match &self.previous_src {
@@ -409,7 +415,7 @@ impl Sources {
         frame: i64,
         raster: (u32, u32),
         seeks: &mut u64,
-    ) -> Result<Vec<f32>, String> {
+    ) -> Result<grid::SourceGrid, String> {
         if let Some((_, reason)) = self.failed.iter().find(|(id, _)| *id == asset.id) {
             return Err(reason.clone());
         }
@@ -476,6 +482,10 @@ impl Sources {
             return grid::from_hdr_working(&texture, luma).map_err(|e| super::reason(&e));
         }
         grid::from_working(texture.width, texture.height, &texture.pixels)
+            .map(|cells| grid::SourceGrid {
+                cells,
+                uses_backdrop: false,
+            })
             .ok_or_else(|| "the source frame is empty".to_owned())
     }
 

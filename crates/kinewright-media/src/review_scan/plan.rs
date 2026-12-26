@@ -600,6 +600,21 @@ impl<'a> Plan<'a> {
         }))
     }
 
+    /// A generated underlay has no video segment. When source alpha lets it
+    /// show through, a comparison against the source over black is invalid.
+    pub(super) fn has_backdrop(&self, part: &VideoPart<'_>, frame: u64) -> bool {
+        let project = self.project_frame(frame);
+        self.pictures.as_ref().is_none_or(|pictures| {
+            pictures.iter().any(|picture| {
+                picture.layer < part.layer
+                    && picture.draws()
+                    && !(self.titles_masked
+                        && matches!(picture.clip.content, ClipContent::Title(_)))
+                    && picture.shown_at(project)
+            })
+        })
+    }
+
     pub(super) fn document(&self) -> &'a Document {
         self.document
     }

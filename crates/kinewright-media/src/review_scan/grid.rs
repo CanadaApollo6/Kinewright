@@ -184,11 +184,16 @@ pub(super) fn from_working(width: u32, height: u32, pixels: &[half::f16]) -> Opt
     }))
 }
 
+pub(super) struct SourceGrid {
+    pub cells: Vec<f32>,
+    pub uses_backdrop: bool,
+}
+
 /// Apply the export transform to each input pixel before box averaging.
 pub(super) fn from_hdr_working(
     frame: &crate::frame::WorkingFrame,
     luma: &crate::managed_output::ReviewLuma,
-) -> Result<Vec<f32>, MediaError> {
+) -> Result<SourceGrid, MediaError> {
     let width = frame.width as usize;
     let height = frame.height as usize;
     let (pixels, remainder) = frame.pixels.as_chunks::<4>();
@@ -201,7 +206,16 @@ pub(super) fn from_hdr_working(
             "review source has an invalid raster".into(),
         ));
     }
-    try_boxed(width, height, |x, y| luma.at(pixels[y * width + x]))
+    let mut uses_backdrop = false;
+    let cells = try_boxed(width, height, |x, y| {
+        let pixel = pixels[y * width + x];
+        uses_backdrop |= pixel[3] != half::f16::ONE;
+        luma.at(pixel)
+    })?;
+    Ok(SourceGrid {
+        cells,
+        uses_backdrop,
+    })
 }
 
 /// Converts frames without a luma plane to small RGBA pictures.

@@ -244,7 +244,9 @@ fn hdr_review_compares_delivered_luma_after_transforming_each_pixel() {
         (SdrFromHdr, white, 0.882_436_41_f64.powf(1. / 2.4)),
     ] {
         let luma = ReviewLuma::new(&management, lane).unwrap();
-        let actual = super::super::grid::from_hdr_working(&pairs(bright), &luma).unwrap();
+        let source = super::super::grid::from_hdr_working(&pairs(bright), &luma).unwrap();
+        assert_eq!(source.uses_backdrop, bright == transparent);
+        let actual = source.cells;
         assert_eq!(actual.len(), super::super::grid::CELLS);
         assert!(
             actual
