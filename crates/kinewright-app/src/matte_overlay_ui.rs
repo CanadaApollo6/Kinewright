@@ -989,7 +989,7 @@ impl MatteOverlayState {
         if target.is_none() {
             self.clip_tool = None;
             self.matte_view = false;
-            self.drag = None;
+            self.end_drag();
         }
     }
 

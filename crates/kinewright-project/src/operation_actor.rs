@@ -681,12 +681,22 @@ impl Core {
         ))
     }
     pub fn send(&self, command: Command) -> Result<(), Error> {
+        self.enqueue(command, None)
+    }
+    /// As `send`, with a receipt for this particular command. The actor
+    /// broadcasts its outcome before sending the receipt, even on refusal.
+    pub fn send_with_reply(&self, command: Command) -> Result<Receiver<Notification>, Error> {
+        let (sender, receiver) = bounded(1);
+        self.enqueue(command, Some(sender))?;
+        Ok(receiver)
+    }
+    fn enqueue(&self, command: Command, reply: Option<Sender<Notification>>) -> Result<(), Error> {
         self.sender
             .send(Message::Command(Box::new(CommandMessage {
                 command,
                 context: None,
                 permit: None,
-                reply: None,
+                reply,
             })))
             .map_err(|_| Error::Disconnected)
     }
@@ -699,15 +709,9 @@ impl Core {
     }
     pub fn request(&self, command: Command) -> Notification {
         let token = command_token(&command);
-        self.call(|reply| {
-            Message::Command(Box::new(CommandMessage {
-                command,
-                context: None,
-                permit: None,
-                reply: Some(reply),
-            }))
-        })
-        .map_err(|error| Refusal { error, token })?
+        self.send_with_reply(command)
+            .and_then(|reply| reply.recv().map_err(|_| Error::Disconnected))
+            .map_err(|error| Refusal { error, token })?
     }
     pub fn request_with_context(&self, command: Command, context: CommandContext) -> Notification {
         let token = command_token(&command);

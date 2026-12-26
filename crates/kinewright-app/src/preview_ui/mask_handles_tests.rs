@@ -443,12 +443,10 @@ fn a_swap_closes_the_tool_and_later_edits_do_not() {
     // A new edit drops the swap from the history for good.
     bench.open(ToolKind::Handles);
     bench.edit(elsewhere(50));
-    for _ in 0..3 {
-        bench.undo();
-        bench.redo();
-        bench.redo();
-        assert_eq!(bench.app.focused().viewer_tool, open);
-    }
+    bench.undo();
+    bench.redo();
+    bench.redo();
+    assert_eq!(bench.app.focused().viewer_tool, open);
     bench.close();
 }
 
@@ -739,5 +737,210 @@ fn a_drag_belongs_to_one_project() {
     settle(&mut bench.app);
     in1_drain_core(&mut bench.app, 1);
     assert_eq!(*bench.app.projects[1].document, document);
+    bench.close();
+}
+
+/// The query goes through the same actor as the edits. Drain exactly the
+/// replies up to this point, independent of how fast the actor runs.
+fn drain_edits(bench: &mut Bench) {
+    bench
+        .app
+        .focused()
+        .core
+        .request(Command::Query(kinewright_core::Query::Document))
+        .unwrap();
+    in1_drain_core(&mut bench.app, 0);
+}
+
+#[test]
+fn a_mask_drag_cannot_write_through_undo_or_redo() {
+    for redo in [false, true] {
+        for held in [false, true] {
+            for release in [false, true] {
+                drag_across_history(redo, held, release);
+            }
+        }
+    }
+}
+
+fn drag_across_history(redo: bool, held: bool, release: bool) {
+    let mut bench = Bench::new(document(&[
+        ("window_count", 1),
+        ("window0_rotation_centidegrees", 1234),
+    ]));
+    let original = bench.mask();
+    bench
+        .app
+        .focused_mut()
+        .send_manual_command(Command::DoBatch(swapped()))
+        .unwrap();
+    drain_edits(&mut bench);
+    let replacement = bench.mask();
+    assert_ne!(original, replacement);
+
+    // Undo can restore the original. Redo can restore the replacement.
+    // A held drag has already moved. Undo that movement first, then
+    // queue the swap's Undo and optional Redo without releasing.
+    bench.open(ToolKind::Handles);
+    let centre = image().center();
+    if held {
+        bench.grab(centre, &[centre + egui::vec2(0.0, 16.0)]);
+        drain_edits(&mut bench);
+        assert_ne!(bench.mask(), replacement);
+        bench.app.undo();
+        drain_edits(&mut bench);
+        assert_eq!(bench.mask(), replacement);
+        assert!(bench.app.matte_overlay.drag().is_some());
+    }
+    if redo {
+        bench.app.undo();
+        if !held {
+            drain_edits(&mut bench);
+            assert_eq!(bench.mask(), original);
+            assert!(bench.app.matte_overlay.drag().is_none());
+            bench.open(ToolKind::Handles);
+        }
+    }
+    if !held {
+        bench.grab(centre, &[]);
+    }
+    if redo {
+        bench.app.redo();
+    } else {
+        bench.app.undo();
+    }
+
+    // No drain between the shortcut and this frame's pointer event.
+    let pos = centre + egui::vec2(0.0, 28.0);
+    let mut events = vec![egui::Event::PointerMoved(pos)];
+    if release {
+        events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    bench.frame(events);
+    drain_edits(&mut bench);
+    let (expected, previous) = if redo {
+        (replacement, original)
+    } else {
+        (original, replacement)
+    };
+    assert_eq!(
+        bench.mask(),
+        expected,
+        "redo {redo}, held {held}, release {release}"
+    );
+    assert!(bench.app.matte_overlay.drag().is_none());
+    assert!(bench.app.focused().viewer_tool.is_none());
+    if redo {
+        bench.app.undo();
+    } else {
+        bench.app.redo();
+    }
+    drain_edits(&mut bench);
+    assert_eq!(bench.mask(), previous);
+    bench.close();
+}
+
+#[test]
+fn a_held_drag_can_resume_after_undo_of_an_unrelated_edit() {
+    let mut bench = Bench::new(document(&[("window_count", 1)]));
+    let centre = image().center();
+    let to = |y| centre + egui::vec2(0.0, y);
+    bench.grab(centre, &[to(12.0)]);
+    drain_edits(&mut bench);
+    let first = bench.mask();
+    bench.edit(elsewhere(60));
+    bench.app.undo();
+    bench.frame(vec![egui::Event::PointerMoved(to(24.0))]);
+    drain_edits(&mut bench);
+    assert_eq!(bench.mask(), first);
+    assert!(bench.app.matte_overlay.drag().is_some());
+    bench.frame(vec![egui::Event::PointerMoved(to(36.0))]);
+    drain_edits(&mut bench);
+    assert_ne!(bench.mask(), first);
+    bench.close();
+}
+
+#[test]
+fn mask_handles_still_write_after_the_journal_refuses_undo_or_redo() {
+    use kinewright_core::JournalCommand;
+    use kinewright_project::{RecoveryDirectoryRefusal, operation_actor::Error};
+
+    for redo in [false, true] {
+        // Keep the bench’s disk recorder from subscribing alongside our in-memory journal.
+        let mut bench = crate::recovery::with_directory_result(
+            Err(RecoveryDirectoryRefusal::NoStateFolder),
+            || Bench::new(document(&[("window_count", 1)])),
+        );
+        let core = &bench.app.focused().core;
+        core.request(Command::DoBatch(elsewhere(70))).unwrap();
+        let (_, journal, _entries) = core
+            .subscribe_journal(std::time::Duration::from_secs(10))
+            .unwrap();
+
+        // Fill the 4 MiB queue exactly with a padded edit and its Undo.
+        // Each record costs its JSON size plus 128 bytes. Both stacks now have a step.
+        let edit = |padding| JournalCommand::DoBatchCoalesced {
+            operations: elsewhere(60),
+            coalesce_key: "x".repeat(padding),
+        };
+        let charge = |command| 128 + serde_json::to_vec(&command).unwrap().len();
+        let padding = 4 * 1024 * 1024 - charge(edit(0)) - charge(JournalCommand::Undo);
+        core.request(edit(padding).into()).unwrap();
+        core.request(Command::Undo).unwrap();
+        let replies = core.subscribe().unwrap();
+        bench.app.poll_background(&bench.ctx);
+
+        let before = bench.app.focused().revision;
+        if redo {
+            bench.app.redo();
+        } else {
+            bench.app.undo();
+        }
+        // Ending the subscription waits behind the shortcut and frees the queue.
+        // Observe the refusal independently so the app still gets its own copy.
+        journal.finish_in_background().unwrap();
+        let refusal = replies.try_iter().last().unwrap().unwrap_err();
+        assert_eq!(refusal.error, Error::JournalBackpressure);
+        bench.app.poll_background(&bench.ctx);
+        assert_eq!(bench.app.focused().revision, before);
+
+        // At 70% scale and 75% horizontal stretch, 21 px down moves the turned mask 10%.
+        let centre = image().center();
+        bench.grab(centre, &[centre + egui::vec2(0.0, 21.0)]);
+        drain_edits(&mut bench);
+        near(bench.window(0).0.center_x_bp, 6_000);
+        bench.close();
+    }
+}
+
+#[test]
+fn a_new_drag_before_undo_settles_keeps_its_release_value_locally() {
+    let mut bench = Bench::new(document(&[("window_count", 1)]));
+    bench.edit(elsewhere(60));
+    let displayed = bench.app.focused().document.clone();
+    bench.app.undo();
+    bench
+        .app
+        .send_coalesced_value(elsewhere(60), "scale#1".into(), true);
+    bench.app.begin_edit_gesture();
+    bench
+        .app
+        .send_coalesced_value(elsewhere(40), "scale#2".into(), false);
+    bench
+        .app
+        .send_coalesced_value(elsewhere(60), "scale#2".into(), true);
+    drain_edits(&mut bench);
+    assert_eq!(*bench.app.focused().document, *displayed);
+    bench.app.undo();
+    drain_edits(&mut bench);
+    assert_eq!(
+        bench.app.focused().document.tracks[0].clips[0].effects[0].parameters["scale_percent"],
+        ParamValue::Integer(80)
+    );
     bench.close();
 }

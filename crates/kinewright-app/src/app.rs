@@ -3778,7 +3778,7 @@ impl KinewrightApp {
                 IncidentSubject::Project,
                 "Core actor stopped while applying the live edit",
             );
-        } else {
+        } else if !matches_document || !self.focused().history_pending() {
             self.status = format!("Applying {count} live edits\u{2026}");
         }
     }
@@ -3940,12 +3940,11 @@ impl KinewrightApp {
 
         let core_events = self
             .projects
-            .iter()
+            .iter_mut()
             .enumerate()
             .flat_map(|(project_index, project)| {
                 project
-                    .core_events
-                    .try_iter()
+                    .pending_core_events()
                     .map(move |event| (project_index, event))
             })
             .collect::<Vec<_>>();
@@ -8048,8 +8047,7 @@ pub(crate) mod in1_tests {
     /// mirror, so the production tick is pinned as well as the decision.
     pub(crate) fn in1_drain_core(app: &mut KinewrightApp, project_index: usize) {
         let events: Vec<Event> = app.projects[project_index]
-            .core_events
-            .try_iter()
+            .pending_core_events()
             .map(Result::unwrap)
             .collect();
         for event in events {

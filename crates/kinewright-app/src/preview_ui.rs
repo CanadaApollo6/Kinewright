@@ -1357,6 +1357,7 @@ impl KinewrightApp {
         }
         if let Some(drag) = self.matte_overlay.drag()
             && drag.target == context.target
+            && !self.focused().history_pending()
             && (response.dragged() || response.drag_stopped())
             && crate::inspector_ui::gesture_value_changed(response)
             && let Some(pointer) = response.interact_pointer_pos()

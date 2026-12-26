@@ -240,14 +240,26 @@ impl KinewrightApp {
                     None => !same_effect(before, &after, target),
                 }
         };
-        session.viewer_tool = session.viewer_tool.filter(|tool| !another(tool.target));
-        let drag = (self.matte_overlay.drag()).filter(|drag| drag.session_id == session.id);
-        if drag.is_some_and(|drag| another(drag.target)) {
-            self.matte_overlay.end_drag();
+        let open = session.viewer_tool;
+        session.viewer_tool = open.filter(|tool| !another(tool.target));
+        if project_index != self.focused_project {
+            return;
         }
-        if self.projects[project_index].viewer_tool.is_none()
-            && project_index == self.focused_project
+        if let Some(drag) = self.matte_overlay.drag()
+            && drag.session_id == session.id
         {
+            // The handles usually belong to the open tool. Replay a large
+            // edit only once for the same target.
+            let missing = if open.is_some_and(|tool| tool.target == drag.target) {
+                session.viewer_tool.is_none()
+            } else {
+                another(drag.target)
+            };
+            if missing {
+                self.matte_overlay.end_drag();
+            }
+        }
+        if session.viewer_tool.is_none() {
             self.matte_overlay.close_clip_tool();
         }
     }
