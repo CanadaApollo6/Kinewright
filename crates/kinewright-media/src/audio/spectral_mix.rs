@@ -242,11 +242,10 @@ impl super::AudioMixSource {
         let Some(selection) = Selection::for_run(segment.clip, span, clock, AUDIO_EDIT_RATE) else {
             return Ok(None);
         };
-        let run = super::MixRun {
-            segment: segment.clone(),
-            span,
-            child: clock,
-        };
+        let run = clock
+            .resolve(timeline, vec![segment.clone()], AUDIO_EDIT_RATE)
+            .pop()
+            .ok_or_else(short_recording)?;
         let setup = super::MixerSetup {
             output_rate: AUDIO_EDIT_RATE,
             output_channels: 2,
