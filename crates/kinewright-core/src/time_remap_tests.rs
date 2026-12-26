@@ -601,3 +601,58 @@ fn a_fractional_line_at_both_limits_stays_within_its_endpoints() {
         assert_eq!(line.position(TimeCode(at)), at * (far / span));
     }
 }
+
+#[test]
+fn fractions_reach_the_same_picture_on_an_eased_segment_in_both_directions() {
+    let mut line = fractional_line();
+    for (kind, first_visible) in [
+        (KeyframeInterpolation::Hold, 6),
+        (KeyframeInterpolation::Linear, 2),
+        (KeyframeInterpolation::EaseIn, 4),
+        (KeyframeInterpolation::EaseOut, 2),
+        (KeyframeInterpolation::EaseInOut, 3),
+    ] {
+        line.curve.keyframes[0].interpolation = kind;
+        line.check().unwrap();
+        let reverse = line.mirrored().unwrap();
+        for frame in 0..7 {
+            let expected = if frame < first_visible { 999 } else { 1000 };
+            assert_eq!(
+                line.position(TimeCode(frame)),
+                expected,
+                "{kind:?}, {frame}"
+            );
+            assert_eq!(
+                reverse.position(TimeCode(6 - frame)),
+                expected,
+                "{kind:?}, {frame}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fractions_retain_the_last_unit_on_a_long_cubic() {
+    let mut line = fractional_line();
+    let far = TIME_REMAP_FRAMES_MAX;
+    let cubic = KeyframeInterpolation::Bezier {
+        x1: 85,
+        y1: 0,
+        x2: 170,
+        y2: 255,
+    };
+    line.curve.keyframes = vec![
+        key(-far, 999, cubic),
+        key(far, 1000, KeyframeInterpolation::Linear),
+    ];
+    let parts = line.fractions.as_mut().unwrap();
+    parts.divisor = u64::MAX;
+    parts.remainders = vec![u64::MAX / 2, u64::MAX / 2 + 1];
+    line.check().unwrap();
+    // Smoothstep is exactly one half at the centre.
+    assert_eq!(line.position(TimeCode(-1)), 999);
+    assert_eq!(line.position(TimeCode(0)), 1000);
+    assert_eq!(line.position(TimeCode(1)), 1000);
+    line.fractions.as_mut().unwrap().remainders[1] -= 1;
+    assert_eq!(line.position(TimeCode(0)), 999);
+}
