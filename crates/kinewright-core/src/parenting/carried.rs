@@ -130,6 +130,8 @@ struct Change<'a> {
     new: Index<'a>,
     /// Clips there were that no longer show all they did, by track.
     cut: OnceCell<HashMap<TrackId, Vec<&'a Clip>>>,
+    /// Several candidates can follow pieces of the same freshly cut parent.
+    origins: RefCell<HashMap<ClipId, Option<&'a Clip>>>,
     /// Which cut clip each clip of a track was a part of, for tracks asked about.
     runs: RefCell<HashMap<usize, HashMap<ClipId, usize>>>,
 }
@@ -144,6 +146,7 @@ fn changes<'a>(before: &'a Document, after: &'a Document) -> impl Iterator<Item 
             old: Index::of(old),
             new: Index::of(new),
             cut: OnceCell::new(),
+            origins: RefCell::default(),
             runs: RefCell::default(),
         })
     })
@@ -165,6 +168,15 @@ impl<'a> Change<'a> {
         if let Some(was) = self.old.clip(layer.id) {
             return Some(was);
         }
+        if let Some(&found) = self.origins.borrow().get(&layer.id) {
+            return found;
+        }
+        let found = self.cut_from(layer);
+        self.origins.borrow_mut().insert(layer.id, found);
+        found
+    }
+
+    fn cut_from(&self, layer: &Clip) -> Option<&'a Clip> {
         let (track, _) = self.new.place(layer.id)?;
         let left_of = |whole: &Clip| self.new.clip(whole.id);
         let cut = self.cut.get_or_init(|| {
@@ -187,58 +199,63 @@ impl<'a> Change<'a> {
             .get(&self.new.timeline.tracks[track].id)?
             .iter()
             .copied())
-        .filter(|whole| {
+        .filter_map(|whole| {
             if !shows_the_same(whole, layer) {
-                return false;
+                return None;
             }
             let left = left_of(whole);
             match (&whole.time_remap, &layer.time_remap) {
                 (Some(a), Some(b)) => {
-                    let Some(start) = ramp_offset(a, b) else {
-                        return false;
-                    };
+                    let start = ramp_offset(a, b)?;
                     let end = start + b.duration.0;
-                    start >= 0
-                        && end <= a.duration.0
-                        && left.is_none_or(|left| {
-                            left.time_remap.as_ref().is_some_and(|rest| {
-                                ramp_offset(a, rest)
-                                    .is_some_and(|at| at + rest.duration.0 <= start || end <= at)
-                            })
-                        })
+                    if start < 0 || end > a.duration.0 {
+                        return None;
+                    }
+                    let adjoining = if let Some(left) = left {
+                        let rest = left.time_remap.as_ref()?;
+                        let at = ramp_offset(a, rest)?;
+                        let until = at + rest.duration.0;
+                        if until > start && end > at {
+                            return None;
+                        }
+                        until == start || end == at
+                    } else {
+                        false
+                    };
+                    let shift = layer.timeline_start.0 - whole.timeline_start.0;
+                    Some((whole, adjoining, shift.abs_diff(start)))
                 }
-                (None, None) => {
-                    whole.source_range.start <= shown.start
-                        && shown.end <= whole.source_range.end
-                        && left.is_none_or(|left| {
-                            left.source_range.end <= shown.start
-                                || shown.end <= left.source_range.start
-                        })
-                }
-                _ => false,
+                (None, None) => (whole.source_range.start <= shown.start
+                    && shown.end <= whole.source_range.end
+                    && left.is_none_or(|left| {
+                        left.source_range.end <= shown.start || shown.end <= left.source_range.start
+                    }))
+                .then_some((whole, false, 0)),
+                _ => None,
             }
         });
         let first = candidates.next()?;
-        // Identical freezes can leave indistinguishable tails. The original
-        // parent still identifies a clip moved onto its neighbour's old span.
-        // Among siblings prefer the one whose keys moved the fewest frames.
-        let Some(part) = &layer.time_remap else {
-            return Some(first);
+        if layer.time_remap.is_none() {
+            return Some(first.0);
+        }
+        let Some(second) = candidates.next() else {
+            return Some(first.0);
         };
-        let offset = part.curve.keyframes.first()?.at.0;
-        std::iter::once(first)
+        // Two freezes can show exactly the same frame. A split can hand a
+        // child to the next part of its parent, and a moved tail can be
+        // closer to a different freeze. Match the parent and the surviving
+        // side of the cut before using the old timeline position.
+        [first, second]
+            .into_iter()
             .chain(candidates)
-            .min_by_key(|whole| {
-                let distance = whole
-                    .time_remap
-                    .as_ref()
-                    .and_then(|curve| curve.curve.keyframes.first())
-                    .map_or(u64::MAX, |key| {
-                        let elapsed = layer.timeline_start.0 - whole.timeline_start.0;
-                        elapsed.abs_diff(key.at.0 - offset)
-                    });
-                (whole.parent != layer.parent, distance)
+            .min_by_key(|(whole, adjoining, distance)| {
+                let same_parent = match (whole.parent.as_deref(), layer.parent.as_deref()) {
+                    (Some(a), Some(b)) => self.same_link(*a, *b),
+                    (a, b) => a == b,
+                };
+                (!same_parent, !*adjoining, *distance)
             })
+            .map(|(whole, _, _)| whole)
     }
 
     /// What carried a layer before, with the new values of any parent that was
