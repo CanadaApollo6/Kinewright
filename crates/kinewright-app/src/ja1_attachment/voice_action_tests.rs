@@ -90,10 +90,14 @@ fn fixture(hosted: bool) -> (TempDirectory, Ja1Attachment, VoiceTakeTarget) {
     (temp, app, target)
 }
 
+fn take_wav() -> Vec<u8> {
+    wav(&vec![-0.125; 9602]).unwrap()
+}
+
 fn take(target: &VoiceTakeTarget) -> Action {
     Action::ApplyVoiceTake {
         target: target.clone(),
-        wav: Arc::new(wav(&vec![-0.125; 9602]).unwrap()),
+        wav: Arc::new(take_wav()),
     }
 }
 
@@ -165,6 +169,63 @@ fn hosted_retry_after_a_lost_grant_replaces_the_cut_once() {
     check_publication(&mut app, &before);
 }
 
+fn staged_take(project: &std::path::Path) -> PathBuf {
+    project
+        .with_extension("kinewright-assets")
+        .join("studio/objects")
+        .join(kinewright_media::sha256_bytes(&take_wav()))
+}
+
+fn change_staged_take(project: &std::path::Path) {
+    let object = staged_take(project);
+    let mut changed = std::fs::read(&object).unwrap();
+    assert_eq!(changed, take_wav());
+    changed[44] ^= 1;
+    std::fs::write(object, changed).unwrap();
+}
+
+fn check_changed_take(lost_reply: bool) {
+    let (_temp, mut app, target) = fixture(true);
+    let before = document(&app);
+    let history = app.owner.core().export_history().unwrap();
+    let project = app.project_path().unwrap();
+    let proxy = lost_reply.then(|| {
+        app.host
+            .as_mut()
+            .unwrap()
+            .drop_http_reply("prepare_voice_take", false)
+    });
+    if let Some(proxy) = &proxy {
+        assert!(app.apply(take(&target)).is_err());
+        assert!(proxy.dropped.load(std::sync::atomic::Ordering::Acquire));
+        change_staged_take(&project);
+        assert!(app.apply(Action::Retry).is_err());
+    } else {
+        app.before_host_reply = Some(|reply| {
+            change_staged_take(reply.status.association.as_ref().unwrap());
+        });
+        assert!(app.apply(take(&target)).is_err());
+    }
+    app.poll_host();
+    assert!(app.read_only());
+    assert_eq!(app.owner.core().export_history().unwrap(), history);
+    assert!(app.imported_media.is_none());
+    assert_eq!(app.host.as_ref().unwrap().pending_count(), 0);
+    std::fs::write(staged_take(&project), take_wav()).unwrap();
+    app.apply(Action::Retry).unwrap();
+    check_publication(&mut app, &before);
+}
+
+#[test]
+fn hosted_retry_refuses_a_changed_take_until_restored() {
+    check_changed_take(true);
+}
+
+#[test]
+fn hosted_apply_refuses_a_changed_take_until_restored() {
+    check_changed_take(false);
+}
+
 #[test]
 fn stale_take_is_refused_before_freezing_either_writer() {
     for hosted in [false, true] {
@@ -186,7 +247,7 @@ fn an_incomplete_or_misdirected_grant_cannot_import_or_edit() {
     type AlterReply = fn(&mut kinewright_agent::writer_host::HostReply);
     let (_temp, mut app, target) = fixture(true);
     let before = document(&app);
-    let changes: [AlterReply; 4] = [
+    let changes: [AlterReply; 5] = [
         |reply| reply.owned_voice_take = None,
         |reply| reply.owned_voice_take.as_mut().unwrap().clip = ClipId(2),
         |reply| {
@@ -198,6 +259,7 @@ fn an_incomplete_or_misdirected_grant_cannot_import_or_edit() {
                 .content_sha256 = Some("0".repeat(64));
         },
         |reply| reply.status.frozen = true,
+        |reply| reply.manual_lease.as_mut().unwrap().generation += 1,
     ];
     for change in changes {
         app.before_host_reply = Some(change);

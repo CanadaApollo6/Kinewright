@@ -173,6 +173,22 @@ fn lost_voice_take_grant_replays_once_and_certifies_one_manual_batch() {
         conflict.error.as_ref().map(|e| e.code.as_str()),
         Some("operation_changed")
     );
+    let object = temp
+        .path("a.kinewright-assets/studio/objects")
+        .join(kinewright_media::sha256_bytes(&bytes));
+    let mut changed = std::fs::read(&object).unwrap();
+    assert_eq!(changed, bytes);
+    changed[44] ^= 1;
+    std::fs::write(&object, changed).unwrap();
+    let refused = foreground_request(&host, &editor, prepare(&bytes), Some(2), true);
+    assert_eq!(
+        refused.error.as_ref().map(|error| error.code.as_str()),
+        Some("operation_changed")
+    );
+    assert!(refused.manual_lease.is_none() && refused.manual_inputs.is_none());
+    assert!(refused.owned_media.is_none() && refused.owned_voice_take.is_none());
+    assert_eq!(state(&host), before_retry);
+    std::fs::write(&object, &bytes).unwrap();
     let grant = accepted(editor.request_operation(prepare(&bytes), Some(2)).unwrap());
     assert_original_foreground(grant.clone(), &original, "same certificate on retry");
     assert_eq!(state(&host), before_retry);
@@ -187,6 +203,7 @@ fn lost_voice_take_grant_replays_once_and_certifies_one_manual_batch() {
     assert!(inputs.entries.iter().any(|e| e.matches_media_asset(&take)));
     let renewed = grant.manual_lease.unwrap();
     assert_eq!(renewed.generation, lease.generation + 1);
+    let replay = prepare(&bytes);
     let gui = Core::peer_for_test(snapshot.history).unwrap();
     let replica = Ja1EditingSession::new(temp.root(), &gui, StorageLimits::default()).unwrap();
     let permit = replica
@@ -212,6 +229,8 @@ fn lost_voice_take_grant_replays_once_and_certifies_one_manual_batch() {
             .unwrap(),
     );
     assert_eq!(committed.manual_ack.len(), 1);
+    let spent = foreground_request(&host, &editor, replay, Some(2), true);
+    assert!(spent.error.is_some() && spent.manual_lease.is_none());
     let owner = host.owner.upgrade().unwrap();
     let owner = owner.lock().unwrap();
     let document = document_for_test(owner.core());
