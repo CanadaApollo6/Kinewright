@@ -438,6 +438,7 @@ impl Control {
 }
 
 mod comparison;
+mod sample_inspector;
 pub use comparison::{ComparisonPlayer, ComparisonSide, ComparisonSource, PreparedComparison};
 
 /// Media ports bound to one originating session's authority.
