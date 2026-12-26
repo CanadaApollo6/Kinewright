@@ -542,7 +542,7 @@ fn match_checks_the_rendered_layers_of_both_shots() {
         doc.tracks.push(overlay);
         let mut doc = Arc::new(doc);
         let result = plan_shot_match(&doc, TimelineRevision(7), &analysis, &args);
-        let error = result.err().expect("HDR plate entered an SDR shot match");
+        let error = result.expect_err("HDR plate entered an SDR shot match");
         assert_eq!(error.code(), "scope_incomparable");
         assert_eq!(error.details()["asset_id"], 3);
         assert_eq!(error.details()["clip_id"], 3);
