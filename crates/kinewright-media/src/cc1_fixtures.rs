@@ -3242,6 +3242,7 @@ pub(crate) fn simple_document(asset: MediaAsset, resolution: (u32, u32)) -> Docu
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         }],
         media_pool: vec![asset],

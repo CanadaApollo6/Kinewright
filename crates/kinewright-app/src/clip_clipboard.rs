@@ -185,7 +185,10 @@ impl KinewrightApp {
         }
         let document = Arc::clone(session.view());
         let (timeline, expected) = (session.open_timeline(), session.revision);
-        let checked = plan.and_then(|plan| {
+        let playhead_now = session.position;
+        let checked = plan.and_then(|mut plan| {
+            plan.operations =
+                crate::parent_ui::letting_go(&document, playhead_now, plan.operations);
             pasted(&document, &plan)?;
             Ok(plan)
         });

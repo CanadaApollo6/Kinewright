@@ -38,6 +38,7 @@ mod media_bin;
 mod media_workflow;
 mod mixer_pane_ui;
 mod mixer_ui;
+mod parent_ui;
 mod performance;
 mod presenter;
 mod preview_ui;

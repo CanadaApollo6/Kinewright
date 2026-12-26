@@ -462,6 +462,7 @@ fn check_label(check: FormatCheck) -> &'static str {
         FormatCheck::MotionTrack => "Motion track",
         FormatCheck::TrackMatte => "Track matte",
         FormatCheck::TitleFit => "Text does not fit",
+        FormatCheck::Parent => "Parent",
     }
 }
 

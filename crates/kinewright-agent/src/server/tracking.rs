@@ -64,6 +64,9 @@ impl KinewrightMcp {
         }
         let parameter =
             |name: &str, neutral: i64| effect.integer_parameter_at(name, start).unwrap_or(neutral);
+        if let Some(refused) = follows_another(clip) {
+            return Ok(refused);
+        }
         let seed_transform = resolve_layer_transform_at(effect_chain(clip), start);
         let stored_center_percent = [
             parameter("center_x_percent", 50).clamp(0, 100),
@@ -594,6 +597,9 @@ impl KinewrightMcp {
         let Some(first_local) = sample_frames.first().copied() else {
             return Ok(error_text("tracking requires at least one sample"));
         };
+        if let Some(refused) = follows_another(clip) {
+            return Ok(refused);
+        }
         let transform = match resolve_static_layer_transform(effect_chain(clip), &sample_frames) {
             Ok(transform) => transform,
             Err(unsupported) => {
@@ -1020,6 +1026,9 @@ impl KinewrightMcp {
         let max_width = args.max_width.unwrap_or(DEFAULT_TRACKING_WIDTH);
         if !(64..=512).contains(&max_width) {
             return Ok(error_text("max_width must be in 64..=512"));
+        }
+        if let Some(refused) = follows_another(clip) {
+            return Ok(refused);
         }
         let seed_transform = resolve_layer_transform_at(effect_chain(clip), start);
         let seed_center_percent = match composite_seed_percent(
@@ -1733,6 +1742,16 @@ impl LayerTransform {
             )
         })
     }
+}
+
+/// Tracking reads a layer's own transform to place what it finds, which is not
+/// where a layer is that follows another clip.
+fn follows_another(clip: &Clip) -> Option<CallToolResult> {
+    clip.parent.as_ref()?;
+    Some(error_text(format!(
+        "clip {} follows another clip or has a parent offset, so a tracked place cannot be stored on it; clear them first with set_clip_parent",
+        clip.id
+    )))
 }
 
 /// A layer-transform parameter that moves across the tracked range.

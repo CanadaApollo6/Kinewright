@@ -26,6 +26,7 @@ use kinewright_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    carrier::uncarried,
     compositor::{GpuContext, LayerParams, params_for_at},
     decode::{backend, color_description_from_decoder, managed_filter_graph},
     locator::DenyLocatorOpens,
@@ -1793,6 +1794,8 @@ fn build_overlay_schedule(
     })
 }
 
+/// How much of an overlay's own picture shows. Its parents move it and hide
+/// nothing.
 fn overlay_visibility_score(
     document: &Document,
     clip: &Clip,
@@ -1800,7 +1803,7 @@ fn overlay_visibility_score(
 ) -> Result<f32, String> {
     let mut transition = transition_render_params(clip, project_at);
     if let ClipContent::Title(title) = &clip.content {
-        transition.alpha *= title_alpha(document, clip, title, project_at)
+        transition.alpha *= title_alpha(document.timeline(), clip, title, project_at)
             .map_err(|error| format!("overlay title alpha evaluation failed: {error}"))?;
     }
     let local = TimeCode(project_at.0.saturating_sub(clip.timeline_start.0));
@@ -2446,10 +2449,21 @@ pub(crate) fn is_transformed(params: &LayerParams) -> bool {
         || params.rotation != 0.0
         || params.offset_x != 0.0
         || params.offset_y != 0.0
+        || params.carrier_on != 0.0
 }
 
 #[allow(clippy::float_cmp)]
-pub(crate) fn quad_uv(params: &LayerParams, ndc: [f32; 2]) -> [f32; 2] {
+pub(crate) fn quad_uv(params: &LayerParams, mut ndc: [f32; 2]) -> [f32; 2] {
+    if params.carrier_on != 0.0 {
+        // Without an area it covers no pixel.
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "the renderer works in single precision"
+        )]
+        let back = uncarried(params.carrier, ndc.map(f64::from))
+            .map_or([f32::MAX; 2], |point| point.map(|side| side as f32));
+        ndc = back;
+    }
     let anchor = [params.anchor_x * 2.0 - 1.0, 1.0 - params.anchor_y * 2.0];
     let mut rel = [
         ndc[0] - anchor[0] - params.offset_x,

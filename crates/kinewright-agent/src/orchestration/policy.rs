@@ -5,7 +5,8 @@
 //! `effect:2:3` (clip then effect), `asset:4`, `bus:5`, `mix:1`, `marker:6`,
 //! `bin:7`, `string_out:8`, `sync_group:9`, `lut:10`, `composite:11`, or
 //! `document`. An edit inside a composite shot needs that shot's
-//! `composite:11` and everything the same edit needs outside one. Tracks use
+//! `composite:11` and everything the same edit needs outside one. An edit that
+//! moves a clip needs every layer that follows it. Tracks use
 //! `track:1`; the routing closure uses `track:1` and `bus:5`. Fields use model
 //! names such as `clip.audio_gain_tenth_db`, `track.clips`, `mix.gain_tenth_db`,
 //! `effect.parameters.percent`, and `effect.keyframes.percent`. Collection
@@ -20,8 +21,8 @@ use std::{
 };
 
 use kinewright_core::{
-    AudioBusId, Clip, ClipId, ColorNodeKind, CompositeId, CompositeShot, Document, Effect,
-    EffectId, MAIN_TIMELINE, Operation, Track, TrackId, TrackKind, apply_batch,
+    AudioBusId, CarriedLayers, Clip, ClipId, ColorNodeKind, CompositeId, CompositeShot, Document,
+    Effect, EffectId, MAIN_TIMELINE, Operation, Track, TrackId, TrackKind, apply_batch,
     effect_compatibility_stage, effect_descriptor, is_audio_effect,
 };
 use serde::Serialize;
@@ -93,6 +94,7 @@ operation_names! {
     MakeComposite => "make_composite", BreakComposite => "break_composite",
     InComposite => "in_composite", SetClipTrackMatte => "set_clip_track_matte",
     SetProjectFormat => "set_project_format",
+    SetClipParent => "set_clip_parent",
 }
 
 #[derive(Clone, Copy)]
@@ -923,6 +925,16 @@ impl TaskPolicy {
                 }
                 self.fields(&["clip.track_matte"])?;
             }
+            // The parent does not change, and a clip that was followed may be
+            // let go of by whoever may change the clip that follows it.
+            Operation::SetClipParent { clip, parent, .. } => {
+                self.allow(Domain::Motion)?;
+                self.clip(document, *clip, tracks)?;
+                if let Some(parent) = parent {
+                    self.clip(document, *parent, tracks)?;
+                }
+                self.fields(&["clip.parent"])?;
+            }
             // Judged as the edit it wraps, on the shot's own timeline. Naming
             // the shot is required on top, never instead.
             Operation::InComposite {
@@ -977,19 +989,40 @@ impl TaskPolicy {
         after: &Document,
         tracks: &mut BTreeSet<TrackId>,
     ) -> Result<(), String> {
+        let layers = CarriedLayers::between(before, after);
         let shots = changed_shots(before, after);
         let carried = if shots.is_empty() {
             BTreeSet::new()
         } else {
             carried_effects(before, after)
         };
-        self.validate_timeline_changes(before, after, tracks, &carried)?;
+        let repointed = &layers.repointed;
+        self.validate_timeline_changes(before, after, tracks, &carried, repointed)?;
         for id in shots {
             self.shot(id)?;
             let (before, after) = shot_pair(before, after, id)?;
-            self.validate_timeline_changes(&before, &after, tracks, &carried)?;
+            self.validate_timeline_changes(&before, &after, tracks, &carried, repointed)?;
         }
+        self.validate_carried(after, &layers.moved)?;
         self.validate_showing(before, after)
+    }
+
+    /// An edit that moves a clip takes along everything that follows it, so it
+    /// needs each of those layers and their tracks as well.
+    fn validate_carried(&self, after: &Document, moved: &[ClipId]) -> Result<(), String> {
+        let mut left: BTreeSet<_> = moved.iter().copied().collect();
+        for id in timeline_ids(after) {
+            if left.is_empty() {
+                break;
+            }
+            let view = opened(after, id)?;
+            for clip in view.timeline().video_clips() {
+                if left.remove(&clip.id) {
+                    self.clip(&view, clip.id, &mut BTreeSet::new())?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// An edit inside a shot changes every clip that shows it, through any shots
@@ -1129,9 +1162,19 @@ impl TaskPolicy {
         after: &Document,
         tracks: &mut BTreeSet<TrackId>,
         carried: &BTreeSet<String>,
+        repointed: &[ClipId],
     ) -> Result<(), String> {
-        let old = timeline_objects(before)?;
-        let new = timeline_objects(after)?;
+        let mut old = timeline_objects(before)?;
+        let mut new = timeline_objects(after)?;
+        // A cut gave these another part of the clip they followed, which leaves
+        // them where they were.
+        for clip in repointed {
+            for objects in [&mut old, &mut new] {
+                if let Some(clip) = objects.get_mut(&format!("clip:{clip}")) {
+                    clip.remove("parent");
+                }
+            }
+        }
         for key in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
             let left = old.get(key);
             let right = new.get(key);
@@ -1571,6 +1614,7 @@ const FIELDS: &[(&str, &[&str])] = &[
             "blend_mode",
             "picture_only",
             "track_matte",
+            "parent",
         ],
     ),
     ("effect", &["id", "name", "enabled", "enabled_curve"]),
@@ -2089,6 +2133,8 @@ mod tests {
             },
         }
     }
+
+    mod followers;
 
     fn audio(clip: u64, gain: i32) -> Operation {
         Operation::SetClipAudio {
@@ -3539,5 +3585,53 @@ mod tests {
         }
         allowed.scope.tracks.remove("track:5");
         assert!(allowed.validate_batch(&document, &[set(5)]).is_err());
+    }
+
+    /// Following a clip needs both in scope. Letting go of it needs only the one
+    /// that followed.
+    #[test]
+    fn a_parent_needs_both_clips_and_clearing_it_only_the_child() {
+        let mut document = fixture();
+        let parent = document.next_clip_id().unwrap();
+        let track = Track {
+            id: TrackId(4),
+            kind: TrackKind::Video,
+            name: None,
+            sync_lock: true,
+            clips: vec![],
+        };
+        let solid = Operation::AddSolidClip {
+            track: TrackId(4),
+            timeline_start: TimeCode(0),
+            duration: TimeCode(10),
+            color: kinewright_core::SolidColor { r: 9, g: 9, b: 9 },
+        };
+        apply_batch(&mut document, &[Operation::AddTrack { track }, solid]).unwrap();
+        let link = |parent| Operation::SetClipParent {
+            clip: ClipId(1),
+            parent,
+            keep_at: None,
+            offset: None,
+        };
+        let (follow, clear) = ([link(Some(parent))], [link(None)]);
+        let name = format!("clip:{parent}");
+        let mut allowed = policy(&document, Role::Motion);
+        allowed.scope.tracks.insert("track:4".to_owned());
+        allowed.scope.objects.insert(name.clone());
+        allowed.validate_batch(&document, &follow).unwrap();
+        for scope in [&name, "clip:1"] {
+            let mut without = allowed.clone();
+            without.scope.objects.remove(scope);
+            assert!(without.validate_batch(&document, &follow).is_err());
+        }
+        let mut without = allowed.clone();
+        without.scope.fields.remove("clip.parent");
+        assert!(without.validate_batch(&document, &follow).is_err());
+
+        link(Some(parent)).apply(&mut document).unwrap();
+        allowed.scope.objects.remove(&name);
+        allowed.validate_batch(&document, &clear).unwrap();
+        allowed.scope.objects.remove("clip:1");
+        assert!(allowed.validate_batch(&document, &clear).is_err());
     }
 }

@@ -228,6 +228,7 @@ fn plan_shot(
         };
         Some(set.inside(composite))
     }));
+    operations.extend(links(shot, &copied).map(|link| link.inside(composite)));
     operations.extend(shot.markers.iter().map(|marker| {
         Operation::AddMarker {
             marker: marker.clone(),
@@ -360,6 +361,26 @@ fn template(document: &Document, source: CompositeId) -> Result<&CompositeShot, 
     Ok(shot)
 }
 
+/// Links between the copies of layers, with the offsets of the originals.
+fn links<'a>(
+    shot: &'a CompositeShot,
+    copied: &'a BTreeMap<ClipId, ClipId>,
+) -> impl Iterator<Item = Operation> + 'a {
+    layers(shot).filter_map(|layer| {
+        let link = layer.parent.as_deref()?;
+        let parent = match link.clip {
+            Some(parent) => Some(*copied.get(&parent)?),
+            None => None,
+        };
+        Some(Operation::SetClipParent {
+            clip: *copied.get(&layer.id)?,
+            parent,
+            keep_at: None,
+            offset: Some(link.offset),
+        })
+    })
+}
+
 fn check_layer(clip: &Clip) -> Result<(), String> {
     match clip.content {
         ClipContent::Title(_) | ClipContent::Solid(_) | ClipContent::Adjustment => {}
@@ -392,6 +413,7 @@ fn check_layer(clip: &Clip) -> Result<(), String> {
         enabled_curve: clip.enabled_curve.clone(),
         blend_mode: clip.blend_mode,
         track_matte: clip.track_matte,
+        parent: clip.parent.clone(),
         ..Clip::showing(
             clip.id,
             clip.content.clone(),

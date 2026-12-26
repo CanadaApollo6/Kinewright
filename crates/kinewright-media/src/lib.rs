@@ -202,6 +202,9 @@ mod mo5_fixtures;
 mod multicam_fixtures;
 #[cfg(test)]
 mod multicam_tests;
+/// Layers that follow others, against the CPU reference.
+#[cfg(test)]
+mod parenting_fixtures;
 #[cfg(test)]
 mod paste_fixtures;
 /// PF1 W-0/W-1: the shared performance workloads (MO2 R28's and PF1's).
@@ -299,6 +302,8 @@ pub use timeline::{
     TimelineVisualLayer, TransitionCoverage, TransitionRenderParams, enabled_clip_runs,
     timeline_audio_segments, timeline_source_at, video_layers_at, visual_layers_at,
 };
+mod carrier;
+pub use carrier::Carrier;
 mod data_dir;
 pub use data_dir::{data_subdirectory, default_data_dir};
 pub use transcript::{

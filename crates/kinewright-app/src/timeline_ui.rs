@@ -1239,6 +1239,12 @@ impl KinewrightApp {
                     ui.close();
                 }
             }
+            let item = ui.button("New controller");
+            crate::mixer_ui::record_strip_rect("New controller", item.rect);
+            if item.clicked() {
+                self.add_controller();
+                ui.close();
+            }
         });
         crate::mixer_ui::record_strip_rect("timeline_add_layer", menu.response.rect);
     }
@@ -1317,8 +1323,13 @@ impl KinewrightApp {
             return;
         };
         let session = self.focused();
-        match crate::selection::delete_operations(session.view(), &session.selection(), ripple) {
-            Ok(operations) => self.send_operations(operations),
+        match crate::selection::delete_operations(
+            session.view(),
+            &session.selection(),
+            ripple,
+            session.position,
+        ) {
+            Ok(operations) => self.send_planned_operations(operations),
             Err(error) => {
                 self.note_label(
                     LabelIncident::Operations,
@@ -1737,6 +1748,7 @@ impl KinewrightApp {
                     // While a drag is held, every lane shows what releasing it
                     // would produce.
                     let document = Arc::clone(&drag.shown);
+                    let placed = crate::parent_ui::PlacedClips::on(document.timeline());
                     for (lane_index, track_index) in lanes.iter().copied().enumerate() {
                         let Some(track) = document.tracks.get(track_index) else {
                             continue;
@@ -2385,7 +2397,7 @@ impl KinewrightApp {
                                 (ClipContent::Adjustment | ClipContent::Solid(_), _) => {
                                     paint_generated_clip(
                                         &painter,
-                                        &clip.content,
+                                        clip,
                                         draw_rect,
                                         body.hovered() || left.hovered() || right.hovered(),
                                         selected,
@@ -2428,6 +2440,7 @@ impl KinewrightApp {
                             crate::track_matte_ui::paint_clip_badge(
                                 &painter, &document, clip, draw_rect,
                             );
+                            crate::parent_ui::paint_clip_badge(&painter, &placed, clip, draw_rect);
                             if let Some(band) = envelope_kind
                                 .filter(|_| envelope_shown)
                                 .and_then(|kind| envelope_band_rect(draw_rect, kind))
@@ -3149,7 +3162,7 @@ fn add_track_items(ui: &mut egui::Ui, document: &Document) -> Option<Vec<Operati
     chosen
 }
 
-const fn empty_track(id: TrackId, kind: TrackKind) -> kinewright_core::Track {
+pub(crate) const fn empty_track(id: TrackId, kind: TrackKind) -> kinewright_core::Track {
     kinewright_core::Track {
         id,
         kind,
@@ -3608,13 +3621,16 @@ fn paint_title_clip(
 /// MO2 R26: an adjustment (labelled wash) or a solid (its own colour).
 fn paint_generated_clip(
     painter: &egui::Painter,
-    content: &ClipContent,
+    clip: &Clip,
     rect: egui::Rect,
     hovered: bool,
     selected: bool,
     dragging: bool,
 ) {
-    let (fill, label) = match content {
+    let (fill, label) = match &clip.content {
+        ClipContent::Solid(_) if crate::parent_ui::is_controller(clip) => {
+            (color::SURFACE_RAISED, "Controller")
+        }
         ClipContent::Solid(color) => (egui::Color32::from_rgb(color.r, color.g, color.b), "Solid"),
         _ if dragging || hovered => (color::SURFACE_ACTIVE, "Adjustment"),
         _ => (color::SURFACE_RAISED, "Adjustment"),
@@ -5443,6 +5459,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
         Document {
             investigator: None,
@@ -5776,6 +5793,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 },
                 Clip {
                     enabled: true,
@@ -5796,6 +5814,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 },
             ],
         });
@@ -7628,6 +7647,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
         let second =
             map_project_duration_to_source(TimeCode::ZERO, TimeCode(30), asset_fps, project_fps)
@@ -7960,6 +7980,7 @@ mod tests {
                         audio_gain_curve: None,
                         blend_mode: kinewright_core::BlendMode::Normal,
                         track_matte: None,
+                        parent: None,
                     }],
                 },
             ],
@@ -8504,6 +8525,7 @@ pub(crate) mod mo2_tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         }
     }
 

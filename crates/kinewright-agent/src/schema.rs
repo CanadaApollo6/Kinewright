@@ -369,6 +369,7 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::SetClipTrackMatte { .. } => "set_clip_track_matte",
         Operation::PasteClips { .. } => "paste_clips",
         Operation::SetProjectFormat { .. } => "set_project_format",
+        Operation::SetClipParent { .. } => "set_clip_parent",
     }
 }
 
@@ -613,6 +614,7 @@ fn operation_tool(
         "InComposite" => ", editing inside a composite shot with one ordinary operation".to_owned(),
         "SetClipTrackMatte" => ", giving a clip the shape of another video track: a track matte, such as footage showing through title letters. A null matte is the only clear, and an omitted one is an error".to_owned(),
         "SetProjectFormat" => ", setting the project's picture size and frame rate".to_owned(),
+        "SetClipParent" => ", making a clip follow another one, so that it moves, turns and scales with it: layer parenting. A null parent is the only clear".to_owned(),
         _ => String::new(),
     };
     let mut description = format!(
@@ -793,6 +795,9 @@ fn operation_tool(
         ),
         "SetProjectFormat" => description.push_str(
             " get_timeline_state shows the current size and fps. Send both, repeating the one that stays. Sides are even, from 16 to 8192. Composite shots that had the old size follow; others keep theirs. Positions and scales stay the same share of the frame. Footage is stretched over a frame of another shape unless keep_shapes is true, which crops it. preview.size_change of the prepared plan lists the clips this stretches or crops, the layers that move, and what to check afterwards. The rate changes only while the project has no clips, markers, motion tracks or synced cameras. The person is asked before the format of a project with clips changes.",
+        ),
+        "SetClipParent" => description.push_str(
+            " parent is a clip on a video track of the same timeline. Only its transform is inherited, not its opacity, switch or transition, and it is read at the frame shown, also outside the parent's own range. keep_at is a timeline frame at which the clip stays where it is on screen; a fixed offset is stored and the clip's own values and keys stay as they are. With a null keep_at any offset is dropped, and the clip may jump. Send both fields every time. A clip cannot follow itself, directly or through others, and at most 16 parents follow one another. A clip that others follow cannot be deleted: first clear their parents. preview.out_of_step of a prepared plan names layers that it moves in time against a parent with keys. For a parent without a picture, use a solid clip with an opacity effect at 0.",
         ),
         _ => {}
     }
@@ -1223,6 +1228,7 @@ mod tests {
                 // MO5, track mattes.
                 "set_clip_track_matte",
                 "set_project_format",
+                "set_clip_parent",
             ]
         );
         for definition in tools {
@@ -2653,6 +2659,37 @@ audio_true_peak_limiter.",
             matte(serde_json::json!({"track": 2, "clip": 5})),
         ] {
             assert!(decode_operation("set_clip_track_matte", object(arguments)).is_err());
+        }
+    }
+
+    /// Layer parenting: both fields have to be said, and null is the only way
+    /// to clear either.
+    #[test]
+    fn a_parent_decodes_and_only_null_clears_it() {
+        let object = |value: serde_json::Value| value.as_object().unwrap().clone();
+        for (parent, keep_at) in [(Some(4), Some(30)), (Some(4), None), (None, Some(-2))] {
+            let arguments = serde_json::json!({
+                "expected_revision": 3, "clip": 9, "parent": parent, "keep_at": keep_at
+            });
+            assert_eq!(
+                decode_operation("set_clip_parent", object(arguments))
+                    .unwrap()
+                    .operation,
+                Operation::SetClipParent {
+                    clip: ClipId(9),
+                    parent: parent.map(ClipId),
+                    keep_at: keep_at.map(kinewright_core::TimeCode),
+                    offset: None,
+                }
+            );
+        }
+        for arguments in [
+            serde_json::json!({"expected_revision": 3, "clip": 9, "parent": 4}),
+            serde_json::json!({"expected_revision": 3, "clip": 9, "keep_at": 4}),
+            serde_json::json!({"expected_revision": 3, "parent": 9, "keep_at": 4}),
+            serde_json::json!({"expected_revision": 3, "clip": 9, "parent": 4, "keep_at": 1, "x": 1}),
+        ] {
+            assert!(decode_operation("set_clip_parent", object(arguments)).is_err());
         }
     }
 }

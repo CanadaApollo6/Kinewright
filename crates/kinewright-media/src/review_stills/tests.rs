@@ -318,6 +318,7 @@ fn s5_c6_decode_stills_page_emits_decoded_and_reference_stills_with_bound_pts() 
                     enabled_curve: None,
                     blend_mode: BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             },
             Track {
@@ -344,6 +345,7 @@ fn s5_c6_decode_stills_page_emits_decoded_and_reference_stills_with_bound_pts() 
                     enabled_curve: None,
                     blend_mode: BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             },
         ],
@@ -484,6 +486,7 @@ fn s5_c6_fix1_stills_page_seeks_instead_of_decoding_from_frame_zero() {
                 enabled_curve: None,
                 blend_mode: BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         }],
         ..Document::default()
