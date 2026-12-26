@@ -1183,3 +1183,75 @@ fn a_shared_point_preserves_independent_points_on_unequally_trimmed_recordings()
         assert_eq!(document, original);
     }
 }
+
+#[test]
+fn a_point_past_the_sound_cannot_change_an_earlier_picture() {
+    let mut document = project();
+    document.fps = Rational::new(30_000, 1_001).unwrap();
+    document.media_pool[0].fps = document.fps;
+    document.media_pool[1].fps = Rational::new(24, 1).unwrap();
+    let picture = place(&mut document, V1, 1, 0, 400);
+    let sound = place(&mut document, A1, 2, 0, 300);
+    apply(
+        &mut document,
+        &Operation::LinkClips {
+            clips: vec![picture, sound],
+        },
+    );
+    let original = document.clone();
+    let frames = shown(&original);
+    let check = |document: &Document| {
+        let actual = shown(document);
+        for (time, original) in &frames {
+            assert_eq!(actual.get(time), Some(original), "{time:?}");
+        }
+        assert_eq!(actual.len(), frames.len());
+    };
+    for at in [748, 753] {
+        edit_speed_line(&mut document, |line| {
+            line.add_point(TimeCode(at)).unwrap();
+        });
+        check(&document);
+    }
+    for at in [753, 748] {
+        remove_speed_point(&mut document, at);
+        check(&document);
+    }
+    assert_eq!(document, original);
+}
+
+#[test]
+fn a_point_just_past_a_fractional_cut_keeps_the_last_visible_sample() {
+    let mut document = project();
+    document.fps = Rational::new(24, 1).unwrap();
+    document.media_pool[0].fps = document.fps;
+    document.media_pool[1].fps = Rational::new(30_000, 1_001).unwrap();
+    document.media_pool[1].duration = TimeCode(256);
+    let picture = place(&mut document, V1, 1, 0, 103);
+    let sound = document.next_clip_id().unwrap();
+    apply(
+        &mut document,
+        &Operation::AddClip {
+            track: A1,
+            asset: AssetId(2),
+            at: TimeCode::ZERO,
+            source: TimeCode(4)..TimeCode(256),
+        },
+    );
+    apply(
+        &mut document,
+        &Operation::LinkClips {
+            clips: vec![picture, sound],
+        },
+    );
+    let original = document.clone();
+    let frames = shown(&original);
+    edit_speed_line(&mut document, |line| {
+        line.add_point(TimeCode(202)).unwrap();
+    });
+    let actual = shown(&document);
+    assert_eq!(actual.get(&(A1, 201)), frames.get(&(A1, 201)));
+    assert_eq!(actual, frames);
+    remove_speed_point(&mut document, 202);
+    assert_eq!(document, original);
+}
