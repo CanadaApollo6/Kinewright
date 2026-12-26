@@ -183,7 +183,8 @@ impl<'a> Change<'a> {
         });
         // A copy looks the same, but the clip it was made from still shows it.
         let shown = &layer.source_range;
-        let mut candidates = (cut.get(&self.new.timeline.tracks[track].id)?
+        let mut candidates = (cut
+            .get(&self.new.timeline.tracks[track].id)?
             .iter()
             .copied())
         .filter(|whole| {
@@ -193,34 +194,54 @@ impl<'a> Change<'a> {
             let left = left_of(whole);
             match (&whole.time_remap, &layer.time_remap) {
                 (Some(a), Some(b)) => {
-                    let Some(start) = ramp_offset(a, b) else { return false; };
+                    let Some(start) = ramp_offset(a, b) else {
+                        return false;
+                    };
                     let end = start + b.duration.0;
-                    start >= 0 && end <= a.duration.0 && left.is_none_or(|left| {
-                        left.time_remap.as_ref().is_some_and(|rest| {
-                            ramp_offset(a, rest).is_some_and(|at| {
-                                at + rest.duration.0 <= start || end <= at
+                    start >= 0
+                        && end <= a.duration.0
+                        && left.is_none_or(|left| {
+                            left.time_remap.as_ref().is_some_and(|rest| {
+                                ramp_offset(a, rest)
+                                    .is_some_and(|at| at + rest.duration.0 <= start || end <= at)
                             })
                         })
-                    })
                 }
-                (None, None) => whole.source_range.start <= shown.start
-                    && shown.end <= whole.source_range.end
-                    && left.is_none_or(|left| left.source_range.end <= shown.start
-                        || shown.end <= left.source_range.start),
+                (None, None) => {
+                    whole.source_range.start <= shown.start
+                        && shown.end <= whole.source_range.end
+                        && left.is_none_or(|left| {
+                            left.source_range.end <= shown.start
+                                || shown.end <= left.source_range.start
+                        })
+                }
                 _ => false,
             }
         });
         let first = candidates.next()?;
         // Frozen neighbours can have identical curves. Prefer the original
         // whose shifted keys still play at their old timeline positions.
-        let Some(part) = &layer.time_remap else { return Some(first); };
+        let Some(part) = &layer.time_remap else {
+            return Some(first);
+        };
         let offset = part.curve.keyframes.first()?.at.0;
-        std::iter::once(first).chain(candidates).find(|whole| {
-            let Some(curve) = &whole.time_remap else { return false; };
-            curve.curve.keyframes.first().is_some_and(|key| {
+        // If the tail moved too, its original parent can still distinguish
+        // identical holds on this track.
+        let mut same_parent = None;
+        for whole in std::iter::once(first).chain(candidates) {
+            let Some(curve) = &whole.time_remap else {
+                continue;
+            };
+            if curve.curve.keyframes.first().is_some_and(|key| {
                 layer.timeline_start.0 - whole.timeline_start.0 == key.at.0 - offset
-            })
-        }).or(Some(first))
+            }) {
+                return Some(whole);
+            }
+            if same_parent.is_none() && whole.parent == layer.parent {
+                same_parent = Some(whole);
+            }
+        }
+        same_parent.or(Some(first))
     }
 
     /// What carried a layer before, with the new values of any parent that was
@@ -295,6 +316,15 @@ impl<'a> Change<'a> {
     fn moved_by(&self, old: &Clip, new: &Clip) -> i64 {
         let start = new.timeline_start.0 - old.timeline_start.0;
         match (&old.time_remap, &new.time_remap) {
+            // A single key holds the whole clip. Moving that key within
+            // the unchanged span cannot move the clip on its parent.
+            (Some(a), Some(b))
+                if a.duration == b.duration
+                    && a.curve.keyframes.len() == 1
+                    && b.curve.keyframes.len() == 1 =>
+            {
+                return start;
+            }
             (Some(a), Some(b)) => return start - ramp_offset(a, b).unwrap_or(0),
             (None, None) => {}
             _ => return start,

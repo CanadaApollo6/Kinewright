@@ -8005,8 +8005,6 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 83, "`Operation` has 83 distinct variants");
-        assert_eq!(implemented.len(), 83, "the accessor covers every variant");
         assert_eq!(declared.len(), 87, "`Operation` has 87 distinct variants");
         assert_eq!(implemented.len(), 87, "the accessor covers every variant");
         for (variant, kind) in &declared {
