@@ -816,6 +816,21 @@ fn a_video_only_tail_cannot_hold_up_the_first_pair() {
     eprintln!("first pair before a video-only tail took {reads} foreground packet reads");
     assert!(reads < 512, "read {reads} packets before first sound");
     assert_eq!(first, Err(positioned::uncertain()));
+
+    let mut wet = doc.clone();
+    set(&mut wet, 1, correction(0..960));
+    let cancel = kinewright_core::AgentCancel::default();
+    let stop = cancel.clone();
+    let cancelled = hooked(
+        move |point| {
+            if point == Point::Wait {
+                stop.cancel();
+            }
+        },
+        || cancel.scope(|| live_chunk(&wet, 0)),
+    );
+    assert_eq!(cancelled, Err(MediaError::Cancelled));
+
     let mut counting = Some(counting);
     let path = file.path().to_owned();
     let recovered = hooked(
@@ -830,7 +845,7 @@ fn a_video_only_tail_cannot_hold_up_the_first_pair() {
     );
     check_pcm(&recovered.unwrap(), &[0.25, -0.25]);
     assert_eq!(packet_index::tests::scans(file.path()), 1);
-    edit(&mut doc, 1, AudioEdit::Trim { source: 959..960 });
+    edit(&mut doc, 1, AudioEdit::Slip { source_start: 959 });
     check_pcm(&live_chunk(&doc, 0).unwrap(), &[0.25, -0.25]);
     check_pcm(&delivered(&doc), &[0.25, -0.25]);
     let cancel = ExportCancellation::default();
