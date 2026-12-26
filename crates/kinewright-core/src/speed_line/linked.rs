@@ -16,6 +16,12 @@ struct Leader<'a> {
     duration: i64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Timing {
+    Primary,
+    Follower,
+}
+
 impl Leader<'_> {
     /// How many frames it got longer.
     const fn grown(&self) -> i64 {
@@ -117,7 +123,7 @@ impl SpeedLine {
         }
         let constant = self.constant();
         let remap = self.playable(primary.clip, self.remap())?;
-        let change = self.change(document, primary.clip, remap, constant)?;
+        let change = self.change(document, primary.clip, remap, constant, Timing::Primary)?;
         let leader = Leader {
             was: &was,
             now: self,
@@ -162,23 +168,16 @@ impl SpeedLine {
                 let end = leader.end_from(span.end.0 - primary.start().0);
                 cuts.insert(span.end, end);
                 let now = (to.0 - primary.start().0)..end;
+                if now.is_empty() {
+                    return Err(OpError::ZeroProjectDuration(span.clip.id));
+                }
                 let remap = line.playable(span.clip, line.following(&leader, later, now))?;
-                let mut speed = constant.filter(|speed| {
+                let speed = constant.filter(|speed| {
                     let speed = i64::from(*speed) * (REAL_TIME / 100);
                     line.plays_at(0..later, speed)
                         && line.plays_at(later + was.duration..line.duration, speed)
                 });
-                // A cut can fall between two frames of a fast clip. Starting
-                // the same speed afresh there would play a different frame.
-                if let Some(percent) = speed
-                    && span.clip.time_remap.is_none()
-                    && (remap.position(TimeCode::ZERO)
-                        != span.clip.source_range.start.0.saturating_mul(MILLI_FRAMES)
-                        || document.clip_duration_at_speed(span.clip, percent)? != remap.duration)
-                {
-                    speed = None;
-                }
-                line.change(document, span.clip, remap, speed)?
+                line.change(document, span.clip, remap, speed, Timing::Follower)?
             };
             let end = to.checked_add(edit.duration).ok_or(OpError::TimeOverflow)?;
             room.place(span, to..end)?;
@@ -199,32 +198,43 @@ impl SpeedLine {
         member: &Clip,
         remap: TimeRemap,
         speed: Option<u32>,
+        timing: Timing,
     ) -> Result<Change, OpError> {
         let clip = member.id;
-        let mut operations = Vec::new();
-        let duration = if let Some(speed_percent) = speed {
-            // A curve that left a wider range first gives way to a level one.
-            let mut level = member.clone();
-            if member.time_remap.is_some()
-                && let Some(range) = self.moved_range(member, &remap)?
-            {
-                level.source_range = range;
-                level.time_remap = None;
-                operations.push(Operation::SetClipTimeRemap { clip, remap });
-            }
-            operations.push(Operation::SetClipSpeed {
-                clip,
-                speed_percent,
-            });
-            document.clip_duration_at_speed(&level, speed_percent)?
-        } else {
-            let lasts = remap.duration;
-            operations.push(Operation::SetClipTimeRemap { clip, remap });
-            lasts
+        let Some(speed_percent) = speed else {
+            return Ok(Change::remapped(clip, remap));
         };
+        // A cut between fast frames can change both the first source
+        // position and the length of a piece at a constant speed.
+        let fits = |level: &Clip, duration| {
+            remap.position(TimeCode::ZERO)
+                == level.source_range.start.0.saturating_mul(MILLI_FRAMES)
+                && duration == remap.duration
+        };
+        let mut duration = document.clip_duration_at_speed(member, speed_percent)?;
+        let range = match timing {
+            Timing::Follower if !fits(member, duration) => Some(self.plain_range(member, &remap)?),
+            Timing::Primary if member.time_remap.is_some() => self.moved_range(member, &remap)?,
+            _ => None,
+        };
+        let mut operations = Vec::new();
+        if let Some(range) = range {
+            let mut level = member.clone();
+            level.source_range = range;
+            level.time_remap = None;
+            duration = document.clip_duration_at_speed(&level, speed_percent)?;
+            if timing == Timing::Follower && !fits(&level, duration) {
+                return Ok(Change::remapped(clip, remap));
+            }
+            operations.push(Operation::SetClipTimeRemap { clip, remap });
+        }
         if duration <= TimeCode::ZERO {
             return Err(OpError::ZeroProjectDuration(clip));
         }
+        operations.push(Operation::SetClipSpeed {
+            clip,
+            speed_percent,
+        });
         Ok(Change {
             duration,
             operations,
@@ -252,17 +262,21 @@ impl SpeedLine {
             })
     }
 
+    fn plain_range(&self, clip: &Clip, remap: &TimeRemap) -> Result<Range<TimeCode>, OpError> {
+        let mut plain = remap.clone();
+        plain.sampling = FrameSampling::Nearest;
+        plain
+            .source_range(self.source_end())
+            .map_err(|reason| refused(clip, reason))
+    }
+
     /// The range `remap` plays, when it is not the one `clip` leaves.
     fn moved_range(
         &self,
         clip: &Clip,
         remap: &TimeRemap,
     ) -> Result<Option<Range<TimeCode>>, OpError> {
-        let mut plain = remap.clone();
-        plain.sampling = FrameSampling::Nearest;
-        let range = plain
-            .source_range(self.source_end())
-            .map_err(|reason| refused(clip, reason))?;
+        let range = self.plain_range(clip, remap)?;
         let now = range_at_one_speed(clip);
         // A place is rounded to a thousandth, which can add a frame at an end,
         // and a fast clip does not show the last frames of its range.
@@ -336,10 +350,9 @@ impl SpeedLine {
                 }),
         );
         keys.append(&mut tail);
-        let duration = now.end - now.start;
         let remap = TimeRemap {
             curve: without_held_ends(keys),
-            duration: TimeCode(duration.max(1)),
+            duration: TimeCode(now.end - now.start),
             sampling: self.sampling,
         };
         fitted(remap, self.end)
@@ -374,6 +387,15 @@ pub fn make_room(
 struct Change {
     duration: TimeCode,
     operations: Vec<Operation>,
+}
+
+impl Change {
+    fn remapped(clip: ClipId, remap: TimeRemap) -> Self {
+        Self {
+            duration: remap.duration,
+            operations: vec![Operation::SetClipTimeRemap { clip, remap }],
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

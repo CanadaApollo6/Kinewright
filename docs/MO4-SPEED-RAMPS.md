@@ -97,6 +97,10 @@ picture stay together. They need not start or end together:
 - When two linked pieces meet at a cut, the cut moves with the picture.
   The second piece starts there even when the first gets shorter. A clip that
   starts later without sharing a cut keeps its start unless a ripple moves it.
+- A linked piece keeps its curve if a constant speed would change its first
+  source position or its length. When both match at 100%, its sound plays again.
+- If a speed change leaves a linked piece with no frames, the edit is refused
+  and names that piece.
 - One whose own source runs out sooner is cut short there. If it cannot play at
   all, the edit is refused with that clip's name.
 - One that never plays at the same time as the changed clip is left alone.

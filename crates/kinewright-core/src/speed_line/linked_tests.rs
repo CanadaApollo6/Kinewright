@@ -206,7 +206,8 @@ fn a_track_with_room_stays_as_it_is() {
     assert_eq!([3, 4].map(|id| start(&edited, id)), [90, 90]);
 }
 
-/// Every mix of locks, starts, ends and edits leaves a timeline that plays.
+/// Every mix of locks, starts, ends and edits leaves a timeline that plays
+/// or refuses a late start that lost its entire span.
 #[test]
 fn random_linked_clips_always_get_their_room() {
     let mut random = Random(53);
@@ -233,7 +234,27 @@ fn random_linked_clips_always_get_their_room() {
                     assert!(line.set_speed(at, random.range(1, 40) * 500));
                 }
             }
-            document = drawn(&document, &line);
+            let edits = match line.operations(&document, PICTURE, &[SOUND]) {
+                Err(OpError::ZeroProjectDuration(SOUND)) => {
+                    let lasts = |id| {
+                        document
+                            .clip_duration(document.clip(id).unwrap())
+                            .unwrap()
+                            .0
+                    };
+                    assert!(sound.start > picture.start, "{round}");
+                    assert!(
+                        lasts(PICTURE) - line.duration().0 >= lasts(SOUND),
+                        "{round}"
+                    );
+                    continue;
+                }
+                result => result.unwrap(),
+            };
+            for edit in edits {
+                edit.apply(&mut document).unwrap();
+            }
+            document.validate().unwrap();
             // The gap may move clips linked to each other, but never apart.
             let from = [PICTURE, SOUND].map(|id| start(&document, id.0));
             assert_eq!(from, [picture.start, sound.start], "{round}");
@@ -520,19 +541,29 @@ fn split_sound_plays_again_when_both_pieces_return_to_real_time() {
 
 #[test]
 fn split_sound_with_an_existing_curve_keeps_its_source_offset() {
-    for offset in [0, 17] {
+    for (offset, timeline) in [(0, fps(30, 1)), (17, fps(30, 1)), (0, fps(30_000, 1_001))] {
         let mut document = cut(0..100, 0..100);
         document.tracks[0].clips[0].source_range = TimeCode(0)..TimeCode(100);
         document.tracks[1].clips[0].source_range = TimeCode(offset)..TimeCode(offset + 100);
+        let identity = SpeedLine::of(&document, document.clip(SOUND).unwrap())
+            .unwrap()
+            .remap();
+        document.fps = timeline;
         Operation::SetClipTimeRemap {
             clip: SOUND,
-            remap: SpeedLine::of(&document, document.clip(SOUND).unwrap())
-                .unwrap()
-                .remap(),
+            remap: identity,
         }
         .apply(&mut document)
         .unwrap();
         let right = split_sound(&mut document, SOUND, 51);
+        if timeline != document.media_pool[0].fps {
+            let piece = document.clip(right).unwrap();
+            assert_eq!(piece.source_range.start, TimeCode(51));
+            assert_eq!(
+                document.clip_duration_at_speed(piece, 200).unwrap(),
+                TimeCode(25)
+            );
+        }
         let edited = retime_split(&document, right, 20_000);
         assert_eq!(start(&edited, right.0), 26);
         for (id, frames) in [(SOUND, 0..26), (right, 26..50)] {
@@ -543,6 +574,25 @@ fn split_sound_with_an_existing_curve_keeps_its_source_offset() {
             assert_eq!(shown(&edited, id), expected);
         }
         assert_eq!(edited.duration, TimeCode(50));
+    }
+}
+
+#[test]
+fn split_sound_keeps_a_half_frame_offset_even_when_the_length_matches() {
+    let mut document = cut(0..100, 0..100);
+    let mut remap = line(&document).remap();
+    for key in &mut remap.curve.keyframes {
+        key.value += MILLI_FRAMES / 2;
+    }
+    Operation::SetClipTimeRemap { clip: SOUND, remap }
+        .apply(&mut document)
+        .unwrap();
+    let right = split_sound(&mut document, SOUND, 50);
+    let edited = retime_split(&document, right, 15_000);
+    assert_eq!(start(&edited, right.0), 34);
+    for (id, frames) in [(SOUND, 0..34), (right, 34..67)] {
+        let expected = frames.map(|at| 200 + (3 * at + 1) / 2).collect::<Vec<_>>();
+        assert_eq!(shown(&edited, id), expected);
     }
 }
 
@@ -579,6 +629,13 @@ fn a_late_start_without_a_cut_stays_in_step() {
     let edited = drawn(&document, &slow);
     assert_eq!(start(&edited, SOUND.0), 50);
     assert_eq!(shown(&edited, SOUND), during(&edited, PICTURE, 50..200));
+
+    let mut fast = line(&document);
+    assert!(fast.set_speed(TimeCode(10), 20_000));
+    assert_eq!(
+        fast.operations(&document, PICTURE, &[SOUND]),
+        Err(OpError::ZeroProjectDuration(SOUND))
+    );
 }
 
 #[test]
