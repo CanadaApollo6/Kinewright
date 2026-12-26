@@ -6665,6 +6665,8 @@ fn range_readout(range: &std::ops::Range<TimeCode>, fps: kinewright_core::Ration
 
 #[cfg(test)]
 mod tests {
+    mod hdr_inspector;
+
     use std::path::PathBuf;
 
     use kinewright_core::{
