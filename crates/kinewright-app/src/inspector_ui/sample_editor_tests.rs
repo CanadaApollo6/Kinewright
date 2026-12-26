@@ -579,11 +579,7 @@ fn sample_editor_rejects_a_changed_recording() {
     assert!(changed.doc().clip(AUDIO).unwrap().sample_audio().is_none());
 }
 
-#[test]
-fn sample_editor_uses_certified_audio_and_locks_the_frozen_studio_version() {
-    // The fixture replaces its external file with a different recording after admission.
-    let mut fixtures = crate::studio::tests::fixtures();
-    let context = Arc::clone(&fixtures.contexts[0]);
+fn studio_inspector(fixtures: &mut crate::studio::tests::Fixtures) -> Inspector {
     let mut ui = Inspector::new(|_| {});
     crate::studio::tests::attach(&mut ui.app, fixtures.owners.remove(0));
     ui.app.sync_studio_selection();
@@ -600,6 +596,15 @@ fn sample_editor_uses_certified_audio_and_locks_the_frozen_studio_version() {
     drop(std::mem::take(&mut ui.app.media_workers));
     ui.settle();
     ui.app.focused_mut().selected_clip = Some(AUDIO);
+    ui
+}
+
+#[test]
+fn sample_editor_uses_certified_audio_and_locks_the_frozen_studio_version() {
+    // The fixture replaces its external file with a different recording after admission.
+    let mut fixtures = crate::studio::tests::fixtures();
+    let context = Arc::clone(&fixtures.contexts[0]);
+    let mut ui = studio_inspector(&mut fixtures);
     let picture = ui.doc().tracks[0].clone();
     ui.convert();
     assert_eq!(ui.audio(0).decoded_frames, 24_000);
@@ -845,12 +850,11 @@ fn sample_editor_paint_never_contacts_the_snapshot_owner_but_conversion_does() {
     use kinewright_media::owned_io::ReadAuthority;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let fixtures = crate::studio::tests::fixtures();
-    let context = &fixtures.contexts[0];
-    let mut ui = Inspector::new(|_| {});
-    let fixture = context.playback_inputs().unwrap();
+    let mut fixtures = crate::studio::tests::fixtures();
+    let mut ui = studio_inspector(&mut fixtures);
+    let fixture = ui.app.focused().studio.manual_inputs.as_ref().unwrap();
     let inputs = fixture
-        .with_document(Arc::new(context.document.clone()))
+        .with_document(ui.app.focused().document.clone())
         .unwrap();
     let origin = kinewright_core::MediaSourceOrigin::new_project();
     let ui_thread = std::thread::current().id();
@@ -865,10 +869,8 @@ fn sample_editor_paint_never_contacts_the_snapshot_owner_but_conversion_does() {
             Ok(())
         }),
     );
-    crate::studio::tests::attach(&mut ui.app, fixtures.owners.into_iter().next().unwrap());
     ui.app.focused_mut().studio.manual_inputs =
         Some(Arc::new(inputs.with_read_authority(authority).unwrap()));
-    ui.app.focused_mut().selected_clip = Some(AUDIO);
     calls[0].store(0, Ordering::SeqCst);
     ui.frame(vec![]);
     drop(std::mem::take(&mut ui.app.media_workers));
