@@ -19,7 +19,7 @@ CC5 delivers:
 - a widened GPU node-stack ABI (`GRADE_ABI_VERSION` 2 → 3) carrying a 64-word matte block in the existing payload region of the existing single storage buffer;
 - an independent CPU reference `apply_color_nodes_at(nodes, rgb, uv, aspect)`;
 - **matte inspection**: a new `Analysis::matte_proof_for_document` rendered by the production compositor, an `inspect_grade_matte` agent tool, and matte-scoped scopes fed to the unchanged CC2 engine;
-- **tracking and keyframes**: `track_matte_window`, reusing the existing tracker with the M40 smoothing policy, as a prepared plan that is never committed;
+- **Tracking and keyframes** in the Inspector and through `track_matte_window`. Both use the same matcher and M40 smoothing.
 - a human matte section, preview window overlay with drag editing, and a matte-view toggle; and
 - a fixture suite whose central gate is **affected-pixel containment**: bit-identical pixels outside the matte, on CPU and GPU.
 
@@ -455,7 +455,21 @@ matte_window_rotate:{clip}:{effect}:{j}
 matte_mix:{clip}:{effect}
 ```
 
-**"Track window…"** is present but **disabled**, with a tooltip stating that tracking is agent-driven in CC5 and that the app displays the resulting keyframes once the plan is committed. The app has no agent-tool call path, and inventing one for this button is out of scope; pretending the button works would be worse than saying so.
+### Track a correction in the Inspector
+
+1. Select a video clip and park the playhead where the subject is visible.
+2. On the correction, expand **Matte (this correction)**. Choose **Add window** if needed. Fit the window to the subject in the viewer.
+3. In that window's row, choose **Track window…**. The range runs from the playhead through the last clip frame. Both frame numbers count from zero within the clip and include the endpoints. If the playhead is outside the clip or on its last frame, tracking starts at frame zero.
+4. Choose **Start tracking**. Scrub the samples to check the proposed outline and path against the isolated clip. The preview omits the correction being tracked. Check the last sample for lag.
+5. Choose **Discard** to keep the existing motion. To accept the track, confirm any replacement of centre keys and choose **Apply**. One **Undo** restores both axes.
+
+The editor starts with a step of five frames. It increases the step as needed to keep the preview within 120 samples and 64 MiB. Tall pictures may fit fewer samples. The maximum step is 120 frames. A single pass covers at most 14,281 frames. A smaller step can reduce lag on fast motion. Changing the range or step clears the preview.
+
+The matcher estimates position only. It skips samples below 50% confidence and needs at least two accepted samples. A high score can still follow the wrong subject after an occlusion. Shorten the range or reposition the window and try again. **Cancel**, a failed track, and a change of selection or project revision leave the proposal unapplied. Seeking to a frame where the selected window no longer exists also closes the review.
+
+Use verified, online video and keep the clip, node, and window active throughout the range. The projected box must cover 1% to 75% of each frame dimension. Remove any track matte and parenting. Use a fixed, unrotated layer with uniform scale. Avoid spatial transitions. Detach a linked follower in **Saved tracks** before tracking it independently.
+
+**Apply** writes two centre curves on this correction. It keeps centre keys outside the selected range and preserves the other window controls and qualifier. The new keys can change interpolation up to the adjacent keys. Where there are no surrounding keys, the first and last values hold beyond the range.
 
 ## 7. Agent surface
 
@@ -645,7 +659,7 @@ Steps 1 → 2 → 3 are strictly ordered. Step 4 depends on 3. Step 5 depends on
 - Denoise, sharpen, or despill inside a matte.
 - **Pre-existing M40 gap, found during the CC5 review and since closed:** `track_mask_region` and `track_reframe_subject` used to write tracked *composite*-space centres straight into the mask/reframe parameters without the §5.2 composite→layer conversion. Both now route through `LayerTransform` with the transform resolved per sample frame (see `M40-GENERALIZATION-GAUNTLET.md`, "Tracker coordinate space"); `track_matte_window` keeps its static-transform rule from §5.2.
 
-CC5 is complete only when a colourist can draw a window or pull a qualifier on one correction node, see exactly which pixels it affects, feather and invert it, track it through a shot from an agent proposal, measure the graded result inside it with the ordinary scopes, undo any of it in one step — and prove that nothing outside the matte, and no alpha byte anywhere, moved.
+CC5 is complete only when a colourist can draw a window or pull a qualifier on one correction node, see exactly which pixels it affects, feather and invert it, track it through a shot in the Inspector or from an agent proposal, measure the graded result inside it with the ordinary scopes, undo any of it in one step — and prove that nothing outside the matte, and no alpha byte anywhere, moved.
 
 ## 12. Risks
 

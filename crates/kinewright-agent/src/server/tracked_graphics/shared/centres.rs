@@ -214,7 +214,7 @@ fn window_active(effect: &Effect, window: u8, first: TimeCode, last: TimeCode) -
         && parameter_stays(effect, "matte_mix_basis_points", first, last, 1..)
 }
 
-fn check_target(
+pub(super) fn check_target(
     clip: &Clip,
     effect: &Effect,
     window: Option<u8>,
@@ -288,7 +288,7 @@ pub(super) fn spatial_transition(clip: &Clip) -> Option<&kinewright_core::Transi
     })
 }
 
-fn check_geometry(clip: &Clip, first: TimeCode, last: TimeCode) -> Result<(), String> {
+pub(super) fn check_geometry(clip: &Clip, first: TimeCode, last: TimeCode) -> Result<(), String> {
     if let Some(transition) = spatial_transition(clip)
         && first.0 < transition.duration.0 - 1
     {

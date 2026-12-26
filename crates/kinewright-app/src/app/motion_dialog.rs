@@ -10,6 +10,7 @@ use kinewright_core::{
 };
 
 mod follow;
+pub(super) use follow::WorkerPermit;
 
 use super::{
     MotionPlanDialog,

@@ -299,6 +299,7 @@ pub use lut_store::{
     LUT_MAX_FILE_BYTES, LUT_STORE_LUTS_DIRECTORY, LUT_STORE_SUFFIX, LutAssetImport, LutLibrary,
     LutStore, LutStoreError, LutStoreErrorCode, metadata_mismatch,
 };
+pub use render::thumbnail_resolution;
 pub use review_geometry::{
     OverlayGeometry, layer_coordinates_at, project_text_box, review_layer_can_disturb_below,
     review_layer_can_reshape_below, review_layer_disturbs_below_at, review_layer_reshapes_below_at,

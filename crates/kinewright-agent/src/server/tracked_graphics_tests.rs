@@ -1541,6 +1541,24 @@ mod tracked_graphic {
             let ops = shared::attach(&doc, "Runner", ClipId(1), target, false).unwrap();
             apply_batch(&mut doc, &ops).unwrap();
         }
+        let progress = TrackingProgress::default();
+        let refusal = crate::matte_tracking::plan(
+            &doc,
+            &media,
+            ClipId(1),
+            EffectId(82),
+            0,
+            crate::matte_tracking::Range {
+                first: 10,
+                last: 18,
+                step: 2,
+            },
+            &progress,
+        )
+        .err()
+        .unwrap();
+        assert!(refusal.contains("Detach"), "{refusal}");
+        assert_eq!(progress.completed(), 0);
         let without_grade =
             crate::server::tracking::tracking_isolation(&doc, ClipId(1), Some(EffectId(82)));
         without_grade.validate().unwrap();
