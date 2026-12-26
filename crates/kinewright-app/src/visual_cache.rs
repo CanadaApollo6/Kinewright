@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::Range,
     path::PathBuf,
     sync::{Arc, Mutex, Weak},
@@ -318,11 +318,28 @@ impl VisualCache {
 
 mod sample_budget;
 
-type SampleKey = (AssetId, u64);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SampleKey {
+    asset: AssetId,
+    frames: u64,
+    start: u64,
+    end: u64,
+}
+
+impl SampleKey {
+    fn new(asset: AssetId, frames: u64, source: Range<u64>) -> Self {
+        Self {
+            asset,
+            frames,
+            start: source.start,
+            end: source.end,
+        }
+    }
+}
 
 #[derive(Default)]
 struct SampleCache {
-    entries: HashMap<SampleKey, SampleEntry>,
+    entries: BTreeMap<SampleKey, SampleEntry>,
     inputs: Weak<PlaybackInputs>,
     pending: Option<SampleJob>,
 }
@@ -430,27 +447,50 @@ struct StudioSource {
 
 #[derive(Clone)]
 pub(crate) struct SamplePeaks {
+    source: Range<u64>,
     width: u64,
     peaks: Box<[WaveformPeak]>,
     studio: Option<StudioSource>,
 }
 
-impl SamplePeaks {
+pub(crate) struct SampleView {
+    pub(crate) main: Arc<SamplePeaks>,
+    edges: [Option<Arc<SamplePeaks>>; 2],
+}
+
+impl SampleView {
     pub(crate) fn peak(&self, audio: &SampleAudio, column: Range<u64>) -> Option<WaveformPeak> {
-        if column.is_empty() {
+        std::iter::once(&self.main)
+            .chain(self.edges.iter().flatten())
+            .filter_map(|peaks| peaks.peak(audio, column.clone()))
+            .reduce(SamplePeaks::merge)
+    }
+}
+
+impl SamplePeaks {
+    // Only complete buckets are safe at a cut. The array's last bucket ends
+    // at the exact end of the decoded excerpt, even after a merge.
+    fn coverage(&self, audio: &SampleAudio) -> Range<u64> {
+        let origin = self.source.start;
+        let skip = audio.source.start.saturating_sub(origin);
+        let start = origin + skip.div_ceil(self.width) * self.width;
+        let end = if audio.source.end >= self.source.end {
+            self.source.end
+        } else {
+            origin + audio.source.end.saturating_sub(origin) / self.width * self.width
+        };
+        start..end
+    }
+
+    pub(crate) fn peak(&self, audio: &SampleAudio, column: Range<u64>) -> Option<WaveformPeak> {
+        let covered = self.coverage(audio);
+        let start = column.start.max(covered.start);
+        let end = column.end.min(covered.end);
+        if start >= end {
             return None;
         }
-        // A bucket straddling a cut can contain sound on the discarded side.
-        let first = (column.start / self.width).max(audio.source.start.div_ceil(self.width));
-        let end =
-            column
-                .end
-                .div_ceil(self.width)
-                .min(if audio.source.end == audio.decoded_frames {
-                    self.peaks.len() as u64
-                } else {
-                    audio.source.end / self.width
-                });
+        let first = (start - self.source.start) / self.width;
+        let end = (end - self.source.start).div_ceil(self.width);
         self.peaks
             .get(usize::try_from(first).ok()?..usize::try_from(end).ok()?)?
             .iter()
@@ -471,7 +511,7 @@ struct SampleRequest {
     project: Arc<Document>,
     inputs: Option<Arc<PlaybackInputs>>,
     asset: MediaAsset,
-    frames: u64,
+    key: SampleKey,
     work: SampleWork,
 }
 
@@ -512,6 +552,7 @@ impl SampleRequest {
                 let peaks = self.decode(render, &cancel, width)?;
                 self.media.verify_sample_source(&self.asset, &cancel).ok()?;
                 Some(SampleReply::Ready(Arc::new(SamplePeaks {
+                    source: self.key.start..self.key.end,
                     width,
                     peaks,
                     studio,
@@ -526,7 +567,7 @@ impl SampleRequest {
         cancel: &ExportCancellation,
         width: u64,
     ) -> Option<Box<[WaveformPeak]>> {
-        let frames = self.frames;
+        let frames = self.key.end - self.key.start;
         // Studio binds both pools. Only the dry recording goes into the review mix.
         let track = TrackId(1);
         let mut isolated = Document {
@@ -545,8 +586,8 @@ impl SampleRequest {
             track,
             asset: self.asset.id,
             at: 0,
-            source: 0..frames,
-            decoded_frames: frames,
+            source: self.key.start..self.key.end,
+            decoded_frames: self.key.frames,
         }
         .apply(&mut isolated)
         .ok()?;
@@ -606,10 +647,11 @@ impl crate::app::KinewrightApp {
         ctx: &egui::Context,
         analysis: &dyn Analysis,
         asset: &MediaAsset,
-        frames: u64,
-    ) -> Option<Arc<SamplePeaks>> {
+        audio: &SampleAudio,
+    ) -> Option<SampleView> {
         self.visual_cache.bind(analysis);
-        if frames == 0
+        if audio.source.is_empty()
+            || audio.source.end > audio.decoded_frames
             || !asset.source_fingerprint.is_verified()
             || self.visual_cache.blocked_paths.contains(&asset.path)
         {
@@ -625,9 +667,32 @@ impl crate::app::KinewrightApp {
         } else {
             None
         };
+        let key = self.visual_cache.samples.overview(asset, audio);
+        let main = self.sample_range(ctx, asset, key, inputs.as_ref())?;
+        let covered = main.coverage(audio);
+        let edges = [
+            audio.source.start..covered.start,
+            covered.end..audio.source.end,
+        ]
+        .map(|source| {
+            if source.is_empty() {
+                return None;
+            }
+            let key = SampleKey::new(asset.id, audio.decoded_frames, source);
+            self.sample_range(ctx, asset, key, inputs.as_ref())
+        });
+        Some(SampleView { main, edges })
+    }
+
+    fn sample_range(
+        &mut self,
+        ctx: &egui::Context,
+        asset: &MediaAsset,
+        key: SampleKey,
+        inputs: Option<&Arc<PlaybackInputs>>,
+    ) -> Option<Arc<SamplePeaks>> {
         let pass = ctx.cumulative_pass_nr();
         let cache = &mut self.visual_cache.samples;
-        let key = (asset.id, frames);
         let previous =
             if let Some(entry) = cache.entries.get_mut(&key).filter(|e| e.asset == *asset) {
                 entry.last_pass = pass;
@@ -646,7 +711,7 @@ impl crate::app::KinewrightApp {
             SampleWork::Verify(previous)
         } else {
             cache.entries.remove(&key);
-            let width = cache.reserve(asset, frames, pass)?;
+            let width = cache.reserve(asset, key.end - key.start, pass)?;
             cache.entries.insert(
                 key,
                 SampleEntry {
@@ -660,9 +725,9 @@ impl crate::app::KinewrightApp {
         let request = SampleRequest {
             media: self.focused().media().session?,
             project: Arc::clone(&self.focused().document),
-            inputs,
+            inputs: inputs.cloned(),
             asset: asset.clone(),
-            frames,
+            key,
             work,
         };
         let render = Arc::clone(&self.comparison_cache.render);

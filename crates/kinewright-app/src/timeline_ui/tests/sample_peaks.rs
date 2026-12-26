@@ -22,6 +22,23 @@ fn offscreen(doc: Document, root: &TempDirectory, retire: &mut Retire) -> Kinewr
     app
 }
 
+fn full_peaks(
+    app: &mut KinewrightApp,
+    ctx: &egui::Context,
+    analysis: &dyn Analysis,
+    asset: &MediaAsset,
+    frames: u64,
+) -> Option<Arc<crate::visual_cache::SamplePeaks>> {
+    let audio = kinewright_core::SampleAudio {
+        at: 0,
+        source: 0..frames,
+        decoded_frames: frames,
+        settings: None,
+    };
+    app.sample_peaks(ctx, analysis, asset, &audio)
+        .map(|view| view.main)
+}
+
 fn recording(delay: &str) -> GeneratedMedia {
     GeneratedMedia::ffmpeg(
         "timeline-sample-peaks",
@@ -211,8 +228,7 @@ fn studio_peaks_require_the_current_grant_and_never_consult_the_owner_on_paint()
     checks[0].store(0, Ordering::Relaxed);
     let ctx = egui::Context::default();
     let analysis = app.focused().analysis();
-    let request =
-        |app: &mut KinewrightApp| app.sample_peaks(&ctx, analysis.as_ref(), asset, 24_000);
+    let request = |app: &mut KinewrightApp| full_peaks(app, &ctx, analysis.as_ref(), asset, 24_000);
     assert!(request(&mut app).is_none());
     drop(std::mem::take(&mut app.media_workers));
     app.visual_cache.poll_scoped(&ctx, analysis.as_ref());
@@ -248,7 +264,7 @@ fn invalidation_discards_a_late_read_and_a_new_read_keeps_the_partial_last_frame
     let ctx = egui::Context::default();
     let analysis = app.focused().analysis();
     let request =
-        |app: &mut KinewrightApp| app.sample_peaks(&ctx, analysis.as_ref(), &asset, 288_003);
+        |app: &mut KinewrightApp| full_peaks(app, &ctx, analysis.as_ref(), &asset, 288_003);
     assert!(request(&mut app).is_none());
     drop(std::mem::take(&mut app.media_workers));
     app.visual_cache.block_path(&asset.path);
@@ -486,10 +502,10 @@ fn studio_marker_edit_reuses_peaks_and_changed_recording_drops_them() {
     app.focused_mut().studio.manual_inputs = Some(context.playback_inputs().unwrap());
     let request = |app: &mut KinewrightApp, asset: &MediaAsset| {
         let analysis = app.focused().analysis();
-        let hit = app.sample_peaks(&ctx, analysis.as_ref(), asset, 24_000);
+        let hit = full_peaks(app, &ctx, analysis.as_ref(), asset, 24_000);
         drop(std::mem::take(&mut app.media_workers));
         app.visual_cache.poll_scoped(&ctx, analysis.as_ref());
-        hit.or_else(|| app.sample_peaks(&ctx, analysis.as_ref(), asset, 24_000))
+        hit.or_else(|| full_peaks(app, &ctx, analysis.as_ref(), asset, 24_000))
     };
     let before = request(&mut app, asset).unwrap();
     let mut edited = context.document.clone();
@@ -536,7 +552,7 @@ fn invalidating_a_slow_legacy_read_does_not_stack_workers() {
     let analysis = app.focused().analysis();
     let grant = app.focused().legacy_media().unwrap();
     let hold = grant.hold_work();
-    let request = |app: &mut KinewrightApp| app.sample_peaks(&ctx, analysis.as_ref(), &asset, 1600);
+    let request = |app: &mut KinewrightApp| full_peaks(app, &ctx, analysis.as_ref(), &asset, 1600);
     assert!(request(&mut app).is_none());
     hold.wait(1);
     for _ in 0..5 {
@@ -577,7 +593,7 @@ fn studio_renewal_waits_for_the_owner_off_paint_and_discards_a_refusal() {
     let weak = Arc::downgrade(&admitted);
     app.focused_mut().studio.manual_inputs = Some(admitted);
     let request = |app: &mut KinewrightApp| {
-        app.sample_peaks(&ctx, app.focused().analysis().as_ref(), asset, 24_000)
+        full_peaks(app, &ctx, app.focused().analysis().as_ref(), asset, 24_000)
     };
     assert!(request(&mut app).is_none());
     drop(std::mem::take(&mut app.media_workers));
@@ -667,17 +683,95 @@ fn coarsened_recording_paints_only_the_clicks_inside_the_cut() {
     let _ = painted_clicks(&mut app, &ctx, &clip, 20., 0.0..20.);
     drop(std::mem::take(&mut app.media_workers));
     app.visual_cache.poll_scoped(&ctx, analysis.as_ref());
-    for zoom in [20., 6., 20.] {
+    let separate = [(10., true, false), (17., false, true)];
+    let combined = [(3., true, true)];
+    for (zoom, expected) in [
+        (20., &separate[..]),
+        (6., &combined[..]),
+        (20., &separate[..]),
+    ] {
         let clicks = painted_clicks(&mut app, &ctx, &clip, zoom, 0.0..zoom);
-        assert!(
-            if zoom == 6. {
-                clicks == [(3., true, true)]
-            } else {
-                clicks == [(10., true, false), (17., false, true)]
-            },
-            "zoom {zoom}, painted {clicks:?}"
-        );
+        assert_eq!(clicks, expected, "zoom {zoom}");
         assert!(!app.visual_cache.has_pending());
+    }
+    in1_shutdown(&mut app);
+}
+
+#[test]
+fn long_split_and_slip_share_the_interior_and_read_only_the_missing_ends() {
+    use kinewright_media::test_support::wav_f32;
+
+    let mut pcm = vec![0.; 2 * 600_000];
+    for (at, value) in [
+        (0, -1.),
+        (1, 0.75),
+        (10, -1.),
+        (11, 0.75),
+        (300_001, 0.75),
+        (300_002, -0.75),
+        (300_011, -0.75),
+        (300_012, 1.),
+        (590_002, -0.75),
+        (590_003, 1.),
+    ] {
+        pcm[2 * at] = value;
+    }
+    let file = GeneratedMedia::from_bytes("timeline-split", "wav", &wav_f32(&pcm, 48_000, 2));
+    let mut doc = sample_document(std::slice::from_ref(&file), 600_000);
+    let clip = doc.tracks[0].clips[0].id;
+    let edit = |doc: &mut Document, edit| {
+        Operation::EditSampleAudio { clip, edit }
+            .apply(doc)
+            .unwrap();
+    };
+    edit(&mut doc, AudioEdit::Trim { source: 1..590_003 });
+    let original = doc.tracks[0].clips[0].clone();
+    edit(&mut doc, AudioEdit::Split { at: 300_002 });
+    let left = doc.tracks[0].clips[0].clone();
+    let right = doc.tracks[0].clips[1].clone();
+    edit(&mut doc, AudioEdit::Slip { source_start: 11 });
+    let slipped = doc.tracks[0].clips[0].clone();
+    let asset = doc.media_pool[0].clone();
+    let root = TempDirectory::new("timeline-split");
+    let mut retire = Retire::default();
+    let mut app = offscreen(doc, &root, &mut retire);
+    let ctx = egui::Context::default();
+    let analysis = app.focused().analysis();
+    let mut overview = None;
+    for (clip, first_positive, last_positive, reads) in [
+        (&original, true, false, 1),
+        (&left, true, true, 1),
+        (&right, false, false, 1),
+        (&slipped, true, false, 2),
+        (&slipped, true, false, 0),
+    ] {
+        let audio = clip.sample_audio().unwrap();
+        let request =
+            |app: &mut KinewrightApp| app.sample_peaks(&ctx, analysis.as_ref(), &asset, audio);
+        for _ in 0..reads {
+            let _ = request(&mut app);
+            let _ = request(&mut app);
+            assert_eq!(app.media_workers.len(), 1);
+            drop(std::mem::take(&mut app.media_workers));
+            app.visual_cache.poll_scoped(&ctx, analysis.as_ref());
+        }
+        let view = request(&mut app).unwrap();
+        assert!(!app.visual_cache.has_pending());
+        assert!(Arc::ptr_eq(
+            overview.get_or_insert_with(|| Arc::clone(&view.main)),
+            &view.main
+        ));
+        for (at, positive) in [
+            (audio.source.start, first_positive),
+            (audio.source.end - 1, last_positive),
+        ] {
+            let peak = view.peak(audio, at..at + 1).unwrap();
+            assert_eq!(
+                (peak.maximum > 24_000, peak.minimum < -24_000),
+                (positive, !positive),
+                "sample {at}"
+            );
+        }
     }
     in1_shutdown(&mut app);
 }

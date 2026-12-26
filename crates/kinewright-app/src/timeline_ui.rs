@@ -3475,8 +3475,7 @@ fn paint_clip(
         // A strong scrim keeps waveforms legible over saturated footage.
         painter.rect_filled(band, radius::XS, color::MEDIA_SCRIM_78);
         if let Some(audio) = clip.sample_audio() {
-            if let Some(peaks) = app.sample_peaks(painter.ctx(), media, asset, audio.decoded_frames)
-            {
+            if let Some(peaks) = app.sample_peaks(painter.ctx(), media, asset, audio) {
                 let per_pixel = f64::from(AUDIO_EDIT_RATE) * f64::from(project_fps.denominator())
                     / (f64::from(project_fps.numerator()) * f64::from(pixels_per_frame));
                 let start = frame_to_samples(clip.timeline_start, AUDIO_EDIT_RATE, project_fps);
