@@ -4003,8 +4003,7 @@ impl Compositor {
         self.render_working_with_reference(resolution, layers, library, WorkingReference::default())
     }
 
-    /// HDR pixel sources must already be in the timeline's linear working space.
-    /// HDR pixel layers have already been converted to linear Rec.2020.
+    /// Supply HDR pixel layers in linear Rec.2020 working units.
     pub(crate) fn render_working_with_reference<F: CompositorInput>(
         &self,
         resolution: (u32, u32),

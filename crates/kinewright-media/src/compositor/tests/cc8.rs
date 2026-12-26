@@ -304,6 +304,37 @@ fn lut_spaces_encodings_and_excursions_match_affine_oracle() {
 }
 
 #[test]
+fn same_lattice_in_two_slots_keeps_each_look_in_its_authored_space() {
+    let Some(c) = fallback() else { return };
+    let mono = crate::builtin_looks::BuiltinLook::Monochrome;
+    let foreign = mono.to_lut_asset(LutAssetId(1));
+    let mut native = mono.to_lut_asset(LutAssetId(2));
+    native.authored_space = WorkingSpace::Hdr2020;
+    let (library, _) =
+        LutLibrary::from_document_assets(&[foreign, native], &std::collections::HashMap::new());
+    assert!(Arc::ptr_eq(
+        library.get(LutAssetId(1)).unwrap(),
+        library.get(LutAssetId(2)).unwrap(),
+    ));
+
+    // The same monochrome bake weights its input by BT.709 in either space.
+    // Swap the two looks without changing a single texel in the cached atlas.
+    let [r, g, b] = reference::apply_matrix(BT2020_TO_BT709_F64, [0.0, 1.0, 0.0]).unwrap();
+    let converted = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let direct = 0.7152;
+    for (first, last, first_luma, last_luma) in
+        [(1, 2, converted, direct), (2, 1, direct, converted)]
+    {
+        let effects = [
+            creative_look(1, first, 1, 2500),
+            creative_look(2, last, 1, 10000),
+        ];
+        let actual = render(&c, [0.0, 1.0, 0.0], &effects, Some(&library), hdr()).unwrap();
+        close(actual, [0.25 * first_luma + 0.75 * last_luma; 3], 0.0005);
+    }
+}
+
+#[test]
 fn sixteen_nodes_stay_fused_including_four_foreign_luts() {
     let Some(c) = fallback() else { return };
     let luts = TestLuts::build("cc8-fused", &[identity_cube(2)]);
