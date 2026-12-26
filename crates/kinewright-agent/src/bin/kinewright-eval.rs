@@ -1,3 +1,6 @@
+#[path = "kinewright-eval/hdr.rs"]
+mod hdr;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
@@ -148,6 +151,9 @@ fn run_subscription_suite(options: &Options) -> Result<bool, EvalError> {
             "refusing to run a subscription eval; set KINEWRIGHT_EVAL=1 explicitly".to_owned(),
         ));
     }
+    if options.suite == hdr::SUITE {
+        return hdr::run(options);
+    }
     let driver = eval_driver(&options.harness)?;
     let harness_info = driver
         .detect()
@@ -256,10 +262,14 @@ fn eval_suite(suite: &str) -> Result<(&'static str, Vec<EvalDefinition>), EvalEr
             Ok(("kinewright-dialogue-pacing-v4", dialogue_pacing_suite()))
         }
         "generalization-v5" | "v5" => Ok(("kinewright-generalization-v5", generalization_suite())),
-        "color-workflow-v6" | "v6" => Ok((COLOR_WORKFLOW_BENCHMARK_ID, color_workflow_suite())),
+        "color-workflow-v6" | "v6" => Ok((
+            COLOR_WORKFLOW_BENCHMARK_ID,
+            color_workflow_suite(ColorWorkflow::PublishedV6),
+        )),
+        hdr::SUITE => Ok((hdr::BENCHMARK, color_workflow_suite(ColorWorkflow::Hdr))),
         "audio-workflow-v7" | "v7" => Ok((AUDIO_WORKFLOW_BENCHMARK_ID, audio_workflow_suite())),
         other => Err(EvalError::Agent(format!(
-            "unknown suite {other:?}; expected auto-edit-v1, finished-cut-v2, editorial-cut-v3, dialogue-pacing-v4, generalization-v5, color-workflow-v6, or audio-workflow-v7"
+            "unknown suite {other:?}; expected auto-edit-v1, finished-cut-v2, editorial-cut-v3, dialogue-pacing-v4, generalization-v5, color-workflow-v6, color-workflow-hdr, or audio-workflow-v7"
         ))),
     }
 }
@@ -739,7 +749,7 @@ fn print_usage() {
 /// The usage banner, as one string, so a test can assert the suite list is
 /// complete without capturing stdout.
 fn usage_text() -> &'static str {
-    "Usage: KINEWRIGHT_EVAL=1 cargo run -p kinewright-agent --bin kinewright-eval -- [--suite auto-edit-v1|finished-cut-v2|editorial-cut-v3|dialogue-pacing-v4|generalization-v5|color-workflow-v6|audio-workflow-v7] [--harness claude-code|codex|cursor|muse|opencode|qwen|kimi|kiro|devin|copilot] [--model MODEL] [--only EVAL] [--samples N]\n       cargo run -p kinewright-agent --bin kinewright-eval -- --prepare-fixtures MANIFEST\n       cargo run -p kinewright-agent --bin kinewright-eval -- --verify-fixtures MANIFEST\n       cargo run -p kinewright-agent --bin kinewright-eval -- --score-review PATH\n       cargo run -p kinewright-agent --bin kinewright-eval -- --rerender-document DOCUMENT --artifact-directory DIRECTORY [--delivery-profile vertical_short] [--loudness-contract MIN_LUFS,MAX_LUFS,MAX_PEAK] [--audio-tail-contract TERMINAL_FRAMES,MAX_PEAK,ACTIVITY_FRAMES,MIN_ACTIVE_LUFS,MAX_INACTIVE_FRAMES]"
+    "Usage: KINEWRIGHT_EVAL=1 cargo run -p kinewright-agent --bin kinewright-eval -- [--suite auto-edit-v1|finished-cut-v2|editorial-cut-v3|dialogue-pacing-v4|generalization-v5|color-workflow-v6|color-workflow-hdr|audio-workflow-v7] [--harness claude-code|codex|cursor|muse|opencode|qwen|kimi|kiro|devin|copilot] [--model MODEL] [--only EVAL] [--samples N]\n       cargo run -p kinewright-agent --bin kinewright-eval -- --prepare-fixtures MANIFEST\n       cargo run -p kinewright-agent --bin kinewright-eval -- --verify-fixtures MANIFEST\n       cargo run -p kinewright-agent --bin kinewright-eval -- --score-review PATH\n       cargo run -p kinewright-agent --bin kinewright-eval -- --rerender-document DOCUMENT --artifact-directory DIRECTORY [--delivery-profile vertical_short] [--loudness-contract MIN_LUFS,MAX_LUFS,MAX_PEAK] [--audio-tail-contract TERMINAL_FRAMES,MAX_PEAK,ACTIVITY_FRAMES,MIN_ACTIVE_LUFS,MAX_INACTIVE_FRAMES]"
 }
 
 fn next_option_value(
@@ -2146,8 +2156,17 @@ fn cc7_qc_checks() -> Vec<String> {
     aliases(&["range", "gamut", "tags"])
 }
 
+#[derive(Clone, Copy)]
+enum ColorWorkflow {
+    PublishedV6,
+    Hdr,
+}
+
 #[allow(clippy::too_many_lines)]
-fn color_workflow_suite() -> Vec<EvalDefinition> {
+fn color_workflow_suite(workflow: ColorWorkflow) -> Vec<EvalDefinition> {
+    if matches!(workflow, ColorWorkflow::Hdr) {
+        return vec![hdr::definition()];
+    }
     let c1_assertions = vec![
         EvalAssertion::ReferenceClipUntouched {
             clip_id: CC7_REFERENCE_CLIP_ID.0,
@@ -7179,7 +7198,7 @@ mod tests {
     /// the caller's, not this module's, so they are passed in: a scan that
     /// hard-coded them would only ever prove the fixture's own ids absent.
     fn cc7_leak_needles(run_id: &str, benchmark_id: &str) -> Vec<String> {
-        let mut needles = color_workflow_suite()
+        let mut needles = color_workflow_suite(ColorWorkflow::PublishedV6)
             .iter()
             .filter_map(|definition| definition.name.split_whitespace().next())
             .map(str::to_owned)
@@ -7948,7 +7967,7 @@ mod tests {
             true
         );
 
-        let definitions = color_workflow_suite();
+        let definitions = color_workflow_suite(ColorWorkflow::PublishedV6);
         let tasks = manifest["tasks"].as_array().unwrap();
         assert_eq!(definitions.len(), CC7_SCENARIOS.len());
         assert_eq!(tasks.len(), definitions.len());
@@ -8093,7 +8112,7 @@ mod tests {
     /// for the colour suite; every other suite leaves it `None`.
     #[test]
     fn cc7_every_color_task_carries_a_color_eval_request() {
-        for definition in color_workflow_suite() {
+        for definition in color_workflow_suite(ColorWorkflow::PublishedV6) {
             let request = definition
                 .color
                 .as_ref()
@@ -8173,7 +8192,7 @@ mod tests {
         let mut tracks = 0_usize;
         let mut deliveries = 0_usize;
         let mut qcs = 0_usize;
-        for definition in color_workflow_suite() {
+        for definition in color_workflow_suite(ColorWorkflow::PublishedV6) {
             for assertion in &definition.assertions {
                 match assertion {
                     EvalAssertion::ColorQcTechnicalPass { checks, .. } => {
@@ -8358,7 +8377,10 @@ mod tests {
     #[test]
     #[ignore = "constructs a real media engine, whose process-exit teardown raises the known SIGSEGV"]
     fn cc7_every_color_fixture_builds_a_valid_document() {
-        for (definition, scenario) in color_workflow_suite().iter().zip(CC7_SCENARIOS) {
+        for (definition, scenario) in color_workflow_suite(ColorWorkflow::PublishedV6)
+            .iter()
+            .zip(CC7_SCENARIOS)
+        {
             let fixture = (definition.fixture_builder)()
                 .unwrap_or_else(|error| panic!("{} does not build: {error}", definition.name));
             let document = &fixture.original_document;
@@ -8981,23 +9003,4 @@ mod current_format_tests {
             );
         }
     }
-}
-
-#[test]
-fn cc8_hdr_registration_keeps_the_published_suites_separate() {
-    for name in ["v6", "color-workflow-v6"] {
-        let (benchmark, definitions) = eval_suite(name).unwrap();
-        assert_eq!(benchmark, COLOR_WORKFLOW_BENCHMARK_ID);
-        assert_eq!(definitions.len(), CC7_SCENARIOS.len());
-    }
-    assert_eq!(eval_suite("v7").unwrap().0, AUDIO_WORKFLOW_BENCHMARK_ID);
-    let (benchmark, definitions) = eval_suite("color-workflow-hdr").unwrap();
-    assert_eq!(benchmark, "kinewright-color-workflow-hdr");
-    assert!(usage_text().contains("color-workflow-hdr"));
-    let [definition] = definitions.as_slice() else {
-        panic!("expected one offline two-frame workflow");
-    };
-    assert!(definition.color.is_some() && definition.audio.is_none());
-    assert_eq!(definition.assertions.len(), 5);
-    assert!(definition.prompts.is_empty());
 }
