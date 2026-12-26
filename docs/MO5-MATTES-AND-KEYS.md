@@ -150,12 +150,25 @@ The window parameters are the colour windows' own, without the `matte_` prefix: 
 units, bounds, neutrals and geometry. Every one takes keys. Switches such as the shape and
 the invert only take `hold` keys. Both are checked for an edit and when a project is opened.
 
+A mask that never shows a window, by its stored count or by keys on it, takes no `window0_*` to
+`window3_*` or `combine_token`: nothing would show it until windows appeared. An edit that writes
+one is refused and asks for `window_count` first, and copying a mask leaves such values behind.
+
 **Older masks do not change.** A mask without `window_count` is saved and drawn as before.
 Adding a window to one, or dragging it in the viewer, first turns its shape into window 0
-in the same undo step. Keys move across with their timing. Two things can differ: a very
-steep soft edge moves by up to a hundredth of a percent of the picture, which is the
-smallest step a window can store, and an edge whose size and softness both have keys can
-differ while the two travel.
+in the same undo step. The window looks like the shape at every frame, not only at the keys.
+
+- The shape softens inwards from its edge and a window softens both ways. So the window's half
+  size comes from the shape's size and softness together, and its softness is not in proportion
+  to the shape's.
+- Where one of them moves, the window gets keys at every key of either, and more in between
+  where the straight way from one key to the next would leave the shape's. Easing is kept where
+  it gives the same values and is written out as keys where it does not.
+- What is left is rounding. The old shape was drawn with fractions of a percent between its
+  keys, and keys hold whole numbers. While a value moves, the window can be off by half a
+  percent of what that value measures, plus two hundredths of a percent. At rest it is off by
+  one hundredth of a percent at most, the smallest step a window can store.
+- Window 0 starts upright, not inverted and joined by union, whatever an older one left there.
 
 ### Following a track
 
@@ -164,9 +177,10 @@ it writes keys for that window's centre and nothing else. Where the subject was 
 window stays where it was, as graphics on a track do. Correcting the track moves the window
 with every other follower.
 
-While a window follows a track, windows cannot be removed from that mask, and an older
-single shape that follows a track cannot be turned into windows. Detach it in "Saved tracks"
-first.
+While a window follows a track, windows cannot be removed from that mask. An older single
+shape that follows a track cannot be turned into windows, by a value, by keys on the count or
+by copying another mask onto it. Its handles show where it is and cannot be dragged. Detach it
+in "Saved tracks" first.
 
 ### In the editor
 
@@ -175,15 +189,18 @@ inside one to move it, its squares to size it, the round handle to turn it and t
 to soften its edge. "Matte" shows the mask itself, white where the clip is there. A value
 with keys is keyed at the playhead. One drag is one undo step.
 
-The open tool is kept for each project and is not saved.
+The open tool is kept for each project and is not saved. It closes when its clip or effect goes,
+and never passes to another effect that is given the same number. A drag ends when another
+project takes the focus.
 
 ### For an agent
 
 - The effect operations write the parameters above. Describing `mask` gives one window's
   controls once and says how the other three are named.
 - `track_mask_region` plans the keys that make one window follow a subject. `window_index`
-  names the window and is required when the mask has windows. It returns the operations at
-  a stated revision, thins the keys and refuses a track it is not sure of.
+  names the window and is required when the mask shows windows at the frame the tracking
+  starts. It returns the operations at a stated revision, with one key for every sample it
+  trusts, and refuses a track it is not sure of.
 - The `motion_track` actions attach, detach and correct mask windows.
 - `inspect_grade_matte` measures a mask or a key, and shows it.
 
@@ -234,16 +251,54 @@ colour corrections. Call the screen's strongest channel its main one.
    removed as screen light. `screen_balance_percent` sets that point. A strong colour with no
    screen behind it, such as a yellow shirt, is left alone.
 
+A pixel that is all screen is transparent black, and stays that through a fade, a mask, opacity
+and blending. A fade to or from black or white covers what lies below with the picture, not with
+the hole the screen leaves in it.
+
 Two things follow. A pixel that is not more the screen's colour than both others is never made
 see-through, so skin, yellow and every warm colour stay whole at any setting. A key colour too
 close to grey does nothing.
 
+### The formula
+
+The compositor and its CPU reference both follow these steps. All numbers are linear light with
+white at 1, and the settings are shares from 0 to 1.
+
+Write `S` for the screen's colour and `C` for the pixel. `m` is the screen's main channel: green
+if two are equal, then red. `lo` and `hi` are the smaller and the larger of the other two, and
+`mid(X) = (lo(X) + hi(X)) / 2`.
+
+| Step | Value |
+| --- | --- |
+| Strength of the screen | `strength = S.m - mid(S)`. At 0.02 or less the pixel is left as it is, whole |
+| How far it is above both | `over = C.m - hi(C)` |
+| Trust in the mean | `trust = clamp(over / (0.3 * strength), 0, 1)` |
+| Share of screen light | `light = clamp((over + trust * (hi(C) - lo(C)) / 2) / strength, 0, 1)` |
+| What is left | `kept = 1 - light` |
+| Width of the edge | `band = max((1 - removal) * softness, 0.0001)` |
+| Matte | `alpha = clamp((kept - removal) / band, 0, 1)`. At 0 the pixel is transparent black |
+| Colour without the screen | `D = (C - light * S) / max(alpha, kept)`, held between `min(C, 0)` for each channel and `max(1, brightest channel of C)`. With no screen light `D = C` |
+| Where spill starts | `limit = lo(D) + balance * (hi(D) - lo(D))`. Nothing below happens unless `D.m > limit` |
+| How strong a colour is | `vivid = (D.m - mid(D)) / strength` |
+| The subject's own colour | `own = smoothstep(0.2, 0.35, vivid) * (1 - min(10 * light, 1))` |
+| Reach of the screen | `reach = S.m - (lo(S) + balance * (hi(S) - lo(S)))`, at least 0.02 |
+| Spill taken off | `taken = (D.m - limit) / reach * spill * (1 - own)` |
+| Result | `max(D - taken * S, min(D, 0))` for each channel |
+
+Dividing by a small `max(alpha, kept)` makes noise and light the picked colour does not account
+for much larger. The two limits on `D` bound that: a pixel gives back no colour brighter than
+white or than its own brightest channel, and none darker than nothing or than it was itself. So
+light past white in the footage is kept and none is made up. A pixel with a channel that is not
+a finite number is passed on as it came, so the check at the end of the compositor still refuses
+the frame.
+
 ### In the editor
 
 The key card has two tools for the Program viewer. "Pick colour" shows the clip alone, without
-its key, mask or opacity, and a click takes the mean of a five by five pixel square. It refuses
-a colour too grey to key. "Matte" shows how much of the clip is kept, white for all of it.
-"Reset effect" keeps the way a key works.
+its key, mask or opacity and also when the clip is switched off. A click takes the mean of a five
+by five pixel square. Where the clip has no picture a click takes nothing, and it refuses a
+colour too grey to key by the screen. "Matte" shows how much of the clip is kept, white for all
+of it. "Reset effect" keeps the way a key works.
 
 ### For an agent
 
@@ -255,7 +310,11 @@ mean of the screen before a key is added, and `inspect_grade_matte` measures the
 The figures come from `the_screen_key_beats_the_old_key_on_a_hard_shot`, on a made-up shot whose
 matte and colours are known: seven skin tones, hair from 0.7 to 2.5 pixels wide, arms smeared
 over 24 pixels, a screen a third darker in one corner, screen light on every subject, camera
-noise and 8-bit codes. "Tuned" is the best of 49 settings of the original key for this shot.
+noise and 8-bit codes. "Tuned" is the original key at the best of 49 settings for this shot: seven
+thresholds from 8 to 26 with seven softnesses from 4 to 52, and its spill removal fixed at 100.
+Best means the smallest colour error along edges, which this setting pays for inside the
+subjects. The test holds the screen key against the better of the two original columns for the
+matte along edges, the finished picture, skin and the grey and white cards.
 Matte errors are means from 0 to 1. Colour errors are mean CIELAB differences.
 
 | Mean error | Original, untouched | Original, tuned | Screen, untouched |
@@ -267,7 +326,7 @@ Matte errors are means from 0 to 1. Colour errors are mean CIELAB differences.
 | Colour of the finished picture | 4.07 | 3.48 | 1.82 |
 | Colour along edges | 22.5 | 9.1 | 5.6 |
 | Colour of skin | 5.6 | 5.6 | 4.5 |
-| Colour of a grey card | 2.8 | 2.2 | 0.5 |
+| Colour of the grey and white cards | 2.8 | 2.2 | 0.5 |
 | Colour of a yellow card | 1.8 | 1.8 | 1.8 |
 
 The bare screen is where the screen key is worse than the original left alone: a faint trace stays
