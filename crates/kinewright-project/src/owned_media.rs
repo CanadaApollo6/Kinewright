@@ -803,6 +803,10 @@ fn io_error(error: kinewright_media::owned_io::OwnedIoError) -> BundleError {
 }
 
 #[cfg(all(test, target_os = "linux"))]
+#[path = "owned_media_hdr_tests.rs"]
+mod hdr_tests;
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::bundle_copy::SessionStore;
