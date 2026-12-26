@@ -3,6 +3,8 @@ use crate::spectral::{SpectralRepair, StereoExcerpt};
 use kinewright_core::SpectralCorrection;
 use std::{f64::consts::TAU, ops::Range};
 
+mod clock;
+
 fn correction(frames: Range<u64>) -> SpectralCorrection {
     SpectralCorrection {
         frames,

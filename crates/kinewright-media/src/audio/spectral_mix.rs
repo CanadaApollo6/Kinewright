@@ -264,3 +264,15 @@ impl super::AudioMixSource {
         )?)))
     }
 }
+
+#[cfg(test)]
+#[test]
+fn sixteen_channel_projection_fits_the_repair_reservation() {
+    let projected = (CHUNK + 64) * 16 * 4;
+    let interleaved = CHUNK * 16 * 4;
+    let bytes = projected + interleaved;
+    assert!(
+        bytes <= super::SPECTRAL_REPAIR_BYTES,
+        "{bytes} projection bytes before scratch"
+    );
+}
