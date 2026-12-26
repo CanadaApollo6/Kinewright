@@ -75,6 +75,13 @@ fn cached_words(doc: &Document, words: &[Word]) -> Vec<TimelineTranscriptWord> {
         words,
     )
     .unwrap();
+    let content = sha256_file(&asset.path).unwrap();
+    let load = || {
+        stored_source_transcript(data.root(), &content, asset.fps, asset.duration)
+            .unwrap()
+            .unwrap()
+    };
+    assert!(load().recording.is_none());
     let mut worker = TranscriptWorker::new(
         data.root().into(),
         service.root.clone(),
@@ -84,6 +91,9 @@ fn cached_words(doc: &Document, words: &[Word]) -> Vec<TimelineTranscriptWord> {
     let (_, released) = crossbeam_channel::bounded(1);
     *worker.inference_gate.lock().unwrap() = Some((arrived, released));
     worker.transcribe_asset(&job).unwrap();
+    let stored = load();
+    assert_eq!(stored.words, words);
+    assert!(stored.recording.unwrap().runs().len() > 0);
     let _deny = crate::locator::DenyLocatorOpens::enter();
     service.timeline_words(doc, None).unwrap()
 }
@@ -98,8 +108,10 @@ fn recording_clock_keeps_delayed_speech_after_trim_and_frame_captions() {
     assert!(mix[..2 * 9_600].iter().all(|&x| x == 0.));
     assert!(
         mix[2 * 9_600..2 * 17_280]
-            .chunks_exact(2)
-            .all(|p| p == [0.25, -0.25])
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|p| p == &[0.25, -0.25])
     );
     let words = cached_words(
         &doc,
@@ -119,4 +131,147 @@ fn recording_clock_keeps_delayed_speech_after_trim_and_frame_captions() {
     let cues = caption_cues(&words, doc.fps);
     assert_eq!(cues[0].start, TimeCode(5));
     assert_eq!(cues[1].start, TimeCode(25));
+}
+
+fn spoken(start_micros: u64, end_micros: u64) -> Word {
+    Word {
+        text: "yes".into(),
+        start_micros,
+        end_micros,
+    }
+}
+
+#[test]
+fn recording_clock_excludes_the_audio_before_picture_and_keeps_exact_edges() {
+    let file = movie(true);
+    let doc = mixed(&file, 1..1_921);
+    let words = cached_words(
+        &doc,
+        &[
+            spoken(0, 160_000),
+            spoken(200_000, 240_000),
+            spoken(240_100, 300_000),
+        ],
+    );
+    assert_eq!(
+        words.iter().filter(|word| word.clip == ClipId(10)).count(),
+        3
+    );
+    let sample = words
+        .iter()
+        .filter(|word| word.clip == ClipId(9))
+        .collect::<Vec<_>>();
+    assert_eq!(sample.len(), 1);
+    assert_eq!(
+        sample[0].project_start..sample[0].project_end,
+        TimeCode(0)..TimeCode(1)
+    );
+}
+
+#[test]
+fn recording_clock_counts_holes_but_ignores_jitter() {
+    let file = movie(false);
+    for (offset, start) in [(30, 20_640), (10, 19_200)] {
+        let shifted = GeneratedMedia::ffmpeg(
+            "speech-gap",
+            &[
+                "-i",
+                file.path().to_str().unwrap(),
+                "-c",
+                "copy",
+                "-bsf:a",
+                &format!("setts=ts=TS+gte(TS\\,400)*{offset}"),
+            ],
+            "mkv",
+        );
+        let doc = mixed(&shifted, 19_200..28_800);
+        let words = cached_words(&doc, &[spoken(200_000, 360_000)]);
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].project_start, TimeCode(10));
+        assert_eq!(
+            words[0].project_end,
+            if offset == 30 {
+                TimeCode(15)
+            } else {
+                TimeCode(14)
+            }
+        );
+        assert_eq!(words[1].project_start, TimeCode(30));
+        if offset == 30 {
+            let hole = mixed(&shifted, 19_200..start);
+            let crossing = cached_words(&hole, &[spoken(160_000, 280_000)]);
+            assert_eq!(crossing.len(), 1);
+            assert_eq!(crossing[0].clip, ClipId(10));
+        }
+    }
+}
+
+#[test]
+fn recording_clock_replay_uses_certified_streams_and_honors_cancellation() {
+    let file = movie(false);
+    let source = crate::audio::packet_index::tests::certify(
+        file.path(),
+        Arc::new(|_| Ok(Arc::new(()) as crate::owned_io::LifetimeGuard)),
+    )
+    .with_selected_streams(Some(0), Some(1))
+    .unwrap();
+    let requests = Requests::new();
+    let mut job = worker_job(&requests, Path::new("never-open-this.mkv"), 1);
+    job.source = Some(source);
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    let timing = timing::replay(&job, None).unwrap().unwrap();
+    assert_eq!(timing.audio, (1, (1, 1000), 200));
+    assert_eq!(timing.video, Some((0, (1, 1000), 0)));
+    assert_eq!(timing.runs[0].start, 9_600);
+    job.cancellation.cancel();
+    assert_eq!(timing::replay(&job, None), Err(MediaError::Cancelled));
+}
+
+#[test]
+fn invalid_recording_tables_do_not_certify_sample_speech_or_discard_frame_words() {
+    use crate::audio::analysis_clock::Run;
+    let data = TempDirectory::new("recording-table");
+    let store = TranscriptStore::new(CacheDirectory::new(data.root(), Path::new("")).unwrap());
+    let mut entry = stored("bad-clock");
+    for runs in [
+        vec![Run {
+            stream: 0..12,
+            start: u64::MAX,
+        }],
+        vec![
+            Run {
+                stream: 0..12,
+                start: 9,
+            },
+            Run {
+                stream: 12..24,
+                start: 16,
+            },
+        ],
+        (0..4097)
+            .map(|i| Run {
+                stream: i..i + 1,
+                start: i * 2,
+            })
+            .collect(),
+    ] {
+        entry.recording_v1 = Some(RecordingClock {
+            audio: (entry.audio_stream, (1, 48_000), 0),
+            video: None,
+            runs,
+        });
+        store.save(&entry, &ExportCancellation::default()).unwrap();
+        let hit = store
+            .load(
+                &entry.content_sha256,
+                &entry.identity,
+                entry.source_fps,
+                entry.source_frames,
+                entry.language.as_deref(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(hit.recording_v1.is_none());
+        assert_eq!(hit.recognition, entry.recognition);
+    }
 }

@@ -49,8 +49,12 @@ impl TranscriptInferenceHold {
 
 mod requests;
 mod speech_models;
+mod timing;
+use crate::audio::analysis_clock::RecordingClock;
 use requests::{Recipe, Requests};
 pub use speech_models::{SpeechModelState, SpeechModels};
+pub use timing::RecordingTiming;
+use timing::{TimelineWords, WordSamples, WordTiming};
 
 // A status key, never a locator. Owned jobs always carry their certified descriptor.
 pub(crate) fn owned_dialogue_asset(
@@ -502,9 +506,8 @@ impl TranscriptService {
         document: &Document,
         range: Option<Range<TimeCode>>,
     ) -> Result<Vec<TimelineTranscriptWord>, MediaError> {
-        map_timeline_words(document, range, |asset| match self.status(&asset.path) {
-            TranscriptStatus::Ready(transcript) => Some(transcript),
-            _ => None,
+        map_timeline_words(document, range, |asset| {
+            self.requests.timeline_words(&asset.path)
         })
     }
 }
@@ -602,10 +605,7 @@ impl TranscriptWorker {
             asset.duration,
             language,
         )? {
-            self.fill_profile(job, profile_target)?;
-            cancelled(cancellation)?;
-            self.finish(job, cached.into_asset(asset.id)?);
-            return Ok(());
+            return self.restore(job, cached, profile_target);
         }
         #[cfg(any(test, feature = "test-util"))]
         self.hold_before_inference(asset, cancellation, job.source.as_ref())?;
@@ -663,10 +663,13 @@ impl TranscriptWorker {
             audio_stream,
             language: language.map(str::to_owned),
             recognition: recognized.recognition,
+            recording_v1: recognized
+                .recording
+                .filter(|clock| clock.audio.0 == audio_stream),
         });
         let stored = self.store.save_completed(completed, cancellation)?;
         cancelled(cancellation)?;
-        self.finish(job, stored.into_asset(asset.id)?);
+        self.publish(job, stored)?;
         Ok(())
     }
     /// The job's verified weights, or `None` once it waits for the person to approve a download.
@@ -708,6 +711,37 @@ impl TranscriptWorker {
         );
         Ok(None)
     }
+    fn restore(
+        &self,
+        job: &TranscriptJob,
+        mut cached: StoredTranscript,
+        profile_target: Option<crate::sound_profile::ProfileTarget>,
+    ) -> Result<(), MediaError> {
+        let cancellation = &job.cancellation;
+        if cached.recording_v1.is_some() {
+            self.fill_profile(job, profile_target)?;
+        } else {
+            let needs_profile = profile_target.is_some();
+            let replay = timing::replay(job, profile_target);
+            cancelled(cancellation)?;
+            if let Some(source) = &job.source {
+                source.check_read_authority()?;
+            }
+            // A missing measurement alone must not invalidate old frame words.
+            let clock = if needs_profile {
+                replay?
+            } else {
+                replay.unwrap_or(None)
+            };
+            if let Some(clock) = clock.filter(|clock| clock.audio.0 == cached.audio_stream) {
+                cached.recording_v1 = Some(clock);
+                self.store.save(&cached, cancellation)?;
+            }
+        }
+        cancelled(cancellation)?;
+        self.publish(job, cached)
+    }
+
     fn fill_profile(
         &self,
         job: &TranscriptJob,
@@ -805,14 +839,29 @@ impl TranscriptWorker {
         }
         Ok(())
     }
-    fn finish(&self, job: &TranscriptJob, transcript: AssetTranscript) {
-        self.update(
-            job,
+    fn publish(&self, job: &TranscriptJob, mut stored: StoredTranscript) -> Result<(), MediaError> {
+        let timing = stored
+            .recording_v1
+            .take()
+            .map(|clock| Arc::new(WordSamples::new(clock, &stored.recognition.words)));
+        self.finish(job, stored.into_asset(job.asset.id)?, timing);
+        Ok(())
+    }
+    fn finish(
+        &self,
+        job: &TranscriptJob,
+        transcript: AssetTranscript,
+        timing: Option<Arc<WordSamples>>,
+    ) {
+        self.job_requests(job).publish(
+            &job.asset.path,
+            &job.cancellation,
             if transcript.words.is_empty() {
                 TranscriptStatus::NoSpeech
             } else {
                 TranscriptStatus::Ready(Arc::new(transcript))
             },
+            timing,
         );
     }
     fn update(&self, job: &TranscriptJob, status: TranscriptStatus) {
@@ -853,13 +902,13 @@ fn source_frame(
     .map_err(|e| MediaError::Backend(e.to_string()))
 }
 
-pub(crate) fn map_timeline_words<F>(
+pub(crate) fn map_timeline_words<F, T: Into<TimelineWords>>(
     document: &Document,
     range: Option<Range<TimeCode>>,
     mut transcript_for: F,
 ) -> Result<Vec<TimelineTranscriptWord>, MediaError>
 where
-    F: FnMut(&MediaAsset) -> Option<Arc<AssetTranscript>>,
+    F: FnMut(&MediaAsset) -> Option<T>,
 {
     let requested = range.unwrap_or(TimeCode::ZERO..document.duration);
     if requested.start < TimeCode::ZERO || requested.end <= requested.start {
@@ -878,17 +927,26 @@ where
             let asset = projection.asset;
             let transcript = transcripts
                 .entry(asset.id)
-                .or_insert_with(|| transcript_for(asset));
+                .or_insert_with(|| transcript_for(asset).map(Into::into));
             let Some(transcript) = transcript else {
                 continue;
             };
             if !projection.overlaps(&requested) {
                 continue;
             }
-            for word in &transcript.words {
-                let Some(ProjectedSpan { source, project }) =
-                    projection.span(&(word.source_start..word.source_end), &requested)?
-                else {
+            for (index, word) in transcript.frames.words.iter().enumerate() {
+                let span = match (&transcript.timing, clip.sample_audio()) {
+                    (WordTiming::Recognized(Some(timing)), Some(_)) => {
+                        projection.recorded(&timing.clock, timing.spans[index].clone(), &requested)
+                    }
+                    (WordTiming::Recognized(None), Some(_)) => {
+                        return Err(MediaError::Backend(
+                            "Recording transcript timing is unavailable".into(),
+                        ));
+                    }
+                    _ => projection.span(&(word.source_start..word.source_end), &requested)?,
+                };
+                let Some(ProjectedSpan { source, project }) = span else {
                     continue;
                 };
                 words.push(TimelineTranscriptWord {
@@ -920,6 +978,8 @@ struct StoredTranscript {
     audio_stream: u32,
     language: Option<String>,
     recognition: Recognition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recording_v1: Option<RecordingClock>,
 }
 impl StoredTranscript {
     fn into_asset(self, asset: AssetId) -> Result<AssetTranscript, MediaError> {
@@ -987,7 +1047,13 @@ impl TranscriptStore {
     ) -> Result<Option<StoredTranscript>, MediaError> {
         self.cache.load(
             &self.path_for(content, identity, fps, frames, language),
-            |stored: StoredTranscript| {
+            |mut stored: StoredTranscript| {
+                let limit = timing::feed_limit(fps, frames).saturating_mul(u64::from(
+                    kinewright_core::AUDIO_EDIT_RATE / recognizer::SAMPLE_RATE,
+                ));
+                stored.recording_v1 = stored
+                    .recording_v1
+                    .filter(|clock| clock.audio.0 == stored.audio_stream && clock.valid(limit));
                 (stored.content_sha256 == content
                     && stored.identity == *identity
                     && stored.source_fps == fps
@@ -1048,7 +1114,9 @@ pub struct StoredSourceTranscript {
     /// Index of the audio stream the words were recognised from.
     pub audio_stream: u32,
     pub recogniser_key: String,
-    /// Words in source microseconds, covering the whole source.
+    /// Missing for a legacy entry or an ambiguous recording clock.
+    pub recording: Option<RecordingTiming>,
+    /// Words in analysis microseconds.
     pub words: Vec<kinewright_core::dialogue::Word>,
 }
 
@@ -1068,6 +1136,9 @@ pub fn stored_source_transcript(
         .load_or_cpu_fallback(content_sha256, &identity, fps, frames, None)?
         .map(|stored| StoredSourceTranscript {
             audio_stream: stored.audio_stream,
+            recording: stored
+                .recording_v1
+                .map(|clock| RecordingTiming::new(stored.content_sha256, fps, frames, clock)),
             recogniser_key: stored.identity.cache_key(),
             words: stored
                 .recognition
@@ -1103,6 +1174,7 @@ pub fn test_store_source_transcript(
             source_frames: frames,
             audio_stream,
             language: None,
+            recording_v1: None,
             recognition: Recognition {
                 timing_source: recognizer::TimingSource::WordBoundaryAlignment,
                 words: words
@@ -1180,6 +1252,7 @@ pub(crate) fn transcribe_voice_wav(
             // A voice note is a single-stream WAV.
             audio_stream: 0,
             language: None,
+            recording_v1: None,
             recognition: result.recognition,
         }
     };
@@ -1252,6 +1325,7 @@ mod tests {
             source_frames: job.asset.duration,
             audio_stream: 0,
             language: None,
+            recording_v1: None,
             recognition: Recognition {
                 timing_source: recognizer::TimingSource::WordBoundaryAlignment,
                 words: vec![recognizer::Word {
@@ -1331,7 +1405,7 @@ mod tests {
             cache_root(root.root(), "transcripts", CACHE_VERSION).unwrap(),
             requests.clone(),
         );
-        worker.finish(&job, empty_transcript(&job));
+        worker.finish(&job, empty_transcript(&job), None);
         assert!(
             matches!(requests.status(&job.asset.path), TranscriptStatus::NoSpeech),
             "DQ1_EMPTY_WORDS_ARE_NO_SPEECH"
@@ -1364,7 +1438,7 @@ mod tests {
                     released.recv().unwrap();
                     std::panic::resume_unwind(Box::new("injected transcript panic"));
                 }
-                worker.finish(job, empty_transcript(job));
+                worker.finish(job, empty_transcript(job), None);
                 Ok(())
             });
             done.send(()).unwrap();
@@ -1466,6 +1540,7 @@ mod tests {
             source_frames: TimeCode(240),
             audio_stream: 0,
             language: Some("en".into()),
+            recording_v1: None,
             recognition: Recognition {
                 timing_source: recognizer::TimingSource::DecoderTokenEstimates,
                 words: vec![recognizer::Word {
@@ -1598,6 +1673,14 @@ mod tests {
             source_frames: TimeCode(48),
             audio_stream: 0,
             language: None,
+            recording_v1: Some(RecordingClock {
+                audio: (0, (1, 48_000), 0),
+                video: None,
+                runs: vec![crate::audio::analysis_clock::Run {
+                    stream: 0..48_000,
+                    start: 0,
+                }],
+            }),
             recognition: Recognition {
                 timing_source: recognizer::TimingSource::WordBoundaryAlignment,
                 words: vec![recognizer::Word {
@@ -1622,6 +1705,7 @@ mod tests {
             .expect("Vulkan lookup should reuse CPU-fallback entry");
         assert_eq!(hit.identity, cpu_id);
         assert_eq!(hit.recognition, cpu_entry.recognition);
+        assert_eq!(hit.recording_v1, cpu_entry.recording_v1);
 
         // Changing another recipe field must still miss.
         let mut altered = vulkan_id.clone();
@@ -1647,6 +1731,7 @@ mod tests {
             source_frames: cpu_entry.source_frames,
             audio_stream: 0,
             language: None,
+            recording_v1: None,
             recognition: Recognition {
                 timing_source: recognizer::TimingSource::WordBoundaryAlignment,
                 words: vec![recognizer::Word {
@@ -2075,6 +2160,7 @@ mod measurement_tests {
                     source_frames: job.asset.duration,
                     audio_stream: 0,
                     language: None,
+                    recording_v1: None,
                     recognition: Recognition {
                         timing_source: recognizer::TimingSource::WordBoundaryAlignment,
                         words: Vec::new(),
