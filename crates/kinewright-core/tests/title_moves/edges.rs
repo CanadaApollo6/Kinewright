@@ -350,3 +350,33 @@ fn replacing_a_move_leaves_the_other_cut_only_if_both_moves_fit() {
         assert!((0..32).any(|at| pieces(middle, at, 32).is_none()));
     }
 }
+
+#[test]
+fn clearing_an_absent_move_keeps_the_opposite_moves_clock() {
+    let mut cut = fixture("abcdef", 40);
+    apply(
+        &mut cut,
+        [animate(TitleAnimation::LetterSpacing(Some(spacing(&[
+            (0, 0),
+            (39, 100),
+        ]))))],
+    );
+    split(&mut cut, TITLE, 4);
+    split(&mut cut, MIDDLE, 36);
+    for (clip, animation) in [
+        (TITLE, TitleAnimation::Exit(None)),
+        (RIGHT, TitleAnimation::Entrance(None)),
+    ] {
+        let before = cut.clip(clip).unwrap().content.title().unwrap().clone();
+        apply(&mut cut, [Operation::SetTitleAnimation { clip, animation }]);
+        let after = cut.clip(clip).unwrap().content.title().unwrap();
+        for at in 0..4 {
+            assert_eq!(
+                pieces(after, at, 4),
+                pieces(&before, at, 4),
+                "{clip:?} at {at}"
+            );
+        }
+        assert_eq!(&before, after);
+    }
+}

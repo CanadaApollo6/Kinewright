@@ -40,14 +40,97 @@ fn family() -> String {
 }
 
 #[test]
-fn wrapping_never_breaks_a_letter() {
+fn a_plain_social_caption_keeps_its_original_wrap() {
+    let plain = CaptionPreset::Social.title("#VancouverCanada🇨🇦");
+    let layout = title_layout(&plain, TALL).unwrap();
+    assert_eq!(layout.lines, ["#VancouverCanada🇨", "🇦"]);
+    assert_eq!(layout.font_pixels, 96);
+}
+
+#[test]
+fn a_cut_and_the_still_frame_cache_keep_an_animated_captions_line_breaks() {
+    let text = "#VancouverCanada🇨🇦";
+    let mut doc = plain(text, 60);
+    let ClipContent::Title(caption) = &mut doc.tracks[0].clips[0].content else {
+        unreachable!()
+    };
+    *caption = CaptionPreset::Social.title(text);
+    apply(
+        &mut doc,
+        [animate(TitleAnimation::Entrance(Some(line_move(
+            TextOrder::Forwards,
+        ))))],
+    );
+    let expected = ["#VancouverCanada", "🇨🇦"];
+    let layout = |caption: &Title| title_layout(caption, TALL).unwrap().lines;
+    for at in 0..60 {
+        let shown = title(&doc).evaluated_at(TimeCode(at), TimeCode(60));
+        assert_eq!(layout(&shown), expected, "frame {at}");
+        assert_eq!(layout(&shown.settled(TALL)), expected, "cached frame {at}");
+    }
+    apply(
+        &mut doc,
+        [Operation::SplitClip {
+            clip: TITLE,
+            at: TimeCode(40),
+        }],
+    );
+    let saved = serde_json::to_string(&doc).unwrap();
+    let mut reopened: Document = serde_json::from_str(&saved).unwrap();
+    reopened.validate().unwrap();
+    let (right, tail) = titles(&reopened).nth(1).unwrap();
+    assert_eq!(tail.lettering, Some(Box::default()));
+    assert!(pieces_at(tail, 0, 20, TALL).is_none());
+    assert_eq!(layout(tail), expected);
+    assert_eq!(
+        layout(&tail.evaluated_at(TimeCode(0), TimeCode(20))),
+        expected
+    );
+    let clip = right.id;
+    let range = right.source_range.clone();
+    for op in [
+        Operation::TrimClip {
+            clip,
+            new_source: range.start..TimeCode(range.end.0 - 1),
+        },
+        Operation::SetTitleParam {
+            clip,
+            name: "letter_spacing".into(),
+            value: ParamValue::Integer(0),
+        },
+        Operation::SetTitleAnimation {
+            clip,
+            animation: TitleAnimation::Exit(None),
+        },
+    ] {
+        apply(&mut reopened, [op]);
+        let tail = reopened.clip(clip).unwrap().content.title().unwrap();
+        assert_eq!(layout(tail), expected);
+    }
+    for movement in [Some(rise()), None] {
+        apply(
+            &mut reopened,
+            [Operation::SetTitleAnimation {
+                clip,
+                animation: TitleAnimation::Entrance(movement),
+            }],
+        );
+    }
+    let plain = reopened.clip(clip).unwrap().content.title().unwrap();
+    assert!(plain.lettering.is_none());
+    assert_eq!(layout(plain), ["#VancouverCanada🇨", "🇦"]);
+}
+
+#[test]
+fn wrapping_animated_captions_never_breaks_a_letter() {
     let flags = "\u{1F1E8}\u{1F1E6}".repeat(30);
     let accents = "e\u{301}".repeat(60);
     for text in [family(), flags, accents] {
         for before in 0..4 {
             let text = format!("{}{text}", "i".repeat(before));
             for size in [WIDE, TALL, SMALL] {
-                let layout = title_layout(&CaptionPreset::Social.title(&text), size).unwrap();
+                let caption = both_ways(CaptionPreset::Social.title(&text), rise());
+                let layout = title_layout(&caption, size).unwrap();
                 let laid_out: Vec<_> = layout
                     .lines
                     .iter()

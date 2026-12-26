@@ -80,8 +80,10 @@ description. `set_title_param` with `letter_spacing` sets a fixed spacing.
 - A unit moves around its own middle, from where the layout puts it. A title without a move is drawn as
   it was before moves were added. A letter that has arrived is drawn exactly as in the plain title.
 - A unit fades as one picture, so letters that overlap do not show through each other.
-- A letter is a grapheme cluster, so a letter and its accents, or the parts of one emoji, move as one. A
-  word too long for its line never breaks inside a cluster.
+- Lettering keeps a letter and its accents or the parts of an emoji together. When you add a move or
+  letter spacing to a caption, an overlong word can wrap differently to keep a whole letter on one line.
+  The lines stay in place when the move ends and when you split the clip. Captions without lettering
+  keep the original line breaks, even where a long word wrapped inside an emoji.
 - Only the part of a letter inside the picture is drawn, so a very large or far away letter takes no more
   memory than the picture.
 - The title font is Inter, laid out one character after another from left to right. It does not join or
@@ -101,7 +103,8 @@ description. `set_title_param` with `letter_spacing` sets a fixed spacing.
 ### Saved files
 
 `Title.lettering` holds the spacing, the two moves and the frames a cut hid. A title without them saves as
-it did before. A project that uses them needs project format 2. Older versions cannot read it.
+it did before. A cut can leave an empty `lettering` object to keep a caption's line breaks when all of
+the motion was on the other side of the cut. Projects with lettering need project format 2.
 
 ## Contract
 
