@@ -186,7 +186,7 @@ use crate::{
         primary_parameter_summary, raw_only_conflict,
     },
     export_queue::{
-        ExportJobId, ExportJobRecord, ExportQueue, ExportQueueError, QueueExportRequest,
+        ExportJobId, ExportJobRecord, ExportQueue, ExportQueueError, MovieLane, QueueExportRequest,
         media_refusal_code,
     },
     motion::{MotionPlanArgs, MotionPlanError},
@@ -3690,10 +3690,18 @@ impl KinewrightMcp {
                 "loudness_target": profile.loudness_target(),
             })
         });
-        let structured = serde_json::json!({
+        let mut structured = serde_json::json!({
             "timeline_revision": revision,
             "profiles": profiles,
         });
+        if document.color_context.management.working_reference.space
+            == kinewright_core::WorkingSpace::Hdr2020
+        {
+            structured["delivery_lanes"] = serde_json::json!([
+                {"id": kinewright_core::DeliveryLane::SdrFromHdr, "delivery_bit_depths": DeliveryEncodeDepth::ALL},
+                {"id": kinewright_core::DeliveryLane::YoutubeHlg, "delivery_bit_depths": [DeliveryEncodeDepth::Ten]},
+            ]);
+        }
         Ok(success_structured(
             serde_json::to_string_pretty(&structured)
                 .map_err(|error| McpError::internal_error(error.to_string(), None))?,
@@ -3706,22 +3714,32 @@ impl KinewrightMcp {
         args: &DeliveryConformanceArgs,
     ) -> Result<CallToolResult, McpError> {
         let (revision, document) = self.snapshot()?;
-        let report = match delivery_conformance(
+        let (lane, depth) =
+            match MovieLane::select(&document, args.delivery_lane, args.delivery_bit_depth) {
+                Ok(selection) => selection,
+                Err(error) => return Ok(delivery_selection_error(&error)),
+            };
+        let delivery = match document_for_delivery_profile(
             &document,
             args.profile,
-            args.delivery_bit_depth,
             args.focus_x_percent,
             args.focus_y_percent,
         ) {
-            Ok(report) => report,
+            Ok(delivery) => delivery,
             Err(error) => return Ok(error_text(error.to_string())),
         };
-        let structured = serde_json::json!({
+        let settings = lane.settings(&delivery, args.profile, depth);
+        let report =
+            kinewright_core::delivery_conformance_for_settings(&delivery, args.profile, &settings);
+        let mut structured = serde_json::json!({
             "timeline_revision": revision,
             "export_ready": report.export_ready(),
             "delivery_color": report.delivery_color,
             "report": report,
         });
+        if let Some(lane) = lane.id() {
+            structured["delivery_lane"] = serde_json::json!(lane);
+        }
         Ok(success_structured(
             serde_json::to_string_pretty(&structured)
                 .map_err(|error| McpError::internal_error(error.to_string(), None))?,
@@ -3928,6 +3946,11 @@ impl KinewrightMcp {
                 "refusing to export over a source media asset used by this project",
             ));
         }
+        let (lane, depth) =
+            match MovieLane::select(&document, args.delivery_lane, args.delivery_bit_depth) {
+                Ok(selection) => selection,
+                Err(error) => return Ok(delivery_selection_error(&error)),
+            };
         if args.overwrite {
             let description = format!(
                 "The agent wants permission to replace the regular file at {} if it exists when this queued export starts.",
@@ -3938,8 +3961,12 @@ impl KinewrightMcp {
                     "refused destructive tool queue_export: {reason}"
                 )));
             }
+            let (current_revision, _) = self.snapshot()?;
+            if current_revision != actual_revision {
+                return Ok(revision_conflict_text(actual_revision, current_revision));
+            }
         }
-        let record = match queue.enqueue(
+        let record = match queue.enqueue_with_lane(
             &document,
             QueueExportRequest {
                 output_path: args.output_path,
@@ -3948,9 +3975,10 @@ impl KinewrightMcp {
                 focus_y_percent: args.focus_y_percent,
                 overwrite: args.overwrite,
                 verify: args.verify,
-                delivery_bit_depth: args.delivery_bit_depth,
+                delivery_bit_depth: depth,
                 normalize_loudness: args.normalize_loudness,
             },
+            lane,
         ) {
             Ok(record) => record,
             Err(error) => return Ok(export_queue_error_result(error)),
@@ -4797,6 +4825,14 @@ fn export_job_lines(jobs: &[ExportJobRecord]) -> String {
     let mut lines = vec![format!("{} retained export job(s)", jobs.len())];
     for job in jobs {
         lines.extend(transparent_export::job_line(job));
+        if let (Some(lane), Some(depth)) = (job.delivery_lane, job.delivery_bit_depth) {
+            lines.push(format!(
+                "job {} delivery_lane={} delivery_bit_depth={}",
+                job.id.0,
+                lane.as_str(),
+                depth.as_str(),
+            ));
+        }
         if let Some(audio) = &job.audio_verification {
             lines.push(format!(
                 "job {} audio lufs={} true_peak={} lra={} target={} ceiling={} \
@@ -4918,6 +4954,27 @@ impl KinewrightMcp {
             }),
         ))
     }
+}
+
+fn delivery_selection_error(error: &kinewright_core::DeliveryColorError) -> CallToolResult {
+    error_structured(
+        error.to_string(),
+        serde_json::json!({
+            "code": error.code(),
+            "message": error.to_string(),
+            "details": {
+                "field": error.field(),
+                "observed": error.observed(),
+                "allowed": error.allowed_values(),
+                "recovery_action": if error.field() == "delivery_bit_depth" {
+                    "Omit delivery_bit_depth or select ten."
+                } else {
+                    "Omit delivery_lane for the timeline default."
+                },
+            },
+            "applied": false,
+        }),
+    )
 }
 
 /// Turn one export-queue refusal into the structured result the agent reads.
@@ -6537,6 +6594,7 @@ mod tests {
     include!("server/matte_tracking_tests.rs");
     include!("server/paste_clips_tests.rs");
     include!("server/speed_ramps_tests.rs");
+    include!("server/hdr_queue_tests.rs");
     use super::*;
     #[test]
     fn dq1_word_search_normalises_model_spelling() {
@@ -15149,7 +15207,8 @@ mod tests {
                 profile: DeliveryProfile::SourceMaster,
                 focus_x_percent: 50,
                 focus_y_percent: 50,
-                delivery_bit_depth: DeliveryEncodeDepth::Eight,
+                delivery_bit_depth: Some(DeliveryEncodeDepth::Eight),
+                delivery_lane: None,
             })
             .unwrap();
         let conformance = conformance.structured_content.unwrap();
@@ -22063,6 +22122,8 @@ mod tests {
             )
             .ok(),
             delivery_bit_depth: Some(DeliveryEncodeDepth::Eight),
+            delivery_lane: None,
+            programme_light: None,
             error: None,
             verification: None,
             verification_unavailable_reason: None,

@@ -84,6 +84,8 @@ impl ExportQueue {
                 progress: ExportJobProgress::default(),
                 conformance: None,
                 delivery_bit_depth: None,
+                delivery_lane: None,
+                programme_light: None,
                 error: None,
                 verification: None,
                 verification_unavailable_reason: None,

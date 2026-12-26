@@ -657,10 +657,12 @@ pub(super) struct DeliveryConformanceArgs {
     /// Explicit vertical focal point used when the profile changes aspect ratio.
     #[serde(default = "default_delivery_focus")]
     pub(super) focus_y_percent: u8,
-    /// CC6 §4.1: the delivery encode depth to report conformance for. `eight`
-    /// (default) or `ten`; a report is bound to the lane it was produced for.
+    /// HDR timelines only. Defaults to `sdr_from_hdr`. Preview is invalid.
     #[serde(default)]
-    pub(super) delivery_bit_depth: DeliveryEncodeDepth,
+    pub(super) delivery_lane: Option<kinewright_core::DeliveryLane>,
+    /// Defaults to eight for SDR. `YouTube` HLG requires ten and selects it when omitted.
+    #[serde(default)]
+    pub(super) delivery_bit_depth: Option<DeliveryEncodeDepth>,
 }
 
 // AU6 §13: `deny_unknown_fields` matches the AU5 planners, so a misspelled
@@ -688,11 +690,12 @@ pub(super) struct QueueExportArgs {
     /// renames, or deletes the output, so it needs no confirmation gate.
     #[serde(default = "crate::schema::default_true")]
     pub(super) verify: bool,
-    /// CC6 §4.1: `eight` (default) or `ten`. Selects the encoder pixel format
-    /// and the declared delivery bit depth without editing the project's own
-    /// colour contract.
+    /// HDR timelines only. Defaults to `sdr_from_hdr`. Preview is invalid.
     #[serde(default)]
-    pub(super) delivery_bit_depth: DeliveryEncodeDepth,
+    pub(super) delivery_lane: Option<kinewright_core::DeliveryLane>,
+    /// Defaults to eight for SDR. `YouTube` HLG requires ten and selects it when omitted.
+    #[serde(default)]
+    pub(super) delivery_bit_depth: Option<DeliveryEncodeDepth>,
     /// AU3 §5.6: bring the finished master to the profile's loudness target
     /// (`get_delivery_profiles`) under a true-peak limiter before encoding.
     /// Defaults to false. A job parameter, not a document edit; the source is
@@ -1953,19 +1956,19 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "get_delivery_profiles",
-            "List the stable source-master, YouTube 1080p, vertical-short, and square-social contracts using the current project frame rate, including exact raster, codecs, bitrates, and the loudness target normalization and QC read.",
+            "List the stable source-master, YouTube 1080p, vertical-short, and square-social contracts and available HDR delivery lanes at the project frame rate, including exact raster, codecs, bitrates, and the loudness target normalization and QC read.",
             schema_object::<EmptyArgs>(),
         )
         .with_annotations(read_only()),
         Tool::new(
             "get_delivery_conformance",
-            "Materialize one delivery profile from the current branch snapshot and run structural QA against the exact document and export settings that would render. delivery_bit_depth selects the eight- or ten-bit delivery lane; the report is bound to the lane it was produced for.",
+            "Check the current branch with the chosen delivery profile and export settings. On HDR timelines delivery_lane selects sdr_from_hdr (default) or youtube_hlg (ten bits).",
             schema_object::<DeliveryConformanceArgs>(),
         )
         .with_annotations(read_only()),
         Tool::new(
             "queue_export",
-            "Queue a serial export of an immutable revision-gated branch snapshot using one stable delivery profile at the eight- or ten-bit delivery lane. New files require no confirmation; overwrite=true always enters the human confirmation broker and source media can never be targeted. verify (default true) decodes the finished encode and records its tags, luma and RGB differences, PSNR, and decoded legality on the job record; that measurement never fails the job and never moves, renames, or deletes the output. normalize_loudness (default false) brings the finished master to the profile's loudness target under a true-peak limiter before encoding, as a job parameter rather than a document edit; every finished encode is measured for decoded loudness and true peak either way.",
+            "Queue a serial export of an immutable revision-gated branch snapshot using one delivery profile. On HDR timelines delivery_lane selects sdr_from_hdr (default) or youtube_hlg (ten bits). New files require no confirmation; overwrite=true always enters the human confirmation broker and source media can never be targeted. verify (default true) decodes the finished encode and records its tags, luma and RGB differences, PSNR, and decoded legality on the job record; that measurement never fails the job and never moves, renames, or deletes the output. normalize_loudness (default false) brings the finished master to the profile's loudness target under a true-peak limiter before encoding, as a job parameter rather than a document edit; every finished encode is measured for decoded loudness and true peak either way.",
             schema_object::<QueueExportArgs>(),
         )
         .with_annotations(
@@ -1977,7 +1980,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         ),
         Tool::new(
             "get_export_jobs",
-            "Return every retained export job in enqueue order with immutable request, delivery lane, conformance, progress, terminal state, error data, and - for a verified job - the decoded post-export verification or the reason one could not run, the decoded audio loudness verification, and the normalization report.",
+            "Return every retained export job in enqueue order with immutable request, delivery lane, conformance, progress, terminal state, error data, rendered programme light when available, and - for a verified job - the decoded post-export verification or the reason one could not run, the decoded audio loudness verification, and the normalization report.",
             schema_object::<EmptyArgs>(),
         )
         .with_annotations(read_only()),
