@@ -636,6 +636,10 @@ pub struct ColorQcException {
 /// one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "The report serializes independent flags for resolution, completeness, verdict and scope"
+)]
 pub struct ColorQcReport {
     /// Always [`crate::WORKING_PROOF_STAGE`].
     pub stage: String,
