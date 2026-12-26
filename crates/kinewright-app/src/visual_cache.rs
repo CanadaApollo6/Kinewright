@@ -667,19 +667,27 @@ impl crate::app::KinewrightApp {
         } else {
             None
         };
-        let key = self.visual_cache.samples.overview(asset, audio);
-        let main = self.sample_range(ctx, asset, key, inputs.as_ref())?;
-        let covered = main.coverage(audio);
-        let edges = [
-            audio.source.start..covered.start,
-            covered.end..audio.source.end,
-        ]
-        .map(|source| {
-            if source.is_empty() {
-                return None;
-            }
-            let key = SampleKey::new(asset.id, audio.decoded_frames, source);
-            self.sample_range(ctx, asset, key, inputs.as_ref())
+        let overview = self.visual_cache.samples.overview(asset, audio);
+        let main = self.sample_range(ctx, asset, |_| Some(overview), inputs.as_ref())?;
+        let edges = [true, false].map(|opening| {
+            self.sample_range(
+                ctx,
+                asset,
+                |cache| {
+                    let SampleState::Ready(current) = &cache.entries.get(&overview)?.state else {
+                        return None;
+                    };
+                    let covered = current.coverage(audio);
+                    let source = if opening {
+                        audio.source.start..covered.start
+                    } else {
+                        covered.end..audio.source.end
+                    };
+                    (!source.is_empty())
+                        .then(|| SampleKey::new(asset.id, audio.decoded_frames, source))
+                },
+                inputs.as_ref(),
+            )
         });
         Some(SampleView { main, edges })
     }
@@ -688,39 +696,48 @@ impl crate::app::KinewrightApp {
         &mut self,
         ctx: &egui::Context,
         asset: &MediaAsset,
-        key: SampleKey,
+        lookup: impl Fn(&SampleCache) -> Option<SampleKey>,
         inputs: Option<&Arc<PlaybackInputs>>,
     ) -> Option<Arc<SamplePeaks>> {
         let pass = ctx.cumulative_pass_nr();
         let cache = &mut self.visual_cache.samples;
-        let previous =
-            if let Some(entry) = cache.entries.get_mut(&key).filter(|e| e.asset == *asset) {
-                entry.last_pass = pass;
-                match &entry.state {
-                    SampleState::Ready(peaks) => return Some(Arc::clone(peaks)),
-                    SampleState::Unavailable => return None,
-                    SampleState::Recheck(peaks) => Some(Arc::clone(peaks)),
-                }
+        let (key, work) = loop {
+            let key = lookup(cache)?;
+            let previous =
+                if let Some(entry) = cache.entries.get_mut(&key).filter(|e| e.asset == *asset) {
+                    entry.last_pass = pass;
+                    match &entry.state {
+                        SampleState::Ready(peaks) => return Some(Arc::clone(peaks)),
+                        SampleState::Unavailable => return None,
+                        SampleState::Recheck(peaks) => Some(Arc::clone(peaks)),
+                    }
+                } else {
+                    None
+                };
+            if cache.pending.is_some() {
+                return None;
+            }
+            let work = if let Some(previous) = previous {
+                SampleWork::Verify(previous)
             } else {
-                None
+                cache.entries.remove(&key);
+                let width = cache.reserve(asset, key.end - key.start, pass)?;
+                // Reserving an edge can merge the overview buckets. Recompute
+                // the cut before any verification or decoding starts.
+                if lookup(cache) != Some(key) {
+                    continue;
+                }
+                cache.entries.insert(
+                    key,
+                    SampleEntry {
+                        asset: asset.clone(),
+                        last_pass: pass,
+                        state: SampleState::Unavailable,
+                    },
+                );
+                SampleWork::Decode { width }
             };
-        if cache.pending.is_some() {
-            return None;
-        }
-        let work = if let Some(previous) = previous {
-            SampleWork::Verify(previous)
-        } else {
-            cache.entries.remove(&key);
-            let width = cache.reserve(asset, key.end - key.start, pass)?;
-            cache.entries.insert(
-                key,
-                SampleEntry {
-                    asset: asset.clone(),
-                    last_pass: pass,
-                    state: SampleState::Unavailable,
-                },
-            );
-            SampleWork::Decode { width }
+            break (key, work);
         };
         let request = SampleRequest {
             media: self.focused().media().session?,
