@@ -861,3 +861,89 @@ fn removing_an_unchanged_speed_point_preserves_distinct_cuts_at_the_same_frame()
         assert_eq!(document, original);
     }
 }
+
+#[test]
+fn a_trim_or_speed_change_replaces_the_unplayed_cut() {
+    let mut document = mixed_rate_cut(Rational::new(30, 1).unwrap(), 220, false);
+    let picture = ClipId(1);
+    edit_speed_line(&mut document, |line| {
+        line.add_point(TimeCode(80)).unwrap();
+    });
+
+    let mut trimmed = document.clone();
+    apply(
+        &mut trimmed,
+        &Operation::TrimRemappedClip {
+            clip: picture,
+            start: TimeCode(8),
+            end: TimeCode(134),
+        },
+    );
+    let before = shown(&trimmed);
+    remove_speed_point(&mut trimmed, 72);
+    assert_eq!(
+        trimmed.clip(picture).unwrap().source_range,
+        TimeCode(30)..TimeCode(187)
+    );
+    assert_eq!(shown(&trimmed), before);
+
+    edit_speed_line(&mut document, |line| {
+        assert!(line.set_speed(TimeCode(100), 2 * REAL_TIME));
+    });
+    assert_eq!(document.duration, TimeCode(120));
+    assert_eq!(
+        document.clip(picture).unwrap().source_range,
+        TimeCode(20)..TimeCode(218)
+    );
+    document.tracks[0].clips[0].source_range.end = TimeCode(220);
+    assert!(matches!(
+        document.validate(),
+        Err(OpError::InvalidTimeRemap { .. })
+    ));
+}
+
+#[test]
+fn an_unplayed_cut_must_match_the_constant_clock() {
+    let mut document = mixed_rate_cut(Rational::new(30, 1).unwrap(), 220, false);
+    edit_speed_line(&mut document, |line| {
+        line.add_point(TimeCode(79)).unwrap();
+    });
+    let mut wrong_cut = document.clone();
+    wrong_cut.tracks[0].clips[0].source_range.end = TimeCode(221);
+    assert!(matches!(
+        wrong_cut.validate(),
+        Err(OpError::InvalidTimeRemap { .. })
+    ));
+
+    let remap = document.tracks[0].clips[0].time_remap.as_mut().unwrap();
+    remap.curve.keyframes[1].value += 1;
+    assert!(matches!(
+        document.validate(),
+        Err(OpError::InvalidTimeRemap { .. })
+    ));
+}
+
+#[test]
+fn removing_an_unchanged_speed_point_keeps_fractional_starts_and_fast_cuts() {
+    for (rate, denominator, end, speed_percent) in [(30_000, 1_001, 220, 100), (30, 1, 242, 1_000)]
+    {
+        let fps = Rational::new(rate, denominator).unwrap();
+        let mut document = mixed_rate_cut(fps, end, true);
+        for clip in [ClipId(1), ClipId(2)] {
+            apply(
+                &mut document,
+                &Operation::SetClipSpeed {
+                    clip,
+                    speed_percent,
+                },
+            );
+        }
+        let original = document.clone();
+        let at = (document.duration.0 - 1) / 2;
+        edit_speed_line(&mut document, |line| {
+            line.add_point(TimeCode(at)).unwrap();
+        });
+        remove_speed_point(&mut document, at);
+        assert_eq!(document, original);
+    }
+}
