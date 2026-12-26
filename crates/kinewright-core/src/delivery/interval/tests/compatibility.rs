@@ -71,6 +71,12 @@ fn switching_an_existing_edit_to_hdr_blocks_brightness_on_the_last_picture() {
         settings.fps = Rational::new(12, 1).unwrap();
         let skipped = report(&doc, &settings);
         assert!(skipped.export_ready(), "{:?}", skipped.issues);
+        assert!(
+            !skipped
+                .issues
+                .iter()
+                .any(|issue| issue.code == "legacy_colour_semantics")
+        );
         settings.fps = doc.fps;
         let full = report(&doc, &settings);
         assert!(!full.export_ready(), "{:?}", full.issues);
@@ -267,15 +273,64 @@ fn signed_percent_crossings_follow_the_rendered_integer() {
             motion: None,
         };
         effect.keyframes.insert("percent".into(), curve.clone());
-        let doc = generated(effect, 32);
+        let mut doc = generated(effect, 32);
         for frame in 0..32 {
             let at = TimeCode(frame);
-            let result = job(&doc).delivery_visual_assets(&doc, at..TimeCode(frame + 1));
+            doc.tracks[0].clips[0].effects[0].enabled_curve =
+                Some(hold(&[(-1, 0), (frame, 1), (frame + 1, 0)]));
+            let result = job(&doc).delivery_visual_assets(&doc, TimeCode::ZERO..doc.duration);
             assert_eq!(
                 result.is_ok(),
                 curve.value_at(at) == Some(0),
                 "{kind:?} at {frame}"
             );
         }
+    }
+}
+
+#[test]
+fn eased_brightness_can_return_to_zero_for_one_tick() {
+    let mut effect = legacy("brightness", "percent", 0);
+    let curve = AutomationCurve {
+        keyframes: vec![
+            Keyframe {
+                interpolation: KeyframeInterpolation::EaseInOut,
+                ..key(0, 0)
+            },
+            key(crate::CURVE_SCALE, 29),
+        ],
+        motion: None,
+    };
+    effect.keyframes.insert("percent".into(), curve.clone());
+    for (tick, active) in [(77_862, true), (77_863, false)] {
+        assert_eq!(curve.value_at(TimeCode(tick)), Some(i64::from(active)));
+        effect.enabled_curve = Some(hold(&[(0, 0), (tick, 1), (tick + 1, 0)]));
+        let doc = generated(effect.clone(), crate::CURVE_SCALE + 1);
+        let result = job(&doc).delivery_visual_assets(&doc, TimeCode::ZERO..doc.duration);
+        assert_eq!(result.is_err(), active, "tick {tick} gave {result:?}");
+    }
+}
+
+#[test]
+fn nested_placement_effect_obeys_the_parent_grid_on_each_reversal() {
+    let mut doc = bounced(8);
+    let mut effect = legacy("brightness", "percent", 0);
+    effect
+        .keyframes
+        .insert("percent".into(), hold(&[(0, 0), (3, 5), (4, 0)]));
+    doc.composites[1].tracks[0].clips[0].effects.push(effect);
+    doc.validate().unwrap();
+    let mut settings = job(&doc);
+    settings.fps = Rational::new(12, 1).unwrap();
+    for start in [0, 8, 12] {
+        settings
+            .delivery_visual_assets(&doc, TimeCode(start)..doc.duration)
+            .unwrap();
+    }
+    for start in [1, 9] {
+        let result = settings.delivery_visual_assets(&doc, TimeCode(start)..TimeCode(start + 3));
+        assert!(matches!(result, Err(MediaError::ColorContextInvalid {
+            field: "compatibility_effect", observed, ..
+        }) if observed.contains("clip 2")));
     }
 }
