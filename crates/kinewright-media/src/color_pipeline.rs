@@ -4291,7 +4291,8 @@ mod tests {
         assert_ne!(bits(expected), bits(apply(&native, sample)));
         asset.authored_space = kinewright_core::WorkingSpace::Hdr2020;
         let (admitted, _) = LutLibrary::build(std::slice::from_ref(&asset), None);
-        let (rebound, _) = LutLibrary::from_document_assets(&[asset], &Default::default());
+        let (rebound, _) =
+            LutLibrary::from_document_assets(&[asset], &std::collections::HashMap::new());
         for library in [admitted, rebound] {
             assert_eq!(bits(apply(&library, sample)), bits(expected));
         }

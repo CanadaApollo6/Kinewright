@@ -628,7 +628,10 @@ fn hdr_raw_mask_and_partial_qualifier_preserve_coverage() {
         .render_transparent_with_reference((8, 8), &layers, None, hdr())
         .unwrap()
         .image;
-    for (coverage, pixel) in mask.into_iter().zip(image.pixels.chunks_exact(4)) {
+    let (pixels, tail) = image.pixels.as_chunks::<4>();
+    assert!(tail.is_empty());
+    assert_eq!(pixels.len(), mask.len());
+    for (coverage, pixel) in mask.into_iter().zip(pixels) {
         if matches!(coverage, 0 | 255) {
             let alpha = f64::from(coverage) / 510.0;
             close(first_rgb(pixel), [6.0 * alpha; 3], 0.0);
