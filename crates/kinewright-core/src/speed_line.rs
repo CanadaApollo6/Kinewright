@@ -517,9 +517,20 @@ impl SpeedLine {
         if frames < 1 || !(0..self.duration).contains(&at.0) {
             return false;
         }
+        // Only the last frame may round past the source. Pin its neighbour
+        // before replacing that position with the picture it actually shows.
+        let clamped = self.end.filter(|&end| {
+            at.0 == self.duration - 1 && source_position_up(&self.keys(), at.0) >= end
+        });
+        if clamped.is_some() && at.0 > 0 {
+            self.add_point(TimeCode(at.0 - 1));
+        }
         let Some(index) = self.add_point(at) else {
             return false;
         };
+        if let Some(end) = clamped {
+            self.knots[index].place = end - MILLI_FRAMES;
+        }
         let knot = self.knots[index];
         self.knots[index].after = 0;
         self.knots.insert(index + 1, Knot { before: 0, ..knot });
@@ -903,21 +914,7 @@ impl SpeedLine {
     fn whole(&self) -> TimeRemap {
         let opened = (self.opened.as_deref()).filter(|opened| self.is_as_opened(opened));
         let curve = opened.map_or_else(
-            || {
-                let mut keyframes = self.keys();
-                if keyframes[0].value == keyframes[1].value {
-                    keyframes.remove(0);
-                }
-                if let [.., before, last] = keyframes.as_slice()
-                    && before.value == last.value
-                {
-                    keyframes.pop();
-                }
-                AutomationCurve {
-                    keyframes,
-                    motion: None,
-                }
-            },
+            || without_held_ends(self.keys()),
             |opened| opened.curve.clone(),
         );
         TimeRemap {
@@ -932,6 +929,23 @@ impl SpeedLine {
     #[must_use]
     pub fn remap(&self) -> TimeRemap {
         fitted(self.whole(), self.end)
+    }
+}
+
+fn without_held_ends(mut keyframes: Vec<Keyframe>) -> AutomationCurve {
+    if let [first, next, ..] = keyframes.as_slice()
+        && first.value == next.value
+    {
+        keyframes.remove(0);
+    }
+    if let [.., before, last] = keyframes.as_slice()
+        && before.value == last.value
+    {
+        keyframes.pop();
+    }
+    AutomationCurve {
+        keyframes,
+        motion: None,
     }
 }
 

@@ -1,7 +1,7 @@
 //! The edits that make a clip play a line: with the clips linked to it kept in
 //! step, and room made for every one that gets longer.
 
-use super::{SpeedLine, fitted, rounded_up};
+use super::{SpeedLine, fitted, rounded_up, without_held_ends};
 use crate::{
     Clip, ClipContent, ClipId, Document, FrameSampling, Keyframe, MILLI_FRAMES, OpError, Operation,
     REAL_TIME, TimeCode, TimeRemap, Track, TrackId,
@@ -129,9 +129,9 @@ impl SpeedLine {
             let mut level = member.clone();
             // One speed plays the clip's range, so a curve that left it wider
             // first gives way to a level one.
-            let moved = match speed {
-                Some(_) => line.moved_range(member, &remap)?,
-                None => None,
+            let moved = match (speed, &member.time_remap) {
+                (Some(_), Some(_)) => line.moved_range(member, &remap)?,
+                _ => None,
             };
             let lasts = match speed {
                 Some(speed) => {
@@ -296,10 +296,7 @@ impl SpeedLine {
         keys.append(&mut tail);
         let duration = leader.end_from(self.duration - later) + later;
         let remap = TimeRemap {
-            curve: crate::AutomationCurve {
-                keyframes: keys,
-                motion: None,
-            },
+            curve: without_held_ends(keys),
             duration: TimeCode(duration.max(1)),
             sampling: self.sampling,
         };
@@ -358,17 +355,20 @@ pub fn make_room(
             continue;
         }
         let shifted = |frame: TimeCode| {
-            gaps.iter().fold(frame, |frame, (at, by)| {
+            gaps.iter().try_fold(frame, |frame, (at, by)| {
                 if frame >= *at {
-                    TimeCode(frame.0.saturating_add(by.0))
+                    frame.checked_add(*by).ok_or(OpError::TimeOverflow)
                 } else {
-                    frame
+                    Ok(frame)
                 }
             })
         };
         // A clip moves with its first frame.
-        let at = TimeCode(shifted(span.start).0 + span.end.0 - span.start.0);
-        let short = more.0 - (shifted(next).0 - at.0);
+        let at = shifted(span.start)?
+            .checked_add(TimeCode(span.end.0 - span.start.0))
+            .ok_or(OpError::TimeOverflow)?;
+        let end = at.checked_add(more).ok_or(OpError::TimeOverflow)?;
+        let short = end.0 - shifted(next)?.0;
         if short <= 0 {
             continue;
         }
