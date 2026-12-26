@@ -357,7 +357,7 @@ pub fn make_room(
             }
             continue;
         }
-        let moved = |frame: TimeCode| {
+        let shifted = |frame: TimeCode| {
             gaps.iter().fold(frame, |frame, (at, by)| {
                 if frame >= *at {
                     TimeCode(frame.0.saturating_add(by.0))
@@ -367,8 +367,8 @@ pub fn make_room(
             })
         };
         // A clip moves with its first frame.
-        let at = TimeCode(moved(span.start).0 + span.end.0 - span.start.0);
-        let short = more.0 - (moved(next).0 - at.0);
+        let at = TimeCode(shifted(span.start).0 + span.end.0 - span.start.0);
+        let short = more.0 - (shifted(next).0 - at.0);
         if short <= 0 {
             continue;
         }

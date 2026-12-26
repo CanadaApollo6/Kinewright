@@ -67,17 +67,17 @@ fn turns(shape: Shape, span: i64) -> Vec<i64> {
     // of their cross products, again a quadratic, is nothing.
     let cross = |a: usize, b: usize| up[a] * across[b] - up[b] * across[a];
     let (first, middle, last) = (cross(0, 1), cross(0, 2), cross(1, 2));
-    let (a, b, c) = (first - middle + last, middle - 2 * first, first);
+    let (square, linear) = (first - middle + last, middle - 2 * first);
     let at = |over: i128, under: i128| (under != 0).then(|| over / under);
-    let roots = if a == 0 {
-        [at(-c * STEPS, b), None]
+    let roots = if square == 0 {
+        [at(-first * STEPS, linear), None]
     } else {
-        let inside = b * b - 4 * a * c;
+        let inside = linear * linear - 4 * square * first;
         let Ok(inside) = u128::try_from(inside * STEPS * STEPS) else {
             return Vec::new();
         };
         let root = i128::try_from(inside.isqrt()).unwrap_or(0);
-        [-root, root].map(|root| at(root - b * STEPS, 2 * a))
+        [-root, root].map(|root| at(root - linear * STEPS, 2 * square))
     };
     let (one, two) = handles(x);
     (roots.into_iter().flatten())

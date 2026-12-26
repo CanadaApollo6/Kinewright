@@ -117,7 +117,8 @@ fn mo4_a_file_with_a_broken_curve_is_refused() {
     ramp().apply(&mut document).unwrap();
     write_project_document(&document, &path, None).unwrap();
     let wire: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    let changes: [(&str, fn(&mut serde_json::Value)); 4] = [
+    type Change = fn(&mut serde_json::Value);
+    let changes: [(&str, Change); 4] = [
         ("no length", |remap| remap["duration"] = 0.into()),
         ("no points", |remap| {
             remap["curve"]["keyframes"] = serde_json::json!([]);

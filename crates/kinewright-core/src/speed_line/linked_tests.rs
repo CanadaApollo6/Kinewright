@@ -87,7 +87,8 @@ fn a_linked_clip_that_starts_earlier_plays_its_own_frames_there() {
 fn a_linked_clip_that_ends_later_plays_its_own_frames_there() {
     let document = cut(0..60, 0..90);
     let own = shown(&document, SOUND);
-    let edits: [(&str, fn(&mut SpeedLine), i64); 4] = [
+    type Edit = fn(&mut SpeedLine);
+    let edits: [(&str, Edit, i64); 4] = [
         (
             "half",
             |line| assert!(line.set_speed(TimeCode(5), 5_000)),

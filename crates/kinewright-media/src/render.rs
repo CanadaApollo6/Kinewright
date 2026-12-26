@@ -1854,7 +1854,7 @@ impl FrameRenderer {
                     self.follow(&key, slot, layer.source.source_at, next.is_some());
                 }
                 // Backwards, the later of two frames comes off the run first.
-                let later = next.filter(|_| self.goes_back(&key, slot));
+                let read_first = next.filter(|_| self.goes_back(&key, slot));
                 let mut frame_at = |at: TimeCode| match video {
                     Video::Decode(strategy) => self.decode_video_frame(
                         asset.id,
@@ -1874,7 +1874,7 @@ impl FrameRenderer {
                         .cloned()
                         .unwrap_or_else(|| Err(no_frame(asset.id, at))),
                 };
-                let mut after = later.map(&mut frame_at).transpose()?;
+                let mut after = read_first.map(&mut frame_at).transpose()?;
                 let mut frame = frame_at(layer.source.source_at)?;
                 let mut identity = Some((
                     ResidentContent::Video(Arc::new(key.clone())),
