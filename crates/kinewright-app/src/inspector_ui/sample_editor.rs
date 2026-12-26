@@ -444,6 +444,7 @@ impl KinewrightApp {
             Some(mut view) if view.current(project) => {
                 if view.review_generation != generation {
                     view.review_generation = generation;
+                    view.spectrum.discard_read();
                     if matches!(view.dispatch, Dispatch::Checking(_)) {
                         view.dispatch = Dispatch::Idle;
                     }
@@ -527,7 +528,7 @@ impl KinewrightApp {
                                     asset,
                                     audio,
                                     panel,
-                                    reason.is_some(),
+                                    refreshing || unavailable,
                                 );
                                 let shape = panel.shape(ui, audio);
                                 cut.or(repair).or(shape)

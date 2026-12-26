@@ -90,6 +90,14 @@ fn edit(repair: Option<SpectralCorrection>) -> Action {
 }
 
 impl Section {
+    pub(super) fn discard_read(&mut self) {
+        if let Some(editor) = &mut self.editor
+            && !matches!(editor.analysis, Analysis::Failed(_))
+        {
+            editor.analysis = Analysis::Idle;
+        }
+    }
+
     pub(super) fn reopen(&self) -> Self {
         Self {
             open: self.open,
@@ -128,11 +136,7 @@ impl Section {
         if !self.open {
             self.editor = None;
         } else if unavailable {
-            if let Some(editor) = &mut self.editor
-                && !matches!(editor.analysis, Analysis::Failed(_))
-            {
-                editor.analysis = Analysis::Idle;
-            }
+            self.discard_read();
         } else {
             let cursor = panel.source_position(audio);
             let editor = self
