@@ -101,43 +101,47 @@ fn cc8_domains_see_the_return_from_a_foreign_lut_and_a_later_adjustment() {
     let ordinary = Compositor::new(gpu);
     let frame = linear_frame([0.05, 1.0, 0.05]);
     let picture = Picture::new(&frame);
-    let luts = TestLuts::build("cc8-domains", &[identity_cube(2)]);
-    // A 709 identity LUT sees negative red and blue in its own space.
-    // Back in 2020 the green is in the curve point range. The master
-    // pushes green above white before the next layer reads the composite.
-    let effects = [
-        creative_look(1, 1, 1, 0),
-        creative_look(2, 1, 1, 10000),
-        curves(3, "master", &[(0, 0), (10000, 12000)]),
-    ];
-    let gain = [wheels(4, &[("gain_master_thousandths", 500)])];
-    let layers = [
-        layer(&picture, &effects),
-        CompositorLayer {
-            mode: LayerMode {
-                role: LayerRole::Adjustment,
-                ..LayerMode::NORMAL
-            },
-            ..layer(&picture, &gain)
-        },
-    ];
+    let luts = TestLuts::build("cc8-domains", &[mapped_cube(2, |_| [0.0; 3])]);
     let library = Some(luts.library());
-    let (image, rows) = c
-        .render_working_report((4, 4), &layers, library, hdr())
-        .unwrap();
-    assert_eq!(
-        rows,
-        [
-            row(3, NodeDomainStage::Curves, [16, 0, 0, 0]),
-            row(4, NodeDomainStage::Wheels, [16, 0, 16, 16]),
-        ]
-    );
-    assert_eq!(
-        image,
-        ordinary
-            .render_working_with_reference((4, 4), &layers, library, hdr())
-            .unwrap()
-    );
+    // Without the LUT, the master pushes green above white. The black
+    // 709 LUT instead preserves just the out-of-gamut residual, around
+    // (-.51, .12, -.05). Back in 2020 red is below the curve point range.
+    for (mix, curves_counts, wheels_counts) in [
+        (0, [16, 0, 0, 0], [16, 0, 16, 16]),
+        (10000, [16, 16, 0, 16], [16, 16, 0, 16]),
+    ] {
+        let effects = [
+            creative_look(1, 1, 1, mix),
+            curves(3, "master", &[(0, 0), (10000, 12000)]),
+        ];
+        let gain = [wheels(4, &[("gain_master_thousandths", 500)])];
+        let layers = [
+            layer(&picture, &effects),
+            CompositorLayer {
+                mode: LayerMode {
+                    role: LayerRole::Adjustment,
+                    ..LayerMode::NORMAL
+                },
+                ..layer(&picture, &gain)
+            },
+        ];
+        let (image, rows) = c
+            .render_working_report((4, 4), &layers, library, hdr())
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                row(3, NodeDomainStage::Curves, curves_counts),
+                row(4, NodeDomainStage::Wheels, wheels_counts),
+            ]
+        );
+        assert_eq!(
+            image,
+            ordinary
+                .render_working_with_reference((4, 4), &layers, library, hdr())
+                .unwrap()
+        );
+    }
 }
 
 #[test]
