@@ -2649,21 +2649,24 @@ fn hdr_picture_review_excludes_only_translucent_frames_over_a_backdrop() {
         crate::inspect_review_output(File::open(&movie).unwrap(), &ExportCancellation::default())
             .unwrap();
     let settings = settings(&document, false);
-    let inputs = ReviewScanInputs {
-        timing: &timing,
-        expectations: &expectations,
-        document: &document,
-        settings: &settings,
-        sources: &sources.pinned,
+    let review = |doc: &Document| {
+        let inputs = ReviewScanInputs {
+            timing: &timing,
+            expectations: &expectations,
+            document: doc,
+            settings: &settings,
+            sources: &sources.pinned,
+        };
+        picture::scan(
+            &File::open(&movie).unwrap(),
+            &inputs,
+            &plan::Plan::new(&inputs),
+            &TechnicalScanConfig::default(),
+            &ExportCancellation::default(),
+        )
+        .unwrap()
     };
-    let scan = picture::scan(
-        &File::open(movie).unwrap(),
-        &inputs,
-        &plan::Plan::new(&inputs),
-        &TechnicalScanConfig::default(),
-        &ExportCancellation::default(),
-    )
-    .unwrap();
+    let scan = review(&document);
     let compared = FrameState::Compared;
     let composite = FrameState::Excluded(ExclusionReason::Composited);
     assert_eq!(
@@ -2683,4 +2686,56 @@ fn hdr_picture_review_excludes_only_translucent_frames_over_a_backdrop() {
         partial.src.mean
     );
     assert!(partial.mad < 0.01, "half coverage error {}", partial.mad);
+
+    // The same white plate is no backdrop when an empty track cuts it out.
+    // The file deliberately still contains the plate. Frame 2 is now a
+    // measurable mismatch. Inverting the matte brings the plate back.
+    let matte = TrackId(81);
+    document.tracks.insert(
+        0,
+        Track {
+            id: matte,
+            kind: TrackKind::Video,
+            name: None,
+            sync_lock: true,
+            clips: Vec::new(),
+        },
+    );
+    for invert in [false, true] {
+        document.tracks[1].clips[0].track_matte = Some(kinewright_core::TrackMatte {
+            track: matte,
+            channel: kinewright_core::MatteChannel::Alpha,
+            invert,
+        });
+        let scanned = review(&document);
+        let expected = if invert { composite } else { compared };
+        assert_eq!(
+            scanned.frames[2].state, expected,
+            "empty matte, invert={invert}"
+        );
+        if !invert {
+            assert!(scanned.frames[2].mad > 0.12);
+            assert!(scanned.frames[1].mad > 0.93);
+        }
+        assert_eq!(scanned.frames[4].state, compared);
+        assert_eq!(scanned.frames[5].state, compared);
+    }
+
+    let underlay = &mut document.tracks[1].clips[0];
+    underlay.track_matte = None;
+    underlay.content = ClipContent::Adjustment;
+    let mut lift = effect(81, "brightness", true);
+    lift.parameters.insert("amount".into(), 20);
+    underlay.effects.push(lift);
+    assert_eq!(
+        review(&document).frames[2].state,
+        composite,
+        "adjusted backdrop"
+    );
+    document.tracks[1].clips[0].effects[0].enabled = false;
+    assert_eq!(
+        review(&document).frames[2].state,
+        compared,
+        "bypassed adjustment"
+    );
 }
