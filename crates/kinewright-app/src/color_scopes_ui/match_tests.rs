@@ -338,3 +338,112 @@ fn one_click_updates_the_existing_grade_and_refuses_an_intervening_edit() {
     panel.settle();
     assert_eq!(*panel.app.focused().document, document);
 }
+
+#[test]
+fn match_never_takes_a_reference_from_another_timeline_with_the_same_low_bits() {
+    use kinewright_core::{CompositeId, CompositeShot, TrackId};
+    let (mut document, _files) = two_shots(Cc7Camera::B);
+    let id = CompositeId(1_u64 << 32);
+    let mut nested = document.tracks[0].clone();
+    nested.id = TrackId(3);
+    nested.clips[0].id = ClipId(3);
+    nested.clips[1].id = ClipId(4);
+    document.composites.push(CompositeShot {
+        id,
+        name: "Other timeline".to_owned(),
+        tracks: vec![nested],
+        markers: vec![],
+        audio_mix: Default::default(),
+        fps: document.fps,
+        duration: document.duration,
+        resolution: document.resolution,
+        template_fields: Default::default(),
+    });
+    document.validate().unwrap();
+    let mut panel = Panel::new(document.clone());
+    panel.seek(0, 1);
+    panel.sample();
+    panel.press("Capture reference shot");
+    assert!(panel.app.color_scopes.has_reference());
+    panel.app.open_shot(id);
+    panel.app.take_timeline_step(&panel.ctx);
+    assert_eq!(panel.app.focused().open_timeline(), id);
+    panel.seek(60, 4);
+    panel.draw(vec![]);
+    assert!(!panel.app.color_scopes.has_reference());
+    assert_eq!(*panel.app.focused().document, document);
+}
+
+#[test]
+fn match_uses_whole_frame_evidence_after_the_matte_section_closes() {
+    let (document, _files) = two_shots(Cc7Camera::B);
+    let mut panel = Panel::new(document);
+    panel.app.color_scopes.set_matte_scope(true, None);
+    panel.seek(0, 1);
+    panel.sample();
+    assert!(panel.app.color_scopes.matte_scope_requested());
+    assert!(!panel.app.color_scopes.is_matte_scoped());
+    panel.press("Capture reference shot");
+    panel.seek(60, 2);
+    panel.press("Match to reference");
+    panel.settle();
+    assert_eq!(
+        panel.app.focused().document.tracks[0].clips[1]
+            .effects
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn match_cannot_use_measurements_from_a_temporary_replacement() {
+    for changed in [0, 1] {
+        let (document, files) = two_shots(Cc7Camera::B);
+        let mut panel = Panel::new(document.clone());
+        let revision = panel.app.focused().revision;
+        let wrong = std::fs::read(files[1 - changed].path()).unwrap();
+        let original = std::fs::read(files[changed].path()).unwrap();
+        assert_ne!(wrong, original);
+
+        panel.seek(0, 1);
+        if changed == 0 {
+            std::fs::write(files[0].path(), &wrong).unwrap();
+        }
+        panel.sample();
+        panel.press("Capture reference shot");
+        panel.seek(60, 2);
+        if changed == 1 {
+            std::fs::write(files[1].path(), &wrong).unwrap();
+        }
+        panel.press("Match to reference");
+        panel.settle();
+        assert_eq!(*panel.app.focused().document, document);
+        assert_eq!(panel.app.focused().revision, revision);
+
+        std::fs::write(files[changed].path(), original).unwrap();
+        panel.press("Match to reference");
+        panel.settle();
+        if changed == 0 {
+            assert_eq!(*panel.app.focused().document, document);
+            assert_ne!(panel.app.status, "No correction proposed");
+            panel.seek(0, 1);
+            panel.sample();
+            panel.press("Capture reference shot");
+            panel.seek(60, 2);
+            panel.press("Match to reference");
+            panel.settle();
+        }
+        assert_eq!(
+            panel.app.focused().revision.0,
+            revision.0 + 1,
+            "{}",
+            panel.app.status
+        );
+        assert_eq!(
+            panel.app.focused().document.tracks[0].clips[1]
+                .effects
+                .len(),
+            1
+        );
+    }
+}

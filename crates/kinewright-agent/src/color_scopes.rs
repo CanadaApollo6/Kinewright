@@ -3086,6 +3086,38 @@ mod tests {
             json!(editor_plan(&editable, &analysis).unwrap()),
             entry["operations"]
         );
+        let mut animated = editable.clone();
+        let primary = &mut animated.tracks[0].clips[1].effects[0];
+        primary.parameters.insert(
+            "matte_window_count".into(),
+            kinewright_core::ParamValue::Integer(1),
+        );
+        primary.keyframes.insert(
+            "matte_enabled".into(),
+            kinewright_core::AutomationCurve {
+                motion: None,
+                keyframes: [(0, 0), (5, 1)]
+                    .into_iter()
+                    .map(|(at, value)| kinewright_core::Keyframe {
+                        at: TimeCode(at),
+                        value,
+                        interpolation: kinewright_core::KeyframeInterpolation::Hold,
+                        tangent_in: 0,
+                        tangent_out: 0,
+                    })
+                    .collect(),
+            },
+        );
+        assert!(
+            !kinewright_core::MatteParams::from_effect(&primary.evaluated_at(TimeCode(0)))
+                .has_matte()
+        );
+        assert!(
+            kinewright_core::MatteParams::from_effect(&primary.evaluated_at(TimeCode(5)))
+                .has_matte()
+        );
+        animated.validate().unwrap();
+        assert!(editor_plan(&animated, &analysis).is_err());
         editable.tracks[0].clips[1].effects[0].enabled = false;
         assert!(editor_plan(&editable, &analysis).is_err());
         let primary = &mut editable.tracks[0].clips[1].effects[0];
