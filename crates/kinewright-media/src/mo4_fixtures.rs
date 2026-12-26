@@ -430,6 +430,48 @@ fn mo4_a_backward_run_stays_within_the_cache_budget() {
     }
 }
 
+#[test]
+fn mo4_alternating_reverse_sources_share_the_cache_budget() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    // One tenth of each 4K dimension, with the same budget per pixel.
+    let size = (384, 216);
+    let budget = 224 * 1024 * 1024 / 100;
+    let (_first, a) = counting(size, 240, 240);
+    let (_second, mut b) = counting(size, 240, 240);
+    b.id = AssetId(2);
+    let mut cuts = document(&a, 100, None);
+    cuts.media_pool.push(b);
+    cuts.duration = TimeCode(48);
+    cuts.tracks[0].clips = (0..cuts.duration.0)
+        .map(|at| {
+            let frame = 239 - at / 2;
+            Clip {
+                asset: cuts.media_pool[(at % 2) as usize].id,
+                timeline_start: TimeCode(at),
+                source_range: TimeCode(frame)..TimeCode(frame + 1),
+                ..clip(
+                    at.cast_unsigned() + 1,
+                    ClipContent::Media,
+                    BlendMode::Normal,
+                    Vec::new(),
+                )
+            }
+        })
+        .collect();
+    cuts.validate().expect("valid cuts");
+    let mut renderer = FrameRenderer::legacy_export_fixture(gpu);
+    renderer.set_cache_budget(budget);
+    for at in 0..cuts.duration.0 {
+        assert_eq!(counted(&exporting(&mut renderer, &cuts, at)), 239 - at / 2);
+        let held = renderer.held_bytes();
+        assert!(held <= budget, "frame {at} holds {held} of {budget} bytes");
+    }
+    let seeks = renderer.video_seek_count();
+    assert!(seeks <= 24, "{seeks} seeks for 48 frames");
+}
+
 /// Two clips can run backwards through the same part of one file.
 #[test]
 fn mo4_two_clips_running_backwards_keep_a_run_each() {
