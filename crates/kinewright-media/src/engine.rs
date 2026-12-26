@@ -438,7 +438,9 @@ impl Control {
 }
 
 mod comparison;
+mod spectral_read;
 pub use comparison::{ComparisonPlayer, ComparisonSide, ComparisonSource, PreparedComparison};
+pub use spectral_read::SpectralAudio;
 
 /// Media ports bound to one originating session's authority.
 ///
