@@ -700,7 +700,7 @@ fn suspended_measurement(compared: bool) {
         assert!(bench.planned().plan.is_err());
         std::fs::write(file.path(), original).unwrap();
         bench.click("sound_cue_retry", |app, ui| {
-            app.show_sound_cue_dialog(ui.ctx())
+            app.show_sound_cue_dialog(ui.ctx());
         });
         bench.await_plan();
         assert!(bench.planned().plan.is_ok());
