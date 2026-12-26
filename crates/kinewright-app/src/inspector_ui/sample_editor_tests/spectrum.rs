@@ -20,6 +20,10 @@ fn whistle(doc: &mut Document) {
 }
 
 fn draw(ui: &mut Inspector) {
+    draw_box(ui, (0.25, 2930.), (0.75, 3070.));
+}
+
+fn draw_box(ui: &mut Inspector, start: (f32, f64), end: (f32, f64)) {
     let rect = ui.rect("spectral_plot");
     let at = |time: f32, hz: f64| {
         egui::pos2(
@@ -27,7 +31,7 @@ fn draw(ui: &mut Inspector) {
             rect.bottom() - f32::from_f64((1. + hz / 500.).ln() / 49_f64.ln()) * rect.height(),
         )
     };
-    drag(ui, at(0.25, 2930.), at(0.75, 3070.));
+    drag(ui, at(start.0, start.1), at(end.0, end.1));
 }
 
 fn drag(ui: &mut Inspector, start: egui::Pos2, end: egui::Pos2) {
@@ -478,4 +482,70 @@ fn spectral_draft_drops_a_queued_plot_when_comparison_ends() {
     // No Inspector repaint happened during the comparison. The old reader
     // already queued success, which must not publish in this generation.
     resume_draft(&mut ui);
+}
+
+#[test]
+fn saved_toggles_keep_the_replacement_box_cut_and_zoom_until_apply() {
+    let mut ui = Inspector::new(whistle);
+    ui.click("Spectral repair");
+    draw(&mut ui);
+    ui.click("Apply");
+    let mut saved = ui.audio(0).spectral_repair().unwrap().clone();
+    assert!(!plot_visible(&mut ui));
+    ui.finish_worker();
+    draw_box(&mut ui, (0.1, 5000.), (0.6, 6000.));
+    ui.enter("spectral_db", "21.5");
+    let zoom = ui.rect("spectral_in").center();
+    ui.click_at(zoom);
+    ui.finish_worker();
+    for (button, enabled) in [("Bypass", false), ("Enable", true)] {
+        assert_field(&mut ui, "spectral_start", "8585");
+        ui.click(button);
+        saved.enabled = enabled;
+        assert_eq!(ui.audio(0).spectral_repair(), Some(&saved));
+        assert!(!plot_visible(&mut ui));
+        ui.finish_worker();
+        assert!(plot_visible(&mut ui));
+        assert_field(&mut ui, "spectral_start", "8585");
+        assert_field(&mut ui, "spectral_end", "35495");
+        assert_field(&mut ui, "spectral_low", "5000");
+        assert_field(&mut ui, "spectral_high", "6000");
+        assert_field(&mut ui, "spectral_db", "21.5");
+        assert!(texts(&ui.frame(vec![])).iter().any(|(s, _)| s == "561 ms"));
+    }
+    ui.click("Apply");
+    let replacement = ui.audio(0).spectral_repair().unwrap();
+    assert_eq!(replacement.frames, 8585..35_495);
+    assert_eq!(replacement.band_hz, 5000..6000);
+    assert_eq!(replacement.attenuation_tenth_db, 215);
+    ui.app.undo();
+    ui.settle();
+    assert_eq!(ui.audio(0).spectral_repair(), Some(&saved));
+    assert_field(&mut ui, "spectral_low", "2930");
+    ui.click("Remove");
+    ui.click("Apply");
+    assert!(ui.audio(0).spectral_repair().is_none());
+}
+
+#[test]
+fn outstanding_spectrum_finishes_across_source_revalidation() {
+    let mut ui = draft();
+    let asset = ui.doc().media_pool[0].clone();
+    let next = ui.rect("spectral_next").center();
+    let hold = ui.app.focused().legacy_media().unwrap().hold_work();
+    ui.click_at(next);
+    hold.wait(1);
+    ui.app.force_source_edit_media_revalidation(&asset).unwrap();
+    hold.wait(2);
+    assert!(!plot_visible(&mut ui));
+    assert!(!texts(&ui.frame(vec![])).iter().any(|(s, _)| s == "Apply"));
+    drop(hold);
+    drop(std::mem::take(&mut ui.app.media_workers));
+    assert!(!plot_visible(&mut ui));
+    ui.settle();
+    assert!(
+        plot_visible(&mut ui),
+        "the original read must finish without restarting"
+    );
+    assert_field(&mut ui, "spectral_db", "21.5");
 }
