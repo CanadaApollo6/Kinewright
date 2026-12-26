@@ -22,6 +22,10 @@ fn import_app(dir: &TempDirectory, hdr: bool) -> (KinewrightApp, egui::Context) 
     if hdr {
         document.color_context = ColorContext::hdr_rec2020();
     }
+    app_with_store(dir, document)
+}
+
+fn app_with_store(dir: &TempDirectory, document: Document) -> (KinewrightApp, egui::Context) {
     let (mut app, _engine) = in1_harness(document);
     app.focused_mut().lut_store =
         Some(LutStore::for_project(&dir.path("shot.kinewright")).unwrap());
@@ -143,7 +147,18 @@ fn a_stale_hdr_choice_cannot_import_into_a_new_context() {
         match change {
             0 => app.focused_mut().selected_clip = None,
             1 => app.focused_mut().id += 1,
-            _ => app.focused_mut().revision.0 += 1,
+            _ => {
+                let changed = app
+                    .focused()
+                    .core
+                    .request(Command::Do(Operation::SetClipEnabled {
+                        clip: ClipId(10),
+                        enabled: false,
+                    }))
+                    .unwrap();
+                assert!(matches!(changed, Event::DocumentChanged { .. }));
+                in1_drain_core(&mut app, 0);
+            }
         }
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
             app.show_lut_import_choice(ui.ctx());
@@ -179,6 +194,11 @@ fn changing_selection_or_revision_before_worker_results_refuses_the_edit() {
         assert_eq!(app.lut_import_reservation.is_some(), !change_selection);
         poll_until(&mut app, &ctx, |app| app.lut_import_reservation.is_none());
     }
+    drop_files(&mut app, &ctx, &[cube(&dir, "retry.cube")]);
+    poll_until(&mut app, &ctx, |app| {
+        app.focused().document.lut_assets.len() == 1 && app.lut_import_reservation.is_none()
+    });
+    assert_eq!(app.focused().document.lut_assets[0].title, "retry");
     in1_shutdown(&mut app);
 }
 
@@ -369,11 +389,7 @@ fn a_png_published_before_choosing_does_not_cancel_a_generic_cube() {
     document.media_pool.clear();
     document.tracks[0].clips.clear();
     document.duration = TimeCode::ZERO;
-    let (mut app, _engine) = in1_harness(document);
-    app.focused_mut().lut_store =
-        Some(LutStore::for_project(&dir.path("shot.kinewright")).unwrap());
-    let ctx = egui::Context::default();
-    theme::install(&ctx);
+    let (mut app, ctx) = app_with_store(&dir, document);
     for (index, name) in ["one", "two"].into_iter().enumerate() {
         let png = dir.path(&format!("{name}.png"));
         let color = if index == 0 {
@@ -434,10 +450,56 @@ fn a_new_project_never_inherits_the_previous_drop() {
     drop_files(&mut app, &ctx, &[cube(&dir, "before.cube")]);
     app.focused_project = 1;
     drop_files(&mut app, &ctx, &[cube(&other_dir, "after.cube")]);
+    assert!(app.status.contains("cancelled"), "{}", app.status);
     choose(&mut app, &ctx, "after.cube", "Authored in Rec.709");
     let after = finish(&mut app);
     assert_eq!(after.lut_assets.len(), 1);
     assert_eq!(after.lut_assets[0].title, "after");
     assert!(!app.projects[0].lut_store.as_ref().unwrap().root().exists());
+    in1_shutdown(&mut app);
+}
+
+#[test]
+fn a_png_and_later_cube_keep_the_original_selected_media_clip() {
+    let dir = TempDirectory::new("hdr-lut-selected-png");
+    let mut document = import_document(vec![]);
+    document.color_context = ColorContext::hdr_rec2020();
+    document.media_pool[0].id = AssetId(77);
+    document.tracks[0].clips[0].asset = AssetId(77);
+    let (mut app, ctx) = app_with_store(&dir, document);
+    app.focused_mut().selected_clip = Some(ClipId(10));
+    let png = dir.path("sibling.png");
+    image::RgbaImage::new(32, 32).save(&png).unwrap();
+    drop_files(&mut app, &ctx, &[png, cube(&dir, "one.cube")]);
+    poll_until(&mut app, &ctx, |app| {
+        app.focused().document.tracks[0].clips.len() == 2
+    });
+    let before = Arc::clone(&app.focused().document);
+    assert_eq!(app.selected_media_clip(), Some(ClipId(10)));
+    // Drop again after publication, before the pending modal draws that frame.
+    drop_files(&mut app, &ctx, &[cube(&dir, "two.cube")]);
+    choose(&mut app, &ctx, "one.cube", "Authored in Rec.2020");
+    choose(&mut app, &ctx, "two.cube", "Authored in Rec.709");
+    poll_until(&mut app, &ctx, |app| {
+        app.focused().document.lut_assets.len() == 2
+    });
+    let project = app.focused();
+    let assets = &project.document.lut_assets;
+    let effects = &project.document.clip(ClipId(10)).unwrap().effects;
+    assert_eq!(effects.len(), 2);
+    assert_eq!(assets[0].authored_space, WorkingSpace::Hdr2020);
+    assert_eq!(assets[1].authored_space, WorkingSpace::Sdr709);
+    for (effect, asset) in effects.iter().zip(assets) {
+        assert_eq!(LutNodeParams::from_effect(effect).lut_asset_id, asset.id);
+        assert!(project.lut_library.get(asset.id).is_some());
+    }
+    assert_eq!(
+        project.document.tracks[0].clips[1],
+        before.tracks[0].clips[1]
+    );
+    let Event::DocumentChanged { doc, .. } = project.core.request(Command::Undo).unwrap() else {
+        panic!("Undo failed");
+    };
+    assert_eq!(doc, before);
     in1_shutdown(&mut app);
 }
