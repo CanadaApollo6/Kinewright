@@ -256,6 +256,60 @@ fn hold(value: i64) -> AutomationCurve {
     }
 }
 
+fn step(from: i64, at: i64, to: i64) -> AutomationCurve {
+    let mut curve = hold(from);
+    curve.keyframes.push(Keyframe {
+        at: TimeCode(at),
+        value: to,
+        ..curve.keyframes[0]
+    });
+    curve
+}
+
+fn redo(core: &Core) -> Document {
+    match core.request(kinewright_core::Command::Redo).unwrap() {
+        kinewright_core::Event::DocumentChanged { doc, .. } => doc.as_ref().clone(),
+        other => panic!("redo failed: {other:?}"),
+    }
+}
+
+#[test]
+fn hdr_skin_blocks_only_an_overlapping_qualifier_or_matte() {
+    for (control, label) in [
+        ("matte_enabled", "Qualifier (HSL)"),
+        ("matte_qualifier_enabled", "Enable matte"),
+    ] {
+        let mut doc = hdr("primary_correction");
+        let effect = &mut doc.tracks[0].clips[0].effects[0];
+        effect
+            .keyframes
+            .insert("matte_domain_token".into(), step(1, 10, 0));
+        effect.keyframes.insert(control.into(), step(0, 9, 1));
+        doc.validate().unwrap();
+        assert!(labels(&doc).contains("Skin preset · SDR only"));
+        assert!(press(&doc, label).iter().all(|e| e.operations.is_empty()));
+
+        doc.tracks[0].clips[0].effects[0]
+            .keyframes
+            .insert(control.into(), step(0, 10, 1));
+        let core = Core::for_test(doc.clone()).unwrap();
+        let enabled = route(&core, press(&doc, label));
+        let effect = &enabled.tracks[0].clips[0].effects[0];
+        let after = MatteParams::from_effect(&effect.evaluated_at(TimeCode(10)));
+        assert!(after.is_enabled() && after.qualifier.is_enabled());
+        assert_eq!(after.domain_token, 0);
+        assert_eq!(
+            effect.keyframes,
+            doc.tracks[0].clips[0].effects[0].keyframes
+        );
+        assert_eq!(undo(&core), doc);
+        assert_eq!(redo(&core), enabled);
+        let disabled = route(&core, press(&enabled, label));
+        assert_eq!(route(&core, press(&disabled, label)), enabled);
+        assert!(!labels(&doc).contains("Skin preset · SDR only"));
+    }
+}
+
 #[test]
 fn typing_nits_preserves_manual_keys_and_dragging_undoes_in_one_step() {
     let mut doc = hdr("color_curves");
