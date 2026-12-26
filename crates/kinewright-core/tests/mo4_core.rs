@@ -1510,6 +1510,14 @@ fn speed_prefix_opens_a_rounded_line_with_its_original_source_cut() {
         reopened.tracks[0].clips[0].source_range,
         document.tracks[0].clips[0].source_range
     );
+    let mut other_order = reopened.clone();
+    remove_speed_point(&mut other_order, 79);
+    assert_eq!(
+        other_order.tracks[0].clips[0].source_range,
+        document.tracks[0].clips[0].source_range
+    );
+    remove_speed_point(&mut other_order, 20);
+    assert_eq!(other_order, before);
     remove_speed_point(&mut reopened, 20);
     assert_eq!(reopened, document);
     reopened.validate().unwrap();
@@ -1642,4 +1650,78 @@ fn speed_prefix_keeps_a_trimmed_point_that_only_differs_below_one_thousandth() {
     let first = stored.curve.keyframes[0];
     assert_eq!(first.at, TimeCode(-1));
     assert_eq!(stored.fractions.as_ref().unwrap().remainders, vec![1, 2, 1]);
+}
+
+#[test]
+fn speed_prefix_freezing_a_fractional_final_frame_keeps_every_incoming_sample() {
+    for (first, kind) in [
+        (98_666, KeyframeInterpolation::EaseIn),
+        (97_999, KeyframeInterpolation::Linear),
+    ] {
+        let mut document = project();
+        document.media_pool[0].duration = TimeCode(100);
+        let picture = place(&mut document, V1, 1, 0, 50);
+        let mut curve = line(&[(0, first), (2, 100_000)], 3);
+        curve.curve.keyframes[0].interpolation = kind;
+        curve.fractions = Some(Box::new(TimeRemapFractions {
+            divisor: 2,
+            remainders: vec![1, 1],
+        }));
+        curve.sampling = FrameSampling::Blend;
+        ramp(&mut document, picture, &curve);
+        let before = shown(&document);
+        assert_eq!(before[&(V1, 1)].1.frame, TimeCode(99));
+        edit_speed_line(&mut document, |line| assert!(line.freeze(TimeCode(2), 30)));
+        let after = shown(&document);
+        assert_eq!(after.len(), 33);
+        for at in 0..33 {
+            assert_eq!(
+                after[&(V1, at)],
+                before[&(V1, at.min(2))],
+                "{kind:?} at {at}"
+            );
+        }
+    }
+}
+
+#[test]
+fn speed_prefix_reversing_a_malformed_fraction_table_returns_an_error() {
+    let mut curve = line(&[(0, 0), (3, 3000)], 4);
+    curve.fractions = Some(Box::new(TimeRemapFractions {
+        divisor: 3,
+        remainders: vec![1],
+    }));
+    assert!(curve.mirrored().is_err());
+}
+
+#[test]
+fn speed_prefix_linked_recordings_cancel_shared_factors_before_combining_units() {
+    let mut document = project();
+    let picture = place(&mut document, V1, 1, 0, 50);
+    let sound = place(&mut document, A1, 2, 0, 50);
+    let mut curve = line(&[(0, 0), (2, 1001)], 3);
+    curve.fractions = Some(Box::new(TimeRemapFractions {
+        divisor: u64::MAX,
+        remainders: vec![u64::MAX / 3; 2],
+    }));
+    for clip in [picture, sound] {
+        ramp(&mut document, clip, &curve);
+    }
+    apply(
+        &mut document,
+        &Operation::LinkClips {
+            clips: vec![picture, sound],
+        },
+    );
+    let before = shown(&document);
+    edit_speed_line(&mut document, |line| {
+        line.add_point(TimeCode(1)).unwrap();
+    });
+    assert_eq!(shown(&document), before);
+    for clip in [picture, sound] {
+        let stored = document.clip(clip).unwrap().time_remap.as_ref().unwrap();
+        let parts = stored.fractions.as_ref().unwrap();
+        assert_eq!(parts.divisor, 6);
+        assert_eq!(parts.remainders, vec![2, 5, 2]);
+    }
 }
