@@ -1225,6 +1225,7 @@ pub(crate) fn transcribe_voice_wav(
 
 #[cfg(test)]
 mod tests {
+    mod recording;
     use kinewright_core::{Clip, ClipContent, ClipId, Track, TrackId, TrackKind};
 
     use super::*;
