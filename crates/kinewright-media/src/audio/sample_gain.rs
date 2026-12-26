@@ -6,7 +6,6 @@ use kinewright_core::{AUDIO_EDIT_RATE, SampleAudio};
 pub(super) struct SampleGain {
     origin: i128,
     length: u64,
-    offset: u64,
     fade_in: u64,
     fade_out: u64,
     anchors: Vec<(u64, f32)>,
@@ -15,11 +14,10 @@ pub(super) struct SampleGain {
 impl SampleGain {
     pub(super) fn new(audio: &SampleAudio, rate: u32, clock: EditClock) -> Option<Self> {
         let shape = audio.envelope()?;
-        let (origin, offset) = clock.envelope(audio.at, shape.offset, rate);
+
         Some(Self {
-            origin,
+            origin: clock.envelope(audio.at, shape.offset, rate),
             length: shape.length,
-            offset,
             fade_in: shape.fade_in,
             fade_out: shape.fade_out,
             anchors: shape
@@ -35,15 +33,13 @@ impl SampleGain {
     }
 
     pub(super) fn at(&self, sample: u64, rate: u32) -> f32 {
-        // A shot detector can read before project zero. Walk the envelope back
-        // from its anchor with the same floor rule as the recording clock.
-        let delta = i128::from(sample) - self.origin;
-        let elapsed = if rate == AUDIO_EDIT_RATE {
-            delta
+        let elapsed = (i128::from(sample) - self.origin).max(0);
+        let at = if rate == AUDIO_EDIT_RATE {
+            elapsed
         } else {
-            (delta * i128::from(AUDIO_EDIT_RATE)).div_euclid(i128::from(rate.max(1)))
+            elapsed * i128::from(AUDIO_EDIT_RATE) / i128::from(rate.max(1))
         };
-        let at = u64::try_from((i128::from(self.offset) + elapsed).max(0)).unwrap_or(u64::MAX);
+        let at = u64::try_from(at).unwrap_or(u64::MAX);
         let gain = match self
             .anchors
             .split_at(self.anchors.partition_point(|(x, _)| *x <= at))
