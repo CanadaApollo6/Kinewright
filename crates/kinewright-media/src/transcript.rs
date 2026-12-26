@@ -1342,6 +1342,7 @@ pub(crate) fn transcribe_voice_wav(
 
 #[cfg(test)]
 mod tests {
+    mod backfill;
     mod recording;
     use kinewright_core::{Clip, ClipContent, ClipId, Track, TrackId, TrackKind};
 
