@@ -397,6 +397,11 @@ impl<'a> Change<'a> {
         let (Some(old), Some(new)) = (a.clip, b.clip) else {
             return a == b;
         };
+        // Replacing a recording and moving it to a different track can
+        // leave the parent link intact. No origin lookup is needed.
+        if old == new {
+            return a == b;
+        }
         let (Some(left), Some(right)) = (self.old.clip(old), self.new.clip(new)) else {
             return false;
         };
