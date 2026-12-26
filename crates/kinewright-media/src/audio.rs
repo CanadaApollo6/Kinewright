@@ -59,6 +59,7 @@ use crate::{
     timeline::{SoundSegment, SoundSource, sound_segments},
 };
 
+pub(crate) mod analysis_clock;
 mod edge_mix;
 mod edit_clock;
 pub(crate) mod packet_index;
@@ -5889,7 +5890,8 @@ impl OpenedStream {
         let time_base = stream.time_base();
         let start = normalized_start(stream.start_time());
         ensure_decoder(&stream, "audio", path)?;
-        let target = if stream.parameters().id().name().starts_with("pcm_") {
+        let pcm = stream.parameters().id().name().starts_with("pcm_");
+        let target = if pcm {
             start_sample
         } else {
             // AAC noise synthesis, for example, depends on decoder history even
@@ -5918,6 +5920,7 @@ impl OpenedStream {
             start,
             rate,
             needs_index,
+            nut_pcm: pcm && input.format().name() == "nut",
         };
         #[cfg(test)]
         packet_index::tests::reach(packet_index::tests::Point::Opened);
@@ -6130,6 +6133,7 @@ impl AudioDecoder {
                 return Err(positioned::uncertain());
             }
             let packets = index
+                .filter(|index| !index.exact_stamps())
                 .map(|index| PacketCursor::new(index, options.source))
                 .transpose()?;
             opened.seek(path, output_rate)?;

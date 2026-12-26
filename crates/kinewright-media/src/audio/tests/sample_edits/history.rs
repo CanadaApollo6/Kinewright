@@ -56,6 +56,53 @@ fn check_release(rate: u32, cut: usize) {
 }
 
 #[test]
+fn a_fade_before_project_zero_reaches_the_shot_detector() {
+    let (_file, mut reference) = limited_recording(48_000, 0..3000);
+    let dry = reference.clone();
+    Operation::EditSampleAudio {
+        clip: reference.composites[0].tracks[0].clips[0].id,
+        edit: AudioEdit::Shape {
+            fade_in: 8050,
+            fade_out: 0,
+            gain: Vec::new(),
+        },
+    }
+    .inside(CompositeId(1))
+    .apply(&mut reference)
+    .unwrap();
+    let mut cut = reference.clone();
+    Operation::DeleteClip {
+        clip: cut.tracks[0].clips[0].id,
+    }
+    .apply(&mut cut)
+    .unwrap();
+    Operation::AddCompositeClip {
+        track: TrackId(1),
+        composite: CompositeId(1),
+        at: TimeCode::ZERO,
+        source: TimeCode(5)..TimeCode(10),
+    }
+    .apply(&mut cut)
+    .unwrap();
+    cut.validate().unwrap();
+    for rate in [48_000, 96_000, 44_100] {
+        // This edit moves the child origin to -8008 on the 48 kHz timeline.
+        // Project zero is -floor(-8008 * rate / 48000) device pairs later.
+        let from = usize::try_from((8008 * u64::from(rate)).div_ceil(48_000)).unwrap() * 2;
+        let whole = playback(&reference, 0, rate);
+        let plain = playback(&dry, 0, rate);
+        let actual = playback(&cut, 0, rate);
+        eprintln!(
+            "{rate} Hz, faded {}, dry {}, trimmed {}",
+            whole[from], plain[from], actual[0]
+        );
+        assert!(whole[from] > plain[from] + 0.01);
+        check_pcm(&actual[..2048], &whole[from..from + 2048]);
+        check_seeks(&cut, rate, &actual, &[1, 3]);
+    }
+}
+
+#[test]
 fn split_keeps_the_limiter_release_at_44100() {
     check_release(44_100, 2942);
 }
@@ -401,5 +448,55 @@ fn a_disabled_or_muted_recording_cannot_advance_the_frame_eq_tail() {
             trim(&mut cut, 1, 2);
             check_seeks(&cut, rate, &expected, &[0, 1]);
         }
+    }
+}
+
+#[test]
+fn repaired_preroll_drives_the_limiter_in_a_trimmed_shot_at_zero() {
+    let (_file, dry) = limited_recording(48_000, 0..6000);
+    let mut repaired = dry.clone();
+    Operation::EditSampleAudio {
+        clip: repaired.composites[0].tracks[0].clips[0].id,
+        edit: AudioEdit::SpectralRepair {
+            repair: Some(kinewright_core::SpectralCorrection {
+                frames: 0..7201,
+                band_hz: 0..24_000,
+                attenuation_tenth_db: 300,
+                enabled: true,
+            }),
+        },
+    }
+    .inside(CompositeId(1))
+    .apply(&mut repaired)
+    .unwrap();
+    let mut cut = repaired.clone();
+    Operation::DeleteClip {
+        clip: cut.tracks[0].clips[0].id,
+    }
+    .apply(&mut cut)
+    .unwrap();
+    Operation::AddCompositeClip {
+        track: TrackId(1),
+        composite: CompositeId(1),
+        at: TimeCode::ZERO,
+        source: TimeCode(5)..TimeCode(10),
+    }
+    .apply(&mut cut)
+    .unwrap();
+    cut.validate().unwrap();
+    for rate in [48_000, 96_000, 44_100] {
+        // The trim places the shot at -8008 edit samples. Its projected
+        // origin rounds down, including at 44.1 kHz.
+        let from = usize::try_from((8008 * u64::from(rate)).div_ceil(48_000)).unwrap() * 2;
+        let reference = playback(&repaired, 0, rate);
+        let baseline = playback(&dry, 0, rate);
+        let actual = playback(&cut, 0, rate);
+        eprintln!(
+            "{rate} Hz, first sample with repair {}, without {}, trimmed {}",
+            reference[from], baseline[from], actual[0]
+        );
+        assert!(reference[from] > baseline[from] + 0.03);
+        check_pcm(&actual, &reference[from..]);
+        check_seeks(&cut, rate, &actual, &[1, 3]);
     }
 }

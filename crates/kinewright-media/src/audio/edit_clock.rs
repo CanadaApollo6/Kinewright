@@ -111,13 +111,15 @@ impl EditClock {
         u64::try_from(self.device(i128::from(at), rate)).unwrap_or(u64::MAX)
     }
 
-    pub(super) fn envelope(self, at: u64, offset: u64, rate: u32) -> (i128, u64) {
-        let origin = i128::from(at) - i128::from(offset);
-        let before_zero = (-self.origin - origin).max(0);
-        (
-            self.device(origin + before_zero, rate) + i128::from(self.samples.offset),
-            u64::try_from(before_zero).unwrap_or(u64::MAX),
-        )
+    /// Repairs also feed a shot's effects during preroll before project zero.
+    pub(super) fn recording_at(self, at: u64, rate: u32) -> u64 {
+        self.at(at, rate).saturating_add(self.samples.offset)
+    }
+
+    // Project the true start once, even if it precedes project zero. A new
+    // anchor at a trim would round the fade a second time at fractional rates.
+    pub(super) fn envelope(self, at: u64, offset: u64, rate: u32) -> i128 {
+        self.device(i128::from(at) - i128::from(offset), rate) + i128::from(self.samples.offset)
     }
 
     pub(super) fn edge(self) -> Option<Edge> {

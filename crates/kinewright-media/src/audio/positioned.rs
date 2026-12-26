@@ -1,6 +1,8 @@
 //! Absolute source frames for edits. A later frame proves a gap. Only a
 //! drained decoder proves the end of the source.
 
+mod review;
+
 use std::{collections::VecDeque, ops::Range, path::Path};
 
 use ffmpeg_next as ffmpeg;
@@ -575,6 +577,10 @@ impl Run {
             predicted: first,
             jitter,
         }
+    }
+
+    pub(super) const fn next_sample(&self) -> i64 {
+        self.next
     }
 
     /// Native end of the packet. The first decoded frame places the

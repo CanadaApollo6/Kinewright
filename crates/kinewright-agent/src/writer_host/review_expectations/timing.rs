@@ -1,3 +1,4 @@
+use super::transcripts::RecordingRun;
 use super::{
     DerivationWork, ReviewExpectationError, ReviewExpectationInput, ReviewTranscript, bound,
     clip_end, inventory, output_frames, parse_digest, pin_for, times, union_windows,
@@ -40,6 +41,7 @@ pub(super) fn derive(
     append_shot_video(input, shots, audio.len(), &mut video, work)?;
     let landmarks = landmarks(input, &audio, &video, &transcripts, work)?;
     let mut words = Vec::new();
+    let mut windows = Vec::new();
     let mut uncovered_speech_segments = Vec::new();
     let mut used = BTreeMap::new();
     work.charge(
@@ -47,27 +49,32 @@ pub(super) fn derive(
             .len()
             .saturating_mul(1 + 2 * search_work(transcripts.len())),
     )?;
+    work.charge(audio.len() * search_work(work.recordings.len()))?;
     for segment in &audio {
-        let transcript = transcripts.get(&segment.asset).copied();
-        if let Some(transcript) = transcript {
-            used.insert(segment.asset, transcript.identity);
-            append_words(segment, transcript, &mut words, work)?;
-        }
-        if !transcript
-            .and_then(|t| t.recognized_source.as_ref())
-            .is_some_and(|range| {
-                range.start <= segment.source.start && segment.source.end <= range.end
-            })
-        {
+        // Clip ids are unique across timelines. A shot's last clip selects
+        // the source clock, even when its outer placements are frame clips.
+        let leaf = segment.inside.last().unwrap_or(&segment.id.clip);
+        let sampled = work.recordings.contains(leaf);
+        let Some(transcript) = transcripts
+            .get(&segment.asset)
+            .copied()
+            .filter(|t| !sampled || !t.recording.is_empty())
+        else {
+            uncovered_speech_segments.push(segment.id);
+            continue;
+        };
+        used.insert(segment.asset, transcript.identity);
+        let covered = append_words(segment, transcript, sampled, &mut words, &mut windows, work)?;
+        if !covered {
             uncovered_speech_segments.push(segment.id);
         }
     }
     work.charge(sort_work(uncovered_speech_segments.len()))?;
     uncovered_speech_segments.sort_unstable();
     // One sort for words, one for windows, and linear window extraction/union.
-    work.charge(2 * sort_work(words.len()) + 2 * words.len())?;
+    work.charge(sort_work(words.len()) + sort_work(windows.len()) + 2 * windows.len())?;
     words.sort_unstable_by_key(|word| (word.output.start, word.segment, word.word_index));
-    let windows = union_windows(words.iter().map(|word| word.output.clone()).collect());
+    let windows = union_windows(windows);
     let complete = uncovered_speech_segments.is_empty();
     let proof = if audio.is_empty() {
         AbsenceProof::NoAudibleSourceSegments
@@ -461,18 +468,51 @@ fn scale(
     ExactMicros::new(numerator, denominator)
 }
 
+// Analysis abuts adjacent runs. Their first and last intersections bound a
+// contiguous search on the word clock even when the recording has holes.
 fn append_words(
     segment: &ReviewSegment,
     transcript: &ReviewTranscript<'_>,
+    sampled: bool,
     kept: &mut Vec<KeptWord>,
+    windows: &mut Vec<ReviewSpan>,
     work: &mut DerivationWork,
-) -> Result<(), ReviewExpectationError> {
+) -> Result<bool, ReviewExpectationError> {
+    let frame_run = RecordingRun {
+        stream: segment.source.clone(),
+        recording: segment.source.clone(),
+    };
+    let runs = if sampled {
+        transcript.recording
+    } else {
+        std::slice::from_ref(&frame_run)
+    };
+    let covered = runs
+        .last()
+        .is_some_and(|r| segment.source.end <= r.recording.end);
+    if sampled {
+        work.charge(2 * search_work(runs.len()))?;
+    }
+    let first = runs.partition_point(|r| r.recording.end <= segment.source.start);
+    let end = runs.partition_point(|r| r.recording.start < segment.source.end);
+    let runs = &runs[first..end];
+    let (Some(left), Some(right)) = (runs.first(), runs.last()) else {
+        // A measured gap contains no speech. Past the final fed sample we
+        // have no evidence, even when the movie's duration is longer.
+        return Ok(covered);
+    };
+    let stream = |run: &RecordingRun, at: ExactMicros| {
+        run.stream
+            .start
+            .checked_add(at.checked_sub(run.recording.start)?)
+    };
+    let source = stream(left, segment.source.start.max(left.recording.start))?
+        ..stream(right, segment.source.end.min(right.recording.end))?;
     let words = transcript.words;
     work.charge(2 * search_work(words.len()))?;
-    let first =
-        words.partition_point(|word| ExactMicros::integer(word.end_micros) <= segment.source.start);
-    let count = words[first..]
-        .partition_point(|word| ExactMicros::integer(word.start_micros) < segment.source.end);
+    let first = words.partition_point(|word| ExactMicros::integer(word.end_micros) <= source.start);
+    let count =
+        words[first..].partition_point(|word| ExactMicros::integer(word.start_micros) < source.end);
     work.charge(count)?;
     for (offset, word) in words[first..first + count].iter().enumerate() {
         let start = ExactMicros::integer(word.start_micros);
@@ -480,24 +520,60 @@ fn append_words(
             continue;
         }
         let end = ExactMicros::integer(word.end_micros);
-        let intersection = start.max(segment.source.start)..end.min(segment.source.end);
-        let to_output = |source: ExactMicros| {
-            segment
-                .output
-                .start
-                .checked_add(source.checked_sub(segment.source.start)?)
-        };
+        let intersection = start.max(source.start)..end.min(source.end);
+        let output = word_output(segment, runs, &intersection, windows, work)?;
         bound("kept_words", kept.len() + 1, MAX_REVIEW_WORDS)?;
         kept.push(KeptWord {
             transcript: transcript.identity,
             word_index: u32::try_from(first + offset).expect("source word count validated"),
             segment: segment.id,
             text: word.text.clone(),
-            output: to_output(intersection.start)?..to_output(intersection.end)?,
+            output,
             clipped: intersection != (start..end),
         });
     }
-    Ok(())
+    Ok(covered
+        && transcript
+            .recognized_source
+            .as_ref()
+            .is_some_and(|range| range.start <= source.start && source.end <= range.end))
+}
+
+// A word crossing a gap is one occurrence. Keep the gap out of the speech
+// windows, so neither a silent interval nor an edit through it invents speech.
+fn word_output(
+    segment: &ReviewSegment,
+    runs: &[RecordingRun],
+    source: &ReviewSpan,
+    windows: &mut Vec<ReviewSpan>,
+    work: &mut DerivationWork,
+) -> Result<ReviewSpan, ReviewExpectationError> {
+    let parts = if runs.len() == 1 {
+        runs
+    } else {
+        work.charge(2 * search_work(runs.len()))?;
+        let first = runs.partition_point(|r| r.stream.end <= source.start);
+        let end = runs.partition_point(|r| r.stream.start < source.end);
+        &runs[first..end]
+    };
+    let base = windows.len();
+    bound("speech_windows", base + parts.len(), MAX_REVIEW_WORDS)?;
+    for run in parts {
+        let output = |at: ExactMicros| {
+            let recording = run
+                .recording
+                .start
+                .checked_add(at.checked_sub(run.stream.start)?)?;
+            segment
+                .output
+                .start
+                .checked_add(recording.checked_sub(segment.source.start)?)
+        };
+        windows.push(
+            output(source.start.max(run.stream.start))?..output(source.end.min(run.stream.end))?,
+        );
+    }
+    Ok(windows[base].start..windows[windows.len() - 1].end)
 }
 
 fn landmarks(

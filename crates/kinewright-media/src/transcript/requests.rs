@@ -1,5 +1,6 @@
 //! Recognition admission and publication share one authority/path state lock.
 //! A replaced request can never publish over its successor or an authored sidecar.
+use super::timing::{TimelineWords, WordSamples, WordTiming};
 use super::{
     Arc, AssetTranscript, CancellationRegistry, ExportCancellation, Identity, Path, StatusReporter,
     TranscriptStatus,
@@ -17,6 +18,7 @@ enum Entry {
         recipe: Recipe,
         cancellation: ExportCancellation,
         status: TranscriptStatus,
+        timing: Option<Arc<WordSamples>>,
         active: bool,
     },
 }
@@ -77,6 +79,7 @@ impl Requests {
                         recipe: recipe.clone(),
                         cancellation: cancellation.clone(),
                         status: TranscriptStatus::Queued,
+                        timing: None,
                         active: true,
                     }),
                     Some(cancellation),
@@ -85,6 +88,15 @@ impl Requests {
             .flatten()
     }
     pub fn update(&self, path: &Path, cancellation: &ExportCancellation, status: TranscriptStatus) {
+        self.publish(path, cancellation, status, None);
+    }
+    pub fn publish(
+        &self,
+        path: &Path,
+        cancellation: &ExportCancellation,
+        status: TranscriptStatus,
+        timing: Option<Arc<WordSamples>>,
+    ) {
         self.states
             .change(path, Entry::evictable, |previous| match previous {
                 Some(Entry::Requested {
@@ -108,6 +120,7 @@ impl Requests {
                         Some(Entry::Requested {
                             recipe,
                             cancellation: current,
+                            timing,
                             status,
                             active,
                         }),
@@ -125,6 +138,22 @@ impl Requests {
                 })
             })
             .unwrap_or(TranscriptStatus::NotRequested)
+    }
+    pub fn timeline_words(&self, path: &Path) -> Option<TimelineWords> {
+        self.states
+            .read(path, |entry| match entry? {
+                Entry::Registered(TranscriptStatus::Ready(words)) => Some(Arc::clone(words).into()),
+                Entry::Requested {
+                    status: TranscriptStatus::Ready(words),
+                    timing,
+                    ..
+                } => Some(TimelineWords {
+                    frames: Arc::clone(words),
+                    timing: WordTiming::Recognized(timing.clone()),
+                }),
+                _ => None,
+            })
+            .flatten()
     }
     pub fn evidence_recipe(&self, path: &Path) -> Option<Result<Arc<AssetTranscript>, Recipe>> {
         self.states
@@ -161,6 +190,7 @@ impl Requests {
                         recipe: recipe.clone(),
                         cancellation: cancellation.clone(),
                         status: TranscriptStatus::Queued,
+                        timing: None,
                         active: true,
                     }),
                     Some((recipe, cancellation)),
@@ -220,6 +250,7 @@ impl Requests {
                     recipe,
                     cancellation,
                     status,
+                    timing,
                     active,
                 }) => {
                     let cancelled = self.cancellations.cancel(path);
@@ -233,6 +264,7 @@ impl Requests {
                             recipe,
                             cancellation,
                             status,
+                            timing,
                             active,
                         }),
                         cancelled,

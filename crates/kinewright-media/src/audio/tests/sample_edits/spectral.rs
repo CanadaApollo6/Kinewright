@@ -640,3 +640,76 @@ fn simultaneous_dry_recordings_hold_separate_cursor_reservations() {
         }
     }
 }
+
+#[test]
+fn reopened_repair_reaches_the_encoded_aac_only_inside_the_cut() {
+    let (_media, mut doc) = recording(48_000);
+    let root = crate::test_support::TempDirectory::new("repair-export");
+    let gpu = crate::compositor::GpuContext::headless(true).unwrap();
+    let (progress, _events) = crossbeam_channel::unbounded();
+    let export = |doc: &Document, file: &str| {
+        let reopened: Document = serde_json::from_slice(&serde_json::to_vec(doc).unwrap()).unwrap();
+        reopened.validate().unwrap();
+        let output = root.path(file);
+        let mut settings = parity_settings(reopened.fps);
+        settings.audio_bitrate = 192_000;
+        crate::export::export_document(&reopened, &output, &settings, &progress, gpu.clone())
+            .unwrap();
+        let decoded = std::process::Command::new(crate::test_support::ffmpeg_executable())
+            .args(["-nostdin", "-v", "error", "-threads", "2", "-i"])
+            .arg(output)
+            .args(["-map", "0:a:0", "-f", "f32le", "-c:a", "pcm_f32le", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            decoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        assert_eq!(decoded.stdout.len() % 8, 0);
+        decoded
+            .stdout
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_le_bytes(*bytes))
+            .collect::<Vec<_>>()
+    };
+    let dry = export(&doc, "original.mp4");
+    set(&mut doc, 1, correction(4001..20_003));
+    let repaired = export(&doc, "repaired.mp4");
+    let mut muted = correction(4001..20_003);
+    muted.enabled = false;
+    set(&mut doc, 1, muted);
+    let bypassed = export(&doc, "bypassed.mp4");
+    check_pcm(&dry, &bypassed);
+    assert_eq!(repaired.len(), dry.len());
+    // Estimate the level at each known frequency directly in decoded stereo.
+    // Keep the selection edges clear of the AAC transform windows.
+    let level = |samples: &[f32], channel: usize, hz: f64, frames: Range<u32>| {
+        let n = f64::from(frames.end - frames.start);
+        let mut sum = [0.0_f64; 2];
+        for frame in frames {
+            let x = f64::from(samples[2 * usize::try_from(frame).unwrap() + channel]);
+            let radians = TAU * hz * f64::from(frame) / 48_000.0;
+            sum[0] += x * radians.cos();
+            sum[1] += x * radians.sin();
+        }
+        sum[0].hypot(sum[1]) * 2. / n
+    };
+    for region in [500..2500, 6000..18000, 21500..23500] {
+        let original = level(&dry, 0, 3000., region.clone());
+        let whistle = level(&repaired, 0, 3000., region.clone());
+        let neighbour = level(&repaired, 1, 3156., region.clone());
+        eprintln!(
+            "decoded {region:?} original={original:.6} repaired={whistle:.6} adjacent={neighbour:.6}"
+        );
+        assert!((0.21..0.29).contains(&original));
+        assert!((0.21..0.29).contains(&neighbour));
+        if region.start == 6000 {
+            assert!((0.004..0.013).contains(&whistle));
+        } else {
+            assert!((whistle - original).abs() < 0.02);
+        }
+    }
+}

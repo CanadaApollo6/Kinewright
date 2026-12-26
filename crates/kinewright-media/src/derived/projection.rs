@@ -85,6 +85,96 @@ impl<'a> AudioProjection<'a> {
         self.clip.timeline_start < requested.end && end > requested.start
     }
 
+    pub fn recorded(
+        &self,
+        clock: &crate::audio::analysis_clock::RecordingClock,
+        event: Range<u64>,
+        requested: &Range<TimeCode>,
+    ) -> Option<ProjectedSpan> {
+        let Clock::Samples(span) = self.clock else {
+            return None;
+        };
+        let samples = clock.project(event, span.source_start..span.source_end)?;
+        self.samples(span, samples, requested)
+    }
+
+    fn samples(
+        &self,
+        span: AudioSampleSpan,
+        samples: Range<u64>,
+        requested: &Range<TimeCode>,
+    ) -> Option<ProjectedSpan> {
+        let at = |n| span.project_start + (n - span.source_start);
+        let project = frames_covering_samples(
+            &(at(samples.start)..at(samples.end)),
+            AUDIO_EDIT_RATE,
+            self.project_fps,
+        );
+        let source = frames_covering_samples(&samples, AUDIO_EDIT_RATE, self.asset.fps);
+        (project.start < requested.end && project.end > requested.start)
+            .then_some(ProjectedSpan { source, project })
+    }
+
+    // Merge the detector's silence with known recording gaps in sample
+    // order. Decoder padding after EOF is not part of a recording.
+    pub fn recorded_silences(
+        &self,
+        clock: &crate::audio::analysis_clock::RecordingClock,
+        silences: &[kinewright_core::SilenceSpan],
+        requested: &Range<TimeCode>,
+        mut emit: impl FnMut(ProjectedSpan),
+    ) {
+        let Clock::Samples(span) = self.clock else {
+            return;
+        };
+        let mut pending: Option<Range<u64>> = None;
+        let mut push = |range: Range<u64>| {
+            let range = range.start.max(span.source_start)..range.end.min(span.source_end);
+            if range.is_empty() {
+                return;
+            }
+            if let Some(open) = &mut pending
+                && range.start <= open.end
+            {
+                open.end = open.end.max(range.end);
+            } else if let Some(done) = pending.replace(range)
+                && let Some(mapped) = self.samples(span, done, requested)
+            {
+                emit(mapped);
+            }
+        };
+        let at = |frame| frame_to_samples(frame, AUDIO_EDIT_RATE, self.asset.fps);
+        let first = clock.runs.partition_point(|r| r.end() <= span.source_start);
+        let mut cursor = span.source_start;
+        for run in &clock.runs[first..] {
+            push(cursor..run.start);
+            if run.start >= span.source_end {
+                break;
+            }
+            let from = run.stream.start + span.source_start.saturating_sub(run.start);
+            let through = run.stream.end - run.end().saturating_sub(span.source_end);
+            let first = silences.partition_point(|s| at(s.source_end) <= from);
+            for silence in &silences[first..] {
+                let start = at(silence.source_start);
+                if start >= through {
+                    break;
+                }
+                let end = at(silence.source_end);
+                let offset = |n| run.start + (n - run.stream.start);
+                push(offset(from.max(start))..offset(through.min(end)));
+            }
+            cursor = run.end();
+            if cursor >= span.source_end {
+                break;
+            }
+        }
+        if let Some(last) = pending
+            && let Some(mapped) = self.samples(span, last, requested)
+        {
+            emit(mapped);
+        }
+    }
+
     pub fn span(
         &self,
         source: &Range<TimeCode>,
