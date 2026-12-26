@@ -401,7 +401,7 @@ fn tracking_discards_the_review_if_the_viewer_loses_its_window() {
     let status = app.status.clone();
     let ctx = egui::Context::default();
     let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-        app.show_window_tracking(ui.ctx())
+        app.show_window_tracking(ui.ctx());
     });
     assert!(app.window_tracking.is_none());
     assert_eq!(app.status, status, "a hidden window received an edit");

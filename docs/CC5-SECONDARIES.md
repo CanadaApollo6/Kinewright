@@ -463,11 +463,11 @@ matte_mix:{clip}:{effect}
 4. Choose **Start tracking**. Scrub the samples to check the proposed outline and path against the isolated clip. The preview omits the correction being tracked. Check the last sample for lag.
 5. Choose **Discard** to keep the existing motion. To accept the track, confirm any replacement of centre keys and choose **Apply**. One **Undo** restores both axes.
 
-The editor starts with a step of five frames and increases it for long ranges to stay within 120 samples. The maximum step is 120 frames. A single pass covers up to 14,281 frames and holds up to 64 MiB of sample images. A smaller step can reduce lag on fast motion. Changing the range or step clears the preview.
+The editor starts with a step of five frames. It increases the step as needed to keep the preview within 120 samples and 64 MiB. Tall pictures may fit fewer samples. The maximum step is 120 frames. A single pass covers at most 14,281 frames. A smaller step can reduce lag on fast motion. Changing the range or step clears the preview.
 
-The matcher estimates position only. It skips samples below 50% confidence and needs at least two accepted samples. A high score can still follow the wrong subject after an occlusion. Shorten the range or reposition the window and try again. **Cancel**, a failed track, and a change of selection or project revision leave the proposal unapplied.
+The matcher estimates position only. It skips samples below 50% confidence and needs at least two accepted samples. A high score can still follow the wrong subject after an occlusion. Shorten the range or reposition the window and try again. **Cancel**, a failed track, and a change of selection or project revision leave the proposal unapplied. Seeking to a frame where the selected window no longer exists also closes the review.
 
-Use verified, online video and keep the clip, node, and window active throughout the range. The projected box must cover 1% to 75% of each frame dimension. Remove parenting and use a fixed, unrotated layer with uniform scale. Avoid spatial transitions. Detach a linked follower in **Saved tracks** before tracking it independently.
+Use verified, online video and keep the clip, node, and window active throughout the range. The projected box must cover 1% to 75% of each frame dimension. Remove any track matte and parenting. Use a fixed, unrotated layer with uniform scale. Avoid spatial transitions. Detach a linked follower in **Saved tracks** before tracking it independently.
 
 **Apply** writes two centre curves on this correction. It keeps centre keys outside the selected range and preserves the other window controls and qualifier. The new keys can change interpolation up to the adjacent keys. Where there are no surrounding keys, the first and last values hold beyond the range.
 

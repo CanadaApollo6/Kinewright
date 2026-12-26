@@ -1587,6 +1587,8 @@ struct WindowCapture<'a> {
 }
 
 impl WindowCapture<'_> {
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
+
     fn record(&mut self, image: &RgbaImage) -> Result<(), String> {
         self.progress.check_cancelled()?;
         // Bound retained preview memory even for very tall source pictures.
@@ -1594,7 +1596,7 @@ impl WindowCapture<'_> {
             || image.height < 3
             || u64::from(image.width) * u64::from(image.height) != (image.pixels.len() / 4) as u64
             || !image.pixels.len().is_multiple_of(4)
-            || image.pixels.len().saturating_mul(self.pictures.len() + 1) > 64 * 1024 * 1024
+            || image.pixels.len().saturating_mul(self.pictures.len() + 1) > Self::MAX_BYTES
         {
             return Err("Try a shorter range or a larger step for this picture size.".into());
         }

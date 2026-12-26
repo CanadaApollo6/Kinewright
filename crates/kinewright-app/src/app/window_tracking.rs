@@ -68,11 +68,15 @@ impl KinewrightApp {
         {
             return None;
         }
-        let window = u8::try_from(
-            self.matte_overlay
-                .selected_window(kinewright_core::MATTE_WINDOW_LIMIT)?,
-        )
-        .ok()?;
+        let clip = session.view().clip(node.clip)?;
+        let effect = clip
+            .effects
+            .iter()
+            .find(|effect| effect.id == node.effect)?;
+        let local = session.position.checked_sub(clip.timeline_start)?;
+        let count =
+            kinewright_core::MatteParams::from_effect(&effect.evaluated_at(local)).window_count;
+        let window = u8::try_from(self.matte_overlay.selected_window(count)?).ok()?;
         Some(Target {
             session: session.id,
             revision: session.revision,
@@ -94,6 +98,10 @@ impl KinewrightApp {
                 .unwrap_or_else(|| "Window tracking unavailable.".into());
             return;
         };
+        if Range::max_span(target.document.resolution) == 0 {
+            self.status = "Picture size unavailable for tracking.".into();
+            return;
+        }
         self.window_tracking = Dialog::new(target, self.program_position());
         if self.window_tracking.is_none() {
             self.status = "Tracking needs at least two frames.".into();
@@ -191,7 +199,11 @@ impl Dialog {
             .iter()
             .find(|effect| effect.id == target.node.effect)?;
         let duration = target.document.clip_duration(clip).ok()?;
-        let range = Range::suggested(duration, at.checked_sub(clip.timeline_start)?)?;
+        let range = Range::suggested(
+            duration,
+            at.checked_sub(clip.timeline_start)?,
+            target.document.resolution,
+        )?;
         let title = format!(
             "Track window · {} · W{}",
             effect_display_name(&effect.name),
@@ -286,15 +298,15 @@ impl Dialog {
             ui.add(egui::DragValue::new(&mut range.first).range(0..=self.duration.0 - 2));
             ui.label("to");
             let last = (range.first + 1)
-                ..=self
-                    .duration
-                    .0
-                    .saturating_sub(1)
-                    .min(range.first.saturating_add(Range::max_span()));
+                ..=self.duration.0.saturating_sub(1).min(
+                    range
+                        .first
+                        .saturating_add(Range::max_span(self.target.document.resolution)),
+                );
             range.last = range.last.clamp(*last.start(), *last.end());
             ui.add(egui::DragValue::new(&mut range.last).range(last));
             ui.label("Step");
-            let minimum = range.minimum_step();
+            let minimum = range.minimum_step(self.target.document.resolution);
             range.step = range.step.max(minimum);
             ui.add(egui::DragValue::new(&mut range.step).range(minimum..=Range::MAX_STEP));
         });

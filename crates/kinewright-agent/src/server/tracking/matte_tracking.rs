@@ -17,37 +17,74 @@ pub struct Range {
 
 impl Range {
     pub const MAX_STEP: i64 = 120;
+
+    fn intervals(resolution: (u32, u32)) -> u64 {
+        let (width, height) =
+            kinewright_media::thumbnail_resolution(resolution, super::DEFAULT_TRACKING_WIDTH);
+        if width < 3 || height < 3 {
+            return 0;
+        }
+        let bytes = u64::from(width) * u64::from(height) * 4;
+        let samples = (WindowCapture::MAX_BYTES as u64 / bytes).min(MAX_TRACKING_SAMPLES as u64);
+        // The first and last pictures both occupy a slot.
+        samples.saturating_sub(1)
+    }
+
     #[must_use]
-    pub fn max_span() -> i64 {
-        (i64::try_from(MAX_TRACKING_SAMPLES).unwrap_or(i64::MAX) - 1).saturating_mul(Self::MAX_STEP)
+    pub fn max_span(resolution: (u32, u32)) -> i64 {
+        i64::try_from(Self::intervals(resolution))
+            .unwrap_or(i64::MAX)
+            .saturating_mul(Self::MAX_STEP)
     }
 
     /// Start where the person placed the window. If the playhead is off
     /// the clip or at its last frame, offer the clip from the beginning.
     #[must_use]
-    pub fn suggested(duration: TimeCode, playhead: TimeCode) -> Option<Self> {
+    pub fn suggested(
+        duration: TimeCode,
+        playhead: TimeCode,
+        resolution: (u32, u32),
+    ) -> Option<Self> {
         let last = duration.0.checked_sub(1).filter(|&last| last > 0)?;
         let first = if (0..last).contains(&playhead.0) {
             playhead.0
         } else {
             0
         };
-        let last = last.min(first.saturating_add(Self::max_span()));
+        let last = last.min(first.saturating_add(Self::max_span(resolution)));
+        if first >= last {
+            return None;
+        }
         let mut range = Self {
             first,
             last,
             step: DEFAULT_TRACKING_STEP_FRAMES,
         };
-        range.step = range.step.max(range.minimum_step());
+        range.step = range.step.max(range.minimum_step(resolution));
         Some(range)
     }
 
     #[must_use]
-    pub fn minimum_step(self) -> i64 {
+    pub fn minimum_step(self, resolution: (u32, u32)) -> i64 {
+        let intervals = Self::intervals(resolution);
+        if intervals == 0 {
+            return i64::MAX;
+        }
         let span = self.last.abs_diff(self.first);
-        i64::try_from(span.div_ceil(MAX_TRACKING_SAMPLES as u64 - 1))
+        i64::try_from(span.div_ceil(intervals))
             .unwrap_or(i64::MAX)
             .max(1)
+    }
+
+    fn check(self, duration: TimeCode, resolution: (u32, u32)) -> Result<(), String> {
+        if self.first < 0
+            || self.first >= self.last
+            || self.last >= duration.0
+            || !(self.minimum_step(resolution)..=Self::MAX_STEP).contains(&self.step)
+        {
+            return Err("Choose a shorter range or a larger step.".into());
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -147,6 +184,10 @@ pub fn plan(
     {
         return Err("Select a video clip.".into());
     }
+    // Isolating this layer also hides the track used as its matte.
+    if clip.track_matte.is_some() {
+        return Err("Remove the track matte before tracking this window.".into());
+    }
     if clip.parent.is_some() {
         return Err("Clear the clip’s parent or parent offset first.".into());
     }
@@ -158,13 +199,7 @@ pub fn plan(
     let duration = document
         .clip_duration(clip)
         .map_err(|error| error.to_string())?;
-    if range.first < 0
-        || range.first >= range.last
-        || range.last >= duration.0
-        || !(range.minimum_step()..=Range::MAX_STEP).contains(&range.step)
-    {
-        return Err("Choose a shorter range or a larger step.".into());
-    }
+    range.check(duration, document.resolution)?;
     let first = TimeCode(range.first);
     let last = TimeCode(range.last);
     shared::check_colour_window(document, clip, effect, window, first, last)?;
@@ -240,26 +275,45 @@ mod tests {
 
     #[test]
     fn defaults_stay_on_the_clip_and_within_the_sample_budget() {
-        assert_eq!(Range::suggested(TimeCode(1), TimeCode::ZERO), None);
-        for duration in [2, 14, 596, 597, 9_000, 14_281, 14_282, i64::MAX] {
-            for playhead in [-1, 0, 8, duration - 2, duration - 1, duration] {
-                let range = Range::suggested(TimeCode(duration), TimeCode(playhead)).unwrap();
-                assert!(range.first < range.last && range.last < duration);
-                assert_eq!(
-                    range.first,
-                    if (0..duration - 1).contains(&playhead) {
-                        playhead
-                    } else {
-                        0
-                    }
-                );
-                let actual = super::super::tracking_sample_frames(
-                    TimeCode(range.first)..TimeCode(range.last + 1),
-                    range.step,
-                );
-                assert_eq!(actual.len() as u64, range.samples());
-                assert!((2..=MAX_TRACKING_SAMPLES).contains(&actual.len()));
-                assert!((DEFAULT_TRACKING_STEP_FRAMES..=Range::MAX_STEP).contains(&range.step));
+        assert_eq!(
+            Range::suggested(TimeCode(1), TimeCode::ZERO, (1920, 1080)),
+            None
+        );
+        assert_eq!(
+            Range::suggested(TimeCode(10), TimeCode::ZERO, (2, 100)),
+            None
+        );
+        for resolution in [(320, 180), (1080, 2400), (64, 8192), (1920, 1080)] {
+            let (width, height) = kinewright_media::thumbnail_resolution(
+                resolution,
+                super::super::DEFAULT_TRACKING_WIDTH,
+            );
+            for duration in [2, 14, 596, 597, 9_000, 14_281, 14_282, i64::MAX] {
+                for playhead in [-1, 0, 8, duration - 2, duration - 1, duration] {
+                    let range =
+                        Range::suggested(TimeCode(duration), TimeCode(playhead), resolution)
+                            .unwrap();
+                    assert!(range.first < range.last && range.last < duration);
+                    assert_eq!(
+                        range.first,
+                        if (0..duration - 1).contains(&playhead) {
+                            playhead
+                        } else {
+                            0
+                        }
+                    );
+                    let actual = super::super::tracking_sample_frames(
+                        TimeCode(range.first)..TimeCode(range.last + 1),
+                        range.step,
+                    );
+                    assert_eq!(actual.len() as u64, range.samples());
+                    assert!((2..=MAX_TRACKING_SAMPLES).contains(&actual.len()));
+                    assert!(
+                        range.samples() * u64::from(width) * u64::from(height) * 4
+                            <= 64 * 1024 * 1024
+                    );
+                    assert!((DEFAULT_TRACKING_STEP_FRAMES..=Range::MAX_STEP).contains(&range.step));
+                }
             }
         }
     }
