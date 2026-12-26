@@ -669,3 +669,245 @@ fn device_nested_seek_at_96000_starts_on_the_second_channel_pair() {
         check_pcm(&playback(&doc, 1, 96_000), &expected[3203 * 2..]);
     }
 }
+
+#[test]
+fn device_clock_grouping_either_side_of_a_cut_preserves_the_recording() {
+    let (media, pcm) = native_recording();
+    for selected in [1, 2] {
+        let mut doc = fixture(media.path(), true);
+        put_recording(&mut doc, 0, 1..3201, 8000);
+        let whole = playback(&doc, 0, 44_100);
+        edit(&mut doc, 1, AudioEdit::Split { at: 1601 });
+        check_pcm(&playback(&doc, 0, 44_100), &whole);
+        let mut clip = ClipId(selected);
+        for id in 1..=2 {
+            Operation::MakeComposite {
+                composite: CompositeId(id),
+                name: format!("Piece {id}"),
+                clips: vec![clip],
+            }
+            .apply(&mut doc)
+            .unwrap();
+            clip = doc
+                .tracks
+                .iter()
+                .flat_map(|track| &track.clips)
+                .find(|c| c.content.composite() == Some(CompositeId(id)))
+                .unwrap()
+                .id;
+            let mut expected = whole.clone();
+            if selected == 2 {
+                expected.resize(2942 * 2, 0.0);
+            }
+            check_pcm(&playback(&doc, 0, 44_100), &expected);
+            check_pcm(&playback(&doc, 1, 44_100), &expected[1471 * 2..]);
+        }
+        for id in (1..=2).rev() {
+            let shot = doc
+                .tracks
+                .iter()
+                .flat_map(|track| &track.clips)
+                .find(|c| c.content.composite() == Some(CompositeId(id)))
+                .unwrap();
+            Operation::BreakComposite {
+                clips: vec![shot.id],
+            }
+            .apply(&mut doc)
+            .unwrap();
+        }
+        check_pcm(&playback(&doc, 0, 44_100), &whole);
+        check_pcm(&whole, &pcm[2..2941 * 2]);
+    }
+}
+
+#[test]
+fn device_clock_tail_trim_preserves_impulses_and_gain() {
+    let (media, pcm) = native_recording();
+    for shaped in [false, true] {
+        let mut doc = fixture(media.path(), true);
+        put_recording(&mut doc, 0, 1..162, 8000);
+        if shaped {
+            edit(
+                &mut doc,
+                1,
+                AudioEdit::Shape {
+                    fade_in: 4,
+                    fade_out: 10,
+                    gain: vec![],
+                },
+            );
+        }
+        let whole = playback(&doc, 0, 44_100);
+        assert_eq!(whole.len(), 147 * 2);
+        edit(&mut doc, 1, AudioEdit::Trim { source: 1..161 });
+        check_pcm(&playback(&doc, 0, 44_100), &whole);
+        if !shaped {
+            check_pcm(&whole, &pcm[2..148 * 2]);
+        }
+        edit(&mut doc, 1, AudioEdit::Trim { source: 1..160 });
+        check_pcm(&playback(&doc, 0, 44_100), &whole[..146 * 2]);
+    }
+}
+
+fn mixed_shot(rate: u32, frame: i64, enabled: bool) -> (GeneratedMedia, Document) {
+    crate::initialize_ffmpeg().unwrap();
+    let boundary = if rate == 96_000 { 3203 } else { 1471 };
+    let frames = if rate == 96_000 { 16_000 } else { 7350 };
+    let mut pcm = vec![0.0; frames * 2];
+    pcm[..4].copy_from_slice(&[0.25, -0.5, -0.125, 0.375]);
+    pcm[(boundary - 1) * 2..(boundary + 1) * 2].copy_from_slice(&[0.625, -0.25, -0.75, 0.5]);
+    let media = GeneratedMedia::from_bytes("mixed-clock", "wav", &wav_f32(&pcm, rate, 2));
+    let mut doc = fixture(media.path(), true);
+    doc.media_pool[0].fps = doc.fps;
+    Operation::AddClip {
+        track: TrackId(1),
+        asset: AssetId(1),
+        at: TimeCode(frame),
+        source: TimeCode(0)..TimeCode(1),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    put_recording(&mut doc, 3203, 0..1, 8000);
+    doc.tracks[0].clips[1].enabled = enabled;
+    (media, doc)
+}
+
+fn check_cropped_mixed_shot(rate: u32, enabled: bool) {
+    let (_media, mut doc) = mixed_shot(rate, 0, enabled);
+    wrap_audio(&mut doc, 1);
+    Operation::DeleteClip {
+        clip: doc.tracks[0].clips[0].id,
+    }
+    .apply(&mut doc)
+    .unwrap();
+    Operation::AddCompositeClip {
+        track: TrackId(1),
+        composite: CompositeId(1),
+        at: TimeCode(1),
+        source: TimeCode(1)..TimeCode(2),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    let boundary = if rate == 96_000 { 3203 } else { 1471 };
+    for depth in 1..=2 {
+        if depth == 2 {
+            wrap_audio(&mut doc, 2);
+        }
+        check_pcm(&playback(&doc, 0, rate), &vec![0.0; boundary * 4]);
+        check_pcm(&playback(&doc, 1, rate), &vec![0.0; boundary * 2]);
+    }
+}
+
+#[test]
+fn device_clock_crop_omits_frame_zero_at_44100() {
+    check_cropped_mixed_shot(44_100, true);
+}
+
+#[test]
+fn device_clock_crop_omits_frame_zero_at_96000() {
+    check_cropped_mixed_shot(96_000, true);
+}
+
+#[test]
+fn device_clock_disabled_recording_cannot_extend_the_previous_frame() {
+    for rate in [44_100, 96_000] {
+        check_cropped_mixed_shot(rate, false);
+    }
+}
+
+#[test]
+fn device_clock_mixed_shot_preserves_both_placements_and_edges() {
+    for enabled in [true, false] {
+        let (_media, mut doc) = mixed_shot(96_000, 1, enabled);
+        let mut expected = vec![0.0; 6408 * 2];
+        expected[3203 * 2..3205 * 2].copy_from_slice(&[0.25, -0.5, -0.125, 0.375]);
+        expected[6405 * 2..6406 * 2].copy_from_slice(&[0.625, -0.25]);
+        if enabled {
+            expected[6406 * 2..6408 * 2].copy_from_slice(&[0.25, -0.5, -0.125, 0.375]);
+        }
+        check_pcm(&playback(&doc, 0, 96_000), &expected);
+        expected.resize(9609 * 2, 0.0);
+        for id in 1..=2 {
+            wrap_audio(&mut doc, id);
+            check_pcm(&playback(&doc, 0, 96_000), &expected);
+            check_pcm(&playback(&doc, 1, 96_000), &expected[3203 * 2..]);
+            check_pcm(&playback(&doc, 2, 96_000), &expected[6406 * 2..]);
+        }
+    }
+}
+
+#[test]
+fn device_clock_a_muted_track_cannot_advance_a_frame_impulse() {
+    let (_media, mut doc) = mixed_shot(96_000, 1, true);
+    doc.tracks.push(Track {
+        id: TrackId(2),
+        kind: TrackKind::Audio,
+        name: None,
+        sync_lock: true,
+        clips: vec![],
+    });
+    edit(
+        &mut doc,
+        2,
+        AudioEdit::Move {
+            track: TrackId(2),
+            at: 1601,
+        },
+    );
+    doc.audio_mix.tracks.push(track_mix(2, 0, 0, true, false));
+    let mut expected = vec![0.0; 6406 * 2];
+    expected[3203 * 2..3205 * 2].copy_from_slice(&[0.25, -0.5, -0.125, 0.375]);
+    expected[6405 * 2..6406 * 2].copy_from_slice(&[0.625, -0.25]);
+    check_pcm(&playback(&doc, 0, 96_000), &expected);
+    Operation::MakeComposite {
+        composite: CompositeId(1),
+        name: "Two tracks".into(),
+        clips: vec![ClipId(1), ClipId(2)],
+    }
+    .apply(&mut doc)
+    .unwrap();
+    check_pcm(&playback(&doc, 0, 96_000), &expected);
+    check_pcm(&playback(&doc, 1, 96_000), &expected[3203 * 2..]);
+}
+
+#[test]
+fn device_clock_every_44100_phase_partitions_the_same_source_window() {
+    use kinewright_core::{ClipContent, SampleAudio};
+    let fps = Rational::new(30_000, 1001).unwrap();
+    let mut clip = audio_clip(1, 1, 0..1, 0);
+    let frame = TimeCode(0)..TimeCode(1);
+    let mut span = |at, source| {
+        clip.content = ClipContent::SampleAudio(SampleAudio {
+            at,
+            source,
+            decoded_frames: 320,
+            settings: None,
+        });
+        AudioSampleSpan::for_run(&clip, &frame, fps, &frame, fps, 44_100)
+    };
+    // At 147/160 there are 160 distinct phases on each clock.
+    for at in 0..160 {
+        for source in 0..160 {
+            let whole = span(at, source..source + 160);
+            assert_eq!(whole.project_start, at * 147 / 160);
+            assert_eq!(whole.project_end, whole.project_start + 147);
+            assert_eq!(whole.source_end, whole.source_start + 147);
+            for n in 0..160 {
+                let part = span(at + n, source + n..source + n + 1);
+                let first = (at + n) * 147 / 160;
+                let last = (at + n + 1) * 147 / 160;
+                assert_eq!((part.project_start, part.project_end), (first, last));
+                if last != first {
+                    let index = whole.source_start + (first - whole.project_start);
+                    assert_eq!(
+                        (part.source_start, part.source_end),
+                        (index, index + 1),
+                        "at {at}, source {source}, offset {n}"
+                    );
+                    assert!(index * 160 < (source + n + 1) * 147);
+                    assert!((index + 1) * 160 > (source + n) * 147);
+                }
+            }
+        }
+    }
+}
