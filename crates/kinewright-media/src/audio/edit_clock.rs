@@ -139,7 +139,10 @@ impl EditClock {
             .effects
             .iter()
             .chain(mix.buses.iter().flat_map(|bus| &bus.effects));
-        if self.edge.is_none() || !effects.any(|effect| has_gain_computer(&effect.name)) {
+        if self.edge.is_none()
+            || !effects
+                .any(|effect| has_gain_computer(&effect.name) || effect.name == "audio_declick")
+        {
             return self.runs(timeline, segments, rate);
         }
 

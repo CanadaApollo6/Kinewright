@@ -2,8 +2,8 @@
 //! own continuous input, while gain reduction listens to both clocks before
 //! and after the edge. Both paths use the usual seek and lookahead bounds.
 use super::{
-    AudioEffectRuntime, AudioEffectState, AudioMixProcessor, HashMap, MediaError, Rational,
-    Timeline, TrackId, add_signal, edit_clock::Edge, samples_to_frame,
+    AudioEffectRuntime, AudioMixProcessor, HashMap, MediaError, Rational, Timeline, TrackId,
+    add_signal, edit_clock::Edge, samples_to_frame,
 };
 
 type Tracks = HashMap<TrackId, Vec<f32>>;
@@ -38,12 +38,14 @@ impl EdgeMix {
             .checked_mul(channels)
             .ok_or_else(|| MediaError::Backend("audio mix chunk is too large".to_owned()))?;
         for (track, samples) in shared {
-            for tracks in [&mut self.context, &mut self.program] {
-                add_signal(
-                    tracks.entry(track).or_insert_with(|| vec![0.0; count]),
-                    &samples,
-                );
-            }
+            self.context
+                .entry(track)
+                .and_modify(|input| add_signal(input, &samples))
+                .or_insert_with(|| samples.clone());
+            self.program
+                .entry(track)
+                .and_modify(|input| add_signal(input, &samples))
+                .or_insert(samples);
         }
         let position = |at: u64| {
             usize::try_from(at.saturating_sub(cursor))
@@ -157,18 +159,7 @@ impl Block {
                 {
                     full.copy_from_slice(samples);
                 }
-                if let Some(gain) = detector.process_frame(full, key, at, self.rate) {
-                    match &mut effect.state {
-                        AudioEffectState::Compressor(state) => state.delay.process(samples),
-                        AudioEffectState::TruePeakLimiter(state) => state.delay.process(samples),
-                        _ => {}
-                    }
-                    for sample in &mut *samples {
-                        *sample *= gain;
-                    }
-                } else {
-                    effect.process_frame(samples, key, at, self.rate);
-                }
+                detector.process_linked(full, key, at, self.rate, Some((effect, samples)));
                 delay += effect.latency_frames;
             }
         }

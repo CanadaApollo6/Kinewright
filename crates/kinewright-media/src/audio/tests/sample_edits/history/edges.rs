@@ -241,8 +241,8 @@ fn check_restoration(effect: &Effect, click: bool) {
         let (_media, mut doc) = mixed_bed(rate, false, 0..0);
         let half = usize::try_from(rate).unwrap();
         let mut pcm = vec![0.0; 2 * half];
-        let (frames, recording) = pcm.split_at_mut(half);
-        for (i, (picture, bed)) in frames
+        let (picture_pcm, recording) = pcm.split_at_mut(half);
+        for (i, (picture, bed)) in picture_pcm
             .as_chunks_mut::<2>()
             .0
             .iter_mut()

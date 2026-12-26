@@ -1349,7 +1349,7 @@ impl DenoiseState {
     }
 
     /// AU5 §3.2 rule 37: one block, per channel.
-    fn run_block(&mut self) {
+    fn run_block(&mut self, gains: Option<&[Vec<f64>]>) {
         let window = self.window;
         let bins = window / 2 + 1;
         let mut minimum = 1.0_f64;
@@ -1360,17 +1360,23 @@ impl DenoiseState {
             }
             forward_fft(&mut self.scratch);
             for bin in 0..bins {
-                let magnitude = self.scratch[bin].re.hypot(self.scratch[bin].im);
-                let floor = self.bin_floor_power[bin].sqrt();
-                let raw = ((magnitude - self.floor_scale * floor) / magnitude.max(f64::EPSILON))
-                    .clamp(self.gain_floor, 1.0);
-                let previous = self.smoother[channel][bin];
-                let gain = if self.smoother_primed {
-                    self.alpha.mul_add(raw - previous, previous)
+                let gain = if let Some(shared) = gains {
+                    shared[channel][bin]
                 } else {
-                    raw
+                    let magnitude = self.scratch[bin].re.hypot(self.scratch[bin].im);
+                    let floor = self.bin_floor_power[bin].sqrt();
+                    let raw = ((magnitude - self.floor_scale * floor)
+                        / magnitude.max(f64::EPSILON))
+                    .clamp(self.gain_floor, 1.0);
+                    let previous = self.smoother[channel][bin];
+                    let gain = if self.smoother_primed {
+                        self.alpha.mul_add(raw - previous, previous)
+                    } else {
+                        raw
+                    };
+                    self.smoother[channel][bin] = gain;
+                    gain
                 };
-                self.smoother[channel][bin] = gain;
                 self.scratch[bin].re *= gain;
                 self.scratch[bin].im *= gain;
                 let mirror = window - bin;
@@ -1403,12 +1409,12 @@ impl DenoiseState {
     /// AU5 §3.2 rule 36, step 3: the block clock, which runs on **every** frame
     /// including `direct` ones, so the grid stays anchored at project sample 0
     /// and a switch never re-phases it. Only the transform differs.
-    fn advance_block_clock(&mut self, direct_now: bool) {
+    fn advance_block_clock(&mut self, direct_now: bool, gains: Option<&[Vec<f64>]>) {
         self.since_block += 1;
         if self.since_block >= self.hop {
             self.since_block = 0;
             if !direct_now {
-                self.run_block();
+                self.run_block(gains);
             }
         }
     }
@@ -1436,13 +1442,22 @@ impl DenoiseState {
     fn step_ola_only(&mut self, samples: &mut [f32]) {
         let channels = samples.len().min(self.ring.len());
         self.write_ring(samples, channels);
-        self.advance_block_clock(false);
+        self.advance_block_clock(false, None);
         self.pop_accumulator(samples, channels);
     }
 
     /// AU5 §3.2 rule 36: one sample frame, in the order the rule fixes.
-    #[allow(clippy::cast_possible_truncation)]
     fn step(&mut self, samples: &mut [f32], direct_now: bool) {
+        self.step_with_gains(samples, direct_now, None);
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn step_with_gains(
+        &mut self,
+        samples: &mut [f32],
+        direct_now: bool,
+        gains: Option<&[Vec<f64>]>,
+    ) {
         let channels = samples.len().min(self.ring.len());
         if channels == 0 {
             return;
@@ -1464,7 +1479,7 @@ impl DenoiseState {
         self.bypass_scratch[..channels].copy_from_slice(&samples[..channels]);
         self.bypass_delay
             .process(&mut self.bypass_scratch[..channels]);
-        self.advance_block_clock(direct_now);
+        self.advance_block_clock(direct_now, gains);
         let mut emit = std::mem::take(&mut self.emit_scratch);
         self.pop_accumulator(&mut emit, channels);
         self.output_pad.process(&mut emit[..channels]);
@@ -1710,6 +1725,25 @@ impl DeclickLine {
         #[allow(clippy::cast_possible_truncation)]
         let slot = (index % self.frames as u64) as usize * self.channels + channel;
         self.buffer.get(slot).copied()
+    }
+
+    fn repair(&mut self, channel: usize, span: ClickSpan) {
+        let (start, end) = span;
+        let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
+            self.get(start.wrapping_sub(2), channel),
+            self.get(start.wrapping_sub(1), channel),
+            self.get(end + 1, channel),
+            self.get(end + 2, channel),
+        ) else {
+            return;
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let steps = (end - start + 2) as f32;
+        for frame in start..=end {
+            #[allow(clippy::cast_precision_loss)]
+            let position = (frame - start + 1) as f32 / steps;
+            self.set(frame, channel, catmull_rom(p0, p1, p2, p3, steps, position));
+        }
     }
 
     fn set(&mut self, index: u64, channel: usize, value: f32) {
@@ -2016,21 +2050,55 @@ impl AudioEffectRuntime {
         Some((-20.0 * gain.max(f32::MIN_POSITIVE).log10()).max(0.0))
     }
 
-    /// Returns the broadband gain applied after this node's delay, if any.
-    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn apply_reduction(samples: &mut [f32], program: Option<(&mut Self, &mut [f32])>, gain: f32) {
+        for sample in samples {
+            *sample *= gain;
+        }
+        if let Some((_, signal)) = program {
+            for sample in signal {
+                *sample *= gain;
+            }
+        }
+    }
+
     fn process_frame(
         &mut self,
         samples: &mut [f32],
         sidechain: &[f32],
         project_at: TimeCode,
         sample_rate: u32,
-    ) -> Option<f32> {
+    ) {
+        self.process_linked(samples, sidechain, project_at, sample_rate, None);
+    }
+
+    // A shot edge supplies a second signal. Both paths use the same decisions,
+    // but each keeps its own filter memories, delay lines and repair samples.
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn process_linked(
+        &mut self,
+        samples: &mut [f32],
+        sidechain: &[f32],
+        project_at: TimeCode,
+        sample_rate: u32,
+        mut program: Option<(&mut Self, &mut [f32])>,
+    ) {
+        if let Some((node, signal)) = &mut program {
+            match &mut node.state {
+                AudioEffectState::Compressor(state) => state.delay.process(signal),
+                AudioEffectState::TruePeakLimiter(state) => state.delay.process(signal),
+                AudioEffectState::Gate(_)
+                | AudioEffectState::Ducking(_)
+                | AudioEffectState::Denoise(_)
+                | AudioEffectState::Declick(_) => {}
+                _ => node.process_frame(signal, sidechain, project_at, sample_rate),
+            }
+        }
         let bypassed = self.bypassed(project_at);
         let parameter_epoch = self.parameter_epoch;
         match (&*self.effect.name, &mut self.state) {
             ("audio_gain", AudioEffectState::Stateless) => {
                 if bypassed {
-                    return None;
+                    return;
                 }
                 let gain = db_gain(audio_value(&self.effect, "gain_tenth_db", project_at, 0));
                 for sample in samples {
@@ -2045,7 +2113,7 @@ impl AudioEffectRuntime {
                 },
             ) => {
                 if bypassed {
-                    return None;
+                    return;
                 }
                 let low_gain = db_gain(audio_value(
                     &self.effect,
@@ -2080,7 +2148,7 @@ impl AudioEffectRuntime {
             }
             ("audio_parametric_eq", AudioEffectState::ParametricEq(state)) => {
                 if bypassed {
-                    return None;
+                    return;
                 }
                 if state.cached != Some((project_at, self.parameter_epoch)) {
                     let settings = ParametricEqSettings::read(&self.effect, project_at);
@@ -2173,14 +2241,11 @@ impl AudioEffectRuntime {
                 ));
                 state.delay.process(samples);
                 if bypassed {
-                    return None;
+                    return;
                 }
                 state.minimum_gain = state.minimum_gain.min(state.envelope.min(1.0));
                 let envelope = state.envelope;
-                for sample in samples {
-                    *sample *= envelope * makeup;
-                }
-                return Some(envelope * makeup);
+                Self::apply_reduction(samples, program, envelope * makeup);
             }
             ("audio_gate", AudioEffectState::Gate(state)) => {
                 let level = samples
@@ -2214,18 +2279,15 @@ impl AudioEffectRuntime {
                     sample_rate,
                 );
                 if bypassed {
-                    return None;
+                    return;
                 }
                 state.minimum_gain = state.minimum_gain.min(state.envelope.min(1.0));
                 let envelope = state.envelope;
-                for sample in samples {
-                    *sample *= envelope;
-                }
-                return Some(envelope);
+                Self::apply_reduction(samples, program, envelope);
             }
             ("audio_limiter", AudioEffectState::Stateless) => {
                 if bypassed {
-                    return None;
+                    return;
                 }
                 let ceiling = db_gain(audio_value(
                     &self.effect,
@@ -2284,13 +2346,10 @@ impl AudioEffectRuntime {
                 // `out[i] = x[i - Lh] * g[i]`.
                 state.delay.process(samples);
                 if bypassed {
-                    return None;
+                    return;
                 }
                 state.minimum_gain = state.minimum_gain.min(gain.min(1.0));
-                for sample in samples {
-                    *sample *= gain;
-                }
-                return Some(gain);
+                Self::apply_reduction(samples, program, gain);
             }
             ("audio_ducking", AudioEffectState::Ducking(state)) => {
                 let sidechain_level = sidechain
@@ -2320,14 +2379,11 @@ impl AudioEffectRuntime {
                     sample_rate,
                 );
                 if bypassed {
-                    return None;
+                    return;
                 }
                 state.minimum_gain = state.minimum_gain.min(state.envelope.min(1.0));
                 let envelope = state.envelope;
-                for sample in samples {
-                    *sample *= envelope;
-                }
-                return Some(envelope);
+                Self::apply_reduction(samples, program, envelope);
             }
             ("audio_denoise", AudioEffectState::Denoise(state)) => {
                 if state.derived_epoch != parameter_epoch {
@@ -2338,10 +2394,15 @@ impl AudioEffectRuntime {
                 }
                 let direct_now = bypassed || state.profile_neutral || state.reduction_tenth_db == 0;
                 state.step(samples, direct_now);
+                if let Some((node, signal)) = program
+                    && let AudioEffectState::Denoise(output) = &mut node.state
+                {
+                    output.step_with_gains(signal, direct_now, Some(&state.smoother));
+                }
             }
             ("audio_hum_removal", AudioEffectState::HumRemoval(state)) => {
                 if bypassed {
-                    return None;
+                    return;
                 }
                 if state.cached != Some((project_at, parameter_epoch)) {
                     for (section, coefficients) in state.sections.iter_mut().zip(hum_coefficients(
@@ -2380,6 +2441,10 @@ impl AudioEffectRuntime {
                         (ratio, ceiling)
                     }
                 };
+                let mut output = program.and_then(|(node, signal)| match &mut node.state {
+                    AudioEffectState::Declick(other) => Some((&mut other.line, signal)),
+                    _ => None,
+                });
                 let index = state.index;
                 let guard = state.guard_frames;
                 let channels = samples.len().min(state.detectors.len());
@@ -2392,33 +2457,19 @@ impl AudioEffectRuntime {
                     if bypassed {
                         continue;
                     }
-                    let (start, end) = span;
-                    let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
-                        state.line.get(start.wrapping_sub(2), channel),
-                        state.line.get(start.wrapping_sub(1), channel),
-                        state.line.get(end + 1, channel),
-                        state.line.get(end + 2, channel),
-                    ) else {
-                        continue;
-                    };
-                    #[allow(clippy::cast_precision_loss)]
-                    let steps = (end - start + 2) as f32;
-                    for frame in start..=end {
-                        #[allow(clippy::cast_precision_loss)]
-                        let position = (frame - start + 1) as f32 / steps;
-                        state.line.set(
-                            frame,
-                            channel,
-                            catmull_rom(p0, p1, p2, p3, steps, position),
-                        );
+                    state.line.repair(channel, span);
+                    if let Some((line, _)) = &mut output {
+                        line.repair(channel, span);
                     }
                 }
                 state.index += 1;
                 state.line.process(samples);
+                if let Some((line, signal)) = output {
+                    line.process(signal);
+                }
             }
             _ => {}
         }
-        None
     }
 }
 
@@ -4406,8 +4457,24 @@ fn mixer_runs(
             run.span.project_start < input.end
                 && (heard.contains(&run.segment.track.id) || keys.contains(&run.segment.track.id))
         });
-        if !runs.iter().any(|run| heard.contains(&run.segment.track.id)) {
+        if !runs
+            .iter()
+            .any(|run| run.input != Input::Detector && heard.contains(&run.segment.track.id))
+        {
             runs.clear();
+        }
+        if clock.edge().is_some() {
+            // A child need only plan the part of its shot this processor reads.
+            // Its own lookahead is added by the nested mixer.
+            for run in &mut runs {
+                if let SoundSource::Shot(_) = run.segment.source {
+                    let span = &mut run.span;
+                    let length = input.end.min(span.project_end) - span.project_start;
+                    span.source_end = span
+                        .source_end
+                        .min(span.source_start.saturating_add(length));
+                }
+            }
         }
     }
     Ok(runs)
