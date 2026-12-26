@@ -704,7 +704,7 @@ fn studio_mask_joins_the_inflight_working_proof_and_rebinds_on_renewal() {
     });
     running.recv_timeout(Duration::from_secs(30)).unwrap();
     // Only the mask can request access while the producer is parked.
-    for _ in reads.try_iter() {}
+    for () in reads.try_iter() {}
     app.qc_mask.set_view(QcMaskView::Clipping);
     program(&mut app, &ctx);
     assert!(app.qc_mask.is_pending());
