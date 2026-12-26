@@ -414,6 +414,25 @@ impl ProjectBundle {
         first_sequence: u64,
         cut: Option<&crate::operation_actor::AcceptedCut>,
     ) -> Result<IssuerId, BundleError> {
+        self.publish_with_fresh_issuer(core, inputs, first_sequence, |bundle, _| {
+            if let Some(cut) = cut
+                && core.change_id().map_err(crate::bundle::operation_error)? != cut.change()
+            {
+                return Err(BundleError::HistoryChanged);
+            }
+            crate::bundle_commit::BundleCommit::publish_maintenance(bundle).map(|_| ())
+        })
+    }
+
+    /// Keep the new ID private until the caller publishes it, either alone
+    /// for a client or with the first command for a synchronous local edit.
+    pub(crate) fn publish_with_fresh_issuer(
+        &mut self,
+        core: &Core,
+        inputs: &ObjectRef,
+        first_sequence: u64,
+        publish: impl FnOnce(&mut Self, IssuerId) -> Result<(), BundleError>,
+    ) -> Result<IssuerId, BundleError> {
         if self.unsettled || self.pending_command.is_some() {
             return Err(BundleError::Unsettled);
         }
@@ -439,6 +458,9 @@ impl ProjectBundle {
             self.save_current(core, inputs)?;
         }
         let id = IssuerId::fresh()?;
+        if self.issuers.contains_key(&id) {
+            return Err(BundleError::HistoryChanged);
+        }
         self.issuers.insert(
             id.clone(),
             IssuerState {
@@ -448,14 +470,15 @@ impl ProjectBundle {
                 metadata_subject: None,
             },
         );
-        if let Some(cut) = cut
-            && core.change_id().map_err(crate::bundle::operation_error)? != cut.change()
-        {
-            return Err(BundleError::HistoryChanged);
-        }
-        let result = crate::bundle_commit::BundleCommit::publish_maintenance(self);
-        if let Err(error) = result {
-            if !self.unsettled {
+        if let Err(error) = publish(self, id.clone()) {
+            // An unknown root must reconcile. A committed command can also
+            // fail its final receipt read after advancing the sequence.
+            if !self.unsettled
+                && self
+                    .issuers
+                    .get(&id)
+                    .is_some_and(|state| state.next_sequence == first_sequence)
+            {
                 self.issuers.remove(&id);
             }
             return Err(error);

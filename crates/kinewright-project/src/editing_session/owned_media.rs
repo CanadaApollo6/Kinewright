@@ -125,7 +125,6 @@ impl Ja1EditingSession {
         let core = self.core.clone();
         let inputs = self.inputs.clone();
         let bundle = self.active_bundle_mut()?;
-        let issuer = bundle.issue_issuer(&core, &inputs, 1)?;
         let expected_revision = match expected_revision {
             Some(revision) => revision,
             None => {
@@ -134,33 +133,32 @@ impl Ja1EditingSession {
                     .revision
             }
         };
-        let envelope = crate::receipts::CommandEnvelope {
-            switch: None,
-            context: None,
-            version: 1,
-            action: "edit".into(),
-            id: crate::receipts::CommandId {
-                issuer,
-                sequence: 1,
-            },
-            project_id: bundle.project_id().clone(),
-            target_branch: bundle.manual_branch_id().clone(),
-            owner_epoch: bundle.store().owner_epoch(),
-            lease: None,
-            expected_head: bundle.manual_head().cloned(),
-            expected_revision,
-            command: Some(command),
-            comment_text: None,
-            comment_strokes: None,
-            evidence: vec![],
-        };
-        crate::bundle_commit::BundleCommit::command(
-            bundle,
-            &envelope,
-            &core,
-            &prepared.inputs_ref,
-            &[],
-        )?;
+        bundle.publish_with_fresh_issuer(&core, &inputs, 1, |bundle, issuer| {
+            let envelope = crate::receipts::CommandEnvelope {
+                switch: None,
+                context: None,
+                version: 1,
+                action: "edit".into(),
+                id: crate::receipts::CommandId {
+                    issuer,
+                    sequence: 1,
+                },
+                project_id: bundle.project_id().clone(),
+                target_branch: bundle.manual_branch_id().clone(),
+                owner_epoch: bundle.store().owner_epoch(),
+                lease: None,
+                expected_head: bundle.manual_head().cloned(),
+                expected_revision,
+                command: Some(command),
+                comment_text: None,
+                comment_strokes: None,
+                evidence: vec![],
+            };
+            match bundle.command(&envelope, &core, &prepared.inputs_ref, &[])? {
+                crate::receipts::ReceiptLookup::Committed(_) => Ok(()),
+                _ => Err(BundleError::HistoryChanged),
+            }
+        })?;
         self.inputs.clone_from(&prepared.inputs_ref);
         self.input_leases.push(retained);
         Ok(())

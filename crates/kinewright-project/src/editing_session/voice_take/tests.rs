@@ -528,7 +528,7 @@ fn full_receipt_ledger_preserves_the_last_issuer_for_a_take_after_retry() {
     assert_eq!(owner.active_bundle().unwrap().issuers, issuers);
     assert_eq!(owner.core().change_id().unwrap(), change);
     assert_eq!(owner.current_inputs_ref(), &inputs);
-    assert!(std::fs::read(&path).unwrap() == root);
+    assert_eq!(std::fs::read(&path).unwrap(), root);
     assert!(!owner.dirty().unwrap());
 
     limits.receipts = 2;
