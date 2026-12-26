@@ -803,43 +803,24 @@ impl Stages<'_, '_, '_> {
         } else {
             ratio(source)
         };
-        let size = self.picture_size(source, whole, blur, shape, overhang);
-        let [x, y] = if let Some(extra) = overhang.or(blur.fades.then_some([0.0; 2])) {
-            let reach = deviations(blur, size, shape).map(reach);
-            // Moving a shape samples neighbouring texels even on an unblurred axis.
-            let border = if overhang.is_some() && !whole.sits_still() {
-                1.0
-            } else {
-                0.0
-            };
-            [0, 1].map(|axis| {
-                let length = [size.0, size.1][axis];
-                self.margin(
-                    extra[axis] * f64::from(length) + reach[axis].max(border),
-                    length,
-                )
-            })
-        } else {
-            [0; 2]
-        };
-        let canvas = self.canvas(Place::Picture, size, [x, x, y, y]);
+        let canvas = self.picture_canvas(source, whole, blur, shape, overhang);
         self.draw_source(layer, &canvas, &whole.picture_only(blur.fades), false)?;
         let part = canvas.part(whole.crop_insets());
         self.blur(&canvas, blur, shape, part);
         Ok((canvas, whole.placed(blur.fades)))
     }
 
-    /// The size the layer's picture is blurred at: the frame's, or closer to
-    /// the source's own when the transform enlarges it.
+    /// The layer's picture and its margins at the resolution used for blur.
+    /// A transform that enlarges it can use more of the source's detail.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn picture_size(
-        &self,
+    fn picture_canvas(
+        &mut self,
         source: (u32, u32),
         whole: &LayerParams,
         blur: &Blur,
         shape: f64,
-        overhang: Option<[f64; 2]>,
-    ) -> (u32, u32) {
+        overhang: Option<[crate::shape::ShapeExtent; 2]>,
+    ) -> Canvas {
         let scale = whole.picture_scale(self.raster);
         // Converting a parent's rotation to GPU floats can turn a unit
         // vector into one a few parts in ten million longer. Keep the
@@ -853,25 +834,39 @@ impl Stages<'_, '_, '_> {
             4
         };
         let limit = self.largest_side();
-        // Fit the picture and its visible margins together. Clamping only
-        // the margins would cut a large shape short.
-        let room = (blur.fades || overhang.is_some()) && !whole.sits_still();
-        let extra = overhang.unwrap_or_default();
         let deviations = deviations(blur, (1, 1), shape);
         let side = |frame: u32, source: u32, axis: usize| {
-            let reaches = 1.0 + 2.0 * extra[axis] + 8.0 * deviations[axis];
-            let most = if room || (overhang.is_some() && reaches > 1.0) {
-                (f64::from(limit - 2 * MARGIN_STEP - 4) / reaches) as u32
-            } else {
-                limit
-            };
-            source
+            let mut length = source
                 .min(frame.saturating_mul(larger))
                 .max(frame)
-                .min(most.max(1))
+                .min(limit);
+            let (extra, border) = if let Some(extents) = overhang {
+                let extent = extents[axis];
+                (extent.extra, if extent.border { 1.0 } else { 0.0 })
+            } else if blur.fades {
+                (0.0, 0.0)
+            } else {
+                return (length, 0);
+            };
+            let deviation = deviations[axis];
+            let padding = |side: u32| {
+                let side = f64::from(side);
+                extra * side + reach(deviation * side).max(border)
+            };
+            // Fit each axis only if its filter needs more room than it has.
+            // A stationary, fixed picture can fade at the texture edge.
+            if (overhang.is_some() || !whole.sits_still())
+                && padding(length) > f64::from((limit - length) / 2)
+            {
+                let reaches = 1.0 + 2.0 * extra + 8.0 * deviation;
+                let most = (f64::from(limit - 2 * MARGIN_STEP - 4) / reaches) as u32;
+                length = length.min(most.max(1));
+            }
+            (length, self.margin(padding(length), length))
         };
-        let (width, height) = self.raster;
-        (side(width, source.0, 0), side(height, source.1, 1))
+        let (width, x) = side(self.raster.0, source.0, 0);
+        let (height, y) = side(self.raster.1, source.1, 1);
+        self.canvas(Place::Picture, (width, height), [x, x, y, y])
     }
 
     fn largest_side(&self) -> u32 {

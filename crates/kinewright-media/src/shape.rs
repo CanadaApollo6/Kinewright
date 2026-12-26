@@ -157,8 +157,16 @@ fn share(basis_points: i64) -> f64 {
 /// two rows, each with its shift. Any turn, stretch or slant will do.
 struct Inverse([[f64; 3]; 2]);
 
-/// How far beyond the picture the frame or its halo can see, as a fraction
-/// of each side. Even at zero overhang, blur samples beyond the picture.
+#[derive(Clone, Copy)]
+pub(crate) struct ShapeExtent {
+    /// Visible overhang as a fraction of the picture. A negative value
+    /// leaves that much room for the filter inside the picture.
+    pub extra: f64,
+    /// Whether placement samples past the outermost texel centre.
+    pub border: bool,
+}
+
+/// Where the frame and its halo can see the shape, before blur.
 /// A Reframe crop gives the shape a fixed boundary instead.
 pub(crate) fn overhang(
     kind: ShapeKind,
@@ -166,7 +174,7 @@ pub(crate) fn overhang(
     layer: &LayerParams,
     frame: (u32, u32),
     halo: [u32; 4],
-) -> Option<[f64; 2]> {
+) -> Option<[ShapeExtent; 2]> {
     if layer.reframe(frame).is_some() {
         return None;
     }
@@ -182,7 +190,15 @@ pub(crate) fn overhang(
             }
         }
     }
-    Some([0, 1].map(|axis| (far[axis].min(drawn[axis] * 0.5) / size[axis] - 0.5).max(0.0)))
+    Some([0, 1].map(|axis| {
+        let [a, b, _] = rows.0[axis];
+        // The outermost pixel centres lie half a step in along each frame axis.
+        let centre = far[axis] - f64::midpoint(a.abs(), b.abs());
+        ShapeExtent {
+            extra: far[axis].min(drawn[axis] * 0.5) / size[axis] - 0.5,
+            border: centre > (size[axis] - 1.0) * 0.5,
+        }
+    }))
 }
 
 impl Inverse {
