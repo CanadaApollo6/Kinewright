@@ -315,3 +315,135 @@ fn partial_columns_keep_their_width_and_a_fresh_analysis_replaces_the_texture() 
             .all(|c| *c == crate::theme::color::LETTERBOX)
     );
 }
+
+#[test]
+fn resizing_from_an_offset_grab_never_pulls_in_the_neighbouring_tone() {
+    let mut ui = panel(&whistle());
+    ui.selection = Some(SpectralSelection {
+        frames: 24_007..48_007,
+        band_hz: 2930..3070,
+    });
+    let grab = ui.at(0.75, 3156.);
+    assert!((grab.y - ui.at(0.75, 3070.).y).abs() < 5.);
+    ui.button(grab, true);
+    assert!(ui.button(ui.at(0.875, 3156.), false));
+    assert_eq!(
+        ui.selection,
+        Some(SpectralSelection {
+            frames: 24_007..54_007,
+            band_hz: 2930..3070
+        })
+    );
+    let grab = ui.at(0.875, 3070.) + vec2(-3., 0.);
+    ui.button(grab, true);
+    assert!(ui.button(pos2(grab.x, ui.at(0.875, 3110.).y), false));
+    assert_eq!(
+        ui.selection.unwrap(),
+        SpectralSelection {
+            frames: 24_007..54_007,
+            band_hz: 2930..3110
+        }
+    );
+}
+
+#[test]
+fn a_partly_visible_selection_can_move_back_into_the_view() {
+    for (frames, from, to, expected) in [
+        (10_000..36_007, 0.25, 0.5, 22_000..48_007),
+        (36_007..68_007, 0.75, 0.5, 24_007..56_007),
+    ] {
+        let mut ui = panel(&whistle());
+        ui.selection = Some(SpectralSelection {
+            frames,
+            band_hz: 700..1300,
+        });
+        ui.button(ui.at(from, 1000.), true);
+        assert!(ui.button(ui.at(to, 1000.), false));
+        assert_eq!(
+            ui.selection.unwrap(),
+            SpectralSelection {
+                frames: expected,
+                band_hz: 700..1300
+            }
+        );
+    }
+}
+
+#[test]
+fn resizing_a_partly_visible_selection_keeps_one_sample_on_screen() {
+    for (frames, to, expected) in [
+        (10_000..36_007, 0., 10_000..12_008),
+        (36_007..68_007, 1., 60_006..68_007),
+    ] {
+        let mut ui = panel(&whistle());
+        ui.selection = Some(SpectralSelection {
+            frames,
+            band_hz: 700..1300,
+        });
+        ui.button(ui.at(0.5, 1000.), true);
+        assert!(ui.button(ui.at(to, 1000.), false));
+        assert_eq!(ui.selection.unwrap().frames, expected);
+    }
+}
+
+#[test]
+fn losing_the_pointer_cancels_only_if_it_precedes_release() {
+    for gone_first in [true, false] {
+        let mut ui = panel(&whistle());
+        ui.button(ui.at(0.25, 2500.), true);
+        let release = Event::PointerButton {
+            pos: ui.at(0.75, 3500.),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let events = if gone_first {
+            vec![Event::PointerGone, release]
+        } else {
+            vec![release, Event::PointerGone]
+        };
+        assert_eq!(ui.frame(events), !gone_first);
+        assert_eq!(ui.selection.is_some(), !gone_first);
+    }
+}
+
+#[test]
+fn compressed_texture_places_a_short_tone_at_its_actual_time_and_pitch() {
+    let mut pcm = vec![0f32; 144_000];
+    for n in 21_600..26_400 {
+        let sample = f32::from_f64((std::f64::consts::TAU * n.to_f64() * 1125. / 48_000.).sin());
+        pcm[n * 2..n * 2 + 2].fill(sample * 0.75);
+    }
+    let graph = spectrogram(source(&pcm), 12_007..60_007).unwrap();
+    let columns = graph.columns.len();
+    let ctx = egui::Context::default();
+    let mut plot = SpectralPlot::new(graph);
+    let output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(82., 320.))),
+            ..Default::default()
+        },
+        |ui| {
+            plot.show(ui, 320., &mut None);
+        },
+    );
+    let (_, delta) = output
+        .textures_delta
+        .set
+        .iter()
+        .find(|(id, _)| *id != egui::TextureId::default())
+        .unwrap();
+    let egui::ImageData::Color(image) = &delta.image;
+    assert!(image.width() < columns);
+    let x = image.width() / 4;
+    let y =
+        usize::from_f64((1. - (1_f64 + 1125. / 500.).ln() / 49_f64.ln()) * image.height().to_f64());
+    let peak = (0..image.height())
+        .max_by_key(|&i| image[(x, i)].r())
+        .unwrap();
+    assert!(peak.abs_diff(y) <= 2, "tone at row {peak}, expected {y}");
+    assert!(image[(x, peak)].r() > 220);
+    for col in [0, image.width() / 2, image.width() - 1] {
+        assert!((0..image.height()).all(|i| image[(col, i)] == crate::theme::color::LETTERBOX));
+    }
+}
