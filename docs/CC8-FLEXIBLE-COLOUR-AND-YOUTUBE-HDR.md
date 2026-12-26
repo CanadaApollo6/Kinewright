@@ -1,17 +1,16 @@
 # CC8 — Flexible colour pipeline + YouTube HDR (HLG) delivery: design
 
-Status: **accepted design** (recipe v2; worker rev 3 2026-09-25 + lead
-promotion edits P1–P8 from the rev-3 completeness check, §0.3; verification
-findings + Edits 1–8 accepted as written, N6 binding).
+**Linux implementation available.** See [the editing guide](HDR-EDITING.md)
+for the workflow and [§16](#16-exit-gates) for current evidence and open gates.
+The following sections record the accepted design, including its original
+platform assumptions. [BUILDING.md](BUILDING.md) defines current support.
+
 Conventions: prose cites symbols, never `file:line`. Rules **R1–R36** are
-numbered, testable, and each names its owning stage. Gates **G1–G10** are named
-behaviours that fail today, tagged **[new]** (new behaviour), **[regression]**
-(must-not-move evidence), or **[invariant]** (standing property re-asserted).
+numbered, testable, and each names its owning stage. Section 16 tracks the ten exit gates.
 Stages are sized by rules and gates, not line counts (line budgets withdrawn,
 Riel, 2026-10-20, §15); every rule owns at least one test. Base: main `6c2bdec` +
 AW1 serialisation (§15). **The numerical contract is approved at promotion
-(completeness check: promote-with-edits; P1–P8 incorporated) — S0 and S1 may
-start.**
+(completeness check: promote-with-edits; P1–P8 incorporated).**
 
 ## 0. Inputs and binding decisions
 
@@ -853,37 +852,56 @@ after AW1 lifecycle (R25).
 | S7 evidence + closure | agent/eval/CI | R27, G-gates — lavapipe/3090/Windows measurements, YouTube artefact, manifest, roadmap status |
 
 Scoped checks in development, dependent-crate checks per boundary, full gate per
-stage. Final: workspace tests, fmt, clippy `-D warnings`, Windows/Linux media,
+stage. Final checks include workspace tests, fmt, clippy `-D warnings`, Linux media,
 admitted Kani lane (no float HDR proofs to populate it).
 
-## 16. Exit gates (tagged; all fail today)
+## 16. Exit gates
 
-- **G1 [new]** untouched-probe HDR round trip: tagged BT.2020 PQ/HLG imports
-  (`Unknown` white survives), previews labelled, exports HLG, one D65
-  assumption — fails today (managed decode refuses).
-- **G2 [regression]** SDR byte-identity pre/post: same fixtures/deps/OS/adapter,
-  bytes + full SDR exports equal before/after; per-environment baselines — red
-  today as missing evidence (S9).
-- **G3 [new]** YouTube-accepted HLG upload: **Riel uploads** (S6); implementer
-  supplies fixture + hash + manifest + checklist; `inconclusive/pending`
-  explicit. Fails today (no lane).
-- **G4 [new]** light levels match vectors (203/203/53.3281 + 400/203/67.8
-  fixtures); estimates refused — fails today (no measurement).
-- **G5 [new]** intent gates: EETF construction exact (10→10.0, 203→88.243641,
-  1000→100.0 at Cs=1000/Ct=100; clip+flag past Cs); Reinhard/sRGB/input-OOTF
-  substitutes fail — fails today.
-- **G6 [new]** SDR-from-HDR deliverable: legal tagged SDR file (explicit
-  native-plane assertions, S9) via pinned default intent; SDR exports unchanged
-  — fails today.
-- **G7 [new]** node table classified by measurement; qualifier above white per
-  equation; skin withheld on HDR; refusal typed — fails today.
-- **G8 [new]** preview *selection* independent of later HDR clips + enable; all
-  surfaces labelled; unreachable from delivery — fails today.
-- **G9 [new]** B1–B5 + PB1–PB4 with margins on lavapipe, RTX 3090, Windows —
-  fails today.
-- **G10 [new]** served quad unchanged; re-pinned post-AW1 (153/60/93) + ledger;
-  v1 identical; v2 refused by old reader — fails today. Standing
-  **[invariant]** re-assertions in S4/S5: tags, scope bytes, exhaustiveness.
+[Editing and export guide](HDR-EDITING.md) · [Linux build](BUILDING.md)
+
+The Linux editor offers HDR as a project choice. The default remains SDR.
+The local evidence below covers file production. **G3 and G9 remain open.**
+This update records the implementation against the accepted design. It leaves
+the numerical definitions and thresholds in §14 unchanged.
+
+| Gate | Evidence and remaining checks |
+| --- | --- |
+| G1 · Source to movie | Tests import tagged BT.2020 HLG and PQ, retain unknown white in the probe, resolve D65 once and exercise overrides. The viewer identifies the SDR rendition. Production export and independent decode cover HLG and SDR. |
+| G2 · SDR regression | On Linux, 82 comparisons per adapter matched the pre-HDR captures on both lavapipe and Intel integrated graphics. These include four projects, working frames, preview and delivery pixels, scopes, and complete H.264/AAC files. Compare each adapter against its own baseline. |
+| G3 · YouTube acceptance | **Pending.** Both silent 1080p24 movies passed local verification. Independent decoding of the 72-frame HLG candidate matched all 1,872 sampled triplets. The upload record still needs the movie hash, manifest, date and evidence from YouTube’s HDR rendition. See §17. |
+| G4 · Programme light | The red and green fixtures distinguish MaxCLL, MaxFALL and mean luminance. The two-frame sequence measured 400, 203 and 67.8 nits respectively. Estimates and failed exports cannot populate programme results. Reuse requires matching inputs and settings in the exporting engine. |
+| G5 · Rendering intent | The 1,000 to 100 nit tone transform maps 10, 203 and 1,000 nits to 10, 88.243641 and 100 nits. Tests check the ceiling, clipping flags and wrong-transform controls. |
+| G6 · SDR delivery | The SDR control decoded with limited-range Rec.709 tags. The sampled values differed from the reference by at most one code, with no native-plane excursions. The queue also exercises 10-bit SDR. |
+| G7 · Grade domains | Instrumented proofs measure inputs to curves, wheels, tonal weights and qualifiers, including repeated shot placements. Tests cover qualifiers above white, disabled skin controls and refusal of incompatible active effects on sampled frames. |
+| G8 · Preview | Offscreen tests cover the displayed A/B side, Studio stills, Loop Cut, masks and stale frames. Delivery uses its own target. Native display switching still needs a desktop check. |
+| G9 · Cost and precision | **Open.** See the measurements and precision limits below. The requested RTX 3090 measurements remain outstanding. The project now supports Linux only. Earlier Windows targets in this design are historical. |
+| G10 · Compatibility | The seven served tool descriptors retain their byte digest. The full registry changes are recorded in [M36](M36-AGENT-RUNTIME-EFFICIENCY.md). Project tests cover old SDR documents, explicit HDR data and format refusal. |
+
+### Precision and performance evidence
+
+The original S1 anchor patches pass. The expanded sweep includes all 20,826
+PB2 visits at or above the inclusive lower bound. PB2–PB4 pass using the S1
+CE7 definition, which measures HLG display light before fitting it to the
+destination gamut. A separate check after fitting exceeds 0.2% on 80 channels.
+The largest deviation is about 1% on saturated yellow with reference white
+203 nits and peak 7,004 nits. Keep the two measurements separate.
+
+Six expanded PB1 round trips at 0.001 nit miss the two-ULP limit. The
+[near-black tests](../crates/kinewright-core/tests/cc8_precision.rs) also
+cover limited-range 10-bit HLG code 65 at white and peak 400 nits. The
+two adjacent binary16 working values give 23.865 and 57.134 ULP of signal
+error. The nearer value still delivers code 65, with a display error of
+about 0.0000044 nit. Correct rounding at the working store alone cannot
+satisfy a universal two-ULP round trip. Uniform scaling would reduce the
+headroom available to bright PQ inputs.
+
+The Linux 1080p measurements used synthetic footage and matched SDR controls.
+The median added frame time was 83.4 ms for HLG and 303.6 ms for PQ on
+lavapipe, and 80.0 ms and 298.6 ms on Intel. Short HLG exports measured
+1.46 and 1.93 frames per second respectively. In a 90-frame software run the
+decoder retained 14 pictures and process memory grew by 1.2 MiB over the last
+30 frames. These figures describe the measured machines and workloads.
+They do not establish real-time performance.
 
 ## 17. Evidence plan
 
@@ -893,8 +911,7 @@ admitted Kani lane (no float HDR proofs to populate it).
 - **Wrong-transform controls**: Reinhard, sRGB-gamma decode, 709-luma
   saturation, pre-conversion MaxRGB, input-side HLG OOTF must FAIL
   R13–R15/R20/R28/R30.
-- **Platforms**: lavapipe + RTX 3090; Windows CI + scripted Riel checklist
-  (per-environment baselines only).
+- **Platforms**. Use per-environment Linux baselines for lavapipe and hardware Vulkan. Record the adapter and driver for the RTX 3090 check.
 - **Artefact**: G3 upload record (hash + manifest + client evidence + date, or
   explicit `inconclusive`); `ffprobe` necessary, never sufficient.
 
