@@ -748,16 +748,23 @@ fn a_split_across_tracks_keeps_the_shared_cut() {
     assert_eq!(edited.clip(ClipId(5)), document.clip(ClipId(5)));
 }
 
-fn clamped_cut(extra: i64) -> (Document, ClipId) {
+fn clamped_cut(extra: i64, last: i64, sound_end: i64) -> (Document, ClipId) {
     let mut keys = (-extra..0)
         .map(|at| (at, at.rem_euclid(2) * 10_000, LINEAR))
         .collect::<Vec<_>>();
-    keys.extend([(0, 0, LINEAR), (99, 100_500, LINEAR)]);
+    keys.extend([(0, 0, LINEAR), (99, last, LINEAR)]);
     let mut doc = curved(&keys, 100);
     doc.media_pool[0].duration = TimeCode(100);
-    for track in &mut doc.tracks {
+    if sound_end > 100 {
+        let mut audio = doc.media_pool[0].clone();
+        audio.id = AssetId(2);
+        audio.duration = TimeCode(sound_end);
+        doc.tracks[1].clips[0].asset = audio.id;
+        doc.media_pool.push(audio);
+    }
+    for (track, end) in doc.tracks.iter_mut().zip([100, sound_end]) {
         track.clips[0].timeline_start = TimeCode::ZERO;
-        track.clips[0].source_range = TimeCode::ZERO..TimeCode(100);
+        track.clips[0].source_range = TimeCode::ZERO..TimeCode(end);
     }
     doc.recompute_duration().unwrap();
     doc.validate().unwrap();
@@ -770,7 +777,7 @@ fn clamped_cut(extra: i64) -> (Document, ClipId) {
 #[test]
 fn the_clamped_cut_does_not_need_an_extra_held_endpoint() {
     let count = i64::try_from(TIME_REMAP_KEYS_MAX).unwrap();
-    let (doc, right) = clamped_cut(count - 3);
+    let (doc, right) = clamped_cut(count - 3, 100_500, 100);
     assert_eq!(start(&doc, right.0), 129);
     assert_eq!(shown(&doc, right), [99]);
     assert_eq!(
@@ -788,11 +795,33 @@ fn the_clamped_cut_does_not_need_an_extra_held_endpoint() {
 
 #[test]
 fn the_clamped_cut_keeps_the_picture_just_before_it() {
-    let (doc, right) = clamped_cut(0);
+    let (doc, right) = clamped_cut(0, 100_500, 100);
     let tail = doc.clip(right).unwrap().time_remap.as_ref().unwrap();
     // The earlier sample is 100500 * 98 / 99, relative to 99999 at
     // the cut. The sound starts at 99000.
     let previous = 100_500 * 98 / 99 - 99_999 + 99_000;
     assert_eq!(tail.position(TimeCode(-1)), previous);
     assert_eq!(shown(&doc, right), [99]);
+}
+
+#[test]
+fn the_clamped_cut_leaves_room_for_the_sound_after_the_picture() {
+    let count = i64::try_from(TIME_REMAP_KEYS_MAX).unwrap();
+    // The freeze and cut use three points. The sound after the cut needs two.
+    let (doc, right) = clamped_cut(count - 5, 100_089, 120);
+    assert_eq!(start(&doc, right.0), 129);
+    assert_eq!(shown(&doc, SOUND), during(&doc, PICTURE, 0..129));
+    assert_eq!(shown(&doc, right), (99..120).collect::<Vec<_>>());
+}
+
+#[test]
+fn the_clamped_cut_keeps_the_incoming_curve_when_the_sound_tail_just_fits() {
+    let count = i64::try_from(TIME_REMAP_KEYS_MAX).unwrap();
+    let (doc, right) = clamped_cut(count - 6, 100_089, 120);
+    let tail = doc.clip(right).unwrap().time_remap.as_ref().unwrap();
+    assert_eq!(shown(&doc, right), (99..120).collect::<Vec<_>>());
+    for at in 0..99 {
+        let expected = 100_089 * at / 99 - 99_999 + 99_000;
+        assert_eq!(tail.position(TimeCode(at - 99)), expected);
+    }
 }
