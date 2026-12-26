@@ -1,8 +1,9 @@
 //! Frame clips use the native device clock. Recordings inherit the project's
 //! 48 kHz phase, even inside a shot.
 use super::{
-    AudioSampleSpan, COMPOSITE_DEPTH_MAX, CompositeId, HashMap, Rational, SoundSegment,
-    SoundSource, TimeCode, Timeline, has_gain_computer,
+    AudioSampleSpan, COMPOSITE_DEPTH_MAX, CompositeId, HashMap, MediaError, Rational, SoundSegment,
+    SoundSource, TimeCode, Timeline, TrackKind, graph_latency_frames, has_gain_computer,
+    resolved_runs, seek_decode_start,
 };
 use kinewright_core::AUDIO_EDIT_RATE;
 
@@ -90,6 +91,7 @@ pub(super) enum Input {
     Shared,
     Program,
     Detector,
+    Paired(Tap),
 }
 
 impl EditClock {
@@ -355,6 +357,132 @@ impl EditClock {
                 edge: None,
             },
         )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tap {
+    BeforeCut,
+    AfterCut,
+}
+
+impl MixRun<'_> {
+    fn same_clip(&self, other: &Self) -> bool {
+        self.segment.clip.id == other.segment.clip.id
+            && self.segment.track.id == other.segment.track.id
+            && self.segment.source == other.segment.source
+    }
+
+    fn same_input(&self, other: &Self) -> bool {
+        self.same_clip(other) && self.child == other.child && self.span == other.span
+    }
+
+    fn covers_edge(&self, tail: &Self, timeline: Timeline<'_>, rate: u32, from: u64) -> bool {
+        let SoundSource::Shot(id) = self.segment.source else {
+            return false;
+        };
+        let Some(shot) = timeline.project.composite_timeline(id) else {
+            return false;
+        };
+        let span = self.span.from_sample(tail.span.project_start);
+        let start = self.span.from_sample(from).source_start;
+        self.same_clip(tail)
+            && self.child == tail.child
+            && span == tail.span
+            && self.child.decode_start(shot, start, rate)
+                == tail.child.decode_start(shot, span.source_start, rate)
+    }
+}
+
+impl EditClock {
+    pub(super) fn decode_start(self, timeline: Timeline<'_>, at: u64, rate: u32) -> u64 {
+        let offset = self.frame_offset();
+        let start = seek_decode_start(timeline, at.saturating_sub(offset), rate);
+        if start == 0 { 0 } else { start + offset }
+    }
+
+    // Can the child's ordinary mix read the tracks already needed for its
+    // edge? Check both requests before opening either tree of mixers.
+    fn tap(
+        self,
+        shot: Timeline<'_>,
+        kind: TrackKind,
+        samples: AudioSampleSpan,
+        rate: u32,
+    ) -> Result<Option<Tap>, MediaError> {
+        let Some(edge) = self.edge else {
+            return Ok(None);
+        };
+        let from = self.decode_start(shot, samples.source_start, rate);
+        let delay = graph_latency_frames(&shot.audio_mix.lookahead_milliseconds(), rate) as u64;
+        let inputs = |clock, end: u64| {
+            resolved_runs(
+                shot,
+                Some(kind),
+                from..end.saturating_add(delay),
+                rate,
+                clock,
+            )
+        };
+        let program = inputs(self, samples.source_end)?;
+        if !program.iter().any(|r| r.input == Input::Detector) {
+            return Ok(None);
+        }
+        let full = inputs(self.both_inputs(), edge.start)?;
+        let context = program.iter().filter(|r| r.input != Input::Program);
+        if context.clone().count() == full.len() && context.zip(&full).all(|(a, b)| a.same_input(b))
+        {
+            return Ok(Some(Tap::BeforeCut));
+        }
+        // A nested shot can supply the last sample on the other clock.
+        // Its long run may replace that short read only with the same preroll.
+        if let [own, detector] = program.as_slice()
+            && own.input == Input::Program
+            && detector.input == Input::Detector
+            && let [both, tail] = full.as_slice()
+            && detector.same_input(both)
+            && tail.span.project_start == edge.start
+            && tail.span.project_end == edge.end
+            && own.covers_edge(tail, shot, rate, from)
+        {
+            return Ok(Some(Tap::AfterCut));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn pair_inputs(
+        self,
+        runs: &mut Vec<MixRun<'_>>,
+        timeline: Timeline<'_>,
+        rate: u32,
+        from: u64,
+    ) -> Result<(), MediaError> {
+        let Some(edge) = self.edge else { return Ok(()) };
+        if let [own, detector] = runs.as_mut_slice()
+            && own.input == Input::Program
+            && detector.input == Input::Detector
+            && own.same_clip(detector)
+            && let SoundSource::Shot(id) = own.segment.source
+            && own.child.both_inputs() == detector.child
+            && own.span.project_start == detector.span.project_start
+            && own.span.source_start == detector.span.source_start
+            && own.span.project_end == edge.end
+            && detector.span.project_end == edge.start
+            && let Some(cut) = own.child.edge
+            && cut.start == detector.span.source_end
+            && cut.end == own.span.source_end
+            && let Some(shot) = timeline.project.composite_timeline(id)
+            && let Some(tap) = own.child.tap(
+                shot,
+                own.segment.track.kind,
+                own.span.from_sample(from),
+                rate,
+            )?
+        {
+            own.input = Input::Paired(tap);
+            runs.pop();
+        }
+        Ok(())
     }
 }
 
