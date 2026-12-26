@@ -43,7 +43,19 @@ pub struct HdrMetadataReport {
     pub status: HdrMetadataStatus,
     pub records: Vec<(usize, HdrMetadataStatus)>,
     pub selected: Option<usize>,
+    /// Records disagreeing with the selection, or all sides of a disputed
+    /// field when no record can be selected.
     pub conflicts: Vec<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Claim<'a> {
+    Number(f64),
+    Raw(&'a str),
+}
+
+fn claim(raw: &str) -> Claim<'_> {
+    number(raw).map_or(Claim::Raw(raw), Claim::Number)
 }
 
 fn number(raw: &str) -> Option<f64> {
@@ -141,21 +153,31 @@ impl crate::MediaAsset {
         } else {
             Partial
         };
-        let mut conflicts = Vec::new();
-        if let Some(chosen) = selected {
-            for &(i, _) in &records {
-                if i != chosen
-                    && raw[i].fields.iter().any(|(key, value)| {
-                        raw[chosen].fields.get(key).is_some_and(|other| {
-                            value != other
-                                && (number(value).is_none() || number(value) != number(other))
-                        })
-                    })
-                {
-                    conflicts.push(i);
+        // A selected field is authoritative. Otherwise keep one value per
+        // field until two records disagree, without comparing every pair.
+        let mut claims = BTreeMap::new();
+        for &(i, _) in &records {
+            for (field, value) in &raw[i].fields {
+                if selected.is_some_and(|s| s != i && raw[s].fields.contains_key(field)) {
+                    continue;
+                }
+                let value = Some(claim(value));
+                let shared = claims.entry(field).or_insert(value);
+                if *shared != value {
+                    *shared = None;
                 }
             }
         }
+        let conflicts = records
+            .iter()
+            .filter_map(|&(i, _)| {
+                raw[i]
+                    .fields
+                    .iter()
+                    .any(|(field, value)| claims[field] != Some(claim(value)))
+                    .then_some(i)
+            })
+            .collect();
         HdrMetadataReport {
             kind,
             status,
