@@ -179,14 +179,18 @@ impl LayerParams {
             .map(|[x, y]| [x * cos + y * sin, y * cos - x * sin])
     }
 
-    /// Magnification along the more enlarged of the two picture axes.
+    /// Largest magnification in any direction, including diagonals.
     pub(super) fn picture_scale(&self, raster: (u32, u32)) -> f64 {
         let [x, y] = [self.scale_x, self.scale_y].map(|v| f64::from(v.abs()));
         if self.carrier_on == 0.0 {
             return x.max(y);
         }
         let [[xx, xy], [yx, yy]] = self.picture_axes(raster);
-        (x * xx.hypot(yx)).max(y * xy.hypot(yy))
+        // A turn under a non-uniform parent can stretch a diagonal
+        // more than either axis. Use the largest singular value of the
+        // combined 2×2 transform.
+        let [xx, xy, yx, yy] = [x * xx, y * xy, x * yx, y * yy];
+        f64::midpoint((xx + yy).hypot(yx - xy), (xx - yy).hypot(yx + xy))
     }
 
     /// The point a transform turns and scales around, from -1 to 1, right and
@@ -314,4 +318,17 @@ impl LayerParams {
         let halves = [width, width, height, height].map(|side| side / 2.0);
         std::array::from_fn(|side| past[side] * halves[side])
     }
+}
+
+#[test]
+fn turning_a_layer_under_a_stretched_parent_keeps_its_widest_scale() {
+    // A 45° turn puts the most enlarged direction halfway between the
+    // two picture axes. Rotation alone cannot change the zoom needed.
+    let picture = LayerParams {
+        rotation: std::f32::consts::FRAC_PI_4,
+        carrier_on: 1.0,
+        carrier: [2.5, 0.0, 0.0, 0.0, 0.5, 0.0],
+        ..LayerParams::default()
+    };
+    assert!((picture.picture_scale((1920, 1080)) - 2.5).abs() < 1.0e-6);
 }

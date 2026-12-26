@@ -430,27 +430,51 @@ fn a_parent_zoom_keeps_the_source_detail_of_a_light_blur() {
     let Some(compositor) = compositor() else {
         return;
     };
-    let bars = sized((768, 432), |[x, y]| {
+    let pattern = sized((768, 432), |[x, y]| {
         if (x + y) % 6 < 3 {
             [1.0; 4]
         } else {
             [0.0, 0.0, 0.0, 1.0]
         }
     });
-    let soft = blur(&[("radius_basis_points", 20)]);
-    let zoom = transform(&[("scale_percent", 400)]);
-    let own = Layer::picture(&bars, vec![soft.clone(), zoom]);
-    let carried = Layer::picture(&bars, vec![soft]).moving(TransitionRenderParams {
-        carrier: Some(crate::carrier::Carrier {
-            rows: [4.0, 0.0, 0.0, 0.0, 4.0, 0.0],
-        }),
-        ..TransitionRenderParams::default()
-    });
-    let expected = drawn(&compositor, SIZE, &[own]);
-    assert!(expected.pixels[..24].iter().step_by(4).any(|&r| r > 0.8));
-    close(
-        &drawn(&compositor, SIZE, &[carried]),
-        &expected,
-        "inherited zoom",
-    );
+    // A turn alone must not take a picture past the 1× or 2× threshold.
+    // At 4×, loss of source detail turns the black and white bars grey.
+    for (scale, zoom, angle) in [
+        (400, 4.0, 0),
+        (100, 1.0, 100),
+        (200, 2.0, 100),
+        (400, 2.0, 9_000),
+    ] {
+        let turn = transform(&[("rotation_centidegrees", angle), ("scale_percent", scale)]);
+        let soft = blur(&[("radius_basis_points", 20)]);
+        let own = Layer::picture(&pattern, vec![soft.clone(), turn]);
+        let mut stack = vec![soft];
+        let (s, c) = match angle {
+            0 => (0.0, 1.0),
+            9_000 => {
+                stack.push(transform(&[("scale_percent", 200)]));
+                (1.0, 0.0)
+            }
+            _ => 1.0_f32.to_radians().sin_cos(),
+        };
+        let carried = Layer::picture(&pattern, stack).moving(TransitionRenderParams {
+            carrier: Some(crate::carrier::Carrier {
+                rows: [
+                    c * zoom,
+                    s * zoom * 9.0 / 16.0,
+                    0.0,
+                    -s * zoom * 16.0 / 9.0,
+                    c * zoom,
+                    0.0,
+                ],
+            }),
+            ..TransitionRenderParams::default()
+        });
+        let expected = drawn(&compositor, SIZE, &[own]);
+        if angle == 0 {
+            assert!(expected.pixels[..24].iter().step_by(4).any(|&r| r > 0.8));
+        }
+        let actual = drawn(&compositor, SIZE, &[carried]);
+        close(&actual, &expected, "inherited zoom");
+    }
 }

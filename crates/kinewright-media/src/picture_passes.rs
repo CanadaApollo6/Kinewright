@@ -798,9 +798,13 @@ impl Stages<'_, '_, '_> {
         shape: f64,
     ) -> (u32, u32) {
         let scale = whole.picture_scale(self.raster);
-        let larger = if scale <= 1.0 {
+        // Converting a parent's rotation to GPU floats can turn a unit
+        // vector into one a few parts in ten million longer. Keep the
+        // resolution stable through a turn at either threshold.
+        let unit = 1.0 + 1.0e-6;
+        let larger = if scale <= unit {
             1
-        } else if scale <= 2.0 {
+        } else if scale <= 2.0 * unit {
             2
         } else {
             4
@@ -1063,7 +1067,7 @@ impl Stages<'_, '_, '_> {
             }
             let target = self.plane(
                 Place::Level(level),
-                (length, [f64::from(GUARD); 2], source.shift),
+                (length, [f64::from(GUARD); 2], [0.0; 2]),
                 &plane,
                 ratio,
             );
@@ -1085,7 +1089,13 @@ impl Stages<'_, '_, '_> {
             } else {
                 Place::Across
             };
-            let target = self.plane(onto, (length, around, source.shift), &plane, [1.0; 2]);
+            // Keep all rows until the vertical pass has read them. When
+            // the texture is full, shift each axis only as we filter it.
+            let mut shift = source.shift;
+            if axis != last {
+                shift[1] = 0.0;
+            }
+            let target = self.plane(onto, (length, around, shift), &plane, [1.0; 2]);
             let mut pass = Pass::reading(&plane, target.origin, [1.0; 2]);
             pass.axis[axis] = 1.0;
             (pass.taps, pass.weights) = gaussian(axes[axis].1);
@@ -1113,9 +1123,9 @@ impl Stages<'_, '_, '_> {
         let size = wanted.map(|wanted| wanted.min(most));
         let origin = [0, 1].map(|axis| {
             let first = 0.0 - around[axis];
-            // Only a whole texel of shift puts an edge texel out of
-            // reach. Keep the fractional part for sampling on either side.
-            let read = (-shift[axis] * ratio[axis]).trunc();
+            // With no room for guard texels, put the samples exactly
+            // where they will be read, including a fractional shadow shift.
+            let read = -shift[axis] * ratio[axis];
             read.clamp(first, first + wanted[axis] - size[axis])
         });
         Plane {

@@ -359,3 +359,62 @@ fn a_fractional_shadow_keeps_both_edge_columns_at_the_texture_limit() {
         }
     }
 }
+
+#[test]
+fn a_soft_shadow_has_the_same_edges_with_and_without_room_around_the_frame() {
+    let Some(compositor) = compositor() else {
+        return;
+    };
+    // Compare the first row outside an opaque rectangle. The smaller
+    // frame has space for the whole filter on both sides. Keep the offset
+    // and softness the same in pixels when the frame height changes.
+    for (angle, reach, ends) in [
+        (18_000, 2, false),
+        (-17_486, 1_569, false),
+        (9_000, 297, true),
+        (-9_000, 297, true),
+        (17_486, 1_569, false),
+        (0, 2, false),
+    ] {
+        let tall = angle == 0 || angle == 18_000;
+        let edges = |side: u32| {
+            let size = if tall { (64, side) } else { (side, 64) };
+            let plate = sized(size, |[x, y]| {
+                let (along, across) = if tall { (y, x) } else { (x, y) };
+                if across < 32 && (!ends || along == 0 || along == i64::from(side) - 1) {
+                    [1.0; 4]
+                } else {
+                    [0.0; 4]
+                }
+            });
+            let (distance, softness) = if tall {
+                let unit = 8_192 / i64::from(side);
+                (reach * unit, 3 * unit)
+            } else {
+                (reach, 1_000)
+            };
+            let cast = shadow(&[
+                ("shadow_red", 255),
+                ("opacity_percent", 100),
+                ("distance_basis_points", distance),
+                ("angle_centidegrees", angle),
+                ("softness_basis_points", softness),
+            ]);
+            let image = drawn(&compositor, size, &[Layer::picture(&plate, vec![cast])]);
+            [0, 1, 2, side - 3, side - 2, side - 1].map(|at| {
+                let (x, y) = if tall { (32, at) } else { (at, 32) };
+                image.pixels[4 * (y * size.0 + x) as usize]
+            })
+        };
+        let reference = edges(64);
+        let actual = edges(8_192);
+        assert!(reference.iter().any(|&r| r > 0.0));
+        assert!(
+            reference
+                .iter()
+                .zip(actual)
+                .all(|(a, b)| (a - b).abs() < 0.004),
+            "angle {angle}: {actual:?} instead of {reference:?}"
+        );
+    }
+}

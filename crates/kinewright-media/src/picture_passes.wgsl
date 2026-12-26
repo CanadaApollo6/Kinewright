@@ -63,6 +63,11 @@ fn sample_at(position: vec2<f32>) -> vec4<f32> {
 }
 
 fn load_at(texel: vec2<f32>) -> vec4<f32> {
+    // At the texture limit a shadow can need a sample between texels.
+    // Interpolate the input to each tap while both sides are available.
+    if any(fract(job.target_origin - job.source_origin) != vec2<f32>(0.0)) {
+        return sample_at(texel + 0.5);
+    }
     let inside = clamp(texel, job.low, job.high - 1.0);
     if job.clear_outside > 0.5 && any(inside != texel) {
         return vec4<f32>(0.0);
@@ -107,7 +112,7 @@ fn shrink(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 
 @fragment
 fn gauss(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let middle = floor(position.xy) + job.target_origin - job.source_origin;
+    let middle = floor(position.xy) + (job.target_origin - job.source_origin);
     var sum = load_at(middle) * job.weights[0].x;
     let taps = i32(job.taps);
     for (var tap = 1; tap <= taps; tap++) {
