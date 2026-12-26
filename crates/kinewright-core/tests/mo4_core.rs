@@ -2140,13 +2140,13 @@ fn speed_prefix_the_linked_recording_keeps_its_saved_rounded_positions() {
     }
     let picture = place(&mut doc, V1, 1, 0, 100);
     let sound = place(&mut doc, A1, 2, 0, 100);
-    let mut exact = line(&[(-1, -209), (23, 4796), (959, 199991)], 959);
+    let mut exact = line(&[(-1, -209), (23, 4796), (959, 199_991)], 959);
     exact.fractions = Some(Box::new(TimeRemapFractions {
         divisor: 24,
         remainders: vec![11; 3],
     }));
     ramp(&mut doc, picture, &exact);
-    let rounded = line(&[(-1, -208), (23, 4797), (959, 199992)], 959);
+    let rounded = line(&[(-1, -208), (23, 4797), (959, 199_992)], 959);
     ramp(&mut doc, sound, &rounded);
     apply(
         &mut doc,
