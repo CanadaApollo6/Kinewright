@@ -400,3 +400,76 @@ fn raw_metadata_status_and_lock_survive_history_without_a_probe_edit() {
     check(Command::Undo, false);
     check(Command::Redo, true);
 }
+
+#[test]
+fn switching_to_sdr_releases_the_hidden_preview_ceiling() {
+    let mut editor = Editor::default();
+    editor.document.color_context = ColorContext::hdr_rec2020();
+    editor
+        .document
+        .color_context
+        .management
+        .preview
+        .tone_intent
+        .params = IntentParams::Eetf {
+        source_ceiling_nits: Some(1000),
+    };
+    editor.document.color_context.validate_management().unwrap();
+    editor.click("Project color · HDR");
+    editor.click("SDR Rec.709");
+    editor.apply();
+    editor.click("Project color · SDR");
+    editor.write("1000", "2000");
+    editor.apply();
+    let management = &editor.document.color_context.management;
+    assert_eq!(management.working_reference.peak_nits, 2000);
+    assert_eq!(management.preview, OutputTarget::default());
+}
+
+#[test]
+fn switching_to_sdr_discards_an_invalid_preview_draft_but_restores_saved_hdr_targets() {
+    let mut editor = Editor::default();
+    editor.document.color_context = ColorContext::hdr_rec2020();
+    editor
+        .document
+        .color_context
+        .management
+        .preview
+        .target_peak_nits = Some(141);
+    editor.click("Project color · HDR");
+    editor.write("141", "49");
+    editor.click("Apply");
+    assert!(editor.commands.is_empty());
+    editor.click("SDR Rec.709");
+    editor.click("HDR Rec.2020");
+    assert!(editor.text().contains("141"));
+    editor.write("141", "49");
+    editor.click("SDR Rec.709");
+    editor.apply();
+    assert_eq!(editor.document.color_context, ColorContext::sdr_rec709());
+}
+
+#[test]
+fn changing_an_sdr_transfer_keeps_the_selected_insertion() {
+    let mut editor = Editor {
+        selected: true,
+        ..Editor::default()
+    };
+    editor.document.media_pool.push(footage());
+    editor.document.color_context = ColorContext::hdr_rec2020();
+    editor.click("Interpret footage");
+    editor.click("Rec.709");
+    editor.click("Match scene");
+    editor.apply();
+    editor.click("Interpret footage");
+    editor.click("BT.1886");
+    editor.apply();
+    let source = editor
+        .document
+        .color_context
+        .management
+        .resolve_source(&footage())
+        .unwrap();
+    assert_eq!(source.description.transfer, ColorTransfer::Bt1886);
+    assert_eq!(source.input_intent.id, IntentId::SceneMatching);
+}
