@@ -300,7 +300,7 @@ fn spectral_attenuation_is_part_of_the_expected_sound_on_main_and_in_a_shot() {
     }
     into_shot(&mut doc, &mut expected, |_| {});
     let mut pcm = mix_cut(&sources, &doc);
-    for start in [0, 144_000] {
+    for start in [0, 96_000] {
         let middle = 2 * (start + 43_200)..2 * (start + 62_400);
         let peak = |samples: &[f32]| samples.iter().fold(0.0_f32, |p, x| p.max(x.abs()));
         assert!(peak(&pcm[middle.clone()]) < 0.05 * peak(&dry[middle]));
