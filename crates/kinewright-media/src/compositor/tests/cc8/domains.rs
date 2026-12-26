@@ -1,0 +1,167 @@
+use super::*;
+use kinewright_core::{NodeDomainReport, NodeDomainStage};
+
+fn row(
+    id: u64,
+    stage: NodeDomainStage,
+    [evaluated_pixels, below_pixels, above_pixels, outside_pixels]: [u64; 4],
+) -> NodeDomainReport {
+    NodeDomainReport {
+        clip: ClipId(7),
+        effect: EffectId(id),
+        project_frame: 42,
+        stage,
+        evaluated_pixels,
+        below_pixels,
+        above_pixels,
+        outside_pixels,
+    }
+}
+
+#[test]
+fn cc8_domains_count_signed_inputs_once_per_pixel_in_the_fused_stack() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let c = Compositor::for_proof(gpu, Some(42));
+    // After one stop the four columns are (-.08,2), (-.04,1.25),
+    // (0,2), (-.1,0). E(.04) < .2 < E(.08) and E(1.25) < 1.2 < E(2).
+    // The 0.85 master then puts E(1.25) below nominal white. E(2) stays above.
+    let mut frame = linear_frame([0.0; 3]);
+    for (x, rgba) in Arc::make_mut(&mut frame.pixels)
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let (r, g) = [(-0.04, 1.0), (-0.02, 0.625), (0.0, 1.0), (-0.05, 0.0)][x % 4];
+        *rgba = [r, g, 0.0, 1.0].map(f16::from_f32);
+    }
+    let picture = Picture::new(&frame);
+    let mut disabled = wheels(9, &[("gain_master_thousandths", 2000)]);
+    disabled.enabled = false;
+    let effects = [
+        disabled,
+        exposure(1, 1000),
+        wheels(8, &[("gain_master_thousandths", 0), ("bypass", 1)]),
+        curves(2, "master", &[(0, 0), (10000, 8500)]),
+        with_matte(qualifier(7, 0, 10000), &[("matte_mix_basis_points", 0)]),
+        wheels(3, &[("gain_master_thousandths", 0)]),
+    ];
+    let (image, rows) = c
+        .render_working_report((4, 4), &[layer(&picture, &effects)], None, hdr())
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            row(1, NodeDomainStage::PrimaryTonal, [16, 12, 12, 16]),
+            row(2, NodeDomainStage::Curves, [16, 8, 8, 12]),
+            row(3, NodeDomainStage::Wheels, [16, 12, 8, 16]),
+        ]
+    );
+    assert_eq!(image.pixels, [0.0, 0.0, 0.0, 1.0].repeat(16));
+}
+
+#[test]
+fn cc8_domains_count_qualifier_inputs_even_when_the_transform_is_skipped() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let c = Compositor::for_proof(gpu, Some(42));
+    let frame = linear_frame([-0.5, 8.0, 0.0]);
+    let picture = Picture::new(&frame);
+    // Clamped RGB = (0,1,0), so only the second luma band admits it.
+    let effects = [
+        qualifier(1, 9999, 10000),
+        with_matte(
+            qualifier(2, 6779, 6781),
+            &[("matte_mix_basis_points", 5000)],
+        ),
+    ];
+    let (image, rows) = c
+        .render_working_report((4, 4), &[layer(&picture, &effects)], None, hdr())
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            row(1, NodeDomainStage::Qualifier, [16; 4]),
+            row(2, NodeDomainStage::Qualifier, [16; 4]),
+            row(2, NodeDomainStage::PrimaryTonal, [16; 4]),
+        ]
+    );
+    assert_eq!(image.pixels, [-0.75, 12.0, 0.0, 1.0].repeat(16));
+}
+
+#[test]
+fn cc8_domains_see_the_return_from_a_foreign_lut_and_a_later_adjustment() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let c = Compositor::for_proof(gpu.clone(), Some(42));
+    let ordinary = Compositor::new(gpu);
+    let frame = linear_frame([0.05, 1.0, 0.05]);
+    let picture = Picture::new(&frame);
+    let luts = TestLuts::build("cc8-domains", &[identity_cube(2)]);
+    // A 709 identity LUT sees negative red and blue in its own space.
+    // Back in 2020 the green is in the curve point range. The master
+    // pushes green above white before the next layer reads the composite.
+    let effects = [
+        creative_look(1, 1, 1, 0),
+        creative_look(2, 1, 1, 10000),
+        curves(3, "master", &[(0, 0), (10000, 12000)]),
+    ];
+    let gain = [wheels(4, &[("gain_master_thousandths", 500)])];
+    let layers = [
+        layer(&picture, &effects),
+        CompositorLayer {
+            mode: LayerMode {
+                role: LayerRole::Adjustment,
+                ..LayerMode::NORMAL
+            },
+            ..layer(&picture, &gain)
+        },
+    ];
+    let library = Some(luts.library());
+    let (image, rows) = c
+        .render_working_report((4, 4), &layers, library, hdr())
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            row(3, NodeDomainStage::Curves, [16, 0, 0, 0]),
+            row(4, NodeDomainStage::Wheels, [16, 0, 16, 16]),
+        ]
+    );
+    assert_eq!(
+        image,
+        ordinary
+            .render_working_with_reference((4, 4), &layers, library, hdr())
+            .unwrap()
+    );
+}
+
+#[test]
+fn cc8_domains_preserve_hidden_nonfinite_layer_identity_and_clear_between_proofs() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let c = Compositor::for_proof(gpu, Some(42));
+    let limit = linear_frame([32768.0; 3]);
+    let black = linear_frame([0.0; 3]);
+    let bad = Picture::new(&limit);
+    let good = Picture::new(&black);
+    let grade = [exposure(1, 2000)];
+    let layers = [layer(&good, &[]), layer(&bad, &grade), layer(&good, &[])];
+    assert!(matches!(
+        c.render_working_report((4, 4), &layers, None, hdr()),
+        Err(MediaError::NonFiniteRender { layer: 1, .. })
+    ));
+    let (_, rows) = c
+        .render_working_report((4, 4), &[layer(&good, &grade)], None, hdr())
+        .unwrap();
+    assert_eq!(rows, [row(1, NodeDomainStage::PrimaryTonal, [16, 0, 0, 0])]);
+    let (_, rows) = c
+        .render_working_report::<Picture>((4, 4), &[], None, hdr())
+        .unwrap();
+    assert!(rows.is_empty());
+}

@@ -1,6 +1,7 @@
 use super::*;
 use crate::color_pipeline::{apply_color_nodes_at_reference, resolve_color_nodes_with};
 use kinewright_core::{BT709_TO_BT2020_F64, BT2020_TO_BT709_F64, reference};
+mod domains;
 
 fn hdr() -> WorkingReference {
     WorkingReference {
