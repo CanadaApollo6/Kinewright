@@ -180,3 +180,36 @@ fn frame_eq_tail_starts_after_the_recording_clock_at_a_fractional_cut() {
     .unwrap();
     check_seeks(&doc, 96_000, &expected, &[0, 1]);
 }
+
+#[test]
+fn a_split_keeps_one_limiter_for_two_signals_on_the_same_sample() {
+    let (_media, mut doc) = mixed_shot(96_000, 0, true);
+    doc.audio_mix = AudioMix::default();
+    overlap_first_frame(&mut doc);
+    Operation::MakeComposite {
+        composite: CompositeId(1),
+        name: "Shared limiter".into(),
+        clips: vec![ClipId(1), ClipId(2)],
+    }
+    .apply(&mut doc)
+    .unwrap();
+    doc.composites[0].audio_mix.master.effects = vec![audio_effect(
+        1,
+        "audio_true_peak_limiter",
+        &[
+            ("ceiling_tenth_db", -60),
+            ("lookahead_milliseconds", 5),
+            ("true_peak", 0),
+        ],
+    )];
+    let whole = playback(&doc, 0, 96_000);
+    assert!((0.49..0.51).contains(&whole[3202 * 2]));
+    for nested in [false, true] {
+        let mut cut = doc.clone();
+        if nested {
+            wrap_audio(&mut cut, 2);
+        }
+        split_shot(&mut cut, 1);
+        check_seeks(&cut, 96_000, &whole, &[0, 1]);
+    }
+}
