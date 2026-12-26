@@ -3503,3 +3503,6 @@ pub(crate) fn stale_caption(painter: &egui::Painter, image_rect: egui::Rect) -> 
 #[cfg(test)]
 mod mask_handles_tests;
 mod pick;
+
+#[cfg(test)]
+mod hdr_tests;
