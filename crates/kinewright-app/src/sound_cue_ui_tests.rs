@@ -430,7 +430,7 @@ fn sample_button_places_the_measured_sound_without_moving_picture() {
     let before = bench.app.focused().document.clone();
     bench.settings().impact_sample = 2_304;
     bench.click("sound_cue_exact", |app, ui| {
-        app.show_sound_cue_dialog(ui.ctx())
+        app.show_sound_cue_dialog(ui.ctx());
     });
     bench.settings().fade_out_samples = 321;
     bench.await_plan();
@@ -453,7 +453,7 @@ fn changing_project_cancels_pending_measurement_and_keeps_place_disabled() {
     let (mut bench, _file) = measured_bench();
     let hold = bench.app.focused().legacy_media().unwrap().hold_work();
     bench.click("sound_cue_exact", |app, ui| {
-        app.show_sound_cue_dialog(ui.ctx())
+        app.show_sound_cue_dialog(ui.ctx());
     });
     bench.dialog_frame();
     hold.wait(1);
@@ -472,7 +472,7 @@ fn changing_project_cancels_pending_measurement_and_keeps_place_disabled() {
 fn sample_placement_refuses_unverified_audio_and_discards_a_stale_result() {
     let mut unverified = Bench::open();
     unverified.click("sound_cue_exact", |app, ui| {
-        app.show_sound_cue_dialog(ui.ctx())
+        app.show_sound_cue_dialog(ui.ctx());
     });
     unverified.await_plan();
     assert!(unverified.planned().plan.is_err());
@@ -482,7 +482,7 @@ fn sample_placement_refuses_unverified_audio_and_discards_a_stale_result() {
 
     let (mut bench, _file) = measured_bench();
     bench.click("sound_cue_exact", |app, ui| {
-        app.show_sound_cue_dialog(ui.ctx())
+        app.show_sound_cue_dialog(ui.ctx());
     });
     bench.await_plan();
     assert!(bench.planned().plan.is_ok());
