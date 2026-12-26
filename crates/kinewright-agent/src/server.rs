@@ -18303,6 +18303,13 @@ mod tests {
     ///   estimated-source relink description move the registry only.
     /// - **Transparent export: +1 906 / +923 / +811.** One registry-only
     ///   action, `queue_transparent_export`. Served quad unchanged.
+    /// - CC8 S2 adds 645 schema bytes to `add_asset`, 3,348 to
+    ///   `set_color_context` and 3,993 to `apply_edit_plan`. The shorter
+    ///   matte legend includes the domain token. Removing the duplicate
+    ///   creative LUT matte listing saves a net 2,496 description bytes on
+    ///   each of the five effect tools. The registry moves from 592,266 to
+    ///   587,772 bytes (+7,986 schema, −12,480 descriptions). The seven
+    ///   served tools stay at 5,660 bytes.
     #[test]
     fn served_surface_is_small_and_keeps_the_internal_registry_discoverable() {
         let registry = KinewrightMcp::capability_tools().unwrap();
@@ -18330,15 +18337,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (592_266, 5_660),
+            (587_772, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 396_464,
+            registry_metrics.input_schema_bytes, 404_450,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 165_156,
+            registry_metrics.description_bytes, 152_676,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
