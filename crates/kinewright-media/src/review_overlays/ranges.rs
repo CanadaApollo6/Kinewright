@@ -198,7 +198,7 @@ fn clip_name(document: &Document, clip: &Clip) -> String {
     let named = |name: &str| format!("“{}”", reviewed_range_text(name, NAME));
     match &clip.content {
         ClipContent::Title(title) => named(&title.text),
-        ClipContent::Media | ClipContent::Freeze(_) => document
+        ClipContent::Media | ClipContent::SampleAudio(_) | ClipContent::Freeze(_) => document
             .asset(clip.asset)
             .map_or_else(|| "a clip".into(), |asset| named(&asset.name)),
         ClipContent::Solid(_) => "a solid colour".into(),

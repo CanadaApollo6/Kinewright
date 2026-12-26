@@ -316,6 +316,7 @@ fn peak_generated_layers(
                 ClipContent::Shape(_)
                 | ClipContent::Adjustment
                 | ClipContent::Media
+                | ClipContent::SampleAudio(_)
                 | ClipContent::Freeze(_) => continue,
             };
             let layers = i64::try_from(layers).map_err(backend)?;
@@ -384,6 +385,50 @@ fn peak_generated_layers(
     ))
 }
 
+/// Delivery mixes root segments in sequence. Inside one shot the mixer
+/// retains a private gain table per enabled run, including each use of a
+/// nested shot. Count the full child even for a trim or a muted track.
+fn sample_gain_bytes(
+    timeline: Timeline<'_>,
+    nested: bool,
+    shots: &mut HashMap<CompositeId, u64>,
+) -> u64 {
+    let mut total = 0_u64;
+    for clip in timeline.tracks.iter().flat_map(|track| &track.clips) {
+        let bytes = match &clip.content {
+            ClipContent::SampleAudio(audio) => audio.envelope().map_or(0, |shape| {
+                (shape.gain.len() as u64).saturating_mul(size_of::<(u64, f32)>() as u64)
+            }),
+            ClipContent::Composite(id) => {
+                if let Some(known) = shots.get(id) {
+                    *known
+                } else {
+                    let Some(shot) = timeline.project.composite_timeline(*id) else {
+                        return u64::MAX;
+                    };
+                    let bytes = sample_gain_bytes(shot, true, shots);
+                    shots.insert(*id, bytes);
+                    bytes
+                }
+            }
+            _ => continue,
+        };
+        if bytes == 0 {
+            continue;
+        }
+        let Ok(duration) = timeline.clip_duration(clip) else {
+            return u64::MAX;
+        };
+        let runs = clip.enabled_runs(TimeCode::ZERO, duration).len() as u64;
+        if nested {
+            total = total.saturating_add(bytes.saturating_mul(runs));
+        } else if runs != 0 {
+            total = total.max(bytes);
+        }
+    }
+    total
+}
+
 fn working_bytes(document: &Document, settings: &ExportSettings, staging: u64) -> u64 {
     use crate::render::FRAME_CACHE_BYTE_BUDGET;
 
@@ -401,7 +446,7 @@ fn working_bytes(document: &Document, settings: &ExportSettings, staging: u64) -
         .tracks
         .iter()
         .flat_map(|track| &track.clips)
-        .filter(|clip| clip.content.is_media())
+        .filter(|clip| clip.content.is_media() || clip.sample_audio().is_some())
         .filter_map(|clip| document.asset(clip.asset).map(|asset| (asset, clip)))
         .filter(|(asset, _)| {
             matches!(
@@ -435,6 +480,11 @@ fn working_bytes(document: &Document, settings: &ExportSettings, staging: u64) -
     .saturating_add(8);
     let mux = staging.saturating_add(mux_entries.saturating_mul(512));
     audio
+        .saturating_add(sample_gain_bytes(
+            document.timeline(),
+            false,
+            &mut HashMap::new(),
+        ))
         .saturating_add(decode)
         .saturating_add(video)
         .saturating_add(mux)

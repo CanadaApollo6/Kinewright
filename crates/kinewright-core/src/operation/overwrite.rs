@@ -116,6 +116,7 @@ pub(super) fn clear(
     let mut removed: HashSet<_> = whole.iter().copied().collect();
     for (id, ranges) in covered {
         let original = doc.clip(id).ok_or(OpError::MissingClip(id))?;
+        original.require_frame_edit()?;
         let start = original.timeline_start;
         let mut end = doc.clip_end(original)?;
         let link = original.link;

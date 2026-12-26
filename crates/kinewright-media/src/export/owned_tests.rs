@@ -1565,3 +1565,107 @@ fn an_interrupted_export_is_never_padded_with_silence() {
         assert!(wrong.is_empty(), "{kind:?} interrupted after {wrong:#?}");
     }
 }
+
+fn last_track_clip_ids(timeline: &Document) -> Vec<ClipId> {
+    timeline
+        .tracks
+        .last()
+        .unwrap()
+        .clips
+        .iter()
+        .map(|clip| clip.id)
+        .collect()
+}
+
+#[test]
+fn sample_review_budget_reserves_gain_anchors_for_each_sound_in_a_shot() {
+    use kinewright_core::{AudioEdit, SampleGain};
+    let fixture = Fixture::new();
+    let settings = fixture.settings();
+    let mut doc = (*fixture.document).clone();
+    let track = TrackId(4);
+    doc.tracks.push(Track {
+        id: track,
+        kind: TrackKind::Audio,
+        name: None,
+        sync_lock: true,
+        clips: Vec::new(),
+    });
+    for at in [0, 12000] {
+        Operation::AddSampleAudio {
+            track,
+            asset: AssetId(1),
+            at,
+            source: 0..12000,
+            decoded_frames: 36000,
+        }
+        .apply(&mut doc)
+        .unwrap();
+    }
+    let mut reference = doc.clone();
+    let ids = last_track_clip_ids(&doc);
+    for &clip in &ids {
+        Operation::EditSampleAudio {
+            clip,
+            edit: AudioEdit::Shape {
+                fade_in: 0,
+                fade_out: 0,
+                gain: (0..1024)
+                    .map(|at| SampleGain { at, tenth_db: -20 })
+                    .collect(),
+            },
+        }
+        .apply(&mut doc)
+        .unwrap();
+    }
+    let difference = |doc: &Document, reference: &Document| {
+        working_bytes(doc, &settings, STAGING_BYTES)
+            - working_bytes(reference, &settings, STAGING_BYTES)
+    };
+    let bytes = 1024 * size_of::<(u64, f32)>() as u64;
+    let flat = difference(&doc, &reference);
+    for timeline in [&mut doc, &mut reference] {
+        Operation::MakeComposite {
+            composite: CompositeId(1),
+            name: "Sound".into(),
+            clips: ids.clone(),
+        }
+        .apply(timeline)
+        .unwrap();
+        timeline.validate().unwrap();
+    }
+    assert_eq!(flat, bytes, "root sounds mix one at a time");
+    assert_eq!(difference(&doc, &reference), 2 * bytes);
+
+    for timeline in [&mut doc, &mut reference] {
+        let placed = &timeline.tracks.last().unwrap().clips[0];
+        Operation::AddCompositeClip {
+            track,
+            composite: CompositeId(1),
+            at: TimeCode(32),
+            source: placed.source_range.clone(),
+        }
+        .apply(timeline)
+        .unwrap();
+        let clips = last_track_clip_ids(timeline);
+        Operation::MakeComposite {
+            composite: CompositeId(2),
+            name: "Repeated".into(),
+            clips,
+        }
+        .apply(timeline)
+        .unwrap();
+        timeline.validate().unwrap();
+    }
+    assert_eq!(difference(&doc, &reference), 4 * bytes);
+    for timeline in [&mut doc, &mut reference] {
+        Operation::SetClipEnabled {
+            clip: timeline.tracks.last().unwrap().clips[0].id,
+            enabled: false,
+        }
+        .apply(timeline)
+        .unwrap();
+        timeline.validate().unwrap();
+    }
+    assert_eq!(difference(&doc, &reference), 0);
+}

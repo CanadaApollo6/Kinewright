@@ -357,6 +357,7 @@ pub struct InvestigatorPreferences {
 pub enum ClipContent {
     #[default]
     Media,
+    SampleAudio(crate::SampleAudio),
     Title(Title),
     Freeze(FreezeFrame),
     /// MO2 R2: an adjustment layer. No asset (`asset` is ignored, as for
@@ -435,6 +436,7 @@ impl ClipContent {
         }
     }
 
+    /// Only ordinary frame-based recordings omit the content tag in a file.
     #[must_use]
     pub const fn is_media(&self) -> bool {
         matches!(self, Self::Media)
@@ -444,6 +446,7 @@ impl ClipContent {
     pub const fn title(&self) -> Option<&Title> {
         match self {
             Self::Media
+            | Self::SampleAudio(_)
             | Self::Freeze(_)
             | Self::Adjustment
             | Self::Solid(_)
@@ -453,18 +456,22 @@ impl ClipContent {
         }
     }
 
-    /// Whether `source_range` is a project-frame span rather than a range of
-    /// frames with a rate of their own (every kind but `Media` and
-    /// `Composite`, MO1 R9 / MO2 R5).
+    /// Whether `source_range` is a span of project frames.
     #[must_use]
     pub const fn is_span(&self) -> bool {
-        !matches!(self, Self::Media | Self::Composite(_))
+        !matches!(
+            self,
+            Self::Media | Self::SampleAudio(_) | Self::Composite(_)
+        )
     }
 
-    /// Whether the clip can carry sound (`Media` and `Composite`).
+    /// Whether the clip can carry sound.
     #[must_use]
     pub const fn can_carry_audio(&self) -> bool {
-        matches!(self, Self::Media | Self::Composite(_))
+        matches!(
+            self,
+            Self::Media | Self::SampleAudio(_) | Self::Composite(_)
+        )
     }
 
     /// The composite shot the clip shows, if it shows one.
@@ -476,10 +483,10 @@ impl ClipContent {
         }
     }
 
-    /// Whether the clip references a real asset (`Media` and `Freeze`).
+    /// Whether the clip references a real asset.
     #[must_use]
     pub const fn references_asset(&self) -> bool {
-        matches!(self, Self::Media | Self::Freeze(_))
+        matches!(self, Self::Media | Self::SampleAudio(_) | Self::Freeze(_))
     }
 }
 
@@ -1843,6 +1850,13 @@ impl Document {
         speed_percent: u32,
         timeline_fps: Rational,
     ) -> Result<TimeCode, OpError> {
+        if let Some(audio) = clip.sample_audio() {
+            let span = audio.frames(timeline_fps)?;
+            return span
+                .end
+                .checked_sub(span.start)
+                .ok_or(OpError::TimeOverflow);
+        }
         let Some(source) = self.clip_source(clip)? else {
             return clip
                 .source_range

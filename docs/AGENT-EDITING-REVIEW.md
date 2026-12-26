@@ -269,14 +269,18 @@ its place. The reply gives each switch's `start`, `end`, `source_in` and
 In an ordinary project, choose **File → Import sound to bin…** to add an
 audio file without appending a clip. Select it in the bin, park the playhead
 on the cut and choose **Place sound at playhead…** in the Source panel.
-Set **Impact in file** to the time of the hit in milliseconds. Leave it at
-zero for a sound that starts on the hit. Adjust gain and fade out, then
-choose **Place sound**. Undo removes the placement and any new SFX track.
+Choose the timing for **Impact in file** and **Fade out**.
 
-The whole file plays, including any lead-in and tail. Leave enough room
-before the cut for the lead-in. The tail can lengthen the timeline. Clips
-start on whole frames, so the dialog shows how early or late the hit will
-land. Audition the cut to check the level and timing.
+- **Frames** starts the clip on the nearest frame. Enter the impact in
+  milliseconds and the fade in frames. The dialog shows any timing error.
+- **Samples · 48 kHz** aligns the hit with the first sample of the playhead
+  frame. Enter both values in samples. Wait for the editor to measure the
+  verified recording. The start and hit positions are timeline samples.
+
+Leave the impact at zero for a sound that starts on the hit. Adjust gain
+and choose **Place sound**. Leave room before the cut for the lead-in.
+The tail can lengthen the timeline. Undo removes the placement and any
+new SFX track.
 
 In the editor you can also place a sound inside an open shot. The agent
 plans on the main timeline with `plan_sound_cue` through `invoke_capability`. Supply
@@ -284,6 +288,13 @@ plans on the main timeline with `plan_sound_cue` through `invoke_capability`. Su
 `{"marker_id":7}` or `{"clip_id":2,"clip_local_frame":0}` for the start
 of clip 2. A hit 100 ms into the file has `impact_sample: 4800` on the
 48 kHz mix clock. At 30 fps the clip starts three frames before the target.
+For sample placement, set `"exact": true` and use `fade_out_samples`
+instead of `fade_out_frames`. At 30 fps, a hit at sample 2304 for frame
+65 starts at `placement.at_sample` 101696 and lands at `target_sample`
+104000. Frame placement puts that hit 704 samples late. Exact placement
+requires the impact inside the decoded file, a start at or after zero and
+an enabled, normal-speed clip for a clip-local target.
+
 Positive `alignment_error_samples` means late. Gain defaults to −14 dB.
 An optional `track_id` must identify an audible audio track with room for
 the whole file. Otherwise the planner reuses a free, audible SFX track or

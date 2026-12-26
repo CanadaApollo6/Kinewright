@@ -11,7 +11,6 @@ use kinewright_core::{
     ExportCancellation, FrameRounding, FrameTexture, MediaAsset, MediaError, MediaKind, Rational,
     SceneChange, SceneStatus, SilenceSpan, SilenceStatus, TimeCode, TimelineBeat,
     TimelineSceneChange, TimelineSilenceSpan, map_frames_with_rounding,
-    map_source_range_to_project,
 };
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +23,9 @@ use crate::{
         spawn_worker,
     },
 };
+
+pub(crate) mod projection;
+use projection::{AudioProjection, ProjectedSpan};
 
 const CACHE_VERSION: u32 = 1;
 
@@ -1000,86 +1002,36 @@ where
     let mut mapped = Vec::new();
     for track in &document.tracks {
         for clip in &track.clips {
-            if !clip.content.is_media() {
-                continue;
-            }
-            if !clip.plays_in_real_time() || clip.picture_only {
-                continue;
-            }
-            let Some(asset) = document.asset(clip.asset) else {
+            let Some(projection) = AudioProjection::new(document, clip)? else {
                 continue;
             };
-            // MO1 R8: stills carry no transcript, silence, or scenes — skipped
-            // like M23's speeded clips, not mapped.
-            if asset.kind == MediaKind::Image {
-                continue;
-            }
+            let asset = projection.asset;
             let cached_silences = analyses
                 .entry(asset.id)
                 .or_insert_with(|| silences_for(asset));
             let Some(silences) = cached_silences else {
                 continue;
             };
-            let clip_duration =
-                map_source_range_to_project(clip.source_range.clone(), asset.fps, document.fps)
-                    .map_err(|error| MediaError::Backend(error.to_string()))?;
-            let clip_end = clip
-                .timeline_start
-                .checked_add(clip_duration)
-                .ok_or_else(|| MediaError::Backend("timeline position overflowed".to_owned()))?;
+            if !projection.overlaps(&requested) {
+                continue;
+            }
             for span in &silences.spans {
-                let source_start = span.source_start.max(clip.source_range.start);
-                let source_end = span.source_end.min(clip.source_range.end);
-                if source_end.0.saturating_sub(source_start.0) < minimum {
+                let Some(ProjectedSpan { source, project }) =
+                    projection.span(&(span.source_start..span.source_end), &requested)?
+                else {
                     continue;
-                }
-                let start_offset = source_start
-                    .checked_sub(clip.source_range.start)
-                    .ok_or_else(|| MediaError::Backend("source position underflowed".to_owned()))?;
-                let end_offset = source_end
-                    .checked_sub(clip.source_range.start)
-                    .ok_or_else(|| MediaError::Backend("source position underflowed".to_owned()))?;
-                let project_start = clip
-                    .timeline_start
-                    .checked_add(
-                        map_frames_with_rounding(
-                            start_offset,
-                            asset.fps,
-                            document.fps,
-                            FrameRounding::Floor,
-                        )
-                        .map_err(|error| MediaError::Backend(error.to_string()))?,
-                    )
-                    .ok_or_else(|| {
-                        MediaError::Backend("timeline position overflowed".to_owned())
-                    })?;
-                let project_end = clip
-                    .timeline_start
-                    .checked_add(
-                        map_frames_with_rounding(
-                            end_offset,
-                            asset.fps,
-                            document.fps,
-                            FrameRounding::Ceil,
-                        )
-                        .map_err(|error| MediaError::Backend(error.to_string()))?,
-                    )
-                    .ok_or_else(|| MediaError::Backend("timeline position overflowed".to_owned()))?
-                    .min(clip_end);
-                if project_end <= requested.start
-                    || project_start >= requested.end
-                    || project_end <= project_start
-                {
+                };
+                if source.end.0.saturating_sub(source.start.0) < minimum {
                     continue;
                 }
                 mapped.push(TimelineSilenceSpan {
                     asset: asset.id,
                     track: track.id,
                     clip: clip.id,
-                    source_start,
-                    source_end,
-                    project_start,
-                    project_end,
+                    source_start: source.start,
+                    source_end: source.end,
+                    project_start: project.start,
+                    project_end: project.end,
                 });
             }
         }
@@ -1186,47 +1138,21 @@ where
     let mut mapped = Vec::new();
     for track in &document.tracks {
         for clip in &track.clips {
-            if !clip.content.is_media() || !clip.plays_in_real_time() || clip.picture_only {
-                continue;
-            }
-            let Some(asset) = document.asset(clip.asset) else {
+            let Some(projection) = AudioProjection::new(document, clip)? else {
                 continue;
             };
-            // MO1 R8: stills carry no beats either (same rule as the named
-            // transcript/silence/scenes mappings) — skipped like M23's
-            // speeded clips, not mapped.
-            if asset.kind == MediaKind::Image {
-                continue;
-            }
+            let asset = projection.asset;
             let cached_beats = analyses.entry(asset.id).or_insert_with(|| beats_for(asset));
             let Some(beats) = cached_beats else {
                 continue;
             };
             for beat in &beats.beats {
-                if beat.strength_basis_points < minimum_strength_basis_points
-                    || beat.source_frame < clip.source_range.start
-                    || beat.source_frame >= clip.source_range.end
-                {
+                if beat.strength_basis_points < minimum_strength_basis_points {
                     continue;
                 }
-                let offset = beat
-                    .source_frame
-                    .checked_sub(clip.source_range.start)
-                    .ok_or_else(|| MediaError::Backend("source position underflowed".to_owned()))?;
-                let project_frame = clip
-                    .timeline_start
-                    .checked_add(
-                        map_frames_with_rounding(
-                            offset,
-                            asset.fps,
-                            document.fps,
-                            FrameRounding::Nearest,
-                        )
-                        .map_err(|error| MediaError::Backend(error.to_string()))?,
-                    )
-                    .ok_or_else(|| {
-                        MediaError::Backend("timeline position overflowed".to_owned())
-                    })?;
+                let Some(project_frame) = projection.beat(beat.source_frame)? else {
+                    continue;
+                };
                 if project_frame < requested.start || project_frame >= requested.end {
                     continue;
                 }
@@ -1436,6 +1362,7 @@ struct StoredBeats {
 
 #[cfg(test)]
 mod tests {
+    mod sample_edits;
     use std::{fs, path::PathBuf, process::Command};
 
     use kinewright_core::{
@@ -2042,7 +1969,7 @@ mod tests {
             color_description: kinewright_core::ColorDescription::default(),
             assumed_from: None,
         };
-        let duration = map_source_range_to_project(
+        let duration = kinewright_core::map_source_range_to_project(
             TimeCode(10)..TimeCode(40),
             asset.fps,
             Rational::new(30, 1).unwrap(),

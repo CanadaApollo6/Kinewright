@@ -1,0 +1,215 @@
+use super::*;
+
+fn limited_recording(rate: u32, loud: std::ops::Range<usize>) -> (GeneratedMedia, Document) {
+    crate::initialize_ffmpeg().unwrap();
+    let mut pcm = vec![0.25; usize::try_from(rate).unwrap() * 2];
+    pcm[2 * loud.start..2 * loud.end].fill(1.0);
+    let media = GeneratedMedia::from_bytes("shot-release", "wav", &wav_f32(&pcm, rate, 2));
+    let mut doc = fixture(media.path(), false);
+    doc.media_pool[0].duration = TimeCode(25);
+    put_recording(&mut doc, 0, 0..16016, 48000);
+    wrap_audio(&mut doc, 1);
+    doc.composites[0].audio_mix.master.effects = vec![audio_effect(
+        1,
+        "audio_true_peak_limiter",
+        &[
+            ("ceiling_tenth_db", -60),
+            ("lookahead_milliseconds", 5),
+            ("release_milliseconds", 50),
+            ("true_peak", 0),
+        ],
+    )];
+    doc.validate().unwrap();
+    (media, doc)
+}
+
+fn split_shot(doc: &mut Document, at: i64) {
+    Operation::SplitClip {
+        clip: doc.tracks[0].clips[0].id,
+        at: TimeCode(at),
+    }
+    .apply(doc)
+    .unwrap();
+}
+
+fn check_seeks(doc: &Document, rate: u32, whole: &[f32], frames: &[i64]) {
+    for &frame in frames {
+        let start = usize::try_from(frame_to_samples(TimeCode(frame), rate, doc.fps)).unwrap();
+        check_pcm(&playback(doc, frame, rate), &whole[2 * start..]);
+    }
+}
+
+fn check_release(rate: u32, cut: usize) {
+    let (_media, mut doc) = limited_recording(rate, 0..cut);
+    let whole = playback(&doc, 0, rate);
+    assert!((0.12..0.13).contains(&whole[2 * cut]));
+    split_shot(&mut doc, 2);
+    check_seeks(&doc, rate, &whole, &[0, 2, 3]);
+}
+
+#[test]
+fn split_keeps_the_limiter_release_at_44100() {
+    check_release(44_100, 2942);
+}
+
+#[test]
+fn split_keeps_the_limiters_lookahead_before_the_cut() {
+    let (_media, mut doc) = limited_recording(44_100, 2942..3200);
+    let whole = playback(&doc, 0, 44_100);
+    assert!(whole[2 * 2941] < 0.15);
+    split_shot(&mut doc, 2);
+    check_seeks(&doc, 44_100, &whole, &[0, 1, 2]);
+}
+
+fn check_tail(rate: u32, impulse: usize) {
+    crate::initialize_ffmpeg().unwrap();
+    let mut pcm = vec![0.0; usize::try_from(rate).unwrap() * 2];
+    pcm[2 * impulse..2 * impulse + 2].copy_from_slice(&[0.75, -0.5]);
+    let media = GeneratedMedia::from_bytes("shot-eq", "wav", &wav_f32(&pcm, rate, 2));
+    let mut doc = fixture(media.path(), false);
+    doc.media_pool[0].fps = doc.fps;
+    doc.media_pool[0].duration = TimeCode(30);
+    Operation::AddClip {
+        track: TrackId(1),
+        asset: AssetId(1),
+        at: TimeCode::ZERO,
+        source: TimeCode(0)..TimeCode(5),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    put_recording(&mut doc, 8008, 0..8008, 48000);
+    doc.tracks[0].clips[1].enabled = false;
+    wrap_audio(&mut doc, 1);
+    doc.composites[0].audio_mix.master.effects =
+        vec![audio_effect(1, "audio_eq", &[("low_gain_tenth_db", -240)])];
+    doc.validate().unwrap();
+    let mut expected = playback(&doc, 0, rate);
+    let cut = 2 * (impulse + 1);
+    assert!(expected[cut].abs() > 0.001);
+    expected[..cut].fill(0.0);
+    Operation::TrimClip {
+        clip: doc.tracks[0].clips[0].id,
+        new_source: TimeCode(5)..TimeCode(10),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    check_seeks(&doc, rate, &expected, &[0, 5]);
+    wrap_audio(&mut doc, 2);
+    check_seeks(&doc, rate, &expected, &[0, 5]);
+}
+
+#[test]
+fn trim_keeps_the_previous_clips_eq_tail_at_44100() {
+    check_tail(44_100, 7356);
+}
+
+#[test]
+fn trim_keeps_the_previous_clips_eq_tail_at_96000() {
+    check_tail(96_000, 16015);
+}
+
+#[test]
+fn effects_keep_their_history_on_the_edit_clock() {
+    check_release(48_000, 3203);
+    check_tail(48_000, 8007);
+}
+
+#[test]
+fn nested_cuts_preserve_release_and_lookahead_across_a_fractional_boundary() {
+    let (_media, mut doc) = limited_recording(44_100, 0..4413);
+    let whole = playback(&doc, 0, 44_100);
+    split_shot(&mut doc, 2);
+    wrap_audio(&mut doc, 2);
+    split_shot(&mut doc, 3);
+    wrap_audio(&mut doc, 3);
+    split_shot(&mut doc, 4);
+    check_seeks(&doc, 44_100, &whole, &[0, 1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn effect_context_excludes_dry_impulses_on_both_sides_of_the_crop() {
+    for rate in [44_100, 96_000] {
+        let (_media, mut doc) = mixed_shot(rate, 0, true);
+        edit(
+            &mut doc,
+            2,
+            AudioEdit::Move {
+                track: TrackId(1),
+                at: 4804,
+            },
+        );
+        wrap_audio(&mut doc, 1);
+        doc.composites[0].audio_mix.master.effects = vec![audio_effect(
+            2,
+            "audio_true_peak_limiter",
+            &[
+                ("ceiling_tenth_db", 0),
+                ("lookahead_milliseconds", 5),
+                ("true_peak", 0),
+            ],
+        )];
+        Operation::TrimClip {
+            clip: doc.tracks[0].clips[0].id,
+            new_source: TimeCode(1)..TimeCode(3),
+        }
+        .apply(&mut doc)
+        .unwrap();
+        let end = if rate == 44_100 { 4414 } else { 9609 };
+        let expected = vec![0.0; 2 * end];
+        check_seeks(&doc, rate, &expected, &[0, 1, 2]);
+        wrap_audio(&mut doc, 2);
+        check_seeks(&doc, rate, &expected, &[0, 1, 2]);
+    }
+}
+
+#[test]
+fn frame_eq_tail_starts_after_the_recording_clock_at_a_fractional_cut() {
+    let (_media, mut doc) = mixed_shot(96_000, 0, true);
+    wrap_audio(&mut doc, 1);
+    doc.composites[0].audio_mix.master.effects =
+        vec![audio_effect(2, "audio_eq", &[("low_gain_tenth_db", -240)])];
+    let whole = playback(&doc, 0, 96_000);
+    assert!(whole[2 * 3203].abs() > 0.001);
+    let mut expected = whole[..2 * 6406].to_vec();
+    expected[..2 * 3203].fill(0.0);
+    Operation::TrimClip {
+        clip: doc.tracks[0].clips[0].id,
+        new_source: TimeCode(1)..TimeCode(2),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    check_seeks(&doc, 96_000, &expected, &[0, 1]);
+}
+
+#[test]
+fn a_split_keeps_one_limiter_for_two_signals_on_the_same_sample() {
+    let (_media, mut doc) = mixed_shot(96_000, 0, true);
+    doc.audio_mix = AudioMix::default();
+    overlap_first_frame(&mut doc);
+    Operation::MakeComposite {
+        composite: CompositeId(1),
+        name: "Shared limiter".into(),
+        clips: vec![ClipId(1), ClipId(2)],
+    }
+    .apply(&mut doc)
+    .unwrap();
+    doc.composites[0].audio_mix.master.effects = vec![audio_effect(
+        1,
+        "audio_true_peak_limiter",
+        &[
+            ("ceiling_tenth_db", -60),
+            ("lookahead_milliseconds", 5),
+            ("true_peak", 0),
+        ],
+    )];
+    let whole = playback(&doc, 0, 96_000);
+    assert!((0.49..0.51).contains(&whole[3202 * 2]));
+    for nested in [false, true] {
+        let mut cut = doc.clone();
+        if nested {
+            wrap_audio(&mut cut, 2);
+        }
+        split_shot(&mut cut, 1);
+        check_seeks(&cut, 96_000, &whole, &[0, 1]);
+    }
+}

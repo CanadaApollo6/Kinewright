@@ -17,6 +17,7 @@ use kinewright_core::{
     AudioChain,
     AudioMaster,
     AudioMix,
+    AudioSampleSpan,
     AutomationCurve,
     COMPOSITE_DEPTH_MAX,
     ChainLookahead,
@@ -58,10 +59,13 @@ use crate::{
     timeline::{SoundSegment, SoundSource, sound_segments},
 };
 
+mod edit_clock;
 pub(crate) mod packet_index;
 mod positioned;
 pub(crate) use positioned::{MAX_SEEK_FRAME, read_positioned_stereo};
 mod sample_clock;
+mod sample_gain;
+use edit_clock::{EditClock, MixRun};
 use packet_index::{
     Counting, Found, INDEXES, LiveRun, PacketCount, PacketCursor, PacketIndex, Recording,
 };
@@ -140,25 +144,84 @@ pub(crate) fn decode_audio_range_with_source(
     }
     let start_sample = frame_to_samples(source_range.start, output_rate, source_fps);
     let end_sample = frame_to_samples(source_range.end, output_rate, source_fps);
-    let expected = usize::try_from(end_sample.saturating_sub(start_sample))
+    decode_audio_samples_with_source(
+        path,
+        start_sample..end_sample,
+        false,
+        output_rate,
+        output_channels,
+        cancellation,
+        source,
+    )
+}
+
+/// Measure the decoder output on the editing clock, without padding to a
+/// picture boundary or keeping the whole recording in memory.
+///
+/// # Errors
+/// Returns the decoder error, cancellation or an unrepresentable duration.
+pub fn decoded_audio_frames(
+    path: &Path,
+    cancellation: &ExportCancellation,
+) -> Result<u64, MediaError> {
+    count_audio_frames(path, None, cancellation)
+}
+
+pub(crate) fn count_audio_frames(
+    path: &Path,
+    source: Option<&crate::owned_io::CertifiedSource>,
+    cancellation: &ExportCancellation,
+) -> Result<u64, MediaError> {
+    if cancellation.is_cancelled() {
+        return Err(MediaError::Cancelled);
+    }
+    let mut decoder = AudioDecoder::open_cancellable(
+        path,
+        kinewright_core::AUDIO_EDIT_RATE,
+        2,
+        0..i64::MAX as u64,
+        source,
+        cancellation,
+    )?;
+    let mut frames = 0_u64;
+    while let Some(chunk) = decoder.next_chunk()? {
+        frames = frames
+            .checked_add(chunk.len() as u64 / 2)
+            .ok_or_else(|| MediaError::Backend("decoded recording is too long".into()))?;
+    }
+    Ok(frames)
+}
+
+pub(crate) fn decode_audio_samples_with_source(
+    path: &Path,
+    samples: std::ops::Range<u64>,
+    exact: bool,
+    output_rate: u32,
+    output_channels: u16,
+    cancellation: &ExportCancellation,
+    source: Option<&crate::owned_io::CertifiedSource>,
+) -> Result<Vec<f32>, MediaError> {
+    let expected = usize::try_from(samples.end.saturating_sub(samples.start))
         .unwrap_or(usize::MAX)
         .saturating_mul(usize::from(output_channels));
-    let mut decoder = AudioDecoder::open_with(
+    let mut decoder = AudioDecoder::open_cancellable(
         path,
         output_rate,
         output_channels,
-        start_sample..end_sample,
-        &ReadOptions {
-            source,
-            cancel: Some(cancellation.shared_signal()),
-            ..ReadOptions::default()
-        },
+        samples,
+        source,
+        cancellation,
     )?;
-    collect_pcm(expected, cancellation, || decoder.next_chunk())
+    collect_pcm(expected, exact, cancellation, || decoder.next_chunk())
+}
+
+fn short_recording() -> MediaError {
+    MediaError::Backend("recording ended before the selected sample".into())
 }
 
 fn collect_pcm(
     expected: usize,
+    exact: bool,
     cancellation: &ExportCancellation,
     mut next_chunk: impl FnMut() -> Result<Option<Vec<f32>>, MediaError>,
 ) -> Result<Vec<f32>, MediaError> {
@@ -175,6 +238,9 @@ fn collect_pcm(
         // the rest of the input for cancellation and read/decoder failures.
         let take = chunk.len().min(expected - samples.len());
         samples.extend_from_slice(&chunk[..take]);
+    }
+    if exact && samples.len() < expected {
+        return Err(short_recording());
     }
     samples.resize(expected, 0.0);
     Ok(samples)
@@ -563,6 +629,8 @@ fn audio_gain_ramp(
 /// per export, not per sample.
 #[derive(Debug, Clone)]
 pub(crate) struct ClipAudioShaping {
+    frame_offset: u64,
+    samples: Option<sample_gain::SampleGain>,
     constant_gain: f32,
     fade_in: Option<AudioGainRamp>,
     fade_out: Option<AudioGainRamp>,
@@ -593,6 +661,22 @@ impl ClipAudioShaping {
         sample_rate: u32,
         project_fps: Rational,
     ) -> Self {
+        Self::on_clock(
+            clip,
+            clip_duration,
+            sample_rate,
+            project_fps,
+            EditClock::default(),
+        )
+    }
+
+    fn on_clock(
+        clip: &Clip,
+        clip_duration: TimeCode,
+        sample_rate: u32,
+        project_fps: Rational,
+        clock: EditClock,
+    ) -> Self {
         let clip_end = clip
             .timeline_start
             .checked_add(clip_duration)
@@ -600,13 +684,22 @@ impl ClipAudioShaping {
         let fade_out_start = clip_end
             .checked_sub(clip.audio_fade_out_frames)
             .unwrap_or(clip.timeline_start);
+        let samples = clip
+            .sample_audio()
+            .and_then(|audio| sample_gain::SampleGain::new(audio, sample_rate, clock));
         #[allow(clippy::cast_precision_loss)]
-        let constant_gain = if clip.audio_gain_curve.is_some() {
+        let constant_gain = if clip.audio_gain_curve.is_some()
+            || samples
+                .as_ref()
+                .is_some_and(sample_gain::SampleGain::replaces_scalar)
+        {
             1.0
         } else {
             10.0_f32.powf(clip.audio_gain_tenth_db as f32 / 200.0)
         };
         Self {
+            frame_offset: clock.frame_offset(),
+            samples,
             constant_gain,
             fade_in: audio_gain_ramp(
                 clip.timeline_start,
@@ -639,6 +732,10 @@ impl ClipAudioShaping {
     /// `AudioMixSource::add_samples` — and both already pass the same absolute
     /// project sample index, so identity is by construction, not by tolerance.
     pub(crate) fn gain_at(&self, project_sample: u64) -> f32 {
+        if let Some(samples) = &self.samples {
+            return self.constant_gain * samples.at(project_sample, self.sample_rate);
+        }
+        let project_sample = project_sample.saturating_sub(self.frame_offset);
         let gain = self.envelope_at(project_sample);
         let gain = gain * self.constant_gain;
         let gain = gain
@@ -683,9 +780,15 @@ impl ClipAudioShaping {
     /// AU4 §3.8 rule 73: rebuild one source's shaping in place from a new
     /// document, bumping the epoch so the memo cannot hold pre-edit anchors for
     /// the rest of the project frame (rule 46).
-    fn rebuild(&mut self, clip: &Clip, clip_duration: TimeCode) {
+    fn rebuild(&mut self, clip: &Clip, clip_duration: TimeCode, clock: EditClock) {
         let epoch = self.curve_epoch.wrapping_add(1);
-        *self = Self::new(clip, clip_duration, self.sample_rate, self.project_fps);
+        *self = Self::on_clock(
+            clip,
+            clip_duration,
+            self.sample_rate,
+            self.project_fps,
+            clock,
+        );
         self.curve_epoch = epoch;
     }
 }
@@ -3828,6 +3931,7 @@ fn check_cancel(cancel: Option<&Arc<AtomicBool>>) -> Result<(), MediaError> {
 }
 
 struct AudioMixSource {
+    exact: bool,
     legacy_media: Option<kinewright_core::LegacyMediaGrant>,
     track: TrackId,
     /// AU4 §3.8 rule 73: the clip this segment came from, so a live shaping
@@ -3983,6 +4087,9 @@ impl AudioMixSource {
             if let Some(chunk) = self.next_chunk(destination.len() - destination_index)? {
                 self.pending = chunk;
             } else {
+                if self.exact {
+                    return Err(short_recording());
+                }
                 self.finished = true;
                 break;
             }
@@ -4135,6 +4242,7 @@ fn filter_seek_start(effect: &Effect, mut end: u64, rate: u32, fps: Rational) ->
 }
 
 pub(crate) struct AudioMixer {
+    clock: EditClock,
     legacy_media: Option<kinewright_core::LegacyMediaGrant>,
     sources: Vec<AudioMixSource>,
     output_channels: usize,
@@ -4195,29 +4303,15 @@ pub(crate) fn test_certified_mix_samples(
 
 /// Keep the full enabled run's clock while cueing inside it. A seek is a
 /// sample offset, not a new edit quantised onto a source-frame boundary.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct AudioSampleSpan {
-    project_start: u64,
-    project_end: u64,
-    source_start: u64,
-    source_end: u64,
-}
 fn audio_segment_samples(
     segment: &SoundSegment<'_>,
     project_rate: Rational,
     decode_from: u64,
     output_rate: u32,
 ) -> AudioSampleSpan {
-    let source_rate = segment.source_fps;
-    let run_start = frame_to_samples(segment.project.start, output_rate, project_rate);
-    let project_start = run_start.max(decode_from);
-    AudioSampleSpan {
-        project_start,
-        project_end: frame_to_samples(segment.project.end, output_rate, project_rate),
-        source_start: frame_to_samples(segment.source_range.start, output_rate, source_rate)
-            .saturating_add(project_start.saturating_sub(run_start)),
-        source_end: frame_to_samples(segment.source_range.end, output_rate, source_rate),
-    }
+    segment
+        .samples(project_rate, output_rate)
+        .from_sample(decode_from)
 }
 
 /// Whether a bus listens to the tracks that key it. It keeps their names after
@@ -4245,30 +4339,85 @@ fn shot_track_roles(timeline: Timeline<'_>, kind: TrackKind) -> [HashSet<TrackId
     [heard, keys]
 }
 
-/// The clips a mixer plays between two input samples of one timeline.
 fn mixer_segments(
     timeline: Timeline<'_>,
     shot: Option<TrackKind>,
     input: std::ops::Range<u64>,
     output_rate: u32,
-) -> Result<Vec<SoundSegment<'_>>, MediaError> {
+) -> Result<impl Iterator<Item = SoundSegment<'_>>, MediaError> {
+    Ok(
+        mixer_runs(timeline, shot, input, output_rate, EditClock::default())?
+            .into_iter()
+            .map(|run| run.segment),
+    )
+}
+
+/// Resolve cuts before filtering by the requested input window.
+fn mixer_runs(
+    timeline: Timeline<'_>,
+    shot: Option<TrackKind>,
+    input: std::ops::Range<u64>,
+    output_rate: u32,
+    clock: EditClock,
+) -> Result<Vec<MixRun<'_>>, MediaError> {
     if timeline.duration <= TimeCode::ZERO {
         return Ok(Vec::new());
     }
-    let sample = |at| frame_to_samples(at, output_rate, timeline.fps);
-    let mut segments = sound_segments(timeline, TimeCode::ZERO..timeline.duration)?;
-    segments.retain(|segment| sample(segment.project.end) > input.start);
+    let segments = sound_segments(timeline, TimeCode::ZERO..timeline.duration)?;
+    let mut runs = clock.resolve(timeline, segments, output_rate);
+    runs.retain(|run| run.span.project_end > input.start);
     if let Some(kind) = shot {
         let [heard, keys] = shot_track_roles(timeline, kind);
-        segments.retain(|segment| {
-            sample(segment.project.start) < input.end
-                && (heard.contains(&segment.track.id) || keys.contains(&segment.track.id))
+        runs.retain(|run| {
+            run.span.project_start < input.end
+                && (heard.contains(&run.segment.track.id) || keys.contains(&run.segment.track.id))
         });
-        if !(segments.iter()).any(|segment| heard.contains(&segment.track.id)) {
-            segments.clear();
+        if !runs.iter().any(|run| heard.contains(&run.segment.track.id)) {
+            runs.clear();
         }
     }
-    Ok(segments)
+    Ok(runs)
+}
+
+impl MixRun<'_> {
+    fn feed(
+        &self,
+        timeline: Timeline<'_>,
+        samples: AudioSampleSpan,
+        setup: MixerSetup<'_>,
+    ) -> Result<SoundFeed, MediaError> {
+        Ok(match self.segment.source {
+            SoundSource::Media(id) => {
+                let asset = timeline.project.asset(id).ok_or_else(|| {
+                    MediaError::Backend(format!("timeline asset {id} disappeared"))
+                })?;
+                SoundFeed::Media {
+                    asset: id,
+                    path: asset.path.clone(),
+                    certified: setup.inputs.map(|inputs| inputs.source(id)).transpose()?,
+                    cancel: setup.cancel.cloned(),
+                    live: setup.live.cloned(),
+                    run_origin: if setup.has_effects {
+                        self.span.source_start
+                    } else {
+                        samples.source_start
+                    },
+                    decoder: None,
+                }
+            }
+            SoundSource::Shot(composite) => SoundFeed::Shot {
+                composite,
+                mixer: Box::new(AudioMixer::nested(
+                    timeline,
+                    self.segment.track.kind,
+                    composite,
+                    samples.source_start..samples.source_end,
+                    setup,
+                    self.child,
+                )?),
+            },
+        })
+    }
 }
 
 /// Serialize a bounded, interleaved voice excerpt or short program review.
@@ -4379,8 +4528,15 @@ impl AudioMixer {
         setup: MixerSetup<'_>,
     ) -> Result<Self, MediaError> {
         let sample = |at| frame_to_samples(at, setup.output_rate, document.fps);
-        let samples = sample(range.start)..sample(range.end);
-        let mut mixer = Self::on_timeline(document.timeline(), None, samples, setup)?;
+        let samples =
+            sample(range.start)..document.timeline().audio_end(range.end, setup.output_rate);
+        let mut mixer = Self::on_timeline(
+            document.timeline(),
+            None,
+            samples,
+            setup,
+            EditClock::default(),
+        )?;
         mixer.preroll()?;
         Ok(mixer)
     }
@@ -4393,6 +4549,24 @@ impl AudioMixer {
         composite: CompositeId,
         samples: std::ops::Range<u64>,
         setup: MixerSetup<'_>,
+    ) -> Result<Self, MediaError> {
+        Self::nested(
+            timeline,
+            segment.track.kind,
+            composite,
+            samples,
+            setup,
+            EditClock::default(),
+        )
+    }
+
+    fn nested(
+        timeline: Timeline<'_>,
+        kind: TrackKind,
+        composite: CompositeId,
+        samples: std::ops::Range<u64>,
+        setup: MixerSetup<'_>,
+        clock: EditClock,
     ) -> Result<Self, MediaError> {
         if setup.depth >= COMPOSITE_DEPTH_MAX {
             return Err(MediaError::Backend(format!(
@@ -4409,7 +4583,7 @@ impl AudioMixer {
             depth: setup.depth + 1,
             ..setup
         };
-        Self::on_timeline(shot, Some(segment.track.kind), samples, setup)
+        Self::on_timeline(shot, Some(kind), samples, setup, clock)
     }
 
     /// A mixer that will produce `samples` of `timeline` once prerolled.
@@ -4418,11 +4592,11 @@ impl AudioMixer {
         shot: Option<TrackKind>,
         samples: std::ops::Range<u64>,
         mut setup: MixerSetup<'_>,
+        clock: EditClock,
     ) -> Result<Self, MediaError> {
         let MixerSetup {
             output_rate,
             output_channels,
-            inputs,
             ..
         } = setup;
         let audio_mix = timeline.audio_mix;
@@ -4432,46 +4606,25 @@ impl AudioMixer {
             output_rate,
         ))
         .unwrap_or(0);
-        let decode_from = seek_decode_start(timeline, samples.start, output_rate);
+        let offset = clock.frame_offset();
+        let mut decode_from =
+            seek_decode_start(timeline, samples.start.saturating_sub(offset), output_rate);
+        if decode_from > 0 {
+            decode_from += offset;
+        }
         let end_sample = samples.end.saturating_add(latency);
-        let segments = mixer_segments(timeline, shot, decode_from..end_sample, output_rate)?;
-        let mut sources = Vec::with_capacity(segments.len());
-        for segment in segments {
-            let samples = audio_segment_samples(&segment, timeline.fps, decode_from, output_rate);
-            let feed = match segment.source {
-                SoundSource::Media(id) => {
-                    let asset = timeline.project.asset(id).ok_or_else(|| {
-                        MediaError::Backend(format!("timeline asset {id} disappeared"))
-                    })?;
-                    SoundFeed::Media {
-                        asset: id,
-                        path: asset.path.clone(),
-                        certified: inputs.map(|inputs| inputs.source(id)).transpose()?,
-                        cancel: setup.cancel.cloned(),
-                        live: setup.live.cloned(),
-                        run_origin: if setup.has_effects {
-                            frame_to_samples(segment.source_range.start, output_rate, asset.fps)
-                        } else {
-                            samples.source_start
-                        },
-                        decoder: None,
-                    }
-                }
-                SoundSource::Shot(composite) => SoundFeed::Shot {
-                    composite,
-                    mixer: Box::new(Self::for_shot(
-                        timeline,
-                        &segment,
-                        composite,
-                        samples.source_start..samples.source_end,
-                        setup,
-                    )?),
-                },
-            };
+        let runs = mixer_runs(timeline, shot, decode_from..end_sample, output_rate, clock)?;
+        let mut sources = Vec::with_capacity(runs.len());
+        for run in runs {
+            let samples = run.span.from_sample(decode_from);
+            let feed = run.feed(timeline, samples, setup)?;
+            let segment = run.segment;
             let clip_duration = timeline
                 .clip_duration(segment.clip)
                 .map_err(|error| MediaError::Backend(error.to_string()))?;
             sources.push(AudioMixSource {
+                exact: segment.clip.sample_audio().is_some()
+                    && output_rate == kinewright_core::AUDIO_EDIT_RATE,
                 legacy_media: crate::locator::capture(),
                 track: segment.track.id,
                 clip: segment.clip.id,
@@ -4482,11 +4635,12 @@ impl AudioMixer {
                 source_sample_end: samples.source_end,
                 project_sample_start: samples.project_start,
                 project_sample_end: samples.project_end,
-                shaping: ClipAudioShaping::new(
+                shaping: ClipAudioShaping::on_clock(
                     segment.clip,
                     clip_duration,
                     output_rate,
                     timeline.fps,
+                    clock,
                 ),
                 next_project_sample: samples.project_start,
                 next_channel: 0,
@@ -4502,6 +4656,7 @@ impl AudioMixer {
             [_, processor.key_tracks] = shot_track_roles(timeline, kind);
         }
         Ok(Self {
+            clock,
             legacy_media: crate::locator::capture(),
             processor,
             sources,
@@ -4581,24 +4736,31 @@ impl AudioMixer {
     pub(crate) fn update_clip_shaping(&mut self, timeline: Timeline<'_>) -> bool {
         let output_rate = self.output_rate;
         if self.shot.is_none()
-            && frame_to_samples(timeline.duration, output_rate, timeline.fps) <= self.decode_from
+            && timeline.audio_end(timeline.duration, output_rate) <= self.decode_from
         {
             return false;
         }
         let input = self.decode_from..self.end_sample;
-        let Ok(segments) = mixer_segments(timeline, self.shot, input, output_rate) else {
+        let Ok(segments) = mixer_runs(timeline, self.shot, input, output_rate, self.clock) else {
             return false;
         };
         if segments.len() != self.sources.len() {
             return false;
         }
         let mut rebuilt = Vec::with_capacity(segments.len());
-        for (segment, source) in segments.iter().zip(&mut self.sources) {
+        for (
+            MixRun {
+                segment,
+                span,
+                child,
+            },
+            source,
+        ) in segments.iter().zip(&mut self.sources)
+        {
             if segment.clip.id != source.clip || segment.track.id != source.track {
                 return false;
             }
-            let samples =
-                audio_segment_samples(segment, timeline.fps, self.decode_from, output_rate);
+            let samples = span.from_sample(self.decode_from);
             let playing = AudioSampleSpan {
                 project_start: source.project_sample_start,
                 project_end: source.project_sample_end,
@@ -4611,6 +4773,7 @@ impl AudioMixer {
                 }
                 (SoundFeed::Shot { composite, mixer }, SoundSource::Shot(id)) => {
                     *composite == id
+                        && mixer.clock == *child
                         && (timeline.project.composite_timeline(id))
                             .is_some_and(|shot| mixer.update_clip_shaping(shot))
                 }
@@ -4625,7 +4788,7 @@ impl AudioMixer {
             rebuilt.push((segment.clip, clip_duration));
         }
         for (source, (clip, clip_duration)) in self.sources.iter_mut().zip(rebuilt) {
-            source.shaping.rebuild(clip, clip_duration);
+            source.shaping.rebuild(clip, clip_duration, self.clock);
         }
         true
     }
@@ -4661,8 +4824,15 @@ impl AudioMixer {
         if silent || self.cursor_sample >= self.end_sample {
             return Ok(None);
         }
+        let offset = self.clock.frame_offset();
         let (sample_frames, mut track_buffers) = self.unfinished.take().unwrap_or_else(|| {
-            let remaining = self.end_sample.saturating_sub(self.cursor_sample);
+            // Finish a recording's lead-in before advancing frame automation.
+            let end = if self.cursor_sample < offset {
+                self.end_sample.min(offset)
+            } else {
+                self.end_sample
+            };
+            let remaining = end.saturating_sub(self.cursor_sample);
             let sample_frames = usize::try_from(remaining)
                 .unwrap_or(usize::MAX)
                 .min(maximum_sample_frames.max(1));
@@ -4675,9 +4845,11 @@ impl AudioMixer {
             self.unfinished = Some((sample_frames, track_buffers));
             return Err(error);
         }
-        let mixed = self
-            .processor
-            .mix_chunk(&track_buffers, self.cursor_sample, sample_frames)?;
+        let mixed = self.processor.mix_chunk(
+            &track_buffers,
+            self.cursor_sample.saturating_sub(offset),
+            sample_frames,
+        )?;
         self.cursor_sample = chunk_end;
         Ok(Some(mixed))
     }
@@ -5032,7 +5204,9 @@ impl AudioRuntime {
             .saturating_mul(BUFFER_SECONDS);
         let (producer, consumer) = RingBuffer::new(capacity.max(1));
         let start_sample = frame_to_samples(project_from, sample_rate, document.fps);
-        let end_sample = frame_to_samples(document.duration, sample_rate, document.fps);
+        let end_sample = document
+            .timeline()
+            .audio_end(document.duration, sample_rate);
         diagnostics.begin_programme(start_sample, end_sample);
         position_samples.store(start_sample, Ordering::Release);
         sample_rate_atomic.store(sample_rate, Ordering::Release);
@@ -6201,6 +6375,8 @@ mod tests {
 
     use super::*;
 
+    mod sample_edits;
+
     fn repeated_pcm_fixture() -> GeneratedMedia {
         GeneratedMedia::ffmpeg(
             "owned-export-repeated-pcm",
@@ -6230,7 +6406,7 @@ mod tests {
         let mut decoder =
             AudioDecoder::open(asset.path(), 48_000, 2, 0, expected as u64 / 2).unwrap();
         let mut delivered = 0;
-        let clipped = collect_pcm(expected, &ExportCancellation::default(), || {
+        let clipped = collect_pcm(expected, false, &ExportCancellation::default(), || {
             let chunk = decoder.next_chunk()?;
             delivered += chunk.as_ref().map_or(0, Vec::len);
             Ok(chunk)
@@ -6258,7 +6434,7 @@ mod tests {
         let cancellation = ExportCancellation::default();
         let mut decoder = AudioDecoder::open(asset.path(), 48_000, 2, 0, 2_400).unwrap();
         let mut reads = 0;
-        let result = collect_pcm(4_800, &cancellation, || {
+        let result = collect_pcm(4_800, false, &cancellation, || {
             let chunk = decoder.next_chunk()?;
             reads += 1;
             if reads == 1 {

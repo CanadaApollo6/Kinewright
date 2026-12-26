@@ -1,17 +1,19 @@
 //! Place a sound from the media bin so its impact lands on the playhead.
 
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use eframe::egui;
-use kinewright_agent::sound_cue::{self, Cue, DEFAULT_GAIN_TENTH_DB, Plan, SAMPLE_RATE};
+use kinewright_agent::sound_cue::{self, Cue, DEFAULT_GAIN_TENTH_DB, Plan, Recording, SAMPLE_RATE};
 use kinewright_core::{
-    AssetId, CLIP_GAIN_MAX, CLIP_GAIN_MIN, Command, CompositeId, Document, FrameRounding,
-    IncidentSubject, MediaAsset, MediaKind, TimeCode, map_frames_with_rounding,
+    AssetId, CLIP_GAIN_MAX, CLIP_GAIN_MIN, Command, CompositeId, Document, ExportCancellation,
+    FrameRounding, IncidentSubject, LegacyMediaGrant, MediaAsset, MediaKind, TimeCode,
+    TimelineRevision, map_frames_with_rounding,
 };
 
 use crate::{
     app::KinewrightApp,
     mixer_ui::record_strip_rect,
+    project::ProjectSession,
     studio::Mode,
     theme::{self, color, space},
     timeline_ui::{format_timecode, lane_caption},
@@ -24,6 +26,8 @@ struct Settings {
     impact_sample: u64,
     gain_tenth_db: i32,
     fade_out_frames: TimeCode,
+    exact: bool,
+    fade_out_samples: u64,
 }
 
 /// A plan, and everything it was made from.
@@ -32,6 +36,7 @@ struct Planned {
     target: TimeCode,
     settings: Settings,
     plan: Result<Plan, String>,
+    verification: Option<Measurement>,
 }
 
 /// The open dialog. It belongs to one timeline of one project, and its target
@@ -39,15 +44,92 @@ struct Planned {
 pub(crate) struct SoundCueDialog {
     asset: AssetId,
     session: u64,
+    review_generation: u64,
     timeline: CompositeId,
     settings: Settings,
     planned: Option<Planned>,
+    measurement: Option<Measurement>,
+}
+
+struct Measurement {
+    revision: TimelineRevision,
+    asset: MediaAsset,
+    grant: Option<LegacyMediaGrant>,
+    inputs: Option<Arc<kinewright_media::owned_io::PlaybackInputs>>,
+    cancel: ExportCancellation,
+    reply: mpsc::Receiver<Result<Recording, String>>,
+    result: Option<Result<Recording, String>>,
+}
+
+impl Drop for Measurement {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Measurement {
+    fn current(&self, session: &ProjectSession, asset: &MediaAsset) -> bool {
+        self.revision == session.revision
+            && self.asset == *asset
+            && self.grant == session.legacy_media()
+            && self
+                .grant
+                .as_ref()
+                .is_none_or(|grant| grant.check().is_ok())
+            && match (&self.inputs, &session.studio.manual_inputs) {
+                (Some(before), Some(now)) => Arc::ptr_eq(before, now),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    fn start(session: &ProjectSession, asset: &MediaAsset, ctx: egui::Context) -> Self {
+        let (tx, reply) = mpsc::channel();
+        let cancel = ExportCancellation::default();
+        let signal = cancel.clone();
+        let analysis = session.analysis();
+        let sound = asset.clone();
+        let worker = std::thread::Builder::new()
+            .name("sound-cue".into())
+            .spawn(move || {
+                let result = Recording::measure(analysis.as_ref(), &sound, &signal);
+                if tx.send(result).is_ok() {
+                    ctx.request_repaint();
+                }
+            });
+        Self {
+            revision: session.revision,
+            asset: asset.clone(),
+            grant: session.legacy_media(),
+            inputs: session.studio.manual_inputs.clone(),
+            cancel,
+            reply,
+            result: worker.err().map(|error| Err(error.to_string())),
+        }
+    }
+
+    fn recording(&self) -> Option<&Recording> {
+        self.result.as_ref()?.as_ref().ok()
+    }
+
+    fn poll(&mut self) {
+        if self.result.is_none() {
+            self.result = match self.reply.try_recv() {
+                Ok(reply) => Some(reply),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Could not measure the recording.".into()))
+                }
+            };
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Stay,
     Cancel,
+    Verify,
     Place,
 }
 
@@ -60,13 +142,17 @@ impl KinewrightApp {
         self.sound_cue_dialog = Some(SoundCueDialog {
             asset,
             session: session.id,
+            review_generation: self.branch_review_generation,
             timeline: session.open_timeline(),
             settings: Settings {
                 impact_sample: 0,
                 gain_tenth_db: DEFAULT_GAIN_TENTH_DB,
                 fade_out_frames: TimeCode::ZERO,
+                exact: false,
+                fade_out_samples: 0,
             },
             planned: None,
+            measurement: None,
         });
     }
 
@@ -102,7 +188,36 @@ impl KinewrightApp {
             return;
         };
         let target = session.position;
-        let blocked = self.sound_cue_block();
+        // A/B suspends dialog polling. A verification that finished during
+        // review no longer authorizes placing the sound on return.
+        if dialog.review_generation != self.branch_review_generation {
+            dialog.review_generation = self.branch_review_generation;
+            dialog.planned = None;
+            dialog.measurement = None;
+        }
+        let mut blocked = self.sound_cue_block();
+        if dialog.settings.exact
+            && blocked.is_none()
+            && let Some(inputs) = &session.studio.manual_inputs
+            && let Err(error) = inputs.check_read_authority()
+        {
+            blocked = Some(error.to_string());
+        }
+        if dialog.settings.exact && blocked.is_none() {
+            if dialog
+                .measurement
+                .as_ref()
+                .is_none_or(|job| !job.current(session, asset))
+            {
+                dialog.planned = None;
+                dialog.measurement = Some(Measurement::start(session, asset, ctx.clone()));
+            }
+            if let Some(job) = &mut dialog.measurement {
+                job.poll();
+            }
+        } else if dialog.measurement.take().is_some() {
+            dialog.planned = None;
+        }
         let mut action = Action::Stay;
         egui::Window::new("Place sound at playhead")
             .collapsible(false)
@@ -113,10 +228,16 @@ impl KinewrightApp {
                 action = dialog.show(ui, &document, asset, target, blocked.as_deref());
             });
         match action {
-            Action::Stay => self.sound_cue_dialog = Some(dialog),
-            Action::Cancel => {}
-            Action::Place => self.place_sound_cue(dialog, &asset.name),
+            Action::Stay => {}
+            Action::Cancel => return,
+            Action::Verify => {
+                if let Some(planned) = &mut dialog.planned {
+                    planned.verification = Some(Measurement::start(session, asset, ctx.clone()));
+                }
+            }
+            Action::Place => return self.place_sound_cue(dialog, &asset.name),
         }
+        self.sound_cue_dialog = Some(dialog);
     }
 
     /// Send the plan on screen as one undo step. The revision gate refuses it
@@ -161,17 +282,39 @@ impl SoundCueDialog {
             document: Arc::clone(document),
             target,
             settings,
-            plan: sound_cue::plan(
-                document,
-                Cue {
+            verification: None,
+            plan: {
+                let cue = Cue {
                     asset: self.asset,
                     target,
                     impact_sample: settings.impact_sample,
                     gain_tenth_db: settings.gain_tenth_db,
-                    fade_out_frames: settings.fade_out_frames,
+                    fade_out_frames: if settings.exact {
+                        TimeCode::ZERO
+                    } else {
+                        settings.fade_out_frames
+                    },
                     track: None,
-                },
-            ),
+                };
+                if settings.exact {
+                    match self
+                        .measurement
+                        .as_ref()
+                        .and_then(|job| job.result.as_ref())
+                    {
+                        Some(Ok(recording)) => sound_cue::plan_exact(
+                            document,
+                            cue,
+                            recording,
+                            settings.fade_out_samples,
+                        ),
+                        Some(Err(error)) => Err(error.clone()),
+                        None => Err("Recording unavailable.".into()),
+                    }
+                } else {
+                    sound_cue::plan(document, cue)
+                }
+            },
         });
         &self.planned.insert(planned).plan
     }
@@ -186,20 +329,46 @@ impl SoundCueDialog {
     ) -> Action {
         ui.set_width((ui.ctx().content_rect().width() - space::EIGHT).clamp(180.0, 320.0));
         ui.add(egui::Label::new(theme::caps_label(&asset.name, color::TEXT_MUTED)).truncate());
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.settings.exact, false, "Frames");
+            let exact = ui.selectable_value(&mut self.settings.exact, true, "Samples · 48 kHz");
+            record_strip_rect("sound_cue_exact", exact.rect);
+            if exact.changed() {
+                self.planned = None;
+                ui.ctx().request_repaint();
+            }
+        });
         self.controls(ui, document, asset);
         ui.separator();
         let shot = document
             .composite(document.timeline_id())
             .map(|shot| format!(" in {}", shot.name))
             .unwrap_or_default();
-        ui.label(format!("Hit: {}{shot}", moment(target, document)));
+        if self.settings.exact {
+            let hit = kinewright_media::frame_to_samples(target, SAMPLE_RATE, document.fps);
+            ui.label(format!("Hit: frame {target} · sample {hit}{shot}"));
+        } else {
+            ui.label(format!("Hit: {}{shot}", moment(target, document)));
+        }
         let ready = if let Some(reason) = blocked {
             ui.colored_label(color::STATUS_WARNING, reason);
+            false
+        } else if self.settings.exact
+            && self
+                .measurement
+                .as_ref()
+                .is_none_or(|job| job.result.is_none())
+        {
+            ui.spinner();
             false
         } else {
             match self.plan(document, target) {
                 Ok(plan) => {
-                    ui.label(format!("Start: {}", moment(plan.at, document)));
+                    if let Some(at) = plan.at_sample {
+                        ui.label(format!("Start: sample {at}"));
+                    } else {
+                        ui.label(format!("Start: {}", moment(plan.at, document)));
+                    }
                     ui.label(format!("Track: {}", track_name(plan, document)));
                     if let Some(text) = rounding_text(plan.alignment_error_samples) {
                         ui.colored_label(color::STATUS_WARNING, text);
@@ -212,16 +381,58 @@ impl SoundCueDialog {
                 }
             }
         };
-        ui.separator();
+        self.placement_buttons(ui, ready)
+    }
+
+    fn placement_buttons(&mut self, ui: &mut egui::Ui, ready: bool) -> Action {
         let mut action = Action::Stay;
+        let mut checking = false;
+        if ready
+            && let Some(check) = self
+                .planned
+                .as_mut()
+                .and_then(|plan| plan.verification.as_mut())
+        {
+            check.poll();
+            let preview = self.measurement.as_ref().and_then(Measurement::recording);
+            match &check.result {
+                None => checking = true,
+                Some(Err(error)) => {
+                    ui.colored_label(color::STATUS_DANGER, error);
+                }
+                Some(Ok(sound))
+                    if preview.is_some_and(|prior| {
+                        prior.stream() == sound.stream() && prior.samples() == sound.samples()
+                    }) =>
+                {
+                    checking = true;
+                    action = Action::Place;
+                }
+                Some(Ok(_)) => {
+                    ui.colored_label(color::STATUS_DANGER, "The recording has changed.");
+                }
+            }
+        }
+        ui.separator();
         ui.horizontal(|ui| {
-            let place = ui.add_enabled(ready, egui::Button::new("Place sound"));
+            let place = ui.add_enabled(ready && !checking, egui::Button::new("Place sound"));
             record_strip_rect("sound_cue_place", place.rect);
             if place.clicked() {
-                action = Action::Place;
+                action = if self.settings.exact {
+                    Action::Verify
+                } else {
+                    Action::Place
+                };
             }
-            if ui.button("Cancel").clicked() {
+            let cancel = ui.button("Cancel");
+            record_strip_rect("sound_cue_cancel", cancel.rect);
+            if cancel.clicked() {
                 action = Action::Cancel;
+            } else if cancel.is_pointer_button_down_on() {
+                action = Action::Stay;
+            }
+            if checking {
+                ui.spinner();
             }
         });
         action
@@ -229,6 +440,11 @@ impl SoundCueDialog {
 
     fn controls(&mut self, ui: &mut egui::Ui, document: &Document, asset: &MediaAsset) {
         let settings = &mut self.settings;
+        let samples = self
+            .measurement
+            .as_ref()
+            .and_then(Measurement::recording)
+            .map(Recording::samples);
         let last_sample = file_samples(asset).saturating_sub(1);
         let longest_fade =
             map_frames_with_rounding(asset.duration, asset.fps, document.fps, FrameRounding::Ceil)
@@ -237,19 +453,29 @@ impl SoundCueDialog {
             .num_columns(2)
             .show(ui, |ui| {
                 ui.label("Impact in file");
-                ui.add(
-                    egui::DragValue::from_get_set(|next| {
-                        if let Some(next) = next {
-                            settings.impact_sample = sample_at(next).min(last_sample);
-                        }
-                        milliseconds(settings.impact_sample)
-                    })
-                    .range(0.0..=milliseconds(last_sample))
-                    .speed(1.0)
-                    .max_decimals(2)
-                    .suffix(" ms"),
-                )
-                .on_hover_text("Time from the start of the file to the hit");
+                if settings.exact {
+                    ui.add_enabled(
+                        samples.is_some(),
+                        egui::DragValue::new(&mut settings.impact_sample)
+                            .range(0..=samples.unwrap_or(u64::MAX).saturating_sub(1))
+                            .clamp_existing_to_range(false)
+                            .suffix(" samples"),
+                    );
+                } else {
+                    ui.add(
+                        egui::DragValue::from_get_set(|next| {
+                            if let Some(next) = next {
+                                settings.impact_sample = sample_at(next).min(last_sample);
+                            }
+                            milliseconds(settings.impact_sample)
+                        })
+                        .range(0.0..=milliseconds(last_sample))
+                        .speed(1.0)
+                        .max_decimals(2)
+                        .suffix(" ms"),
+                    )
+                    .on_hover_text("Time from the start of the file to the hit");
+                }
                 ui.end_row();
                 ui.label("Gain");
                 ui.add(
@@ -266,11 +492,21 @@ impl SoundCueDialog {
                 );
                 ui.end_row();
                 ui.label("Fade out");
-                ui.add(
-                    egui::DragValue::new(&mut settings.fade_out_frames.0)
-                        .range(0..=longest_fade)
-                        .suffix(" frames"),
-                );
+                if settings.exact {
+                    ui.add_enabled(
+                        samples.is_some(),
+                        egui::DragValue::new(&mut settings.fade_out_samples)
+                            .range(0..=samples.unwrap_or(u64::MAX))
+                            .clamp_existing_to_range(false)
+                            .suffix(" samples"),
+                    );
+                } else {
+                    ui.add(
+                        egui::DragValue::new(&mut settings.fade_out_frames.0)
+                            .range(0..=longest_fade)
+                            .suffix(" frames"),
+                    );
+                }
                 ui.end_row();
             });
     }

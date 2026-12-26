@@ -140,6 +140,7 @@ pub(crate) fn source_fingerprint_observed(
     path: &Path,
     observer: &dyn ProbeObserver,
 ) -> Result<MediaSourceFingerprint, MediaError> {
+    use std::os::unix::fs::MetadataExt as _;
     if !observer.observe(ProbeEvent::HashedBytes(0)) {
         return Err(MediaError::Cancelled);
     }
@@ -162,7 +163,20 @@ pub(crate) fn source_fingerprint_observed(
             path.display()
         ))
     })?;
-    if metadata_changed(&metadata, &after) {
+    // An atomic replacement can leave the open descriptor unchanged. Verify
+    // that the location still names that recording before publishing the hash.
+    crate::locator::check()?;
+    let current = fs::metadata(path).map_err(|error| {
+        MediaError::Backend(format!(
+            "could not confirm {} after fingerprinting: {error}",
+            path.display()
+        ))
+    })?;
+    if metadata_changed(&metadata, &after)
+        || metadata_changed(&after, &current)
+        || (metadata.dev(), metadata.ino()) != (current.dev(), current.ino())
+        || (metadata.ctime(), metadata.ctime_nsec()) != (current.ctime(), current.ctime_nsec())
+    {
         return Err(MediaError::Backend(format!(
             "media {} changed while fingerprinting",
             path.display()
@@ -222,6 +236,31 @@ mod tests {
         let hash = sha256_file(&path).unwrap();
         assert_eq!(fingerprint.byte_len, Some(13));
         assert_eq!(fingerprint.content_sha256.as_deref(), Some(hash.as_str()));
+    }
+
+    #[test]
+    fn a_replacement_during_hashing_does_not_verify_the_previous_recording() {
+        struct Replace<'a>(&'a Path, &'a Path);
+        impl ProbeObserver for Replace<'_> {
+            fn observe(&self, event: ProbeEvent) -> bool {
+                if matches!(event, ProbeEvent::HashedBytes(1..)) {
+                    fs::rename(self.0, self.1).unwrap();
+                }
+                true
+            }
+        }
+        // Move the symlink so the opened file itself keeps all its metadata.
+        let dir = crate::test_support::TempDirectory::new("changed-source");
+        let original = dir.path("original.wav");
+        let replacement = dir.path("replacement.wav");
+        let link = dir.path("current.wav");
+        fs::write(&original, b"first").unwrap();
+        fs::write(&replacement, b"other").unwrap();
+        std::os::unix::fs::symlink(&original, &link).unwrap();
+        let result = source_fingerprint_observed(&link, &Replace(&replacement, &link));
+        assert_eq!(fs::read(&link).unwrap(), b"other");
+        assert!(matches!(result, Err(MediaError::Backend(message)) if message.contains("changed")));
+        assert_eq!(source_fingerprint(&link).unwrap().byte_len, Some(5));
     }
 
     #[test]

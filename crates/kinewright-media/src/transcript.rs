@@ -11,11 +11,12 @@ use crossbeam_channel::unbounded;
 use kinewright_core::{
     AssetId, AssetTranscript, Document, ExportCancellation, FrameRounding, MediaAsset, MediaError,
     MediaKind, Rational, TimeCode, TimelineTranscriptWord, TranscriptStatus, TranscriptWord,
-    map_frames_with_rounding, map_source_range_to_project,
+    map_frames_with_rounding,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    derived::projection::{AudioProjection, ProjectedSpan},
     derived_cache::{
         CacheDirectory, CancellationRegistry, JsonCache, StatusReporter, cache_root, spawn_worker,
     },
@@ -871,89 +872,35 @@ where
     let mut words = Vec::new();
     for track in &document.tracks {
         for clip in &track.clips {
-            if !clip.content.is_media() {
-                continue;
-            }
-            if !clip.plays_in_real_time() || clip.picture_only {
-                continue;
-            }
-            let Some(asset) = document.asset(clip.asset) else {
+            let Some(projection) = AudioProjection::new(document, clip)? else {
                 continue;
             };
-            // MO1 R8: stills carry no transcript — skipped like M23's
-            // speeded clips, not mapped.
-            if asset.kind == MediaKind::Image {
-                continue;
-            }
+            let asset = projection.asset;
             let transcript = transcripts
                 .entry(asset.id)
                 .or_insert_with(|| transcript_for(asset));
             let Some(transcript) = transcript else {
                 continue;
             };
-            let clip_duration =
-                map_source_range_to_project(clip.source_range.clone(), asset.fps, document.fps)
-                    .map_err(|error| MediaError::Backend(error.to_string()))?;
-            let clip_end = clip
-                .timeline_start
-                .checked_add(clip_duration)
-                .ok_or_else(|| MediaError::Backend("timeline position overflowed".to_owned()))?;
-            if clip.timeline_start >= requested.end || clip_end <= requested.start {
+            if !projection.overlaps(&requested) {
                 continue;
             }
             for word in &transcript.words {
-                let source_start = word.source_start.max(clip.source_range.start);
-                let source_end = word.source_end.min(clip.source_range.end);
-                if source_end <= source_start {
+                let Some(ProjectedSpan { source, project }) =
+                    projection.span(&(word.source_start..word.source_end), &requested)?
+                else {
                     continue;
-                }
-                let start_offset = source_start
-                    .checked_sub(clip.source_range.start)
-                    .ok_or_else(|| MediaError::Backend("source position underflowed".to_owned()))?;
-                let end_offset = source_end
-                    .checked_sub(clip.source_range.start)
-                    .ok_or_else(|| MediaError::Backend("source position underflowed".to_owned()))?;
-                let mapped_start = map_frames_with_rounding(
-                    start_offset,
-                    asset.fps,
-                    document.fps,
-                    FrameRounding::Floor,
-                )
-                .map_err(|error| MediaError::Backend(error.to_string()))?;
-                let mapped_end = map_frames_with_rounding(
-                    end_offset,
-                    asset.fps,
-                    document.fps,
-                    FrameRounding::Ceil,
-                )
-                .map_err(|error| MediaError::Backend(error.to_string()))?;
-                let project_start =
-                    clip.timeline_start
-                        .checked_add(mapped_start)
-                        .ok_or_else(|| {
-                            MediaError::Backend("timeline position overflowed".to_owned())
-                        })?;
-                let project_end = clip
-                    .timeline_start
-                    .checked_add(mapped_end)
-                    .ok_or_else(|| MediaError::Backend("timeline position overflowed".to_owned()))?
-                    .min(clip_end);
-                if project_end <= requested.start
-                    || project_start >= requested.end
-                    || project_end <= project_start
-                {
-                    continue;
-                }
+                };
                 words.push(TimelineTranscriptWord {
                     text: word.text.clone(),
                     speaker: word.speaker.clone(),
                     asset: asset.id,
                     track: track.id,
                     clip: clip.id,
-                    source_start,
-                    source_end,
-                    project_start,
-                    project_end,
+                    source_start: source.start,
+                    source_end: source.end,
+                    project_start: project.start,
+                    project_end: project.end,
                 });
             }
         }
@@ -1921,7 +1868,7 @@ mod tests {
             color_description: kinewright_core::ColorDescription::default(),
             assumed_from: None,
         };
-        let clip_duration = map_source_range_to_project(
+        let clip_duration = kinewright_core::map_source_range_to_project(
             TimeCode(10)..TimeCode(40),
             source_fps,
             Rational::new(30, 1).unwrap(),
