@@ -386,9 +386,9 @@ fn peak_generated_layers(
 }
 
 /// Delivery mixes root segments in sequence. Inside one shot the mixer
-/// retains a private gain table per enabled run, including each use of a
-/// nested shot. Count the full child even for a trim or a muted track.
-fn sample_gain_bytes(
+/// can retain a gain table and synthesis buffers per enabled run, including
+/// each use of a nested shot. Count the full child even for a trim or mute.
+fn sample_processing_bytes(
     timeline: Timeline<'_>,
     nested: bool,
     shots: &mut HashMap<CompositeId, u64>,
@@ -396,9 +396,22 @@ fn sample_gain_bytes(
     let mut total = 0_u64;
     for clip in timeline.tracks.iter().flat_map(|track| &track.clips) {
         let bytes = match &clip.content {
-            ClipContent::SampleAudio(audio) => audio.envelope().map_or(0, |shape| {
-                (shape.gain.len() as u64).saturating_mul(size_of::<(u64, f32)>() as u64)
-            }),
+            ClipContent::SampleAudio(audio) => {
+                let gains = audio.envelope().map_or(0, |shape| {
+                    (shape.gain.len() as u64).saturating_mul(size_of::<(u64, f32)>() as u64)
+                });
+                let synthesis = audio.spectral_repair().is_some_and(|repair| {
+                    repair.enabled
+                        && repair.attenuation_tenth_db != 0
+                        && repair.frames.start < audio.source.end
+                        && audio.source.start < repair.frames.end
+                });
+                if synthesis {
+                    gains.saturating_add(crate::audio::SPECTRAL_REPAIR_BYTES)
+                } else {
+                    gains
+                }
+            }
             ClipContent::Composite(id) => {
                 if let Some(known) = shots.get(id) {
                     *known
@@ -406,7 +419,7 @@ fn sample_gain_bytes(
                     let Some(shot) = timeline.project.composite_timeline(*id) else {
                         return u64::MAX;
                     };
-                    let bytes = sample_gain_bytes(shot, true, shots);
+                    let bytes = sample_processing_bytes(shot, true, shots);
                     shots.insert(*id, bytes);
                     bytes
                 }
@@ -480,7 +493,7 @@ fn working_bytes(document: &Document, settings: &ExportSettings, staging: u64) -
     .saturating_add(8);
     let mux = staging.saturating_add(mux_entries.saturating_mul(512));
     audio
-        .saturating_add(sample_gain_bytes(
+        .saturating_add(sample_processing_bytes(
             document.timeline(),
             false,
             &mut HashMap::new(),
