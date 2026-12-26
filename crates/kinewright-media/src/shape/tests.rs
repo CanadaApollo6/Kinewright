@@ -7,6 +7,8 @@
 //! - The CPU reference against the same shape filled in by counting points:
 //!   0.06 of a pixel's coverage for 99 of 100 pixels an edge crosses, and 0.25
 //!   at a sharp corner, which a distance rounds off.
+//!   Counting is in `tests/counted.rs`, and holds for shapes that are turned,
+//!   stretched unevenly and slanted.
 //! - A 360p frame against the 4K one averaged down: 0.02 on average over the
 //!   pixels an edge crosses, and 0.1 at the worst.
 
@@ -17,9 +19,12 @@ use kinewright_core::{
     ShapeKind, TimeCode, TrackId, TrackMatte,
 };
 
+mod counted;
+mod shader;
+
 use super::ShapeParams;
 use crate::{
-    compositor::params_for,
+    compositor::{CompositorInput, CompositorLayer, LayerMode, params_for, twin},
     gpu_test_support::fixture_gpu_or_skip,
     mo2_fixtures::{
         BLUE, GREY, H, ORANGE, W, adjustment, assert_r27, clip, document, document_sized, effect,
@@ -27,11 +32,10 @@ use crate::{
     },
     mo3_fixtures::{ONE_STEP, difference, grouped, working},
     render::FrameRenderer,
-    shape_reference,
     timeline::TransitionRenderParams,
 };
 
-const KINDS: [ShapeKind; 8] = [
+const KINDS: [ShapeKind; 9] = [
     ShapeKind::Rectangle,
     ShapeKind::Ellipse,
     ShapeKind::Polygon { sides: 3 },
@@ -45,6 +49,10 @@ const KINDS: [ShapeKind; 8] = [
     ShapeKind::Line {
         start: LineEnd::Round,
         end: LineEnd::Flat,
+    },
+    ShapeKind::Line {
+        start: LineEnd::Arrow,
+        end: LineEnd::Arrow,
     },
 ];
 
@@ -143,6 +151,10 @@ fn shapes_of_any_size_are_drawn_like_the_reference() {
             (6_000, 6_000, 50_000, 0),
             (8_000, 3_000, 1_500, 1_000),
             (0, 5_000, 100, 100),
+            (5_000, 0, 100, 100),
+            (100_000, 1, 0, 5),
+            (100_000, 10, 50_000, 5),
+            (1, 100_000, 0, 20_000),
         ] {
             let look = look(&[
                 (SHAPE_WIDTH, width),
@@ -154,7 +166,8 @@ fn shapes_of_any_size_are_drawn_like_the_reference() {
             let label = format!("{kind:?} {width} by {height}, {radius}, {outline}");
             let frame = document(vec![plate(), shape(2, kind, look, vec![turned()])]);
             let image = matched(&mut r, &frame, 4, &label);
-            if width == 0 || (outline == 0 && kind.is_line()) {
+            let flat = if kind.is_line() { outline } else { height };
+            if width == 0 || flat == 0 {
                 assert_eq!(image, nothing, "{label}");
             }
         }
@@ -217,6 +230,39 @@ fn shapes_blend_fade_and_crop_like_the_reference() {
     let others = vec![crop, effect(3, "mask", &mask), grade];
     let frame = document(vec![plate(), shape(2, kind, rich(10_000), others)]);
     matched(&mut r, &frame, 4, "cropped, masked and graded");
+}
+
+/// Every kind of picture work a clip can carry also works on a shape.
+#[test]
+fn shapes_are_keyed_and_graded_like_the_reference() {
+    let Some(mut r) = renderer() else {
+        return;
+    };
+    let [red, green, blue] = BLUE.map(i64::from);
+    let keyed = [
+        ("key_red", red),
+        ("key_green", green),
+        ("key_blue", blue),
+        ("threshold_percent", 20),
+    ];
+    let nodes = [
+        effect(5, "chroma_key", &keyed),
+        effect(5, "color_wheels", &[("gain_red_thousandths", 1_600)]),
+        effect(5, "look_lut", &[("preset_token", 2)]),
+    ];
+    for kind in KINDS {
+        let whole = document(vec![plate(), shape(2, kind, rich(10_000), vec![])]);
+        let whole = working(&mut r, &whole, 4);
+        for node in &nodes {
+            let label = format!("{kind:?} with {}", node.name);
+            let frame = document(vec![
+                plate(),
+                shape(2, kind, rich(10_000), vec![node.clone()]),
+            ]);
+            let image = matched(&mut r, &frame, 4, &label);
+            assert!(difference(&image, &whole) > 0.02, "{label} did nothing");
+        }
+    }
 }
 
 #[test]
@@ -391,188 +437,6 @@ fn edges_are_smooth_at_4k_and_in_a_360p_preview() {
     }
 }
 
-/// A closed shape's edge as many short steps, made without the code under test:
-/// each point and how far along the edge it is.
-fn walk(kind: ShapeKind, size: [f64; 2], radius: f64) -> Vec<([f64; 2], f64)> {
-    use std::f64::consts::{FRAC_PI_2, TAU};
-    const STEPS: u32 = 400;
-    let share = |step: u32| f64::from(step) / f64::from(STEPS);
-    let [w, h] = size.map(|side| side / 2.0);
-    let points: Vec<[f64; 2]> = match kind {
-        ShapeKind::Ellipse => (0..STEPS)
-            .map(|step| (share(step) * TAU).sin_cos())
-            .map(|(sin, cos)| [w * sin, -h * cos])
-            .collect(),
-        ShapeKind::Rectangle => {
-            // Each side and the round corner after it, from the top left.
-            let quarter = STEPS / 4;
-            let part = |corner: [f64; 2], turn: f64, from: [f64; 2]| {
-                let half = quarter / 2;
-                let ratio = move |step: u32| f64::from(step) / f64::from(half);
-                let to = [
-                    corner[0] + radius * turn.sin(),
-                    corner[1] - radius * turn.cos(),
-                ];
-                let straight = (0..half).map(move |step| {
-                    [0, 1].map(|axis| from[axis] + (to[axis] - from[axis]) * ratio(step))
-                });
-                let arc = (0..half).map(move |step| {
-                    let (sin, cos) = (turn + FRAC_PI_2 * ratio(step)).sin_cos();
-                    [corner[0] + radius * sin, corner[1] - radius * cos]
-                });
-                straight.chain(arc)
-            };
-            let (x, y) = (w - radius, h - radius);
-            part([x, -y], 0.0, [-x, -h])
-                .chain(part([x, y], FRAC_PI_2, [w, -y]))
-                .chain(part([-x, y], 2.0 * FRAC_PI_2, [x, h]))
-                .chain(part([-x, -y], 3.0 * FRAC_PI_2, [-w, y]))
-                .collect()
-        }
-        ShapeKind::Polygon { sides: 4 } => {
-            let corners = [[0.0, -h], [w, 0.0], [0.0, h], [-w, 0.0]];
-            (0..STEPS)
-                .map(|step| {
-                    let from = (step * 4 / STEPS) as usize;
-                    let at = share(step) * 4.0 - f64::from(step * 4 / STEPS);
-                    let (from, to) = (corners[from], corners[(from + 1) % 4]);
-                    [0, 1].map(|axis| from[axis] + (to[axis] - from[axis]) * at)
-                })
-                .collect()
-        }
-        _ => unreachable!("not walked"),
-    };
-    let mut along = 0.0;
-    (0..points.len())
-        .map(|index| {
-            let (point, next) = (points[index], points[(index + 1) % points.len()]);
-            let here = (point, along);
-            along += (next[0] - point[0]).hypot(next[1] - point[1]);
-            here
-        })
-        .collect()
-}
-
-/// How much of a pixel is outline and how much is fill, by counting points.
-fn counted(edge: &[([f64; 2], f64)], pixel: [f64; 2], thickness: f64, drawn: f64) -> [f64; 2] {
-    let (last, first) = (edge[edge.len() - 1], edge[0]);
-    let whole = last.1 + (last.0[0] - first.0[0]).hypot(last.0[1] - first.0[1]);
-    let middle = pixel.map(|at| at + 0.5);
-    let gap = (edge.iter())
-        .map(|(point, _)| (middle[0] - point[0]).hypot(middle[1] - point[1]))
-        .fold(f64::INFINITY, f64::min);
-    // One point is enough where no edge comes near.
-    let points = if gap > thickness + 1.0 { 1 } else { 256 };
-    let mut found = [0.0; 2];
-    for index in 0..points {
-        // No two of these share a row or a column, so an edge along either
-        // crosses them one at a time.
-        let across = (f64::from(index) + 0.5) / f64::from(points);
-        let down = (f64::from(index) * 0.618_033_988_75 + 0.5).fract();
-        let p = [pixel[0] + across, pixel[1] + down];
-        let mut inside = false;
-        let mut nearest = (f64::INFINITY, 0.0);
-        for (at, (a, along)) in edge.iter().enumerate() {
-            let b = edge[(at + 1) % edge.len()].0;
-            if (a[1] > p[1]) != (b[1] > p[1])
-                && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]
-            {
-                inside = !inside;
-            }
-            let side = [b[0] - a[0], b[1] - a[1]];
-            let length = side[0].hypot(side[1]).max(1e-12);
-            let at = ((p[0] - a[0]) * side[0] + (p[1] - a[1]) * side[1]) / length;
-            let at = at.clamp(0.0, length);
-            let on = [0, 1].map(|axis| a[axis] + side[axis] * at / length);
-            let gap = (p[0] - on[0]).hypot(p[1] - on[1]);
-            if gap < nearest.0 {
-                nearest = (gap, along + at);
-            }
-        }
-        if inside {
-            let outlined = nearest.0 <= thickness && nearest.1 <= whole * drawn;
-            found[usize::from(!outlined)] += 1.0 / f64::from(points);
-        }
-    }
-    found
-}
-
-#[test]
-fn the_reference_agrees_with_counting_points() {
-    const SIZE: (u32, u32) = (72, 48);
-    let origin = [36.0, 24.0];
-    // Red outline, green fill: each is then its own channel's coverage.
-    let colors = [
-        ("fill_red", 0),
-        ("fill_blue", 0),
-        ("outline_green", 0),
-        ("outline_blue", 0),
-    ];
-    for (kind, width, height, radius, outline, drawn) in [
-        (ShapeKind::Rectangle, 9_100, 6_300, 1_700, 900, 10_000),
-        (ShapeKind::Rectangle, 9_100, 6_300, 1_700, 900, 6_100),
-        (ShapeKind::Rectangle, 8_700, 8_700, 4_350, 700, 7_300),
-        (ShapeKind::Ellipse, 11_300, 6_700, 0, 800, 10_000),
-        (ShapeKind::Ellipse, 11_300, 6_700, 0, 800, 3_300),
-        (ShapeKind::Ellipse, 13_000, 2_600, 0, 300, 8_200),
-        (
-            ShapeKind::Polygon { sides: 4 },
-            11_300,
-            8_300,
-            0,
-            900,
-            10_000,
-        ),
-        (
-            ShapeKind::Polygon { sides: 4 },
-            11_300,
-            8_300,
-            0,
-            900,
-            5_600,
-        ),
-    ] {
-        let parameters: Vec<_> = [
-            (SHAPE_WIDTH, width),
-            (SHAPE_HEIGHT, height),
-            (SHAPE_CORNER_RADIUS, radius),
-            (SHAPE_OUTLINE_WIDTH, outline),
-            (SHAPE_DRAWN, drawn),
-        ]
-        .into_iter()
-        .chain(colors)
-        .collect();
-        let effects = [effect(1, SHAPE_EFFECT, &parameters)];
-        let mut layer = params_for(&effects, TransitionRenderParams::default());
-        layer.frame_aspect = 48.0 / 72.0;
-        let drawn_as = ShapeParams::new(kind, &effects, &layer, SIZE);
-        let pixels = |value: i64| f64::from(i32::try_from(value).unwrap()) * 48.0 / 10_000.0;
-        let edge = walk(kind, [pixels(width), pixels(height)], pixels(radius));
-        let (mut crossed, mut off, mut worst) = (0, 0, 0.0_f64);
-        for y in 0..48_u32 {
-            for x in 0..72_u32 {
-                let corner = [f64::from(x) - origin[0], f64::from(y) - origin[1]];
-                let share = f64::from(i32::try_from(drawn).unwrap()) / 10_000.0;
-                let expected = counted(&edge, corner, pixels(outline), share);
-                let [red, green, _, alpha] =
-                    shape_reference::color(&drawn_as, [x as usize, y as usize]).map(f64::from);
-                let error = [red * alpha - expected[0], green * alpha - expected[1]]
-                    .into_iter()
-                    .fold(0.0, |worst: f64, error| worst.max(error.abs()));
-                worst = worst.max(error);
-                if expected.iter().any(|share| *share > 0.0 && *share < 1.0) {
-                    crossed += 1;
-                    off += u32::from(error > 0.06);
-                }
-            }
-        }
-        let label = format!("{kind:?} {width} by {height} drawn {drawn}");
-        println!("SHAPE_COUNTED {label};crossed={crossed};off={off};worst={worst:.3}");
-        assert!(worst <= 0.25, "{label}: {worst}");
-        assert!(off * 100 <= crossed, "{label}: {off} of {crossed}");
-    }
-}
-
 #[test]
 fn a_new_raster_size_keeps_the_proportions() {
     let look = [rich(10_000)];
@@ -583,4 +447,40 @@ fn a_new_raster_size_keeps_the_proportions() {
         assert!((small[2] * 6.0 - large[2]).abs() < 1e-2);
     }
     assert_eq!(small.fill, large.fill);
+}
+
+/// A shape in a stack of pictures that are linear already, or that are not.
+struct Drawn<const LINEAR: bool>;
+
+impl<const LINEAR: bool> CompositorInput for Drawn<LINEAR> {
+    const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+    const BYTES_PER_PIXEL: u32 = 4;
+    const LINEAR: bool = LINEAR;
+    fn width(&self) -> u32 {
+        W
+    }
+    fn height(&self) -> u32 {
+        H
+    }
+    fn upload_bytes(&self) -> Vec<u8> {
+        unreachable!("a shape has no picture")
+    }
+    fn shape(&self) -> Option<ShapeKind> {
+        Some(ShapeKind::Ellipse)
+    }
+}
+
+/// A shape's colours are linear whatever the pictures around it are.
+#[test]
+fn the_twin_never_decodes_a_shape() {
+    fn drawn<const LINEAR: bool>() -> Vec<f32> {
+        let layer = CompositorLayer {
+            frame: &Drawn::<LINEAR>,
+            effects: &[rich(10_000)],
+            transition: TransitionRenderParams::default(),
+            mode: LayerMode::NORMAL,
+        };
+        twin::render_working((W, H), &[layer], None).unwrap().pixels
+    }
+    assert_eq!(drawn::<false>(), drawn::<true>());
 }

@@ -493,7 +493,6 @@ fn render_sampled<F: CompositorInput>(
         }
         let adjustment = matches!(layer.mode.role, LayerRole::Adjustment);
         let mut p = params_for(layer.effects, layer.transition);
-        p.input_linear = f32::from(u8::from(F::LINEAR || adjustment));
         p.legacy_stage_active = f32::from(u8::from(legacy_stage_active(layer.effects)));
         p.frame_aspect = h / w;
         p.blend_mode = blend_word(layer.mode.blend);
@@ -502,6 +501,7 @@ fn render_sampled<F: CompositorInput>(
             .map_err(|error| MediaError::Backend(error.to_string()))?;
         let shape =
             (layer.frame.shape()).map(|kind| ShapeParams::new(kind, layer.effects, &p, resolution));
+        p.input_linear = f32::from(u8::from(F::LINEAR || adjustment || shape.is_some()));
         let source = if adjustment || shape.is_some() {
             d0
         } else {

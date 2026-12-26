@@ -20,6 +20,9 @@ const NOTHING: f64 = 3.0;
 
 type Vec4 = [f32; 4];
 
+/// A rectangle's corners, clockwise from the top left.
+const SQUARE: [[f64; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+
 /// `ShapeParams` of `shape.wgsl`, field for field.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct ShapeParams {
@@ -46,15 +49,24 @@ impl ShapeParams {
         frame: (u32, u32),
     ) -> Self {
         let look = &ShapeLook::of(effects);
+        let rows = Inverse::of(layer, [frame.0, frame.1].map(f64::from));
+        // A dip to a colour covers the frame, as it does for a title.
+        let least = if layer.fade_mix > 0.0 { 1.0 } else { 0.0 };
+        Self::placed(kind, look, &rows, frame, least)
+    }
+
+    /// The same with the way back from the screen given, and a quad that covers
+    /// at least this much of the frame.
+    fn placed(
+        kind: ShapeKind,
+        look: &ShapeLook,
+        rows: &Inverse,
+        frame: (u32, u32),
+        least: f64,
+    ) -> Self {
         let mut geometry = Geometry::of(kind, look, frame);
-        let size = [f64::from(frame.0), f64::from(frame.1)];
-        let rows = Inverse::of(layer, size);
-        let extent = if layer.fade_mix > 0.0 {
-            // A dip to a colour covers the frame, as it does for a title.
-            [0, 1].map(|axis| rows.quad(&geometry, size, axis).max(1.0))
-        } else {
-            [0, 1].map(|axis| rows.quad(&geometry, size, axis))
-        };
+        let size = [frame.0, frame.1].map(f64::from);
+        let extent = [0, 1].map(|axis| rows.quad(&geometry, size, axis).max(least));
         let row = |axis: usize| {
             let [x, y, shift] = rows.0[axis];
             vec4([x, y, shift, extent[axis]])
@@ -109,11 +121,12 @@ fn share(basis_points: i64) -> f64 {
     f64::from(i32::try_from(basis_points).unwrap_or(10_000)) / 10_000.0
 }
 
-/// Screen pixels to the shape's own, whose zero is the middle of the frame.
-/// This undoes the vertex stage's transform.
+/// Screen pixels to the shape's own, whose zero is the middle of the frame:
+/// two rows, each with its shift. Any turn, stretch or slant will do.
 struct Inverse([[f64; 3]; 2]);
 
 impl Inverse {
+    /// This undoes the vertex stage's transform.
     fn of(layer: &LayerParams, [width, height]: [f64; 2]) -> Self {
         let scale = [layer.scale_x, layer.scale_y].map(f64::from);
         if scale.contains(&0.0) {
@@ -162,12 +175,8 @@ impl Geometry {
             _ if size.contains(&0.0) => None,
             ShapeKind::Line { start, end } => line([start, end], size[0], thickness, drawn),
             ShapeKind::Ellipse => Some(ellipse(size, thickness, drawn)),
-            ShapeKind::Rectangle => {
-                let square = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
-                Some(rounded(&square, size, look, frame))
-            }
-            ShapeKind::Polygon { sides } => {
-                Some(rounded(&regular(usize::from(sides)), size, look, frame))
+            ShapeKind::Rectangle | ShapeKind::Polygon { .. } => {
+                Some(rounded(kind, size, look, frame))
             }
         };
         let nothing = || ShapeParams {
@@ -181,47 +190,13 @@ impl Geometry {
     }
 }
 
-/// The outline of a closed shape: its thickness, the shape's shorter side,
-/// where it stops along the edge, and the length of the whole edge.
-fn outline(thickness: f64, size: [f64; 2], stop: f64, whole: f64) -> Vec4 {
-    let shorter = size[0].min(size[1]);
-    vec4([thickness.min(shorter), shorter, stop, whole])
-}
-
-/// The corners of a polygon of equal sides, clockwise from the one at the top,
-/// stretched to reach from -1 to 1 both ways.
-fn regular(sides: usize) -> Vec<[f64; 2]> {
-    let turn = std::f64::consts::TAU / f64::from(u32::try_from(sides).unwrap_or(u32::MAX));
-    let points: Vec<[f64; 2]> = (0..sides)
-        .scan(0.0, |angle: &mut f64, _| {
-            let point = [angle.sin(), -angle.cos()];
-            *angle += turn;
-            Some(point)
-        })
-        .collect();
-    let reach = |axis: usize| {
-        let values = points.iter().map(|point| point[axis]);
-        let low = values.clone().fold(f64::INFINITY, f64::min);
-        (low, values.fold(f64::NEG_INFINITY, f64::max))
-    };
-    let bounds = [reach(0), reach(1)];
-    (points.iter())
-        .map(|point| {
-            [0, 1].map(|axis| {
-                let (low, high) = bounds[axis];
-                (point[axis] - low) / (high - low) * 2.0 - 1.0
-            })
-        })
-        .collect()
-}
-
-/// A convex shape with these corners, clockwise on screen, each rounded by the
-/// look's radius or by the largest one that fits.
-fn rounded(unit: &[[f64; 2]], size: [f64; 2], look: &ShapeLook, frame: (u32, u32)) -> ShapeParams {
-    let count = unit.len();
-    let points: Vec<[f64; 2]> = (unit.iter())
+/// A rectangle or polygon with each corner rounded by the look's radius, or by
+/// the largest one that fits.
+fn rounded(kind: ShapeKind, size: [f64; 2], look: &ShapeLook, frame: (u32, u32)) -> ShapeParams {
+    let points: Vec<[f64; 2]> = (kind.corners().iter())
         .map(|[x, y]| [x * size[0] / 2.0, y * size[1] / 2.0])
         .collect();
+    let count = points.len();
     let sides: Vec<([f64; 2], f64)> = (0..count)
         .map(|index| {
             let (from, to) = (points[index], points[(index + 1) % count]);
@@ -235,31 +210,24 @@ fn rounded(unit: &[[f64; 2]], size: [f64; 2], look: &ShapeLook, frame: (u32, u32
     let turns: Vec<f64> = (0..count)
         .map(|index| {
             let (a, b) = (sides[before(index)].0, sides[index].0);
-            (a[0] * b[1] - a[1] * b[0]).atan2(a[0] * b[0] + a[1] * b[1])
+            (a[0] * b[1] - a[1] * b[0]).atan2(dot(a, b))
         })
         .collect();
     // A corner takes this much off each side it touches, for a radius of one.
     let taken = |index: usize| (turns[index] / 2.0).tan();
-    let largest = (0..count)
-        .map(|index| sides[index].1 / (taken(index) + taken((index + 1) % count)))
-        .fold(f64::INFINITY, f64::min);
+    let largest = kind.largest_corner_radius(size);
     let radius = length_in(look.corner_radius, frame).min(largest);
 
     let mut params = ShapeParams {
-        kind: vec4([
-            CORNERS,
-            f64::from(u32::try_from(count).unwrap_or(0)),
-            0.0,
-            0.0,
-        ]),
-        measure: vec4([radius, 0.0, 0.0, 0.0]),
+        kind: vec4([CORNERS, whole(count), 0.0, 0.0]),
         ..ShapeParams::default()
     };
+    // Where each side starts along the edge, and how long it is.
+    let mut spans = Vec::with_capacity(count);
     let mut along = 0.0;
     for index in 0..count {
-        let arc = radius * turns[index];
         if index > 0 {
-            along += arc;
+            along += radius * turns[index];
         }
         let (normal, length) = sides[index];
         let direction = [-normal[1], normal[0]];
@@ -267,29 +235,54 @@ fn rounded(unit: &[[f64; 2]], size: [f64; 2], look: &ShapeLook, frame: (u32, u32
         let middle = [0, 1].map(|axis| {
             points[index][axis] + direction[axis] * radius * taken(index) - normal[axis] * radius
         });
-        params.corners[index] = vec4([middle[0], middle[1], along, arc]);
-        params.sides[index] = vec4([normal[0], normal[1], left, 0.0]);
+        params.corners[index] = vec4([middle[0], middle[1], along, radius]);
+        params.sides[index] = vec4([normal[0], normal[1], dot(points[index], normal), left]);
+        spans.push((along, left, dot(middle, direction)));
         along += left;
     }
-    let whole = along + radius * turns[0];
-    let thickness = length_in(look.outline_width, frame);
-    params.outline = outline(thickness, size, whole * share(look.drawn), whole);
+    let edge = along + radius * turns[0];
+    let stop = edge * share(look.drawn);
+    // The side the drawn part stops on and where, or the corner and which way
+    // the edge faces there.
+    let on_side =
+        (spans.iter()).position(|(start, left, _)| (0.0..=*left).contains(&(stop - start)));
+    params.measure = if let Some(side) = on_side {
+        let (start, _, from) = spans[side];
+        vec4([whole(side), from + stop - start, 0.0, 0.0])
+    } else {
+        let corner = (1..count).find(|index| stop < spans[*index].0).unwrap_or(0);
+        let end = if corner > 0 { spans[corner].0 } else { edge };
+        let [x, y] = sides[corner].0;
+        let (sin, cos) = ((stop - end) / radius).sin_cos();
+        vec4([
+            whole(MAX_CORNERS + corner),
+            x * cos - y * sin,
+            x * sin + y * cos,
+            0.0,
+        ])
+    };
+    params.outline = vec4([length_in(look.outline_width, frame), 0.0, stop, edge]);
     params
+}
+
+fn dot(a: [f64; 2], b: [f64; 2]) -> f64 {
+    a[0] * b[0] + a[1] * b[1]
+}
+
+fn whole(count: usize) -> f64 {
+    f64::from(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
 /// An ellipse. Places along its edge are angles of the circle it was stretched
 /// from, clockwise from the top.
 fn ellipse(size: [f64; 2], thickness: f64, drawn: f64) -> ShapeParams {
     let half = size.map(|side| side / 2.0);
+    let stop = ellipse_angle(half, drawn);
+    let (sin, cos) = stop.sin_cos();
     ShapeParams {
         kind: vec4([ELLIPSE, 0.0, 0.0, 0.0]),
-        measure: vec4([half[0], half[1], 0.0, 0.0]),
-        outline: outline(
-            thickness,
-            size,
-            ellipse_angle(half, drawn),
-            std::f64::consts::TAU,
-        ),
+        measure: vec4([half[0], half[1], sin, -cos]),
+        outline: vec4([thickness, 0.0, stop, std::f64::consts::TAU]),
         ..ShapeParams::default()
     }
 }
@@ -338,21 +331,41 @@ fn line(ends: [LineEnd; 2], length: f64, thickness: f64, drawn: f64) -> Option<S
     let half_width = units(ARROW_HEAD_WIDTH) * scale / 2.0;
     let (from, to) = (-length / 2.0, there - length / 2.0);
     let mut params = ShapeParams {
-        kind: vec4([LINE, 0.0, 0.0, 0.0]),
+        kind: vec4([LINE, 0.0, heads[0], heads[1]]),
         ..ShapeParams::default()
     };
     if scale >= 1.0 {
         // The line runs half way into a head, where the head is still wider.
         let body = [from + heads[0] * head / 2.0, to - heads[1] * head / 2.0];
-        params.measure = vec4([body[0], body[1], thickness / 2.0, 0.0]);
-    }
-    for (index, (tip, back)) in [(from, 1.0), (to, -1.0)].into_iter().enumerate() {
-        if heads[index] > 0.0 {
-            params.corners[index] = vec4([tip, tip + back * head, half_width, 0.0]);
+        let half = [(body[1] - body[0]) / 2.0, thickness / 2.0];
+        let round = [0, 1].map(|end| {
+            let round = ends[end] == LineEnd::Round;
+            if round { half[0].min(half[1]) } else { 0.0 }
+        });
+        let middle = f64::midpoint(body[0], body[1]);
+        params.kind[1] = 4.0;
+        for (index, [x, y]) in SQUARE.into_iter().enumerate() {
+            let radius = round[usize::from(x > 0.0)];
+            let center = [middle + x * (half[0] - radius), y * (half[1] - radius)];
+            params.corners[index] = vec4([center[0], center[1], 0.0, radius]);
+        }
+        let sides = [
+            [0.0, -1.0, half[1]],
+            [1.0, 0.0, body[1]],
+            [0.0, 1.0, half[1]],
+            [-1.0, 0.0, -body[0]],
+        ];
+        for (index, [x, y, reach]) in sides.into_iter().enumerate() {
+            params.sides[index] = vec4([x, y, reach, 0.0]);
         }
     }
-    let round = [0, 1].map(|end| f64::from(u8::from(ends[end] == LineEnd::Round)));
-    params.corners[2] = vec4([round[0], round[1], 0.0, 0.0]);
+    for (index, (tip, facing)) in [(from, -1.0), (to, 1.0)].into_iter().enumerate() {
+        let long = half_width.hypot(head);
+        let slope = [facing * half_width / long, head / long];
+        params.sides[4 + 3 * index] = vec4([slope[0], slope[1], slope[0] * tip, 0.0]);
+        params.sides[5 + 3 * index] = vec4([slope[0], -slope[1], slope[0] * tip, 0.0]);
+        params.sides[6 + 3 * index] = vec4([-facing, 0.0, head - facing * tip, 0.0]);
+    }
     Some(params)
 }
 

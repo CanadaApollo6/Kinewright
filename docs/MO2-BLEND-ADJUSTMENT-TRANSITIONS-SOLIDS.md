@@ -1365,16 +1365,20 @@ scale, rotation and opacity stay in `transform`.
 
 ### Drawing
 
-`shape.wgsl` finds each pixel's distance to the shape in output pixels and
-turns it into coverage over one pixel, after the clip's transform. There is no
-picture to enlarge, so an edge is one pixel soft at 360p and at 4K. The shape's
-numbers go to the shader in one 496 byte buffer. Clips that are not shapes
-share one zeroed buffer, and their pixels are the same as before.
+`shape.wgsl` cuts the square of each output pixel along the edges of the shape
+and measures what is left, after the clip's transform. A curved edge is cut
+along its tangents. There is no picture to enlarge, so an edge is one pixel
+soft at 360p and at 4K. Everything is decided in output pixels, so a shape may
+be stretched unevenly or slanted by any amount, and be thinner than a pixel.
+The shape's numbers go to the shader in one 496 byte buffer. Clips that are not
+shapes share one zeroed buffer, and their pixels are the same as before.
 
 `shape_reference.rs` is the same drawing on the processor. The tests hold the
-two together, and hold the reference to a third method that shares no code with
-it: counting which of 256 points in a pixel are inside the shape. These limits
-were set before the first run.
+two together, up to the largest and flattest sizes at 4K. They hold the
+reference to a third method that shares no code with it: counting which of 256
+points in a pixel are inside the shape. That test covers every kind evenly
+scaled, unevenly scaled and slanted. These limits were set before the first
+run.
 
 | Compared | Limit |
 |---|---|
@@ -1390,11 +1394,21 @@ were set before the first run.
 ### On the picture
 
 The Shape menu sits beside the Layer menu. Choosing an entry arms it: a drag on
-the picture draws the shape, a click places one at the default size, and Escape
-puts it away. Shift makes the sides equal, or turns a line in eighths of a
-circle. A selected shape has handles for its sides, its corners and its corner
-radius, and a line has one at each end. One drag is one undo step. A handle on
-a keyed parameter writes a key at the playhead.
+the picture draws the shape, and a click places one at the default size, as
+does a drag that ends within a few points of its start. Shift makes the sides
+equal, or turns a line in eighths of a circle. A selected shape has handles for
+its sides, its corners and its corner radius, and a line has one at each end.
+One drag is one undo step. A handle on a keyed parameter writes a key.
+
+Pressing the button pauses playback, and the edit goes on the frame that was on
+screen then. Escape, leaving the window, another project or shot, a picture
+that goes away, and a deleted clip all end the drawing or the drag. What a
+handle did until then stays.
+
+In the Inspector a colour has one key per frame for its three channels. Keys
+can be moved, eased, recoloured and deleted. A new colour at the playhead gives
+every channel a key there, and a channel that had none gets keys with its old
+value on the other key frames, so their colour stays.
 
 ## R Rule→gate trace
 
