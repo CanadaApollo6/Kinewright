@@ -1,6 +1,7 @@
 use super::*;
 use kinewright_core::{AudioEdit, Operation, SampleGain};
 
+mod clock;
 mod history;
 
 fn fixture(source: &Path, lookahead: bool) -> Document {
