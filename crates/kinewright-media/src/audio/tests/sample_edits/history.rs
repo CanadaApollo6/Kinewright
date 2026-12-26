@@ -459,7 +459,7 @@ fn repaired_preroll_drives_the_limiter_in_a_trimmed_shot_at_zero() {
         clip: repaired.composites[0].tracks[0].clips[0].id,
         edit: AudioEdit::SpectralRepair {
             repair: Some(kinewright_core::SpectralCorrection {
-                frames: 0..7200,
+                frames: 0..7201,
                 band_hz: 0..24_000,
                 attenuation_tenth_db: 300,
                 enabled: true,
@@ -484,8 +484,10 @@ fn repaired_preroll_drives_the_limiter_in_a_trimmed_shot_at_zero() {
     .apply(&mut cut)
     .unwrap();
     cut.validate().unwrap();
-    for rate in [48_000, 96_000] {
-        let from = usize::try_from(frame_to_samples(TimeCode(5), rate, dry.fps)).unwrap() * 2;
+    for rate in [48_000, 96_000, 44_100] {
+        // The trim places the shot at -8008 edit samples. Its projected
+        // origin rounds down, including at 44.1 kHz.
+        let from = usize::try_from((8008 * u64::from(rate)).div_ceil(48_000)).unwrap() * 2;
         let reference = playback(&repaired, 0, rate);
         let baseline = playback(&dry, 0, rate);
         let actual = playback(&cut, 0, rate);
