@@ -6,7 +6,7 @@ use kinewright_core::{
 use super::*;
 use crate::{
     graphic_copy_ui::tests::{Bench, button},
-    shapes_ui::tests::{PICTURE, drawn_shape, image, project, stored},
+    shapes_ui::tests::{PICTURE, PLATE, drawn_shape, effect, image, project, stored},
     timeline_ui::empty_track,
 };
 
@@ -17,21 +17,6 @@ const PLACE: EffectId = EffectId(2);
 /// A shape over the plate, selected, with the playhead ten frames into it.
 pub(crate) fn bench(kind: ShapeKind, look: &[(&str, i64)], place: &[(&str, i64)]) -> Bench {
     let mut document = project();
-    let effect = |id, name: &str, values: &[(&str, i64)]| kinewright_core::Effect {
-        id,
-        name: name.to_owned(),
-        parameters: (values.iter())
-            .map(|(name, value)| {
-                (
-                    (*name).to_owned(),
-                    kinewright_core::ParamValue::Integer(*value),
-                )
-            })
-            .collect(),
-        keyframes: std::collections::BTreeMap::new(),
-        enabled: true,
-        enabled_curve: None,
-    };
     for operation in [
         Operation::AddTrack {
             track: empty_track(TrackId(2), TrackKind::Video),
@@ -93,6 +78,131 @@ const TURNED: [(&str, i64); 6] = [
     ("anchor_x_basis_points", 2_500),
 ];
 const BOX: [(&str, i64); 2] = [(SHAPE_WIDTH, 5_000), (SHAPE_HEIGHT, 3_000)];
+
+fn key(at: i64, value: i64) -> Keyframe {
+    Keyframe {
+        at: TimeCode(at),
+        value,
+        interpolation: KeyframeInterpolation::Linear,
+        tangent_in: 0,
+        tangent_out: 0,
+    }
+}
+
+// The plate moves a quarter of the picture right and turns clockwise at
+// frame 30 (frame 10 of the shape), stretching across and squeezing down.
+fn carried(kind: ShapeKind) -> Bench {
+    let mut bench = bench(kind, &BOX, &[]);
+    let mut parent = effect(
+        EffectId(1),
+        "transform",
+        &[
+            (X, 2_500),
+            ("scale_x_percent", 150),
+            ("scale_y_percent", 75),
+        ],
+    );
+    parent.keyframes.insert(
+        TURN.to_owned(),
+        AutomationCurve {
+            keyframes: vec![key(10, 0), key(30, 9_000), key(33, 0)],
+            motion: None,
+        },
+    );
+    for operation in [
+        Operation::AddEffect {
+            clip: PLATE,
+            effect: parent,
+        },
+        Operation::SetClipParent {
+            clip: SHAPE,
+            parent: Some(PLATE),
+            keep_at: None,
+            offset: None,
+        },
+    ] {
+        bench.app.send_operation(operation);
+        bench.settle();
+    }
+    assert_eq!(drawn_shape(&bench).parent_clip(), Some(PLATE));
+    bench
+}
+
+#[test]
+fn a_parented_shape_moves_by_its_body_on_screen() {
+    let mut bench = carried(ShapeKind::Ellipse);
+    let middle = image().center() + egui::vec2(160.0, 0.0);
+    bench.drag(middle, middle + egui::vec2(-13.5, 24.0), PICTURE);
+    bench.settle();
+    // The move is 16 right and 18 down before the plate carries it.
+    let place = stored(&drawn_shape(&bench), "transform");
+    assert_eq!(place.get(X), Some(&250));
+    assert_eq!(place.get(Y), Some(&500));
+}
+
+#[test]
+fn a_parented_side_uses_the_plate_at_the_press() {
+    let mut bench = carried(ShapeKind::Rectangle);
+    let right = image().center() + egui::vec2(160.0, 135.0);
+    bench.frame(vec![egui::Event::PointerMoved(right)], PICTURE);
+    bench.frame(vec![button(right, true)], PICTURE);
+    bench.app.focused_mut().position = TimeCode(33);
+    let to = right + egui::vec2(0.0, 27.0);
+    bench.frame(vec![egui::Event::PointerMoved(to)], PICTURE);
+    bench.frame(vec![button(to, false)], PICTURE);
+    bench.settle();
+    let shape = drawn_shape(&bench);
+    // The right side moved 18 in the shape's frame, its middle 9.
+    assert_eq!(stored(&shape, SHAPE_EFFECT)[SHAPE_WIDTH], 5_500);
+    assert_eq!(stored(&shape, "transform")[X], 141);
+}
+
+#[test]
+fn a_parented_corner_rounds_in_the_shapes_own_space() {
+    let mut bench = carried(ShapeKind::Rectangle);
+    let corner = image().center() + egui::vec2(200.5, -135.0);
+    let handle = corner + egui::vec2(-16.0, 16.0);
+    bench.drag(handle, handle + egui::vec2(-13.5, 27.0), PICTURE);
+    bench.settle();
+    let look = stored(&drawn_shape(&bench), SHAPE_EFFECT);
+    assert_eq!(look.get(SHAPE_CORNER_RADIUS), Some(&500));
+}
+
+#[test]
+fn a_parented_arrow_turns_around_the_end_that_stays() {
+    let mut bench = carried(ShapeKind::ARROW);
+    let middle = image().center() + egui::vec2(160.0, 0.0);
+    let end = middle + egui::vec2(0.0, 135.0);
+    let start = middle - egui::vec2(0.0, 135.0);
+    bench.drag(end, start - egui::vec2(135.0, 0.0), PICTURE);
+    bench.settle();
+    let arrow = drawn_shape(&bench);
+    let place = stored(&arrow, "transform");
+    assert_eq!(place.get(TURN), Some(&9_000));
+    assert_eq!(stored(&arrow, SHAPE_EFFECT)[SHAPE_WIDTH], 5_000);
+    assert_eq!([place[X], place[Y]], [-1_406, 2_500]);
+}
+
+#[test]
+fn a_collapsed_parent_leaves_no_shape_to_drag() {
+    let mut bench = bench(ShapeKind::Rectangle, &BOX, &[]);
+    bench.app.send_operation(Operation::SetClipParent {
+        clip: SHAPE,
+        parent: Some(PLATE),
+        keep_at: None,
+        offset: Some(kinewright_core::ParentOffset {
+            turn: [1, 0, 0, 1],
+            shift: [0; 2],
+        }),
+    });
+    bench.settle();
+    assert_eq!(drawn_shape(&bench).parent_clip(), Some(PLATE));
+    let before = bench.document();
+    let from = image().center();
+    bench.drag(from, from + egui::vec2(25.0, 0.0), PICTURE);
+    bench.settle();
+    assert_eq!(*bench.document(), *before);
+}
 
 #[test]
 fn a_side_follows_the_pointer_and_the_other_one_stays() {
@@ -158,13 +268,6 @@ fn the_round_handle_sets_the_corner_radius() {
 #[test]
 fn a_keyed_side_takes_a_key_and_leaves_other_frames_alone() {
     let mut bench = bench(ShapeKind::Rectangle, &BOX, &[]);
-    let key = |at, value| Keyframe {
-        at: TimeCode(at),
-        value,
-        interpolation: KeyframeInterpolation::Linear,
-        tangent_in: 0,
-        tangent_out: 0,
-    };
     bench.app.send_operation(Operation::SetEffectKeyframes {
         clip: SHAPE,
         effect: LOOK,
@@ -279,13 +382,6 @@ fn a_handle_is_let_go() {
 #[test]
 fn a_handle_holds_the_picture_at_the_frame_of_the_press() {
     let mut bench = bench(ShapeKind::Rectangle, &BOX, &[]);
-    let key = |at, value| Keyframe {
-        at: TimeCode(at),
-        value,
-        interpolation: KeyframeInterpolation::Linear,
-        tangent_in: 0,
-        tangent_out: 0,
-    };
     bench.app.send_operation(Operation::SetEffectKeyframes {
         clip: SHAPE,
         effect: LOOK,

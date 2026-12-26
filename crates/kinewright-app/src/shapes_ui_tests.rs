@@ -39,6 +39,20 @@ pub(crate) fn project() -> Document {
     document
 }
 
+pub(crate) fn effect(id: EffectId, name: &str, values: &[(&str, i64)]) -> Effect {
+    Effect {
+        id,
+        name: name.to_owned(),
+        parameters: values
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), ParamValue::Integer(*value)))
+            .collect(),
+        keyframes: BTreeMap::new(),
+        enabled: true,
+        enabled_curve: None,
+    }
+}
+
 /// Where the picture is on screen.
 pub(crate) fn image() -> egui::Rect {
     egui::Rect::from_min_size(egui::pos2(50.0, 50.0), egui::vec2(640.0, 360.0))
@@ -123,6 +137,97 @@ fn values(pairs: &[(&str, i64)]) -> BTreeMap<String, i64> {
     (pairs.iter())
         .map(|(name, value)| ((*name).to_owned(), *value))
         .collect()
+}
+
+fn with_card(name: &str) -> Bench {
+    let mut document = project();
+    Operation::AddEffect {
+        clip: PLATE,
+        effect: effect(EffectId(1), name, &[]),
+    }
+    .apply(&mut document)
+    .unwrap();
+    let mut bench = Bench::on(document);
+    let session = bench.app.focused_mut();
+    session.selected_clip = Some(PLATE);
+    session.position = TimeCode(10);
+    bench.show_picture([640, 360]);
+    bench
+}
+
+fn arm_rectangle(bench: &mut Bench) {
+    bench.press("timeline_add_shape", MENU);
+    bench.press("Rectangle", MENU);
+    assert!(bench.app.drawing_a_shape());
+}
+
+fn open_card_tool(bench: &mut Bench) {
+    let inspector = KinewrightApp::inspector_dock;
+    let middle = egui::pos2(150.0, 180.0);
+    bench.frame(vec![egui::Event::PointerMoved(middle)], inspector);
+    let tool = bench.rect("viewer_tool").unwrap().center();
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, middle.y - tool.y),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    };
+    bench.frame(vec![wheel], inspector);
+    for _ in 0..12 {
+        bench.frame(Vec::new(), inspector);
+    }
+    bench.press("viewer_tool", inspector);
+    assert!(
+        bench.app.matte_overlay.shows_clip_tool(),
+        "tool was at {tool:?}, now at {:?}",
+        bench.rect("viewer_tool")
+    );
+}
+
+#[test]
+fn mask_handles_take_the_next_drag_from_drawing() {
+    let mut bench = with_card("mask");
+    arm_rectangle(&mut bench);
+    open_card_tool(&mut bench);
+    bench.frame(Vec::new(), VIEWER);
+    let image = bench.rect("program_picture").unwrap();
+    let from = image.center();
+    bench.drag(from, from + egui::vec2(image.width() / 10.0, 0.0), VIEWER);
+    bench.settle();
+    let document = bench.document();
+    assert_eq!(shapes_in(&document), 0);
+    let mask = stored(document.clip(PLATE).unwrap(), "mask");
+    assert_eq!(mask["window0_center_x_basis_points"], 6_000);
+}
+
+#[test]
+fn picking_a_colour_takes_the_next_click_from_drawing() {
+    let mut bench = with_card("chroma_key");
+    arm_rectangle(&mut bench);
+    open_card_tool(&mut bench);
+    assert!(bench.app.matte_overlay.picking());
+    bench.frame(Vec::new(), VIEWER);
+    let at = bench.rect("program_picture").unwrap().center();
+    bench.drag(at, at, VIEWER);
+    bench.settle();
+    assert_eq!(shapes_in(&bench.document()), 0);
+    assert!(!bench.app.drawing_a_shape());
+}
+
+#[test]
+fn drawing_puts_the_inspectors_viewer_tool_away() {
+    for name in ["mask", "chroma_key"] {
+        let mut bench = with_card(name);
+        open_card_tool(&mut bench);
+        arm_rectangle(&mut bench);
+        assert!(bench.app.focused().viewer_tool.is_none());
+        assert!(!bench.app.matte_overlay.shows_clip_tool());
+        bench.frame(Vec::new(), VIEWER);
+        let at = bench.rect("program_picture").unwrap().center();
+        bench.drag(at, at, VIEWER);
+        bench.settle();
+        assert_eq!(shapes_in(&bench.document()), 1);
+    }
 }
 
 #[test]
