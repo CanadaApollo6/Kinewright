@@ -207,6 +207,114 @@ async fn cc8_invalid_colour_plan_returns_typed_recovery_over_mcp() {
     server.shutdown();
 }
 
+fn cc8_qualifier(domain: i64) -> Operation {
+    Operation::AddEffect {
+        clip: ClipId(1),
+        effect: Effect {
+            id: EffectId(3),
+            name: "primary_correction".into(),
+            enabled: true,
+            enabled_curve: None,
+            parameters: [
+                ("matte_enabled", 1),
+                ("matte_qualifier_enabled", 1),
+                ("matte_domain_token", domain),
+            ]
+            .map(|(name, value)| (name.to_owned(), ParamValue::Integer(value)))
+            .into(),
+            keyframes: std::collections::BTreeMap::default(),
+        },
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cc8_refused_skin_add_does_not_target_a_rolled_back_effect() {
+    let mut original = edit_plan_document();
+    original.color_context = kinewright_core::ColorContext::hdr_rec2020();
+    let core = Core::for_test(original.clone()).unwrap();
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+
+    let rejected = prepare_plan(&client, 0, json!([cc8_qualifier(1)])).await;
+    assert_eq!(rejected.is_error, Some(true));
+    let body = rejected
+        .structured_content
+        .as_ref()
+        .unwrap_or_else(|| panic!("{rejected:?}"));
+    assert_eq!(body["code"], "color_node_domain_unsupported");
+    assert_eq!(body["clip"], 1);
+    assert_eq!(body["effect"], 3);
+    assert_eq!(query_document(&core), original);
+    assert_eq!(body["recoveries"].as_array().unwrap().len(), 1, "{body}");
+    assert!(body["recoveries"][0]["kind"]["explain"].is_string());
+
+    let corrected = cc8_qualifier(0);
+    mo3_commit(&client, 0, json!([corrected])).await;
+    corrected.apply(&mut original).unwrap();
+    assert_eq!(query_document(&core), original);
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cc8_disable_targets_the_shot_that_owns_the_qualifier() {
+    let mut original = edit_plan_document();
+    cc8_qualifier(1).apply(&mut original).unwrap();
+    for id in [7, 8] {
+        Operation::MakeComposite {
+            composite: kinewright_core::CompositeId(id),
+            name: format!("Shot {id}"),
+            clips: vec![original.tracks[0].clips[0].id],
+        }
+        .apply(&mut original)
+        .unwrap();
+    }
+    let core = Core::for_test(original.clone()).unwrap();
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+    let hdr = Operation::SetColorContext {
+        color_context: kinewright_core::ColorContext::hdr_rec2020(),
+    };
+    let rejected = prepare_plan(&client, 0, json!([hdr])).await;
+    assert_eq!(rejected.is_error, Some(true));
+    let body = rejected
+        .structured_content
+        .as_ref()
+        .unwrap_or_else(|| panic!("{rejected:?}"));
+    assert_eq!(body["code"], "color_node_domain_unsupported");
+    assert_eq!(query_document(&core), original);
+    let disable = &body["recoveries"][0]["kind"]["operation"];
+    mo3_commit(&client, 0, json!([disable, hdr])).await;
+    let recovered = query_document(&core);
+    assert_eq!(
+        recovered.color_context,
+        kinewright_core::ColorContext::hdr_rec2020()
+    );
+    assert_eq!(
+        recovered
+            .every_clip()
+            .find(|c| c.id == ClipId(1))
+            .unwrap()
+            .effects[0]
+            .static_integer_parameter("matte_qualifier_enabled"),
+        Some(0)
+    );
+    core.request(Command::Undo).unwrap();
+    assert_eq!(query_document(&core), original);
+    core.request(Command::Redo).unwrap();
+    assert_eq!(query_document(&core), recovered);
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn edit_plans_cross_the_real_mcp_server_atomically_with_one_confirmation() {
     let original = edit_plan_document();

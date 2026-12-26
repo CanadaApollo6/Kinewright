@@ -555,6 +555,49 @@ fn open_skin_incident_never_targets_an_effect_lost_to_rollback() {
 }
 
 #[test]
+fn skin_recovery_cannot_address_the_main_timeline_from_an_open_shot() {
+    let (mut doc, _, _) = skin_preset();
+    let shot = CompositeId(7);
+    Operation::AddComposite {
+        composite: shot,
+        name: "Empty shot".into(),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    let mut opened = doc.opened_at(shot).unwrap();
+    let hdr = Operation::SetColorContext {
+        color_context: ColorContext::hdr_rec2020(),
+    };
+    let event = IncidentObservation::from_op_error(
+        &hdr.apply(&mut opened).unwrap_err(),
+        IncidentSubject::Project,
+        TimelineRevision(0),
+    );
+    assert_eq!(event.code, IncidentCode::ColorNodeDomainUnsupported);
+    let actions = policy_recovery(event.code, event.subject, &event.evidence);
+    assert_eq!(actions.len(), 1, "{actions:?}");
+    assert!(matches!(actions[0].kind, RecoveryKind::Explain(_)));
+}
+
+#[test]
+fn skin_recovery_cannot_assume_old_evidence_refers_to_the_main_timeline() {
+    let old = json!({"color_management": {
+        "field": "matte_domain_token", "observed": "matte_qualifier in Hdr2020",
+        "allowed": "Sdr709", "reason": "qualifier", "asset": null, "frame": null,
+        "clip": 7, "effect": 8, "op_number": 1
+    }});
+    let evidence = serde_json::from_value(old.clone()).unwrap();
+    let actions = policy_recovery(
+        IncidentCode::ColorNodeDomainUnsupported,
+        IncidentSubject::Clip(ClipId(7)),
+        &evidence,
+    );
+    assert_eq!(serde_json::to_value(evidence).unwrap(), old);
+    assert_eq!(actions.len(), 1, "{actions:?}");
+    assert!(matches!(actions[0].kind, RecoveryKind::Explain(_)));
+}
+
+#[test]
 fn skin_domain_recovery_allows_hdr_retry_without_discarding_automation() {
     let choose = Operation::SetColorContext {
         color_context: ColorContext::hdr_rec2020(),
