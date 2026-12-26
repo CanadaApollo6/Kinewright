@@ -505,8 +505,23 @@ carry primaries/transfer, so tags go through the encoder's own params):
 
 | Lane | Codec/profile | Tags | Notes |
 |---|---|---|---|
-| `youtube_hlg` | H.264 High 10, `yuv420p10le` | bt2020 / arib-std-b67 / bt2020nc / tv | primary HDR lane; `DELIVERY_X264_PARAMS` lane-derived; HLG needs no static metadata |
+| `youtube_hlg` | H.264 High 10, `yuv420p10le` | bt2020 / arib-std-b67 / bt2020nc / tv | primary HDR lane with lane-specific x264 parameters, no static metadata required |
 | `sdr_from_hdr` | H.264 High / High 10 (depth lane as today) | bt709 / bt709 / bt709 / tv | `eetf_to_target` + `gamut_compress` at project defaults; SDR lanes byte-identical for SDR timelines |
+
+**Choosing an export.** On an HDR timeline, start with
+`DeliveryProfile::export_settings`. Keep its Rec.709 description for SDR at
+either depth. For HLG, set `settings.delivery_color = ColorDescription::youtube_hlg()`.
+This selects 10-bit output for that job. Check `settings.managed_lane(&document)`
+before export and pass the same job description to verification. The project
+and preview keep their own targets. PQ sources work with either output.
+PQ delivery and platform recognition remain outside this local check.
+
+The pinned FFmpeg build lacks `setparams`. The encoder stamps the RGB and
+Y′CbCr frames directly and selects the matching scale matrix, codec fields
+and x264 parameters. It checks the staged file before publication. Managed
+exports return rendered display measurements in `ExportReport.programme_light`.
+For full-programme use, call `is_complete_for` with the current document,
+job and certified source digest when available. Plain SDR omits the field.
 
 Why HLG first: tag-complete with no absolute mastering claim (honest without a
 calibrated HDR monitor); PQ lane is CC9 (§18). HLG-in-AVC is unusual but
@@ -516,7 +531,7 @@ stills-missing, enable-ignoring scan); preview/SDR-delivery share intent
 implementation with separate selection (R22/R34).
 
 **R18 [S4].** Tags lane-derived from one source of truth (codec context, scaler
-`out_color_matrix`, `setparams`, stamped frames cannot diverge); SDR params
+`out_color_matrix`, x264 parameters and stamped frames cannot diverge); SDR params
 byte-identical; exports re-probe exact or fail (never warn). **R19 [S4].**
 `delivery_color_mismatches` / `DeliveryColorError` widen **by lane** (order,
 shape, vocabulary unchanged): HDR-on-SDR refuses and vice versa; PQ on the HLG
