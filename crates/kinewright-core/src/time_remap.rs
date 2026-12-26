@@ -50,8 +50,8 @@ impl FrameSampling {
     }
 }
 
-/// Fractions of a thousandth left over at the points on a straight speed
-/// line. Each remainder belongs to the point at the same index.
+/// Fractions of a thousandth of a source frame at each speed point.
+/// Each remainder belongs to the point at the same index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TimeRemapFractions {
@@ -60,27 +60,6 @@ pub struct TimeRemapFractions {
 }
 
 impl TimeRemapFractions {
-    // Only a straight segment uses fractions. A point at the boundary
-    // of a ramp still belongs to the straight line on its other side.
-    fn on_line(keys: &[Keyframe], index: usize) -> bool {
-        (index > 0 && keys[index - 1].interpolation == KeyframeInterpolation::Linear)
-            || (index + 1 < keys.len()
-                && keys[index].interpolation == KeyframeInterpolation::Linear)
-    }
-
-    pub(super) fn for_stretches(
-        keys: &[Keyframe],
-        divisor: u64,
-        parts: impl Iterator<Item = u64>,
-    ) -> Option<Box<Self>> {
-        Self::for_points(
-            divisor,
-            parts
-                .enumerate()
-                .map(|(i, p)| if Self::on_line(keys, i) { p } else { 0 }),
-        )
-    }
-
     pub(super) fn for_points(
         divisor: u64,
         remainders: impl Iterator<Item = u64>,
@@ -255,20 +234,47 @@ impl SourceClock {
                 value.checked_add(i64::from(part != 0)) == Some(key.value)
             })
         };
-        remap.fractions.is_none()
-            && first.at < TimeCode::ZERO
-            && last.at >= remap.duration
-            && first.value < last.value
-            && rounds_to(first)
-            && rounds_to(last)
-            && remap
+        if first.at >= TimeCode::ZERO
+            || last.at < remap.duration
+            || first.value >= last.value
+            || !rounds_to(first)
+            || !rounds_to(last)
+            || remap.remainder(0) != 0
+            || remap.remainder(points.len() + 1) != 0
+            || remap
                 .curve
                 .keyframes
                 .iter()
-                .all(|k| k.interpolation == KeyframeInterpolation::Linear)
-            && points
-                .iter()
-                .all(|k| k.value == source_position_up(&[*first, *last], k.at.0))
+                .any(|key| key.interpolation != KeyframeInterpolation::Linear)
+        {
+            return false;
+        }
+        // Later insertions can divide the chord between two saved points
+        // exactly, including below one thousandth. Check every such split
+        // against those two points before accepting the saved cut.
+        let keys = &remap.curve.keyframes;
+        let divisor = remap
+            .fractions
+            .as_ref()
+            .map_or(1, |parts| i128::from(parts.divisor));
+        let mut start = 0;
+        for (i, key) in keys.iter().enumerate().skip(1) {
+            if remap.remainder(i) != 0
+                || key.value != source_position_up(&[*first, *last], key.at.0)
+            {
+                continue;
+            }
+            for j in start + 1..i {
+                let (base, travel, span) = position_parts(&[keys[start], *key], keys[j].at.0);
+                if i128::from(keys[j].value - base) != travel.div_euclid(span)
+                    || i128::from(remap.remainder(j)) * span != travel.rem_euclid(span) * divisor
+                {
+                    return false;
+                }
+            }
+            start = i;
+        }
+        start == keys.len() - 1
     }
 
     pub(super) fn matches(self, remap: &TimeRemap) -> bool {
@@ -407,6 +413,19 @@ pub(crate) const fn frame_of(position: i64) -> i64 {
     position.div_euclid(MILLI_FRAMES)
 }
 
+/// Quotient and remainder of weight × units / full. A cubic's largest
+/// weight is 255 × (2²⁷)³, below 2⁸⁹. Multiplying it by the high and low
+/// 32 bits separately keeps even the widest valid divisor within i128.
+fn weighted_units(weight: i128, units: u64, full: i128) -> (i128, i128) {
+    const BASE: i128 = 1 << 32;
+    if let Some(value) = weight.checked_mul(i128::from(units)) {
+        return (value / full, value % full);
+    }
+    let high = weight * (i128::from(units) / BASE);
+    let low = (high % full) * BASE + weight * (i128::from(units) % BASE);
+    (high / full * BASE + low / full, low % full)
+}
+
 impl TimeRemap {
     /// The position at clip frame `local`, in thousandths of a source frame.
     #[must_use]
@@ -419,23 +438,48 @@ impl TimeRemap {
         (place, part)
     }
 
-    // Splitting a segment can require a finer unit than either endpoint.
-    // Return the multiplier for the existing divisor along with the new key.
-    pub(super) fn inserted_position(&self, at: TimeCode) -> Option<(i64, u64, u64)> {
+    // A point between stored positions can require a finer unit. Cancel
+    // factors common to all the old points before expanding their unit.
+    pub(super) fn inserted_position(&mut self, at: TimeCode) -> Option<(i64, u64, u64, u64)> {
+        let mut reduce = 1;
+        if let Some(parts) = &mut self.fractions {
+            reduce = parts
+                .remainders
+                .iter()
+                .copied()
+                .fold(parts.divisor, crate::audible::gcd);
+            if reduce > 1 {
+                parts.divisor /= reduce;
+                for part in &mut parts.remainders {
+                    *part /= reduce;
+                }
+            }
+        }
         let (place, part, residue, span) = self.position_with_residue(at);
-        let common = crate::audible::gcd(residue, span);
-        let factor = span / common;
-        let unit = self.fractions.as_ref()?.divisor;
+        let common = crate::time::gcd_i128(residue, span);
+        let factor = u64::try_from(span / common).ok()?;
+        let unit = self.fractions.as_ref().map_or(1, |parts| parts.divisor);
         unit.checked_mul(factor)?;
-        Some((place, part * factor + residue / common, factor))
+        Some((
+            place,
+            part * factor + u64::try_from(residue / common).ok()?,
+            factor,
+            reduce,
+        ))
     }
 
     // Whole thousandths, whole units of the stored divisor, and the
     // remaining fraction of one such unit. Playback needs only the first.
-    fn position_with_residue(&self, local: TimeCode) -> (i64, u64, u64, u64) {
+    fn position_with_residue(&self, local: TimeCode) -> (i64, u64, i128, i128) {
         let keys = &self.curve.keyframes;
         let Some(parts) = self.fractions.as_deref() else {
-            return (source_position(keys, local.0), 0, 0, 1);
+            let (from, moved, full) = position_parts(keys, local.0);
+            return (
+                from + i64::try_from(moved.div_euclid(full)).expect("bounded travel"),
+                0,
+                moved.rem_euclid(full),
+                full,
+            );
         };
         let next = keys.partition_point(|key| key.at <= local);
         if next == 0 || next == keys.len() {
@@ -446,24 +490,31 @@ impl TimeRemap {
         if left.at == local {
             return (left.value, parts.remainders[next - 1], 0, 1);
         }
-        if left.interpolation != KeyframeInterpolation::Linear {
-            return (source_position(keys, local.0), 0, 0, 1);
-        }
         let span = i128::from(right.at.0 - left.at.0);
         let at = i128::from(local.0 - left.at.0);
-        // Divide the whole thousandths first. Only the remainder (at
-        // most one span) is then multiplied by the recording's divisor.
-        let travel = i128::from(right.value - left.value) * at;
+        let (part, full) = progress(left.interpolation, at, span);
+        let travel = i128::from(right.value - left.value) * part;
         let unit = i128::from(parts.divisor);
-        let rest = travel.rem_euclid(span) * unit
-            + (span - at) * i128::from(parts.remainders[next - 1])
-            + at * i128::from(parts.remainders[next]);
-        let moved = travel.div_euclid(span) + rest / (span * unit);
+        // Apply the same easing to each endpoint's fractional part.
+        let weights = [
+            (travel.rem_euclid(full), parts.divisor),
+            (full - part, parts.remainders[next - 1]),
+            (part, parts.remainders[next]),
+        ];
+        let mut units = 0;
+        let mut residue = 0;
+        for (weight, count) in weights {
+            let (whole, rest) = weighted_units(weight, count, full);
+            units += whole;
+            residue += rest;
+        }
+        units += residue / full;
+        let moved = travel.div_euclid(full) + units / unit;
         (
             left.value + i64::try_from(moved).expect("between the two source positions"),
-            u64::try_from(rest / span % unit).expect("less than one unit"),
-            u64::try_from(rest % span).expect("less than one span"),
-            u64::try_from(span).expect("positive frame count"),
+            u64::try_from(units % unit).expect("less than one unit"),
+            residue % full,
+            full,
         )
     }
 
@@ -497,21 +548,12 @@ impl TimeRemap {
         if keys.len() > TIME_REMAP_KEYS_MAX {
             return Err("a speed curve can have at most 4096 points");
         }
-        if let Some(parts) = &self.fractions {
-            if parts.divisor == 0
+        if let Some(parts) = &self.fractions
+            && (parts.divisor == 0
                 || parts.remainders.len() != keys.len()
-                || parts.remainders.iter().any(|&value| value >= parts.divisor)
-            {
-                return Err("each speed point needs a fraction between zero and one");
-            }
-            if parts
-                .remainders
-                .iter()
-                .enumerate()
-                .any(|(index, &part)| part != 0 && !TimeRemapFractions::on_line(keys, index))
-            {
-                return Err("fractional source positions require straight speed segments");
-            }
+                || parts.remainders.iter().any(|&value| value >= parts.divisor))
+        {
+            return Err("each speed point needs a fraction between zero and one");
         }
         if self.curve.motion.is_some() {
             return Err("a speed curve cannot refit itself to a new length");
@@ -654,7 +696,16 @@ impl TimeRemap {
         let last = self.duration.0 - 1;
         let keys = &self.curve.keyframes;
         let mut keyframes = Vec::with_capacity(keys.len());
+        let mut fractions = self.fractions.as_ref().map(|parts| {
+            Box::new(TimeRemapFractions {
+                divisor: parts.divisor,
+                remainders: Vec::with_capacity(keys.len()),
+            })
+        });
         for (index, key) in keys.iter().enumerate().rev() {
+            if let Some(parts) = &mut fractions {
+                parts.remainders.push(self.remainder(index));
+            }
             // The segment that led up to this point now leads away from it.
             let before = index.checked_sub(1).map(|before| keys[before]);
             let shape = before.map_or(KeyframeInterpolation::Linear, |key| key.interpolation);
@@ -669,6 +720,9 @@ impl TimeRemap {
                 && key.at.0 - before.at.0 > 1
             {
                 // It held the other end's frame right up to this one.
+                if let Some(parts) = &mut fractions {
+                    parts.remainders.push(self.remainder(index - 1));
+                }
                 keyframes.push(Keyframe {
                     at: TimeCode(at.0 + 1),
                     value: before.value,
@@ -679,10 +733,6 @@ impl TimeRemap {
         }
         if keyframes.len() > TIME_REMAP_KEYS_MAX {
             return Err("reversed, the speed curve would need more than 4096 points");
-        }
-        let mut fractions = self.fractions.clone();
-        if let Some(parts) = &mut fractions {
-            parts.remainders.reverse();
         }
         let mirrored = Self {
             fractions,

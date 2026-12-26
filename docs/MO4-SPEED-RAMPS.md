@@ -11,7 +11,7 @@ speed up again. A clip that keeps one speed still uses `speed_percent`
 - `curve`: an `AutomationCurve`. A key's `at` is one of the clip's own frames, in
   project frames. Its `value` is a source position in thousandths of a source
   frame. Every value is an integer.
-- A straight line can also carry `fractions`. At point `i`, the exact
+- A speed curve can also carry `fractions`. At point `i`, the exact
   position in thousandths is `value + remainders[i] / divisor`. The
   divisor is positive and each remainder is smaller than the divisor.
   The editor omits the table when every remainder is zero.
@@ -62,6 +62,10 @@ For example, at 5 fps on a 24000/1001 fps timeline, project frame 398 is
 still on source frame 82 when both start at zero. Rounding the positions
 at 397 and 399 first could advance it to frame 83. A hold repeats the same
 fraction, and a reversal turns the fractions round with the points.
+An eased segment applies the same easing to the fractional parts and to
+the whole thousandths. Inserting a point on a straight segment preserves
+the segment's source positions. The editor reduces common factors before
+choosing a finer unit and declines the insertion if that unit cannot fit.
 
 A steady change of speed is a parabola, and a cubic with its handles at one and
 two thirds in time is exactly that parabola. Ramps are stored that way.

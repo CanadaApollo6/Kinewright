@@ -368,23 +368,24 @@ impl SpeedLine {
         }
         let stretch = self.stretch_at(at)?;
         let speed = self.speed_at(TimeCode(at));
-        let line = self.whole();
+        let mut line = self.whole();
         let (place, remainder) =
             if let Some(clock) = self.clock.filter(|clock| clock.matches(&line)) {
                 self.divisor = clock.divisor;
                 clock.position(at)?
-            } else if line.fractions.is_some() {
-                let (place, remainder, factor) = line.inserted_position(TimeCode(at))?;
-                if factor > 1 {
-                    self.divisor = self.divisor.checked_mul(factor)?;
+            } else if line.fractions.is_some()
+                || self.stretches[stretch] == Stretch::Kept(KeyframeInterpolation::Linear)
+            {
+                let divisor = line.fractions.as_ref().map_or(1, |parts| parts.divisor);
+                let (place, remainder, factor, reduce) = line.inserted_position(TimeCode(at))?;
+                let new_unit = (divisor / reduce).checked_mul(factor)?;
+                if new_unit != self.divisor {
                     for knot in &mut self.knots {
-                        knot.remainder *= factor;
+                        knot.remainder = knot.remainder / reduce * factor;
                     }
+                    self.divisor = new_unit;
                 }
                 (place, remainder)
-            } else if self.clock.is_some_and(|clock| clock.matches_rounded(&line)) {
-                let ends = [line.curve.keyframes[0], *line.curve.keyframes.last()?];
-                (source_position_up(&ends, at), 0)
             } else {
                 (source_position_up(&self.keys(), at), 0)
             };
@@ -1049,7 +1050,10 @@ impl SpeedLine {
     fn whole(&self) -> TimeRemap {
         let opened = (self.opened.as_deref()).filter(|opened| self.is_as_opened(opened));
         let curve = opened.map_or_else(
-            || without_held_ends(self.keys()),
+            || AutomationCurve {
+                keyframes: self.keys(),
+                motion: None,
+            },
             |opened| opened.curve.clone(),
         );
         let first = self
@@ -1059,16 +1063,16 @@ impl SpeedLine {
             .iter()
             .take(curve.keyframes.len())
             .map(|knot| knot.remainder);
-        TimeRemap {
-            fractions: crate::TimeRemapFractions::for_stretches(
-                &curve.keyframes,
-                self.divisor,
-                parts,
-            ),
+        let mut remap = TimeRemap {
+            fractions: crate::TimeRemapFractions::for_points(self.divisor, parts),
             curve,
             duration: TimeCode(self.duration),
             sampling: self.sampling,
+        };
+        if opened.is_none() {
+            trim_held_ends(&mut remap);
         }
+        remap
     }
 
     /// The curve the clip needs to play this line. It is cut short where the
@@ -1164,20 +1168,26 @@ fn linear_corners(rise: i64, span: i64, bias: i64, last: i64) -> Vec<i64> {
     corners
 }
 
-fn without_held_ends(mut keyframes: Vec<Keyframe>) -> AutomationCurve {
-    if let [first, next, ..] = keyframes.as_slice()
+// Strip a repeated endpoint only when the whole source position matches.
+fn trim_held_ends(line: &mut TimeRemap) {
+    if let [first, next, ..] = line.curve.keyframes.as_slice()
         && first.value == next.value
+        && line.remainder(0) == line.remainder(1)
     {
-        keyframes.remove(0);
+        line.curve.keyframes.remove(0);
+        if let Some(parts) = &mut line.fractions {
+            parts.remainders.remove(0);
+        }
     }
-    if let [.., before, last] = keyframes.as_slice()
+    let n = line.curve.keyframes.len();
+    if let [.., before, last] = line.curve.keyframes.as_slice()
         && before.value == last.value
+        && line.remainder(n - 2) == line.remainder(n - 1)
     {
-        keyframes.pop();
-    }
-    AutomationCurve {
-        keyframes,
-        motion: None,
+        line.curve.keyframes.pop();
+        if let Some(parts) = &mut line.fractions {
+            parts.remainders.pop();
+        }
     }
 }
 

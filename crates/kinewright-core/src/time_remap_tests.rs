@@ -562,7 +562,7 @@ fn a_fractional_line_reaches_the_next_picture_on_the_exact_frame() {
 }
 
 #[test]
-fn each_fraction_belongs_to_one_straight_speed_point() {
+fn each_fraction_belongs_to_one_speed_point() {
     for (divisor, remainders) in [
         (0, vec![0, 0]),
         (3, vec![1]),
@@ -576,9 +576,6 @@ fn each_fraction_belongs_to_one_straight_speed_point() {
         }));
         assert!(line.source_range(None).is_err());
     }
-    let mut line = fractional_line();
-    line.curve.keyframes[0].interpolation = KeyframeInterpolation::EaseIn;
-    assert!(line.check().is_err());
 }
 
 #[test]

@@ -81,7 +81,6 @@ pub(super) fn carry(
             u64::try_from(exact.rem_euclid(i128::from(divisor))).expect("less than one unit"),
         );
     }
-    joined.fractions =
-        TimeRemapFractions::for_stretches(&joined.curve.keyframes, divisor, parts.into_iter());
+    joined.fractions = TimeRemapFractions::for_points(divisor, parts.into_iter());
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! The edits that make a clip play a line: with the clips linked to it kept in
 //! step, and room made for every one that gets longer.
 
-use super::{SpeedLine, fitted, rounded_up, without_held_ends};
+use super::{SpeedLine, fitted, rounded_up, trim_held_ends};
 
 mod fractions;
 use crate::{
@@ -486,7 +486,10 @@ impl SpeedLine {
         keys.append(&mut tail);
         let mut remap = TimeRemap {
             fractions: None,
-            curve: without_held_ends(keys),
+            curve: crate::AutomationCurve {
+                keyframes: keys,
+                motion: None,
+            },
             duration: TimeCode(now.end - start),
             sampling: self.sampling,
         };
@@ -494,6 +497,7 @@ impl SpeedLine {
         // play the follower's own recording at their original positions.
         let shared = if starts_early { 0 } else { i64::MIN }..until;
         fractions::carry(&mut remap, leader, &theirs, &ours, later, start, shared)?;
+        trim_held_ends(&mut remap);
         Ok(remap)
     }
 }
