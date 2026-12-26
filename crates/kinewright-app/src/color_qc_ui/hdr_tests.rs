@@ -799,3 +799,99 @@ fn hdr_mask_uses_the_working_gamut_and_selected_delivery_clips() {
     }
     in1_shutdown(&mut app);
 }
+
+#[test]
+fn hdr_qc_keeps_the_whole_grade_count_when_the_mask_renders_first() {
+    use kinewright_core::{Effect, ParamValue};
+    let mut document = white();
+    document.tracks[0].clips[0].effects.push(Effect {
+        id: EffectId(9),
+        name: "primary_correction".into(),
+        enabled: true,
+        enabled_curve: None,
+        parameters: [("exposure_milli_stops".into(), ParamValue::Integer(1000))].into(),
+        keyframes: BTreeMap::new(),
+    });
+    let (_root, mut app, ctx) = dialog(document);
+    app.focused_mut().position = TimeCode(2);
+    let roi = ScopeRoi {
+        right: 5000,
+        bottom: 5000,
+        ..ScopeRoi::full_frame()
+    };
+    assert!(app.color_scopes.set_roi(roi));
+    click(&mut app, &ctx, "YouTube HLG · 10-bit");
+    let source =
+        AnalysisColorQcSource::for_session(app.focused(), Arc::clone(&app.working_proof_cache));
+    let rendered = app
+        .working_proof_cache
+        .proof(
+            &source,
+            Arc::clone(app.focused().view()),
+            WorkingProofKey {
+                session_id: app.focused().screen_id(),
+                revision: app.focused().revision.0,
+                frame: TimeCode(2),
+            },
+        )
+        .unwrap();
+    let painted = measure(&mut app, &ctx);
+    assert!(Arc::ptr_eq(
+        &rendered,
+        &app.working_proof_cache.cached_proof().unwrap()
+    ));
+    let report = &app.color_qc.current_hdr().unwrap().report;
+    assert_eq!(report.light_estimate.pixel_count, 512);
+    assert!((report.light_estimate.mean_max_rgb_nits - 466.37).abs() < 0.1);
+    assert!(painted.contains("Primary · clip 1 · effect 9"), "{painted}");
+    assert!(
+        painted.contains("Above 2048")
+            && painted.contains("Below 0")
+            && painted.contains("Outside 2048 / 2048"),
+        "{painted}"
+    );
+    in1_shutdown(&mut app);
+}
+
+#[test]
+fn hdr_qc_displays_only_a_complete_matching_programme_after_export() {
+    use kinewright_core::{ColorDescription, DeliveryProfile, ExportCancellation};
+    let (root, mut app, ctx) = dialog(white());
+    click(&mut app, &ctx, "YouTube HLG · 10-bit");
+    let first = measure(&mut app, &ctx);
+    assert!(!first.contains("MaxCLL"));
+    let document = Arc::clone(app.focused().view());
+    let mut settings = DeliveryProfile::SourceMaster.export_settings(
+        &document,
+        DeliveryEncodeDepth::Ten,
+        ExportCancellation::default(),
+    );
+    settings.delivery_color = ColorDescription::youtube_hlg();
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let light = app
+        .focused()
+        .media()
+        .exporter
+        .export_document_reporting(document, &root.path("saved-hlg.mp4"), settings, tx)
+        .unwrap()
+        .programme_light
+        .unwrap();
+    assert!(light.complete);
+    assert_eq!(light.frames_measured, 4);
+    let hlg = measure(&mut app, &ctx);
+    assert!(
+        hlg.contains("Frame estimate") && hlg.contains("Programme · 4 frames"),
+        "{hlg}"
+    );
+    assert!(
+        hlg.contains("MaxCLL 203.00 nits") && hlg.contains("MaxFALL 203.00 nits"),
+        "{hlg}"
+    );
+    click(&mut app, &ctx, "SDR · 10-bit");
+    let sdr = measure(&mut app, &ctx);
+    assert!(
+        sdr.contains("88.24 nits") && !sdr.contains("MaxCLL"),
+        "{sdr}"
+    );
+    in1_shutdown(&mut app);
+}
