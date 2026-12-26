@@ -4086,6 +4086,14 @@ impl KinewrightApp {
                         live_audio_change(journal_command.as_ref(), &previous_view, &view)
                     };
                     if previous_document.lut_assets != doc.lut_assets {
+                        // Undo can remove a just-imported look later in this
+                        // same event drain. Observe the committed id now.
+                        if self.lut_import_reservation.is_some_and(|reservation| {
+                            reservation.session_id == session_id
+                                && doc.lut_asset(reservation.asset).is_some()
+                        }) {
+                            self.lut_import_reservation = None;
+                        }
                         let library = self.projects[project_index].rebuild_lut_library();
                         self.lut_publisher.set_lut_library(&library);
                     }
