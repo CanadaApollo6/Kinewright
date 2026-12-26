@@ -1,7 +1,7 @@
 //! One timeline drop. All destinations are read from the original timeline,
 //! and project automation is clamped only after the whole selection has landed.
 use super::{
-    ClipId, Document, LinkId, OpError, TimeCode, Timeline, TrackId, find_clip, move_clip,
+    ClipId, Document, LinkId, OpError, TimeCode, Timeline, TrackId, edges, find_clip, move_clip,
     split_clip,
 };
 use schemars::JsonSchema;
@@ -107,12 +107,14 @@ pub(super) fn apply(doc: &mut Document, moves: &[ClipMove]) -> Result<(), OpErro
 pub(super) fn clear(doc: &mut Document, covered: Covered) -> Result<(), OpError> {
     let mut survivors = Survivors::new();
     let mut removed = HashSet::new();
+    let mut kept = Vec::new();
     for (id, ranges) in covered {
         let original = doc.clip(id).ok_or(OpError::MissingClip(id))?;
         let start = original.timeline_start;
         let mut end = doc.clip_end(original)?;
         let link = original.link;
-        let mut keep = |piece, left, right| {
+        let mut keep = |piece, left: Option<TimeCode>, right: Option<TimeCode>| {
+            kept.push((piece, left.is_some(), right.is_some()));
             if let Some(link) = link {
                 survivors
                     .entry((link, left, right))
@@ -150,6 +152,9 @@ pub(super) fn clear(doc: &mut Document, covered: Covered) -> Result<(), OpError>
     }
     for track in &mut doc.tracks {
         track.clips.retain(|clip| !removed.contains(&clip.id));
+    }
+    for (piece, start, end) in kept {
+        edges::moved(doc, piece, start, end)?;
     }
     for group in survivors.values() {
         let link = if group.len() > 1 {

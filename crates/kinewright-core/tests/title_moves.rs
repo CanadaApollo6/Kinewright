@@ -11,6 +11,8 @@ use history_oracle::ApplyHistoryOracle;
 
 #[path = "title_moves/bounds.rs"]
 mod bounds;
+#[path = "title_moves/edges.rs"]
+mod edges;
 
 const TITLE: ClipId = ClipId(1);
 

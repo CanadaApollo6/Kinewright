@@ -1,3 +1,4 @@
+mod edges;
 pub(crate) mod overwrite;
 pub use overwrite::ClipMove;
 pub(crate) mod paste;
@@ -2948,6 +2949,8 @@ fn trim_clip(
         .end
         .checked_sub(new_source.start)
         .ok_or(OpError::TimeOverflow)?;
+    let start_moved = new_source.start != original.source_range.start;
+    let end_moved = new_source.end != original.source_range.end;
     doc.tracks[track_index].clips[clip_index].timeline_start = shifted_start;
     doc.tracks[track_index].clips[clip_index].source_range = new_source;
     if let ClipContent::Title(title) = &mut doc.tracks[track_index].clips[clip_index].content {
@@ -2956,7 +2959,7 @@ fn trim_clip(
     }
     let delta_local = TimeCode(shifted_start.0 - original.timeline_start.0);
     survive_clip_edit(doc, track_index, clip_index, delta_local)?;
-    Ok(())
+    edges::moved(doc, clip_id, start_moved, end_moved)
 }
 
 fn move_clip(
@@ -3071,12 +3074,12 @@ fn three_point_edit(
                 })
                 .collect::<Vec<_>>();
             for clip in straddling {
-                split_clip(doc, clip, timeline.start)?;
+                edges::part(doc, clip, timeline.start)?;
             }
             ripple_insert_gap(doc, track_id, timeline.start, duration)?;
         }
         ThreePointMode::Overwrite => {
-            clear_track_range(doc, track_id, timeline.clone())?;
+            edges::overwrite(doc, track_id, timeline.clone())?;
         }
     }
     add_clip(doc, track_id, asset_id, timeline.start, source)
@@ -3229,13 +3232,13 @@ fn patched_three_point_edit(
                 })
                 .collect::<Vec<_>>();
             for clip in straddling {
-                split_clip(doc, clip, timeline.start)?;
+                edges::part(doc, clip, timeline.start)?;
             }
             ripple_insert_gap_for_tracks(doc, &target_tracks, timeline.start, duration)?;
         }
         ThreePointMode::Overwrite => {
             for track_id in &target_tracks {
-                clear_track_range(doc, *track_id, timeline.clone())?;
+                edges::overwrite(doc, *track_id, timeline.clone())?;
             }
         }
     }
@@ -3471,6 +3474,10 @@ fn roll_edit(
     survive_clip_edit(doc, track_index, left_index, TimeCode::ZERO)?;
     let right_delta = TimeCode(to.0 - right.timeline_start.0);
     survive_clip_edit(doc, track_index, right_index, right_delta)?;
+    if to != right.timeline_start {
+        edges::moved(doc, left_id, false, true)?;
+        edges::moved(doc, right_id, true, false)?;
+    }
     Ok(())
 }
 
@@ -3543,6 +3550,10 @@ fn slide_clip(doc: &mut Document, clip_id: ClipId, to: TimeCode) -> Result<(), O
     survive_clip_edit(doc, track_index, clip_index - 1, TimeCode::ZERO)?;
     let right_delta = TimeCode(to.0 - middle.timeline_start.0);
     survive_clip_edit(doc, track_index, clip_index + 1, right_delta)?;
+    if to != middle.timeline_start {
+        edges::moved(doc, left.id, false, true)?;
+        edges::moved(doc, right.id, true, false)?;
+    }
     Ok(())
 }
 

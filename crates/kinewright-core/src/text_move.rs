@@ -690,6 +690,27 @@ impl Title {
         self.lettering = kept(moves);
     }
 
+    /// Start the entrance or the exit afresh after an edit moved that end of
+    /// the clip, now `duration` long: no cut hides any of it. When the moves no
+    /// longer fit with what is hidden at the other end, that comes back too.
+    pub(crate) fn renew_moves(&mut self, start: bool, end: bool, duration: TimeCode) {
+        let Some(mut moves) = self.lettering.take() else {
+            return;
+        };
+        if start {
+            moves.hidden_before = TimeCode::ZERO;
+        }
+        if end {
+            moves.hidden_after = TimeCode::ZERO;
+        }
+        let spans = moves.spans(|text_move| self.rank_bound(text_move));
+        if (start || end) && moves.pace(duration, spans) != Some((1, 1)) {
+            moves.hidden_before = TimeCode::ZERO;
+            moves.hidden_after = TimeCode::ZERO;
+        }
+        self.lettering = kept(*moves);
+    }
+
     /// Change the lettering, and drop it once it says nothing.
     pub(crate) fn set_lettering(&mut self, change: impl FnOnce(&mut Lettering)) {
         let mut lettering = self
