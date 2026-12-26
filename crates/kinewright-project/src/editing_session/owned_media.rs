@@ -1,6 +1,6 @@
 use super::{BundleError, Ja1EditingSession};
 use crate::{
-    bundle::BundleSaveReport,
+    bundle::{BundleSaveReport, ProjectBundle, PublicationState},
     bundle_records::ObjectRef,
     operation_protocol::Lease as ManualLease,
     owned_inputs::{
@@ -12,6 +12,35 @@ use kinewright_core::{
     AssetId, Command, Document, Event, JournalCommand, MediaAsset, Operation, TimelineRevision,
 };
 use std::path::Path;
+
+// A fresh local issuer cannot have an earlier result. If the final history
+// lookup fails, only the receipt installed with this exact manual checkpoint
+// can confirm the edit. An unsettled root must still go through reconciliation.
+fn installed_media_edit(
+    bundle: &ProjectBundle,
+    envelope: &crate::receipts::CommandEnvelope,
+    inputs: &ObjectRef,
+) -> Result<bool, BundleError> {
+    if bundle.unsettled
+        || bundle.pending_command.is_some()
+        || bundle.publication_state() != PublicationState::Committed
+    {
+        return Ok(false);
+    }
+    let Some(receipt) = bundle
+        .receipts
+        .detailed
+        .iter()
+        .find(|r| r.id == envelope.id)
+    else {
+        return Ok(false);
+    };
+    let checkpoint = bundle.checkpoint(bundle.manual_branch_id())?;
+    Ok(receipt.generation == bundle.generation
+        && receipt.head_id == checkpoint.head_id
+        && checkpoint.input_manifest_ref == *inputs
+        && receipt.digest == envelope.digest()?)
+}
 
 impl Ja1EditingSession {
     #[must_use]
@@ -157,9 +186,13 @@ impl Ja1EditingSession {
             };
             let result = bundle.command(&envelope, &core, &prepared.inputs_ref, &[]);
             pending = bundle.pending_command.is_some();
-            match result? {
-                crate::receipts::ReceiptLookup::Committed(_) => Ok(()),
-                _ => Err(BundleError::HistoryChanged),
+            match result {
+                Ok(crate::receipts::ReceiptLookup::Committed(_)) => Ok(()),
+                Ok(_) => Err(BundleError::HistoryChanged),
+                Err(_) if installed_media_edit(bundle, &envelope, &prepared.inputs_ref)? => bundle
+                    .store()
+                    .with_namespace(|owner| owner.verify_read_authority()),
+                Err(error) => Err(error),
             }
         });
         if pending {
