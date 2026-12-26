@@ -56,7 +56,7 @@ pub fn load_source_transcripts(
         .reachable_tracks()
         .into_iter()
         .flat_map(|track| &track.clips)
-        .filter(|clip| clip.content.is_media())
+        .filter(|clip| clip.content.is_media() || clip.sample_audio().is_some())
         .map(|clip| clip.asset)
         .collect();
     let mut bound = Vec::new();
