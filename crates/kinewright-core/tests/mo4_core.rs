@@ -1009,3 +1009,28 @@ fn unchanged_points_keep_linked_sound_on_its_own_clock() {
     assert_eq!(shown(&document), shown(&original));
     assert_eq!(document, original);
 }
+
+#[test]
+fn unchanged_points_keep_linked_points_hidden_by_a_trim() {
+    let mut document = mixed_rate_cut(Rational::new(24, 1).unwrap(), 220, true);
+    edit_speed_line(&mut document, |line| {
+        line.add_point(TimeCode(20)).unwrap();
+        line.add_point(TimeCode(170)).unwrap();
+    });
+    for clip in [ClipId(1), ClipId(2)] {
+        apply(
+            &mut document,
+            &Operation::TrimRemappedClip {
+                clip,
+                start: TimeCode(40),
+                end: TimeCode(155),
+            },
+        );
+    }
+    let trimmed = document.clone();
+    edit_speed_line(&mut document, |line| {
+        line.add_point(TimeCode(80)).unwrap();
+    });
+    remove_speed_point(&mut document, 80);
+    assert_eq!(document, trimmed);
+}
