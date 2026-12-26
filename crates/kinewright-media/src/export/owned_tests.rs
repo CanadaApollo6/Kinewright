@@ -1630,9 +1630,45 @@ fn sample_review_budget_reserves_gain_anchors_for_each_sound_in_a_shot() {
         .unwrap();
         timeline.validate().unwrap();
     }
-    assert!(
-        difference(&doc, &reference) >= 2 * bytes,
-        "the shot mixer retains both gain curves"
-    );
-    assert!(flat >= bytes, "root sounds mix one at a time");
+    assert_eq!(flat, bytes, "root sounds mix one at a time");
+    assert_eq!(difference(&doc, &reference), 2 * bytes);
+
+    for timeline in [&mut doc, &mut reference] {
+        let placed = &timeline.tracks.last().unwrap().clips[0];
+        Operation::AddCompositeClip {
+            track,
+            composite: CompositeId(1),
+            at: TimeCode(32),
+            source: placed.source_range.clone(),
+        }
+        .apply(timeline)
+        .unwrap();
+        let clips = timeline
+            .tracks
+            .last()
+            .unwrap()
+            .clips
+            .iter()
+            .map(|clip| clip.id)
+            .collect();
+        Operation::MakeComposite {
+            composite: CompositeId(2),
+            name: "Repeated".into(),
+            clips,
+        }
+        .apply(timeline)
+        .unwrap();
+        timeline.validate().unwrap();
+    }
+    assert_eq!(difference(&doc, &reference), 4 * bytes);
+    for timeline in [&mut doc, &mut reference] {
+        Operation::SetClipEnabled {
+            clip: timeline.tracks.last().unwrap().clips[0].id,
+            enabled: false,
+        }
+        .apply(timeline)
+        .unwrap();
+        timeline.validate().unwrap();
+    }
+    assert_eq!(difference(&doc, &reference), 0);
 }
