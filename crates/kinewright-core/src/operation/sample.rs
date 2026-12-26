@@ -40,6 +40,8 @@ pub(super) fn validate(
         .map_err(|_| invalid(clip.id, "check the sample range and decoded length"))?;
     if clip.timeline_start != audio.frames(timeline.fps)?.start
         || clip.source_range != frames_covering_samples(&audio.source, AUDIO_EDIT_RATE, asset.fps)
+        || clip.source_range.is_empty()
+        || frame_to_samples(clip.source_range.end, AUDIO_EDIT_RATE, asset.fps) < audio.source.end
     {
         return Err(invalid(
             clip.id,

@@ -506,12 +506,7 @@ fn append_managed_source_issues(document: &Document, issues: &mut Vec<QaIssue>) 
         .iter()
         .filter(|track| track.kind == TrackKind::Video)
         .flat_map(|track| &track.clips)
-        .filter(|clip| {
-            matches!(
-                clip.content,
-                ClipContent::Media | ClipContent::SampleAudio(_) | ClipContent::Freeze(_)
-            )
-        })
+        .filter(|clip| matches!(clip.content, ClipContent::Media | ClipContent::Freeze(_)))
         .filter_map(|clip| document.asset(clip.asset))
         .filter(|asset| matches!(asset.kind, MediaKind::Video | MediaKind::AudioVideo));
 

@@ -383,3 +383,23 @@ fn clearing_the_last_processing_setting_releases_the_box_and_wire_data() {
     .unwrap();
     assert_eq!(serde_json::to_string(&doc).unwrap(), plain);
 }
+
+#[test]
+fn source_projection_must_fit_the_assets_frame_clock() {
+    let mut doc = project();
+    doc.media_pool[0].fps = Rational::new(96_000, 1).unwrap();
+    let before = doc.clone();
+    let end = i64::MAX as u64;
+    let op = Operation::AddSampleAudio {
+        track: TrackId(1),
+        asset: AssetId(1),
+        at: 0,
+        source: end - 1..end,
+        decoded_frames: end,
+    };
+    assert!(matches!(
+        op.apply(&mut doc),
+        Err(OpError::InvalidSampleAudio { .. })
+    ));
+    assert_eq!(doc, before);
+}
