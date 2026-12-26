@@ -255,6 +255,15 @@ impl View {
         unavailable: bool,
         refreshing: bool,
     ) {
+        if matches!(self.dispatch, Dispatch::StudioTake) {
+            // The writer temporarily owns the attachment. Keep the rendered
+            // take hidden until a refusal returns to the same cut. A committed
+            // edit replaces this view when its document revision changes.
+            if app.focused().ja1_job.is_some() {
+                return;
+            }
+            self.dispatch = Dispatch::Idle;
+        }
         let enabled =
             !unavailable && app.edit_loop.is_none() && matches!(self.dispatch, Dispatch::Idle);
         if unavailable

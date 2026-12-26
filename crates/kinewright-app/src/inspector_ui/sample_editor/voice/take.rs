@@ -182,7 +182,7 @@ impl View {
                 };
                 app.start_ja1(crate::ja1_attachment::Action::ApplyVoiceTake { target, wav });
                 if app.focused().ja1_job.is_some() {
-                    self.voice.discard();
+                    self.dispatch = Dispatch::StudioTake;
                 }
                 return;
             }

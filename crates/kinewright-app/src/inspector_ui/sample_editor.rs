@@ -76,6 +76,7 @@ enum Dispatch {
     },
     Sent(CommandToken),
     Take(Vec<Operation>),
+    StudioTake,
 }
 
 enum State {
