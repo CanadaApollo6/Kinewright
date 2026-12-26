@@ -176,20 +176,38 @@ pub fn isolate_clip(document: &Document, id: ClipId) -> Result<IsolatedClip, Iso
     }
     let notes = notes(&document, layer, &clip, &range).map_err(project)?;
     let shapes = shaping_tracks(&document, &clip, &range).map_err(project)?;
-    for track in 0..document.tracks.len() {
-        let mut clips = std::mem::take(&mut document.tracks[track].clips);
-        if shapes.contains(&document.tracks[track].id) {
-            let mut kept = Vec::new();
-            for other in clips {
-                if meets(&document, &other, &range).map_err(project)? {
-                    kept.push(other);
+    let mut pictures = BTreeSet::from([id]);
+    for track in &document.tracks {
+        if shapes.contains(&track.id) {
+            for other in &track.clips {
+                if meets(&document, other, &range).map_err(project)? {
+                    pictures.insert(other.id);
                 }
             }
-            clips = kept;
-        } else {
-            clips.retain(|other| other.id == id);
         }
-        document.tracks[track].clips = clips;
+    }
+    let timeline = document.timeline();
+    let layers = || {
+        timeline
+            .video_clips()
+            .filter(|other| pictures.contains(&other.id))
+    };
+    let parents = crate::Parents::of(timeline, layers());
+    let carriers: BTreeSet<_> = layers()
+        .flat_map(|layer| parents.above(layer))
+        .map(|parent| parent.id)
+        .collect();
+    for track in 0..document.tracks.len() {
+        let mut kept = Vec::new();
+        for other in std::mem::take(&mut document.tracks[track].clips) {
+            if pictures.contains(&other.id) {
+                kept.push(other);
+            } else if carriers.contains(&other.id) {
+                let length = document.clip_duration(&other).map_err(project)?;
+                kept.push(motion_only(other, length));
+            }
+        }
+        document.tracks[track].clips = kept;
     }
     let mut document = only_the_picture(document);
     document.recompute_duration().map_err(project)?;
@@ -200,6 +218,25 @@ pub fn isolate_clip(document: &Document, id: ClipId) -> Result<IsolatedClip, Iso
         range,
         notes,
     })
+}
+
+/// A parent contributes a transform, even outside its own visible frames.
+/// Keep its clock and ancestors without decoding its media or drawing its picture.
+fn motion_only(parent: Clip, length: TimeCode) -> Clip {
+    let mut carrier = Clip::showing(
+        parent.id,
+        ClipContent::Solid(crate::SolidColor::default()),
+        TimeCode::ZERO..length,
+        parent.timeline_start,
+    );
+    carrier.enabled = false;
+    carrier.parent = parent.parent;
+    carrier.effects = parent
+        .effects
+        .into_iter()
+        .filter(|effect| effect.name == "transform")
+        .collect();
+    carrier
 }
 
 /// The open timeline of `project` as a project of its own, with what its

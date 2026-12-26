@@ -49,6 +49,7 @@ black, as composite shots already are. Some things need the picture around the c
 |---|---|
 | The clip's effects, transform, keys, fades, title reveal and opacity | kept |
 | **The clip uses a track matte** | kept: the matte track, and whatever shapes that, come along |
+| A clip or matte follows a parent | It keeps its inherited motion. The parent contributes no picture unless it also supplies a matte. |
 | **The clip's track is a matte for other clips** | the clip's own picture, and a note naming those clips. Export one of them for the shaped picture |
 | The clip has a blend mode | exported as Normal, with a note. The mode needs the picture below |
 | A blend mode, adjustment clip or matte inside a shot | kept. They work on the shot's own layers. Where there is nothing below, a blend mode does nothing |

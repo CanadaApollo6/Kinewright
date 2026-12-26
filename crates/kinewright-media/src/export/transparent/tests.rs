@@ -911,3 +911,69 @@ fn media_without_a_grant_refuses_an_export_with_transparency() {
         "{refused:?}"
     );
 }
+
+#[test]
+fn a_title_keeps_its_parents_motion_without_their_pictures() {
+    use kinewright_core::ParentLink;
+    if fixture_gpu_or_skip().is_none() {
+        return;
+    }
+    let follows = |id| {
+        Some(Box::new(ParentLink {
+            clip: Some(ClipId(id)),
+            ..ParentLink::default()
+        }))
+    };
+    let mut slide = effect(1, "transform", &[("x_percent", 0)]);
+    let key = |at, value| Keyframe {
+        at: TimeCode(at),
+        value,
+        interpolation: KeyframeInterpolation::Linear,
+        tangent_in: 0,
+        tangent_out: 0,
+    };
+    slide.keyframes.insert(
+        "x_percent".to_owned(),
+        AutomationCurve {
+            keyframes: vec![key(0, -12), key(8, 12)],
+            motion: None,
+        },
+    );
+    let root = solid(2, BLUE, BlendMode::Normal, vec![slide, opacity(2, 0)]);
+    let mut parent = solid(
+        3,
+        ORANGE,
+        BlendMode::Normal,
+        vec![
+            effect(3, "transform", &[("rotation_centidegrees", 1500)]),
+            opacity(4, 0),
+        ],
+    );
+    parent.parent = follows(2);
+    let mut child = title_clip(4, TitlePosition::Center, vec![]);
+    child.parent = follows(3);
+    let project = document(vec![
+        solid(1, GREY, BlendMode::Normal, vec![]),
+        root,
+        parent,
+        child,
+    ]);
+    let isolated = isolate_clip(&project, ClipId(4)).unwrap();
+    for id in [2, 3] {
+        let parent = isolated
+            .document
+            .timeline()
+            .video_clips()
+            .find(|clip| clip.id == ClipId(id))
+            .unwrap();
+        assert!(!parent.enabled);
+        assert_eq!(parent.effects.len(), 1);
+    }
+    compare(
+        "carried title",
+        &project,
+        4,
+        &[0, 4, 8],
+        &Arc::new(LutLibrary::default()),
+    );
+}
