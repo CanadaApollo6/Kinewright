@@ -321,5 +321,6 @@ pub(crate) fn validate(clip: &Clip) -> Result<(), OpError> {
     Ok(())
 }
 
+mod corners;
 #[cfg(test)]
 mod tests;

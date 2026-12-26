@@ -383,6 +383,9 @@ fn a_shape_offers_its_colours_as_template_fields() {
         text,
         r#"[{"clip":2,"name":"Box"},{"clip":2,"name":"Border","outline":true}]"#
     );
+    // A project from before shapes names no outline.
+    let old: Vec<TemplateField> = serde_json::from_str(r#"[{"clip":2,"name":"Box"}]"#).unwrap();
+    assert_eq!(old, both[..1]);
 
     // Turned into a line, the rectangle loses the field for its outline.
     let set = Operation::SetShapeKind {
@@ -414,4 +417,21 @@ fn a_new_project_size_keeps_the_shape_and_reports_where_it_goes() {
     apply(&mut document, &format);
     let after = layer_places(&document, &id);
     assert_eq!(after[&ClipId(2)], ([0, 0], [864, 864]));
+}
+
+/// The largest radius is that of the circle that touches the nearest sides.
+#[test]
+fn the_largest_corner_radius_fits_every_corner() {
+    let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-9, "{a} {b}");
+    near(
+        ShapeKind::Rectangle.largest_corner_radius([90.0, 40.0]),
+        20.0,
+    );
+    let triangle = ShapeKind::Polygon { sides: 3 };
+    // Twice the area over the way around.
+    near(
+        triangle.largest_corner_radius([80.0, 30.0]),
+        80.0 * 30.0 / (80.0 + 2.0 * 50.0),
+    );
+    near(ShapeKind::Ellipse.largest_corner_radius([90.0, 40.0]), 0.0);
 }
