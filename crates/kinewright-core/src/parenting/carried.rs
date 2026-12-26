@@ -230,8 +230,12 @@ impl<'a> Change<'a> {
                     (a, b) => a == b,
                 };
                 let meets_cut = *adjoining || self.cover_ends_at_cut(track, cut.start, layer.id);
+                // A paste can duplicate a whole tail. It does not displace
+                // the original where the cut itself is still visible.
+                let stationary_cut = meets_cut && cut.start == layer.timeline_start;
                 (
                     !same_parent,
+                    !stationary_cut,
                     self.taken(track, originals, cut),
                     !meets_cut,
                     cut.start.0.abs_diff(layer.timeline_start.0),
@@ -279,8 +283,9 @@ impl<'a> Change<'a> {
                 let mut fits = originals
                     .iter()
                     .filter_map(|whole| self.part_of(whole, piece));
-                if let Some((_, _, range)) = fits.next()
+                if let Some((whole, _, range)) = fits.next()
                     && fits.next().is_none()
+                    && whole.parent == piece.parent
                 {
                     unique.push(range);
                 }
