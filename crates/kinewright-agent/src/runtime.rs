@@ -641,7 +641,8 @@ fn referenced_source_assets(operations: &[Operation]) -> BTreeSet<AssetId> {
     operations
         .iter()
         .filter_map(|operation| match operation.edit() {
-            Operation::PatchedThreePointEdit { asset, .. } => Some(*asset),
+            Operation::PatchedThreePointEdit { asset, .. }
+            | Operation::AddSampleAudio { asset, .. } => Some(*asset),
             _ => None,
         })
         .collect()

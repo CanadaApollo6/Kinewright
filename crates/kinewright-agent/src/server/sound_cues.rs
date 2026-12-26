@@ -435,6 +435,18 @@ mod tests {
         assert_eq!(*service.snapshot().unwrap().1, document);
     }
 
+    fn add_marker(core: &Core) {
+        core.request(Command::Do(Operation::AddMarker {
+            marker: Marker {
+                id: MarkerId(2),
+                position: TimeCode(66),
+                label: "Other".into(),
+                color_token: 0,
+            },
+        }))
+        .unwrap();
+    }
+
     #[test]
     fn sound_cue_cannot_commit_a_cancelled_source_check() {
         let (_file, document, service, _) = fixture();
@@ -450,6 +462,41 @@ mod tests {
         });
         assert_eq!(submit.is_error, Some(true));
         assert_eq!(*service.snapshot().unwrap().1, document);
+    }
+
+    #[test]
+    fn sound_cue_discards_a_source_check_after_cancellation_or_a_revision_change() {
+        let (_file, _, service, grant) = fixture();
+        let id = exact_plan(&service);
+        for edit in [false, true] {
+            let args = json!({"expected_revision":0,"plan_id":id});
+            let hold = grant.hold_work();
+            let cancel = kinewright_core::AgentCancel::default();
+            std::thread::scope(|scope| {
+                let worker =
+                    scope.spawn(|| cancel.scope(|| call(&service, "commit_edit_plan", args)));
+                hold.wait(1);
+                if edit {
+                    add_marker(&service.core);
+                } else {
+                    cancel.cancel();
+                }
+                let before = service.snapshot().unwrap();
+                drop(hold);
+                let reply = worker.join().unwrap();
+                assert_eq!(reply.is_error, Some(true));
+                if edit {
+                    assert!(
+                        reply.content[0]
+                            .as_text()
+                            .unwrap()
+                            .text
+                            .contains("revision")
+                    );
+                }
+                assert_eq!(service.snapshot().unwrap(), before);
+            });
+        }
     }
 
     #[test]
@@ -535,15 +582,7 @@ mod tests {
             )
         });
         hold.wait(1);
-        core.request(Command::Do(Operation::AddMarker {
-            marker: Marker {
-                id: MarkerId(2),
-                position: TimeCode(66),
-                label: "Other".into(),
-                color_token: 0,
-            },
-        }))
-        .unwrap();
+        add_marker(&core);
         drop(hold);
         let result = worker.join().unwrap();
         assert_eq!(result.is_error, Some(true));

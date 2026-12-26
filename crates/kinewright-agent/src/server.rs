@@ -4161,16 +4161,22 @@ impl KinewrightMcp {
         document: &Document,
         asset_ids: &BTreeSet<AssetId>,
     ) -> Result<(), String> {
+        let check_cancel = || {
+            if AgentCancel::current().is_some_and(|cancel| cancel.is_cancelled()) {
+                return Err("Source check cancelled.".to_owned());
+            }
+            Ok(())
+        };
         for asset_id in asset_ids {
+            check_cancel()?;
             let Some(asset) = document.asset(*asset_id) else {
-                return Err(format!(
-                    "patched_three_point_edit references missing asset {asset_id}"
-                ));
+                return Err(format!("The edit references missing asset {asset_id}"));
             };
             let availability = self.analysis.media_availability(asset);
+            check_cancel()?;
             if availability.kind != MediaAvailabilityKind::OnlineVerified {
                 return Err(format!(
-                    "patched_three_point_edit requires asset {asset_id} to be online_verified at preparation and commit; current availability is {:?} ({})",
+                    "The edit requires asset {asset_id} to be online_verified. Current availability is {:?} ({})",
                     availability.kind,
                     availability
                         .reason
