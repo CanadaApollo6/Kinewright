@@ -4611,6 +4611,28 @@ impl CurveWrite {
     }
 }
 
+fn bounded_key_frame(
+    curve: &AutomationCurve,
+    index: usize,
+    requested: TimeCode,
+    min_frame: i64,
+) -> TimeCode {
+    let low = index
+        .checked_sub(1)
+        .and_then(|previous| curve.keyframes.get(previous))
+        .map_or(min_frame, |key| key.at.0.saturating_add(1));
+    let high = curve
+        .keyframes
+        .get(index + 1)
+        .map_or(i64::MAX, |key| key.at.0.saturating_sub(1));
+    let at = if low > high {
+        low
+    } else {
+        requested.0.clamp(low, high)
+    };
+    TimeCode(at.max(min_frame))
+}
+
 /// AU4 §5.4 rule 114 and §5.5: fold one [`KeyframeRowAction`] into the whole
 /// curve its row belongs to. Pure; provable without a window.
 ///
@@ -4646,23 +4668,10 @@ pub(crate) fn apply_keyframe_row_action(
     if index >= curve.keyframes.len() {
         return None;
     }
-    let low = index
-        .checked_sub(1)
-        .and_then(|previous| curve.keyframes.get(previous))
-        .map_or(min_frame, |key| key.at.0.saturating_add(1));
-    let high = curve
-        .keyframes
-        .get(index + 1)
-        .map_or(i64::MAX, |key| key.at.0.saturating_sub(1));
-    let at = if low > high {
-        low
-    } else {
-        edited.at.0.clamp(low, high)
-    };
     let stored = &curve.keyframes[index];
     let mut keyframes = curve.keyframes.clone();
     keyframes[index] = Keyframe {
-        at: TimeCode(at.max(min_frame)),
+        at: bounded_key_frame(curve, index, edited.at, min_frame),
         value: edited.value.clamp(*range.start(), *range.end()),
         interpolation: edited.interpolation,
         tangent_in: stored.tangent_in,

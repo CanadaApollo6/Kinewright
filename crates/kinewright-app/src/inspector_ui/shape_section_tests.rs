@@ -526,9 +526,11 @@ fn releasing_on_the_displayed_colour_supersedes_a_queued_picker_change() {
 
 #[test]
 fn typing_the_same_colour_frame_does_not_split_an_ease() {
-    for text in ["21", "020"] {
+    for text in ["21", "020", "22"] {
         let mut bench = sparse_fill(&[(0, 0), (40, 160)]);
-        key_channel(&mut bench, SHAPE_FILL[2], &[(20, 10)]);
+        if text == "22" {
+            key_channel(&mut bench, SHAPE_FILL[2], &[(20, 10), (21, 11)]);
+        }
         let before = bench.document();
         let frame = nth(&bench, "color_key_frame", 1);
         click(&mut bench, frame);

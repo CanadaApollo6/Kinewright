@@ -262,6 +262,7 @@ impl ColorKeys<'_> {
                     at: key.at,
                 }));
             } else if let Some((at, easing)) = action.edited {
+                let at = super::bounded_key_frame(&curves[0], index, at, -MAX_KEY_FRAME_OFFSET);
                 let (operations, unchanged) = if at == key.at && easing.is_none() {
                     // A typed return can cancel a queued edit. Replay only
                     // stored keys, never the interpolated rows on display.
