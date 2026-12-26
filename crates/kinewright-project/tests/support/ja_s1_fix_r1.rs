@@ -177,7 +177,7 @@ fn reused_lut_id_retains_both_content_identities_through_first_save_and_recovery
         kind: LutAssetKind::Cube3d,
         size: 2,
         domain_min_millionths: [0; 3],
-        authored_space: Default::default(),
+        authored_space: kinewright_core::WorkingSpace::Sdr709,
         domain_max_millionths: [1_000_000; 3],
         source: LutAssetSource::Imported {
             source_path: "lost.cube".into(),

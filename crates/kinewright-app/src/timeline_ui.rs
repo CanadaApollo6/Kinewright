@@ -5783,7 +5783,6 @@ mod tests {
         let fps = Rational::new(30, 1).unwrap();
         let mut document = Document {
             fps,
-            color_context: kinewright_core::ColorContext::default(),
             ..Document::default()
         };
         document.media_pool.push(MediaAsset {

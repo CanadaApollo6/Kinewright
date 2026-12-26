@@ -178,8 +178,13 @@ pub(super) fn reservation(
     // map is empty. Leave all additional map nodes in the conservative bound.
     let project_roots = if matches!(operation, O::SplitClip { .. }) {
         crate::ColorManagement::default().heap()?
-    } else { 0 };
-    let scratch = size.live.checked_sub(project_roots).ok_or(Error::Capacity)?;
+    } else {
+        0
+    };
+    let scratch = size
+        .live
+        .checked_sub(project_roots)
+        .ok_or(Error::Capacity)?;
     let copied = crate::replay_budget::operation_workspace_bytes(operation, scratch)
         .map_err(|_| Error::Capacity)?;
     let copied_encoded = crate::replay_budget::operation_workspace_bytes(operation, size.encoded)

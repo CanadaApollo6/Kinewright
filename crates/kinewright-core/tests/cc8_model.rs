@@ -517,39 +517,276 @@ fn skin_domain_refuses_only_coincident_active_frames_in_hdr() {
 
 #[test]
 fn colour_incidents_only_offer_operations_with_typed_recovery_evidence() {
-    let subject=IncidentSubject::Project;
-    let revision=TimelineRevision(3);
-    let node=OpError::UnsupportedColorNodeDomain{node:"matte_qualifier",clip:ClipId(7),effect:EffectId(8),space:WorkingSpace::Hdr2020,supported:WorkingSpace::Sdr709};
-    let settings=OpError::InvalidColorManagement{field:"peak_nits",observed:"0".into(),allowed:"400..=10000",asset:Some(AssetId(3))};
-    for (error,code,expected,operation,label) in [
-        (node,IncidentCode::ColorNodeDomainUnsupported,IncidentSubject::Clip(ClipId(7)),Operation::SetEffectParam{clip:ClipId(7),effect:EffectId(8),name:"matte_qualifier_enabled".into(),value:ParamValue::Integer(0)},"Disable qualifier"),
-        (settings,IncidentCode::ColorContextInvalid,IncidentSubject::Asset(AssetId(3)),Operation::SetColorContext{color_context:ColorContext::sdr_rec709()},"Reset colour settings to SDR"),
+    let subject = IncidentSubject::Project;
+    let revision = TimelineRevision(3);
+    let node = OpError::UnsupportedColorNodeDomain {
+        node: "matte_qualifier",
+        clip: ClipId(7),
+        effect: EffectId(8),
+        space: WorkingSpace::Hdr2020,
+        supported: WorkingSpace::Sdr709,
+    };
+    let settings = OpError::InvalidColorManagement {
+        field: "peak_nits",
+        observed: "0".into(),
+        allowed: "400..=10000",
+        asset: Some(AssetId(3)),
+    };
+    for (error, code, expected, operation, label) in [
+        (
+            node,
+            IncidentCode::ColorNodeDomainUnsupported,
+            IncidentSubject::Clip(ClipId(7)),
+            Operation::SetEffectParam {
+                clip: ClipId(7),
+                effect: EffectId(8),
+                name: "matte_qualifier_enabled".into(),
+                value: ParamValue::Integer(0),
+            },
+            "Disable qualifier",
+        ),
+        (
+            settings,
+            IncidentCode::ColorContextInvalid,
+            IncidentSubject::Asset(AssetId(3)),
+            Operation::SetColorContext {
+                color_context: ColorContext::sdr_rec709(),
+            },
+            "Reset colour settings to SDR",
+        ),
     ] {
-        assert_eq!(error.incident_family(),IncidentFamily::ColorPolicy);
-        assert_eq!(from_code(code.code()),Some(code));
+        assert_eq!(error.incident_family(), IncidentFamily::ColorPolicy);
+        assert_eq!(from_code(code.code()), Some(code));
         assert!(!INVESTIGATOR_ALLOWLIST.contains(&code));
-        let event=IncidentObservation::from_op_error(&error,subject,revision);
-        assert_eq!(event.code,code);
-        assert_eq!(event.subject,expected);
-        let wrapped=IncidentObservation::from_media_error(&MediaError::InvalidDocument(Box::new(error.clone())),subject,revision);
-        assert_eq!(event.evidence,wrapped.evidence);
-        let batch=IncidentObservation::from_batch_error(&BatchError::OperationFailed{op_number:2,error},subject,revision);
-        assert!(matches!(batch.evidence,IncidentEvidence::ColorManagement {op_number:Some(2),..}));
-        assert_eq!(policy_class(code,&event.evidence),PolicyClass::Explain);
-        let actions=policy_recovery(code,expected,&event.evidence);
-        assert_eq!(actions.len(),2);
-        assert_eq!(actions[0].label,label);
-        assert_eq!(actions[0].kind,RecoveryKind::Operation(operation));
-        assert!(matches!(actions[1].kind,RecoveryKind::Explain(_)));
-        assert_eq!(policy_recovery(code,expected,&IncidentEvidence::Plain).len(),1);
+        let event = IncidentObservation::from_op_error(&error, subject, revision);
+        assert_eq!(event.code, code);
+        assert_eq!(event.subject, expected);
+        let wrapped = IncidentObservation::from_media_error(
+            &MediaError::InvalidDocument(Box::new(error.clone())),
+            subject,
+            revision,
+        );
+        assert_eq!(event.evidence, wrapped.evidence);
+        let batch = IncidentObservation::from_batch_error(
+            &BatchError::OperationFailed {
+                op_number: 2,
+                error,
+            },
+            subject,
+            revision,
+        );
+        assert!(matches!(
+            batch.evidence,
+            IncidentEvidence::ColorManagement {
+                op_number: Some(2),
+                ..
+            }
+        ));
+        assert_eq!(policy_class(code, &event.evidence), PolicyClass::Explain);
+        let actions = policy_recovery(code, expected, &event.evidence);
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0].label, label);
+        assert_eq!(actions[0].kind, RecoveryKind::Operation(operation));
+        assert!(matches!(actions[1].kind, RecoveryKind::Explain(_)));
+        assert_eq!(
+            policy_recovery(code, expected, &IncidentEvidence::Plain).len(),
+            1
+        );
     }
-    for reason in [ColorFailureKind::NonFiniteSample,ColorFailureKind::Unavailable,ColorFailureKind::Settings] {
-        let error=MediaError::ColorContextInvalid{field:"sample",observed:"nan".into(),allowed:"finite",location:Some(Box::new(ColorRenderLocation{asset:Some(AssetId(9)),frame:Some(TimeCode(42))})),reason};
-        let event=IncidentObservation::from_media_error(&error,subject,revision);
-        assert_eq!(event.code,IncidentCode::ColorContextInvalid);
-        assert_eq!(error.recovery_code(),Some(event.code.code()));
+}
+
+#[test]
+fn render_failures_record_location_and_only_settings_offer_reset() {
+    let subject = IncidentSubject::ExportJob;
+    let revision = TimelineRevision(3);
+    for reason in [
+        ColorFailureKind::NonFiniteSample,
+        ColorFailureKind::Unavailable,
+        ColorFailureKind::Settings,
+    ] {
+        let error = MediaError::ColorContextInvalid {
+            field: "sample",
+            observed: "nan".into(),
+            allowed: "finite",
+            location: Some(Box::new(ColorRenderLocation {
+                asset: Some(AssetId(9)),
+                frame: Some(TimeCode(42)),
+            })),
+            reason,
+        };
+        let event = IncidentObservation::from_media_error(&error, subject, revision);
+        assert_eq!(event.code, IncidentCode::ColorContextInvalid);
+        assert_eq!(error.recovery_code(), Some(event.code.code()));
         assert!(event.observed.contains("42") && event.observed.contains('9'));
-        assert_eq!(event.subject,IncidentSubject::Asset(AssetId(9)));
-        assert_eq!(policy_recovery(event.code,event.subject,&event.evidence).len(),if reason==ColorFailureKind::Settings {2} else {1});
+        assert_eq!(event.subject, IncidentSubject::Asset(AssetId(9)));
+        assert_eq!(
+            policy_recovery(event.code, event.subject, &event.evidence).len(),
+            if reason == ColorFailureKind::Settings {
+                2
+            } else {
+                1
+            }
+        );
     }
+}
+
+#[test]
+fn metadata_preserves_malformed_fields_and_reports_stream_and_frame_conflicts() {
+    use HdrMetadataKind::{ContentLight, MasteringDisplay};
+    use HdrMetadataScope::{Frame, Stream};
+    use HdrMetadataStatus::{Malformed, Missing, Partial, Valid};
+    let mut asset = hdr_asset();
+    assert_eq!(asset.hdr_metadata_report(MasteringDisplay).status, Missing);
+    assert_eq!(asset.hdr_metadata_report(ContentLight).status, Malformed);
+    let content = |scope, value: &str| HdrMetadataRecord {
+        scope,
+        kind: ContentLight,
+        fields: [
+            ("max_content".into(), value.to_owned()),
+            ("max_average".into(), "50".into()),
+        ]
+        .into(),
+    };
+    let mut partial = content(Stream, "80");
+    partial.fields.remove("max_average");
+    asset.hdr_source_metadata.extend([
+        partial,
+        content(Frame(7), "1000"),
+        content(Frame(2), "800"),
+        content(Stream, "10"),
+    ]);
+    let frames = asset.hdr_metadata_report(ContentLight);
+    assert_eq!(frames.selected, Some(3));
+    assert_eq!(
+        frames.records,
+        [
+            (0, Malformed),
+            (1, Partial),
+            (2, Valid),
+            (3, Valid),
+            (4, Malformed)
+        ]
+    );
+    assert_eq!(frames.conflicts, [0, 1, 2, 4]);
+    asset.hdr_source_metadata.push(content(Stream, "1000"));
+    let report = asset.hdr_metadata_report(ContentLight);
+    assert_eq!(report.status, Valid);
+    assert_eq!(report.selected, Some(5));
+    assert_eq!(report.conflicts, [0, 1, 3, 4]);
+    let mut mastering = HdrMetadataRecord {
+        scope: Stream,
+        kind: MasteringDisplay,
+        fields: [
+            ("red_x", "35400/50000"),
+            ("red_y", "14600/50000"),
+            ("green_x", "8500/50000"),
+            ("green_y", "39850/50000"),
+            ("blue_x", "6550/50000"),
+            ("blue_y", "2300/50000"),
+            ("white_point_x", "15635/50000"),
+            ("white_point_y", "16450/50000"),
+            ("min_luminance", "1/10000"),
+            ("max_luminance", "10000000/10000"),
+        ]
+        .map(|(k, v)| (k.into(), v.into()))
+        .into(),
+    };
+    assert_eq!(mastering.status(), Valid);
+    for value in ["0/0", "-1", "NaN", "1.1", "1/0"] {
+        mastering.fields.insert("red_x".into(), value.to_owned());
+        assert_eq!(mastering.status(), Malformed);
+    }
+    assert_eq!(
+        asset.hdr_source_metadata[0].fields["max_content"],
+        "malformed"
+    );
+    assert!(
+        serde_json::from_str::<HdrMetadataRecord>(
+            r#"{"kind":"content_light","scope":"stream","fields":{"x":"0","x":"1"}}"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn preview_and_output_intents_round_trip_without_crossing_lanes() {
+    let mut context = ColorContext::hdr_rec2020();
+    let management = &mut context.management;
+    management.preview.gamut_intent = VersionedIntent::new(IntentId::HardClipInspect);
+    let mut target = OutputTarget::new(DeliveryLane::SdrFromHdr);
+    target.target_peak_nits = Some(150);
+    target.tone_intent.params = IntentParams::Eetf {
+        source_ceiling_nits: Some(5000),
+    };
+    management.outputs.insert(target.lane, target);
+    let from_wire = |value: &ColorContext| {
+        serde_json::from_slice::<ColorContext>(&serde_json::to_vec(value).unwrap())
+    };
+    assert_eq!(from_wire(&context).unwrap(), context);
+    assert_eq!(
+        context.management.resolve_output(target.lane).unwrap(),
+        target
+    );
+    let mut invalid = ColorContext::default();
+    invalid.management.outputs.insert(target.lane, target);
+    assert!(from_wire(&invalid).is_err());
+    context
+        .management
+        .outputs
+        .insert(DeliveryLane::PreviewSdr, context.management.preview);
+    assert!(from_wire(&context).is_err());
+}
+
+#[test]
+fn auto_and_locked_hdr_inputs_use_their_own_reference_as_the_eetf_ceiling() {
+    let asset = hdr_asset();
+    let mut management = ColorManagement::default();
+    for (white, peak, valid) in [
+        (99, 400, false),
+        (100, 400, true),
+        (400, 400, true),
+        (401, 400, false),
+        (203, 399, false),
+        (203, 10_001, false),
+        (203, 10_000, true),
+    ] {
+        management.working_reference.reference_white_nits = white;
+        management.working_reference.peak_nits = peak;
+        let result = management.resolve_source(&asset);
+        assert_eq!(result.is_ok(), valid);
+        if let Ok(source) = result {
+            assert_eq!(source.input_intent.id, IntentId::EetfToTarget);
+            assert_eq!(
+                source.input_intent.params,
+                IntentParams::Eetf {
+                    source_ceiling_nits: Some(peak)
+                }
+            );
+        }
+    }
+    management.sources.insert(
+        asset.id,
+        SourceInterpretation::Explicit {
+            transfer: ColorTransfer::AribStdB67,
+            primaries: ColorPrimaries::Bt2020,
+            white: ColorWhitePoint::D65,
+            ref_white_nits: 203,
+            ref_peak_nits: 1500,
+            gamma_rule_version: 1,
+            insertion: Insertion::AppearancePreserving,
+            input_intent: VersionedIntent::new(IntentId::EetfToTarget),
+        },
+    );
+    let locked = management.resolve_source(&asset).unwrap();
+    assert!(locked.locked && locked.reference_mismatch);
+    assert_eq!(
+        locked.input_intent.params,
+        IntentParams::Eetf {
+            source_ceiling_nits: Some(1500)
+        }
+    );
+    assert_eq!(
+        asset.color_description.white_point,
+        ColorWhitePoint::Unknown
+    );
 }

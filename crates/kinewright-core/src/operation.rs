@@ -7978,9 +7978,12 @@ mod tests {
             Some(2),
             "exactly two LUT variants earn a per-variant code"
         );
-        assert_eq!(overrides.len(),3);
-        assert_eq!(overrides["ColorContextInvalid"],["InvalidColorManagement"]);
-        assert_eq!(overrides["ColorNodeDomainUnsupported"],["UnsupportedColorNodeDomain"]);
+        assert_eq!(overrides.len(), 3);
+        assert_eq!(overrides["ColorContextInvalid"], ["InvalidColorManagement"]);
+        assert_eq!(
+            overrides["ColorNodeDomainUnsupported"],
+            ["UnsupportedColorNodeDomain"]
+        );
 
         for error in [
             OpError::InvalidLutAssetHash {

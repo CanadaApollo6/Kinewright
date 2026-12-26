@@ -1545,7 +1545,7 @@ fn cc7_placeholder_lut_asset(size: u32) -> LutAsset {
         size,
         byte_len: 7_414_990,
         domain_min_millionths: [0, 0, 0],
-        authored_space: Default::default(),
+        authored_space: kinewright_core::WorkingSpace::Sdr709,
         domain_max_millionths: [1_000_000, 1_000_000, 1_000_000],
         source: LutAssetSource::Builtin {
             name: "cc7-log-inverse".to_owned(),

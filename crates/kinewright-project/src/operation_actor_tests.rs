@@ -1121,7 +1121,7 @@ fn a_store_admitted_payload_survives_the_permitted_actor_and_cold_record_open() 
         size: 2,
         byte_len: resource.byte_length,
         domain_min_millionths: [0; 3],
-        authored_space: Default::default(),
+        authored_space: kinewright_core::WorkingSpace::Sdr709,
         domain_max_millionths: [1_000_000; 3],
         source: LutAssetSource::Imported {
             source_path: "owned.cube".into(),

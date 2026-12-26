@@ -21,8 +21,23 @@ use crate::{
 /// Location of a failed colour transform. Kept off the hot error path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorRenderLocation {
-    pub asset:Option<AssetId>,
-    pub frame:Option<TimeCode>,
+    pub asset: Option<AssetId>,
+    pub frame: Option<TimeCode>,
+}
+
+impl ColorRenderLocation {
+    fn suffix(location: Option<&Self>) -> String {
+        let mut text = String::new();
+        if let Some(asset) = location.and_then(|l| l.asset) {
+            use std::fmt::Write as _;
+            let _ = write!(text, ", asset {asset}");
+        }
+        if let Some(frame) = location.and_then(|l| l.frame) {
+            use std::fmt::Write as _;
+            let _ = write!(text, ", frame {}", frame.0);
+        }
+        text
+    }
 }
 
 /// The runtime truth about whether an imported source can currently be read.
@@ -2071,7 +2086,7 @@ pub enum MediaError {
     #[error("mix loudness needs at least {required} sample frames; got {sample_frames}")]
     MixLoudnessRangeTooShort { sample_frames: u64, required: u64 },
     /// A colour failure after source classification, with its render location.
-    #[error("colour context: {field}={observed}, expected {allowed} ({location:?})")]
+    #[error("colour context: {field}={observed}, expected {allowed}{}", ColorRenderLocation::suffix(.location.as_deref()))]
     ColorContextInvalid {
         field: &'static str,
         observed: String,
@@ -2175,7 +2190,7 @@ const _: () = assert!(std::mem::size_of::<MediaError>() == 80);
 impl MediaError {
     /// Return the machine-readable recovery code, when this error has one.
     ///
-    /// `Some` for **9 of 17** variants after `IN1b` §3.9 rule 36, the
+    /// `Some` for **10 of 18** variants after `IN1b` §3.9 rule 36, the
     /// N4/CR-D1 addendum, `IN2B` §6 rule 2 and MO2 R8/R10: the eight that
     /// answer `None` are `NotImplemented`, `Cancelled`, the two mix-range
     /// refusals, `Backend`, `Scope`, `NonFiniteRender` and `InvalidDocument`,
@@ -2189,7 +2204,7 @@ impl MediaError {
             Self::DeliveryColor(error) => Some(error.code()),
             Self::DeliveryVerification(error) => Some(error.code()),
             Self::ColorQc(error) => Some(error.code()),
-            Self::ColorContextInvalid {..} => Some("color_context_invalid"),
+            Self::ColorContextInvalid { .. } => Some("color_context_invalid"),
             Self::SourceColor(error) => Some(error.code()),
             Self::SourceColorForAsset(refusal) => Some(refusal.error.code()),
             Self::MatteProof(error) => Some(error.code()),
@@ -3848,8 +3863,11 @@ mod tests {
                 message: String::new(),
             },
             MediaError::ColorContextInvalid {
-                field:"peak_nits",observed:"0".to_owned(),allowed:"400..=10000",
-                location:None,reason:crate::ColorFailureKind::Settings,
+                field: "peak_nits",
+                observed: "0".to_owned(),
+                allowed: "400..=10000",
+                location: None,
+                reason: crate::ColorFailureKind::Settings,
             },
             MediaError::NonFiniteRender {
                 layer: 0,

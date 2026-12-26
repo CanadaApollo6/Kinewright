@@ -25,3 +25,143 @@ pub struct HdrMetadataRecord {
     #[serde(deserialize_with = "crate::color_management::unique_map")]
     pub fields: BTreeMap<String, String>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HdrMetadataStatus {
+    Missing,
+    Partial,
+    Malformed,
+    Valid,
+}
+
+/// Indices refer to the original asset vector, including conflicting records.
+/// Selection is independent for mastering display and content light.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HdrMetadataReport {
+    pub kind: HdrMetadataKind,
+    pub status: HdrMetadataStatus,
+    pub records: Vec<(usize, HdrMetadataStatus)>,
+    pub selected: Option<usize>,
+    pub conflicts: Vec<usize>,
+}
+
+fn number(raw: &str) -> Option<f64> {
+    let value = if let Some((n, d)) = raw.split_once('/') {
+        let denominator = d.parse::<u32>().ok()?;
+        if denominator == 0 {
+            return None;
+        }
+        n.parse::<f64>().ok()? / f64::from(denominator)
+    } else {
+        raw.parse::<f64>().ok()?
+    };
+    (value.is_finite() && value >= 0.0).then_some(value)
+}
+
+impl HdrMetadataRecord {
+    #[must_use]
+    pub fn status(&self) -> HdrMetadataStatus {
+        use HdrMetadataStatus::{Malformed, Partial, Valid};
+        let keys: &[&str] = match self.kind {
+            HdrMetadataKind::ContentLight => &["max_content", "max_average"],
+            HdrMetadataKind::MasteringDisplay => &[
+                "red_x",
+                "red_y",
+                "green_x",
+                "green_y",
+                "blue_x",
+                "blue_y",
+                "white_point_x",
+                "white_point_y",
+                "min_luminance",
+                "max_luminance",
+            ],
+        };
+        let mut status = Valid;
+        for &key in keys {
+            let Some(raw) = self.fields.get(key) else {
+                status = Partial;
+                continue;
+            };
+            if self.kind == HdrMetadataKind::ContentLight {
+                if raw.parse::<u16>().is_err() {
+                    return Malformed;
+                }
+            } else {
+                let Some(value) = number(raw) else {
+                    return Malformed;
+                };
+                if (key.ends_with("_x") || key.ends_with("_y")) && value > 1.0 {
+                    return Malformed;
+                }
+            }
+        }
+        let (low, high) = match self.kind {
+            HdrMetadataKind::ContentLight => ("max_average", "max_content"),
+            HdrMetadataKind::MasteringDisplay => ("min_luminance", "max_luminance"),
+        };
+        if let (Some(min), Some(max)) = (
+            self.fields.get(low).and_then(|s| number(s)),
+            self.fields.get(high).and_then(|s| number(s)),
+        ) && min > max
+        {
+            return Malformed;
+        }
+        status
+    }
+}
+
+impl crate::MediaAsset {
+    /// Report raw source metadata only. No programme levels are inferred.
+    #[must_use]
+    pub fn hdr_metadata_report(&self, kind: HdrMetadataKind) -> HdrMetadataReport {
+        use HdrMetadataStatus::{Malformed, Missing, Partial, Valid};
+        let raw = &self.hdr_source_metadata;
+        let records: Vec<_> = raw
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.kind == kind)
+            .map(|(i, r)| (i, r.status()))
+            .collect();
+        let selected = records
+            .iter()
+            .filter(|(_, status)| *status == Valid)
+            .map(|(i, _)| *i)
+            .min_by_key(|&i| match raw[i].scope {
+                HdrMetadataScope::Stream => None,
+                HdrMetadataScope::Frame(frame) => Some(frame),
+            });
+        let status = if selected.is_some() {
+            Valid
+        } else if records.is_empty() {
+            Missing
+        } else if records.iter().any(|(_, s)| *s == Malformed) {
+            Malformed
+        } else {
+            Partial
+        };
+        let mut conflicts = Vec::new();
+        if let Some(chosen) = selected {
+            for &(i, _) in &records {
+                if i != chosen
+                    && raw[i].fields.iter().any(|(key, value)| {
+                        raw[chosen].fields.get(key).is_some_and(|other| {
+                            value != other
+                                && (number(value).is_none() || number(value) != number(other))
+                        })
+                    })
+                {
+                    conflicts.push(i);
+                }
+            }
+        }
+        HdrMetadataReport {
+            kind,
+            status,
+            records,
+            selected,
+            conflicts,
+        }
+    }
+}

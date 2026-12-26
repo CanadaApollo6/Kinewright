@@ -190,7 +190,7 @@ fn color_curves_descriptor_expands_the_published_patterns() {
     let descriptor = effect_descriptor("color_curves").expect("color_curves must be registered");
     assert_eq!(COLOR_CURVE_PARAMETER_COUNT, 33);
     assert_eq!(COLOR_CURVES_PARAMETER_COUNT, 133);
-    // CC5 §2.2 appends 47 matte parameters after the 133 curve parameters.
+    // CC5 §2.2 and CC8 append 48 matte parameters after the 133 curve parameters.
     assert_eq!(descriptor.parameters.len(), 133 + MATTE_PARAMETER_COUNT);
 
     let mut expected: Vec<(String, i64, i64, i64)> = Vec::new();

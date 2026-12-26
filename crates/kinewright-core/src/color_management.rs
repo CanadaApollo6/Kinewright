@@ -20,6 +20,10 @@ pub enum WorkingSpace {
 }
 
 impl WorkingSpace {
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Serde omission predicate"
+    )]
     pub(crate) fn is_sdr(&self) -> bool {
         *self == Self::Sdr709
     }
@@ -43,10 +47,10 @@ impl Default for WorkingReference {
     }
 }
 
-fn invalid(field: &'static str, observed: impl ToString, allowed: &'static str) -> OpError {
+fn invalid(field: &'static str, observed: impl Into<String>, allowed: &'static str) -> OpError {
     OpError::InvalidColorManagement {
         field,
-        observed: observed.to_string(),
+        observed: observed.into(),
         allowed,
         asset: None,
     }
@@ -57,12 +61,16 @@ impl WorkingReference {
         if !(100..=400).contains(&self.reference_white_nits) {
             return Err(invalid(
                 "reference_white_nits",
-                self.reference_white_nits,
+                self.reference_white_nits.to_string(),
                 "100..=400",
             ));
         }
         if !(400..=10_000).contains(&self.peak_nits) {
-            return Err(invalid("peak_nits", self.peak_nits, "400..=10000"));
+            return Err(invalid(
+                "peak_nits",
+                self.peak_nits.to_string(),
+                "400..=10000",
+            ));
         }
         Ok(())
     }
@@ -71,8 +79,9 @@ impl WorkingReference {
     /// Refuses a reference outside the supported luminance range.
     pub fn gamma(self) -> Result<f32, OpError> {
         self.validate()?;
-        crate::hlg_gamma(self.peak_nits as f32)
-            .map_err(|_| invalid("peak_nits", self.peak_nits, "400..=10000"))
+        let invalid_peak = || invalid("peak_nits", self.peak_nits.to_string(), "400..=10000");
+        let peak = u16::try_from(self.peak_nits).map_err(|_| invalid_peak())?;
+        crate::hlg_gamma(f32::from(peak)).map_err(|_| invalid_peak())
     }
 }
 
@@ -127,7 +136,7 @@ impl VersionedIntent {
 
     fn validate(self, peak: u32) -> Result<(), OpError> {
         if self.version != 1 {
-            return Err(invalid("intent.version", self.version, "1"));
+            return Err(invalid("intent.version", self.version.to_string(), "1"));
         }
         match (self.id, self.params) {
             (
@@ -140,7 +149,7 @@ impl VersionedIntent {
                 if !(peak..=10_000).contains(&ceiling) {
                     return Err(invalid(
                         "source_ceiling_nits",
-                        ceiling,
+                        ceiling.to_string(),
                         "reference peak through 10000 nits",
                     ));
                 }
@@ -222,7 +231,7 @@ impl OutputTarget {
         {
             return Err(invalid(
                 "target_peak_nits",
-                peak,
+                peak.to_string(),
                 if hlg { "400..=10000" } else { "50..=10000" },
             ));
         }
@@ -329,7 +338,11 @@ impl SourceInterpretation {
                 white,
             } => {
                 if *gamma_rule_version != 1 {
-                    return Err(invalid("gamma_rule_version", gamma_rule_version, "1"));
+                    return Err(invalid(
+                        "gamma_rule_version",
+                        gamma_rule_version.to_string(),
+                        "1",
+                    ));
                 }
                 let reference = WorkingReference {
                     reference_white_nits: *ref_white_nits,
@@ -455,6 +468,17 @@ fn at_asset(error: OpError, id: AssetId) -> OpError {
 }
 
 impl ColorManagement {
+    /// The legacy decoder consumes probe values directly. Until the input
+    /// adapter is available it cannot honour a lock or decode HDR light.
+    #[must_use]
+    pub fn requires_source_transform(&self, asset: &MediaAsset) -> bool {
+        matches!(
+            self.sources.get(&asset.id),
+            Some(SourceInterpretation::Explicit { .. })
+        ) || (asset.color_description.primaries == ColorPrimaries::Bt2020
+            && self.resolve_source(asset).is_ok_and(|s| s.profile.is_hdr()))
+    }
+
     pub(crate) fn is_default(&self) -> bool {
         self == &Self::default()
     }

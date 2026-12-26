@@ -116,3 +116,39 @@ fn project_and_journal_keep_source_locks_and_lut_authorship() {
         assert!(load_document(&path).is_err(), "{replacement}");
     }
 }
+
+#[cfg(feature = "test-util")]
+#[test]
+fn retained_studio_root_keeps_hdr_history_in_v3() {
+    use kinewright_core::{ColorContext, Command, Operation};
+    use kinewright_project::{
+        bundle::{BundleWriteAdmission, LoadedBundle, ProjectBundle},
+        operation_actor::Core,
+        operation_history::{HistoryPool, PoolLimits},
+    };
+    let temp = kinewright_media::test_support::TempDirectory::new("cc8-studio");
+    let path = temp.path("studio.kinewright");
+    let core = Core::for_test(Document::default()).unwrap();
+    let mut color_context = ColorContext::hdr_rec2020();
+    color_context.management.working_reference.peak_nits = 4000;
+    core.send(Command::Do(Operation::SetColorContext { color_context }))
+        .unwrap();
+    let mut bundle = ProjectBundle::activate(
+        &path,
+        BundleWriteAdmission::new_document(),
+        core.history_pool(),
+    )
+    .unwrap();
+    let inputs = bundle.empty_inputs().unwrap();
+    bundle.save(&core, &inputs.reference).unwrap();
+    drop(inputs);
+    drop(bundle);
+    let root: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(root["format_version"], 3);
+    let mut loaded = LoadedBundle::read(&path, &HistoryPool::new(PoolLimits::default())).unwrap();
+    let restored = loaded.open_manual().unwrap();
+    assert_eq!(
+        restored.export_history().unwrap(),
+        core.export_history().unwrap()
+    );
+}

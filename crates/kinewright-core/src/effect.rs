@@ -955,6 +955,7 @@ const MATTE_SATURATION_SOFTNESS_INDEX: usize = 11;
 const MATTE_LUMA_LOW_INDEX: usize = 12;
 const MATTE_LUMA_HIGH_INDEX: usize = 13;
 const MATTE_LUMA_SOFTNESS_INDEX: usize = 14;
+const MATTE_DOMAIN_TOKEN_INDEX: usize = 15;
 
 const MATTE_WINDOW_SHAPE_INDEX: usize = 0;
 const MATTE_WINDOW_CENTER_X_INDEX: usize = 1;
@@ -1248,6 +1249,8 @@ pub struct MatteParams {
     pub invert: i64,
     /// `matte_mix_basis_points`, `0..=10000`: scales the final coverage.
     pub mix_bp: i64,
+    /// Qualifier identity, 0 for a generic range or 1 for the SDR skin preset.
+    pub domain_token: i64,
     /// The HSL qualifier leg.
     pub qualifier: MatteQualifierParams,
     /// All four windows, resolved whether or not they are active.
@@ -1264,6 +1267,7 @@ impl MatteParams {
         combine_token: 0,
         invert: 0,
         mix_bp: MATTE_MIX_BASIS_POINTS_MAX,
+        domain_token: 0,
         qualifier: MatteQualifierParams::NEUTRAL,
         windows: [MatteWindowParams::NEUTRAL; MATTE_WINDOW_LIMIT],
     };
@@ -1290,6 +1294,7 @@ impl MatteParams {
             combine_token: stored(MATTE_COMBINE_TOKEN_INDEX),
             invert: stored(MATTE_INVERT_INDEX),
             mix_bp: stored(MATTE_MIX_INDEX),
+            domain_token: stored(MATTE_DOMAIN_TOKEN_INDEX),
             qualifier: MatteQualifierParams {
                 enabled: stored(MATTE_QUALIFIER_ENABLED_INDEX),
                 hue_center_cd: stored(MATTE_HUE_CENTER_INDEX),

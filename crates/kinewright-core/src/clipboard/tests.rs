@@ -1101,7 +1101,7 @@ fn with_things() -> Document {
         size: 33,
         byte_len: 100,
         domain_min_millionths: [0; 3],
-        authored_space: Default::default(),
+        authored_space: crate::WorkingSpace::Sdr709,
         domain_max_millionths: [1_000_000; 3],
         source: LutAssetSource::Builtin {
             name: "look".to_owned(),

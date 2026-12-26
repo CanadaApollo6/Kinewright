@@ -118,7 +118,7 @@ fn imported_asset(id: u64) -> LutAsset {
         size: 33,
         byte_len: 1_174_896,
         domain_min_millionths: [0, 0, 0],
-        authored_space: Default::default(),
+        authored_space: kinewright_core::WorkingSpace::Sdr709,
         domain_max_millionths: [1_000_000, 1_000_000, 1_000_000],
         source: LutAssetSource::Imported {
             source_path: format!("/looks/look{id}.cube"),
@@ -292,7 +292,7 @@ fn expected_matte_parameters() -> Vec<(String, i64, i64, i64)> {
 /// CC5 §2.2: 48 parameters generated from two patterns, identical on all four
 /// matte-capable kinds and appended after each kind's own controls.
 #[test]
-fn every_matte_capable_kind_carries_the_forty_seven_generated_parameters() {
+fn every_matte_capable_kind_carries_the_forty_eight_generated_parameters() {
     let expected = expected_matte_parameters();
     assert_eq!(expected.len(), 48, "16 controls plus 4 x 8 window controls");
     assert_eq!(MATTE_PARAMETER_COUNT, 48);

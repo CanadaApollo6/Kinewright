@@ -986,8 +986,8 @@ impl IncidentSubject {
 }
 
 /// The cause controls which recovery, if any, can help.
-#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
-#[serde(rename_all="snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ColorFailureKind {
     Settings,
     Qualifier,
@@ -1005,9 +1005,15 @@ pub enum ColorFailureKind {
 #[serde(deny_unknown_fields)]
 pub enum IncidentEvidence {
     ColorManagement {
-        field:String, observed:String, allowed:String,
-        reason:ColorFailureKind, asset:Option<AssetId>,frame:Option<crate::TimeCode>,
-        clip:Option<ClipId>,effect:Option<EffectId>,op_number:Option<usize>,
+        field: String,
+        observed: String,
+        allowed: String,
+        reason: ColorFailureKind,
+        asset: Option<AssetId>,
+        frame: Option<crate::TimeCode>,
+        clip: Option<ClipId>,
+        effect: Option<EffectId>,
+        op_number: Option<usize>,
     },
     /// A CC1 source-colour refusal on the managed decode path.
     ///
@@ -1505,19 +1511,61 @@ impl IncidentObservation {
         revision: TimelineRevision,
     ) -> Self {
         let evidence = match error {
-            OpError::InvalidColorManagement{field,observed,allowed,asset} => IncidentEvidence::ColorManagement {
-                field:(*field).into(), observed:observed.clone(), allowed:(*allowed).into(),
-                reason:ColorFailureKind::Settings,asset:*asset,frame:None,clip:None,effect:None,op_number:None,
+            OpError::InvalidColorManagement {
+                field,
+                observed,
+                allowed,
+                asset,
+            } => IncidentEvidence::ColorManagement {
+                field: (*field).into(),
+                observed: observed.clone(),
+                allowed: (*allowed).into(),
+                reason: ColorFailureKind::Settings,
+                asset: *asset,
+                frame: None,
+                clip: None,
+                effect: None,
+                op_number: None,
             },
-            OpError::UnsupportedColorNodeDomain{clip,effect,node,space,supported} => IncidentEvidence::ColorManagement {
-                field:"matte_domain_token".into(), observed:format!("{node} in {space:?}"), allowed:format!("{supported:?}"),
-                reason:ColorFailureKind::Qualifier, asset:None,frame:None,clip:Some(*clip),effect:Some(*effect),op_number:None,
+            OpError::UnsupportedColorNodeDomain {
+                clip,
+                effect,
+                node,
+                space,
+                supported,
+            } => IncidentEvidence::ColorManagement {
+                field: "matte_domain_token".into(),
+                observed: format!("{node} in {space:?}"),
+                allowed: format!("{supported:?}"),
+                reason: ColorFailureKind::Qualifier,
+                asset: None,
+                frame: None,
+                clip: Some(*clip),
+                effect: Some(*effect),
+                op_number: None,
             },
-            _ => IncidentEvidence::OpError {family:error.incident_family(),op_number:None,message:error.to_string()},
+            _ => IncidentEvidence::OpError {
+                family: error.incident_family(),
+                op_number: None,
+                message: error.to_string(),
+            },
         };
-        let (subject,allowed)=if let IncidentEvidence::ColorManagement{asset,clip,allowed,..}=&evidence {
-            (clip.map(IncidentSubject::Clip).or_else(||asset.map(IncidentSubject::Asset)).unwrap_or(subject),Some(allowed.clone()))
-        } else {(subject,None)};
+        let (subject, allowed) = if let IncidentEvidence::ColorManagement {
+            asset,
+            clip,
+            allowed,
+            ..
+        } = &evidence
+        {
+            (
+                clip.map(IncidentSubject::Clip)
+                    .or_else(|| asset.map(IncidentSubject::Asset))
+                    .unwrap_or(subject),
+                Some(allowed.clone()),
+            )
+        } else {
+            (subject, None)
+        };
         Self {
             code: error.incident_code(),
             subject,
@@ -1543,24 +1591,42 @@ impl IncidentObservation {
         subject: IncidentSubject,
         revision: TimelineRevision,
     ) -> Self {
-        if let BatchError::OperationFailed {op_number,error:inner}=error {
-            let mut observation=Self::from_op_error(inner,subject,revision);
-            observation.observed=error.to_string();
+        if let BatchError::OperationFailed {
+            op_number,
+            error: inner,
+        } = error
+        {
+            let mut observation = Self::from_op_error(inner, subject, revision);
+            observation.observed = error.to_string();
             match &mut observation.evidence {
-                IncidentEvidence::OpError {op_number:number,message,..}=>{
-                    *number=Some(*op_number);
+                IncidentEvidence::OpError {
+                    op_number: number,
+                    message,
+                    ..
+                } => {
+                    *number = Some(*op_number);
                     message.clone_from(&observation.observed);
                 }
-                IncidentEvidence::ColorManagement{op_number:number,..}=>*number=Some(*op_number),
-                _=>unreachable!("operation producer always carries edit evidence"),
+                IncidentEvidence::ColorManagement {
+                    op_number: number, ..
+                } => *number = Some(*op_number),
+                _ => unreachable!("operation producer always carries edit evidence"),
             }
             return observation;
         }
         Self {
-            code:IncidentCode::Rejection(RejectionIncident::EditPlan),
-            subject, observed:error.to_string(),allowed:None,
-            evidence:IncidentEvidence::OpError{family:IncidentFamily::Malformed,op_number:None,message:error.to_string()},
-            revision,name:None,transient:false,
+            code: IncidentCode::Rejection(RejectionIncident::EditPlan),
+            subject,
+            observed: error.to_string(),
+            allowed: None,
+            evidence: IncidentEvidence::OpError {
+                family: IncidentFamily::Malformed,
+                op_number: None,
+                message: error.to_string(),
+            },
+            revision,
+            name: None,
+            transient: false,
         }
     }
 
@@ -1711,15 +1777,35 @@ impl IncidentObservation {
             // MO2 R8: the render entry's document rejection delegates its code
             // and evidence to the wrapped `OpError`, exactly as
             // `DeliveryVariantError::InvalidDocument` does; it mints no code.
-            MediaError::InvalidDocument(inner) => Self::from_op_error(inner,subject,revision),
-            MediaError::ColorContextInvalid {field,observed,allowed,location,reason}=>Self {
-                code:IncidentCode::ColorContextInvalid,
-                subject:location.as_ref().and_then(|at|at.asset).map_or(subject,IncidentSubject::Asset),
-                observed:error.to_string(),allowed:Some((*allowed).into()),
-                evidence:IncidentEvidence::ColorManagement{
-                    field:(*field).into(),observed:observed.clone(),allowed:(*allowed).into(),reason:*reason,
-                    asset:location.as_ref().and_then(|at|at.asset),frame:location.as_ref().and_then(|at|at.frame),clip:None,effect:None,op_number:None,
-                },revision,name:None,transient:false,
+            MediaError::InvalidDocument(inner) => Self::from_op_error(inner, subject, revision),
+            MediaError::ColorContextInvalid {
+                field,
+                observed,
+                allowed,
+                location,
+                reason,
+            } => Self {
+                code: IncidentCode::ColorContextInvalid,
+                subject: location
+                    .as_ref()
+                    .and_then(|at| at.asset)
+                    .map_or(subject, IncidentSubject::Asset),
+                observed: error.to_string(),
+                allowed: Some((*allowed).into()),
+                evidence: IncidentEvidence::ColorManagement {
+                    field: (*field).into(),
+                    observed: observed.clone(),
+                    allowed: (*allowed).into(),
+                    reason: *reason,
+                    asset: location.as_ref().and_then(|at| at.asset),
+                    frame: location.as_ref().and_then(|at| at.frame),
+                    clip: None,
+                    effect: None,
+                    op_number: None,
+                },
+                revision,
+                name: None,
+                transient: false,
             },
             // The two matte enums and the two stores mint **no** `IncidentCode`
             // (`IN1b` §0.2/e, §3.9 rule 37, and the code table of §3.2 rule 12,
@@ -1862,7 +1948,9 @@ impl DeliveryVariantError {
         revision: TimelineRevision,
     ) -> IncidentObservation {
         let evidence = match self {
-            Self::InvalidDocument(error) => return IncidentObservation::from_op_error(error,subject,revision),
+            Self::InvalidDocument(error) => {
+                return IncidentObservation::from_op_error(error, subject, revision);
+            }
             Self::InvalidFocus { .. } | Self::EffectIdExhausted => {
                 IncidentEvidence::DeliveryVariant {
                     reason: self.to_string(),
@@ -2414,12 +2502,16 @@ pub const POLICY: [PolicyEntry; 73] = [
     },
     // CC8 §11. Investigation would only restate the two cards.
     PolicyEntry {
-        code:IncidentCode::ColorNodeDomainUnsupported,class:PolicyClass::Explain,
-        predicate:PolicyPredicate::Always,severity:IncidentSeverity::Blocks,
+        code: IncidentCode::ColorNodeDomainUnsupported,
+        class: PolicyClass::Explain,
+        predicate: PolicyPredicate::Always,
+        severity: IncidentSeverity::Blocks,
     },
     PolicyEntry {
-        code:IncidentCode::ColorContextInvalid,class:PolicyClass::Explain,
-        predicate:PolicyPredicate::Always,severity:IncidentSeverity::Blocks,
+        code: IncidentCode::ColorContextInvalid,
+        class: PolicyClass::Explain,
+        predicate: PolicyPredicate::Always,
+        severity: IncidentSeverity::Blocks,
     },
 ];
 
@@ -2556,8 +2648,12 @@ pub fn explain_body(code: IncidentCode) -> &'static str {
         IncidentCode::Operation(IncidentFamily::ColorPolicy) => {
             "This colour override is not one Kinewright will write — it names a provenance the guard refuses, or supplies a field only the application may set. Change a source's colour through the incident card or the Media panel's own control rather than writing the description directly."
         }
-        IncidentCode::ColorNodeDomainUnsupported => "Disable the SDR skin qualifier or use a generic range qualifier.",
-        IncidentCode::ColorContextInvalid => "Check the working space, source interpretation and output target.",
+        IncidentCode::ColorNodeDomainUnsupported => {
+            "Disable the SDR skin qualifier or use a generic range qualifier."
+        }
+        IncidentCode::ColorContextInvalid => {
+            "Check the working space, source interpretation and output target."
+        }
         IncidentCode::LutAssetPolicy => {
             "This LUT's hash or metadata is not the one the project recorded for it, so the file on disk is not the file the project expects. Import or restore the LUT through the look browser, which writes the store entry and the document together."
         }
@@ -2788,17 +2884,46 @@ pub fn deterministic_recovery(
     if !has_deterministic_recovery(code) {
         return None;
     }
-    if matches!(code,IncidentCode::ColorNodeDomainUnsupported | IncidentCode::ColorContextInvalid) {
-        let IncidentEvidence::ColorManagement{reason,clip,effect,..}=evidence else {return None};
-        let (label,operation)=match (code,reason,clip,effect) {
-            (IncidentCode::ColorNodeDomainUnsupported,ColorFailureKind::Qualifier,Some(clip),Some(effect))
-                if subject==IncidentSubject::Clip(*clip) => ("Disable qualifier",Operation::SetEffectParam{
-                    clip:*clip,effect:*effect,name:"matte_qualifier_enabled".into(),value:crate::ParamValue::Integer(0)
-                }),
-            (IncidentCode::ColorContextInvalid,ColorFailureKind::Settings,..)=>("Reset colour settings to SDR",Operation::SetColorContext{color_context:crate::ColorContext::sdr_rec709()}),
-            _=>return None,
+    if matches!(
+        code,
+        IncidentCode::ColorNodeDomainUnsupported | IncidentCode::ColorContextInvalid
+    ) {
+        let IncidentEvidence::ColorManagement {
+            reason,
+            clip,
+            effect,
+            ..
+        } = evidence
+        else {
+            return None;
         };
-        return Some(RecoveryAction {label,kind:RecoveryKind::Operation(operation)});
+        let (label, operation) = match (code, reason, clip, effect) {
+            (
+                IncidentCode::ColorNodeDomainUnsupported,
+                ColorFailureKind::Qualifier,
+                Some(clip),
+                Some(effect),
+            ) if subject == IncidentSubject::Clip(*clip) => (
+                "Disable qualifier",
+                Operation::SetEffectParam {
+                    clip: *clip,
+                    effect: *effect,
+                    name: "matte_qualifier_enabled".into(),
+                    value: crate::ParamValue::Integer(0),
+                },
+            ),
+            (IncidentCode::ColorContextInvalid, ColorFailureKind::Settings, ..) => (
+                "Reset colour settings to SDR",
+                Operation::SetColorContext {
+                    color_context: crate::ColorContext::sdr_rec709(),
+                },
+            ),
+            _ => return None,
+        };
+        return Some(RecoveryAction {
+            label,
+            kind: RecoveryKind::Operation(operation),
+        });
     }
     // The three rows' shared producer sets the subject to the asset itself and
     // puts the whole probe on the evidence, so both destructurings hold on the
@@ -6741,17 +6866,24 @@ mod tests {
                 op_number: Some(usize::MAX),
                 message: worst_op_error().to_string(),
             },
-            IncidentCode::ColorNodeDomainUnsupported | IncidentCode::ColorContextInvalid => IncidentEvidence::ColorManagement {
-                field: "reference_white_nits".to_owned(),
-                observed: format!("{:?}",crate::ColorContext::hdr_rec2020().working),
-                allowed: "linear RGB, full range, float16, D65 and working-space primaries".to_owned(),
-                reason: if code==IncidentCode::ColorNodeDomainUnsupported {crate::ColorFailureKind::Qualifier} else {crate::ColorFailureKind::Settings},
-                asset: Some(crate::AssetId(u64::MAX)),
-                frame: Some(crate::TimeCode(i64::MIN)),
-                clip: Some(crate::ClipId(u64::MAX)),
-                effect: Some(crate::EffectId(u64::MAX)),
-                op_number: Some(usize::MAX),
-            },
+            IncidentCode::ColorNodeDomainUnsupported | IncidentCode::ColorContextInvalid => {
+                IncidentEvidence::ColorManagement {
+                    field: "reference_white_nits".to_owned(),
+                    observed: format!("{:?}", crate::ColorContext::hdr_rec2020().working),
+                    allowed: "linear RGB, full range, float16, D65 and working-space primaries"
+                        .to_owned(),
+                    reason: if code == IncidentCode::ColorNodeDomainUnsupported {
+                        crate::ColorFailureKind::Qualifier
+                    } else {
+                        crate::ColorFailureKind::Settings
+                    },
+                    asset: Some(crate::AssetId(u64::MAX)),
+                    frame: Some(crate::TimeCode(i64::MIN)),
+                    clip: Some(crate::ClipId(u64::MAX)),
+                    effect: Some(crate::EffectId(u64::MAX)),
+                    op_number: Some(usize::MAX),
+                }
+            }
             IncidentCode::LutAssetPolicy | IncidentCode::Rejection(RejectionIncident::EditPlan) => {
                 IncidentEvidence::OpError {
                     family: IncidentFamily::Malformed,

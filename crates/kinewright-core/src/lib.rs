@@ -235,23 +235,26 @@ pub use effect::{
     managed_color_node_count, matte_capable, matte_parameter_names, matte_parameters,
     matte_window_parameter_names, matte_window_parameters, scale_to_frame_fit,
 };
-pub use hdr_metadata::{HdrMetadataKind, HdrMetadataRecord, HdrMetadataScope};
+pub use hdr_metadata::{
+    HdrMetadataKind, HdrMetadataRecord, HdrMetadataReport, HdrMetadataScope, HdrMetadataStatus,
+};
 pub use import_record::{
     DOCUMENT_MAX_IMPORT_RECORDS, Fidelity, IMPORT_RECORD_MAX_BYTES,
     IMPORT_RECORD_MAX_ESTIMATED_RANGES, IMPORT_RECORD_MAX_ROWS, ImportRecord, InterchangeFormat,
     LossBound, LossCode, LossRow, LossSite, MediaCounts, TRACK_NAME_MAX_BYTES,
 };
 pub use incident::{
-    ColorFailureKind, ColorQcIncident, DeliveryColorIncident, DeliveryVerificationIncident, INVESTIGATOR_ALLOWLIST,
-    INVESTIGATOR_EXPLANATION_CEILING_BYTES, INVESTIGATOR_MAX_PROPOSAL_OPERATIONS, Incident,
-    IncidentCode, IncidentEvidence, IncidentId, IncidentLog, IncidentObservation, IncidentOutcome,
-    IncidentProposal, IncidentRecord, IncidentResolver, IncidentSeverity, IncidentState,
-    IncidentSubject, IncidentTelemetry, LabelIncident, MediaIncident, Observed, POLICY,
-    PolicyClass, PolicyEntry, PolicyPredicate, RecordProposalError, RecoveryAction, RecoveryKind,
-    RejectionIncident, RestoreReport, RunningInvestigation, STOPS, SUBJECT_NAME_CEILING_BYTES,
-    SourceColorIncident, WriteReport, assume_rec709_operation, deterministic_recovery,
-    explain_body, from_code, json_escaped_len, persisted_stop, policy_class, policy_recovery,
-    rec709_compatible, recovery_description, should_flush, truncate_to_serialized_bytes,
+    ColorFailureKind, ColorQcIncident, DeliveryColorIncident, DeliveryVerificationIncident,
+    INVESTIGATOR_ALLOWLIST, INVESTIGATOR_EXPLANATION_CEILING_BYTES,
+    INVESTIGATOR_MAX_PROPOSAL_OPERATIONS, Incident, IncidentCode, IncidentEvidence, IncidentId,
+    IncidentLog, IncidentObservation, IncidentOutcome, IncidentProposal, IncidentRecord,
+    IncidentResolver, IncidentSeverity, IncidentState, IncidentSubject, IncidentTelemetry,
+    LabelIncident, MediaIncident, Observed, POLICY, PolicyClass, PolicyEntry, PolicyPredicate,
+    RecordProposalError, RecoveryAction, RecoveryKind, RejectionIncident, RestoreReport,
+    RunningInvestigation, STOPS, SUBJECT_NAME_CEILING_BYTES, SourceColorIncident, WriteReport,
+    assume_rec709_operation, deterministic_recovery, explain_body, from_code, json_escaped_len,
+    persisted_stop, policy_class, policy_recovery, rec709_compatible, recovery_description,
+    should_flush, truncate_to_serialized_bytes,
 };
 pub use journal::JournalCommand;
 pub use mask_windows::{
@@ -275,11 +278,11 @@ pub use composite::{
     ClipSource, CompositeShot, MAIN_TIMELINE, OpenComposite, TEMPLATE_FIELD_NAME_MAX_BYTES,
     TEMPLATE_FIELDS_MAX, TemplateField, TemplateFields, Timeline,
 };
-pub use media::{ColorRenderLocation,
+pub use media::{
     AgentCancel, Analysis, AnalysisJobStatus, AnalysisKind, AnalysisPhase, AssetBeats,
     AssetSceneChanges, AssetSilences, AssetTranscript, AudioChain, AudioLoudness, BeatMarker,
-    BeatStatus, BusLevels, DeliveryAudioVerification, Export, ExportAudioReport,
-    ExportCancellation, ExportLutPreflightIssue, ExportLutPreflightReport,
+    BeatStatus, BusLevels, ColorRenderLocation, DeliveryAudioVerification, Export,
+    ExportAudioReport, ExportCancellation, ExportLutPreflightIssue, ExportLutPreflightReport,
     ExportMediaPreflightIssue, ExportMediaPreflightReport, ExportProgress, ExportReport,
     ExportSettings, FrameStamp, FrameTexture, HDR_WORKING_PROOF_ENCODING, LinearRgbaImage,
     LiveAudioChange, LoudnessSnapshot, LutAvailabilityKind, LutAvailabilityStatus,

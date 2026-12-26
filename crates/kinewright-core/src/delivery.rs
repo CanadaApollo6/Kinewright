@@ -470,7 +470,9 @@ pub fn delivery_conformance(
 }
 
 fn append_managed_pipeline_issues(document: &Document, issues: &mut Vec<QaIssue>) {
-    if !document.color_context.working_matches_managed_sdr() {
+    if !document.color_context.working_matches_managed_sdr()
+        || document.color_context.management.preview != crate::OutputTarget::default()
+    {
         issues.push(QaIssue {
             severity: QaSeverity::Error,
             code: "unsupported_working_color_context".to_owned(),
@@ -513,6 +515,25 @@ fn append_managed_source_issues(document: &Document, issues: &mut Vec<QaIssue>) 
     let mut seen = std::collections::HashSet::new();
     for asset in referenced_visual_assets {
         if !seen.insert(asset.id) {
+            continue;
+        }
+        if document
+            .color_context
+            .management
+            .requires_source_transform(asset)
+        {
+            issues.push(QaIssue {
+                severity: QaSeverity::Error,
+                code: "color_context_invalid".into(),
+                message: format!(
+                    "Asset {} requires a source transform unavailable in managed SDR.",
+                    asset.id
+                ),
+                asset: Some(asset.id),
+                track: None,
+                clip: None,
+                range: None,
+            });
             continue;
         }
         let error = match classify_source(&asset.color_description) {
@@ -2255,6 +2276,22 @@ mod tests {
             provenance: crate::ColorProvenance::StreamMetadata,
         };
 
+        let hdr = delivery_conformance(
+            &document,
+            DeliveryProfile::SourceMaster,
+            DeliveryEncodeDepth::Eight,
+            50,
+            50,
+        )
+        .unwrap();
+        assert!(!hdr.export_ready());
+        assert!(
+            hdr.issues
+                .iter()
+                .any(|issue| issue.code == "color_context_invalid"
+                    && issue.asset == Some(AssetId(1)))
+        );
+        document.media_pool[0].color_description.primaries = crate::ColorPrimaries::DisplayP3;
         let report = delivery_conformance(
             &document,
             DeliveryProfile::SourceMaster,

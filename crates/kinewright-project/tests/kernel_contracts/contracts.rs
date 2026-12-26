@@ -746,7 +746,7 @@ fn contract_lut_asset() -> LutAsset {
         size: 17,
         byte_len: 133_650,
         domain_min_millionths: [-1_000_000, -1_000_000, -1_000_000],
-        authored_space: Default::default(),
+        authored_space: kinewright_core::WorkingSpace::Sdr709,
         domain_max_millionths: [2_000_000, 2_000_000, 2_000_000],
         source: LutAssetSource::Builtin {
             name: "warm".to_owned(),

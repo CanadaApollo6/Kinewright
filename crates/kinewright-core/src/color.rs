@@ -159,6 +159,11 @@ pub enum ColorSourceProfile {
 }
 
 impl ColorSourceProfile {
+    #[must_use]
+    pub const fn is_hdr(self) -> bool {
+        matches!(self, Self::PqRec2020 | Self::HlgRec2020)
+    }
+
     /// Stable identifier used by status, proof, and agent surfaces.
     #[must_use]
     pub const fn id(self) -> &'static str {
@@ -285,9 +290,7 @@ impl ColorSourceError {
     pub const fn allowed_values(&self) -> &'static str {
         match self {
             Self::UnknownPrimaries => "bt709 or srgb in a supported CC1 profile",
-            Self::UnsupportedPrimaries(_) => {
-                "bt709, srgb or bt2020 in a supported profile"
-            }
+            Self::UnsupportedPrimaries(_) => "bt709, srgb or bt2020 in a supported profile",
             Self::UnknownTransfer | Self::UnsupportedTransfer(_) => {
                 "bt709, bt1886, srgb, smpte2084 or arib_std_b67 in a matching profile"
             }
@@ -823,7 +826,10 @@ impl ColorContext {
     /// their confidence is valid and nonzero.
     #[must_use]
     pub fn is_managed_sdr_compatible(&self) -> bool {
-        self.working_matches_managed_sdr()
+        self.management.working_reference.space == crate::WorkingSpace::Sdr709
+            && self.management.outputs.is_empty()
+            && self.management.preview == crate::OutputTarget::default()
+            && self.working_matches_managed_sdr()
             && self.monitoring_matches_managed_sdr()
             && self.delivery_matches_managed_sdr()
     }
