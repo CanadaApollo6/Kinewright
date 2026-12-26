@@ -165,3 +165,48 @@ fn cc8_domains_preserve_hidden_nonfinite_layer_identity_and_clear_between_proofs
         .unwrap();
     assert!(rows.is_empty());
 }
+
+#[test]
+fn cc8_domains_fit_sixteen_qualified_nodes_in_one_proof_readback() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let frame = working(32, 16, [-0.125, 0.25, 0.5, 1.0]);
+    let picture = Picture::new(&frame);
+    let effects: Vec<_> = (1..=16)
+        .map(|id| {
+            with_matte(
+                wheels(id, &[("gain_master_thousandths", 1001)]),
+                &[("matte_qualifier_enabled", 1)],
+            )
+        })
+        .collect();
+    let layers = [layer(&picture, &effects)];
+    let render = |at| {
+        let context = gpu.test_ledger_view();
+        let c = Compositor::for_proof(context.clone(), at);
+        let before = context.full_frame_readbacks();
+        let (image, reports) = c
+            .render_working_report((32, 16), &layers, None, hdr())
+            .unwrap();
+        assert_eq!(context.full_frame_readbacks(), before + 1);
+        let idle = context.ledger().live_bytes();
+        drop(c);
+        assert_eq!(context.ledger().live_bytes(), 0);
+        (image, reports, idle, context.ledger().peak_bytes())
+    };
+    let (plain, no_rows, idle, baseline) = render(None);
+    assert!(no_rows.is_empty());
+    let (proof, rows, after, peak) = render(Some(42));
+    assert_eq!(proof, plain);
+    assert_eq!(idle, after);
+    // One flag and eight u32 bins per active node, once in storage and
+    // once in the tail of the existing image readback.
+    assert_eq!(peak - baseline, 2 * (4 + 16 * 32));
+    assert_eq!(rows.len(), 32);
+    for id in 1..=16 {
+        for stage in [NodeDomainStage::Qualifier, NodeDomainStage::Wheels] {
+            assert!(rows.contains(&row(id, stage, [512, 512, 0, 512])));
+        }
+    }
+}
