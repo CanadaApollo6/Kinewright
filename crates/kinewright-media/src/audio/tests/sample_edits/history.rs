@@ -18,13 +18,17 @@ fn limiter() -> Vec<Effect> {
 }
 
 fn limited_recording(rate: u32, loud: std::ops::Range<usize>) -> (GeneratedMedia, Document) {
+    limited_take(rate, loud, 16_016)
+}
+
+fn limited_take(rate: u32, loud: std::ops::Range<usize>, end: u64) -> (GeneratedMedia, Document) {
     crate::initialize_ffmpeg().unwrap();
     let mut pcm = vec![0.25; usize::try_from(rate).unwrap() * 2];
     pcm[2 * loud.start..2 * loud.end].fill(1.0);
     let media = GeneratedMedia::from_bytes("shot-release", "wav", &wav_f32(&pcm, rate, 2));
     let mut doc = fixture(media.path(), false);
     doc.media_pool[0].duration = TimeCode(25);
-    put_recording(&mut doc, 0, 0..16016, 48000);
+    put_recording(&mut doc, 0, 0..end, 48_000);
     wrap_audio(&mut doc, 1);
     doc.composites[0].audio_mix.master.effects = limiter();
     doc.validate().unwrap();
@@ -454,6 +458,13 @@ fn a_disabled_or_muted_recording_cannot_advance_the_frame_eq_tail() {
 #[test]
 fn repaired_preroll_drives_the_limiter_in_a_trimmed_shot_at_zero() {
     let (_file, dry) = limited_recording(48_000, 0..6000);
+    let (_long, extended) = limited_take(48_000, 0..6000, 17_618);
+    let reference = repair_burst(&extended);
+    check_repaired_preroll(&dry, &reference);
+    check_repaired_preroll(&extended, &reference);
+}
+
+fn repair_burst(dry: &Document) -> Document {
     let mut repaired = dry.clone();
     Operation::EditSampleAudio {
         clip: repaired.composites[0].tracks[0].clips[0].id,
@@ -469,7 +480,12 @@ fn repaired_preroll_drives_the_limiter_in_a_trimmed_shot_at_zero() {
     .inside(CompositeId(1))
     .apply(&mut repaired)
     .unwrap();
-    let mut cut = repaired.clone();
+    repaired
+}
+
+fn check_repaired_preroll(dry: &Document, extended: &Document) {
+    let mut cut = repair_burst(dry);
+
     Operation::DeleteClip {
         clip: cut.tracks[0].clips[0].id,
     }
@@ -488,15 +504,19 @@ fn repaired_preroll_drives_the_limiter_in_a_trimmed_shot_at_zero() {
         // The trim places the shot at -8008 edit samples. Its projected
         // origin rounds down, including at 44.1 kHz.
         let from = usize::try_from((8008 * u64::from(rate)).div_ceil(48_000)).unwrap() * 2;
-        let reference = playback(&repaired, 0, rate);
-        let baseline = playback(&dry, 0, rate);
+        // At 44.1 kHz the suffix of ten pictures is one pair shorter
+        // than the five-picture cut. A longer source supplies that pair.
+        let pairs = usize::try_from(5 * 1001 * u64::from(rate) / 30_000).unwrap();
+        let reference = playback(extended, 0, rate);
+        let baseline = playback(dry, 0, rate);
         let actual = playback(&cut, 0, rate);
         eprintln!(
             "{rate} Hz, first sample with repair {}, without {}, trimmed {}",
             reference[from], baseline[from], actual[0]
         );
         assert!(reference[from] > baseline[from] + 0.03);
-        check_pcm(&actual, &reference[from..]);
+        assert_eq!(actual.len(), pairs * 2);
+        check_pcm(&actual, &reference[from..from + pairs * 2]);
         check_seeks(&cut, rate, &actual, &[1, 3]);
     }
 }
