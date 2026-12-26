@@ -1629,7 +1629,11 @@ impl OverlayRunState {
     }
 
     fn record_failure(&mut self, frame: u64) {
-        self.failed_frames = self.failed_frames.saturating_add(1);
+        // Frames arrive in order. Several boundary probes can find the same
+        // leaked frame at different stages of a title's animation.
+        if self.problem_frames.end != frame + 1 {
+            self.failed_frames = self.failed_frames.saturating_add(1);
+        }
         if self.problem_frames.is_empty() {
             self.problem_frames = frame..frame + 1;
         } else {

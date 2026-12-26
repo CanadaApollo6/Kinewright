@@ -66,6 +66,11 @@ fn check(reviewed: &Document, encoded: &Document) -> OverlayVerificationReport {
 
 fn passes(name: &str, reviewed: &Document) -> OverlayVerificationReport {
     let report = check(reviewed, reviewed);
+    assert_clean(name, &report);
+    report
+}
+
+fn assert_clean(name: &str, report: &OverlayVerificationReport) {
     assert_eq!(
         report.row_result,
         ReviewRowResult::Pass,
@@ -76,7 +81,6 @@ fn passes(name: &str, reviewed: &Document) -> OverlayVerificationReport {
         assert!(title.boundary_checked_frames >= 2, "{name}: {title:?}");
         assert_eq!(title.boundary_unmeasured_frames, 0, "{name}: {title:?}");
     }
-    report
 }
 
 fn clean_exports_pass(presets: &[TextMovePreset]) {
@@ -300,15 +304,20 @@ fn early_on_a_parent(blend: kinewright_core::BlendMode) {
 
 #[test]
 fn a_displaced_title_is_caught_early_in_motion_and_late_at_rest() {
-    displaced_edges(false);
+    check_edges(false, 600);
 }
 
 #[test]
 fn a_displaced_letter_is_caught_inside_a_fixed_scrim_on_the_timeline_and_in_a_shot() {
-    displaced_edges(true);
+    check_edges(true, 45);
 }
 
-fn displaced_edges(scrim: bool) {
+#[test]
+fn two_references_to_the_same_leaked_frame_count_as_one_failure() {
+    check_edges(true, 0);
+}
+
+fn check_edges(scrim: bool, x_hundredths: i32) {
     const LEN: i64 = 12;
     let mut reviewed = document(LEN, None);
     reviewed.tracks[0].clips[0].content = ClipContent::Solid(if scrim {
@@ -336,7 +345,7 @@ fn displaced_edges(scrim: bool) {
             delay_hundredths: 0,
             length_frames: 4,
             offsets: TextOffsets {
-                x_hundredths: if scrim { 45 } else { 600 },
+                x_hundredths,
                 opacity_percent,
                 ..TextOffsets::REST
             },
@@ -375,10 +384,12 @@ fn displaced_edges(scrim: bool) {
         }
     }
     let clean = shot_tests::check(&reviewed, &reviewed);
-    assert_eq!(clean.row_result, ReviewRowResult::Pass, "{clean:#?}");
-    assert_eq!(clean.checked_overlays, 2);
+    assert_clean("clean animated titles", &clean);
     let report = shot_tests::check(&reviewed, &leaked);
     assert_eq!(report.row_result, ReviewRowResult::Failed, "{report:#?}");
+    for title in &report.overlays {
+        assert_eq!(title.failed_frames, 2, "{title:#?}");
+    }
     for element in [ClipId(2), ClipId(3)] {
         for frame in [START - 1, START + LEN] {
             assert!(
