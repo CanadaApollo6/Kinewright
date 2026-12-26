@@ -59,6 +59,13 @@ fn dry(
     )
 }
 
+fn assert_same_samples(actual: &[f32], expected: &[f32]) {
+    assert_eq!(actual.len(), expected.len());
+    for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "interleaved sample {i}");
+    }
+}
+
 #[test]
 fn bypass_preserves_stereo_bits_through_the_last_frame_and_refuses_short_reads() {
     let engine = engine();
@@ -72,10 +79,7 @@ fn bypass_preserves_stereo_bits_through_the_last_frame_and_refuses_short_reads()
         let selected = dry(&media, &asset, frames.clone()).unwrap();
         let start = 2 * usize::try_from(frames.start).unwrap();
         let end = 2 * usize::try_from(frames.end).unwrap();
-        assert_eq!(
-            bytemuck::cast_slice::<_, u32>(&selected),
-            bytemuck::cast_slice::<_, u32>(&samples[start..end])
-        );
+        assert_same_samples(&selected, &samples[start..end]);
     }
     for frames in [194_963..199_764, 199_763..204_563] {
         assert!(matches!(
@@ -137,7 +141,7 @@ fn isolation_gets_real_handles_at_both_edges_and_across_a_decoder_block() {
     let asset = probe(&file);
     let media = legacy(&engine, &asset);
     let longest = dry(&media, &asset, 96_023..1_536_023).unwrap();
-    assert!(longest == samples[2 * 96_023..2 * 1_536_023]);
+    assert_same_samples(&longest, &samples[2 * 96_023..2 * 1_536_023]);
     for (frames, window, selection) in [
         (0..4800, 0_usize..9600, 0..4800),
         (96_023..1_536_023, 23..1_540_823, 96_000..1_536_000),
@@ -149,7 +153,7 @@ fn isolation_gets_real_handles_at_both_edges_and_across_a_decoder_block() {
             &ExportCancellation::default(),
             |pcm, cut| {
                 assert_eq!(cut, selection);
-                assert!(pcm == &samples[2 * window.start..2 * window.end]);
+                assert_same_samples(pcm, &samples[2 * window.start..2 * window.end]);
                 Ok(pcm[2 * cut.start..2 * cut.end].to_vec())
             },
         );
