@@ -193,3 +193,49 @@ mod tests {
         assert!(cache.entries.is_empty());
     }
 }
+
+#[cfg(test)]
+impl super::VisualCache {
+    pub(crate) fn pin_long_recordings(&mut self, asset: &MediaAsset, frames: u64, head: &[i16]) {
+        let cache = &mut self.samples;
+        for id in 1..=33 {
+            let mut asset = asset.clone();
+            asset.id = kinewright_core::AssetId(id);
+            let width = cache.reserve(&asset, frames, 0).unwrap();
+            assert_eq!(width, 48);
+            let mut peaks = vec![
+                WaveformPeak {
+                    minimum: 0,
+                    maximum: 0
+                };
+                usize::try_from(frames / width).unwrap()
+            ];
+            for (peak, samples) in peaks.iter_mut().zip(head.chunks(48)) {
+                peak.minimum = *samples.iter().min().unwrap();
+                peak.maximum = *samples.iter().max().unwrap();
+            }
+            cache.entries.insert(
+                (asset.id, frames),
+                SampleEntry {
+                    asset,
+                    last_pass: 0,
+                    state: SampleState::Ready(Arc::new(SamplePeaks {
+                        width,
+                        peaks: peaks.into_boxed_slice(),
+                        studio: None,
+                    })),
+                },
+            );
+        }
+        // The budget breaks ties in hash order. Paint one of the merged copies.
+        let merged = cache
+            .entries
+            .values()
+            .find_map(|entry| match &entry.state {
+                SampleState::Ready(peaks) if peaks.width == 96 => Some(Arc::clone(peaks)),
+                _ => None,
+            })
+            .unwrap();
+        cache.entries.get_mut(&(asset.id, frames)).unwrap().state = SampleState::Ready(merged);
+    }
+}

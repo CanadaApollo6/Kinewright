@@ -628,3 +628,56 @@ fn studio_renewal_waits_for_the_owner_off_paint_and_discards_a_refusal() {
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     in1_shutdown(&mut app);
 }
+
+#[test]
+fn coarsened_recording_paints_only_the_clicks_inside_the_cut() {
+    use kinewright_media::test_support::wav_f32;
+    const FRAMES: usize = 12_582_912;
+    let mut head = [0_i16; 960];
+    head[47] = -32_767;
+    head[48..96].fill(28_000);
+    head[847] = -28_000;
+    head[848] = 32_767;
+    let mut pcm = vec![0.; FRAMES];
+    for (out, sample) in pcm.iter_mut().zip(head) {
+        *out = f32::from(sample) / 32768.;
+    }
+    let file = GeneratedMedia::from_bytes("timeline-pressure", "wav", &wav_f32(&pcm, 48_000, 1));
+    let frames = u64::try_from(FRAMES).unwrap();
+    let mut doc = sample_document(std::slice::from_ref(&file), frames);
+    let track = doc.tracks[0].id;
+    let clip = doc.tracks[0].clips[0].id;
+    for edit in [
+        AudioEdit::Trim { source: 48..848 },
+        AudioEdit::Move { track, at: 800 },
+    ] {
+        Operation::EditSampleAudio { clip, edit }
+            .apply(&mut doc)
+            .unwrap();
+    }
+    let clip = doc.tracks[0].clips[0].clone();
+    let asset = doc.media_pool[0].clone();
+    let root = TempDirectory::new("timeline-pressure");
+    let mut retire = Retire::default();
+    let mut app = offscreen(doc, &root, &mut retire);
+    let ctx = egui::Context::default();
+    let analysis = app.focused().analysis();
+    app.visual_cache.poll_scoped(&ctx, analysis.as_ref());
+    app.visual_cache.pin_long_recordings(&asset, frames, &head);
+    let _ = painted_clicks(&mut app, &ctx, &clip, 20., 0.0..20.);
+    drop(std::mem::take(&mut app.media_workers));
+    app.visual_cache.poll_scoped(&ctx, analysis.as_ref());
+    for zoom in [20., 6., 20.] {
+        let clicks = painted_clicks(&mut app, &ctx, &clip, zoom, 0.0..zoom);
+        assert!(
+            if zoom == 6. {
+                clicks == [(3., true, true)]
+            } else {
+                clicks == [(10., true, false), (17., false, true)]
+            },
+            "zoom {zoom}, painted {clicks:?}"
+        );
+        assert!(!app.visual_cache.has_pending());
+    }
+    in1_shutdown(&mut app);
+}
