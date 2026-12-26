@@ -75,6 +75,12 @@ fn bounded_runs<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Vec<Run>
 }
 
 impl RecordingClock {
+    // JsonCache buffers each field through the versioned envelope. A
+    // malformed optional table must not invalidate independent frame data.
+    pub fn cached<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<Self>, D::Error> {
+        Self::deserialize(decoder).map(Some).or(Ok(None))
+    }
+
     // A suffix of a valid map can look exactly like a late first run. Check
     // all coordinates and both origins before using holes as silence evidence.
     fn checksum(&self, content: &str) -> [u8; 32] {
