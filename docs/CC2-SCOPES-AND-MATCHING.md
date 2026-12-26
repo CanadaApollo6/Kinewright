@@ -1,21 +1,33 @@
 # CC2 — Scopes and matching contract
 
-Status: completed vertical slice, 2026-08-24. This brief defines deterministic
-evidence from rendered RGBA8 monitor frames, the human reference-shot workflow,
-and revision-gated agent matching proposals. Measurement never changes a grade;
-an agent proposal exposes the exact existing `primary_correction` operations and
-remains unapplied until the caller submits them through the normal edit-plan path.
+## Match a shot in Scopes
+
+1. Pause on the reference shot. Set the region of interest (ROI) if needed.
+2. Click **Sample current frame**, then **Capture reference shot**.
+3. Move the playhead to the other shot. Select that clip or clear the selection.
+   To inspect the signed differences first, click **Sample current frame**.
+4. Check the clip and frame beside **Match to reference**. Click it once.
+   Scopes measures the target if needed. **Undo** reverses the whole match.
+
+The match adjusts exposure, temperature and tint on one primary correction.
+It creates a node if needed and leaves saturation alone. An unchanged proposal
+creates no history entry. Sample again to compare the result. After an edit,
+the captured reference remains available for comparison. Capture it again
+before another match. Changing the ROI or timeline clears the reference.
+
+Both frames need one visible media or freeze clip, verified media and a
+full-resolution monitor proof. Avoid transitions and overlapping layers.
+Matte-scoped samples are for inspection only. Adjust the grade manually if
+the target primary is disabled, masked, duplicated or animated on a proposed
+control. Changing the target or starting playback cancels a pending match.
 
 ## Editor job and boundary
 
-An editor needs to inspect a shot or a small set of project frames, choose a
-geometric region, compare a candidate with a named reference, and decide what
-to change. Kinewright supplies reproducible evidence for that decision. The
-core engine never mutates a document, inserts a correction, chooses a preferred
-look, or claims that a measured difference is an error. The editor panel uses the
-same typed evidence for waveform, RGB parade, vectorscope, ROI, reference capture,
-and signed comparison. `plan_shot_match` may turn recorded deltas into a bounded
-starting proposal, but it returns visible operations and does not apply them.
+Sampling, capture and comparison never change the grade. The editor and
+`plan_shot_match` use the same bounded proposal and primary correction
+operations. Only the explicit editor action submits a revision-checked batch.
+The agent returns the operations for review and later submission through the
+normal edit-plan path.
 
 The only currently renderable scope stage is the explicit vocabulary value
 `monitoring_post_composite` (`ScopeStage::MonitoringPostComposite`). It means
@@ -236,17 +248,14 @@ operation.
 
 - Any hidden mutation, automatic correction, `auto_grade`, creative preference,
   or operation that bypasses revision gating and the existing undoable Core path.
-- One-click human match application. The editor retains the reference and deltas,
-  then adjusts the existing Primary correction controls explicitly; the agent can
-  return the exact same typed starting operations for review and later commit.
-- Source/pre-grade, effect-node, matte-scoped, pre-composite, or
+- Source/pre-grade, effect-node, pre-composite, or
   post-encode/delivery scopes. Explicit proxy evidence cannot establish full-raster
   or delivery correctness.
 - HDR, RAW, log-to-working conversion, gamut mapping, calibrated-monitor
   transforms, false-colour, skin-tone target bands, and Delta E 2000. The
   supplied monitoring raster is measured as-is.
 - Curves, wheels, secondaries, tracked mattes, look/LUT management, or an
-  implicit reference group. CC2 matching uses only the existing primary node.
+  implicit reference group. CC2 matching uses only primary correction.
 - Float-valued coordinates, alpha weighting, nondeterministic GPU reductions,
   adaptive/unbounded resolutions, implicit time ranges, frame interpolation,
   codec-specific tolerance claims, and hidden proxy substitution.
@@ -265,9 +274,11 @@ two-shot fixture records reference/candidate deltas, full-resolution provenance,
 confidence/assumptions, and exact revision-gated operations while proving the
 source document is unchanged; stale revisions and unsupported stages fail closed.
 
-The remaining hands-on gate is platform smoke testing of the interactive panel on
-Windows and Omarchy. The 2026-08-24 review hardened this gate: the core suite now
-asserts exact parade/vectorscope cells, sub-frame ROI exclusion, half-up mean
+Offscreen panel tests use the CC7 camera fixtures to measure the luma difference
+before and after matching. They check the applied document against the typed
+plan, undo, redo, save and reopen.
+
+The core suite asserts exact parade/vectorscope cells, sub-frame ROI exclusion, half-up mean
 rounding, negative and typed-error comparison cases, every resolution bound, and
 hostile frame/buffer inputs with hand-written expected values; the agent suite
 asserts the signed value of every proposed control for synthetic green, blue, and
