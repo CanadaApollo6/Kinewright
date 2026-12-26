@@ -5284,6 +5284,7 @@ pub(crate) fn longest_capture_frames(fps: Rational) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    mod sample_peaks;
     use std::path::PathBuf;
 
     use std::collections::BTreeMap;
