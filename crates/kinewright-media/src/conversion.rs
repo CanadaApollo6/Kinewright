@@ -320,7 +320,11 @@ pub(crate) fn select_conversion(
     description: &ColorDescription,
     assumption: Option<ColorSourceProfileAssumption>,
 ) -> Result<Conversion, ColorSourceError> {
-    classify_source_with_assumption(description, assumption)?;
+    if classify_source_with_assumption(description, assumption)?.is_hdr() {
+        return Err(ColorSourceError::UnsupportedTransfer(
+            description.transfer.clone(),
+        ));
+    }
     match rgba64_normalization_max(description) {
         Ok(max) if separable(description) => Ok(Conversion::Separable(transfer_table(
             &ConversionKey::of(description),

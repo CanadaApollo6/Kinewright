@@ -2181,9 +2181,10 @@ fn cc5_every_matte_control_bound_matches_a_hand_derived_expected_value() {
                 continue;
             };
             let mut swept = gain_wheels(1, 1_500, Some(&spec));
-            swept
-                .parameters
-                .insert(name.to_owned(), kinewright_core::ParamValue::Integer(value));
+            swept.parameters.insert(
+                (*name).to_owned(),
+                kinewright_core::ParamValue::Integer(value),
+            );
             let resolved = Matte::from_params(&MatteParams::from_effect(&swept))
                 .unwrap_or_else(|| panic!("{label}: the swept matte must stay active"));
             for (x, y) in CONTROL_PROBE_PIXELS {

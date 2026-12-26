@@ -17366,7 +17366,7 @@ mod in2b_tests {
             size: 33,
             byte_len: 1_000,
             domain_min_millionths: [0, 0, 0],
-            authored_space: Default::default(),
+            authored_space: kinewright_core::WorkingSpace::Sdr709,
             domain_max_millionths: [1_000_000, 1_000_000, 1_000_000],
             source: LutAssetSource::Imported {
                 source_path: temp.path("unreadable.cube").to_string_lossy().into_owned(),

@@ -1410,10 +1410,10 @@ impl FrameRenderer {
             inputs.check_read_authority()?;
         }
         let _access = crate::locator::enter_retained(self.legacy_media.as_ref())?;
-        validate_managed_context(document)?;
         document
             .validate()
             .map_err(|error| MediaError::InvalidDocument(Box::new(error)))?;
+        validate_managed_context(document)?;
         let layer_specs = visual_layers_at(document, visibility_at)?;
         let Some(mut spec) = layer_specs
             .into_iter()
@@ -1663,12 +1663,12 @@ impl FrameRenderer {
             inputs.check_read_authority()?;
         }
         let _access = crate::locator::enter_retained(self.legacy_media.as_ref())?;
-        validate_managed_context(document)?;
         // MO2 R8 (review-1 B1): every render root refuses an invalid
         // document defensively, disabled clips included, before resolving.
         document
             .validate()
             .map_err(|error| MediaError::InvalidDocument(Box::new(error)))?;
+        validate_managed_context(document)?;
         let layer_specs = visual_layers_at(document, project_at)?;
         if let Video::Decode(_) = video {
             self.set_demand(document, &layer_specs, resolution, scale);
@@ -1779,6 +1779,7 @@ impl FrameRenderer {
         slots: &mut impl Iterator<Item = u32>,
         active_streams: usize,
     ) -> Result<DecodedLayer, MediaError> {
+        validate_layer_colour(document, &layer)?;
         if let TimelineVisualLayer::Matted(TimelineMattedLayer { layer, matte }) = layer {
             let rasters = (authored, resolution);
             let mut stage = |layer: TimelineVisualLayer| {
@@ -2503,6 +2504,7 @@ pub(crate) fn contextual_managed_decode_error(
                 assumption,
             }))
         }
+        error @ MediaError::ColorContextInvalid { .. } => error,
         error => MediaError::Backend(format!(
             "managed decode for asset {asset} ({}) failed: {error} [{}, assumption={assumption:?}, description={description:?}]. Recovery: apply an explicit supported source-colour override, transcode to a supported integer format, or relink to compatible media.",
             path.display(),
@@ -2516,13 +2518,73 @@ fn validate_managed_context(document: &Document) -> Result<(), MediaError> {
         return Ok(());
     }
 
-    Err(MediaError::Backend(format!(
-        "managed renderer cannot execute this project colour context: pipeline_state={:?}, working={:?}, monitoring={:?}, delivery={:?}; reset the project to Managed SDR v1 or choose an explicit compatible user override",
-        document.color_context.pipeline_state,
-        document.color_context.working,
-        document.color_context.monitoring,
-        document.color_context.delivery,
-    )))
+    let context = &document.color_context;
+    let (field, observed) = if !context.working_matches_managed_sdr() {
+        ("working", format!("{:?}", context.working))
+    } else if !context.monitoring_matches_managed_sdr() {
+        ("monitoring", format!("{:?}", context.monitoring))
+    } else if !context.delivery_matches_managed_sdr() {
+        ("delivery", format!("{:?}", context.delivery))
+    } else {
+        ("preview", format!("{:?}", context.management.preview))
+    };
+    Err(MediaError::ColorContextInvalid {
+        field,
+        observed,
+        allowed: "managed SDR Rec.709",
+        location: None,
+        reason: if context.management.working_reference.space
+            == kinewright_core::WorkingSpace::Hdr2020
+            || field == "preview"
+        {
+            kinewright_core::ColorFailureKind::Unavailable
+        } else {
+            kinewright_core::ColorFailureKind::Settings
+        },
+    })
+}
+
+fn validate_layer_colour(
+    document: &Document,
+    layer: &TimelineVisualLayer,
+) -> Result<(), MediaError> {
+    // The caller has already omitted disabled and off-time clips. Check
+    // supplied frames too, before a decoder or the compositor can use them.
+    if let TimelineVisualLayer::Video(video) = layer
+        && let Some(asset) = document.asset(video.source.asset)
+        && document
+            .color_context
+            .management
+            .requires_source_transform(asset)
+    {
+        return Err(MediaError::ColorContextInvalid {
+            field: "source",
+            observed: format!("asset {} requires a source transform", asset.id),
+            allowed: "unmodified SDR source",
+            reason: kinewright_core::ColorFailureKind::Unavailable,
+            location: Some(Box::new(kinewright_core::ColorRenderLocation {
+                asset: Some(asset.id),
+                frame: Some(video.source.source_at),
+            })),
+        });
+    }
+    for effect in layer.effects() {
+        if kinewright_core::is_lut_color_node(&effect.name)
+            && kinewright_core::color_node_inactive_reason(effect).is_none()
+            && let Some(lut) =
+                document.lut_asset(kinewright_core::LutNodeParams::from_effect(effect).lut_asset_id)
+            && lut.authored_space == kinewright_core::WorkingSpace::Hdr2020
+        {
+            return Err(MediaError::ColorContextInvalid {
+                field: "authored_space",
+                observed: format!("HDR LUT {}", lut.id),
+                allowed: "SDR Rec.709 LUT",
+                reason: kinewright_core::ColorFailureKind::Unavailable,
+                location: None,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Staged visual layers for a single frame, tagged with document track order for L14
@@ -3308,6 +3370,62 @@ mod tests {
     }
 
     #[test]
+    fn managed_renderer_refuses_only_a_visible_hdr_source_in_sdr() {
+        let asset = MediaAsset {
+            id: AssetId(1),
+            path: "hdr.mov".into(),
+            name: "hdr".into(),
+            kind: kinewright_core::MediaKind::Video,
+            fps: Rational::new(30, 1).unwrap(),
+            duration: TimeCode(10),
+            color_description: pq_source(),
+            resolution: Some((320, 180)),
+            remote_locator: None,
+            source_fingerprint: MediaSourceFingerprint::unknown(),
+            assumed_from: None,
+            hdr_source_metadata: Vec::new(),
+        };
+        let mut doc = single_clip_document(asset);
+        doc.validate().unwrap();
+        validate_managed_context(&doc).unwrap();
+        let layers = visual_layers_at(&doc, TimeCode(3)).unwrap();
+        let err = validate_layer_colour(&doc, &layers[0]).unwrap_err();
+        let MediaError::ColorContextInvalid {
+            field: "source",
+            location: Some(at),
+            reason: kinewright_core::ColorFailureKind::Unavailable,
+            ..
+        } = err
+        else {
+            panic!("{err}")
+        };
+        assert_eq!(at.asset, Some(AssetId(1)));
+        assert_eq!(at.frame, Some(TimeCode(3)));
+        assert!(visual_layers_at(&doc, TimeCode(10)).unwrap().is_empty());
+        doc.tracks[0].clips[0].enabled = false;
+        assert!(visual_layers_at(&doc, TimeCode(3)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn managed_renderer_refuses_hdr_before_decode() {
+        let doc = Document {
+            color_context: kinewright_core::ColorContext::hdr_rec2020(),
+            ..Document::default()
+        };
+        doc.validate().unwrap();
+        let error = validate_managed_context(&doc).unwrap_err();
+        assert!(matches!(
+            error,
+            MediaError::ColorContextInvalid {
+                field: "working",
+                reason: kinewright_core::ColorFailureKind::Unavailable,
+                ..
+            }
+        ));
+        assert_eq!(error.recovery_code(), Some("color_context_invalid"));
+    }
+
+    #[test]
     fn managed_renderer_rejects_incompatible_working_or_monitoring_targets() {
         let mut working = Document::default();
         working.color_context.working.transfer = ColorTransfer::Bt709;
@@ -3570,6 +3688,13 @@ mod tests {
 
     fn unsupported_source() -> ColorDescription {
         ColorDescription {
+            transfer: ColorTransfer::Bt709,
+            ..pq_source()
+        }
+    }
+
+    fn pq_source() -> ColorDescription {
+        ColorDescription {
             primaries: ColorPrimaries::Bt2020,
             transfer: ColorTransfer::Smpte2084,
             matrix: ColorMatrix::Bt2020Ncl,
@@ -3646,7 +3771,7 @@ mod tests {
 
     #[test]
     fn managed_decode_error_reports_a_supported_source_profile_when_metadata_is_fine() {
-        let mut description = unsupported_source();
+        let mut description = pq_source();
         description.primaries = ColorPrimaries::Bt709;
         description.transfer = ColorTransfer::Bt709;
         description.matrix = ColorMatrix::Bt709;

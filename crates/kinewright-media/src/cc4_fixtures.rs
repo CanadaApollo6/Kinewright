@@ -4381,7 +4381,7 @@ fn cc4_illegal_lut_edits_are_rejected_atomically_with_field_observed_and_allowed
 
     // A hand-edited domain mirror is the same shape.
     let shifted = LutAsset {
-        authored_space: Default::default(),
+        authored_space: kinewright_core::WorkingSpace::Sdr709,
         domain_max_millionths: [2_000_000; 3],
         ..asset.clone()
     };
