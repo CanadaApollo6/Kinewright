@@ -20,11 +20,24 @@ fn at(remap: &TimeRemap, local: i64, divisor: u64) -> i128 {
     i128::from(place) * i128::from(divisor) + i128::from(part) * i128::from(divisor / unit(remap))
 }
 
-fn anchor(line: &SpeedLine, remap: &TimeRemap, local: i64, divisor: u64) -> i128 {
-    let position = at(remap, local, divisor);
-    line.end.map_or(position, |end| {
-        position.min(i128::from(end - 1) * i128::from(divisor))
-    })
+// The overlap can begin between two keys. Its position needs the
+// interpolation remainder as well as the fractions stored at those keys.
+// The returned unit also represents every stored point on this recording.
+fn anchor(line: &SpeedLine, remap: &mut TimeRemap, local: i64) -> Result<(i128, u64), OpError> {
+    if let Some(end) = line.end
+        && remap.position(TimeCode(local)) >= end - 1
+    {
+        remap.reduce_units();
+        return Ok((i128::from(end - 1) * i128::from(unit(remap)), unit(remap)));
+    }
+    let (whole, part, factor, _) = remap
+        .inserted_position(TimeCode(local))
+        .ok_or(OpError::TimeOverflow)?;
+    let divisor = unit(remap) * factor;
+    Ok((
+        i128::from(whole) * i128::from(divisor) + i128::from(part),
+        divisor,
+    ))
 }
 
 pub(super) fn carry(
@@ -44,31 +57,23 @@ pub(super) fn carry(
     let top = u64::from(a.numerator()) * u64::from(b.denominator());
     let bottom = u64::from(a.denominator()) * u64::from(b.numerator());
     let factor = gcd(top, bottom);
-    let scale_for = |old: &TimeRemap, new: &TimeRemap, own: &TimeRemap| -> Result<_, OpError> {
-        let unit_in = common(unit(old), unit(new))?;
-        // Cancel the rate against the input unit before choosing the
-        // common denominator for the shared section and the untouched ends.
-        let cancel = gcd(top / factor, unit_in);
-        let converted = (unit_in / cancel)
-            .checked_mul(bottom / factor)
-            .ok_or(OpError::TimeOverflow)?;
-        let divisor = common(converted, unit(own))?;
-        let scale = i128::from(top / factor / cancel)
-            .checked_mul(i128::from(divisor / converted))
-            .ok_or(OpError::TimeOverflow)?;
-        Ok((unit_in, divisor, scale))
-    };
-    // Keep the input precision for positions between keys. If their
-    // common unit overflows, first cancel redundant factors on all three.
-    let (unit_in, divisor, scale) = scale_for(&old, &new, &own).or_else(|_| {
-        old.reduce_units();
-        new.reduce_units();
-        own.reduce_units();
-        scale_for(&old, &new, &own)
-    })?;
     let meets = (-later).max(0);
-    let from = anchor(leader.was, &old, meets, unit_in);
-    let here = anchor(ours, &own, meets + later, divisor);
+    let (from, before) = anchor(leader.was, &mut old, meets)?;
+    let (here, original) = anchor(ours, &mut own, meets + later)?;
+    new.reduce_units();
+    let unit_in = common(before, unit(&new))?;
+    // Cancel the rate against the input unit before choosing the
+    // common denominator for the shared section and the untouched ends.
+    let cancel = gcd(top / factor, unit_in);
+    let converted = (unit_in / cancel)
+        .checked_mul(bottom / factor)
+        .ok_or(OpError::TimeOverflow)?;
+    let divisor = common(converted, original)?;
+    let scale = i128::from(top / factor / cancel)
+        .checked_mul(i128::from(divisor / converted))
+        .ok_or(OpError::TimeOverflow)?;
+    let from = from * i128::from(unit_in / before);
+    let here = here * i128::from(divisor / original);
     let mut parts = Vec::with_capacity(joined.curve.keyframes.len());
     for key in &mut joined.curve.keyframes {
         let time = key.at.0 + start;
