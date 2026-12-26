@@ -11,6 +11,22 @@ use kinewright_project::{
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf};
 
+pub(super) fn json_digest(data: &impl Serialize) -> Result<[u8; 32], serde_json::Error> {
+    struct HashWriter(kinewright_hash::Sha256);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = HashWriter(kinewright_hash::Sha256::new());
+    serde_json::to_writer(&mut writer, data)?;
+    Ok(writer.0.finalize())
+}
+
 pub const HOST_PROTOCOL: u32 = 1;
 pub const HOST_BODY_BYTES: usize = 40 * 1024 * 1024;
 /// Maximum serialized body at the borrowed-source callback endpoint.

@@ -1787,7 +1787,7 @@ pub struct HostCommandOwner {
     recovery_capacity_frozen: bool,
     recovery: Option<RecoveryBarrier>,
     recovery_request: Option<String>,
-    foreground_reply: Option<(String, u64, String, HostReply)>,
+    foreground_reply: Option<(String, u64, [u8; 32], HostReply)>,
     confirmed_recovery: Option<([u8; 32], HostReply)>,
 }
 enum Choice {

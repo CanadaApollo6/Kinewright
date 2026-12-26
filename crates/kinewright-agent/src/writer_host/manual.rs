@@ -118,7 +118,7 @@ impl HostCommandOwner {
         };
         let checked = (|| -> Result<_, HostError> {
             let client = self.operation_client(&command, editor)?;
-            let digest = kinewright_media::sha256_bytes(&serde_json::to_vec(&(&command, &roots))?);
+            let digest = super::protocol::json_digest(&(&command, &roots))?;
             let acquiring =
                 self.manual.is_none() && matches!(command, HostCommand::AcquireManual { .. });
             if !acquiring
