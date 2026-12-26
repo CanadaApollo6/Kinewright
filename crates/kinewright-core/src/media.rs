@@ -18,6 +18,13 @@ use crate::{
     TrackId, TrackKind, TrackMix,
 };
 
+/// Location of a failed colour transform. Kept off the hot error path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorRenderLocation {
+    pub asset:Option<AssetId>,
+    pub frame:Option<TimeCode>,
+}
+
 /// The runtime truth about whether an imported source can currently be read.
 ///
 /// This is deliberately not persisted in [`MediaAsset`]: availability depends
@@ -2063,6 +2070,15 @@ pub enum MediaError {
     /// entirely — silent — and nothing else.
     #[error("mix loudness needs at least {required} sample frames; got {sample_frames}")]
     MixLoudnessRangeTooShort { sample_frames: u64, required: u64 },
+    /// A colour failure after source classification, with its render location.
+    #[error("colour context: {field}={observed}, expected {allowed} ({location:?})")]
+    ColorContextInvalid {
+        field: &'static str,
+        observed: String,
+        allowed: &'static str,
+        location: Option<Box<ColorRenderLocation>>,
+        reason: crate::ColorFailureKind,
+    },
     /// CC1's typed source rejection, carried intact out of the decoder.
     ///
     /// Its `Display` is never observed on the production path: every
@@ -2173,6 +2189,7 @@ impl MediaError {
             Self::DeliveryColor(error) => Some(error.code()),
             Self::DeliveryVerification(error) => Some(error.code()),
             Self::ColorQc(error) => Some(error.code()),
+            Self::ColorContextInvalid {..} => Some("color_context_invalid"),
             Self::SourceColor(error) => Some(error.code()),
             Self::SourceColorForAsset(refusal) => Some(refusal.error.code()),
             Self::MatteProof(error) => Some(error.code()),
@@ -3830,6 +3847,10 @@ mod tests {
                 code: "lut_store_root_invalid",
                 message: String::new(),
             },
+            MediaError::ColorContextInvalid {
+                field:"peak_nits",observed:"0".to_owned(),allowed:"400..=10000",
+                location:None,reason:crate::ColorFailureKind::Settings,
+            },
             MediaError::NonFiniteRender {
                 layer: 0,
                 clip: None,
@@ -3838,13 +3859,13 @@ mod tests {
             MediaError::InvalidDocument(Box::new(crate::OpError::InvalidResolution)),
             MediaError::Backend(String::new()),
         ];
-        assert_eq!(every_variant.len(), 17);
+        assert_eq!(every_variant.len(), 18);
         assert_eq!(
             every_variant
                 .iter()
                 .filter(|error| error.recovery_code().is_some())
                 .count(),
-            9
+            10
         );
     }
 

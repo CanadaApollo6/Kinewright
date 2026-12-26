@@ -767,6 +767,8 @@ pub enum IncidentCode {
     Rejection(RejectionIncident),
     /// A source label whose failures have no typed payload yet.
     Label(LabelIncident),
+    ColorNodeDomainUnsupported,
+    ColorContextInvalid,
 }
 
 impl IncidentCode {
@@ -784,6 +786,8 @@ impl IncidentCode {
             Self::ColorQc(incident) => incident.code(),
             Self::Operation(family) => family.code(),
             Self::LutAssetPolicy => "lut_asset_policy",
+            Self::ColorNodeDomainUnsupported => "color_node_domain_unsupported",
+            Self::ColorContextInvalid => "color_context_invalid",
             Self::EditRevisionConflict => "edit_revision_conflict",
             Self::Rejection(incident) => incident.code(),
             Self::Label(incident) => incident.code(),
@@ -803,6 +807,8 @@ impl IncidentCode {
             // three variants that keep an untyped `reason` are `IN1b` §13 D-B5.
             Self::Operation(_) => "operation",
             Self::LutAssetPolicy => "lut_asset",
+            Self::ColorNodeDomainUnsupported => "matte_domain_token",
+            Self::ColorContextInvalid => "color_context",
             Self::EditRevisionConflict => "revision",
             Self::Rejection(incident) => incident.field(),
             Self::Label(incident) => incident.field(),
@@ -823,6 +829,8 @@ impl IncidentCode {
             Self::ColorQc(incident) => 23 + incident.table_index(),
             Self::Operation(family) => 29 + family_index(family),
             Self::LutAssetPolicy => 40,
+            Self::ColorNodeDomainUnsupported => 71,
+            Self::ColorContextInvalid => 72,
             Self::EditRevisionConflict => 41,
             Self::Rejection(incident) => 42 + incident.table_index(),
             Self::Label(incident) => 49 + incident.table_index(),
@@ -977,6 +985,16 @@ impl IncidentSubject {
     }
 }
 
+/// The cause controls which recovery, if any, can help.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum ColorFailureKind {
+    Settings,
+    Qualifier,
+    NonFiniteSample,
+    Unavailable,
+}
+
 /// The typed facts the incident was opened from (`IN1b` §3.4 rule 23).
 ///
 /// **Evidence follows the code, by rule** (`IN1b` §3.4 rule 24): where a
@@ -986,6 +1004,11 @@ impl IncidentSubject {
 #[serde(rename_all = "snake_case")]
 #[serde(deny_unknown_fields)]
 pub enum IncidentEvidence {
+    ColorManagement {
+        field:String, observed:String, allowed:String,
+        reason:ColorFailureKind, asset:Option<AssetId>,frame:Option<crate::TimeCode>,
+        clip:Option<ClipId>,effect:Option<EffectId>,op_number:Option<usize>,
+    },
     /// A CC1 source-colour refusal on the managed decode path.
     ///
     /// Part A's variant, byte-identical on the wire: its name, both field
@@ -1072,6 +1095,7 @@ impl IncidentEvidence {
         match self {
             Self::SourceColor { probed, .. } => Some(probed),
             Self::Plain
+            | Self::ColorManagement { .. }
             | Self::OpError { .. }
             | Self::MediaError { .. }
             | Self::Revision { .. }
@@ -1480,16 +1504,26 @@ impl IncidentObservation {
         subject: IncidentSubject,
         revision: TimelineRevision,
     ) -> Self {
+        let evidence = match error {
+            OpError::InvalidColorManagement{field,observed,allowed,asset} => IncidentEvidence::ColorManagement {
+                field:(*field).into(), observed:observed.clone(), allowed:(*allowed).into(),
+                reason:ColorFailureKind::Settings,asset:*asset,frame:None,clip:None,effect:None,op_number:None,
+            },
+            OpError::UnsupportedColorNodeDomain{clip,effect,node,space,supported} => IncidentEvidence::ColorManagement {
+                field:"matte_domain_token".into(), observed:format!("{node} in {space:?}"), allowed:format!("{supported:?}"),
+                reason:ColorFailureKind::Qualifier, asset:None,frame:None,clip:Some(*clip),effect:Some(*effect),op_number:None,
+            },
+            _ => IncidentEvidence::OpError {family:error.incident_family(),op_number:None,message:error.to_string()},
+        };
+        let (subject,allowed)=if let IncidentEvidence::ColorManagement{asset,clip,allowed,..}=&evidence {
+            (clip.map(IncidentSubject::Clip).or_else(||asset.map(IncidentSubject::Asset)).unwrap_or(subject),Some(allowed.clone()))
+        } else {(subject,None)};
         Self {
             code: error.incident_code(),
             subject,
             observed: error.to_string(),
-            allowed: None,
-            evidence: IncidentEvidence::OpError {
-                family: error.incident_family(),
-                op_number: None,
-                message: error.to_string(),
-            },
+            allowed,
+            evidence,
             revision,
             name: None,
             transient: false,
@@ -1509,31 +1543,24 @@ impl IncidentObservation {
         subject: IncidentSubject,
         revision: TimelineRevision,
     ) -> Self {
-        let (code, family, op_number) = match error {
-            BatchError::Empty => (
-                IncidentCode::Rejection(RejectionIncident::EditPlan),
-                IncidentFamily::Malformed,
-                None,
-            ),
-            BatchError::OperationFailed { op_number, error } => (
-                error.incident_code(),
-                error.incident_family(),
-                Some(*op_number),
-            ),
-        };
+        if let BatchError::OperationFailed {op_number,error:inner}=error {
+            let mut observation=Self::from_op_error(inner,subject,revision);
+            observation.observed=error.to_string();
+            match &mut observation.evidence {
+                IncidentEvidence::OpError {op_number:number,message,..}=>{
+                    *number=Some(*op_number);
+                    message.clone_from(&observation.observed);
+                }
+                IncidentEvidence::ColorManagement{op_number:number,..}=>*number=Some(*op_number),
+                _=>unreachable!("operation producer always carries edit evidence"),
+            }
+            return observation;
+        }
         Self {
-            code,
-            subject,
-            observed: error.to_string(),
-            allowed: None,
-            evidence: IncidentEvidence::OpError {
-                family,
-                op_number,
-                message: error.to_string(),
-            },
-            revision,
-            name: None,
-            transient: false,
+            code:IncidentCode::Rejection(RejectionIncident::EditPlan),
+            subject, observed:error.to_string(),allowed:None,
+            evidence:IncidentEvidence::OpError{family:IncidentFamily::Malformed,op_number:None,message:error.to_string()},
+            revision,name:None,transient:false,
         }
     }
 
@@ -1684,19 +1711,15 @@ impl IncidentObservation {
             // MO2 R8: the render entry's document rejection delegates its code
             // and evidence to the wrapped `OpError`, exactly as
             // `DeliveryVariantError::InvalidDocument` does; it mints no code.
-            MediaError::InvalidDocument(inner) => Self {
-                code: inner.incident_code(),
-                subject,
-                observed: error.to_string(),
-                allowed: None,
-                evidence: IncidentEvidence::OpError {
-                    family: inner.incident_family(),
-                    op_number: None,
-                    message: inner.to_string(),
-                },
-                revision,
-                name: None,
-                transient: false,
+            MediaError::InvalidDocument(inner) => Self::from_op_error(inner,subject,revision),
+            MediaError::ColorContextInvalid {field,observed,allowed,location,reason}=>Self {
+                code:IncidentCode::ColorContextInvalid,
+                subject:location.as_ref().and_then(|at|at.asset).map_or(subject,IncidentSubject::Asset),
+                observed:error.to_string(),allowed:Some((*allowed).into()),
+                evidence:IncidentEvidence::ColorManagement{
+                    field:(*field).into(),observed:observed.clone(),allowed:(*allowed).into(),reason:*reason,
+                    asset:location.as_ref().and_then(|at|at.asset),frame:location.as_ref().and_then(|at|at.frame),clip:None,effect:None,op_number:None,
+                },revision,name:None,transient:false,
             },
             // The two matte enums and the two stores mint **no** `IncidentCode`
             // (`IN1b` §0.2/e, §3.9 rule 37, and the code table of §3.2 rule 12,
@@ -1839,11 +1862,7 @@ impl DeliveryVariantError {
         revision: TimelineRevision,
     ) -> IncidentObservation {
         let evidence = match self {
-            Self::InvalidDocument(error) => IncidentEvidence::OpError {
-                family: error.incident_family(),
-                op_number: None,
-                message: error.to_string(),
-            },
+            Self::InvalidDocument(error) => return IncidentObservation::from_op_error(error,subject,revision),
             Self::InvalidFocus { .. } | Self::EffectIdExhausted => {
                 IncidentEvidence::DeliveryVariant {
                     reason: self.to_string(),
@@ -1957,9 +1976,9 @@ pub struct PolicyEntry {
 /// The declared policy for every [`IncidentCode`], one row per code, in the
 /// enum's declaration order (`IN1b` §3.6 rule 28).
 ///
-/// 71 rows: 3 `AutoApply`, 68 `Explain`; 56 `Blocks` and 15 `Degrades`.
+/// 73 rows: 3 `AutoApply`, 70 `Explain`; 58 `Blocks` and 15 `Degrades`.
 /// Severity records whether the requested work stopped or completed with a loss.
-pub const POLICY: [PolicyEntry; 71] = [
+pub const POLICY: [PolicyEntry; 73] = [
     PolicyEntry {
         code: IncidentCode::SourceColor(SourceColorIncident::UnknownPrimaries),
         class: PolicyClass::AutoApply,
@@ -2393,6 +2412,15 @@ pub const POLICY: [PolicyEntry; 71] = [
         predicate: PolicyPredicate::Always,
         severity: IncidentSeverity::Degrades,
     },
+    // CC8 §11. Investigation would only restate the two cards.
+    PolicyEntry {
+        code:IncidentCode::ColorNodeDomainUnsupported,class:PolicyClass::Explain,
+        predicate:PolicyPredicate::Always,severity:IncidentSeverity::Blocks,
+    },
+    PolicyEntry {
+        code:IncidentCode::ColorContextInvalid,class:PolicyClass::Explain,
+        predicate:PolicyPredicate::Always,severity:IncidentSeverity::Blocks,
+    },
 ];
 
 /// The codes an investigator session may start for, and no other
@@ -2473,7 +2501,7 @@ pub const INVESTIGATOR_ALLOWLIST: [IncidentCode; 54] = [
 
 /// The plain-language body every `Explain` recovery carries.
 ///
-/// Exhaustive over all 71 current codes, with no wildcard arm. Twenty-seven
+/// Exhaustive over all 73 current codes, with no wildcard arm. Twenty-seven
 /// codes delegate to a shipped `recovery_action()`: twelve source-colour codes
 /// share one sentence and fifteen other codes use their own accessor. The other
 /// 44 bodies are written here. The table has 60 distinct bodies; all 59
@@ -2528,6 +2556,8 @@ pub fn explain_body(code: IncidentCode) -> &'static str {
         IncidentCode::Operation(IncidentFamily::ColorPolicy) => {
             "This colour override is not one Kinewright will write — it names a provenance the guard refuses, or supplies a field only the application may set. Change a source's colour through the incident card or the Media panel's own control rather than writing the description directly."
         }
+        IncidentCode::ColorNodeDomainUnsupported => "Disable the SDR skin qualifier or use a generic range qualifier.",
+        IncidentCode::ColorContextInvalid => "Check the working space, source interpretation and output target.",
         IncidentCode::LutAssetPolicy => {
             "This LUT's hash or metadata is not the one the project recorded for it, so the file on disk is not the file the project expects. Import or restore the LUT through the look browser, which writes the store entry and the document together."
         }
@@ -2758,6 +2788,18 @@ pub fn deterministic_recovery(
     if !has_deterministic_recovery(code) {
         return None;
     }
+    if matches!(code,IncidentCode::ColorNodeDomainUnsupported | IncidentCode::ColorContextInvalid) {
+        let IncidentEvidence::ColorManagement{reason,clip,effect,..}=evidence else {return None};
+        let (label,operation)=match (code,reason,clip,effect) {
+            (IncidentCode::ColorNodeDomainUnsupported,ColorFailureKind::Qualifier,Some(clip),Some(effect))
+                if subject==IncidentSubject::Clip(*clip) => ("Disable qualifier",Operation::SetEffectParam{
+                    clip:*clip,effect:*effect,name:"matte_qualifier_enabled".into(),value:crate::ParamValue::Integer(0)
+                }),
+            (IncidentCode::ColorContextInvalid,ColorFailureKind::Settings,..)=>("Reset colour settings to SDR",Operation::SetColorContext{color_context:crate::ColorContext::sdr_rec709()}),
+            _=>return None,
+        };
+        return Some(RecoveryAction {label,kind:RecoveryKind::Operation(operation)});
+    }
     // The three rows' shared producer sets the subject to the asset itself and
     // puts the whole probe on the evidence, so both destructurings hold on the
     // reachable path and neither is a silent fallback.
@@ -2788,7 +2830,7 @@ const fn has_deterministic_recovery(code: IncidentCode) -> bool {
             SourceColorIncident::UnknownRange
             | SourceColorIncident::UnknownBitDepth
             | SourceColorIncident::UnknownWhitePoint,
-        ) => true,
+        ) | IncidentCode::ColorNodeDomainUnsupported | IncidentCode::ColorContextInvalid => true,
         // Everything else. Clippy requires one nested group per outer
         // variant, so the reasons are named beside the rows they cover.
         IncidentCode::SourceColor(
@@ -4654,6 +4696,8 @@ mod tests {
                 IncidentFamily::ColorPolicy => 39,
             },
             IncidentCode::LutAssetPolicy => 40,
+            IncidentCode::ColorNodeDomainUnsupported => 71,
+            IncidentCode::ColorContextInvalid => 72,
             IncidentCode::EditRevisionConflict => 41,
             IncidentCode::Rejection(incident) => match incident {
                 RejectionIncident::EditPlan => 42,
@@ -4691,7 +4735,7 @@ mod tests {
         }
     }
 
-    /// `IN1b` §9 clause 2: 71 rows, an explicit no-wildcard `ordinal()`, every
+    /// `IN1b` §9 clause 2: 73 rows, an explicit no-wildcard `ordinal()`, every
     /// **colour** row `Blocks`, and every row's severity equal to `IN1b` §3.6
     /// rule 31's table plus the four `IN2B` §5 `Degrades` rows. Replaces Part
     /// A's
@@ -4699,8 +4743,8 @@ mod tests {
     /// whose "every row `Blocks`" is erratum `IN1b`-R1a.
     #[test]
     fn in1b_policy_covers_every_incident_code_exactly_once_with_its_declared_severity() {
-        assert_eq!(POLICY.len(), 71);
-        let mut seen = [0_usize; 71];
+        assert_eq!(POLICY.len(), 73);
+        let mut seen = [0_usize; 73];
         let mut blocks = 0_usize;
         let mut degrades = 0_usize;
         let mut informs = 0_usize;
@@ -4751,13 +4795,13 @@ mod tests {
             seen.iter().all(|count| *count == 1),
             "every code must have exactly one POLICY row, got {seen:?}"
         );
-        assert_eq!((blocks, degrades, informs), (56, 15, 0));
-        assert_eq!((auto_apply, ask_first, explain), (3, 0, 68));
+        assert_eq!((blocks, degrades, informs), (58, 15, 0));
+        assert_eq!((auto_apply, ask_first, explain), (3, 0, 70));
     }
 
     #[test]
     fn in1_policy_rows_are_declared_in_table_order() {
-        assert_eq!(POLICY.len(), 71, "erratum `IN1b`-R15");
+        assert_eq!(POLICY.len(), 73, "erratum `IN1b`-R15");
         for (index, entry) in POLICY.iter().enumerate() {
             assert_eq!(
                 ordinal(entry.code),
@@ -5563,7 +5607,7 @@ mod tests {
     /// Every declared code, in `POLICY`'s own order. Written out rather than
     /// read from `POLICY`, so a test that quantifies over the code set cannot
     /// be satisfied by a table that lost a row.
-    const EVERY_INCIDENT_CODE: [IncidentCode; 71] = [
+    const EVERY_INCIDENT_CODE: [IncidentCode; 73] = [
         IncidentCode::SourceColor(SourceColorIncident::UnknownPrimaries),
         IncidentCode::SourceColor(SourceColorIncident::UnknownTransfer),
         IncidentCode::SourceColor(SourceColorIncident::UnknownMatrix),
@@ -5635,6 +5679,8 @@ mod tests {
         IncidentCode::Label(LabelIncident::RecoveryUnavailable),
         IncidentCode::Label(LabelIncident::SidecarRefused),
         IncidentCode::Label(LabelIncident::SidecarWriteFailed),
+        IncidentCode::ColorNodeDomainUnsupported,
+        IncidentCode::ColorContextInvalid,
     ];
 
     /// The **eight** subject variants of `IN1b` §3.3 rule 17 as amended by
@@ -5715,6 +5761,8 @@ mod tests {
                 IncidentCode::Operation(family) => assert_eq!(code.code(), family.code()),
                 IncidentCode::Media(MediaIncident::BackendUnclassified)
                 | IncidentCode::LutAssetPolicy
+                | IncidentCode::ColorNodeDomainUnsupported
+                | IncidentCode::ColorContextInvalid
                 | IncidentCode::EditRevisionConflict
                 | IncidentCode::Rejection(_)
                 | IncidentCode::Label(_) => {}
@@ -5742,7 +5790,7 @@ mod tests {
             };
             assert_eq!(log.get(id).unwrap().field, code.field());
         }
-        assert_eq!(strings.len(), 71);
+        assert_eq!(strings.len(), 73);
     }
 
     /// `IN1b` §9 clause 3: a predicated row reached with no probed description
@@ -5799,7 +5847,7 @@ mod tests {
         );
     }
 
-    /// `IN1b` §9 clause 4: every one of the 71 codes reaches a body, the 59
+    /// `IN1b` §9 clause 4: every one of the 73 codes reaches a body, the 59
     /// non-colour bodies are pairwise distinct, the 12 colour bodies are each
     /// `ColorSourceError::recovery_action()`'s one sentence, and the 15
     /// non-colour delegating rows equal their own accessor's string.
@@ -5845,7 +5893,7 @@ mod tests {
             assert_eq!(recoveries[0].kind, RecoveryKind::Explain(body));
         }
         assert_eq!(colour, 12);
-        assert_eq!(non_colour.len(), 59);
+        assert_eq!(non_colour.len(), 61);
         assert_eq!(delegated, 15);
     }
 
@@ -5916,7 +5964,7 @@ mod tests {
             assert_eq!(row.severity, *severity);
         }
         assert_eq!(bodies.len(), 5);
-        assert_eq!(POLICY.len(), 71);
+        assert_eq!(POLICY.len(), 73);
         assert_eq!(INVESTIGATOR_ALLOWLIST.len(), 54);
         let rows: Vec<IncidentCode> = POLICY[12..66].iter().map(|entry| entry.code).collect();
         assert_eq!(INVESTIGATOR_ALLOWLIST.to_vec(), rows);
@@ -6331,7 +6379,7 @@ mod tests {
     }
 
     /// The worst serialised incident over IN2 §4.2 rule 11's product, measured
-    /// against the implementation rather than a prototype: the **71** declared
+    /// against the implementation rather than a prototype: the **73** declared
     /// codes times the **eight** subject variants of `IN1b` §3.3 rule 17 as
     /// amended by erratum `IN1b`-A-R13, times **two probes**, times
     /// {no proposal, a proposal at the cap}, times {open, investigating,
@@ -6367,7 +6415,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn in2b_the_ceiling_holds_with_names_saturated_and_819_unmoved_on_every_subject_shape() {
         // The core twin of `in1b_every_code_fits_the_measured_ceiling`, grown
-        // over IN2 §4.2 rule 11's product: 71 codes x 8 subject shapes x
+        // over IN2 §4.2 rule 11's product: 73 codes x 8 subject shapes x
         // 2 probes x {no proposal, a proposal at the cap} x {open,
         // investigating, resolved with all telemetry, resolved without the two
         // new fields} x IN2B §10 rule 5's {no name, a name at the cap}.
@@ -6499,7 +6547,7 @@ mod tests {
         );
         assert_eq!(
             measured,
-            71 * 8 * 2 * 2 * 4 * 2,
+            73 * 8 * 2 * 2 * 4 * 2,
             "IN2 §4.2 rule 11's shapes, with the probe axis erratum A-R9 adds and the IN2B §10 rule 5 name arm"
         );
         // N5/G1: exactly half the shapes carry a name saturated at the
@@ -6692,6 +6740,17 @@ mod tests {
                 family,
                 op_number: Some(usize::MAX),
                 message: worst_op_error().to_string(),
+            },
+            IncidentCode::ColorNodeDomainUnsupported | IncidentCode::ColorContextInvalid => IncidentEvidence::ColorManagement {
+                field: "reference_white_nits".to_owned(),
+                observed: format!("{:?}",crate::ColorContext::hdr_rec2020().working),
+                allowed: "linear RGB, full range, float16, D65 and working-space primaries".to_owned(),
+                reason: if code==IncidentCode::ColorNodeDomainUnsupported {crate::ColorFailureKind::Qualifier} else {crate::ColorFailureKind::Settings},
+                asset: Some(crate::AssetId(u64::MAX)),
+                frame: Some(crate::TimeCode(i64::MIN)),
+                clip: Some(crate::ClipId(u64::MAX)),
+                effect: Some(crate::EffectId(u64::MAX)),
+                op_number: Some(usize::MAX),
             },
             IncidentCode::LutAssetPolicy | IncidentCode::Rejection(RejectionIncident::EditPlan) => {
                 IncidentEvidence::OpError {
@@ -8115,7 +8174,7 @@ mod tests {
     /// `POLICY` row and rejects unknown strings.
     #[test]
     fn in2b_from_code_round_trips_all_current_codes_and_rejects_three_unknowns() {
-        assert_eq!(POLICY.len(), 71);
+        assert_eq!(POLICY.len(), 73);
         for entry in &POLICY {
             assert_eq!(
                 from_code(entry.code.code()),

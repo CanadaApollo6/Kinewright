@@ -242,7 +242,7 @@ pub use import_record::{
     LossBound, LossCode, LossRow, LossSite, MediaCounts, TRACK_NAME_MAX_BYTES,
 };
 pub use incident::{
-    ColorQcIncident, DeliveryColorIncident, DeliveryVerificationIncident, INVESTIGATOR_ALLOWLIST,
+    ColorFailureKind, ColorQcIncident, DeliveryColorIncident, DeliveryVerificationIncident, INVESTIGATOR_ALLOWLIST,
     INVESTIGATOR_EXPLANATION_CEILING_BYTES, INVESTIGATOR_MAX_PROPOSAL_OPERATIONS, Incident,
     IncidentCode, IncidentEvidence, IncidentId, IncidentLog, IncidentObservation, IncidentOutcome,
     IncidentProposal, IncidentRecord, IncidentResolver, IncidentSeverity, IncidentState,
@@ -275,7 +275,7 @@ pub use composite::{
     ClipSource, CompositeShot, MAIN_TIMELINE, OpenComposite, TEMPLATE_FIELD_NAME_MAX_BYTES,
     TEMPLATE_FIELDS_MAX, TemplateField, TemplateFields, Timeline,
 };
-pub use media::{
+pub use media::{ColorRenderLocation,
     AgentCancel, Analysis, AnalysisJobStatus, AnalysisKind, AnalysisPhase, AssetBeats,
     AssetSceneChanges, AssetSilences, AssetTranscript, AudioChain, AudioLoudness, BeatMarker,
     BeatStatus, BusLevels, DeliveryAudioVerification, Export, ExportAudioReport,

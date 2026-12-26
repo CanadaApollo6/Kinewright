@@ -358,6 +358,8 @@ pub(crate) fn incident_headline(code: IncidentCode, class: PolicyClass) -> &'sta
         }
         IncidentCode::ColorQc(incident) => return color_qc_headline(incident),
         IncidentCode::Operation(family) => return operation_headline(family),
+        IncidentCode::ColorNodeDomainUnsupported => return "An SDR qualifier is active in an HDR project.",
+        IncidentCode::ColorContextInvalid => return "The project colour settings could not be applied.",
         IncidentCode::LutAssetPolicy => {
             return "This LUT is not the file the project recorded for it.";
         }
@@ -1353,10 +1355,10 @@ mod tests {
                 headlines.push(incident_headline(entry.code, PolicyClass::AutoApply));
             }
         }
-        assert_eq!(POLICY.len(), 71, "current declared codes");
+        assert_eq!(POLICY.len(), 73, "current declared codes");
         assert_eq!(
             headlines.len(),
-            74,
+            76,
             "three codes also have an AutoApply row"
         );
         for (incident, headline) in [

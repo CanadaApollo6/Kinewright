@@ -17463,7 +17463,7 @@ mod tests {
         );
         assert_eq!(
             measured,
-            71 * 8 * 2 * 2 * 4 * 2,
+            73 * 8 * 2 * 2 * 4 * 2,
             "IN2 §4.2 rule 11's shapes, with the probe axis erratum A-R9 adds and the IN2B §10 rule 5 name arm"
         );
         // N5/G1: exactly half the shapes carry a name saturated at the
@@ -17478,7 +17478,7 @@ mod tests {
             named_worst > unnamed_worst,
             "the saturated name must reach the wire: named worst {named_worst} vs unnamed worst {unnamed_worst}"
         );
-        assert_eq!(POLICY.len(), 71);
+        assert_eq!(POLICY.len(), 73);
         // Part A's thirteen classifier variants are thirteen of the 74 rows
         // after erratum `IN1b`-R4, and the loop above measured every one of
         // them: the ceiling did not widen by dropping the colour codes it was
@@ -17721,6 +17721,17 @@ mod tests {
                 family,
                 op_number: Some(usize::MAX),
                 message: in1b_worst_op_error().to_string(),
+            },
+            Code::ColorNodeDomainUnsupported | Code::ColorContextInvalid => IncidentEvidence::ColorManagement {
+                field: "reference_white_nits".to_owned(),
+                observed: format!("{:?}",kinewright_core::ColorContext::hdr_rec2020().working),
+                allowed: "linear RGB, full range, float16, D65 and working-space primaries".to_owned(),
+                reason: if code==Code::ColorNodeDomainUnsupported {kinewright_core::ColorFailureKind::Qualifier} else {kinewright_core::ColorFailureKind::Settings},
+                asset: Some(kinewright_core::AssetId(u64::MAX)),
+                frame: Some(kinewright_core::TimeCode(i64::MIN)),
+                clip: Some(kinewright_core::ClipId(u64::MAX)),
+                effect: Some(kinewright_core::EffectId(u64::MAX)),
+                op_number: Some(usize::MAX),
             },
             Code::LutAssetPolicy | Code::Rejection(RejectionIncident::EditPlan) => {
                 IncidentEvidence::OpError {

@@ -284,7 +284,8 @@ impl ColorSourceError {
     #[must_use]
     pub const fn allowed_values(&self) -> &'static str {
         match self {
-            Self::UnknownPrimaries | Self::UnsupportedPrimaries(_) => {
+            Self::UnknownPrimaries => "bt709 or srgb in a supported CC1 profile",
+            Self::UnsupportedPrimaries(_) => {
                 "bt709, srgb or bt2020 in a supported profile"
             }
             Self::UnknownTransfer | Self::UnsupportedTransfer(_) => {

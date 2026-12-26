@@ -7210,17 +7210,16 @@ impl OpError {
 impl OpError {
     /// The incident code this rejection carries (`IN1b` §3.1 rule 6).
     ///
-    /// Two variants earn a per-variant code: an allowlist refusal whose
-    /// recovery is the LUT store's own import rather than "supply a different
-    /// field" (N1.5 §9). [`Self::incident_family`] stays **total** and answers
-    /// `Malformed` for both, so Appendix A remains a partition of 154 and this
-    /// is the override.
+    /// The two LUT policy errors and two colour-management refusals have
+    /// specific recoveries. [`Self::incident_family`] remains total.
     #[must_use]
     pub const fn incident_code(&self) -> IncidentCode {
         match self {
             Self::InvalidLutAssetHash { .. } | Self::InvalidLutAssetMetadata { .. } => {
                 IncidentCode::LutAssetPolicy
             }
+            Self::UnsupportedColorNodeDomain { .. } => IncidentCode::ColorNodeDomainUnsupported,
+            Self::InvalidColorManagement { .. } => IncidentCode::ColorContextInvalid,
             other => IncidentCode::Operation(other.incident_family()),
         }
     }
@@ -7969,23 +7968,19 @@ mod tests {
     }
 
     /// `IN1b` §3.1 rule 6: `incident_code()` agrees with
-    /// `IncidentCode::Operation(incident_family())` everywhere except the two
-    /// LUT-asset variants, which are the only per-variant codes.
+    /// `IncidentCode::Operation(incident_family())` except for the named overrides.
     #[test]
-    fn in1b_the_two_lut_asset_variants_are_the_only_per_variant_codes() {
+    fn in1b_only_lut_policy_and_colour_management_have_per_variant_codes() {
         let body = single_fn_impl_body("pub const fn incident_code(&self) -> IncidentCode {");
         let overrides = arms_by_result(&body, "IncidentCode");
         assert_eq!(
             overrides.get("LutAssetPolicy").map(Vec::len),
             Some(2),
-            "exactly two variants earn a per-variant code"
+            "exactly two LUT variants earn a per-variant code"
         );
-        assert_eq!(
-            overrides.len(),
-            1,
-            "the only override is `LutAssetPolicy`, got {:?}",
-            overrides.keys().collect::<Vec<_>>()
-        );
+        assert_eq!(overrides.len(),3);
+        assert_eq!(overrides["ColorContextInvalid"],["InvalidColorManagement"]);
+        assert_eq!(overrides["ColorNodeDomainUnsupported"],["UnsupportedColorNodeDomain"]);
 
         for error in [
             OpError::InvalidLutAssetHash {

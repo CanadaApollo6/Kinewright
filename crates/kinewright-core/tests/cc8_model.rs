@@ -514,3 +514,42 @@ fn skin_domain_refuses_only_coincident_active_frames_in_hdr() {
         Err(OpError::UnsupportedColorNodeDomain { .. })
     ));
 }
+
+#[test]
+fn colour_incidents_only_offer_operations_with_typed_recovery_evidence() {
+    let subject=IncidentSubject::Project;
+    let revision=TimelineRevision(3);
+    let node=OpError::UnsupportedColorNodeDomain{node:"matte_qualifier",clip:ClipId(7),effect:EffectId(8),space:WorkingSpace::Hdr2020,supported:WorkingSpace::Sdr709};
+    let settings=OpError::InvalidColorManagement{field:"peak_nits",observed:"0".into(),allowed:"400..=10000",asset:Some(AssetId(3))};
+    for (error,code,expected,operation,label) in [
+        (node,IncidentCode::ColorNodeDomainUnsupported,IncidentSubject::Clip(ClipId(7)),Operation::SetEffectParam{clip:ClipId(7),effect:EffectId(8),name:"matte_qualifier_enabled".into(),value:ParamValue::Integer(0)},"Disable qualifier"),
+        (settings,IncidentCode::ColorContextInvalid,IncidentSubject::Asset(AssetId(3)),Operation::SetColorContext{color_context:ColorContext::sdr_rec709()},"Reset colour settings to SDR"),
+    ] {
+        assert_eq!(error.incident_family(),IncidentFamily::ColorPolicy);
+        assert_eq!(from_code(code.code()),Some(code));
+        assert!(!INVESTIGATOR_ALLOWLIST.contains(&code));
+        let event=IncidentObservation::from_op_error(&error,subject,revision);
+        assert_eq!(event.code,code);
+        assert_eq!(event.subject,expected);
+        let wrapped=IncidentObservation::from_media_error(&MediaError::InvalidDocument(Box::new(error.clone())),subject,revision);
+        assert_eq!(event.evidence,wrapped.evidence);
+        let batch=IncidentObservation::from_batch_error(&BatchError::OperationFailed{op_number:2,error},subject,revision);
+        assert!(matches!(batch.evidence,IncidentEvidence::ColorManagement {op_number:Some(2),..}));
+        assert_eq!(policy_class(code,&event.evidence),PolicyClass::Explain);
+        let actions=policy_recovery(code,expected,&event.evidence);
+        assert_eq!(actions.len(),2);
+        assert_eq!(actions[0].label,label);
+        assert_eq!(actions[0].kind,RecoveryKind::Operation(operation));
+        assert!(matches!(actions[1].kind,RecoveryKind::Explain(_)));
+        assert_eq!(policy_recovery(code,expected,&IncidentEvidence::Plain).len(),1);
+    }
+    for reason in [ColorFailureKind::NonFiniteSample,ColorFailureKind::Unavailable,ColorFailureKind::Settings] {
+        let error=MediaError::ColorContextInvalid{field:"sample",observed:"nan".into(),allowed:"finite",location:Some(Box::new(ColorRenderLocation{asset:Some(AssetId(9)),frame:Some(TimeCode(42))})),reason};
+        let event=IncidentObservation::from_media_error(&error,subject,revision);
+        assert_eq!(event.code,IncidentCode::ColorContextInvalid);
+        assert_eq!(error.recovery_code(),Some(event.code.code()));
+        assert!(event.observed.contains("42") && event.observed.contains('9'));
+        assert_eq!(event.subject,IncidentSubject::Asset(AssetId(9)));
+        assert_eq!(policy_recovery(event.code,event.subject,&event.evidence).len(),if reason==ColorFailureKind::Settings {2} else {1});
+    }
+}
