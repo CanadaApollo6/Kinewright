@@ -714,3 +714,53 @@ fn a_backward_stamp_can_dispute_sound_inside_the_previous_packet() {
         }
     }
 }
+
+#[test]
+fn a_late_nut_seek_keeps_the_counted_samples_after_timestamp_jitter() {
+    use kinewright_core::{AudioEdit, DeliveryEncodeDepth, DeliveryProfile, Operation};
+
+    crate::initialize_ffmpeg().unwrap();
+    let file = GeneratedMedia::ffmpeg(
+        "nut-jitter",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            r"aevalsrc=(1+mod(n\,30000))/32768|-(1+floor(n/30000))/32768:s=48000:n=960:d=32",
+            "-c:a",
+            "pcm_s16le",
+            "-bsf:a",
+            r"setts=ts=TS-480*gte(TS\,48000)",
+        ],
+        "nut",
+    );
+    let cancel = ExportCancellation::default();
+    let end = decoded_audio_frames(file.path(), &cancel).unwrap();
+    assert_eq!(end, 32 * 48_000);
+    let start = 30 * 48_000 - 1;
+    let read = read_positioned_stereo(file.path(), None, start..end + 1, &cancel).unwrap();
+    for (n, pair) in (start..end).zip(read.samples.as_chunks::<2>().0) {
+        let low = u16::try_from(n % 30_000 + 1).unwrap();
+        let high = u16::try_from(n / 30_000 + 1).unwrap();
+        let expected = [f32::from(low) / 32768.0, -f32::from(high) / 32768.0];
+        assert_eq!(pair, &expected, "at {n}");
+    }
+    assert_eq!(read.source_frames, Some(end));
+    assert_eq!(read.samples.len() as u64, 2 * (end - start));
+
+    let asset = crate::decode::probe_path(file.path(), AssetId(1)).unwrap();
+    let mut doc = crate::test_support::single_clip_document(asset);
+    doc.tracks[0].kind = TrackKind::Audio;
+    Operation::EditSampleAudio {
+        clip: ClipId(1),
+        edit: AudioEdit::Convert {
+            decoded_frames: end,
+        },
+    }
+    .apply(&mut doc)
+    .unwrap();
+    let settings =
+        DeliveryProfile::SourceMaster.export_settings(&doc, DeliveryEncodeDepth::Eight, cancel);
+    let exported = crate::export::mix_audio(&doc, &settings).unwrap();
+    assert!(exported[usize::try_from(2 * start).unwrap()..] == read.samples);
+}
