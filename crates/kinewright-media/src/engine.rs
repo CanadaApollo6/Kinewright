@@ -2046,6 +2046,42 @@ impl Playback for SessionMedia {
 }
 
 impl Analysis for SessionMedia {
+    fn measure_recording(
+        &self,
+        asset: &MediaAsset,
+        cancellation: &ExportCancellation,
+    ) -> Result<(u32, u64), MediaError> {
+        struct Observer<'a>(&'a ExportCancellation);
+        impl ProbeObserver for Observer<'_> {
+            fn observe(&self, _: kinewright_core::ProbeEvent) -> bool {
+                !self.0.is_cancelled()
+            }
+        }
+
+        let verified_stream = || {
+            if cancellation.is_cancelled() {
+                return Err(MediaError::Cancelled);
+            }
+            if !matches!(self.authority, MediaAuthority::Certified(_)) {
+                let _access = self.locator_access()?;
+                let observed = crate::sha256::source_fingerprint_observed(
+                    &asset.path,
+                    &Observer(cancellation),
+                )?;
+                if observed != asset.source_fingerprint {
+                    return Err(MediaError::Backend("The recording has changed.".into()));
+                }
+            }
+            self.dialogue_audio_stream(asset)
+        };
+        let stream = verified_stream()?;
+        let frames = self.decoded_audio_frames(asset, cancellation)?;
+        if verified_stream()? != stream {
+            return Err(MediaError::Backend("The audio stream has changed.".into()));
+        }
+        Ok((stream, frames))
+    }
+
     fn probe(&self, path: &Path) -> Result<MediaAsset, MediaError> {
         self.probe_observed(path, &())
     }

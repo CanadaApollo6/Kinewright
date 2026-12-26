@@ -2388,6 +2388,18 @@ impl ReviewMedia {
 }
 
 pub trait Analysis: Send + Sync {
+    /// Return the selected stream and decoded stereo frame count at 48 kHz.
+    ///
+    /// # Errors
+    /// Refuses unadmitted, changed or unavailable recordings and cancellation.
+    fn measure_recording(
+        &self,
+        _asset: &MediaAsset,
+        _cancellation: &ExportCancellation,
+    ) -> Result<(u32, u64), MediaError> {
+        Err(MediaError::MediaAdmissionRequired)
+    }
+
     /// Render a short interval without touching playback or publishing an export.
     ///
     /// # Errors
