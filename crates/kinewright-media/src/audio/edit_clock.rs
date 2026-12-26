@@ -1,10 +1,10 @@
 //! Frame clips use the native device clock. Recordings inherit the project's
 //! 48 kHz phase, even inside a shot.
 use super::{
-    AudioSampleSpan, COMPOSITE_DEPTH_MAX, CompositeId, Effect, HashMap, HashSet, SoundSegment,
-    SoundSource, Timeline, TrackId, ducks,
+    AudioSampleSpan, COMPOSITE_DEPTH_MAX, CompositeId, HashMap, SoundSegment, SoundSource,
+    Timeline, has_gain_computer,
 };
-use kinewright_core::{AUDIO_EDIT_RATE, TimeCode, TrackKind};
+use kinewright_core::AUDIO_EDIT_RATE;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct EditClock {
@@ -15,10 +15,9 @@ pub(super) struct EditClock {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Edge {
-    start: u64,
-    end: u64,
-    kind: TrackKind,
+pub(super) struct Edge {
+    pub(super) start: u64,
+    pub(super) end: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,7 +82,14 @@ pub(super) struct MixRun<'a> {
     pub(super) segment: SoundSegment<'a>,
     pub(super) span: AudioSampleSpan,
     pub(super) child: EditClock,
-    detector_only: bool,
+    pub(super) input: Input,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Input {
+    Shared,
+    Program,
+    Detector,
 }
 
 impl EditClock {
@@ -110,12 +116,8 @@ impl EditClock {
         )
     }
 
-    fn within(mut self, start: u64, end: u64) -> Self {
-        for clock in [&mut self.frames, &mut self.samples] {
-            clock.start = clock.start.max(start);
-            clock.end = clock.end.min(end);
-        }
-        self
+    pub(super) fn edge(self) -> Option<Edge> {
+        self.edge
     }
 
     fn both_inputs(mut self) -> Self {
@@ -131,90 +133,58 @@ impl EditClock {
         segments: Vec<SoundSegment<'a>>,
         rate: u32,
     ) -> Vec<MixRun<'a>> {
-        let Some(Edge { start, end, kind }) = self.edge else {
-            return self.runs(timeline, segments, rate);
-        };
-
-        // Only the clock that owns the edge can supply dry sound there.
-        // A nested shot must see that same restriction on its own output.
-        let edge = self.within(start, end);
-        if !has_effects(timeline) {
-            return edge.runs(timeline, segments, rate);
-        }
-        let dry = edge.runs(timeline, segments.clone(), rate);
-        let owners: HashSet<_> = dry
+        let mix = timeline.audio_mix;
+        let mut effects = mix
+            .master
+            .effects
             .iter()
-            .filter(|run| run.has_input(timeline, kind, rate, 0))
-            .map(|run| run.segment.track.id)
-            .collect();
-        let context = detector_inputs(timeline, &owners);
+            .chain(mix.buses.iter().flat_map(|bus| &bus.effects));
+        if self.edge.is_none() || !effects.any(|effect| has_gain_computer(&effect.name)) {
+            return self.runs(timeline, segments, rate);
+        }
 
-        // Read the owning media continuously. A nested processor needs the
-        // exact edge even if its parent only applies gain.
-        let mut media = Vec::new();
-        let mut shots = Vec::new();
-        let mut shared = Vec::new();
-        let recording_edge = self.samples.end != 0;
+        // An earlier clip can still be audible through a filter. Supply the
+        // owning clock continuously, including shots that ended before the cut.
+        // A mixed child can sound different when both clocks play together.
+        let mut program = Vec::new();
+        let mut detector = Vec::new();
+        let mut shots = HashMap::new();
         for segment in segments {
-            let recording = segment.clip.sample_audio().is_some();
-            match segment.source {
-                SoundSource::Media(_) if recording == recording_edge => media.push(segment),
-                _ if context.contains(&segment.track.id) => shared.push(segment),
-                SoundSource::Shot(_) => shots.push(segment),
-                SoundSource::Media(_) => {}
+            let audio = match segment.source {
+                SoundSource::Media(_) => ShotAudio {
+                    frames: segment.clip.sample_audio().is_none(),
+                    recordings: segment.clip.sample_audio().is_some(),
+                    effects: false,
+                },
+                SoundSource::Shot(id) => shot_audio(timeline, id, &mut shots, 0),
+            };
+            let (own, other) = if self.samples.end == 0 {
+                (audio.frames, audio.recordings)
+            } else {
+                (audio.recordings, audio.frames)
+            };
+            if other {
+                detector.push(segment.clone());
+            }
+            if own {
+                program.push(segment);
             }
         }
-        let mut runs = self.runs(timeline, media, rate);
-        runs.extend(
-            dry.into_iter()
-                .filter(|run| matches!(run.segment.source, SoundSource::Shot(_))),
-        );
-        for (clock, inputs, detector_only) in
-            [(self, shots, false), (self.both_inputs(), shared, true)]
-        {
-            if inputs.is_empty() {
-                continue;
+        let mut runs = self.runs(timeline, program, rate);
+        for run in &mut runs {
+            if let SoundSource::Shot(id) = run.segment.source
+                && shots[&id].frames
+                && shots[&id].recordings
+            {
+                run.input = Input::Program;
             }
-            let first = runs.len();
-            runs.extend(clock.within(0, start).runs(timeline, inputs.clone(), rate));
-            runs.extend(clock.within(end, u64::MAX).runs(timeline, inputs, rate));
-            for run in &mut runs[first..] {
-                run.detector_only = detector_only;
-            }
+        }
+        let first = runs.len();
+        runs.extend(self.both_inputs().runs(timeline, detector, rate));
+        for run in &mut runs[first..] {
+            run.input = Input::Detector;
         }
         runs
-    }
-
-    // A bus supplying only detector history can still ring at the edge.
-    // Exclude that interval after the bus delay, before the master sum.
-    pub(super) fn prepare_buses(
-        self,
-        mix: &super::AudioMix,
-        processor: &mut super::AudioMixProcessor,
-        runs: &[MixRun<'_>],
-        decode_from: u64,
-    ) {
-        let Some(edge) = self.edge else { return };
-        if processor.buses.is_empty() || !runs.iter().any(|run| run.detector_only) {
-            return;
-        }
-        let program: HashSet<_> = runs
-            .iter()
-            .filter(|run| !run.detector_only && run.segment.track.kind == edge.kind)
-            .map(|run| run.segment.track.id)
-            .filter(|track| mix.audible(*track))
-            .collect();
-        let position = |sample: u64| {
-            usize::try_from(sample.saturating_sub(decode_from))
-                .unwrap_or(usize::MAX)
-                .saturating_add(processor.bus_stage_frames)
-                .saturating_mul(processor.channels)
-        };
-        for bus in &mut processor.buses {
-            if !bus.tracks.iter().any(|track| program.contains(track)) {
-                bus.excluded_samples = position(edge.start)..position(edge.end);
-            }
-        }
     }
 
     fn runs<'a>(
@@ -237,7 +207,7 @@ impl EditClock {
                     self.project(segment.samples(timeline.fps, AUDIO_EDIT_RATE), rate);
                 let (span, child) = Self::shot(native(), exact, origin);
                 if audio.effects {
-                    child.effect_runs(&segment, span, audio.frames, &mut runs);
+                    child.effect_runs(&segment, span, audio.frames, self.edge, &mut runs);
                     continue;
                 }
                 (span, child)
@@ -252,7 +222,7 @@ impl EditClock {
                     segment,
                     span,
                     child,
-                    detector_only: false,
+                    input: Input::Shared,
                 });
             }
         }
@@ -266,6 +236,7 @@ impl EditClock {
         segment: &SoundSegment<'a>,
         span: AudioSampleSpan,
         has_frames: bool,
+        parent: Option<Edge>,
         runs: &mut Vec<MixRun<'a>>,
     ) {
         let mut frames = self.frames;
@@ -295,14 +266,21 @@ impl EditClock {
             let run = MixRun {
                 segment: segment.clone(),
                 span: part,
-                detector_only: false,
+                input: Input::Shared,
                 child: Self {
                     frames,
                     samples,
-                    edge: (has_frames && frames.end != samples.end).then_some(Edge {
-                        start,
-                        end,
-                        kind: segment.track.kind,
+                    edge: (has_frames && frames.end != samples.end).then(|| {
+                        parent.map_or(Edge { start, end }, |edge| {
+                            let local = |at: u64| {
+                                at.saturating_sub(span.project_start)
+                                    .saturating_add(span.source_start)
+                            };
+                            Edge {
+                                start: local(edge.start),
+                                end: local(edge.end),
+                            }
+                        })
                     }),
                     ..self
                 },
@@ -367,34 +345,6 @@ impl EditClock {
 }
 
 impl MixRun<'_> {
-    // A shot can span the edge while all its audible clips miss it.
-    fn has_input(&self, timeline: Timeline<'_>, kind: TrackKind, rate: u32, depth: usize) -> bool {
-        let track = self.segment.track;
-        if track.kind != kind || !timeline.audio_mix.audible(track.id) {
-            return false;
-        }
-        let SoundSource::Shot(id) = self.segment.source else {
-            return self.span.source_start < self.span.source_end;
-        };
-        let Some(shot) = timeline.project.composite_timeline(id) else {
-            return false;
-        };
-        if depth >= COMPOSITE_DEPTH_MAX {
-            return false;
-        }
-        let Ok(segments) = super::sound_segments(shot, TimeCode::ZERO..shot.duration) else {
-            return false;
-        };
-        let start = self.span.source_start;
-        let duration = self.span.project_end - self.span.project_start;
-        let end = start.saturating_add(duration).min(self.span.source_end);
-        let child = self.child.within(start, end);
-        child
-            .runs(shot, segments, rate)
-            .iter()
-            .any(|run| run.has_input(shot, kind, rate, depth + 1))
-    }
-
     fn shares_cut(&self, next: &Self) -> bool {
         let flat = |run: &SoundSegment<'_>| {
             run.clip.audio_gain_curve.is_none()
@@ -424,43 +374,6 @@ struct ShotAudio {
     frames: bool,
     recordings: bool,
     effects: bool,
-}
-
-// EQ and hum filters carry their input into the tail. Only a detector
-// needs the other clock to decide how to process this one.
-fn detects_signal(effects: &[Effect]) -> bool {
-    effects.iter().any(|effect| {
-        matches!(
-            effect.name.as_str(),
-            "audio_compressor"
-                | "audio_gate"
-                | "audio_true_peak_limiter"
-                | "audio_denoise"
-                | "audio_declick"
-        )
-    })
-}
-
-fn detector_inputs(timeline: Timeline<'_>, owners: &HashSet<TrackId>) -> HashSet<TrackId> {
-    let mix = timeline.audio_mix;
-    let mut context = HashSet::new();
-    if owners.is_empty() {
-        return context;
-    }
-    if detects_signal(&mix.master.effects) {
-        return timeline.tracks.iter().map(|track| track.id).collect();
-    }
-    for bus in &mix.buses {
-        if bus.tracks.iter().any(|track| owners.contains(track)) {
-            if detects_signal(&bus.effects) {
-                context.extend(&bus.tracks);
-            }
-            if ducks(bus) {
-                context.extend(&bus.ducking_sidechain_tracks);
-            }
-        }
-    }
-    context
 }
 
 fn has_effects(timeline: Timeline<'_>) -> bool {
