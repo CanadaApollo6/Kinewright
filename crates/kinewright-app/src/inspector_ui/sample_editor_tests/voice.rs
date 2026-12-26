@@ -1,4 +1,7 @@
 use super::*;
+use kinewright_core::{AudioEdit, ExportCancellation, MediaError, Operation, SpectralCorrection};
+use kinewright_media::SessionMedia;
+use std::{ops::Range, path::Path};
 
 fn visible(ui: &mut Inspector, label: &str) -> bool {
     texts(&ui.frame(vec![])).iter().any(|row| row.0 == label)
@@ -21,4 +24,185 @@ fn isolation_is_opt_in_and_needs_a_saved_project_and_configured_model() {
     assert!(visible(&mut ui, "Voice model unavailable."));
     assert!(!visible(&mut ui, "Render"));
     assert_eq!(ui.doc(), &before);
+}
+
+fn synthetic(
+    _: &SessionMedia,
+    asset: &MediaAsset,
+    frames: Range<u64>,
+    model: &Path,
+    mix: u8,
+    cancel: &ExportCancellation,
+) -> Result<Vec<f32>, MediaError> {
+    assert_eq!(asset.id, AssetId(1));
+    assert!(model.ends_with("deep-filter"));
+    assert_eq!(mix, 50);
+    assert!(!cancel.is_cancelled());
+    Ok(vec![
+        0.25;
+        2 * usize::try_from(frames.end - frames.start).unwrap()
+    ])
+}
+
+fn saved() -> Inspector {
+    let mut ui = Inspector::new(paged_recording);
+    save(&mut ui);
+    ui.app.sample_editor.voice_model = Some(ui._root.path("deep-filter"));
+    ui.app.sample_editor.voice_render = Some(synthetic);
+    ui.finish_worker();
+    ui.finish_worker();
+    ui
+}
+
+fn render(ui: &mut Inspector) {
+    ui.click("Voice isolation");
+    ui.click("Render");
+    assert!(visible(ui, "Apply take"), "{:?}", texts(&ui.frame(vec![])));
+}
+
+#[test]
+fn apply_replaces_only_the_exact_cut_and_undo_removes_the_new_asset() {
+    let mut ui = saved();
+    ui.enter("sample_in", "4001");
+    ui.enter("sample_out", "53000");
+    ui.click("Trim");
+    ui.click("1 →");
+    ui.enter("sample_fade_in", "103");
+    ui.click("Set fades");
+    ui.app.sample_editor.voice_render = Some(|media, asset, frames, model, mix, cancel| {
+        assert_eq!(frames, 4001..53000);
+        synthetic(media, asset, frames, model, mix, cancel)
+    });
+    let before = ui.doc().clone();
+    let old = ui.audio(0).clone();
+    let revision = ui.app.focused().revision;
+    render(&mut ui);
+    assert_eq!(ui.doc(), &before);
+    assert_eq!(ui.app.focused().revision, revision);
+
+    ui.click("Apply take");
+    let after = ui.doc().clone();
+    assert_eq!(
+        ui.app.focused().revision.0,
+        revision.0 + 1,
+        "{}",
+        ui.app.status
+    );
+    assert_eq!(after.tracks[0], before.tracks[0]);
+    assert_eq!(after.media_pool.len(), 2);
+    assert_eq!(after.media_pool[0], before.media_pool[0]);
+    assert_eq!(after.clip(AUDIO).unwrap().asset, AssetId(2));
+    assert_eq!(after.clip(AUDIO).unwrap().link, Some(LinkId(1)));
+    assert_eq!(ui.audio(0).source, 0..48_999);
+    assert_eq!(ui.audio(0).decoded_frames, 48_999);
+    assert_eq!(ui.audio(0).project(), old.project());
+    assert_eq!(ui.audio(0).envelope(), old.envelope());
+    let take = &after.media_pool[1];
+    assert_ne!(take.path, before.media_pool[0].path);
+    for asset in &after.media_pool {
+        assert_eq!(
+            kinewright_media::source_fingerprint(&asset.path).unwrap(),
+            asset.source_fingerprint
+        );
+    }
+    ui.app.undo();
+    ui.settle();
+    assert_eq!(ui.doc(), &before);
+    ui.app.redo();
+    ui.settle();
+    assert_eq!(ui.doc(), &after);
+}
+
+#[test]
+fn late_storage_cannot_replace_a_different_or_unavailable_cut() {
+    for change in [
+        "selection",
+        "revision",
+        "document",
+        "session",
+        "authority",
+        "comparison",
+        "path",
+        "model",
+        "cancel",
+    ] {
+        let mut ui = saved();
+        render(&mut ui);
+        let hold =
+            (change == "cancel").then(|| ui.app.focused().legacy_media().unwrap().hold_work());
+        ui.start_click("Apply take");
+        if let Some(hold) = &hold {
+            hold.wait(1);
+        } else {
+            drop(std::mem::take(&mut ui.app.media_workers));
+        }
+        match change {
+            "selection" => ui.app.focused_mut().selected_clip = Some(AUDIO),
+            "revision" => {
+                ui.app
+                    .send_operations(vec![super::super::clip_audio_operation(AUDIO, -40, 0, 0)]);
+                ui.settle();
+            }
+            "document" => ui.app.focused_mut().document = Arc::new(ui.doc().clone()),
+            "session" => ui.app.focused_mut().id += 1,
+            "authority" => ui.app.focused().source_admission.revoke_legacy_media(),
+            "comparison" => ui.app.branch_review_generation += 1,
+            "path" => ui.app.focused_mut().project_path = Some(ui._root.path("other.kinewright")),
+            "model" => ui.app.sample_editor.voice_model = Some(ui._root.path("other")),
+            "cancel" => ui.start_click("Cancel"),
+            _ => unreachable!(),
+        }
+        drop(hold);
+        ui.finish_worker();
+        ui.finish_worker();
+        assert_eq!(ui.doc().media_pool.len(), 1, "{change}");
+        assert_eq!(ui.doc().clip(AUDIO).unwrap().asset, AssetId(1), "{change}");
+    }
+}
+
+#[test]
+fn missing_executable_can_be_retried_and_loop_discards_the_render() {
+    let mut ui = saved();
+    ui.app.sample_editor.voice_render = None;
+    ui.click("Voice isolation");
+    ui.click("Render");
+    ui.finish_worker();
+    assert!(visible(&mut ui, "Retry"));
+    ui.app.sample_editor.voice_render = Some(synthetic);
+    ui.click("Retry");
+    assert!(visible(&mut ui, "Apply take"));
+    ui.click("Loop");
+    assert!(ui.app.edit_loop.is_some(), "{}", ui.app.status);
+    ui.click("Stop loop");
+    assert!(!visible(&mut ui, "Apply take"));
+    assert_eq!(ui.doc().media_pool.len(), 1);
+}
+
+#[test]
+fn short_cuts_and_bypassed_repairs_cannot_render() {
+    for init in [converted as fn(&mut Document), |doc| {
+        paged_recording(doc);
+        Operation::EditSampleAudio {
+            clip: AUDIO,
+            edit: AudioEdit::SpectralRepair {
+                repair: Some(SpectralCorrection {
+                    frames: 16_000..40_000,
+                    band_hz: 1000..1500,
+                    attenuation_tenth_db: 120,
+                    enabled: false,
+                }),
+            },
+        }
+        .apply(doc)
+        .unwrap();
+    }] {
+        let mut ui = Inspector::new(init);
+        save(&mut ui);
+        ui.app.sample_editor.voice_model = Some(ui._root.path("deep-filter"));
+        ui.finish_worker();
+        ui.finish_worker();
+        ui.click("Voice isolation");
+        assert!(!visible(&mut ui, "Render"));
+        assert_eq!(ui.doc().media_pool.len(), 1);
+    }
 }
