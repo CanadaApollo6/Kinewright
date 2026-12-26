@@ -171,3 +171,18 @@ fn a_freeze_that_needs_too_many_points_names_the_clip_and_the_limit() {
             if reason.contains("4096")
     ));
 }
+
+#[test]
+fn freezing_a_deeply_trimmed_curve_only_pins_visible_frames() {
+    let start = -(1 << 25);
+    let keys = [(start, start, Shape::EaseIn), (1, 100_000, Shape::Linear)];
+    check_freeze(&keys, 1, FrameSampling::Blend);
+
+    let document = film(&keys, 1, FrameSampling::Blend);
+    let mut line = SpeedLine::of(&document, document.clip(PICTURE).unwrap()).unwrap();
+    assert!(line.freeze(TimeCode(1), 30));
+    let points = line.remap().curve.keyframes;
+    assert_eq!(points[0].at, TimeCode(start));
+    assert_eq!(points[0].value, start);
+    assert!(points.len() <= 4, "{} keys for two frames", points.len());
+}
