@@ -10,6 +10,7 @@ use crate::{
 };
 
 mod cost;
+mod hdr;
 mod mattes;
 mod placement;
 mod stops;
