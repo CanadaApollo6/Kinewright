@@ -36,6 +36,11 @@ pub(super) fn destination(project: &ProjectSession) -> Result<Destination, &'sta
         {
             return Err("Recording unavailable.");
         }
+        // The local writer publishes against the last saved manual checkpoint.
+        // A hosted manual session submits its current edit with the request.
+        if !project.studio_host_managed() && project.edit_dirty() {
+            return Err("Save changes first.");
+        }
         return Ok(Destination::Studio(path.clone()));
     }
     let writer = project.recovery.writer().ok_or("Project unavailable.")?;
