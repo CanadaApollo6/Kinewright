@@ -1,5 +1,8 @@
 //! Mask, matte window, and subject reframe tracking handlers and geometry helpers.
 
+pub mod matte_tracking;
+
+use super::tracked_graphics::TrackingProgress;
 use super::{
     Arc, AutomationCurve, BASE64, CallToolResult, Clip, ClipContent, ClipId, ContentBlock,
     Document, Effect, EffectId, InspectGradeMatteArgs, Keyframe, KeyframeInterpolation,
@@ -10,6 +13,7 @@ use super::{
     revision_conflict_text, success_structured,
 };
 use base64::Engine as _;
+use kinewright_core::{Analysis, RgbaImage};
 
 /// How a window that does not show where the tracking starts gets to be
 /// tracked, in the words of the tool that was called.
@@ -111,7 +115,7 @@ impl KinewrightMcp {
         let parameter =
             |name: &str, neutral: i64| effect.integer_parameter_at(name, start).unwrap_or(neutral);
         if let Some(refused) = follows_another(clip) {
-            return Ok(refused);
+            return Ok(error_text(refused));
         }
         let seed_transform = resolve_layer_transform_at(effect_chain(clip), start);
         let stored_center_percent = [
@@ -126,14 +130,15 @@ impl KinewrightMcp {
         let center_percent = match composite_seed_percent(seed_transform, seed_layer) {
             Ok(percent) => percent,
             Err(seed) => {
-                return Ok(tracking_seed_outside_composite_result(
+                return Ok(tracking_seed_outside_composite_error(
                     ["center_x_percent", "center_y_percent"],
                     args.clip_id,
                     start,
                     seed_transform,
                     &seed,
                     &[],
-                ));
+                )
+                .into_tool());
             }
         };
         let stored_box_percent = [
@@ -589,329 +594,26 @@ impl KinewrightMcp {
         {
             return Ok(revision_conflict_text(expected, revision));
         }
-        let Some(clip) = document.clip(args.clip_id) else {
-            return Ok(error_text(format!("clip {} does not exist", args.clip_id)));
-        };
-        if !matches!(clip.content, ClipContent::Media) {
-            return Ok(error_text("matte window tracking requires a media clip"));
-        }
-        let Some(effect) = clip
-            .effects
-            .iter()
-            .find(|effect| effect.id == args.effect_id)
-        else {
-            return Ok(error_text(format!(
-                "effect {} does not exist on clip {}",
-                args.effect_id, args.clip_id
-            )));
-        };
-        let mask = effect.name == "mask";
-        let kind = kinewright_core::classify_color_node(effect);
-        if kind.is_none() && !mask {
-            return Ok(error_text(format!(
-                "effect {} is {}; matte window tracking requires a matte-capable colour node or a mask",
-                args.effect_id, effect.name
-            )));
-        }
-        if let Some(kind) = kind.filter(|kind| !kind.supports_matte()) {
-            return Ok(matte_error_result(
-                "matte_unsupported_node_kind",
-                &format!("{} cannot carry a matte", kind.effect_name()),
-                &serde_json::json!({
-                    "field": "effect_id",
-                    "observed": kind.effect_name(),
-                    "allowed": crate::color_status::MATTE_CAPABLE_NODE_NAMES,
-                    "recovery_action": "Track a window on a primary_correction, color_wheels, color_curves, or creative_look node (CC5 §2.1).",
-                }),
-            ));
-        }
-        let window_index = usize::from(args.window_index);
-        if window_index >= kinewright_core::MATTE_WINDOW_LIMIT {
-            return Ok(matte_error_result(
-                "matte_window_index_out_of_range",
-                &format!("window_index {} is outside 0..=3", args.window_index),
-                &serde_json::json!({
-                    "field": "window_index",
-                    "observed": args.window_index,
-                    "allowed": {"min": 0, "max": kinewright_core::MATTE_WINDOW_LIMIT - 1},
-                    "recovery_action": "A matte carries at most four windows (CC5 §2.2).",
-                }),
-            ));
-        }
-
-        let duration = match document.clip_duration(clip) {
-            Ok(duration) => duration,
-            Err(error) => return Ok(error_text(error.to_string())),
-        };
-        let start = args.start_local_frame.unwrap_or(TimeCode::ZERO);
-        let end = args.end_local_frame.unwrap_or(duration);
-        if start < TimeCode::ZERO || end > duration || end <= start {
-            return Ok(error_text(format!(
-                "tracking range {start}..{end} is outside clip-local range 0..{duration}"
-            )));
-        }
-        let step = args.step_frames.unwrap_or(DEFAULT_TRACKING_STEP_FRAMES);
-        if !(1..=120).contains(&step) {
-            return Ok(error_text("step_frames must be in 1..=120"));
-        }
-        let sample_frames = tracking_sample_frames(start..end, step);
-        if sample_frames.len() > MAX_TRACKING_SAMPLES {
-            return Ok(error_text(format!(
-                "tracking would render {} samples; increase step_frames to stay at or below {MAX_TRACKING_SAMPLES}",
-                sample_frames.len()
-            )));
-        }
-        let search_radius = args
-            .search_radius_percent
-            .unwrap_or(DEFAULT_TRACKING_SEARCH_RADIUS_PERCENT);
-        if !(1..=25).contains(&search_radius) {
-            return Ok(error_text("search_radius_percent must be in 1..=25"));
-        }
-        let max_width = args.max_width.unwrap_or(DEFAULT_TRACKING_WIDTH);
-        if !(64..=512).contains(&max_width) {
-            return Ok(error_text("max_width must be in 64..=512"));
-        }
-        let minimum_confidence = args
-            .minimum_confidence_basis_points
-            .unwrap_or(DEFAULT_MATTE_TRACK_MINIMUM_CONFIDENCE_BASIS_POINTS);
-        if !(0..=10_000).contains(&minimum_confidence) {
-            return Ok(error_text(
-                "minimum_confidence_basis_points must be in 0..=10000",
-            ));
-        }
-
-        let Some(first_local) = sample_frames.first().copied() else {
-            return Ok(error_text("tracking requires at least one sample"));
-        };
-        if let Some(refused) = follows_another(clip) {
-            return Ok(refused);
-        }
-        let transform = match resolve_static_layer_transform(effect_chain(clip), &sample_frames) {
-            Ok(transform) => transform,
-            Err(unsupported) => {
-                return Ok(matte_error_result(
-                    "matte_track_layer_transform_unsupported",
-                    &format!(
-                        "window tracking on clip {} requires {}",
-                        args.clip_id, unsupported.allowed
-                    ),
-                    &serde_json::json!({
-                        "field": unsupported.field,
-                        "observed": unsupported.observed,
-                        "allowed": unsupported.allowed,
-                        "recovery_action": unsupported.recovery,
-                        "clip_id": args.clip_id.0,
-                        "range": {"start": start.0, "end": end.0},
-                    }),
-                ));
-            }
-        };
-
-        // MO1 R4: tracking a disabled node's window would match a template
-        // against coverage that renders nothing. Every sample frame is
-        // checked: a node that disables mid-range has no coverage there.
-        if let Some(dark) = sample_frames
-            .iter()
-            .copied()
-            .find(|sample| !effect.is_enabled_at(*sample))
+        let window = match WindowPlan::fit(&document, self.analysis.as_ref(), args, for_mask, None)
         {
-            return Ok(matte_error_result(
-                "matte_node_disabled",
-                &format!(
-                    "effect {} is disabled at clip-local frame {dark}",
-                    args.effect_id
-                ),
-                &serde_json::json!({
-                    "field": "effect_id",
-                    "observed": {"effect_id": args.effect_id.0, "clip_id": args.clip_id.0, "first_disabled_frame": dark.0, "enabled": false},
-                    "allowed": "a node enabled across the tracked range",
-                    "recovery_action": "Re-enable the effect with set_effect_enabled (or clear its disabling enabled_curve keys), then track again.",
-                }),
-            ));
-        }
-        let evaluated = effect.evaluated_at(first_local);
-        let matte = kinewright_core::mask_windows(&evaluated)
-            .unwrap_or_else(|| kinewright_core::MatteParams::from_effect(&evaluated));
-        let count_name = kinewright_core::window_count_parameter(&effect.name);
-        if window_index >= matte.window_count {
-            return Ok(matte_error_result(
-                "matte_window_not_active",
-                &format!(
-                    "effect {} resolves {count_name} {} at clip-local frame {first_local}, so window {} renders nothing",
-                    args.effect_id, matte.window_count, args.window_index
-                ),
-                &serde_json::json!({
-                    "field": "window_index",
-                    "observed": args.window_index,
-                    "allowed": {"max_active_index": matte.window_count.checked_sub(1), "window_count": matte.window_count},
-                    "recovery_action": hidden_window_recovery(effect, matte.window_count, for_mask),
-                }),
-            ));
-        }
-        let names = if mask {
-            kinewright_core::mask_window_parameter_names(window_index)
-        } else {
-            kinewright_core::matte_window_parameter_names(window_index)
+            Ok(window) => window,
+            Err(error) => return Ok(error.into_tool()),
         };
-        let (Some(window), Some(names)) = (matte.window(window_index).copied(), names) else {
-            return Ok(error_text("matte window index is outside 0..=3"));
-        };
-        // Both tables list the centre second and third.
-        let [_, x_name, y_name, ..] = *names;
-
-        let box_percent = [
-            matte_track_box_percent(window.half_width_bp, transform.scale),
-            matte_track_box_percent(window.half_height_bp, transform.scale),
-        ];
-        if box_percent.iter().any(|value| !(1..=75).contains(value)) {
-            return Ok(matte_error_result(
-                "matte_track_window_size_unsupported",
-                &format!(
-                    "window {} maps to a {}x{} percent template on the composite",
-                    args.window_index, box_percent[0], box_percent[1]
-                ),
-                &serde_json::json!({
-                    "field": "window_index",
-                    "observed": {
-                        "box_percent": box_percent,
-                        "half_width_basis_points": window.half_width_bp,
-                        "half_height_basis_points": window.half_height_bp,
-                        "layer_scale": transform.scale,
-                    },
-                    "allowed": {"min_percent": 1, "max_percent": 75},
-                    "recovery_action": "Shrink the window's half extents to bound the subject before tracking; a template covering most of the frame has no distinguishing content to match.",
-                }),
-            ));
-        }
-        let center_percent = match composite_seed_percent(
+        let operations = window.operations(args.clip_id);
+        let WindowPlan {
+            effect,
+            start,
+            end,
+            step,
+            minimum_confidence,
+            tracked,
             transform,
-            [
-                basis_points_to_unit(window.center_x_bp),
-                basis_points_to_unit(window.center_y_bp),
-            ],
-        ) {
-            Ok(percent) => percent,
-            Err(seed) => {
-                let index = args.window_index;
-                return Ok(tracking_seed_outside_composite_result(
-                    [x_name, y_name],
-                    args.clip_id,
-                    first_local,
-                    transform,
-                    &seed,
-                    &[("window_index", serde_json::json!(index))],
-                ));
-            }
-        };
-
-        let tracked = match self.track_clip_region(&RegionTrackingRequest {
-            document: &document,
-            clip_id: args.clip_id,
-            clip_timeline_start: clip.timeline_start,
-            sample_frames: &sample_frames,
-            center_percent,
             box_percent,
-            search_radius_percent: search_radius,
-            max_width,
-            excluded_effect: args.effect_id,
-        }) {
-            Ok(tracked) => tracked,
-            Err(error) => return Ok(error_text(error)),
-        };
-
-        let mut observations = Vec::new();
-        let mut low_confidence_samples = Vec::new();
-        for observation in &tracked.observations {
-            let composite = [
-                matte_track_centre_basis_points(observation.center[0], tracked.width),
-                matte_track_centre_basis_points(observation.center[1], tracked.height),
-            ];
-            let layer = transform.composite_to_layer_basis_points(composite);
-            let record = serde_json::json!({
-                "local_frame": observation.local_frame.0,
-                "project_frame": observation.project_frame.0,
-                "center_x_basis_points": layer[0],
-                "center_y_basis_points": layer[1],
-                "composite_center_x_basis_points": composite[0],
-                "composite_center_y_basis_points": composite[1],
-                "center_pixel": observation.center,
-                "confidence_basis_points": observation.confidence_basis_points,
-            });
-            if i64::from(observation.confidence_basis_points) < minimum_confidence {
-                low_confidence_samples.push(record);
-                continue;
-            }
-            observations.push((observation.local_frame, layer, record));
-        }
-
-        if observations.len() < MATTE_TRACK_MINIMUM_SAMPLES {
-            return Ok(matte_error_result(
-                "tracking_confidence_too_low",
-                &format!(
-                    "only {} of {} samples reached {minimum_confidence} basis points of confidence",
-                    observations.len(),
-                    tracked.observations.len()
-                ),
-                &serde_json::json!({
-                    "field": if for_mask { "samples" } else { "minimum_confidence_basis_points" },
-                    "observed": {
-                        "surviving_samples": observations.len(),
-                        "total_samples": tracked.observations.len(),
-                        (if for_mask { "needed_confidence_basis_points" } else { "minimum_confidence_basis_points" }): minimum_confidence,
-                        "low_confidence_samples": low_confidence_samples,
-                    },
-                    "allowed": {"minimum_surviving_samples": MATTE_TRACK_MINIMUM_SAMPLES},
-                    "recovery_action": format!(
-                        "{} the tracked range, raise max_width, or set the window keyframes by hand; the tracker has no occlusion handling and will not invent a position it did not measure.",
-                        if for_mask { "Shorten" } else { "Lower minimum_confidence_basis_points, shorten" }
-                    ),
-                }),
-            ));
-        }
-
-        let smoothed = [0_usize, 1].map(|axis| {
-            kinewright_core::stabilize_tracked_centres_basis_points(
-                &observations
-                    .iter()
-                    .map(|(_, layer, _)| layer[axis])
-                    .collect::<Vec<_>>(),
-                kinewright_core::MATTE_WINDOW_CENTER_MIN_BASIS_POINTS,
-                kinewright_core::MATTE_WINDOW_CENTER_MAX_BASIS_POINTS,
-                MATTE_TRACK_DEAD_ZONE_BASIS_POINTS,
-                MATTE_TRACK_MAX_STEP_BASIS_POINTS,
-            )
-        });
-
-        let curve_for = |axis: usize| AutomationCurve {
-            motion: None,
-            keyframes: observations
-                .iter()
-                .enumerate()
-                .map(|(index, (local_frame, _, _))| Keyframe {
-                    at: *local_frame,
-                    value: smoothed[axis].get(index).copied().unwrap_or_default(),
-                    interpolation: KeyframeInterpolation::Linear,
-                    tangent_in: 0,
-                    tangent_out: 0,
-                })
-                .collect(),
-        };
-        let x_curve = curve_for(0);
-        let y_curve = curve_for(1);
-        let operations = vec![
-            Operation::SetEffectKeyframes {
-                clip: args.clip_id,
-                effect: args.effect_id,
-                name: x_name.to_owned(),
-                curve: x_curve.clone(),
-            },
-            Operation::SetEffectKeyframes {
-                clip: args.clip_id,
-                effect: args.effect_id,
-                name: y_name.to_owned(),
-                curve: y_curve.clone(),
-            },
-        ];
+            names: [x_name, y_name],
+            curves: [x_curve, y_curve],
+        } = window;
+        let (observations, low_confidence_samples) =
+            tracked.window_records(transform, minimum_confidence);
         let plan = match self.prepare_operations(revision, &document, operations) {
             Ok(plan) => plan,
             Err(error) => {
@@ -928,10 +630,7 @@ impl KinewrightMcp {
             "kind": effect.name,
             "window_index": args.window_index,
             "range": {"start": start.0, "end": end.0, "step_frames": step},
-            "observations": observations
-                .iter()
-                .map(|(_, _, record)| record.clone())
-                .collect::<Vec<_>>(),
+            "observations": observations,
             "low_confidence_samples": low_confidence_samples,
             "minimum_confidence_basis_points": minimum_confidence,
             "curves": {
@@ -980,7 +679,334 @@ impl KinewrightMcp {
             structured,
         ))
     }
+}
 
+impl<'a> WindowPlan<'a> {
+    /// CC5 §5.2. Both the editor and the two MCP tools use this exact fit.
+    #[allow(clippy::too_many_lines)]
+    fn fit(
+        document: &'a Document,
+        analysis: &dyn Analysis,
+        args: &TrackMatteWindowArgs,
+        for_mask: bool,
+        capture: Option<&mut WindowCapture<'_>>,
+    ) -> Result<Self, WindowError> {
+        let Some(clip) = document.clip(args.clip_id) else {
+            return Err(WindowError::text(format!(
+                "clip {} does not exist",
+                args.clip_id
+            )));
+        };
+        if !matches!(clip.content, ClipContent::Media) {
+            return Err(WindowError::text(
+                "matte window tracking requires a media clip",
+            ));
+        }
+        let Some(effect) = clip
+            .effects
+            .iter()
+            .find(|effect| effect.id == args.effect_id)
+        else {
+            return Err(WindowError::text(format!(
+                "effect {} does not exist on clip {}",
+                args.effect_id, args.clip_id
+            )));
+        };
+        let mask = effect.name == "mask";
+        let kind = kinewright_core::classify_color_node(effect);
+        if kind.is_none() && !mask {
+            return Err(WindowError::text(format!(
+                "effect {} is {}; matte window tracking requires a matte-capable colour node or a mask",
+                args.effect_id, effect.name
+            )));
+        }
+        if let Some(kind) = kind.filter(|kind| !kind.supports_matte()) {
+            return Err(WindowError::matte(
+                "matte_unsupported_node_kind",
+                &format!("{} cannot carry a matte", kind.effect_name()),
+                &serde_json::json!({
+                    "field": "effect_id",
+                    "observed": kind.effect_name(),
+                    "allowed": crate::color_status::MATTE_CAPABLE_NODE_NAMES,
+                    "recovery_action": "Track a window on a primary_correction, color_wheels, color_curves, or creative_look node (CC5 §2.1).",
+                }),
+            ));
+        }
+        let window_index = usize::from(args.window_index);
+        if window_index >= kinewright_core::MATTE_WINDOW_LIMIT {
+            return Err(WindowError::matte(
+                "matte_window_index_out_of_range",
+                &format!("window_index {} is outside 0..=3", args.window_index),
+                &serde_json::json!({
+                    "field": "window_index",
+                    "observed": args.window_index,
+                    "allowed": {"min": 0, "max": kinewright_core::MATTE_WINDOW_LIMIT - 1},
+                    "recovery_action": "A matte carries at most four windows (CC5 §2.2).",
+                }),
+            ));
+        }
+
+        let duration = match document.clip_duration(clip) {
+            Ok(duration) => duration,
+            Err(error) => return Err(WindowError::text(error.to_string())),
+        };
+        let start = args.start_local_frame.unwrap_or(TimeCode::ZERO);
+        let end = args.end_local_frame.unwrap_or(duration);
+        if start < TimeCode::ZERO || end > duration || end <= start {
+            return Err(WindowError::text(format!(
+                "tracking range {start}..{end} is outside clip-local range 0..{duration}"
+            )));
+        }
+        let step = args.step_frames.unwrap_or(DEFAULT_TRACKING_STEP_FRAMES);
+        if !(1..=120).contains(&step) {
+            return Err(WindowError::text("step_frames must be in 1..=120"));
+        }
+        let sample_frames = tracking_sample_frames(start..end, step);
+        if sample_frames.len() > MAX_TRACKING_SAMPLES {
+            return Err(WindowError::text(format!(
+                "tracking would render {} samples; increase step_frames to stay at or below {MAX_TRACKING_SAMPLES}",
+                sample_frames.len()
+            )));
+        }
+        let search_radius = args
+            .search_radius_percent
+            .unwrap_or(DEFAULT_TRACKING_SEARCH_RADIUS_PERCENT);
+        if !(1..=25).contains(&search_radius) {
+            return Err(WindowError::text("search_radius_percent must be in 1..=25"));
+        }
+        let max_width = args.max_width.unwrap_or(DEFAULT_TRACKING_WIDTH);
+        if !(64..=512).contains(&max_width) {
+            return Err(WindowError::text("max_width must be in 64..=512"));
+        }
+        let minimum_confidence = args
+            .minimum_confidence_basis_points
+            .unwrap_or(DEFAULT_MATTE_TRACK_MINIMUM_CONFIDENCE_BASIS_POINTS);
+        if !(0..=10_000).contains(&minimum_confidence) {
+            return Err(WindowError::text(
+                "minimum_confidence_basis_points must be in 0..=10000",
+            ));
+        }
+
+        let Some(first_local) = sample_frames.first().copied() else {
+            return Err(WindowError::text("tracking requires at least one sample"));
+        };
+        if let Some(refused) = follows_another(clip) {
+            return Err(WindowError::text(refused));
+        }
+        let transform = match resolve_static_layer_transform(effect_chain(clip), &sample_frames) {
+            Ok(transform) => transform,
+            Err(unsupported) => {
+                return Err(WindowError::matte(
+                    "matte_track_layer_transform_unsupported",
+                    &format!(
+                        "window tracking on clip {} requires {}",
+                        args.clip_id, unsupported.allowed
+                    ),
+                    &serde_json::json!({
+                        "field": unsupported.field,
+                        "observed": unsupported.observed,
+                        "allowed": unsupported.allowed,
+                        "recovery_action": unsupported.recovery,
+                        "clip_id": args.clip_id.0,
+                        "range": {"start": start.0, "end": end.0},
+                    }),
+                ));
+            }
+        };
+
+        // MO1 R4: tracking a disabled node's window would match a template
+        // against coverage that renders nothing. Every sample frame is
+        // checked: a node that disables mid-range has no coverage there.
+        if let Some(dark) = sample_frames
+            .iter()
+            .copied()
+            .find(|sample| !effect.is_enabled_at(*sample))
+        {
+            return Err(WindowError::matte(
+                "matte_node_disabled",
+                &format!(
+                    "effect {} is disabled at clip-local frame {dark}",
+                    args.effect_id
+                ),
+                &serde_json::json!({
+                    "field": "effect_id",
+                    "observed": {"effect_id": args.effect_id.0, "clip_id": args.clip_id.0, "first_disabled_frame": dark.0, "enabled": false},
+                    "allowed": "a node enabled across the tracked range",
+                    "recovery_action": "Re-enable the effect with set_effect_enabled (or clear its disabling enabled_curve keys), then track again.",
+                }),
+            ));
+        }
+        let evaluated = effect.evaluated_at(first_local);
+        let matte = kinewright_core::mask_windows(&evaluated)
+            .unwrap_or_else(|| kinewright_core::MatteParams::from_effect(&evaluated));
+        let count_name = kinewright_core::window_count_parameter(&effect.name);
+        if window_index >= matte.window_count {
+            return Err(WindowError::matte(
+                "matte_window_not_active",
+                &format!(
+                    "effect {} resolves {count_name} {} at clip-local frame {first_local}, so window {} renders nothing",
+                    args.effect_id, matte.window_count, args.window_index
+                ),
+                &serde_json::json!({
+                    "field": "window_index",
+                    "observed": args.window_index,
+                    "allowed": {"max_active_index": matte.window_count.checked_sub(1), "window_count": matte.window_count},
+                    "recovery_action": hidden_window_recovery(effect, matte.window_count, for_mask),
+                }),
+            ));
+        }
+        let names = if mask {
+            kinewright_core::mask_window_parameter_names(window_index)
+        } else {
+            kinewright_core::matte_window_parameter_names(window_index)
+        };
+        let (Some(window), Some(names)) = (matte.window(window_index).copied(), names) else {
+            return Err(WindowError::text("matte window index is outside 0..=3"));
+        };
+        // Both tables list the centre second and third.
+        let [_, x_name, y_name, ..] = *names;
+
+        let box_percent = [
+            matte_track_box_percent(window.half_width_bp, transform.scale),
+            matte_track_box_percent(window.half_height_bp, transform.scale),
+        ];
+        if box_percent.iter().any(|value| !(1..=75).contains(value)) {
+            return Err(WindowError::matte(
+                "matte_track_window_size_unsupported",
+                &format!(
+                    "window {} maps to a {}x{} percent template on the composite",
+                    args.window_index, box_percent[0], box_percent[1]
+                ),
+                &serde_json::json!({
+                    "field": "window_index",
+                    "observed": {
+                        "box_percent": box_percent,
+                        "half_width_basis_points": window.half_width_bp,
+                        "half_height_basis_points": window.half_height_bp,
+                        "layer_scale": transform.scale,
+                    },
+                    "allowed": {"min_percent": 1, "max_percent": 75},
+                    "recovery_action": "Shrink the window's half extents to bound the subject before tracking; a template covering most of the frame has no distinguishing content to match.",
+                }),
+            ));
+        }
+        let center_percent = match composite_seed_percent(
+            transform,
+            [
+                basis_points_to_unit(window.center_x_bp),
+                basis_points_to_unit(window.center_y_bp),
+            ],
+        ) {
+            Ok(percent) => percent,
+            Err(seed) => {
+                let index = args.window_index;
+                return Err(tracking_seed_outside_composite_error(
+                    [x_name, y_name],
+                    args.clip_id,
+                    first_local,
+                    transform,
+                    &seed,
+                    &[("window_index", serde_json::json!(index))],
+                ));
+            }
+        };
+
+        let tracked = TrackedRegion::measure(
+            analysis,
+            &RegionTrackingRequest {
+                document,
+                clip_id: args.clip_id,
+                clip_timeline_start: clip.timeline_start,
+                sample_frames: &sample_frames,
+                center_percent,
+                box_percent,
+                search_radius_percent: search_radius,
+                max_width,
+                excluded_effect: args.effect_id,
+            },
+            capture,
+        )
+        .map_err(WindowError::text)?;
+        let observations: Vec<_> = tracked
+            .observations
+            .iter()
+            .filter(|sample| i64::from(sample.confidence_basis_points) >= minimum_confidence)
+            .map(|sample| {
+                (
+                    sample.local_frame,
+                    transform.composite_to_layer_basis_points(sample.composite(&tracked)),
+                )
+            })
+            .collect();
+
+        if observations.len() < MATTE_TRACK_MINIMUM_SAMPLES {
+            let (_, low_confidence_samples) = tracked.window_records(transform, minimum_confidence);
+            return Err(WindowError::matte(
+                "tracking_confidence_too_low",
+                &format!(
+                    "only {} of {} samples reached {minimum_confidence} basis points of confidence",
+                    observations.len(),
+                    tracked.observations.len()
+                ),
+                &serde_json::json!({
+                    "field": if for_mask { "samples" } else { "minimum_confidence_basis_points" },
+                    "observed": {
+                        "surviving_samples": observations.len(),
+                        "total_samples": tracked.observations.len(),
+                        (if for_mask { "needed_confidence_basis_points" } else { "minimum_confidence_basis_points" }): minimum_confidence,
+                        "low_confidence_samples": low_confidence_samples,
+                    },
+                    "allowed": {"minimum_surviving_samples": MATTE_TRACK_MINIMUM_SAMPLES},
+                    "recovery_action": format!(
+                        "{} the tracked range, raise max_width, or set the window keyframes by hand; the tracker has no occlusion handling and will not invent a position it did not measure.",
+                        if for_mask { "Shorten" } else { "Lower minimum_confidence_basis_points, shorten" }
+                    ),
+                }),
+            ));
+        }
+
+        let smoothed = [0_usize, 1].map(|axis| {
+            kinewright_core::stabilize_tracked_centres_basis_points(
+                &observations
+                    .iter()
+                    .map(|(_, layer)| layer[axis])
+                    .collect::<Vec<_>>(),
+                kinewright_core::MATTE_WINDOW_CENTER_MIN_BASIS_POINTS,
+                kinewright_core::MATTE_WINDOW_CENTER_MAX_BASIS_POINTS,
+                MATTE_TRACK_DEAD_ZONE_BASIS_POINTS,
+                MATTE_TRACK_MAX_STEP_BASIS_POINTS,
+            )
+        });
+
+        let curve_for = |axis: usize| AutomationCurve {
+            motion: None,
+            keyframes: observations
+                .iter()
+                .enumerate()
+                .map(|(index, (local_frame, _))| Keyframe {
+                    at: *local_frame,
+                    value: smoothed[axis].get(index).copied().unwrap_or_default(),
+                    interpolation: KeyframeInterpolation::Linear,
+                    tangent_in: 0,
+                    tangent_out: 0,
+                })
+                .collect(),
+        };
+        Ok(Self {
+            effect,
+            start,
+            end,
+            step,
+            minimum_confidence,
+            tracked,
+            transform,
+            box_percent,
+            names: [x_name, y_name],
+            curves: [curve_for(0), curve_for(1)],
+        })
+    }
+}
+impl KinewrightMcp {
     #[allow(clippy::too_many_lines)]
     pub(super) fn track_reframe_subject(
         &self,
@@ -1110,7 +1136,7 @@ impl KinewrightMcp {
             return Ok(error_text("max_width must be in 64..=512"));
         }
         if let Some(refused) = follows_another(clip) {
-            return Ok(refused);
+            return Ok(error_text(refused));
         }
         let seed_transform = resolve_layer_transform_at(effect_chain(clip), start);
         let seed_center_percent = match composite_seed_percent(
@@ -1119,14 +1145,15 @@ impl KinewrightMcp {
         ) {
             Ok(percent) => percent,
             Err(seed) => {
-                return Ok(tracking_seed_outside_composite_result(
+                return Ok(tracking_seed_outside_composite_error(
                     ["initial_subject_x_percent", "initial_subject_y_percent"],
                     args.clip_id,
                     start,
                     seed_transform,
                     &seed,
                     &[],
-                ));
+                )
+                .into_tool());
             }
         };
         let subject_box_percent = [
@@ -1452,6 +1479,137 @@ impl KinewrightMcp {
         &self,
         request: &RegionTrackingRequest<'_>,
     ) -> Result<TrackedRegion, String> {
+        TrackedRegion::measure(self.analysis.as_ref(), request, None)
+    }
+}
+
+struct WindowPlan<'a> {
+    effect: &'a Effect,
+    start: TimeCode,
+    end: TimeCode,
+    step: i64,
+    minimum_confidence: i64,
+    tracked: TrackedRegion,
+    transform: LayerTransform,
+    box_percent: [i64; 2],
+    names: [&'static str; 2],
+    curves: [AutomationCurve; 2],
+}
+
+impl WindowPlan<'_> {
+    fn operations(&self, clip: ClipId) -> Vec<Operation> {
+        self.names
+            .iter()
+            .zip(&self.curves)
+            .map(|(name, curve)| Operation::SetEffectKeyframes {
+                clip,
+                effect: self.effect.id,
+                name: (*name).to_owned(),
+                curve: curve.clone(),
+            })
+            .collect()
+    }
+}
+
+impl TrackingObservation {
+    fn composite(self, tracked: &TrackedRegion) -> [i64; 2] {
+        [
+            matte_track_centre_basis_points(self.center[0], tracked.width),
+            matte_track_centre_basis_points(self.center[1], tracked.height),
+        ]
+    }
+}
+
+impl TrackedRegion {
+    fn window_records(
+        &self,
+        transform: LayerTransform,
+        minimum_confidence: i64,
+    ) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+        let mut observations = Vec::new();
+        let mut low_confidence_samples = Vec::new();
+        for observation in &self.observations {
+            let composite = observation.composite(self);
+            let layer = transform.composite_to_layer_basis_points(composite);
+            let record = serde_json::json!({
+                "local_frame": observation.local_frame.0,
+                "project_frame": observation.project_frame.0,
+                "center_x_basis_points": layer[0],
+                "center_y_basis_points": layer[1],
+                "composite_center_x_basis_points": composite[0],
+                "composite_center_y_basis_points": composite[1],
+                "center_pixel": observation.center,
+                "confidence_basis_points": observation.confidence_basis_points,
+            });
+            if i64::from(observation.confidence_basis_points) < minimum_confidence {
+                low_confidence_samples.push(record);
+                continue;
+            }
+            observations.push(record);
+        }
+
+        (observations, low_confidence_samples)
+    }
+}
+
+struct WindowError {
+    message: String,
+    detail: Option<(&'static str, serde_json::Value)>,
+}
+
+impl WindowError {
+    fn text(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            detail: None,
+        }
+    }
+
+    fn matte(code: &'static str, message: &str, details: &serde_json::Value) -> Self {
+        Self {
+            message: message.to_owned(),
+            detail: Some((code, details.clone())),
+        }
+    }
+
+    fn into_tool(self) -> CallToolResult {
+        match self.detail {
+            Some((code, details)) => matte_error_result(code, &self.message, &details),
+            None => error_text(self.message),
+        }
+    }
+}
+
+/// Keep just the editor's sampled pictures for scrubbing the proposed window.
+struct WindowCapture<'a> {
+    progress: &'a TrackingProgress,
+    pictures: Vec<RgbaImage>,
+}
+
+impl WindowCapture<'_> {
+    fn record(&mut self, image: &RgbaImage) -> Result<(), String> {
+        self.progress.check_cancelled()?;
+        // Bound retained preview memory even for very tall source pictures.
+        if image.width < 3
+            || image.height < 3
+            || u64::from(image.width) * u64::from(image.height) != (image.pixels.len() / 4) as u64
+            || !image.pixels.len().is_multiple_of(4)
+            || image.pixels.len().saturating_mul(self.pictures.len() + 1) > 64 * 1024 * 1024
+        {
+            return Err("Try a shorter range or a larger step for this picture size.".into());
+        }
+        self.pictures.push(image.clone());
+        self.progress.set_completed(self.pictures.len());
+        Ok(())
+    }
+}
+
+impl TrackedRegion {
+    fn measure(
+        analysis: &dyn Analysis,
+        request: &RegionTrackingRequest<'_>,
+        mut capture: Option<&mut WindowCapture<'_>>,
+    ) -> Result<Self, String> {
         let isolated = Arc::new(tracking_isolation(
             request.document,
             request.clip_id,
@@ -1467,10 +1625,12 @@ impl KinewrightMcp {
             return Err("tracking requires at least one sample".to_owned());
         };
         let first_project = project_frame(first_local)?;
-        let mut previous = self
-            .analysis
+        let mut previous = analysis
             .thumbnail_for_document(Arc::clone(&isolated), first_project, request.max_width)
             .map_err(|error| error.to_string())?;
+        if let Some(pass) = &mut capture {
+            pass.record(&previous)?;
+        }
         let width = previous.width;
         let height = previous.height;
         let half_size = tracking_half_size(&previous, request.box_percent);
@@ -1490,13 +1650,18 @@ impl KinewrightMcp {
         }];
 
         for local_frame in request.sample_frames.iter().copied().skip(1) {
+            if let Some(pass) = &capture {
+                pass.progress.check_cancelled()?;
+            }
             let project_frame = project_frame(local_frame)?;
-            let current = self
-                .analysis
+            let current = analysis
                 .thumbnail_for_document(Arc::clone(&isolated), project_frame, request.max_width)
                 .map_err(|error| error.to_string())?;
             if current.width != width || current.height != height {
                 return Err("tracking compositor resolution changed between samples".to_owned());
+            }
+            if let Some(pass) = &mut capture {
+                pass.record(&current)?;
             }
             let tracked = track_region(
                 &previous,
@@ -1515,7 +1680,7 @@ impl KinewrightMcp {
             previous = current;
         }
 
-        Ok(TrackedRegion {
+        Ok(Self {
             observations,
             width,
             height,
@@ -1826,12 +1991,12 @@ impl LayerTransform {
 
 /// Tracking reads a layer's own transform to place what it finds, which is not
 /// where a layer is that follows another clip.
-fn follows_another(clip: &Clip) -> Option<CallToolResult> {
+fn follows_another(clip: &Clip) -> Option<String> {
     clip.parent.as_ref()?;
-    Some(error_text(format!(
+    Some(format!(
         "clip {} follows another clip or has a parent offset, so a tracked place cannot be stored on it; clear them first with set_clip_parent",
         clip.id
-    )))
+    ))
 }
 
 /// A placement that the fixed window template cannot represent.
@@ -2111,14 +2276,14 @@ pub(super) fn composite_seed_percent(
 /// input rather than being handed a generic selector. `extra_observed` carries
 /// any caller-specific context — `track_matte_window`'s `window_index`, say —
 /// into `observed`, where it belongs now that it no longer names the field.
-pub(super) fn tracking_seed_outside_composite_result(
+fn tracking_seed_outside_composite_error(
     axis_fields: [&str; 2],
     clip: ClipId,
     frame: TimeCode,
     transform: LayerTransform,
     seed: &TrackingSeedOutsideComposite,
     extra_observed: &[(&str, serde_json::Value)],
-) -> CallToolResult {
+) -> WindowError {
     let outside = [
         !(0.0..=1.0).contains(&seed.composite[0]),
         !(0.0..=1.0).contains(&seed.composite[1]),
@@ -2141,7 +2306,7 @@ pub(super) fn tracking_seed_outside_composite_result(
             map.insert((*name).to_owned(), value.clone());
         }
     }
-    matte_error_result(
+    WindowError::matte(
         "tracking_seed_outside_composite",
         &format!(
             "clip {clip}'s layer transform at clip-local frame {frame} places the tracking seed at composite ({:.4}, {:.4}), outside the composited frame",

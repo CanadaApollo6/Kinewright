@@ -147,7 +147,11 @@ impl TrackingProgress {
         self.cancelled.load(Ordering::Acquire)
     }
 
-    fn check_cancelled(&self) -> Result<(), String> {
+    pub(super) fn set_completed(&self, count: usize) {
+        self.completed.store(count, Ordering::Relaxed);
+    }
+
+    pub(super) fn check_cancelled(&self) -> Result<(), String> {
         if self.is_cancelled()
             || kinewright_core::AgentCancel::current().is_some_and(|token| token.is_cancelled())
         {
@@ -728,7 +732,7 @@ fn follow(
         10_000,
         false,
     )];
-    progress.completed.store(1, Ordering::Relaxed);
+    progress.set_completed(1);
     for &frame in &frames[1..] {
         let image = image_at(frame)?;
         if image.width != template.image.width || image.height != template.image.height {
@@ -790,7 +794,7 @@ fn follow(
                 recovery = None;
             }
         }
-        progress.completed.store(samples.len(), Ordering::Relaxed);
+        progress.set_completed(samples.len());
     }
     Ok(samples)
 }
