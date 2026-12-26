@@ -2200,6 +2200,65 @@ fn overwriting_the_middle_of_two_freezes_leaves_the_last_tail_on_its_parent_cloc
     assert_eq!(slipped_layers(&before, &after), [tail]);
 }
 
+#[test]
+fn two_moved_tails_cannot_both_use_the_same_frames_of_a_freeze() {
+    let (mut before, _, [first, _]) = two_frozen_children(true, 90);
+    apply(
+        &mut before,
+        &Operation::TrimRemappedClip {
+            clip: first,
+            start: TimeCode(0),
+            end: TimeCode(50),
+        },
+    );
+    let cover = place(&mut before, A1, 3, 155, 10);
+    for first_at in [120, 155] {
+        let mut after = before.clone();
+        let short = after.next_clip_id().unwrap();
+        apply(
+            &mut after,
+            &Operation::SplitClip {
+                clip: first,
+                at: TimeCode(30),
+            },
+        );
+        let long = after.next_clip_id().unwrap();
+        let moves = [(cover, 80), (short, first_at)]
+            .map(|(clip, at)| ClipMove {
+                clip,
+                to_track: A1,
+                to: TimeCode(at),
+            })
+            .to_vec();
+        apply(&mut after, &Operation::OverwriteMove { moves });
+        // The 30-frame tail can only be from the second freeze. The
+        // shorter tail shows some of those very same source positions.
+        for (id, duration) in [(short, 20), (long, 30)] {
+            assert_eq!(
+                after.clip(id).unwrap().time_remap.as_deref(),
+                Some(&line(&[(-30, 47_000)], duration))
+            );
+        }
+        for at in 90..=91.min(first_at - 30) {
+            if at == 91 {
+                apply(
+                    &mut after,
+                    &Operation::MoveClip {
+                        clip: long,
+                        to_track: A1,
+                        to: TimeCode(at),
+                    },
+                );
+            }
+            assert_eq!(
+                slipped_layers(&before, &after),
+                [short],
+                "at {at} and {first_at}"
+            );
+        }
+    }
+}
+
 fn check_overwritten_tail(both: bool, last_motion: i64, moved_to: i64) {
     let (mut before, parent, _) = two_frozen_children(both, last_motion);
     let cover = place(&mut before, A1, 3, 120, 70);
