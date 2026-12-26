@@ -50,13 +50,17 @@ struct Placement {
 }
 
 impl Placement {
-    fn of(clip: &Clip, at: TimeCode, image: egui::Rect) -> Self {
-        let ([left_top, right_top, right_bottom, left_bottom], pivot) =
-            transform_geometry(clip, at, image);
+    #[allow(clippy::cast_possible_truncation, reason = "points on screen")]
+    fn of(clip: &Clip, at: TimeCode, image: egui::Rect, frame: (u32, u32)) -> Self {
+        let ([left_top, right_top, _, left_bottom], pivot) = transform_geometry(clip, at, image);
+        let aspect = f64::from(frame.0) / f64::from(frame.1);
+        let ([left, top], [width, height]) = clip.reframe_window(at, aspect);
+        let across = (right_top - left_top) / width as f32;
+        let down = (left_bottom - left_top) / height as f32;
         Self {
-            middle: left_top + (right_bottom - left_top) / 2.0,
-            across: (right_top - left_top) / image.width().max(1.0),
-            down: (left_bottom - left_top) / image.height().max(1.0),
+            middle: left_top + across * (0.5 - left) as f32 + down * (0.5 - top) as f32,
+            across: across / image.width().max(1.0),
+            down: down / image.height().max(1.0),
             pivot,
             image,
         }
@@ -116,7 +120,7 @@ impl Layout {
             kind,
             half,
             radius: (look.corner_radius as f32 * unit).min(largest_radius(kind, half)),
-            placement: Placement::of(clip, at, image),
+            placement: Placement::of(clip, at, image, document.resolution),
             carrying,
         })
     }
