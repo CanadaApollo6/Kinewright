@@ -56,6 +56,8 @@ mod shots;
 mod slash;
 mod solo_ui;
 mod sound_cue_ui;
+#[cfg(test)]
+mod spectral_plot;
 mod speech_model_ui;
 mod studio;
 mod studio_feedback;
