@@ -13527,7 +13527,7 @@ mod clock_conformance;
 
 #[cfg(test)]
 #[path = "audio/seek_position_tests.rs"]
-mod seek_position_tests;
+pub(crate) mod seek_position_tests;
 
 #[cfg(test)]
 #[path = "audio/interruption_tests.rs"]

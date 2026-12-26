@@ -343,3 +343,226 @@ fn a_lost_owned_read_lease_is_not_eof() {
     ));
     assert_eq!(read().unwrap().source_frames(), Some(48_000));
 }
+
+#[test]
+fn legacy_rejects_an_independently_probed_asset_with_the_same_id() {
+    let engine = engine();
+    let a = wav(&vec![0.25; 2 * 48_000]);
+    let b = wav(&vec![-0.25; 2 * 48_000]);
+    let (a, b) = (asset(&a), asset(&b));
+    assert_eq!(a.id, b.id);
+    let media = legacy(&engine, &a);
+    let cancel = ExportCancellation::default();
+    let read = |asset| media.read_spectral_audio(asset, 11..100, &cancel);
+    assert!(read(&a).unwrap().excerpt().samples.iter().all(|s| *s > 0.0));
+    assert!(matches!(read(&b), Err(MediaError::MediaAdmissionRequired)));
+
+    let session = Arc::clone(&media);
+    let replacement = Arc::new(single_clip_document(b.clone()));
+    let changed = hooked(
+        move |point| {
+            if point == Point::Opened {
+                kinewright_core::Playback::set_document(&*session, Arc::clone(&replacement));
+            }
+        },
+        || read(&a),
+    );
+    assert!(matches!(changed, Err(MediaError::MediaAdmissionRequired)));
+    assert!(matches!(read(&a), Err(MediaError::MediaAdmissionRequired)));
+    assert!(read(&b).unwrap().excerpt().samples.iter().all(|s| *s < 0.0));
+}
+
+fn with_hole() -> (GeneratedMedia, Vec<f32>) {
+    let source = GeneratedMedia::ffmpeg(
+        "spectral-continuous",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.3*sin(2*PI*(150*t+220*t*t)):s=48000:n=960:d=6",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    let mut expected = linear_stereo(&source);
+    expected.splice(2 * 96_000..2 * 96_000, std::iter::repeat_n(0.0, 2 * 72_000));
+    (
+        crate::audio::seek_position_tests::with_hole(source.path()),
+        expected,
+    )
+}
+
+fn linear_stereo(file: &GeneratedMedia) -> Vec<f32> {
+    let mut decoder =
+        crate::audio::AudioDecoder::open(file.path(), 48_000, 2, 0, u64::MAX).unwrap();
+    let mut pcm = Vec::new();
+    while let Some(chunk) = decoder.next_chunk().unwrap() {
+        pcm.extend(chunk);
+    }
+    pcm
+}
+
+#[test]
+fn a_guard_ending_inside_a_packet_gap_is_not_eof() {
+    let engine = engine();
+    let (file, expected) = with_hole();
+    let asset = asset(&file);
+    let media = legacy(&engine, &asset);
+    let cancel = ExportCancellation::default();
+    for query in [0..144_000, 109_000..140_000, 94_100..105_000] {
+        let read = media
+            .read_spectral_audio(&asset, query.clone(), &cancel)
+            .unwrap();
+        assert_eq!(read.frames(), query);
+        assert_eq!(read.source_frames(), None);
+        let start = usize::try_from(query.start.saturating_sub(2047)).unwrap();
+        let end = usize::try_from(query.end + 2047).unwrap();
+        assert!(read.excerpt().samples == &expected[2 * start..2 * end]);
+    }
+}
+
+#[test]
+fn a_hole_keeps_later_sound_and_repairs_on_the_source_clock() {
+    let engine = engine();
+    let (file, expected) = with_hole();
+    let asset = asset(&file);
+    let media = legacy(&engine, &asset);
+    let cancel = ExportCancellation::default();
+    let whole = media
+        .read_spectral_audio(&asset, 0..400_000, &cancel)
+        .unwrap();
+    assert_eq!(whole.source_frames(), Some(360_000));
+    assert!(whole.excerpt().samples == expected);
+    let repair = SpectralRepair {
+        frames: 167_927..245_023,
+        band_hz: 100..7800,
+        attenuation_tenth_db: 240,
+    };
+    for query in [
+        99_000..172_000,
+        166_311..170_219,
+        240_000..245_501,
+        359_990..390_000,
+    ] {
+        let read = media
+            .read_spectral_audio(&asset, query.clone(), &cancel)
+            .unwrap();
+        let output = query.start..query.end.min(360_000);
+        assert_eq!(read.frames(), output);
+        let input = read.excerpt();
+        let start = usize::try_from(input.start).unwrap();
+        let end = usize::try_from((query.end + 2047).min(360_000)).unwrap();
+        assert!(input.samples == &expected[2 * start..2 * end], "{query:?}");
+        assert!(
+            repair.apply(input, output.clone()).unwrap()
+                == repair.apply(whole.excerpt(), output).unwrap()
+        );
+    }
+    assert!(
+        media
+            .read_spectral_audio(&asset, 360_000..360_001, &cancel)
+            .is_err()
+    );
+}
+
+#[test]
+fn delayed_sound_starts_at_its_position_relative_to_picture() {
+    let engine = engine();
+    let file = GeneratedMedia::ffmpeg(
+        "spectral-delayed",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=32x32:r=5:d=8",
+            "-itsoffset",
+            "5.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.25:s=48000:n=960:d=2",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    let asset = asset(&file);
+    let media = legacy(&engine, &asset);
+    let cancel = ExportCancellation::default();
+    for query in [0..144_000, 240_000..270_000, 300_000..361_000] {
+        let read = media
+            .read_spectral_audio(&asset, query.clone(), &cancel)
+            .unwrap();
+        assert_eq!(read.frames(), query.start..query.end.min(360_000));
+        assert_eq!(
+            read.source_frames(),
+            (query.end > 360_000).then_some(360_000)
+        );
+        let input = read.excerpt();
+        for (offset, pair) in input.samples.chunks_exact(2).enumerate() {
+            let at = input.start + offset as u64;
+            assert!(
+                pair.iter()
+                    .all(|s| if at < 264_000 { *s == 0.0 } else { *s > 0.1 }),
+                "{at}"
+            );
+        }
+    }
+}
+
+#[test]
+fn thirty_seconds_with_both_guards_are_real_audio() {
+    let engine = engine();
+    let samples = pseudo_random_amplitude(2 * 36 * 48_000, 0.5);
+    let file = wav(&samples);
+    let asset = asset(&file);
+    let media = legacy(&engine, &asset);
+    let query = 240_021..240_021 + MAX_QUERY_FRAMES;
+    let read = media
+        .read_spectral_audio(&asset, query.clone(), &ExportCancellation::default())
+        .unwrap();
+    assert_eq!(read.frames(), query);
+    assert_eq!(read.source_frames(), None);
+    let start = usize::try_from(query.start - 2047).unwrap();
+    let end = usize::try_from(query.end + 2047).unwrap();
+    assert_eq!(read.excerpt().start, query.start - 2047);
+    assert!(read.excerpt().samples == &samples[2 * start..2 * end]);
+}
+
+#[test]
+fn primed_aac_seeks_keep_the_linear_resampling_phase() {
+    let engine = engine();
+    let file = GeneratedMedia::ffmpeg(
+        "spectral-priming",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.3*sin(2*PI*(150*t+220*t*t)):s=44100:d=8",
+            "-c:a",
+            "aac",
+            "-aac_pns",
+            "0",
+        ],
+        "m4a",
+    );
+    let expected = linear_stereo(&file);
+    let asset = asset(&file);
+    let media = legacy(&engine, &asset);
+    for query in [0..2048, 240_123..242_123, 381_111..400_000] {
+        let read = media
+            .read_spectral_audio(&asset, query.clone(), &ExportCancellation::default())
+            .unwrap();
+        let start = usize::try_from(query.start.saturating_sub(2047)).unwrap();
+        let end = usize::try_from(query.end + 2047)
+            .unwrap()
+            .min(expected.len() / 2);
+        assert!(
+            read.excerpt().samples == &expected[2 * start..2 * end],
+            "{query:?}"
+        );
+    }
+}

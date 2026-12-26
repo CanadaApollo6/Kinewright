@@ -111,23 +111,27 @@ fn mp3_reads_within_three_16_bit_steps_from_anywhere() {
     }
 }
 
-/// A recording with a hole keeps its later sound where the picture is.
-#[test]
-fn sound_after_a_hole_is_placed_by_its_timestamp() {
-    crate::initialize_ffmpeg().unwrap();
-    let whole = encoded(48_000, &["-c:a", "pcm_s16le"], "mkv");
-    let holed = GeneratedMedia::ffmpeg(
+pub(crate) fn with_hole(whole: &Path) -> GeneratedMedia {
+    GeneratedMedia::ffmpeg(
         "seek-hole",
         &[
             "-i",
-            whole.path().to_str().unwrap(),
+            whole.to_str().unwrap(),
             "-c",
             "copy",
             "-bsf:a",
             "setts=ts=TS+gte(TS\\,2000)*1500",
         ],
         "mkv",
-    );
+    )
+}
+
+/// A recording with a hole keeps its later sound where the picture is.
+#[test]
+fn sound_after_a_hole_is_placed_by_its_timestamp() {
+    crate::initialize_ffmpeg().unwrap();
+    let whole = encoded(48_000, &["-c:a", "pcm_s16le"], "mkv");
+    let holed = with_hole(whole.path());
     let from = 5 * 48_000;
     let moved = read(holed.path(), 48_000, from..from + 4_800);
     let expected = read(whole.path(), 48_000, 0..u64::MAX);
