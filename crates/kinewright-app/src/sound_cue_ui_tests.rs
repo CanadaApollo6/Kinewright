@@ -70,7 +70,11 @@ struct Bench {
 impl Bench {
     /// The dialog open for the sound, with the playhead on the cut.
     fn open() -> Self {
-        let (mut app, engine) = in1_harness(project());
+        Self::with_project(project())
+    }
+
+    fn with_project(project: Document) -> Self {
+        let (mut app, engine) = in1_harness(project);
         in1_silence_media_events(&mut app);
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
@@ -152,6 +156,25 @@ impl Bench {
         self.settle();
     }
 
+    fn await_plan(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.dialog_frame();
+            if self
+                .app
+                .sound_cue_dialog
+                .as_ref()
+                .unwrap()
+                .planned
+                .is_some()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn place(&mut self) {
         self.click("sound_cue_place", |app, ui| {
             app.show_sound_cue_dialog(ui.ctx());
@@ -225,11 +248,8 @@ fn place_lands_the_impact_on_the_cut_and_one_undo_takes_it_all_back() {
     let mut bench = Bench::open();
     let before = bench.app.focused().document.tracks.clone();
     // 100 ms is three frames at 30 fps.
-    *bench.settings() = Settings {
-        impact_sample: sample_at(100.0),
-        gain_tenth_db: DEFAULT_GAIN_TENTH_DB,
-        fade_out_frames: TimeCode(6),
-    };
+    bench.settings().impact_sample = sample_at(100.0);
+    bench.settings().fade_out_frames = TimeCode(6);
     bench.place();
     assert!(bench.app.sound_cue_dialog.is_none());
     let document = Arc::clone(&bench.app.focused().document);
@@ -392,4 +412,105 @@ fn rounding_is_named_only_when_the_hit_misses_the_frame() {
     assert!(late.contains("1.00 ms late (48 samples)"), "{late}");
     let early = rounding_text(-1).unwrap();
     assert!(early.contains("0.02 ms early (1 sample)"), "{early}");
+}
+
+fn measured_bench() -> (Bench, kinewright_media::test_support::GeneratedMedia) {
+    use kinewright_media::test_support::{GeneratedMedia, wav_f32};
+    let file = GeneratedMedia::from_bytes("place", "wav", &wav_f32(&vec![0.25; 48_013], 48_000, 1));
+    let mut document = project();
+    let sound = &mut document.media_pool[1];
+    sound.path = file.path().to_owned();
+    sound.source_fingerprint = kinewright_media::source_fingerprint(file.path()).unwrap();
+    (Bench::with_project(document), file)
+}
+
+#[test]
+fn sample_button_places_the_measured_sound_without_moving_picture() {
+    let (mut bench, _file) = measured_bench();
+    let before = bench.app.focused().document.clone();
+    bench.settings().impact_sample = 2_304;
+    bench.click("sound_cue_exact", |app, ui| {
+        app.show_sound_cue_dialog(ui.ctx())
+    });
+    bench.settings().fade_out_samples = 321;
+    bench.await_plan();
+    bench.place();
+    let placed = &bench.app.focused().document;
+    assert_eq!(placed.tracks[0], before.tracks[0]);
+    let clips = sounds(placed);
+    assert_eq!(clips.len(), 1);
+    let audio = clips[0].sample_audio().unwrap();
+    assert_eq!(audio.at + 2_304, 96_000);
+    assert_eq!(audio.source, 0..48_013);
+    assert_eq!(audio.envelope().unwrap().fade_out, 321);
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(bench.app.focused().document, before);
+}
+
+#[test]
+fn changing_project_cancels_pending_measurement_and_keeps_place_disabled() {
+    let (mut bench, _file) = measured_bench();
+    let hold = bench.app.focused().legacy_media().unwrap().hold_work();
+    bench.click("sound_cue_exact", |app, ui| {
+        app.show_sound_cue_dialog(ui.ctx())
+    });
+    bench.dialog_frame();
+    hold.wait(1);
+    bench.place();
+    assert!(sounds(bench.app.focused().view()).is_empty());
+    let dialog = bench.app.sound_cue_dialog.as_mut().unwrap();
+    let cancel = dialog.measurement.as_ref().unwrap().cancel.clone();
+    dialog.session = u64::MAX;
+    bench.dialog_frame();
+    assert!(bench.app.sound_cue_dialog.is_none());
+    assert!(cancel.is_cancelled());
+    drop(hold);
+}
+
+#[test]
+fn sample_placement_refuses_unverified_audio_and_discards_a_stale_result() {
+    let mut unverified = Bench::open();
+    unverified.click("sound_cue_exact", |app, ui| {
+        app.show_sound_cue_dialog(ui.ctx())
+    });
+    unverified.await_plan();
+    assert!(unverified.planned().plan.is_err());
+    unverified.place();
+    assert!(sounds(unverified.app.focused().view()).is_empty());
+    drop(unverified);
+
+    let (mut bench, _file) = measured_bench();
+    bench.click("sound_cue_exact", |app, ui| {
+        app.show_sound_cue_dialog(ui.ctx())
+    });
+    bench.await_plan();
+    assert!(bench.planned().plan.is_ok());
+    let before = bench
+        .app
+        .sound_cue_dialog
+        .as_ref()
+        .unwrap()
+        .measurement
+        .as_ref()
+        .unwrap()
+        .cancel
+        .clone();
+    bench.app.send_operation(Operation::AddMarker {
+        marker: Marker {
+            id: MarkerId(1),
+            position: TimeCode(10),
+            label: "Marker".into(),
+            color_token: 0,
+        },
+    });
+    bench.settle();
+    bench.dialog_frame();
+    assert!(before.is_cancelled());
+    bench.await_plan();
+    assert!(bench.planned().plan.is_ok());
+    assert!(Arc::ptr_eq(
+        bench.app.focused().view(),
+        &bench.planned().document
+    ));
 }
