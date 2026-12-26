@@ -1773,3 +1773,36 @@ fn speed_prefix_a_late_recording_keeps_the_fraction_at_the_join() {
         );
     }
 }
+
+#[test]
+fn speed_prefix_the_sound_rate_cancels_the_fraction_at_a_late_start() {
+    let mut document = project();
+    document.media_pool[0].fps = Rational::new(30, 1).unwrap();
+    let picture = place(&mut document, V1, 1, 0, 50);
+    let sound = place(&mut document, A1, 2, 1, 50);
+    // The overlap at frame 1 is 500½ plus the shared offset. The offset
+    // cancels and the sound has two frames to the picture's one.
+    let mut master = line(&[(0, 0), (4, 2002)], 5);
+    master.fractions = Some(Box::new(TimeRemapFractions {
+        divisor: u64::MAX,
+        remainders: vec![1; 2],
+    }));
+    let follower = line(&[(0, 1001), (3, 4004)], 4);
+    ramp(&mut document, picture, &master);
+    ramp(&mut document, sound, &follower);
+    apply(
+        &mut document,
+        &Operation::LinkClips {
+            clips: vec![picture, sound],
+        },
+    );
+    let before = shown(&document);
+    edit_speed_line(&mut document, |line| {
+        line.add_point(TimeCode(2)).unwrap();
+    });
+    assert_eq!(shown(&document), before);
+    let after = document.clip(sound).unwrap().time_remap.as_ref().unwrap();
+    for local in 0..4 {
+        assert_eq!(after.position(TimeCode(local)), 1001 * (local + 1));
+    }
+}
