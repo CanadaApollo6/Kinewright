@@ -301,7 +301,7 @@ impl KinewrightApp {
                             grant.clone(),
                             manual.as_ref().map(|inputs| Arc::clone(&inputs.0)),
                         )
-                        .dialogue
+                        .session
                 };
                 Some(Sources {
                     media: [media(live)?, media(candidate)?],

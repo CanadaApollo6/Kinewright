@@ -120,6 +120,7 @@ jobs:
           session python scripts/cohere_v2_selftest.py
           session python scripts/ci_shards_selftest.py
           session python scripts/ci_scope_selftest.py
+          session python scripts/cc8_sdr_selftest.py
           session python scripts/ms2_client_boundary.py
           session python scripts/ms2_client_boundary_selftest.py
           session python scripts/ci_linux_deps_selftest.py

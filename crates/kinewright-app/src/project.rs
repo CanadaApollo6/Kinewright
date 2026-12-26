@@ -568,7 +568,7 @@ impl ProjectSession {
             &ports.exporter,
             &agent_project_path,
             &incidents,
-            ports.dialogue,
+            ports.session,
         )?);
         session.exports = session.threads[0]
             .mcp_server
