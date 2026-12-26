@@ -266,6 +266,29 @@ fn an_unavailable_recording_clock_cannot_authorize_partial_captions() {
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].clip, ClipId(10));
     assert!(matches!(query(None), Err(MediaError::Backend(_))));
+
+    let mut service = TranscriptService::new(hit._data.root().into()).unwrap();
+    service.requests = hit.worker.requests.clone();
+    let mut placements = doc;
+    placements.media_pool[0]
+        .path
+        .clone_from(&hit.job.asset.path);
+    let TranscriptStatus::Ready(words) = service.status(&hit.job.asset.path) else {
+        panic!("frame transcript must remain available");
+    };
+    for selected in [Some(ClipId(10)), None] {
+        assert_eq!(
+            service
+                .selected_word(&placements, &words, 0, selected)
+                .unwrap(),
+            Some(TimeCode(25))
+        );
+    }
+    placements.tracks[0].clips.pop();
+    assert_eq!(
+        service.selected_word(&placements, &words, 0, None).unwrap(),
+        None
+    );
 }
 
 #[test]
