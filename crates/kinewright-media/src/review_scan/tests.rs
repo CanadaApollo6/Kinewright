@@ -2714,8 +2714,16 @@ fn hdr_picture_review_excludes_only_translucent_frames_over_a_backdrop() {
             "empty matte, invert={invert}"
         );
         if !invert {
-            assert!(scanned.frames[2].mad > 0.12);
-            assert!(scanned.frames[1].mad > 0.93);
+            // The synthetic file still contains the white plate at code 224.
+            // Without that plate, expect half white at 200 and black at 16.
+            for (frame, expected_code) in [(2, 200.), (1, 16.)] {
+                let expected = (224. - expected_code) / 219.;
+                let mad = scanned.frames[frame].mad;
+                assert!(
+                    (mad - expected).abs() < 0.01,
+                    "frame {frame} MAD {mad}, expected {expected}"
+                );
+            }
         }
         assert_eq!(scanned.frames[4].state, compared);
         assert_eq!(scanned.frames[5].state, compared);
