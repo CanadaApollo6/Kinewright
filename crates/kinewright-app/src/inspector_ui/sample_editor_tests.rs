@@ -924,3 +924,61 @@ fn sample_editor_split_finishes_when_every_check_crosses_a_refresh() {
     assert_eq!(ui.doc().tracks[1].clips.len(), 2);
     assert_eq!(ui.audio(1).at, 3204);
 }
+
+#[test]
+fn sample_editor_rechecks_the_studio_object_after_refresh_before_splitting() {
+    use std::io::Write as _;
+
+    for damage in [false, true] {
+        let mut fixtures = crate::studio::tests::fixtures();
+        let mut ui = studio_inspector(&mut fixtures);
+        ui.convert();
+        ui.click("+1");
+        let asset = ui.doc().media_pool[0].clone();
+        let original = ui.doc().tracks.clone();
+        let revision = ui.app.focused().revision;
+        ui.start_click("Split");
+        drop(std::mem::take(&mut ui.app.media_workers));
+        // The worker has verified the pinned descriptor. The Inspector hasn't
+        // polled its reply yet, and an availability refresh has just started.
+        ui.app.force_source_edit_media_revalidation(&asset).unwrap();
+        ui.frame(vec![]);
+        if damage {
+            let object = fixtures
+                .root
+                .path("c2-red.kinewright-assets/studio/objects")
+                .join(asset.source_fingerprint.content_sha256.as_deref().unwrap());
+            assert_eq!(
+                std::fs::metadata(&object).unwrap().len(),
+                asset.source_fingerprint.byte_len.unwrap()
+            );
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(object)
+                .unwrap()
+                .write_all(&[0])
+                .unwrap();
+        }
+        ui.finish_worker();
+        ui.finish_worker();
+        let out = ui.finish_worker();
+        if damage {
+            assert_eq!(
+                ui.app.focused().revision,
+                revision,
+                "Split committed despite an altered Studio recording"
+            );
+            assert_eq!(ui.doc().tracks, original);
+            assert!(
+                texts(&out)
+                    .iter()
+                    .any(|(label, _)| label.contains("changed") || label.contains("damaged")),
+                "{:?}",
+                texts(&out)
+            );
+        } else {
+            assert_ne!(ui.app.focused().revision, revision);
+            assert_eq!(ui.doc().tracks[1].clips.len(), 2);
+        }
+    }
+}
