@@ -10,7 +10,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use kinewright_core::{
-    BlendMode, ClipContent, Document, IncidentCode, IncidentEvidence, IncidentObservation,
+    BlendMode, ClipContent, Document, Effect, IncidentCode, IncidentEvidence, IncidentObservation,
     IncidentSubject, LutAssetId, MAIN_TIMELINE, PROJECT_FORMAT_VERSION, RejectionIncident,
     TimelineRevision,
 };
@@ -317,6 +317,18 @@ pub fn canonical_project_identity(path: &Path) -> Result<PathBuf, ProjectIdentit
     })
 }
 
+/// Whether an effect says something a reader of format 1 would draw wrongly:
+/// a mask with windows, or a key that takes the screen out.
+fn needs_newer_reader(effect: &Effect) -> bool {
+    let newer = |name: &String| match effect.name.as_str() {
+        // `window_count` and `window0_*` to `window3_*`.
+        "mask" => name.starts_with("window") || name == "combine_token",
+        "chroma_key" => name.starts_with("screen_") || name == "method_token",
+        _ => false,
+    };
+    effect.parameters.keys().any(newer) || effect.keyframes.keys().any(newer)
+}
+
 /// One required-version union for the retained bundle and legacy empty-bundle route.
 #[must_use]
 pub fn required_format_version(
@@ -335,6 +347,7 @@ pub fn required_format_version(
                 || clip.blend_mode != BlendMode::Normal
                 || clip.track_matte.is_some()
                 || clip.parent.is_some()
+                || clip.effects.iter().any(needs_newer_reader)
                 || clip.transition_in.as_ref().is_some_and(|transition| {
                     !matches!(
                         transition.name.as_ref(),

@@ -177,6 +177,7 @@ impl ProjectSession {
             .places
             .retain(|shot, _| *shot == MAIN_TIMELINE || document.has_composite(*shot));
         self.build_view();
+        self.keep_fitting_tool();
         if self.open_timeline() == open {
             return false;
         }

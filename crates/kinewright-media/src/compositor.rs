@@ -47,7 +47,7 @@ const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 // pre-MO1 word keeps its offset. (The constant used to read 48 with only 46
 // words on either side — two trailing zero words from the CC4 reclaim era;
 // the `as_bytes` length assert below pins the constant to the layout now.)
-const UNIFORM_FLOATS: usize = 64;
+const UNIFORM_FLOATS: usize = 70;
 const UNIFORM_SIZE: u64 = UNIFORM_FLOATS as u64 * 4;
 const UNIFORM_BYTES: usize = UNIFORM_FLOATS * 4;
 /// `vec4<u32>` header of the CC3 grade buffer: active node count, curve
@@ -643,8 +643,8 @@ fn shot_of<'a, F: CompositorInput>(
 struct MatteDebugSelection {
     /// Index into the composited layer slice.
     layer_index: usize,
-    /// Zero-based index of the target node among the layer's *active* nodes.
-    active_node: usize,
+    /// The colour node, key or mask to show.
+    view: clip_matte::CoverageView,
 }
 
 /// The colour node whose matte coverage [`Compositor::render_matte`] renders.
@@ -936,6 +936,8 @@ pub struct Compositor {
     upload_ring: Mutex<upload_ring::UploadRing>,
 }
 
+#[path = "clip_matte.rs"]
+mod clip_matte;
 #[path = "upload_ring.rs"]
 mod upload_ring;
 
@@ -1377,6 +1379,8 @@ enum Below {
 
 /// What one draw reads besides its own uniforms.
 struct LayerBindings<'a> {
+    /// Mask and original raster for the stage that places the layer.
+    mask: Option<(&'a Effect, (u32, u32))>,
     /// MO2 R18: an adjustment's source, the snapshot of the layers below it;
     /// MO3: a composite shot's finished picture.
     source: Option<&'a wgpu::TextureView>,
@@ -1478,6 +1482,14 @@ pub(crate) struct LayerParams {
     pub(crate) coverage_edge: f32,
     pub(crate) coverage_axis: f32,
     pub(crate) coverage_on: f32,
+    /// Where the windows of a mask start in the grade buffer, 0 for none.
+    mask_block: f32,
+    /// 0 keys by distance from a colour, 1 takes a lit screen out.
+    key_method: f32,
+    key_screen_removal: f32,
+    key_screen_softness: f32,
+    key_screen_spill: f32,
+    key_screen_balance: f32,
     /// [`Carrier::rows`](crate::carrier::Carrier), applied to the placed quad
     /// when `carrier_on` is not 0.
     pub(crate) carrier: [f32; 6],
@@ -1545,6 +1557,12 @@ impl Default for LayerParams {
             coverage_edge: 0.0,
             coverage_axis: 0.0,
             coverage_on: 0.0,
+            mask_block: 0.0,
+            key_method: 0.0,
+            key_screen_removal: 0.0,
+            key_screen_softness: 0.0,
+            key_screen_spill: 0.0,
+            key_screen_balance: 0.0,
             carrier: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             carrier_on: 0.0,
         }
@@ -2024,7 +2042,7 @@ impl Compositor {
                 layers.len()
             ))
         })?;
-        let active_node = matte_debug_active_index(layer.effects, target.clip, target.effect)?;
+        let view = clip_matte::coverage_view(layer.effects, target.clip, target.effect)?;
         let (width, height) = resolution;
         // The coverage replaces the colour, so the target draws `Normal`. A
         // pixel layer is isolated; an adjustment's qualifier reads the
@@ -2051,7 +2069,7 @@ impl Compositor {
             library,
             Some(MatteDebugSelection {
                 layer_index: below.len(),
-                active_node,
+                view,
             }),
         )?;
         let readback = self.readback_matte(width, height, &output, encoder, &mut frame);
@@ -2171,6 +2189,7 @@ impl Compositor {
                 raster,
                 wgpu::Color::TRANSPARENT,
                 shot.steps,
+                false,
             );
         }
         // MO2 R12: no schedule is an all-Normal frame, drawn in order.
@@ -2183,12 +2202,16 @@ impl Compositor {
             Ground::Black => wgpu::Color::BLACK,
             Ground::Transparent => wgpu::Color::TRANSPARENT,
         };
-        self.encode_raster(&mut encoder, &frame, &output, clear, steps);
+        // A coverage render draws the layer it shows last.
+        let alone = matte_debug.is_some();
+        self.encode_raster(&mut encoder, &frame, &output, clear, steps, alone);
         Ok((output, frame, encoder))
     }
 
     /// Clear `target` to `clear` and play `steps` into it, splitting the pass
-    /// at every snapshot.
+    /// at every snapshot. With `last_alone`, what the last snapshot holds is
+    /// only there to be read: the target is cleared again, so where the last
+    /// layer does not reach, nothing of the layers below it is left.
     fn encode_raster(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -2196,7 +2219,10 @@ impl Compositor {
         target: &wgpu::Texture,
         clear: wgpu::Color,
         steps: Vec<Step>,
+        last_alone: bool,
     ) {
+        let is_snapshot = |step: &Step| matches!(step, Step::Snapshot(_));
+        let mut snapshots = steps.iter().filter(|step| is_snapshot(step)).count();
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let mut load = wgpu::LoadOp::Clear(clear);
         let mut steps = steps.into_iter().peekable();
@@ -2253,6 +2279,10 @@ impl Compositor {
                         target.size(),
                     );
                     self.accumulator_copies.fetch_add(1, Ordering::Relaxed);
+                    snapshots -= 1;
+                    if last_alone && snapshots == 0 {
+                        load = wgpu::LoadOp::Clear(clear);
+                    }
                 }
             }
         }
@@ -2417,6 +2447,7 @@ impl Compositor {
                 }
             }
             let bindings = LayerBindings {
+                mask: clip_matte::last(layer.effects, "mask").map(|mask| (mask, (width, height))),
                 source: if adjustment(layer) {
                     Some(&views[0].1)
                 } else {
@@ -2438,10 +2469,10 @@ impl Compositor {
                 validity: (staging.flags, validity),
                 matte: matte.as_ref().map(|(view, word)| (view, *word)),
             };
-            let debug_node = matte_debug
+            let coverage_view = matte_debug
                 .filter(|selection| selection.layer_index == index)
-                .map(|selection| selection.active_node);
-            let staged = if debug_node.is_none() {
+                .map(|selection| selection.view);
+            let staged = if coverage_view.is_none() {
                 self.stage_picture(layer, (width, height), library, &bindings, staging)?
             } else {
                 None
@@ -2458,7 +2489,7 @@ impl Compositor {
                 width,
                 height,
                 library,
-                debug_node,
+                coverage_view,
                 &bindings,
                 staging.upload_batch,
             )?);
@@ -2598,6 +2629,7 @@ impl Compositor {
         let atlas = self.lut_binding(&[], None)?.atlas;
         let grade = grade_buffer_bytes_for(&[], None, (width, height), None)?;
         let bindings = LayerBindings {
+            mask: None,
             source: Some(snapshot),
             premultiplied: transparent_below,
             below: if transparent_below {
@@ -2751,25 +2783,13 @@ impl Compositor {
         width: u32,
         height: u32,
         library: Option<&LutLibrary>,
-        matte_debug_node: Option<usize>,
+        coverage_view: Option<clip_matte::CoverageView>,
         bindings: &LayerBindings<'_>,
         batch: &mut Option<upload_ring::UploadLease>,
     ) -> Result<LayerResources, MediaError> {
         let binding = self.lut_binding(layer.effects, library)?;
-        let cube_lut = &binding.legacy_lut;
         let mut params = params_for(layer.effects, layer.transition);
-        params.external_lut_enabled = if binding.legacy_enabled { 1.0 } else { 0.0 };
-        params.external_domain_min_r = cube_lut.domain_min[0];
-        params.external_domain_min_g = cube_lut.domain_min[1];
-        params.external_domain_min_b = cube_lut.domain_min[2];
-        params.external_domain_max_r = cube_lut.domain_max[0];
-        params.external_domain_max_g = cube_lut.domain_max[1];
-        params.external_domain_max_b = cube_lut.domain_max[2];
-        #[allow(clippy::cast_precision_loss)]
-        {
-            params.external_lut_z_origin = binding.legacy_z_origin as f32;
-            params.external_lut_size = cube_lut.size as f32;
-        }
+        external_lut_params(&mut params, &binding);
         // MO2 R18: an adjustment re-enters the linear snapshot below it.
         params.input_linear = if bindings.premultiplied {
             PREMULTIPLIED_INPUT
@@ -2793,8 +2813,13 @@ impl Compositor {
             + bindings.matte.map_or(0.0, |(_, word)| word);
         let target =
             (bindings.part.as_ref()).map_or((width, height), |part| part.take(&mut params));
-        let grade_bytes =
-            grade_buffer_bytes_for(layer.effects, library, (width, height), matte_debug_node)?;
+        let mut grade_bytes = grade_buffer_bytes_for(
+            layer.effects,
+            library,
+            (width, height),
+            coverage_view.and_then(clip_matte::CoverageView::node),
+        )?;
+        clip_matte::finish_layer(bindings.mask, coverage_view, &mut params, &mut grade_bytes);
         let sampler = if Self::is_pixel_exact_blit(layer, &params, target.0, target.1) {
             &self.point_sampler
         } else {
@@ -3947,6 +3972,12 @@ impl LayerParams {
             self.coverage_edge,
             self.coverage_axis,
             self.coverage_on,
+            self.mask_block,
+            self.key_method,
+            self.key_screen_removal,
+            self.key_screen_softness,
+            self.key_screen_spill,
+            self.key_screen_balance,
             self.carrier[0],
             self.carrier[1],
             self.carrier[2],
@@ -3954,7 +3985,6 @@ impl LayerParams {
             self.carrier[4],
             self.carrier[5],
             self.carrier_on,
-            // A uniform block takes whole groups of four words.
             0.0,
         ];
         // Compile-forced: the word list and the uniform size agree, so a
@@ -4858,6 +4888,7 @@ pub(crate) fn params_for_at(
                 | EffectUniform::DeclickThreshold
                 | EffectUniform::DeclickLookahead
                 | EffectUniform::ColorNode
+                | EffectUniform::MaskWindow
                 | EffectUniform::PictureEffect => {}
                 EffectUniform::LutPreset => params.lut_preset = value,
                 EffectUniform::LutIntensity => params.lut_intensity = value / 100.0,
@@ -4877,6 +4908,11 @@ pub(crate) fn params_for_at(
                 EffectUniform::KeyThreshold => params.key_threshold = value / 100.0,
                 EffectUniform::KeySoftness => params.key_softness = value / 200.0,
                 EffectUniform::KeySpill => params.key_spill = value / 100.0,
+                EffectUniform::KeyMethod => params.key_method = value,
+                EffectUniform::KeyScreenRemoval => params.key_screen_removal = value / 100.0,
+                EffectUniform::KeyScreenSoftness => params.key_screen_softness = value / 100.0,
+                EffectUniform::KeyScreenSpill => params.key_screen_spill = value / 100.0,
+                EffectUniform::KeyScreenBalance => params.key_screen_balance = value / 100.0,
             }
         }
     }
@@ -4911,6 +4947,22 @@ pub(crate) fn params_for_at(
     params
 }
 
+fn external_lut_params(params: &mut LayerParams, binding: &LayerLutBinding) {
+    let cube_lut = &binding.legacy_lut;
+    params.external_lut_enabled = if binding.legacy_enabled { 1.0 } else { 0.0 };
+    params.external_domain_min_r = cube_lut.domain_min[0];
+    params.external_domain_min_g = cube_lut.domain_min[1];
+    params.external_domain_min_b = cube_lut.domain_min[2];
+    params.external_domain_max_r = cube_lut.domain_max[0];
+    params.external_domain_max_g = cube_lut.domain_max[1];
+    params.external_domain_max_b = cube_lut.domain_max[2];
+    #[allow(clippy::cast_precision_loss)]
+    {
+        params.external_lut_z_origin = binding.legacy_z_origin as f32;
+        params.external_lut_size = cube_lut.size as f32;
+    }
+}
+
 /// MO2 R21 (ME8): move the coverage edge from a screen fraction to output
 /// pixels, rounded up to the next pixel centre, so both lanes compare the
 /// exact centre `i + 0.5` and keep `< edge` exactly when `(i + 0.5) / n <
@@ -4937,6 +4989,9 @@ fn parameter_value(effect: &Effect, descriptor: &EffectParameterDescriptor) -> f
     }
 }
 
+#[cfg(test)]
+#[path = "screen_key_twin.rs"]
+pub(crate) mod screen_key_twin;
 #[cfg(test)]
 #[path = "mo2_twin.rs"]
 pub(crate) mod twin;
@@ -6354,8 +6409,8 @@ mod tests {
         }
     }
 
-    /// MO2 R14: exactly four words follow MO1's 52 (208 → 224 bytes), in
-    /// this order on both sides of the ABI.
+    /// MO2 R14: exactly four words follow MO1's 52, then the mask's window
+    /// block (208 → 224 → 228 → 248 → 280 bytes), in this order on both sides of the ABI.
     #[test]
     fn mo2_uniform_appends_blend_and_coverage_words_exactly() {
         let params = LayerParams {
@@ -6363,12 +6418,20 @@ mod tests {
             coverage_edge: 53.0,
             coverage_axis: 54.0,
             coverage_on: 55.0,
+            mask_block: 56.0,
+            key_method: 57.0,
+            key_screen_removal: 58.0,
+            key_screen_softness: 59.0,
+            key_screen_spill: 60.0,
+            key_screen_balance: 61.0,
+            carrier: [62.0, 63.0, 64.0, 65.0, 66.0, 67.0],
+            carrier_on: 68.0,
             ..LayerParams::default()
         };
         let bytes = params.as_bytes();
-        assert_eq!((UNIFORM_BYTES, bytes.len()), (256, 256));
+        assert_eq!((UNIFORM_BYTES, bytes.len()), (280, 280));
         let words = bytes.as_chunks::<4>().0.iter().enumerate();
-        for (word, value) in words.skip(52).take(4) {
+        for (word, value) in words.skip(52).take(17) {
             assert_eq!(
                 f32::from_le_bytes(*value).to_bits(),
                 f32::from(u16::try_from(word).unwrap()).to_bits()
@@ -6380,14 +6443,28 @@ mod tests {
         let fields: Vec<_> = lines
             .filter_map(|line| line.trim().strip_suffix(": f32,"))
             .collect();
-        assert_eq!(fields.len(), 64);
+        assert_eq!(fields.len(), 70);
         let tail = [
             "blend_mode",
             "coverage_edge",
             "coverage_axis",
             "coverage_on",
+            "mask_block",
+            "key_method",
+            "key_screen_removal",
+            "key_screen_softness",
+            "key_screen_spill",
+            "key_screen_balance",
+            "carrier_xx",
+            "carrier_xy",
+            "carrier_x",
+            "carrier_yx",
+            "carrier_yy",
+            "carrier_y",
+            "carrier_on",
+            "carrier_padding",
         ];
-        assert_eq!(fields[52..56], tail);
+        assert_eq!(fields[52..], tail);
     }
 
     #[test]
@@ -8933,7 +9010,10 @@ mod tests {
         // CC5 2.5.5's exact-identity branch is normative, not an optimization.
         assert!(COMPOSITOR_SHADER_SOURCE.contains("if m == 0.0 {"));
         // The debug return happens right after the node stack.
-        assert!(COMPOSITOR_SHADER_SOURCE.contains("if grade_buffer.header.w > 0u {"));
+        assert!(
+            COMPOSITOR_SHADER_SOURCE
+                .contains("if grade_buffer.header.w > 0u && grade_buffer.header.w < KEY_VIEW {")
+        );
     }
 
     /// The legacy two-argument serializer refuses a matte-carrying stack

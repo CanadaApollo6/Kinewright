@@ -6,7 +6,8 @@ use std::{
 };
 
 use kinewright_core::{
-    Clip, ClipId, Document, Effect, EffectId, Operation, TimeCode, TrackKind, apply_batch,
+    Clip, ClipId, Document, Effect, EffectId, MASK_WINDOW_COUNT_PARAMETER, Operation, TimeCode,
+    TrackKind, apply_batch, drop_unused_mask_windows,
 };
 use serde::{Deserialize, Serialize};
 
@@ -140,7 +141,10 @@ impl SavedMove {
                     if let Some(curve) = saved.enabled_curve {
                         saved.keyframes.insert("enabled".into(), curve);
                     }
-                    for (name, curve) in saved.keyframes {
+                    // A window takes keys only once the mask shows it.
+                    let mut curves: Vec<_> = saved.keyframes.into_iter().collect();
+                    curves.sort_by_key(|(name, _)| name != MASK_WINDOW_COUNT_PARAMETER);
+                    for (name, curve) in curves {
                         if !replace
                             && (current.keyframes.contains_key(&name)
                                 || (name == "enabled" && current.enabled_curve.is_some()))
@@ -162,6 +166,7 @@ impl SavedMove {
                         ));
                     }
                     saved.id = current.id;
+                    drop_unused_mask_windows(&mut saved);
                     ops.push(Operation::RemoveEffect {
                         clip: clip_id,
                         effect: current.id,
@@ -175,6 +180,7 @@ impl SavedMove {
             } else {
                 last_id = last_id.checked_add(1).ok_or("No effect IDs left.")?;
                 saved.id = EffectId(last_id);
+                drop_unused_mask_windows(&mut saved);
                 ops.push(Operation::AddEffect {
                     clip: clip_id,
                     effect: saved,
@@ -509,6 +515,61 @@ mod tests {
             }
         );
         assert_eq!(doc.clip(clip).unwrap().effects[1..], [opacity]);
+    }
+
+    /// A preset with windows brings their count along, and one that never
+    /// showed a window leaves such values behind.
+    #[test]
+    fn a_saved_mask_brings_only_windows_that_show() {
+        let hold = |value| AutomationCurve {
+            motion: None,
+            keyframes: vec![Keyframe {
+                at: TimeCode(0),
+                value,
+                interpolation: KeyframeInterpolation::Hold,
+                tangent_in: 0,
+                tangent_out: 0,
+            }],
+        };
+        let mask = |keyed: &[(&str, i64)]| Effect {
+            id: EffectId(8),
+            name: "mask".into(),
+            enabled: true,
+            enabled_curve: None,
+            parameters: [].into(),
+            keyframes: (keyed.iter())
+                .map(|(name, value)| ((*name).into(), hold(*value)))
+                .collect(),
+        };
+        let preset = |effect: Effect, whole: bool| {
+            let mut clip = source().tracks[0].clips[0].clone();
+            clip.effects = vec![effect];
+            let card = whole.then_some(EffectId(8));
+            SavedMove::capture(&clip, 61, card, Timing::default()).unwrap()
+        };
+        let mut doc = solid(61);
+        let clip = doc.tracks[0].clips[0].id;
+
+        let hidden = mask(&[("window0_invert", 1), ("invert", 1)]);
+        let ops = preset(hidden, true).plan(&doc, clip, false).unwrap();
+        apply_batch(&mut doc, &ops).unwrap();
+        let names = |doc: &Document| -> Vec<String> {
+            let effect = &doc.clip(clip).unwrap().effects[0];
+            effect.keyframes.keys().cloned().collect()
+        };
+        assert_eq!(names(&doc), ["invert"]);
+
+        // `combine_token` comes before the count in a preset.
+        let shown = mask(&[("window_count", 2), ("combine_token", 1)]);
+        let ops = preset(shown, false).plan(&doc, clip, true).unwrap();
+        apply_batch(&mut doc, &ops).unwrap();
+        assert_eq!(names(&doc), ["combine_token", "invert", "window_count"]);
+
+        // Saved keys that show no window take the old windows' keys away.
+        let none = mask(&[("window_count", 0)]);
+        let ops = preset(none, false).plan(&doc, clip, true).unwrap();
+        apply_batch(&mut doc, &ops).unwrap();
+        assert_eq!(names(&doc), ["invert", "window_count"]);
     }
 
     #[test]

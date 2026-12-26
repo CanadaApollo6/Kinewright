@@ -221,6 +221,11 @@ fn shadow(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 fn dip(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let picture = textureLoad(below, vec2<i32>(position.xy), 0);
     let plain = textureLoad(source, vec2<i32>(position.xy), 0);
+    if job.color.a > 0.0 {
+        // A keyed dip fades only the subject. The uncovered background
+        // shows through even at the start of the transition.
+        return stored(mix(picture, job.color * plain.a, job.strength));
+    }
     let cover = textureLoad(silhouette, vec2<i32>(position.xy), 0).a;
     var alpha = picture.a;
     if plain.a > cover {

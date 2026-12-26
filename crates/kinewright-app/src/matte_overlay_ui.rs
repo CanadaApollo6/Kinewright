@@ -42,13 +42,14 @@ use kinewright_core::{
     Analysis, ClipId, Document, EffectId, IncidentObservation, IncidentSubject,
     MATTE_WINDOW_CENTER_MAX_BASIS_POINTS, MATTE_WINDOW_CENTER_MIN_BASIS_POINTS,
     MATTE_WINDOW_HALF_EXTENT_MAX_BASIS_POINTS, MATTE_WINDOW_HALF_EXTENT_MIN_BASIS_POINTS,
-    MATTE_WINDOW_ROTATION_LIMIT_CENTIDEGREES, MatteParams, MatteProof, MatteWindowParams,
-    MediaError, RgbaImage, TimeCode, TimelineRevision,
+    MATTE_WINDOW_ROTATION_LIMIT_CENTIDEGREES, MatteParams, MatteWindowParams, MediaError,
+    RgbaImage, TimeCode, TimelineRevision,
 };
 
 use crate::{
     error_ui::{WorkerError, worker_error_observation},
     theme::color,
+    viewer_tool::ToolKind,
 };
 
 /// Pointer distance, in screen pixels, at which a handle is grabbed (CC5 §6).
@@ -56,6 +57,10 @@ pub(crate) const MATTE_HANDLE_RADIUS_PX: f32 = 8.0;
 
 /// How far outside the top edge midpoint the rotation handle sits (CC5 §6).
 pub(crate) const MATTE_ROTATION_HANDLE_OFFSET_PX: f32 = 24.0;
+
+/// How far below the outer edge of the feather its handle sits, so a hard
+/// edge keeps it clear of the bottom resize handle.
+const FEATHER_HANDLE_OFFSET_PX: f32 = 18.0;
 
 /// Segments in an ellipse outline. A closed polyline is what the painter can
 /// stroke; 96 segments keeps the chord error below a tenth of a pixel on a
@@ -103,7 +108,7 @@ pub(crate) trait MatteProofSource: Send + Sync + 'static {
         at: TimeCode,
         clip: ClipId,
         effect: EffectId,
-    ) -> Result<MatteProof, MediaError>;
+    ) -> Result<RgbaImage, MediaError>;
 }
 
 /// The production source: the live analysis backend's matte proof.
@@ -116,23 +121,28 @@ impl MatteProofSource for AnalysisMatteProofSource {
         at: TimeCode,
         clip: ClipId,
         effect: EffectId,
-    ) -> Result<MatteProof, MediaError> {
-        self.0.matte_proof_for_document(document, at, clip, effect)
+    ) -> Result<RgbaImage, MediaError> {
+        let proof = self
+            .0
+            .matte_proof_for_document(document, at, clip, effect)?;
+        Ok(proof.coverage)
     }
 }
 
 /// One layer's resolved geometric transform, exactly as the compositor
-/// accumulates it into `LayerParams` (CC5 §5.2).
-///
-/// `scale` is the product of every `transform.scale_percent / 100` on the
-/// layer; `offset_x` and `offset_y` are the sums of every `x_percent` and
-/// `y_percent` divided by 50 — `compositor.rs`'s
-/// `EffectUniform::Scale | OffsetX | OffsetY` accumulation, transcribed.
+/// accumulates it into `LayerParams` and its vertex stage places the quad: a
+/// scale and a clockwise turn about the anchor, then the offset (CC5 §5.2).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct LayerTransform {
-    pub(crate) scale: f64,
+    pub(crate) scale_x: f64,
+    pub(crate) scale_y: f64,
+    /// In half pictures: 1 moves the layer by half the picture.
     pub(crate) offset_x: f64,
     pub(crate) offset_y: f64,
+    /// Clockwise, in radians.
+    pub(crate) turn: f64,
+    pub(crate) anchor_x: f64,
+    pub(crate) anchor_y: f64,
     /// What the clip's parents do after that, from `Placement::shares`.
     pub(crate) carrier: [f64; 6],
 }
@@ -140,33 +150,46 @@ pub(crate) struct LayerTransform {
 impl LayerTransform {
     /// An unreframed layer: the layer's uv and the composite's uv agree.
     pub(crate) const IDENTITY: Self = Self {
-        scale: 1.0,
+        scale_x: 1.0,
+        scale_y: 1.0,
         offset_x: 0.0,
         offset_y: 0.0,
         carrier: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        turn: 0.0,
+        anchor_x: 0.5,
+        anchor_y: 0.5,
     };
 
-    /// Layer uv → composited-frame uv (CC5 §5.2).
-    ///
-    /// `compositor.wgsl`'s vertex stage places the quad at NDC
-    /// `p = q·scale + (offset_x, −offset_y)` while mapping `v = (1 − ndc.y)/2`,
-    /// so the downward-positive `v` axis already absorbs the shader's negation
-    /// and **both** axes carry the same sign here. A positive `y_percent` moves
-    /// the picture down the viewer, which is what this says.
-    #[allow(
-        clippy::many_single_char_names,
-        reason = "the four parts of a matrix and the two of a point"
-    )]
-    fn layer_to_composite(self, layer: (f64, f64)) -> (f64, f64) {
-        let own = (
-            (layer.0 - 0.5).mul_add(self.scale, self.offset_x / 2.0),
-            (layer.1 - 0.5).mul_add(self.scale, self.offset_y / 2.0),
-        );
-        let [a, b, x, c, d, y] = self.carrier;
+    /// Where the anchor lands in the composited frame.
+    fn pivot(self) -> (f64, f64) {
         (
-            a * own.0 + b * own.1 + x + 0.5,
-            c * own.0 + d * own.1 + y + 0.5,
+            self.anchor_x + self.offset_x / 2.0,
+            self.anchor_y + self.offset_y / 2.0,
         )
+    }
+
+    /// Layer uv → composited-frame uv (CC5 §5.2) on a raster of `aspect`.
+    ///
+    /// `compositor.wgsl` negates `offset_y` in NDC while mapping
+    /// `v = (1 − ndc.y)/2`, so the downward-positive `v` axis already absorbs
+    /// it and **both** axes carry the same sign here.
+    pub(crate) fn layer_to_composite(self, layer: (f64, f64), aspect: f64) -> (f64, f64) {
+        let x = (layer.0 - self.anchor_x) * self.scale_x * aspect;
+        let y = (layer.1 - self.anchor_y) * self.scale_y;
+        let (sin, cos) = self.turn.sin_cos();
+        let pivot = self.pivot();
+        let own_x = pivot.0 - 0.5 + (x * cos - y * sin) / aspect;
+        let own_y = pivot.1 - 0.5 + x * sin + y * cos;
+        let [xx, xy, dx, yx, yy, dy] = self.carrier;
+        (
+            xx * own_x + xy * own_y + dx + 0.5,
+            yx * own_x + yy * own_y + dy + 0.5,
+        )
+    }
+
+    pub(crate) fn has_area(self) -> bool {
+        let [xx, xy, _, yx, yy, _] = self.carrier;
+        self.scale_x > 0.0 && self.scale_y > 0.0 && xx * yy > xy * yx
     }
 
     /// Composited-frame uv → layer uv: the exact inverse of
@@ -179,10 +202,10 @@ impl LayerTransform {
         clippy::many_single_char_names,
         reason = "the four parts of a matrix and the two of a point"
     )]
-    fn composite_to_layer(self, composite: (f64, f64)) -> Option<(f64, f64)> {
+    fn composite_to_layer(self, composite: (f64, f64), aspect: f64) -> Option<(f64, f64)> {
         let [a, b, x, c, d, y] = self.carrier;
         let area = a * d - b * c;
-        if self.scale <= 0.0 || area <= 0.0 {
+        if !self.has_area() {
             return None;
         }
         let seen = (composite.0 - 0.5 - x, composite.1 - 0.5 - y);
@@ -190,9 +213,13 @@ impl LayerTransform {
             (d * seen.0 - b * seen.1) / area,
             (a * seen.1 - c * seen.0) / area,
         );
+        let pivot = self.pivot();
+        let x = (own.0 + 0.5 - pivot.0) * aspect;
+        let y = own.1 + 0.5 - pivot.1;
+        let (sin, cos) = self.turn.sin_cos();
         Some((
-            (own.0 - self.offset_x / 2.0) / self.scale + 0.5,
-            (own.1 - self.offset_y / 2.0) / self.scale + 0.5,
+            self.anchor_x + (x * cos + y * sin) / (self.scale_x * aspect),
+            self.anchor_y + (y * cos - x * sin) / self.scale_y,
         ))
     }
 }
@@ -293,7 +320,7 @@ impl WindowGeometry {
             q.0 * self.sin_theta + q.1 * self.cos_theta,
         );
         let layer = (self.centre_x + d.0 / self.aspect, self.centre_y + d.1);
-        let u = self.transform.layer_to_composite(layer);
+        let u = self.transform.layer_to_composite(layer, self.aspect);
         pos2(
             self.origin.x + (u.0 * self.width) as f32,
             self.origin.y + (u.1 * self.height) as f32,
@@ -307,7 +334,7 @@ impl WindowGeometry {
             f64::from(pointer.x - self.origin.x) / self.width,
             f64::from(pointer.y - self.origin.y) / self.height,
         );
-        self.transform.composite_to_layer(composite)
+        self.transform.composite_to_layer(composite, self.aspect)
     }
 
     /// The aspect-corrected offset `d` of a screen position from the window
@@ -409,6 +436,8 @@ pub(crate) enum MatteHit {
     Resize(MatteHandle),
     /// The rotation handle above the top edge midpoint.
     Rotate,
+    /// The feather handle below the outer edge of the feather.
+    Feather,
 }
 
 /// The closed outline of one window at its boundary, `D = 1`.
@@ -496,9 +525,25 @@ pub(crate) fn rotation_handle_point(window: &MatteWindowParams, frame: MatteFram
     top + up.normalized() * MATTE_ROTATION_HANDLE_OFFSET_PX
 }
 
+/// The feather handle: just below where the soft edge ends, along the window's
+/// own "down". Dragging it away from the window widens the soft edge.
+#[must_use]
+pub(crate) fn feather_handle_point(window: &MatteWindowParams, frame: MatteFrame) -> Pos2 {
+    #[allow(clippy::cast_precision_loss)]
+    let feather = window.feather_bp as f64 / BASIS_POINTS;
+    let geometry = WindowGeometry::new(window, frame);
+    let edge = geometry.point((0.0, 1.0 + feather));
+    edge + window_down(&geometry) * FEATHER_HANDLE_OFFSET_PX
+}
+
+/// The window's own "down" on screen.
+fn window_down(geometry: &WindowGeometry) -> egui::Vec2 {
+    (geometry.point((0.0, 1.0)) - geometry.point((0.0, 0.0))).normalized()
+}
+
 /// What a pointer at `pointer` would grab on this window (CC5 §6).
 ///
-/// Priority is rotation, then the eight resize handles, then move. The
+/// Priority is rotation and feather, then the eight resize handles, then move. The
 /// contract lists move first, but the edge handles sit exactly on the boundary
 /// of the "inside the window" region: testing move first would make every
 /// handle unreachable, so the more specific target wins and the broad
@@ -520,6 +565,9 @@ pub(crate) fn hit_test(
     if selected {
         if within_handle(pointer, rotation_handle_point(window, frame)) {
             return Some(MatteHit::Rotate);
+        }
+        if within_handle(pointer, feather_handle_point(window, frame)) {
+            return Some(MatteHit::Feather);
         }
         for (handle, point) in MatteHandle::ALL
             .into_iter()
@@ -576,6 +624,9 @@ pub(crate) fn matte_hit_test(
 /// integers it started from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MatteDrag {
+    /// The project it changes. Another one can hold a clip and an effect with
+    /// the same numbers.
+    pub(crate) session_id: u64,
     pub(crate) target: MatteTarget,
     pub(crate) window: usize,
     pub(crate) hit: MatteHit,
@@ -655,6 +706,14 @@ pub(crate) fn drag_to_params(
                 next.rotation_cd = centidegrees;
             }
         }
+        MatteHit::Feather => {
+            let edge = pointer - window_down(&geometry) * FEATHER_HANDLE_OFFSET_PX;
+            let Some((_, y)) = geometry.field_offset(edge) else {
+                return next;
+            };
+            let distance = y / geometry.half_height;
+            next.feather_bp = to_basis_points(distance - 1.0, 0, 10_000);
+        }
     }
     next
 }
@@ -718,6 +777,14 @@ pub(crate) fn paint_matte_overlay(
         let top = window_geometry_top(window, frame);
         painter.line_segment([top, rotation], stroke);
         painter.circle_stroke(rotation, 4.0, stroke);
+        let feather = feather_handle_point(window, frame);
+        painter.add(egui::Shape::convex_polygon(
+            [(0.0, -5.0), (5.0, 0.0), (0.0, 5.0), (-5.0, 0.0)]
+                .map(|(x, y)| feather + vec2(x, y))
+                .to_vec(),
+            color::STATUS_WARNING,
+            egui::Stroke::NONE,
+        ));
     }
 }
 
@@ -732,6 +799,8 @@ pub(crate) struct MatteViewKey {
     pub(crate) revision: u64,
     pub(crate) frame: TimeCode,
     pub(crate) target: MatteTarget,
+    /// The clip's own picture to pick a key's colour from, not a matte.
+    pub(crate) picking: bool,
 }
 
 /// What the matte view can show, as a typed state rather than a bare option.
@@ -754,7 +823,7 @@ pub(crate) enum MatteViewStatus {
 struct MatteViewResponse {
     generation: u64,
     key: MatteViewKey,
-    result: Result<MatteProof, WorkerError>,
+    result: Result<RgbaImage, WorkerError>,
 }
 
 /// Site 4's note (`IN2B` §7 rule 1): the matte drain's `WorkerError`
@@ -804,6 +873,11 @@ pub(crate) struct MatteOverlayState {
     selected_window: usize,
     /// Whether the viewer shows coverage instead of the picture (CC5 §6).
     matte_view: bool,
+    /// The tool a mask or key opened `expanded` with, `None` for a colour
+    /// correction's matte section.
+    clip_tool: Option<ToolKind>,
+    /// Whether the last pick was too grey to key by.
+    pick_refused: bool,
     drag: Option<MatteDrag>,
     coverage: Option<(MatteViewKey, RgbaImage)>,
     texture: Option<(MatteViewKey, egui::TextureHandle)>,
@@ -842,6 +916,8 @@ impl Default for MatteOverlayState {
             reported: false,
             selected_window: 0,
             matte_view: false,
+            clip_tool: None,
+            pick_refused: false,
             drag: None,
             coverage: None,
             texture: None,
@@ -869,6 +945,72 @@ impl MatteOverlayState {
     pub(crate) fn report_expanded(&mut self, target: MatteTarget) {
         self.reported = true;
         self.set_expanded(Some(target));
+        if self.clip_tool.take().is_some() {
+            self.set_matte_view(false);
+        }
+    }
+
+    /// Record that a mask or key card showed its viewer tool this frame.
+    pub(crate) fn report_clip_tool(&mut self, target: MatteTarget, kind: ToolKind) {
+        self.reported = true;
+        self.set_expanded(Some(target));
+        let picking = self.picking();
+        self.clip_tool = Some(kind);
+        if self.picking() != picking {
+            self.invalidate_view();
+        }
+        self.set_matte_view(matches!(kind, ToolKind::Matte | ToolKind::Pick));
+    }
+
+    /// Put a mask's or key's tool away now, without waiting for its card.
+    pub(crate) fn close_clip_tool(&mut self) {
+        if self.clip_tool.is_some() {
+            self.set_expanded(None);
+        }
+    }
+
+    /// Forget what the viewer showed of a project that lost the focus.
+    pub(crate) fn leave_project(&mut self) {
+        self.set_expanded(None);
+        self.selected_window = 0;
+    }
+
+    /// Whether the picture or matte to show is still being drawn.
+    #[must_use]
+    pub(crate) const fn view_is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Whether a mask's or key's tool is what the viewer shows.
+    #[must_use]
+    pub(crate) const fn shows_clip_tool(&self) -> bool {
+        self.clip_tool.is_some()
+    }
+
+    /// Whether a click in the viewer takes a key's colour from the picture.
+    #[must_use]
+    pub(crate) const fn picking(&self) -> bool {
+        matches!(self.clip_tool, Some(ToolKind::Pick))
+    }
+
+    pub(crate) const fn refuse_pick(&mut self) {
+        self.pick_refused = true;
+    }
+
+    #[must_use]
+    pub(crate) const fn pick_refused(&self) -> bool {
+        self.pick_refused
+    }
+
+    /// The colour correction whose matte section is open, which scopes and
+    /// colour checks may measure within.
+    #[must_use]
+    pub(crate) const fn colour_target(&self) -> Option<MatteTarget> {
+        if self.clip_tool.is_some() {
+            None
+        } else {
+            self.expanded
+        }
     }
 
     fn set_expanded(&mut self, target: Option<MatteTarget>) {
@@ -878,8 +1020,9 @@ impl MatteOverlayState {
         }
         self.expanded = target;
         if target.is_none() {
+            self.clip_tool = None;
             self.matte_view = false;
-            self.drag = None;
+            self.end_drag();
         }
     }
 
@@ -1054,6 +1197,7 @@ impl MatteOverlayState {
         self.pending = Some((generation, key));
         self.last_key = Some(key);
         self.error = None;
+        self.pick_refused = false;
         let request = MatteViewRequest {
             generation,
             key,
@@ -1145,8 +1289,8 @@ impl MatteOverlayState {
             self.pending = None;
             let key = response.key;
             match response.result {
-                Ok(proof) => {
-                    self.coverage = Some((key, proof.coverage));
+                Ok(coverage) => {
+                    self.coverage = Some((key, coverage));
                     self.error = None;
                 }
                 Err(error) => {
@@ -1177,6 +1321,7 @@ impl MatteOverlayState {
         self.texture = None;
         self.error = None;
         self.last_key = None;
+        self.pick_refused = false;
     }
 }
 
@@ -1197,7 +1342,7 @@ pub(crate) fn coverage_color_image(coverage: &RgbaImage) -> egui::ColorImage {
 mod tests {
     use super::*;
     use eframe::egui::{pos2, vec2};
-    use kinewright_core::{MatteProofError, MatteProofMetadata};
+    use kinewright_core::MatteProofError;
 
     /// The CC5 §9.1 raster: 64 × 36, aspect 16/9.
     const RASTER_WIDTH: f32 = 64.0;
@@ -1231,7 +1376,8 @@ mod tests {
     ) -> MatteFrame {
         #[allow(clippy::cast_precision_loss)]
         let transform = LayerTransform {
-            scale: scale_percent as f64 / 100.0,
+            scale_x: scale_percent as f64 / 100.0,
+            scale_y: scale_percent as f64 / 100.0,
             offset_x: x_percent as f64 / 50.0,
             offset_y: y_percent as f64 / 50.0,
             ..LayerTransform::IDENTITY
@@ -1542,8 +1688,6 @@ mod tests {
     #[test]
     fn the_layer_conversion_round_trips_and_moves_a_positive_y_offset_down() {
         let down = LayerTransform {
-            scale: 1.0,
-            offset_x: 0.0,
             offset_y: 1.0,
             ..LayerTransform::IDENTITY
         };
@@ -1552,7 +1696,7 @@ mod tests {
             carrier: [0.0, -0.281_25, 0.1, 0.888_888_888_888_888_8, 0.0, -0.2],
             ..down
         };
-        let composited = down.layer_to_composite((0.5, 0.5));
+        let composited = down.layer_to_composite((0.5, 0.5), ASPECT);
         assert!(
             (composited.1 - 1.0).abs() < 1e-12,
             "y_percent = +50 puts the layer centre on the bottom edge: {composited:?}"
@@ -1562,14 +1706,19 @@ mod tests {
             down,
             carried,
             LayerTransform {
-                scale: 0.5,
+                scale_x: 0.5,
+                scale_y: 1.5,
                 offset_x: 0.5,
                 offset_y: -0.2,
-                ..LayerTransform::IDENTITY
+                turn: 0.7,
+                anchor_x: 0.1,
+                anchor_y: 0.8,
+                ..carried
             },
         ] {
             for layer in [(0.0, 0.0), (0.25, 0.75), (1.0, 1.0)] {
-                let back = (transform.composite_to_layer(transform.layer_to_composite(layer)))
+                let back = transform
+                    .composite_to_layer(transform.layer_to_composite(layer, ASPECT), ASPECT)
                     .expect("each has a size");
                 assert!(
                     (back.0 - layer.0).abs() < 1e-12 && (back.1 - layer.1).abs() < 1e-12,
@@ -1619,6 +1768,7 @@ mod tests {
 
     fn drag(hit: MatteHit, start: MatteWindowParams, start_pointer: Pos2) -> MatteDrag {
         MatteDrag {
+            session_id: 1,
             target: MatteTarget::new(ClipId(1), EffectId(2)),
             window: 0,
             hit,
@@ -1804,7 +1954,7 @@ mod tests {
             _at: TimeCode,
             _clip: ClipId,
             _effect: EffectId,
-        ) -> Result<MatteProof, MediaError> {
+        ) -> Result<RgbaImage, MediaError> {
             Err(MediaError::MatteProof(MatteProofError::NoMatte))
         }
     }
@@ -1816,34 +1966,13 @@ mod tests {
             &self,
             _document: Arc<Document>,
             _at: TimeCode,
-            clip: ClipId,
-            effect: EffectId,
-        ) -> Result<MatteProof, MediaError> {
-            Ok(MatteProof {
-                coverage: RgbaImage {
-                    width: 1,
-                    height: 1,
-                    pixels: vec![255, 255, 255, 255],
-                },
-                metadata: MatteProofMetadata {
-                    render: kinewright_core::MonitorProofMetadata {
-                        render_kind: kinewright_core::MonitorProofRenderKind::TestDouble,
-                        backend: "test".to_owned(),
-                        adapter: "test".to_owned(),
-                        software_fallback: true,
-                        gpu_claim: false,
-                        full_resolution: true,
-                    },
-                    clip,
-                    effect,
-                    node_kind: "color_wheels".to_owned(),
-                    coverage_encoding: kinewright_core::MATTE_COVERAGE_ENCODING.to_owned(),
-                    coverage_scale: kinewright_core::MATTE_COVERAGE_SCALE,
-                    raster_aspect_millionths: 1_777_778,
-                    matte_enabled: true,
-                    window_count: 1,
-                    qualifier_enabled: false,
-                },
+            _clip: ClipId,
+            _effect: EffectId,
+        ) -> Result<RgbaImage, MediaError> {
+            Ok(RgbaImage {
+                width: 1,
+                height: 1,
+                pixels: vec![255, 255, 255, 255],
             })
         }
     }
@@ -1854,6 +1983,7 @@ mod tests {
             revision: 3,
             frame: TimeCode(7),
             target: MatteTarget::new(ClipId(4), EffectId(5)),
+            picking: false,
         }
     }
 

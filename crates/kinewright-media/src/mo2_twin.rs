@@ -24,7 +24,7 @@ use super::{
     MatteSource, blend_word, legacy_stage_active, params_for,
 };
 use crate::color_pipeline::{
-    apply_color_nodes_at, decode_bt709, encode_bt709, resolve_color_nodes_with,
+    Matte, apply_color_nodes_at, decode_bt709, encode_bt709, resolve_color_nodes_with,
 };
 use crate::lut::{CubeLut, parse_cube_lut};
 
@@ -287,17 +287,21 @@ fn legacy(p: &LayerParams, linear: [f32; 3], cube: Option<&CubeLut>) -> [f32; 3]
 fn shade(
     p: &LayerParams,
     cube: Option<&CubeLut>,
-    rgb: [f32; 3],
-    a: f32,
+    [r, g, b, a]: Rgba,
     uv: [f32; 2],
     pixel: [usize; 2],
     extent: [f32; 2],
+    mask: Option<&Matte>,
 ) -> Rgba {
-    let (mut rgb, mut alpha) = (rgb, (a * p.opacity).clamp(0.0, 1.0));
+    let (mut rgb, mut alpha) = ([r, g, b], (a * p.opacity).clamp(0.0, 1.0));
     if p.legacy_stage_active > 0.5 {
         rgb = legacy(p, rgb, cube);
     }
-    if p.key_threshold >= 0.0 {
+    let mut present = 1.0;
+    if p.key_threshold >= 0.0 && p.key_method > 0.5 {
+        let (clean, kept) = super::screen_key_twin::screen_key(p, rgb);
+        (rgb, alpha, present) = (clean, alpha * kept, kept * a.clamp(0.0, 1.0));
+    } else if p.key_threshold >= 0.0 {
         let key = [p.key_red, p.key_green, p.key_blue];
         let coded = rgb.map(|v| encode_bt709(v).clamp(0.0, 1.0));
         let distance = (0..3)
@@ -320,7 +324,10 @@ fn shade(
     }
     rgb = rgb.map(|v| v * (1.0 - p.fade_mix) + p.fade_white * p.fade_mix);
     if p.fade_mix > 0.0 {
-        alpha = 1.0;
+        alpha = present;
+    }
+    if present <= 0.0 && rgb.iter().all(|v| v.is_finite()) {
+        rgb = [0.0; 3];
     }
     if uv[0] < p.crop_left
         || uv[0] > 1.0 - p.crop_right
@@ -329,7 +336,9 @@ fn shade(
     {
         alpha = 0.0;
     }
-    if p.mask_shape > 0.5 {
+    if let Some(mask) = mask {
+        alpha *= mask.coverage(uv, extent[0] / extent[1], [0.0; 3]);
+    } else if p.mask_shape > 0.5 {
         let half = [
             (p.mask_width * 0.5).max(0.000_01),
             (p.mask_height * 0.5).max(0.000_01),
@@ -513,6 +522,11 @@ fn render_sampled<F: CompositorInput>(
         let filtering = !Compositor::is_pixel_exact_blit(layer, &p, resolution.0, resolution.1);
         let nodes = resolve_color_nodes_with(layer.effects, library.unwrap_or(&empty))
             .map_err(|error| MediaError::Backend(error.to_string()))?;
+        // The last enabled mask is the one a layer draws.
+        let mask = (layer.effects.iter())
+            .rfind(|effect| effect.enabled && effect.name == "mask")
+            .and_then(kinewright_core::mask_windows)
+            .and_then(|windows| Matte::from_params(&windows));
         let source = if adjustment {
             d0
         } else {
@@ -551,11 +565,11 @@ fn render_sampled<F: CompositorInput>(
             let [r, g, b, alpha] = shade(
                 &p,
                 cube.as_ref(),
-                rgb,
-                a,
+                [rgb[0], rgb[1], rgb[2], a],
                 uv,
                 [i % width, i / width],
                 [w, h],
+                mask.as_ref(),
             );
             let alpha = alpha * kept.as_ref().map_or(1.0, |kept| kept[i]);
             let below = *texel;

@@ -250,6 +250,15 @@ fn areas_on_a_cropped_picture_are_listed() {
         )
     };
     let mask = || effect("mask", &[("center_x_percent", 70)]);
+    let mask_window = |rotation| {
+        effect(
+            "mask",
+            &[
+                ("window_count", 2),
+                ("window1_rotation_centidegrees", rotation),
+            ],
+        )
+    };
     let edges = || effect("crop", &[("left_percent", 10)]);
     let key = || effect("chroma_key", &[("key_green", 255)]);
     for (what, clip, kept, stretched) in [
@@ -270,6 +279,18 @@ fn areas_on_a_cropped_picture_are_listed() {
             media(1, 1, vec![window(3_000)]),
             vec![FormatCheck::PowerWindow],
             vec![FormatCheck::PowerWindow],
+        ),
+        (
+            "mask window",
+            media(1, 1, vec![mask_window(0)]),
+            vec![FormatCheck::Mask],
+            vec![],
+        ),
+        (
+            "turned mask window",
+            media(1, 1, vec![mask_window(3_000)]),
+            vec![FormatCheck::Mask],
+            vec![FormatCheck::Mask],
         ),
         (
             "edges",

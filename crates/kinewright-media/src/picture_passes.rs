@@ -540,16 +540,18 @@ impl super::Compositor {
         staging: &mut Staging<'_>,
     ) -> Result<(), MediaError> {
         let atlas = self.lut_binding(&[], None)?.atlas;
-        let grade = super::grade_buffer_bytes_for(&[], None, canvas.size, None)?;
+        let mut grade = super::grade_buffer_bytes_for(&[], None, canvas.size, None)?;
         let sampler = if exact {
             &self.point_sampler
         } else {
             &self.sampler
         };
-        let params = canvas.expanded(LayerParams {
+        let mut params = LayerParams {
             input_linear: PREMULTIPLIED_INPUT,
             ..*params
-        });
+        };
+        super::clip_matte::finish_layer(bindings.mask, None, &mut params, &mut grade);
+        let params = canvas.expanded(&params);
         let bindings = LayerBindings {
             source: None,
             matte,
@@ -652,7 +654,7 @@ impl Stages<'_, '_, '_> {
         effects: &PictureEffects,
     ) -> Result<LastDraw, MediaError> {
         let canvas = self.canvas(Place::Picture, self.raster, [0; 4]);
-        self.draw_source(layer, &canvas, whole.picture_only(false), false)?;
+        self.draw_source(layer, &canvas, &whole.picture_only(false), false)?;
         if let Some(blur) = &effects.blur {
             // The picture goes on past the adjustment's crop.
             let whole = canvas.part([0.0; 4]);
@@ -683,25 +685,33 @@ impl Stages<'_, '_, '_> {
             ..params
         };
         // A picture whose edges fade out is larger by its margins.
-        let outline =
-            (picture.as_ref()).map_or(bare, |(picture, params)| picture.expanded(*params));
+        let outline = (picture.as_ref()).map_or(bare, |(picture, params)| picture.expanded(params));
         let margins = self.halo_margins(&outline, effects);
         let canvas = self.canvas(Place::Shape, self.raster, margins);
         self.frame_matte(&canvas);
         if let Some((picture, params)) = picture {
             let exact = picture.picture == self.raster && params.sits_still();
-            self.draw_canvas(&picture, &canvas, shape(params), exact)?;
+            self.draw_canvas(&picture, &canvas, &shape(params), exact)?;
         } else {
-            self.draw_source(layer, &canvas, shape(bare), true)?;
+            self.draw_source(layer, &canvas, &shape(bare), true)?;
         }
         let silhouette = canvas;
         let mut canvas = self.halos(&silhouette, effects);
-        if dips {
+        let screen_key = whole.key_method > 0.5 && whole.key_threshold >= 0.0;
+        if dips && screen_key {
+            // The subject itself sets the coverage of a keyed dip. Its colour
+            // comes after the blur, but the shadow must not enlarge the subject.
+            let plane = Plane::of(&silhouette, &silhouette.view, silhouette.all(), true);
+            let mut pass = Pass::reading(&plane, [0.0; 2], [1.0; 2]);
+            pass.strength = whole.fade_mix;
+            pass.color = [whole.fade_white, whole.fade_white, whole.fade_white, 1.0];
+            canvas = self.onto(canvas, Filter::Dip, &silhouette.view, &silhouette, &pass);
+        } else if dips {
             let veil = LayerParams {
                 fade_mix: 1.0,
                 ..shape(whole.placed(false))
             };
-            canvas = self.dip(canvas, &silhouette, veil, whole.fade_mix)?;
+            canvas = self.dip(canvas, &silhouette, &veil, whole.fade_mix)?;
         }
         let last = LayerParams {
             opacity: bare.opacity,
@@ -720,7 +730,7 @@ impl Stages<'_, '_, '_> {
         &mut self,
         canvas: Canvas,
         silhouette: &Canvas,
-        veil: LayerParams,
+        veil: &LayerParams,
         mix: f32,
     ) -> Result<Canvas, MediaError> {
         let plain = Canvas {
@@ -784,7 +794,7 @@ impl Stages<'_, '_, '_> {
             margins = [x, x, y, y];
         }
         let canvas = self.canvas(Place::Picture, size, margins);
-        self.draw_source(layer, &canvas, whole.picture_only(blur.fades), false)?;
+        self.draw_source(layer, &canvas, &whole.picture_only(blur.fades), false)?;
         let part = canvas.part([
             whole.crop_left,
             whole.crop_right,
@@ -927,7 +937,7 @@ impl Stages<'_, '_, '_> {
         &mut self,
         canvas: &Canvas,
         onto: &Canvas,
-        params: LayerParams,
+        params: &LayerParams,
         exact: bool,
     ) -> Result<(), MediaError> {
         let mut params = onto.framed(params);
@@ -944,7 +954,7 @@ impl Stages<'_, '_, '_> {
         &mut self,
         layer: &CompositorLayer<'_, F>,
         canvas: &Canvas,
-        params: LayerParams,
+        params: &LayerParams,
         in_frame: bool,
     ) -> Result<(), MediaError> {
         let matte = self.matte.clone().filter(|_| in_frame);

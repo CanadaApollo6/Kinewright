@@ -854,17 +854,23 @@ impl Ja1Attachment {
         }
     }
 
+    #[cfg(test)]
     pub fn send_manual(
         &mut self,
         command: Command,
     ) -> Result<(), crate::manual_edits::ManualSendError> {
-        self.send_manual_value(command, None)
+        self.send_manual_value(
+            command,
+            None,
+            &mut crate::manual_edits::LocalHistory::default(),
+        )
     }
 
     pub(crate) fn send_manual_value(
         &mut self,
         command: Command,
         unchanged_at: Option<kinewright_core::TimelineRevision>,
+        local: &mut crate::manual_edits::LocalHistory,
     ) -> Result<(), crate::manual_edits::ManualSendError> {
         if let Some(host) = self.host.as_mut()
             && let Some(gate) = host.manual.as_ref()
@@ -876,7 +882,7 @@ impl Ja1Attachment {
                 host.edits.submit(command, &gate.permit)
             }
         } else {
-            self.owner.core().send(command).map_err(Into::into)
+            local.send(self.owner.core(), command, unchanged_at.is_some())
         }
     }
     pub(crate) fn desired_solid_color(
@@ -886,6 +892,11 @@ impl Ja1Attachment {
         self.host
             .as_ref()
             .and_then(|host| host.edits.desired_solid_color(clip))
+    }
+    pub(crate) fn history_pending(&self) -> bool {
+        self.host
+            .as_ref()
+            .is_some_and(|host| host.edits.history_pending())
     }
     pub(crate) fn manual_edits_pending(&self) -> bool {
         self.host.as_ref().is_some_and(|host| host.edits.pending())

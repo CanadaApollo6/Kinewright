@@ -15,7 +15,7 @@ use kinewright_core::{
 #[cfg(test)]
 use kinewright_core::{Export, Playback};
 use kinewright_media::{LutLibrary, LutStore};
-use kinewright_project::operation_actor::Core;
+use kinewright_project::operation_actor::{Core, Notification};
 use kinewright_project::{
     FlushOutcome, RefuseRename, SidecarMode, SidecarSession, SidecarWriter, derive_lut_store,
     sidecar_write_failed_observation,
@@ -119,8 +119,8 @@ pub(crate) struct ProjectSession {
     pub(crate) id: u64,
     pub(crate) name: String,
     pub(crate) core: Core,
-    pub(crate) core_events:
-        crossbeam_channel::Receiver<kinewright_project::operation_actor::Notification>,
+    pub(crate) core_events: crossbeam_channel::Receiver<Notification>,
+    local_history: crate::manual_edits::LocalHistory,
     pub(crate) document: Arc<Document>,
     pub(crate) revision: TimelineRevision,
     pub(crate) project_path: Option<PathBuf>,
@@ -257,6 +257,8 @@ pub(crate) struct ProjectSession {
     /// the mutes starting from the opened document's; session state lives
     /// here, never on the app struct.
     pub(crate) investigator: Option<InvestigatorSession>,
+    /// The tool a mask or key card holds open in the Program viewer.
+    pub(crate) viewer_tool: Option<crate::viewer_tool::ViewerTool>,
     pub(crate) transparent_export: Option<crate::transparent_export_ui::TransparentExportDialog>,
 }
 
@@ -474,6 +476,7 @@ impl ProjectSession {
             name,
             core,
             core_events,
+            local_history: crate::manual_edits::LocalHistory::default(),
             document: Arc::clone(&document),
             revision: TimelineRevision::default(),
             project_path,
@@ -543,6 +546,7 @@ impl ProjectSession {
                     .map(|preferences| preferences.muted_codes.clone())
                     .unwrap_or_default(),
             )),
+            viewer_tool: None,
             transparent_export: None,
         };
         let ports = session.media();
@@ -893,14 +897,22 @@ impl ProjectSession {
             return Err(crate::manual_edits::ManualSendError::Disconnected);
         }
         if let Some(attachment) = &mut self.ja1 {
-            if unchanged_at.is_some() {
-                attachment.send_manual_value(command, unchanged_at)
-            } else {
-                attachment.send_manual(command)
-            }
+            attachment.send_manual_value(command, unchanged_at, &mut self.local_history)
         } else {
-            self.core.send(command).map_err(Into::into)
+            self.local_history
+                .send(&self.core, command, unchanged_at.is_some())
         }
+    }
+    pub(crate) fn history_pending(&self) -> bool {
+        self.local_history.pending()
+            || self
+                .ja1
+                .as_ref()
+                .is_some_and(crate::ja1_attachment::Ja1Attachment::history_pending)
+    }
+    pub(crate) fn pending_core_events(&mut self) -> crossbeam_channel::TryIter<'_, Notification> {
+        self.local_history.poll();
+        self.core_events.try_iter()
     }
     pub(crate) fn ja1_read_only(&self) -> bool {
         self.checkpoint_recovery.is_some()
@@ -956,10 +968,13 @@ impl ProjectSession {
             }
             self.core = view.core;
             self.core_events = view.events;
+            self.local_history = crate::manual_edits::LocalHistory::default();
             // The answer would have come with the events before these.
             self.pasting = None;
             // The preview follows when the owner installs the new inputs.
+            let before = Arc::clone(&self.document);
             self.adopt_document(view.document);
+            self.keep_same_tool(&before);
             self.revision = view.revision;
         }
         let Some(ja1) = &self.ja1 else {

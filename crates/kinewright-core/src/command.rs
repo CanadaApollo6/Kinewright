@@ -116,6 +116,9 @@ pub enum Event {
         /// Exact accepted history command. `None` is reserved for the initial
         /// snapshot sent to a new subscriber.
         journal_command: Option<JournalCommand>,
+        /// The edit that an undo took back or a redo made again, as it was
+        /// first made. `None` for every other change.
+        replayed: Option<Arc<[Operation]>>,
         /// The token of the `DoIfRevision` that landed, when there was one.
         token: Option<CommandToken>,
     },

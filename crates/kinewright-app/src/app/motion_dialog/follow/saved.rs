@@ -872,6 +872,9 @@ fn target_label(document: &Document, clip: ClipId, target: Target) -> String {
     match target {
         Target::Graphic { motion } => format!("Transform · {}", motion_channels(motion)),
         Target::Mask { effect } => format!("Mask · effect {effect}"),
+        Target::MaskWindow { effect, window } => {
+            format!("Mask · effect {effect} · window W{window}")
+        }
         Target::MatteWindow { effect, window } => format!(
             "{} · effect {effect} · colour window W{window}",
             node_name(document, clip, effect)

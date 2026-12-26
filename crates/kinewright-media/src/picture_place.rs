@@ -49,9 +49,9 @@ impl Canvas {
     }
 
     /// The same draw into this canvas instead of one without margins.
-    pub(super) fn framed(&self, params: LayerParams) -> LayerParams {
+    pub(super) fn framed(&self, params: &LayerParams) -> LayerParams {
         if self.size == self.picture {
-            return params;
+            return *params;
         }
         let fit = |picture: u32, margin: u32, size: u32| {
             let (picture, margin, size) = (f64::from(picture), f64::from(margin), f64::from(size));
@@ -72,7 +72,7 @@ impl Canvas {
                     down * yy,
                     down * y - below,
                 ]),
-                ..params
+                ..*params
             };
         }
         let anchor = params.anchor();
@@ -97,15 +97,15 @@ impl Canvas {
             scale_x,
             scale_y,
             frame_aspect,
-            ..params
+            ..*params
         }
     }
 
     /// The draw of this canvas that puts its picture where `params` would put
     /// a picture without margins.
-    pub(super) fn expanded(&self, params: LayerParams) -> LayerParams {
+    pub(super) fn expanded(&self, params: &LayerParams) -> LayerParams {
         if self.size == self.picture {
-            return params;
+            return *params;
         }
         // The canvas's own corners, in the picture's -1 to 1.
         let fit = |picture: u32, margin: u32, size: u32| {
@@ -158,7 +158,7 @@ impl Canvas {
             scale_y,
             anchor_x,
             anchor_y,
-            ..params
+            ..*params
         }
     }
 }

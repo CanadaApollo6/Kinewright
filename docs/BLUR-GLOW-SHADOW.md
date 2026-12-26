@@ -54,7 +54,9 @@ What follows from that:
   so outside the frame an inverted one leaves the clip whole and any other leaves nothing.
 - The first frame of a dip is the plain colour over the clip's own rectangle, crop, mask and
   matte. A soft mask keeps the same coverage throughout the dip. Shadows fade in
-  behind the picture, including where it is partly transparent.
+  behind the picture, including where it is partly transparent. With a screen key,
+  the dip colour covers only the subject that remains after keying and blur.
+  Light around that subject fades without covering the background.
 - Several blurs work as one. Several glows or shadows each come from the clip itself and
   not from one another.
 

@@ -971,8 +971,12 @@ pub enum OpError {
     MissingMotionTrack(String),
     #[error("motion track {0} still has linked followers")]
     MotionTrackInUse(String),
-    #[error("Detach the linked colour windows on this effect before removing a window.")]
+    #[error(
+        "A saved motion track moves this effect's shape. Detach that link before removing a window or turning a mask's single shape into windows."
+    )]
     LinkedColourWindows,
+    #[error("This mask has no windows, so {name} would not show. Set window_count first.")]
+    MaskHasNoWindows { name: String },
     #[error("asset {0} already exists")]
     DuplicateAsset(AssetId),
     #[error("bin {0} occurs more than once")]
@@ -2024,6 +2028,7 @@ fn add_generated_clip(
         .iter()
         .position(|track| track.id == track_id)
         .ok_or(OpError::MissingTrack(track_id))?;
+    effects.iter().try_for_each(check_new_effect)?;
     if timeline_start < TimeCode::ZERO {
         return Err(OpError::NegativeTimelinePosition(timeline_start));
     }
@@ -4305,6 +4310,7 @@ fn insert_effect(
             effect: effect.name,
         });
     }
+    check_new_effect(&effect)?;
     validate_color_curve_points(&effect)?;
     let (track_index, clip_index) = find_clip(doc, clip_id)?;
     let clip_duration = doc.clip_duration(&doc.tracks[track_index].clips[clip_index])?;
@@ -4583,21 +4589,46 @@ fn remove_effect(doc: &mut Document, clip_id: ClipId, effect_id: EffectId) -> Re
     Ok(())
 }
 
-fn check_window_count(
+/// Refuse a change that would leave a saved track following a shape that is no
+/// longer there.
+fn check_followed_windows(
     doc: &Document,
     clip: ClipId,
-    effect: &Effect,
-    count: i64,
+    before: &Effect,
+    after: &Effect,
 ) -> Result<(), OpError> {
-    if count
-        < effect
-            .static_integer_parameter("matte_window_count")
+    let stored = |effect: &Effect| {
+        effect
+            .static_integer_parameter(crate::window_count_parameter(&effect.name))
             .unwrap_or_default()
-        && doc.has_linked_colour_windows(clip, effect.id)
+    };
+    // A mask that follows as a single shape has no window to hand the track to.
+    let from_single_shape =
+        crate::mask_window_reach(before) == 0 && crate::mask_window_reach(after) > 0;
+    if (stored(after) < stored(before) || from_single_shape)
+        && doc.has_linked_windows(clip, before.id)
     {
         return Err(OpError::LinkedColourWindows);
     }
     Ok(())
+}
+
+/// Refuse a window's value on a mask that never shows a window: nothing would
+/// change until windows appeared, and then it would show without being asked.
+fn check_window_shows(effect: &Effect, name: &str) -> Result<(), OpError> {
+    if crate::mask_windows::is_unused_window_value(effect, name) {
+        return Err(OpError::MaskHasNoWindows {
+            name: name.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn check_new_effect(effect: &Effect) -> Result<(), OpError> {
+    match crate::mask_windows::unused_window_value(effect) {
+        Some(name) => check_window_shows(effect, name),
+        None => Ok(()),
+    }
 }
 
 fn set_effect_param(
@@ -4619,10 +4650,18 @@ fn set_effect_param(
         })?;
     let effect = &clip.effects[effect_index];
     validate_effect_parameter(&effect.name, name, &value)?;
-    if name == "matte_window_count"
-        && let ParamValue::Integer(count) = value
-    {
-        check_window_count(doc, clip_id, effect, count)?;
+    check_window_shows(effect, name)?;
+    if name == crate::window_count_parameter(&effect.name) {
+        let mut prospective = effect.clone();
+        prospective
+            .parameters
+            .insert(name.to_owned(), value.clone());
+        check_followed_windows(doc, clip_id, effect, &prospective)?;
+        if effect.name == "mask" {
+            crate::mask_windows::settle_window_count(effect, &mut prospective);
+            doc.tracks[track_index].clips[clip_index].effects[effect_index] = prospective;
+            return Ok(());
+        }
     }
     if crate::classify_color_node(effect) == Some(crate::ColorNodeKind::Curves) {
         let mut prospective = effect.clone();
@@ -4698,10 +4737,18 @@ fn set_effect_keyframes(
         name,
         &curve,
     )?;
+    check_window_shows(effect, name)?;
     if crate::classify_color_node(effect) == Some(crate::ColorNodeKind::Curves) {
         let mut prospective = effect.keyframes.clone();
         prospective.insert(name.to_owned(), curve.clone());
         validate_curve_keyframe_policy(&effect.name, &prospective)?;
+    }
+    if name == crate::MASK_WINDOW_COUNT_PARAMETER && effect.name == "mask" {
+        let before = effect.clone();
+        effect.keyframes.insert(name.to_owned(), curve);
+        crate::mask_windows::settle_window_count(&before, effect);
+        let after = effect.clone();
+        return check_followed_windows(doc, clip_id, &before, &after);
     }
     effect.keyframes.insert(name.to_owned(), curve);
     Ok(())
@@ -4735,7 +4782,11 @@ fn clear_effect_keyframes(
             name: name.to_owned(),
         });
     }
+    let before = (name == crate::MASK_WINDOW_COUNT_PARAMETER).then(|| effect.clone());
     effect.keyframes.remove(name);
+    if let Some(before) = before {
+        crate::mask_windows::settle_window_count(&before, effect);
+    }
     Ok(())
 }
 
@@ -4839,7 +4890,9 @@ fn remove_effect_keyframe(
         return Ok(());
     };
     let removed = curve.keyframes.remove(position);
-    if curve.keyframes.is_empty() {
+    if curve.keyframes.is_empty() && check_window_shows(effect, name).is_err() {
+        effect.keyframes.remove(name);
+    } else if curve.keyframes.is_empty() {
         set_effect_param(
             doc,
             clip_id,
@@ -4850,7 +4903,11 @@ fn remove_effect_keyframe(
         clear_effect_keyframes(doc, clip_id, effect_id, name)?;
     } else {
         curve.reanchor_motion(clip_duration);
+        let before = (name == crate::MASK_WINDOW_COUNT_PARAMETER).then(|| effect.clone());
         effect.keyframes.insert(name.to_owned(), curve);
+        if let Some(before) = before {
+            crate::mask_windows::settle_window_count(&before, effect);
+        }
     }
     Ok(())
 }
@@ -4929,7 +4986,12 @@ fn copy_clip_attributes(
     }
     let in_scope =
         |effect_name: &str| names.is_none_or(|list| list.iter().any(|name| name == effect_name));
-    let source = doc.tracks[from_track].clips[from_index].effects.clone();
+    // Destination count keys could otherwise reveal dormant values in a
+    // single shape copied from an older project.
+    let mut source = doc.tracks[from_track].clips[from_index].effects.clone();
+    for effect in &mut source {
+        crate::drop_unused_mask_windows(effect);
+    }
     let mut result = doc.tracks[to_track].clips[to_index].effects.clone();
     let mut slots: std::collections::BTreeMap<String, Vec<usize>> =
         std::collections::BTreeMap::new();
@@ -4950,20 +5012,14 @@ fn copy_clip_attributes(
         *occurrence += 1;
         if let Some(index) = slot {
             let id = result[index].id;
-            check_window_count(
-                doc,
-                to_id,
-                &result[index],
-                effect
-                    .static_integer_parameter("matte_window_count")
-                    .unwrap_or_default(),
-            )?;
             let keyframes = if include_keyframes {
                 effect.keyframes.clone()
             } else {
-                result[index].keyframes.clone()
+                let mut kept = result[index].clone();
+                crate::drop_unused_mask_windows(&mut kept);
+                kept.keyframes
             };
-            result[index] = Effect {
+            let mut copied = Effect {
                 id,
                 name: effect.name.clone(),
                 parameters: effect.parameters.clone(),
@@ -4971,9 +5027,12 @@ fn copy_clip_attributes(
                 enabled: effect.enabled,
                 enabled_curve: effect.enabled_curve.clone(),
             };
+            crate::drop_unused_mask_windows(&mut copied);
+            check_followed_windows(doc, to_id, &result[index], &copied)?;
+            result[index] = copied;
         } else {
             next_id = next_id.checked_add(1).ok_or(OpError::TimeOverflow)?;
-            result.push(Effect {
+            let mut copied = Effect {
                 id: EffectId(next_id),
                 name: effect.name.clone(),
                 parameters: effect.parameters.clone(),
@@ -4984,7 +5043,9 @@ fn copy_clip_attributes(
                 },
                 enabled: effect.enabled,
                 enabled_curve: effect.enabled_curve.clone(),
-            });
+            };
+            crate::drop_unused_mask_windows(&mut copied);
+            result.push(copied);
         }
     }
     refit_motion(
@@ -5558,6 +5619,10 @@ fn validate_curve(
 /// Every other matte control, including the mix, the window geometry, and
 /// every qualifier scalar, keeps every interpolation.
 ///
+/// A mask's `window_count` and `combine_token`, and each of its windows'
+/// `shape_token` and `invert`, follow the matte rule, and so does a chroma
+/// key's `method_token`.
+///
 /// AU2 §2.2 adds an audio branch: on any [`is_audio_effect`] name, `bypass`,
 /// `detector`, and `true_peak` are hold-only and nothing else is — a frequency,
 /// a gain, a Q, and a time constant all keep every interpolation.
@@ -5570,6 +5635,12 @@ fn validate_curve(
 pub fn is_hold_only_parameter(effect_name: &str, name: &str) -> bool {
     if crate::is_audio_effect(effect_name) {
         return matches!(name, "bypass" | "detector" | "true_peak" | "harmonic_count");
+    }
+    if effect_name == "mask" {
+        return crate::mask_windows::is_hold_only_mask_parameter(name);
+    }
+    if effect_name == "chroma_key" {
+        return name == crate::KEY_METHOD_PARAMETER;
     }
     let Some(kind) = crate::ColorNodeKind::from_effect_name(effect_name) else {
         return false;
@@ -6883,6 +6954,7 @@ impl OpError {
             | Self::MissingComposite { .. } => IncidentFamily::Missing,
             Self::MotionTrackInUse { .. }
             | Self::LinkedColourWindows { .. }
+            | Self::MaskHasNoWindows { .. }
             | Self::BinSelfParent { .. }
             | Self::BinCycle { .. }
             | Self::BinHasChildren { .. }
@@ -7224,11 +7296,12 @@ mod tests {
     /// another fails here instead of cancelling out against another move
     /// (review-2 S4, review-1 N2). It is transcribed from
     /// `docs/IN1B-ERROR-MIGRATION.md`'s Appendix A, not from the accessor.
-    const APPENDIX_A: [(&str, &str); 194] = [
+    const APPENDIX_A: [(&str, &str); 195] = [
         ("InvalidMotionTrack", "Malformed"),
         ("MissingMotionTrack", "Missing"),
         ("MotionTrackInUse", "Structure"),
         ("LinkedColourWindows", "Structure"),
+        ("MaskHasNoWindows", "Structure"),
         ("AudioBusLookaheadExceeded", "Bounds"),
         ("AudioBusKeyframeOutsideProject", "Bounds"),
         ("AudioBusGainOutOfRange", "Bounds"),
@@ -7540,10 +7613,10 @@ mod tests {
             .collect();
         assert_eq!(
             declared.len(),
-            194,
-            "Appendix A names 194 distinct variants"
+            195,
+            "Appendix A names 195 distinct variants"
         );
-        assert_eq!(implemented.len(), 194, "the accessor names 194 variants");
+        assert_eq!(implemented.len(), 195, "the accessor names 195 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),

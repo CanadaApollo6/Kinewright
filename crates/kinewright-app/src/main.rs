@@ -71,6 +71,7 @@ mod transcript_edit;
 mod transcript_ui;
 mod transparent_export_ui;
 mod transport;
+mod viewer_tool;
 mod visual_cache;
 
 fn main() -> eframe::Result {

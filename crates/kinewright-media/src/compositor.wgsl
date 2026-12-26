@@ -67,6 +67,13 @@ struct LayerParams {
     coverage_edge: f32,
     coverage_axis: f32,
     coverage_on: f32,
+    // Word offset of the mask's window block in the grade buffer, 0 for none.
+    mask_block: f32,
+    key_method: f32,
+    key_screen_removal: f32,
+    key_screen_softness: f32,
+    key_screen_spill: f32,
+    key_screen_balance: f32,
     // What the layer's parents do to the placed quad, by rows, when
     // `carrier_on` is not 0.
     carrier_xx: f32,
@@ -78,6 +85,11 @@ struct LayerParams {
     carrier_on: f32,
     carrier_padding: f32,
 };
+
+// `header.w` values past any colour node's index: show the layer's key or its
+// mask alone (`clip_matte.rs`).
+const KEY_VIEW: u32 = 0x10000u;
+const MASK_VIEW: u32 = 0x10001u;
 
 // CC3 3.2: ONE read-only storage buffer carries the whole ordered managed
 // colour-node stack -- primary, wheels, and curves -- plus the curve payload
@@ -946,6 +958,89 @@ fn track_matte(position: vec2<f32>, by_luma: bool, invert: bool, lit: bool) -> f
     return select(kept, 1.0 - kept, invert);
 }
 
+// Take a lit screen out of a scene-linear pixel: what is left of its colour,
+// and in `a` how much of the picture is there.  Light adds, so the screen's
+// share is measured and subtracted in linear light, whatever the screen's own
+// brightness is at that pixel.
+//
+// A pixel that is all screen is transparent black.  Colours are turned so `x`
+// is the channel the screen is lit in.
+fn screen_key(color: vec3<f32>) -> vec4<f32> {
+    // `min` and `max` can swallow a NaN, which the final check must still see.
+    if non_finite(color) {
+        return vec4<f32>(color, 1.0);
+    }
+    let key = vec3<f32>(
+        decode_bt709(params.key_red),
+        decode_bt709(params.key_green),
+        decode_bt709(params.key_blue),
+    );
+    let red = key.r > key.g && key.r >= key.b;
+    let blue = !red && key.b > key.g;
+    var screen = key.gbr;
+    var c = color.gbr;
+    if red {
+        screen = key;
+        c = color;
+    } else if blue {
+        screen = key.brg;
+        c = color.brg;
+    }
+    let screen_low = min(screen.y, screen.z);
+    let screen_high = max(screen.y, screen.z);
+    let strength = screen.x - (screen_low + screen_high) * 0.5;
+    // A grey has no channel of its own to key by.
+    if strength <= 0.02 {
+        return vec4<f32>(color, 1.0);
+    }
+
+    // Only a pixel that is more the screen's colour than both others holds any
+    // of it, so skin, yellow and every warm colour stay whole.  Past that the
+    // other two count by their mean, which reads a mixture of screen and skin
+    // closer to the truth than the larger one does.
+    let low = min(c.y, c.z);
+    let high = max(c.y, c.z);
+    let over = c.x - high;
+    let trust = clamp(over / (0.3 * strength), 0.0, 1.0);
+    let light = clamp((over + trust * (high - low) * 0.5) / strength, 0.0, 1.0);
+    let kept = 1.0 - light;
+    let band = max((1.0 - params.key_screen_removal) * params.key_screen_softness, 0.0001);
+    let alpha = clamp((kept - params.key_screen_removal) / band, 0.0, 1.0);
+    if alpha <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    if light > 0.0 {
+        // The less of a pixel is left, the more its noise counts, and a screen
+        // brighter than the picked colour leaves light behind.  So what is
+        // recovered stays between nothing and white, or as far past them as the
+        // pixel itself is.
+        let dark = min(c, vec3<f32>(0.0));
+        let bright = max(1.0, max(c.x, max(c.y, c.z)));
+        c = clamp((c - light * screen) / max(alpha, kept), dark, vec3<f32>(bright));
+    }
+
+    // Screen light that fell on the subject: whatever the main channel has
+    // beyond a point between the other two.  A colour far past it with no
+    // screen behind it is the subject's own, such as a yellow shirt.
+    let clean_low = min(c.y, c.z);
+    let clean_high = max(c.y, c.z);
+    let limit = mix(clean_low, clean_high, params.key_screen_balance);
+    if c.x > limit {
+        let vivid = (c.x - (clean_low + clean_high) * 0.5) / strength;
+        let own_color = smoothstep(0.2, 0.35, vivid) * (1.0 - min(light * 10.0, 1.0));
+        let screen_limit = mix(screen_low, screen_high, params.key_screen_balance);
+        let fell = (c.x - limit) / max(screen.x - screen_limit, 0.02);
+        let taken = fell * params.key_screen_spill * (1.0 - own_color);
+        c = max(c - taken * screen, min(c, vec3<f32>(0.0)));
+    }
+    if red {
+        return vec4<f32>(c, alpha);
+    } else if blue {
+        return vec4<f32>(c.yzx, alpha);
+    }
+    return vec4<f32>(c.zxy, alpha);
+}
+
 @fragment
 fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let word = u32(round(params.blend_mode));
@@ -988,6 +1083,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // How far the picture is there. Light that covers nothing, as a glow around
     // a layer, is there as far as it is bright, and `light` is its part.
     let lit = (word & 512u) != 0u;
+    let by_screen = params.key_threshold >= 0.0 && params.key_method > 0.5;
     var there = sampled.a;
     var linear_rgb = vec3<f32>(
         decode_bt709(sampled.r),
@@ -1001,6 +1097,12 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         linear_rgb = vec3<f32>(0.0);
         if lit {
             there = presence(sampled);
+            // A clear halo can contain only negative RGB after a grade.
+            // Preserve it for Normal and for any grade before a screen key.
+            // Other keyed blends measure the resulting light below.
+            if there == 0.0 && (by_screen || mode == 0u || mode == 8u) {
+                there = presence(vec4<f32>(-sampled.rgb, 0.0));
+            }
         }
         if there > 0.0 && !non_finite(sampled.rgb) {
             linear_rgb = clamp(
@@ -1022,7 +1124,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // stack, BEFORE the legacy stage, the key, the fade, the crop, and the
     // mask, so nothing downstream perturbs the coverage; alpha is forced to 1
     // so a CC2 measurement cannot discard it.
-    if grade_buffer.header.w > 0u {
+    if grade_buffer.header.w > 0u && grade_buffer.header.w < KEY_VIEW {
         let coverage = matte_debug_coverage;
         return vec4<f32>(coverage, coverage, coverage, 1.0);
     }
@@ -1088,7 +1190,18 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // continues down the pipeline is never clamped.  This runs whether or not
     // a legacy display stage is active, and after it so a legacy + key stack
     // keeps its established behaviour.
-    if params.key_threshold >= 0.0 {
+    // How much of the picture a lit screen leaves.  A fade covers what lies
+    // below with the picture, not with the hole the screen leaves in it.
+    var present = 1.0;
+    if by_screen {
+        let keyed = screen_key(output_linear);
+        if grade_buffer.header.w == KEY_VIEW {
+            return vec4<f32>(vec3<f32>(keyed.a), 1.0);
+        }
+        output_linear = keyed.rgb;
+        alpha *= keyed.a;
+        present = keyed.a * clamp(there, 0.0, 1.0);
+    } else if params.key_threshold >= 0.0 {
         // Only the distance uses the clamped copy: the key colour is a
         // display-coded 0..1 triple, so comparing against an over-range value
         // would report a distance the operator cannot reason about.
@@ -1108,6 +1221,9 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
             min(1.0, params.key_threshold + params.key_softness + 0.00001),
             distance,
         );
+        if grade_buffer.header.w == KEY_VIEW {
+            return vec4<f32>(vec3<f32>(key_alpha), 1.0);
+        }
         alpha *= key_alpha;
         // Spill suppression keeps its established DISPLAY-CODED strength:
         // moving the dominance to linear light would silently restrengthen
@@ -1129,9 +1245,9 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
     if params.fade_mix > 0.0 {
         var dip = vec3<f32>(params.fade_white);
-        if replaces_below {
-            // An adjustment replaces a copy of the picture, including its
-            // coverage. Only the covered part can take the dip colour.
+        if replaces_below || by_screen {
+            // The copied picture or keyed subject keeps its own coverage.
+            // Fade its light without filling the space around it.
             dip *= 1.0 - light;
         } else {
             // A picture dips over its whole rectangle, including the glow.
@@ -1141,7 +1257,25 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
             light = 0.0;
         }
         output_linear = mix(output_linear, dip, params.fade_mix);
-        alpha = 1.0;
+        alpha = present;
+    }
+    // Normal blends the signed premultiplied colour directly. Other modes
+    // use the brightness after grading and fading, even where a highlight
+    // has only just become brighter than the surface underneath it.
+    if by_screen && lit && mode != 0u && mode != 8u && !non_finite(output_linear) {
+        let cover = present * (1.0 - light);
+        let colour = output_linear * present;
+        let strength = presence(vec4<f32>(colour, cover));
+        alpha = strength * select(params.opacity, 1.0, params.fade_mix > 0.0);
+        light = 0.0;
+        output_linear = vec3<f32>(0.0);
+        if strength > 0.0 {
+            light = 1.0 - cover / strength;
+            output_linear = colour / strength;
+        }
+    }
+    if present <= 0.0 && !non_finite(output_linear) {
+        output_linear = vec3<f32>(0.0);
     }
     // MO2 ME8: a rasterized centre on the quad edge interpolates uv a few
     // ulps outside [0, 1]; the crop tests the uv the rasterizer meant.
@@ -1170,6 +1304,25 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         }
         if params.mask_invert > 0.5 {
             mask_alpha = 1.0 - mask_alpha;
+        }
+        if grade_buffer.header.w == MASK_VIEW {
+            return vec4<f32>(vec3<f32>(mask_alpha), 1.0);
+        }
+        alpha *= mask_alpha;
+    } else if params.mask_block > 0.5 {
+        // The windows are evaluated exactly as a colour node's are; the block
+        // carries no qualifier, so the colour passed here is never read.
+        // A blur can extend the source past its edges. Read the windows
+        // in the original picture's coordinates, excluding those margins.
+        let center = vec2<f32>(params.mask_center_x, params.mask_center_y);
+        let size = vec2<f32>(params.mask_width, params.mask_height);
+        let mask_alpha = matte_coverage(
+            u32(round(params.mask_block)),
+            (input.uv - center) / size + vec2<f32>(0.5),
+            vec3<f32>(0.0),
+        );
+        if grade_buffer.header.w == MASK_VIEW {
+            return vec4<f32>(vec3<f32>(mask_alpha), 1.0);
         }
         alpha *= mask_alpha;
     }

@@ -1164,3 +1164,38 @@ fn a_moving_title_keeps_its_frame_numbers_and_alpha() {
         &Arc::new(LutLibrary::default()),
     );
 }
+
+#[test]
+fn two_mask_windows_leave_the_gap_between_them_clear() {
+    if fixture_gpu_or_skip().is_none() {
+        return;
+    }
+    let mask = effect(
+        1,
+        "mask",
+        &[
+            ("window_count", 2),
+            ("window0_center_x_basis_points", 2_500),
+            ("window1_center_x_basis_points", 7_500),
+            ("window0_half_width_basis_points", 1_500),
+            ("window1_half_width_basis_points", 1_500),
+            ("window1_shape_token", 2),
+            ("window1_feather_basis_points", 2_000),
+        ],
+    );
+    let project = document(vec![
+        solid(1, GREY, BlendMode::Normal, vec![]),
+        solid(2, ORANGE, BlendMode::Normal, vec![mask]),
+    ]);
+    let directory = TempDirectory::new("transparent-windows");
+    let folder = directory.path("card");
+    export(&project, 2, &folder, LutLibrary::default()).unwrap();
+    let image = read(&folder.join("card_00005.png"));
+    let (w, h) = image.dimensions();
+    let alpha = |x| image.get_pixel(x, h / 2)[3];
+    assert_eq!(
+        [alpha(w / 4), alpha(w / 2), alpha(3 * w / 4)],
+        [u16::MAX, 0, u16::MAX]
+    );
+    assert!(image.pixels().any(|p| p[3] > 0 && p[3] < u16::MAX));
+}

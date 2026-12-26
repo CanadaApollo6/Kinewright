@@ -15,7 +15,8 @@ use kinewright_core::{
     ParamValue, ResolvedCurves, TITLE_COLORS, TITLE_FONT_SIZES, TITLE_MAX_WORDS,
     TRANSITION_DESCRIPTORS, TimeCode, Title, TitleAlignment, TitlePosition, TrackKind, Transition,
     color_node_inactive_reason, effect_compatibility_stage, envelope_coalesce_key, is_audio_effect,
-    is_legacy_display_effect, is_lut_color_node, is_matte_capable_color_node, is_matte_parameter,
+    is_hold_only_parameter, is_legacy_display_effect, is_lut_color_node,
+    is_matte_capable_color_node, is_matte_parameter,
 };
 use kinewright_media::BuiltinLook;
 
@@ -28,8 +29,11 @@ use crate::{
     media_workflow::{paint_source_status, source_display_state},
     theme::{self, color, size, space, type_size},
     timeline_ui::{is_internal_marker, linked_members, linked_transition_operations},
+    viewer_tool::{ToolChoice, ViewerTool},
 };
 
+pub(crate) mod key_card;
+pub(crate) mod mask_card;
 mod motion_graph;
 pub(crate) use motion_graph::graph_has_focus;
 
@@ -106,6 +110,10 @@ pub(crate) struct InspectorEdits {
     /// like a control that simply did nothing. They travel out with the rest
     /// of the frame's edits instead, and land where every other failure does.
     errors: Vec<String>,
+    /// The viewer tool a card opened, or closed, this frame.
+    viewer_tool_choice: Option<ToolChoice>,
+    /// The open viewer tool whose card was drawn this frame.
+    viewer_tool_report: Option<ViewerTool>,
 }
 
 /// One live A/B hold, as the card reports it (CC4 §7).
@@ -167,7 +175,7 @@ impl InspectorEdits {
         self.operations.push(operation);
     }
 
-    fn extend(&mut self, operations: impl IntoIterator<Item = Operation>) {
+    pub(crate) fn extend(&mut self, operations: impl IntoIterator<Item = Operation>) {
         let before = self.operations.len();
         self.operations.extend(operations);
         if self.operations.len() != before {
@@ -266,6 +274,22 @@ impl InspectorEdits {
     /// that read the count.
     fn record_matte_window_selection(&mut self, window: usize, window_count: usize) {
         self.matte_selected_window = Some((window, window_count));
+    }
+
+    pub(crate) const fn choose_viewer_tool(&mut self, choice: ToolChoice) {
+        self.viewer_tool_choice = Some(choice);
+    }
+
+    pub(crate) const fn report_viewer_tool(&mut self, tool: ViewerTool) {
+        self.viewer_tool_report = Some(tool);
+    }
+
+    pub(crate) const fn viewer_tool_choice(&self) -> Option<ToolChoice> {
+        self.viewer_tool_choice
+    }
+
+    pub(crate) const fn viewer_tool_report(&self) -> Option<ViewerTool> {
+        self.viewer_tool_report
     }
 
     #[cfg(test)]
@@ -1002,6 +1026,7 @@ impl KinewrightApp {
         if let Some(target) = edits.matte_expanded {
             self.matte_overlay.report_expanded(target);
         }
+        self.follow_viewer_tool(&edits);
         if let Some((window, window_count)) = edits.matte_selected_window {
             self.matte_overlay.select_window(window, window_count);
         }
@@ -1184,6 +1209,7 @@ impl KinewrightApp {
             .and_then(|id| self.focused().view().clip(id))
             .cloned()
         {
+            self.publish_viewer_tool(ui.ctx(), &clip);
             match &clip.content {
                 ClipContent::Media => self.media_clip_inspector(ui, &clip),
                 ClipContent::Title(title) => self.title_inspector(ui, &clip, title),
@@ -1842,7 +1868,7 @@ impl LookInspectorContext<'_> {
         label: &str,
     ) -> egui::Response {
         ui.add_enabled(
-            !self.document.has_linked_colour_windows(clip, effect),
+            !self.document.has_linked_windows(clip, effect),
             egui::Button::new(label).small(),
         )
         .on_disabled_hover_text(
@@ -2904,6 +2930,7 @@ pub(crate) fn matte_gesture_coalesce_key(
         MatteHit::Move => matte_window_move_coalesce_key(clip, effect, window),
         MatteHit::Resize(_) => matte_window_resize_coalesce_key(clip, effect, window),
         MatteHit::Rotate => matte_window_rotate_coalesce_key(clip, effect, window),
+        MatteHit::Feather => format!("matte_window_feather:{}:{}:{window}", clip.0, effect.0),
     }
 }
 
@@ -3156,6 +3183,7 @@ pub(crate) fn matte_window_drag_operations(
             }
         }
         MatteHit::Rotate => write(5, values.rotation_cd),
+        MatteHit::Feather => write(6, values.feather_bp),
     }
     operations
 }
@@ -3186,7 +3214,7 @@ fn matte_section(
                 clip,
                 effect,
                 &params,
-                document.has_linked_colour_windows(clip.id, effect.id),
+                document.has_linked_windows(clip.id, effect.id),
                 pending,
             );
         });
@@ -4988,7 +5016,8 @@ fn hidden_motion_channel(
         return;
     }
     ui.separator();
-    ui.monospace(format!("{} #{} · {name}", effect.name, effect.id));
+    let label = mask_card::label(name);
+    ui.monospace(format!("{} #{} · {label}", effect.name, effect.id));
     if let Some(CurveWrite::Set(curve)) = motion_timing_control(ui, curve) {
         pending.push(Operation::SetEffectKeyframes {
             clip,
@@ -4997,6 +5026,14 @@ fn hidden_motion_channel(
             curve,
         });
     }
+}
+
+/// A new key as this parameter takes it: a switch only holds.
+fn legal_key(effect: &str, name: &str, mut key: Keyframe) -> Keyframe {
+    if is_hold_only_parameter(effect, name) {
+        key.interpolation = KeyframeInterpolation::Hold;
+    }
+    key
 }
 
 /// MO1 R22: one motion parameter's keyframe list with `+ Key at playhead` and
@@ -5066,11 +5103,12 @@ fn motion_curve_list(
             .on_hover_text("Add a key at the playhead, holding the value it has there.");
         crate::mixer_ui::record_strip_rect("motion_add_key", add.rect);
         if add.clicked() {
+            let key = motion_plus_key(curve, at, fallback, range.clone());
             pending.push(Operation::UpsertEffectKeyframe {
                 clip,
                 effect: effect.id,
                 name: name.to_owned(),
-                key: motion_plus_key(curve, at, fallback, range.clone()),
+                key: legal_key(&effect.name, name, key),
             });
         }
         let clear = ui
@@ -5128,7 +5166,7 @@ fn motion_value_control(
         ui.add_enabled(
             editable,
             intent_slider(value, parameter.min..=parameter.max, |slider| {
-                slider.text(parameter.name).integer()
+                slider.text(mask_card::label(parameter.name)).integer()
             }),
         )
     } else {
@@ -5137,7 +5175,7 @@ fn motion_value_control(
             crate::inspector_ui::intent_drag_value(value, |field| {
                 field
                     .range(parameter.min..=parameter.max)
-                    .prefix(format!("{}: ", parameter.name))
+                    .prefix(format!("{}: ", mask_card::label(parameter.name)))
             }),
         );
         if relative_value_changed(&response) {
@@ -5181,7 +5219,7 @@ fn motion_param_row(
         .unwrap_or(parked)
         .clamp(parameter.min, parameter.max);
     ui.horizontal(|ui| {
-        ui.monospace(egui::RichText::new(name).size(type_size::CAPTION));
+        ui.monospace(egui::RichText::new(mask_card::label(name)).size(type_size::CAPTION));
         if curve.is_some() {
             ui.colored_label(color::STATUS_WARNING, "KEYFRAMED");
             ui.colored_label(color::TEXT_MUTED, MOTION_KEYFRAMED_NOTE);
@@ -5446,10 +5484,13 @@ fn motion_effect_card(
             });
             crate::mixer_ui::record_strip_rect("motion_reset_effect", reset.rect);
             if reset.clicked() {
-                for operation in motion_reset_operations(clip.id, effect.id, descriptor, keep_fit)
-                {
-                    pending.push(operation);
-                }
+                let operations = mask_card::reset(clip.id, effect).unwrap_or_else(|| {
+                    motion_reset_operations(clip.id, effect.id, descriptor, keep_fit)
+                });
+                pending.extend(
+                    (operations.into_iter())
+                        .filter(|operation| !key_card::keeps(effect, operation, at)),
+                );
             }
             let remove = ui.small_button("Remove");
             crate::mixer_ui::record_strip_rect("motion_remove", remove.rect);
@@ -5463,8 +5504,24 @@ fn motion_effect_card(
         if !keyed || effect.enabled_curve.is_some() {
             motion_enabled_row(ui, clip.id, effect, at, clip_duration, pending);
         }
+        let card = mask_card::Card {
+            clip,
+            effect,
+            at,
+            duration: clip_duration,
+            keyed_only: keyed,
+        };
+        if effect.name == "mask" && mask_card::show(ui, card, pending) {
+            return;
+        }
+        let key = effect.name == "chroma_key";
+        if key {
+            key_card::show(ui, card, pending);
+        }
         for parameter in descriptor.parameters {
-            if !should_render_effect_parameter(descriptor, parameter.name) {
+            if !should_render_effect_parameter(descriptor, parameter.name)
+                || key && !key_card::shows(effect, parameter.name, at)
+            {
                 if let Some(curve) = effect.keyframes.get(parameter.name) {
                     hidden_motion_channel(ui, clip.id, effect, parameter.name, curve, pending);
                 }
@@ -5868,6 +5925,8 @@ pub(crate) fn effect_display_name(name: &str) -> &str {
         "audio_denoise" => "Denoise",
         "audio_hum_removal" => "Hum removal",
         "audio_declick" => "De-click",
+        "mask" => "Mask",
+        "chroma_key" => "Chroma key",
         "gaussian_blur" => "Gaussian blur",
         "glow" => "Glow",
         "drop_shadow" => "Drop shadow",
@@ -5899,6 +5958,9 @@ fn should_render_effect_parameter(
         return false;
     }
     if matches!(descriptor.name, "color_wheels" | "color_curves") {
+        return false;
+    }
+    if descriptor.name == "mask" && mask_card::owns(parameter_name) {
         return false;
     }
     if is_lut_color_node(descriptor.name) {
@@ -6425,7 +6487,7 @@ fn add_effect_operation(clip: &Clip, descriptor: &kinewright_core::EffectDescrip
         .max()
         .unwrap_or(0)
         .saturating_add(1);
-    let parameters = descriptor
+    let mut parameters = descriptor
         .parameters
         .iter()
         .filter(|parameter| should_render_effect_parameter(descriptor, parameter.name))
@@ -6436,6 +6498,13 @@ fn add_effect_operation(clip: &Clip, descriptor: &kinewright_core::EffectDescrip
             )
         })
         .collect::<BTreeMap<_, _>>();
+    if descriptor.name == "mask" {
+        // A new mask starts with a window instead of the old single shape.
+        let count = kinewright_core::MASK_WINDOW_COUNT_PARAMETER.to_owned();
+        parameters = [(count, ParamValue::Integer(1))].into();
+    } else if descriptor.name == "chroma_key" {
+        parameters = key_card::new_parameters();
+    }
     let effect = Effect {
         enabled: true,
         enabled_curve: None,

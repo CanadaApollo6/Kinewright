@@ -1832,3 +1832,69 @@ fn manual_value_fix2_healthy_previews_wait_without_abandoning() {
         "MANUAL_HEALTHY_PREVIEW_DRAINS_THE_RETAINED_FINAL_VALUE"
     );
 }
+
+#[test]
+fn manual_value_undo_settles_without_gesture_release_and_allows_another_edit() {
+    let mut f = Fixture::new();
+    f.app
+        .send_operations_coalesced(vec![param(125)], f.key.clone());
+    f.attempt();
+    assert_eq!(f.scalar(), 125);
+    assert!(f.edits().pending());
+
+    f.app.undo();
+    f.attempt();
+    assert!(!f.edits().pending(), "Undo stalled behind the open gesture");
+    assert_eq!(*f.app.focused().document, *f.before);
+
+    f.app
+        .send_operations_coalesced(vec![param(-250)], f.key.clone());
+    f.attempt();
+    assert_eq!(f.scalar(), -250);
+    f.edits_mut().end_gestures();
+
+    // Finish publishing the new gesture on the same control.
+    f.release();
+    f.until(|f| !f.attachment().manual_edits_pending() && !f.attachment().is_dirty());
+    assert_eq!(f.scalar(), -250);
+}
+
+#[test]
+fn manual_value_a_release_in_the_undo_frame_cannot_restore_the_old_colour() {
+    let mut f = Fixture::new();
+    f.app
+        .send_operations_coalesced(vec![param(125)], f.key.clone());
+    f.attempt();
+    assert_eq!(f.scalar(), 125);
+    // The inspector still displays 125 when it handles the release.
+    f.app.undo();
+    let status = f.app.status.clone();
+    f.app
+        .send_coalesced_value(vec![param(125)], f.key.clone(), true);
+    assert_eq!(f.app.status, status);
+    f.attempt();
+    assert_eq!(*f.app.focused().document, *f.before);
+    f.app.redo();
+    f.attempt();
+    assert_eq!(f.scalar(), 125);
+    f.finish();
+}
+
+#[test]
+fn manual_value_a_new_drag_before_undo_settles_keeps_its_release_value() {
+    let mut f = Fixture::new();
+    f.app
+        .send_operations_coalesced(vec![param(125)], f.key.clone());
+    f.attempt();
+    assert_eq!(f.scalar(), 125);
+    f.app.undo();
+    // No reply has reached the inspector. The second gesture ends at the
+    // value still on screen, but it must replace the pending intermediate one.
+    f.app.begin_edit_gesture();
+    f.app
+        .send_coalesced_value(vec![param(-250)], "wheel#2".into(), false);
+    f.app
+        .send_coalesced_value(vec![param(125)], "wheel#2".into(), true);
+    f.finish();
+    assert_eq!(f.scalar(), 125);
+}

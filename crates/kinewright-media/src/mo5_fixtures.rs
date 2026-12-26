@@ -45,7 +45,7 @@ fn by_alpha(clip: Clip, track: u64) -> Clip {
     shaped(clip, track, MatteChannel::Alpha, false)
 }
 
-fn plate() -> Clip {
+pub(crate) fn plate() -> Clip {
     solid(1, GREY, BlendMode::Normal, vec![])
 }
 

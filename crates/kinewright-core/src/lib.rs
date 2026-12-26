@@ -40,6 +40,7 @@ mod enabled_runs;
 mod import_record;
 mod incident;
 mod journal;
+mod mask_windows;
 mod media;
 mod model;
 mod motion_timing;
@@ -53,6 +54,7 @@ mod project_format;
 mod qa;
 mod replay_budget;
 mod scopes;
+mod screen_key;
 pub mod script_takes;
 mod sound_match;
 mod text_move;
@@ -241,6 +243,11 @@ pub use incident::{
     rec709_compatible, recovery_description, should_flush, truncate_to_serialized_bytes,
 };
 pub use journal::JournalCommand;
+pub use mask_windows::{
+    MASK_COMBINE_PARAMETER, MASK_INVERT_PARAMETER, MASK_WINDOW_COUNT_PARAMETER,
+    drop_unused_mask_windows, mask_window_conversion, mask_window_parameter_names,
+    mask_window_reach, mask_windows, window_count_parameter,
+};
 pub use motion_track::{
     MotionCorrection, MotionFollower, MotionSample, MotionTarget, MotionTrack, TrackMotion,
 };
@@ -334,6 +341,9 @@ pub use scopes::{
     ScopeRasterResolution, ScopeRequest, ScopeResolution, ScopeStage, ScopeStatistics,
     ScopeStatisticsDelta, SignedDelta, VectorscopeDensity, compare_scope_evidence, compare_scopes,
     matte_scoped_frame, measure_scope, measure_scopes,
+};
+pub use screen_key::{
+    KEY_METHOD_PARAMETER, KEY_METHOD_SCREEN, is_screen_color, over_white, unkeyed_picture,
 };
 pub use sound_match::{
     LONGEST_SOUND_MATCH_HOURS, SoundMatch, SoundOffset, sound_match_reference, sound_match_too_long,

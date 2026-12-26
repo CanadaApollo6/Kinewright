@@ -5012,6 +5012,8 @@ mod tracking_tests {
         assert_eq!(matte_track_box_percent(2_500, 0.5), 25);
         assert_eq!(matte_track_box_percent(1_300, 1.0), 26);
         assert_eq!(matte_track_box_percent(1_800, 0.5), 18);
+        assert_eq!(matte_track_box_percent(250, 1.4 * 1.5), 11);
+        assert_eq!(matte_track_box_percent(250, 2.099_999), 10);
     }
 
     /// CC5 §5.2's normative conversion, pinned against the *compositor*, not
@@ -9738,8 +9740,7 @@ mod tests {
         assert_eq!(details["resolved_matte"]["matte_enabled"], 1);
     }
 
-    /// CC5 §2.1: `technical_lut` carries no matte, and the layer `mask` effect
-    /// is a compositing alpha operation, not a colour node.
+    /// CC5 §2.1: `technical_lut` carries no matte, and a crop has none to show.
     #[test]
     fn inspect_grade_matte_refuses_nodes_that_cannot_carry_a_matte() {
         let (service, _core) = matte_service_with(
@@ -9750,7 +9751,7 @@ mod tests {
                     enabled: true,
                     enabled_curve: None,
                     id: EffectId(2),
-                    name: "mask".to_owned(),
+                    name: "crop".to_owned(),
                     parameters: BTreeMap::new(),
                     keyframes: BTreeMap::new(),
                 },
@@ -9768,7 +9769,7 @@ mod tests {
             ],
         );
 
-        let mask = service
+        let crop = service
             .inspect_grade_matte(&InspectGradeMatteArgs {
                 expected_revision: None,
                 clip_id: ClipId(1),
@@ -9777,14 +9778,8 @@ mod tests {
                 include_image: None,
             })
             .unwrap();
-        let structured = mask.structured_content.unwrap();
+        let structured = crop.structured_content.unwrap();
         assert_eq!(structured["code"], "matte_effect_not_a_color_node");
-        assert!(
-            structured["details"]["recovery_action"]
-                .as_str()
-                .unwrap()
-                .contains("compositing alpha operation")
-        );
 
         let technical = service
             .inspect_grade_matte(&InspectGradeMatteArgs {
@@ -9802,6 +9797,109 @@ mod tests {
             structured["details"]["allowed"],
             json!(crate::color_status::MATTE_CAPABLE_NODE_NAMES)
         );
+    }
+
+    /// A mask and a key are measured like a correction's matte, and say that
+    /// they shape the layer's alpha.
+    #[test]
+    fn inspect_grade_matte_measures_masks_and_keys() {
+        let effect = |id, name: &str, parameters: &[(&str, i64)]| Effect {
+            enabled: true,
+            enabled_curve: None,
+            id: EffectId(id),
+            name: name.to_owned(),
+            parameters: parameters
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), ParamValue::Integer(*value)))
+                .collect(),
+            keyframes: BTreeMap::new(),
+        };
+        let (service, _core) = matte_service_with(
+            Some(matte_coverage_raster(
+                4,
+                2,
+                |x, _| if x < 2 { 255 } else { 0 },
+            )),
+            BTreeMap::new(),
+            vec![
+                effect(2, "mask", &[("window_count", 2), ("window1_invert", 1)]),
+                effect(3, "chroma_key", &[]),
+            ],
+        );
+        for (id, kind, name, value) in [
+            (2, "mask", "window1_invert", 1),
+            (3, "chroma_key", "key_green", 255),
+        ] {
+            let result = service
+                .inspect_grade_matte(&InspectGradeMatteArgs {
+                    expected_revision: None,
+                    clip_id: ClipId(1),
+                    effect_id: EffectId(id),
+                    timecode: TimeCode(10),
+                    include_image: Some(false),
+                })
+                .unwrap();
+            let structured = result.structured_content.unwrap();
+            assert_eq!(structured["kind"], kind, "{structured}");
+            assert_eq!(structured["resolved_matte_parameters"][name], value);
+            assert!(
+                structured["surface"]
+                    .as_str()
+                    .unwrap()
+                    .contains("layer alpha")
+            );
+            assert!(structured["statistics"]["total_pixel_count"].is_number());
+        }
+    }
+
+    /// A mask or a key without a picture of what it keeps says how to get one:
+    /// nothing a colour node needs applies to it.
+    #[test]
+    fn inspect_grade_matte_advises_for_a_mask_and_a_key() {
+        let effect = |id, name: &str| Effect {
+            enabled: true,
+            enabled_curve: None,
+            id: EffectId(id),
+            name: name.to_owned(),
+            parameters: BTreeMap::new(),
+            keyframes: BTreeMap::new(),
+        };
+        let (service, _core) = matte_service_with(
+            None,
+            BTreeMap::new(),
+            vec![
+                effect(2, "mask"),
+                effect(3, "chroma_key"),
+                effect(4, "opacity"),
+            ],
+        );
+        let details = |id| {
+            let result = service
+                .inspect_grade_matte(&InspectGradeMatteArgs {
+                    expected_revision: None,
+                    clip_id: ClipId(1),
+                    effect_id: EffectId(id),
+                    timecode: TimeCode(10),
+                    include_image: Some(false),
+                })
+                .unwrap();
+            result.structured_content.unwrap()
+        };
+        for id in [2, 3] {
+            let refused = details(id);
+            assert_eq!(refused["code"], "matte_proof_unavailable", "{refused}");
+            let details = &refused["details"];
+            assert_eq!(details["observed"]["has_matte"], true, "{refused}");
+            let advice = details["recovery_action"].as_str().unwrap();
+            assert!(advice.contains("last enabled mask"), "{advice}");
+            for wrong in ["plan_secondary_correction", "bypass"] {
+                assert!(!details.to_string().contains(wrong), "{details}");
+            }
+        }
+        let allowed = details(4)["details"]["allowed"].to_string();
+        for name in ["mask", "chroma_key", "color_wheels"] {
+            assert!(allowed.contains(name), "{allowed}");
+        }
     }
 
     /// MO1 R4: a disabled node has no coverage to inspect, even though it
@@ -10376,12 +10474,406 @@ mod tests {
         TrackMaskArgs {
             clip_id: ClipId(1),
             effect_id: EffectId(1),
+            window_index: None,
             start_local_frame: Some(TimeCode(0)),
             end_local_frame: Some(TimeCode(41)),
             step_frames: Some(10),
             search_radius_percent: Some(5),
             max_width: Some(320),
         }
+    }
+
+    /// A window of a mask is tracked in basis points and smoothed like a
+    /// colour window, and the mask asks which window is meant.
+    #[test]
+    fn track_mask_region_follows_the_named_window() {
+        let frames = (0..60)
+            .map(|frame| {
+                (
+                    TimeCode(frame),
+                    transform_box_frame([140 + frame * 4 / 5, 90], 5),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut mask = tracking_mask_effect([10, 10], [100, 100]);
+        for (name, value) in [
+            ("window_count", 2),
+            ("window1_center_x_basis_points", 4_400),
+            ("window1_half_width_basis_points", 300),
+            ("window1_half_height_basis_points", 550),
+        ] {
+            mask.parameters
+                .insert(name.to_owned(), ParamValue::Integer(value));
+        }
+        let (service, _core) = transform_track_service(vec![mask], frames);
+
+        let unnamed = service.track_mask_region(&mask_tracking_args()).unwrap();
+        assert_eq!(unnamed.is_error, Some(true));
+        let text = format!("{unnamed:?}");
+        assert!(text.contains("window_index"), "{text}");
+
+        let args = |window_index| TrackMaskArgs {
+            window_index: Some(window_index),
+            ..mask_tracking_args()
+        };
+        let hidden = service.track_mask_region(&args(2)).unwrap();
+        let hidden = hidden.structured_content.unwrap();
+        assert_eq!(hidden["code"], "matte_window_not_active");
+
+        assert_eq!(hidden["details"]["allowed"]["max_active_index"], 1);
+
+        let result = service.track_mask_region(&args(1)).unwrap();
+        let structured = result.structured_content.clone().unwrap();
+        assert_ne!(result.is_error, Some(true), "refused: {structured}");
+        assert_eq!(structured["kind"], "mask");
+        assert_eq!(
+            structured["parameters"],
+            json!([
+                "window1_center_x_basis_points",
+                "window1_center_y_basis_points"
+            ])
+        );
+        let centres = curve_values(&structured, "window1_center_x_basis_points");
+        assert_eq!(centres.len(), TRANSFORM_TRACK_SAMPLES.len());
+        for (centre, frame) in centres.iter().zip(TRANSFORM_TRACK_SAMPLES) {
+            let subject = (140 * 2 + frame * 8 / 5 + 1) * 10_000 / 640;
+            assert!((centre - subject).abs() <= 260, "{centre} for {subject}");
+        }
+        assert!(structured["prepared_edit_plan"]["plan_id"].is_number());
+    }
+
+    #[test]
+    fn static_layer_transform_checks_enabled_fine_curves() {
+        let frames = [TimeCode(0), TimeCode(40)];
+        for (name, field) in [
+            ("x_basis_points", "offset_x"),
+            ("y_basis_points", "offset_y"),
+            ("scale_fine_hundredths", "scale"),
+        ] {
+            let mut transform = keyframed_scale_transform();
+            let mut curve = transform.keyframes.remove("scale_percent").unwrap();
+            curve.keyframes[0].value = 5_000;
+            curve.keyframes[1].value = 2_500;
+            transform.keyframes.insert(name.to_owned(), curve);
+            let error = resolve_static_layer_transform(std::slice::from_ref(&transform), &frames)
+                .expect_err("a moving transform cannot use a fixed window");
+            assert_eq!(error.field, field);
+            transform.enabled = false;
+            assert_eq!(
+                resolve_static_layer_transform(&[transform], &frames).ok(),
+                Some(LayerTransform::IDENTITY)
+            );
+        }
+    }
+
+    #[test]
+    fn static_layer_transform_accepts_equivalent_stacked_scales() {
+        let scaled = |id, x, y| Effect {
+            id: EffectId(id),
+            parameters: BTreeMap::from([
+                ("scale_x_percent".to_owned(), ParamValue::Integer(x)),
+                ("scale_y_percent".to_owned(), ParamValue::Integer(y)),
+            ]),
+            ..half_scale_transform()
+        };
+        let frames = [TimeCode(0), TimeCode(40)];
+        let stack: Vec<_> = (0..6)
+            .flat_map(|pair| [scaled(2 * pair + 1, 35, 55), scaled(2 * pair + 2, 253, 161)])
+            .collect();
+        let same = resolve_static_layer_transform(&stack, &frames).unwrap_or_else(|error| {
+            panic!("both axes scale by 0.8855 per pair: {}", error.observed)
+        });
+        assert!((same.scale - 0.8855_f64.powi(6)).abs() < 1.0e-12);
+        let effects = [scaled(1, 140, 210), scaled(2, 150, 100)];
+        let actual = resolve_static_layer_transform(&effects, &frames)
+            .unwrap_or_else(|error| panic!("both axes scale to 210 percent: {}", error.observed));
+        assert!((actual.scale - 2.1).abs() < 1.0e-12);
+        let mut effects = [scaled(1, 140, 140), scaled(2, 150, 150)];
+        for (transform, (first, last)) in effects.iter_mut().zip([(140, 210), (150, 100)]) {
+            let mut curve = keyframed_scale_transform()
+                .keyframes
+                .remove("scale_percent")
+                .unwrap();
+            curve.keyframes[0].value = first;
+            curve.keyframes[1].value = last;
+            for name in ["scale_x_percent", "scale_y_percent"] {
+                transform.keyframes.insert(name.to_owned(), curve.clone());
+            }
+        }
+        let actual = resolve_static_layer_transform(&effects, &frames).unwrap_or_else(|error| {
+            panic!("the sampled scale stays at 210 percent: {}", error.observed)
+        });
+        assert!((actual.scale - 2.1).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn static_layer_transform_rejects_unequal_axes_after_compensating_zoom() {
+        let mut effects: Vec<_> = (1..=12)
+            .map(|id| Effect {
+                id: EffectId(id),
+                parameters: BTreeMap::from([
+                    ("scale_percent".to_owned(), ParamValue::Integer(400)),
+                    (
+                        "scale_fine_hundredths".to_owned(),
+                        ParamValue::Integer(40_000),
+                    ),
+                    ("scale_x_percent".to_owned(), ParamValue::Integer(6)),
+                    (
+                        "scale_y_percent".to_owned(),
+                        ParamValue::Integer(if id == 12 { 10 } else { 6 }),
+                    ),
+                ]),
+                ..half_scale_transform()
+            })
+            .collect();
+        let error = resolve_static_layer_transform(&effects, &[TimeCode(0)])
+            .expect_err("the last vertical zoom differs");
+        assert_eq!(error.field, "scale_x_percent");
+        effects
+            .last_mut()
+            .unwrap()
+            .parameters
+            .insert("scale_y_percent".to_owned(), ParamValue::Integer(6));
+        let same = resolve_static_layer_transform(&effects, &[TimeCode(0)])
+            .unwrap_or_else(|error| panic!("matching zooms: {}", error.observed));
+        assert!((same.scale - 0.96_f64.powi(12)).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn static_layer_transform_checks_geometry_after_the_first_sample() {
+        let frames = [TimeCode(0), TimeCode(40)];
+        for (name, first, last, field) in [
+            ("anchor_x_basis_points", 5_000, 0, "offset_x"),
+            ("anchor_y_basis_points", 5_000, 0, "offset_y"),
+            ("scale_x_percent", 100, 75, "scale_x_percent"),
+            ("scale_y_percent", 100, 75, "scale_y_percent"),
+            ("rotation_centidegrees", 0, 9_000, "rotation_centidegrees"),
+        ] {
+            let mut transform = half_scale_transform();
+            let mut curve = keyframed_scale_transform()
+                .keyframes
+                .remove("scale_percent")
+                .unwrap();
+            curve.keyframes[0].value = first;
+            curve.keyframes[1].value = last;
+            transform.keyframes.insert(name.to_owned(), curve);
+            let error = resolve_static_layer_transform(std::slice::from_ref(&transform), &frames)
+                .expect_err("the second sample changes the window placement");
+            assert_eq!(error.field, field);
+            assert_eq!(error.observed["at_frame"], 40);
+            transform.enabled = false;
+            assert_eq!(
+                resolve_static_layer_transform(&[transform], &frames).ok(),
+                Some(LayerTransform::IDENTITY)
+            );
+        }
+    }
+
+    fn track_first_window(
+        transform: Effect,
+        frames: BTreeMap<TimeCode, RgbaImage>,
+    ) -> CallToolResult {
+        let mut mask = tracking_mask_effect([50, 50], [12, 22]);
+        for (name, value) in [
+            ("window_count", 1),
+            ("window0_center_x_basis_points", 5_000),
+            ("window0_half_width_basis_points", 600),
+            ("window0_half_height_basis_points", 1_100),
+        ] {
+            mask.parameters
+                .insert(name.to_owned(), ParamValue::Integer(value));
+        }
+        let (service, _core) = transform_track_service(vec![transform, mask], frames);
+        service
+            .track_mask_region(&TrackMaskArgs {
+                window_index: Some(0),
+                ..mask_tracking_args()
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn track_mask_region_places_a_window_with_fine_scale_and_offsets() {
+        let mut transform = half_scale_transform();
+        transform.parameters = BTreeMap::from([
+            ("x_basis_points".to_owned(), ParamValue::Integer(2_000)),
+            ("y_basis_points".to_owned(), ParamValue::Integer(-1_000)),
+            (
+                "scale_fine_hundredths".to_owned(),
+                ParamValue::Integer(5_000),
+            ),
+        ]);
+        // The layer centre lands at (70%, 40%). Eight pixels per sample
+        // on the half-size layer move the window by 500 layer basis points.
+        let frames = TRANSFORM_TRACK_SAMPLES
+            .map(|at| (TimeCode(at), transform_box_frame([223 + at * 4 / 5, 72], 5)))
+            .into();
+        let result = track_first_window(transform, frames);
+        let structured = result.structured_content.unwrap();
+        assert_ne!(result.is_error, Some(true), "{structured}");
+        let seed = &structured["observations"][0];
+        assert_eq!(seed["composite_center_x_basis_points"], 6_984);
+        assert_eq!(seed["composite_center_y_basis_points"], 4_028);
+        assert_eq!(
+            structured["coordinate_space"]["box_percent"],
+            json!([6, 11])
+        );
+        let centres = curve_values(&structured, "window0_center_x_basis_points");
+        assert_eq!(centres[2], 5_968);
+    }
+
+    #[test]
+    fn track_mask_region_places_a_window_about_the_layer_anchor() {
+        let mut transform = half_scale_transform();
+        transform.parameters.extend([
+            ("anchor_x_basis_points".to_owned(), ParamValue::Integer(0)),
+            (
+                "anchor_y_basis_points".to_owned(),
+                ParamValue::Integer(3_000),
+            ),
+        ]);
+        // Half scale about (0%, 30%), then +20% on both axes, puts the
+        // layer centre at (45%, 60%). Each eight-pixel step spans 500 bp.
+        let frames = TRANSFORM_TRACK_SAMPLES
+            .map(|at| {
+                (
+                    TimeCode(at),
+                    transform_box_frame([144 + at * 4 / 5, 107], 5),
+                )
+            })
+            .into();
+        let result = track_first_window(transform, frames);
+        let structured = result.structured_content.unwrap();
+        assert_ne!(result.is_error, Some(true), "{structured}");
+        let seed = &structured["observations"][0];
+        assert_eq!(seed["composite_center_x_basis_points"], 4_516);
+        assert_eq!(seed["composite_center_y_basis_points"], 5_972);
+        assert_eq!(
+            curve_values(&structured, "window0_center_x_basis_points")[2],
+            6_032
+        );
+        assert_eq!(
+            curve_values(&structured, "window0_center_y_basis_points")[2],
+            4_944
+        );
+    }
+
+    #[test]
+    fn track_mask_region_refuses_unequal_axis_scales_and_rotation() {
+        for (name, value) in [
+            ("scale_x_percent", 75),
+            ("scale_y_percent", 125),
+            ("rotation_centidegrees", 9_000),
+            ("rotation_centidegrees", 18_000),
+        ] {
+            let mut transform = half_scale_transform();
+            transform
+                .parameters
+                .insert(name.to_owned(), ParamValue::Integer(value));
+            let frames = TRANSFORM_TRACK_SAMPLES
+                .map(|at| (TimeCode(at), transform_box_frame([223, 125], 5)))
+                .into();
+            let result = track_first_window(transform, frames);
+            let structured = result.structured_content.unwrap();
+            assert_eq!(
+                result.is_error,
+                Some(true),
+                "{name} = {value} must not prepare a plan"
+            );
+            assert_eq!(
+                structured["code"],
+                "matte_track_layer_transform_unsupported"
+            );
+            assert_eq!(structured["details"]["field"], name);
+            assert_eq!(structured["details"]["observed"]["at_frame"], 0);
+            assert!(structured.get("prepared_edit_plan").is_none());
+        }
+    }
+
+    /// How many windows a mask has is read at the frame the tracking starts,
+    /// where keys on the count say it and the stored count does not. What is
+    /// advised is something `track_mask_region` or that mask can do.
+    #[test]
+    fn track_mask_region_reads_a_keyed_window_count() {
+        let mut mask = tracking_mask_effect([44, 50], [6, 11]);
+        let key = |at, value| Keyframe {
+            at: TimeCode(at),
+            value,
+            interpolation: KeyframeInterpolation::Hold,
+            tangent_in: 0,
+            tangent_out: 0,
+        };
+        mask.keyframes.insert(
+            "window_count".to_owned(),
+            AutomationCurve {
+                keyframes: vec![key(0, 2), key(20, 0)],
+                motion: None,
+            },
+        );
+        let frames = (0..60)
+            .map(|frame| {
+                (
+                    TimeCode(frame),
+                    transform_box_frame([140 + frame * 4 / 5, 90], 5),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let (service, _core) = transform_track_service(vec![mask], frames.clone());
+        let args = |window_index, start| TrackMaskArgs {
+            window_index,
+            start_local_frame: Some(TimeCode(start)),
+            ..mask_tracking_args()
+        };
+        let unnamed = service.track_mask_region(&args(None, 0)).unwrap();
+        assert_eq!(unnamed.is_error, Some(true), "{unnamed:?}");
+        assert!(format!("{unnamed:?}").contains("window_index"));
+        let single = service.track_mask_region(&args(None, 20)).unwrap();
+        assert_ne!(single.is_error, Some(true), "{single:?}");
+
+        let hidden = service.track_mask_region(&args(Some(0), 20)).unwrap();
+        let hidden = hidden.structured_content.unwrap();
+        assert_eq!(hidden["code"], "matte_window_not_active", "{hidden}");
+        assert!(hidden["details"]["allowed"]["max_active_index"].is_null());
+        let advice = hidden["details"]["recovery_action"].as_str().unwrap();
+        assert!(advice.contains("window_count has keys"), "{advice}");
+
+        let single = tracking_mask_effect([44, 50], [6, 11]);
+        let (service, _core) = transform_track_service(vec![single], frames);
+        let hidden = service.track_mask_region(&args(Some(0), 0)).unwrap();
+        let hidden = hidden.structured_content.unwrap();
+        let advice = hidden["details"]["recovery_action"].as_str().unwrap();
+        assert!(advice.contains("leave window_index out"), "{advice}");
+    }
+
+    /// `track_mask_region` takes no minimum confidence, so a window it cannot
+    /// follow is not blamed on one.
+    #[test]
+    fn track_mask_region_names_only_what_it_accepts() {
+        let mut mask = tracking_mask_effect([10, 10], [100, 100]);
+        mask.parameters
+            .insert("window_count".to_owned(), ParamValue::Integer(1));
+        let frames = (0..60)
+            .map(|frame| {
+                // White and black take turns: no sample is like the last one.
+                let mut image = matte_noise_frame(0);
+                image.pixels.fill(if frame / 10 % 2 == 0 { 255 } else { 0 });
+                (TimeCode(frame), image)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let (service, _core) = transform_track_service(vec![mask], frames);
+        let result = service.track_mask_region(&TrackMaskArgs {
+            window_index: Some(0),
+            ..mask_tracking_args()
+        });
+        let refused = result.unwrap().structured_content.unwrap();
+        assert_eq!(refused["code"], "tracking_confidence_too_low", "{refused}");
+        assert_eq!(refused["details"]["field"], "samples");
+        let advice = refused["details"]["recovery_action"].as_str().unwrap();
+        assert!(
+            !refused.to_string().contains("minimum_confidence"),
+            "{refused}"
+        );
+        assert!(advice.starts_with("Shorten the tracked range"), "{advice}");
     }
 
     /// CC5 §5.2 (a): at the identity transform the written mask centres are the
@@ -17794,15 +18286,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (554_516, 5_660),
+            (560_468, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 371_907,
+            registry_metrics.input_schema_bytes, 372_371,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 152_804,
+            registry_metrics.description_bytes, 158_292,
             "registry={registry_metrics:?}"
         );
         assert_eq!(

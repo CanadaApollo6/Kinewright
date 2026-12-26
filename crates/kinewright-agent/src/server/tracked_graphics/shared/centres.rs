@@ -1,13 +1,19 @@
 use kinewright_core::{
     AutomationCurve, Clip, ClipContent, Document, Effect, EffectUniform, Keyframe,
-    KeyframeInterpolation, MotionSample, TimeCode, TransitionShading, effect_descriptor,
-    matte_window_parameter_names, transition_descriptor,
+    KeyframeInterpolation, MASK_WINDOW_COUNT_PARAMETER, MotionSample, TimeCode, TransitionShading,
+    effect_descriptor, mask_window_parameter_names, mask_window_reach,
+    matte_window_parameter_names, transition_descriptor, window_count_parameter,
 };
 
-pub(super) fn names(window: Option<u8>) -> Result<[&'static str; 2], String> {
+pub(super) fn names(effect: &str, window: Option<u8>) -> Result<[&'static str; 2], String> {
     if let Some(window) = window {
-        let parameters = matte_window_parameter_names(usize::from(window))
-            .ok_or("A matte window index must be between 0 and 3.")?;
+        let index = usize::from(window);
+        let parameters = if effect == "mask" {
+            mask_window_parameter_names(index)
+        } else {
+            matte_window_parameter_names(index)
+        }
+        .ok_or("A window index must be between 0 and 3.")?;
         let find = |suffix: &str| {
             parameters
                 .iter()
@@ -51,10 +57,20 @@ pub(super) fn targets(clip: &Clip, local: TimeCode) -> Vec<super::Target> {
     let mut targets = Vec::new();
     for effect in &clip.effects {
         if Some(effect.id) == last_mask {
-            targets.push(super::Target::Mask { effect: effect.id });
+            if mask_window_reach(effect) == 0 {
+                targets.push(super::Target::Mask { effect: effect.id });
+            }
+            for window in 0..4 {
+                if window_active(effect, window, local, local) {
+                    targets.push(super::Target::MaskWindow {
+                        effect: effect.id,
+                        window,
+                    });
+                }
+            }
         } else if effect.is_enabled_at(local) {
             for window in 0..4 {
-                if matte_active(effect, window, local, local) {
+                if effect.name != "mask" && window_active(effect, window, local, local) {
                     targets.push(super::Target::MatteWindow {
                         effect: effect.id,
                         window,
@@ -73,7 +89,7 @@ pub(super) fn curves(
     window: Option<u8>,
     samples: &[MotionSample],
 ) -> Result<Vec<(&'static str, AutomationCurve)>, String> {
-    let names = names(window)?;
+    let names = names(&effect.name, window)?;
     let first = local_frame(clip, samples[0].frame)?;
     let last = local_frame(clip, samples[samples.len() - 1].frame)?;
     check_target(clip, effect, window, first, last)?;
@@ -179,17 +195,22 @@ fn parameter_stays(
     allowed.contains(&effect.static_integer_parameter(name).unwrap_or(neutral))
 }
 
-fn matte_active(effect: &Effect, window: u8, first: TimeCode, last: TimeCode) -> bool {
-    effect.has_stored_matte_window(window)
+/// Whether a window of a mask or a colour node shapes the picture throughout.
+fn window_active(effect: &Effect, window: u8, first: TimeCode, last: TimeCode) -> bool {
+    let counted = parameter_stays(
+        effect,
+        window_count_parameter(&effect.name),
+        first,
+        last,
+        i64::from(window) + 1..,
+    );
+    if effect.name == "mask" {
+        return counted && effect.has_stored_mask_window(window);
+    }
+    counted
+        && effect.has_stored_matte_window(window)
         && parameter_stays(effect, "bypass", first, last, 0..=0)
         && parameter_stays(effect, "matte_enabled", first, last, 1..)
-        && parameter_stays(
-            effect,
-            "matte_window_count",
-            first,
-            last,
-            i64::from(window) + 1..,
-        )
         && parameter_stays(effect, "matte_mix_basis_points", first, last, 1..)
 }
 
@@ -223,22 +244,33 @@ fn check_target(
         .iter()
         .position(|candidate| candidate.id == effect.id)
         .ok_or("The follower effect is not on this clip.")?;
+    let mask = effect.name == "mask";
     if let Some(window) = window {
-        if !matte_active(effect, window, first, last) {
-            return Err("Add the window in the Inspector and keep the matte and window active on an enabled colour node with bypass off throughout the range.".into());
+        if !window_active(effect, window, first, last) {
+            return Err(if mask {
+                "Add the window to the mask and keep it active throughout the range."
+            } else {
+                "Add the window in the Inspector and keep the matte and window active on an enabled colour node with bypass off throughout the range."
+            }
+            .into());
         }
-    } else if effect.name != "mask" {
+    } else if !mask {
         return Err("A mask follower requires a mask effect.".into());
-    } else if clip.effects[index + 1..].iter().any(|later| {
-        later.name == "mask"
-            && !switch_stays(
-                later.enabled,
-                later.enabled_curve.as_ref(),
-                first,
-                last,
-                false,
-            )
-    }) {
+    } else if !parameter_stays(effect, MASK_WINDOW_COUNT_PARAMETER, first, last, ..1) {
+        return Err("This mask holds windows. Follow one of them with mask_window.".into());
+    }
+    if mask
+        && clip.effects[index + 1..].iter().any(|later| {
+            later.name == "mask"
+                && !switch_stays(
+                    later.enabled,
+                    later.enabled_curve.as_ref(),
+                    first,
+                    last,
+                    false,
+                )
+        })
+    {
         return Err("A later enabled mask shadows this mask during the range. Choose the last enabled mask or disable the later mask.".into());
     }
     Ok(())
@@ -582,7 +614,65 @@ mod tests {
                 .unwrap_err()
                 .contains("shadows")
         );
-        assert!(names(Some(4)).is_err());
+        assert!(names("", Some(4)).is_err() && names("mask", Some(4)).is_err());
+    }
+
+    #[test]
+    fn a_mask_offers_its_windows_or_its_single_shape() {
+        let mask = |count| effect(1, "mask", &[("window_count", count)]);
+        let single = clip(vec![mask(0)]);
+        let effect = EffectId(1);
+        assert_eq!(
+            targets(&single, TimeCode(5)),
+            [super::super::Target::Mask { effect }]
+        );
+        let samples = [
+            sample(45, [2549, 7500], false),
+            sample(50, [2549, 7500], true),
+        ];
+        assert!(bake(&single, 0, Some(0), &samples).is_err());
+
+        let mut windows = clip(vec![mask(2)]);
+        assert_eq!(
+            targets(&windows, TimeCode(5)),
+            [0, 1].map(|window| super::super::Target::MaskWindow { effect, window })
+        );
+        let curves = bake(&windows, 0, Some(1), &samples).unwrap();
+        assert_eq!(curves[0].0, "window1_center_x_basis_points");
+        assert_eq!(curves[1].0, "window1_center_y_basis_points");
+        assert_eq!(values(&curves), vec![vec![2549, 2549], vec![7500, 7500]]);
+        assert_eq!(
+            curves[0].1.keyframes[1].interpolation,
+            KeyframeInterpolation::Hold,
+            "a lost subject keeps the window where it was"
+        );
+        assert!(bake(&windows, 0, Some(2), &samples).is_err());
+        assert!(
+            bake(&windows, 0, None, &samples)
+                .unwrap_err()
+                .contains("holds windows")
+        );
+        windows.effects[0]
+            .keyframes
+            .insert("window_count".into(), automation(&[(0, 2), (8, 1)]));
+        assert!(bake(&windows, 0, Some(1), &samples).is_err());
+        assert!(bake(&windows, 0, Some(0), &samples).is_ok());
+        // The single shape is not offered while keys bring windows in.
+        let mut keyed = clip(vec![mask(0)]);
+        keyed.effects[0]
+            .keyframes
+            .insert("window_count".into(), automation(&[(0, 0), (8, 1)]));
+        assert_eq!(targets(&keyed, TimeCode(5)), []);
+        windows.effects.push(effect_mask(2));
+        assert!(
+            bake(&windows, 0, Some(0), &samples)
+                .unwrap_err()
+                .contains("shadows")
+        );
+    }
+
+    fn effect_mask(id: u64) -> Effect {
+        effect(id, "mask", &[])
     }
 
     #[test]

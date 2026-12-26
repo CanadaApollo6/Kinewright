@@ -827,3 +827,30 @@ fn names_and_changes_are_checked() {
     // An emptied line is a one-line lower third.
     copy(&document, "Copy", &[title_text(ROLE, "")]).unwrap();
 }
+
+/// A window's values on a mask that shows no window were never seen. A copy
+/// leaves them out instead of being refused for them.
+#[test]
+fn a_copy_leaves_out_window_values_that_never_show() {
+    let mut document = project();
+    let mask = |id, name: &str| Effect {
+        keyframes: BTreeMap::new(),
+        ..effect(id, "mask", name, &[(0, 1)])
+    };
+    let mut hidden = mask(20, "invert");
+    let feather = ParamValue::Integer(400);
+    (hidden.parameters).insert("window0_feather_basis_points".to_owned(), feather);
+    let shown = mask(21, "window_count");
+    layer(&mut document, BAR).effects = vec![hidden, shown.clone()];
+    layer(&mut document, LOOK).effects = vec![mask(22, "combine_token")];
+    document.validate().unwrap();
+
+    let plan = copy(&document, "Copy", &[]).unwrap();
+    let after = applied(&document, &plan);
+    let made = look(&after, plan.composite);
+    let masks: Vec<Vec<&str>> = (made.iter().flat_map(|track| &track.clips))
+        .flat_map(|clip| &clip.effects)
+        .map(|effect| effect.parameters.keys().map(String::as_str).collect())
+        .collect();
+    assert_eq!(masks, [vec!["invert"], vec!["window_count"], vec![]]);
+}

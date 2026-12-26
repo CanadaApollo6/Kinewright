@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use kinewright_core::{
     COMPOSITE_NAME_MAX_BYTES, Clip, ClipContent, ClipId, CompositeId, CompositeShot, Document,
     MAIN_TIMELINE, OpError, Operation, ParamValue, SolidColor, TemplateField, TemplateFields,
-    TimeCode, TitleParameterKind, Track, TrackId, TrackKind, title_parameter_descriptor,
+    TimeCode, TitleParameterKind, Track, TrackId, TrackKind, drop_unused_mask_windows,
+    title_parameter_descriptor,
 };
 
 mod built_in;
@@ -447,6 +448,8 @@ fn copy_layer(
         .end
         .checked_sub(clip.source_range.start)
         .ok_or_else(|| format!("Layer {} has no valid length.", clip.id))?;
+    let mut effects = clip.effects.clone();
+    effects.iter_mut().for_each(drop_unused_mask_windows);
     match &clip.content {
         ClipContent::Title(title) => {
             operations.push(Operation::AddTitle {
@@ -479,18 +482,14 @@ fn copy_layer(
             track,
             timeline_start: at,
             duration,
-            effects: clip.effects.clone(),
+            effects: std::mem::take(&mut effects),
         }),
         ClipContent::Media | ClipContent::Freeze(_) | ClipContent::Composite(_) => {
             return check_layer(clip);
         }
     }
-    if clip.content != ClipContent::Adjustment {
-        operations.extend(clip.effects.iter().map(|effect| Operation::AddEffect {
-            clip: id,
-            effect: effect.clone(),
-        }));
-    }
+    operations
+        .extend((effects.into_iter()).map(|effect| Operation::AddEffect { clip: id, effect }));
     if let Some(transition) = &clip.transition_in {
         operations.push(Operation::AddTransition {
             clip: id,

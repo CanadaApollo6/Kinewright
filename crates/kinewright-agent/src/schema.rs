@@ -3,7 +3,7 @@ use std::{borrow::Cow, fmt::Write, sync::Arc};
 use kinewright_core::{
     COLOR_CURVE_COORDINATE_MAX, COLOR_CURVE_COORDINATE_MIN, COLOR_CURVE_MAX_POINTS,
     COLOR_CURVE_MIN_POINTS, COLOR_CURVE_WHITE_BASIS_POINTS, ColorCurveChannel, EFFECT_DESCRIPTORS,
-    EffectParameterDescriptor, LUT_ASSET_ID_PARAMETER, LUT_INPUT_ENCODING_PARAMETER,
+    EffectParameterDescriptor, EffectUniform, LUT_ASSET_ID_PARAMETER, LUT_INPUT_ENCODING_PARAMETER,
     MATTE_HUE_WIDTH_DISABLE_CENTIDEGREES, MATTE_MIX_BASIS_POINTS_MAX, MATTE_PARAMETER_COUNT,
     MATTE_WINDOW_LIMIT, Operation, Rational, TEXT_MOVE_LIMITS, TITLE_PARAMETER_DESCRIPTORS,
     TRACK_AUTOMATION_PARAMETERS, TRANSITION_DESCRIPTORS, TextMovePreset, TimelineRevision,
@@ -845,6 +845,7 @@ fn effect_documentation() -> String {
                 .iter()
                 .filter(|parameter| {
                     let summarised = is_matte_parameter(parameter.name)
+                        || is_mask_window_parameter(parameter)
                         || (parametric_eq && is_parametric_eq_band_parameter(parameter.name))
                         || is_noise_profile_parameter(parameter.name);
                     !summarised
@@ -866,6 +867,12 @@ fn effect_documentation() -> String {
         if is_matte_capable_color_node(effect.name) {
             documentation.push_str("; ");
             documentation.push_str(&matte_pattern_documentation());
+        }
+        if effect.name == "mask" {
+            documentation.push_str(MASK_WINDOW_DOCUMENTATION);
+        }
+        if effect.name == "chroma_key" {
+            documentation.push_str(SCREEN_KEY_DOCUMENTATION);
         }
         if effect.name == PARAMETRIC_EQ_EFFECT_NAME {
             documentation.push_str("; ");
@@ -891,6 +898,24 @@ fn effect_documentation() -> String {
         ". cube_lut additionally requires parameters.path as a non-empty text path to a 3D .cube file; intensity_percent remains integer-automatable.",
     );
     documentation
+}
+
+/// How a mask holds windows, once rather than for each of its 34 parameters.
+const MASK_WINDOW_DOCUMENTATION: &str = "; window_count=0..=4, neutral 0. 0 draws the one shape above. \
+1 to 4 draws window{j}_* for j=0..=3 instead, with the suffixes, ranges and neutrals of matte_window{j}_*, \
+joined by combine_token=0..=1, 0 union 1 intersection. They are refused while a mask has no windows, so set \
+window_count first. invert turns the whole mask round. \
+Only a clip's last enabled mask is drawn";
+
+/// Which of a key's parameters belong to which way of keying.
+const SCREEN_KEY_DOCUMENTATION: &str = "; key_* is an 8-bit BT.709 colour. method_token 0 keys by distance \
+from it with threshold, softness and spill. 1 takes a lit green, blue or red screen out with the screen_* \
+parameters and suits every new key: set key_* to the screen's own colour in the picture. removal is how much \
+screen light a pixel may hold before it is gone, softness the width of the edge, spill how much screen light \
+is taken off the subject, balance the tint left there. Neither set touches the other's";
+
+fn is_mask_window_parameter(parameter: &EffectParameterDescriptor) -> bool {
+    parameter.uniform == EffectUniform::MaskWindow
 }
 
 /// The canonical CC3 curves effect name, kept local so the compact-description
