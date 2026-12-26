@@ -1,8 +1,10 @@
 //! CC2 colour scopes and shot-matching evidence.
 //!
-//! The media backend supplies immutable monitor proofs. The editor and
+//! The media backend supplies immutable monitor and working proofs. The editor and
 //! agent share a read-only planner that turns scope statistics into explicit
 //! primary correction operations. The caller decides whether to submit them.
+
+mod hdr;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -36,8 +38,8 @@ const DEFAULT_PROXY_WIDTH: u32 = 512;
 const DEFAULT_HISTOGRAM_BINS: usize = 64;
 const MIN_HISTOGRAM_BINS: usize = 16;
 const MAX_HISTOGRAM_BINS: usize = 256;
-const DEFAULT_WAVEFORM_COLUMNS: usize = 64;
-const MAX_WAVEFORM_COLUMNS: usize = 256;
+const DEFAULT_WAVEFORM_COLUMNS: u16 = 64;
+const MAX_WAVEFORM_COLUMNS: u16 = 256;
 const MAX_VECTOR_BINS: usize = 64;
 /// The stable code published when a matte-scoped measurement cannot resolve the
 /// coverage it was asked to scope to (CC5 §4.3).
@@ -48,7 +50,7 @@ pub(crate) const MATTE_REGION_UNAVAILABLE: &str = "matte_region_unavailable";
 /// temporal sample budget, and the cap is enforced before any render.
 pub(crate) const MAX_SHOT_MATCH_CANDIDATES: usize = 16;
 
-/// The exact stage vocabulary this tool accepts.  The first entry is the
+/// Monitor stages accepted by the shot tools and video scopes.  The first entry is the
 /// canonical CC2 name; the second is Core's own serde alias for the same
 /// `ScopeStage::MonitoringPostComposite` value.  Nothing else is accepted:
 /// a friendly alias for a stage the backend cannot prove is a silent
@@ -109,9 +111,8 @@ pub(crate) struct VideoScopesV2Args {
     /// the immutable evidence snapshot must still be at this revision.
     #[serde(default)]
     pub expected_revision: Option<TimelineRevision>,
-    /// Named managed-pipeline stage.  Exactly one stage is provable today:
-    /// `monitoring_post_composite` (the tool also accepts the spelling
-    /// `monitoring/post-composite`). Anything else fails closed.
+    /// `monitoring_post_composite` (default, alias `monitoring/post-composite`) or
+    /// `post_grade_scene_float` (HDR working proof, full resolution only, in nits).
     #[serde(default = "default_scope_stage")]
     pub stage: String,
     /// One exact project frame.  Omit this when `range` or `frames` is used.
@@ -147,16 +148,15 @@ pub(crate) struct VideoScopesV2Args {
     /// Maximum proxy width.  It is ignored for full-resolution proofs.
     #[serde(default)]
     pub max_width: Option<u32>,
-    /// Histogram/vector bin count.  It is bounded and retained in the result.
+    /// Monitor bins range from 16 to 256. For HDR omit this field or use 257.
     #[serde(default)]
     pub bins: Option<u16>,
     /// Waveform/parade column count.  It is bounded and retained in the
     /// result.
     #[serde(default)]
     pub columns: Option<u16>,
-    /// Include the waveform/parade/vectorscope density grids.  They dominate
-    /// the payload, so they default to `true` only for this dedicated scope
-    /// tool.  Statistics, clipping, and histograms are always returned.
+    /// Include waveform and RGB parade grids (default true). Monitor scopes
+    /// also include the vectorscope. Statistics and histograms are always returned.
     #[serde(default)]
     pub include_grids: Option<bool>,
 }
@@ -479,14 +479,7 @@ impl SamplingResolution {
 #[derive(Debug, Clone)]
 struct ScopeRequest {
     stage: String,
-    frames: Vec<TimeCode>,
-    /// The half-open range the caller asked for, retained verbatim so the
-    /// response can distinguish it from the frames actually sampled.
-    requested_range: Option<(TimeCode, TimeCode)>,
-    /// The spacing actually used for a range, whether explicit or derived.
-    step_frames: Option<TimeCode>,
-    /// Whether `step_frames` came from the caller or from the bounded default.
-    step_source: &'static str,
+    selection: FrameSelection,
     roi: NormalizedRoi,
     /// CC5 §4.3: the matte the measurement was scoped to, `None` when
     /// unscoped.  Carried on the request so every response level can report it
@@ -494,7 +487,7 @@ struct ScopeRequest {
     matte_region: Option<MatteRegionArgs>,
     resolution: SamplingResolution,
     histogram_bins: usize,
-    waveform_columns: usize,
+    waveform_columns: u16,
     vector_bins: usize,
     include_grids: bool,
 }
@@ -546,15 +539,14 @@ impl ScopeError {
         Self::new("excessive_sample_request", message)
     }
 
-    fn unsupported_stage(stage: impl Into<String>) -> Self {
-        let stage = stage.into();
+    fn unsupported_stage(stage: &str, supported: &[&str]) -> Self {
         Self::new(
             "unsupported_stage",
             format!("named colour stage {stage:?} is not available from the managed monitor proof"),
         )
         .with_details(json!({
             "stage": stage,
-            "supported_stages": SUPPORTED_SCOPE_STAGES,
+            "supported_stages": supported,
             "default_stage": SUPPORTED_SCOPE_STAGES[0],
         }))
     }
@@ -630,7 +622,16 @@ pub(crate) fn video_scopes_v2(
     {
         return Err(ScopeError::stale(expected, revision));
     }
-    validate_stage(&args.stage)?;
+    if args.stage == kinewright_core::hdr_scopes::STAGE {
+        return hdr::scopes(document, revision, analysis, args);
+    }
+    if !SUPPORTED_SCOPE_STAGES.contains(&args.stage.as_str()) {
+        let [canonical, alias] = SUPPORTED_SCOPE_STAGES;
+        return Err(ScopeError::unsupported_stage(
+            &args.stage,
+            &[canonical, alias, kinewright_core::hdr_scopes::STAGE],
+        ));
+    }
     ensure_document_media_available(document, analysis)?;
     let request = build_scope_request(
         document,
@@ -688,7 +689,7 @@ pub(crate) fn analyze_color_shot(
         args.columns,
         args.include_grids.unwrap_or(false),
     )?;
-    ensure_frames_in_clip(&request.frames, clip, duration)?;
+    ensure_frames_in_clip(&request.selection.frames, clip, duration)?;
     let rendered = render_samples(document, analysis, &request)?;
     let evidence = measure_core_scopes(&request, &rendered)?;
     let value = scope_response(revision, document, &request, &rendered)?;
@@ -708,6 +709,26 @@ pub(crate) fn analyze_color_shot(
         "assumptions": assumptions(document, clip.asset, &request),
         "confidence": confidence(&evidence),
     }))
+}
+
+fn ensure_match_domain(document: &Document, clip: &Clip) -> Result<(), ScopeError> {
+    let management = &document.color_context.management;
+    let field = if management.working_reference.space == kinewright_core::WorkingSpace::Hdr2020 {
+        "working_space"
+    } else if document.asset(clip.asset).is_some_and(|asset| {
+        management
+            .resolve_source(asset)
+            .is_ok_and(|source| source.profile.is_hdr())
+    }) {
+        "source_profile"
+    } else {
+        return Ok(());
+    };
+    Err(ScopeError::new(
+        "scope_incomparable",
+        "Shot matching requires SDR footage on an SDR timeline.",
+    )
+    .with_details(json!({"field": field, "clip_id": clip.id.0, "asset_id": clip.asset.0})))
 }
 
 fn match_plan(
@@ -760,6 +781,7 @@ pub fn plan_measured_shot_match(
             return Err("Match requires full-resolution monitor frames without a matte.".into());
         }
         let clip = visual_clip(document, id).map_err(|error| error.to_string())?;
+        ensure_match_domain(document, clip).map_err(|error| error.to_string())?;
         let duration = document
             .clip_duration(clip)
             .map_err(|error| error.to_string())?;
@@ -825,6 +847,7 @@ pub(crate) fn plan_shot_match(
         ));
     }
     let reference_clip = visual_clip(document, reference.clip_id)?;
+    ensure_match_domain(document, reference_clip)?;
     ensure_clip_available(document, analysis, reference_clip)?;
     let reference_frame = reference
         .timecode
@@ -871,6 +894,7 @@ pub(crate) fn plan_shot_match(
             ));
         }
         let clip = visual_clip(document, candidate.clip_id)?;
+        ensure_match_domain(document, clip)?;
         ensure_clip_available(document, analysis, clip)?;
         let frame = candidate
             .timecode
@@ -1040,8 +1064,21 @@ fn validate_stage(stage: &str) -> Result<(), ScopeError> {
     if SUPPORTED_SCOPE_STAGES.contains(&stage) {
         Ok(())
     } else {
-        Err(ScopeError::unsupported_stage(stage.to_owned()))
+        Err(ScopeError::unsupported_stage(
+            stage,
+            &SUPPORTED_SCOPE_STAGES,
+        ))
     }
+}
+
+fn waveform_columns(columns: Option<u16>) -> Result<u16, ScopeError> {
+    let columns = columns.unwrap_or(DEFAULT_WAVEFORM_COLUMNS);
+    if !(1..=MAX_WAVEFORM_COLUMNS).contains(&columns) {
+        return Err(ScopeError::invalid_request(format!(
+            "columns must be 1..={MAX_WAVEFORM_COLUMNS}, got {columns}"
+        )));
+    }
+    Ok(columns)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1068,7 +1105,6 @@ fn build_scope_request(
         explicit_frames,
         step_frames,
     )?;
-    let frames = selection.frames;
     let roi = NormalizedRoi::validate(roi)?;
     let resolution = SamplingResolution::parse(resolution, proxy_sampling, max_width)?;
     let histogram_bins = match bins {
@@ -1083,22 +1119,11 @@ fn build_scope_request(
         Some(value) => usize::from(value),
         None => DEFAULT_HISTOGRAM_BINS,
     };
-    let waveform_columns = match columns {
-        Some(value) if value == 0 || usize::from(value) > MAX_WAVEFORM_COLUMNS => {
-            return Err(ScopeError::invalid_request(format!(
-                "columns must be 1..={MAX_WAVEFORM_COLUMNS}, got {value}"
-            )));
-        }
-        Some(value) => usize::from(value),
-        None => DEFAULT_WAVEFORM_COLUMNS,
-    };
+    let waveform_columns = waveform_columns(columns)?;
     let vector_bins = histogram_bins.min(MAX_VECTOR_BINS);
     Ok(ScopeRequest {
         stage: stage.to_owned(),
-        frames,
-        requested_range: range.map(|range| (range.start, range.end)),
-        step_frames: selection.step_frames,
-        step_source: selection.step_source,
+        selection,
         roi,
         matte_region,
         resolution,
@@ -1110,17 +1135,39 @@ fn build_scope_request(
 }
 
 /// The frames a request resolves to plus the spacing that produced them.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct FrameSelection {
+    requested_range: Option<(TimeCode, TimeCode)>,
     frames: Vec<TimeCode>,
     step_frames: Option<TimeCode>,
     step_source: &'static str,
 }
 
 impl FrameSelection {
+    fn value(&self) -> Value {
+        json!({
+            "frames": self.frames.iter().map(|frame| frame.0).collect::<Vec<_>>(),
+            "requested_range": self.requested_range.map_or(Value::Null, |(start, end)| json!({
+                "start": start.0,
+                "end": end.0,
+                "half_open": true,
+            })),
+            "sampled_frames": {
+                "first": self.frames.first().map_or(Value::Null, |frame| json!(frame.0)),
+                "last": self.frames.last().map_or(Value::Null, |frame| json!(frame.0)),
+                "count": self.frames.len(),
+            },
+            "step_frames": self.step_frames.map_or(Value::Null, |step| json!(step.0)),
+            "step_source": self.step_source,
+            "sample_count": self.frames.len(),
+            "maximum_samples": MAX_SCOPE_SAMPLES,
+        })
+    }
+
     fn explicit(frames: Vec<TimeCode>) -> Self {
         Self {
             frames,
+            requested_range: None,
             step_frames: None,
             step_source: "not_applicable",
         }
@@ -1234,6 +1281,7 @@ fn select_frames(
     }
     Ok(FrameSelection {
         frames,
+        requested_range: Some((range.start, range.end)),
         step_frames: Some(TimeCode(step)),
         step_source,
     })
@@ -1244,7 +1292,7 @@ fn render_samples(
     analysis: &dyn Analysis,
     request: &ScopeRequest,
 ) -> Result<Vec<RenderedSample>, ScopeError> {
-    request
+    request.selection
         .frames
         .iter()
         .map(|frame| {
@@ -1298,6 +1346,27 @@ fn render_samples(
         .collect()
 }
 
+fn matte_failure(error: &MediaError, frame: TimeCode, region: MatteRegionArgs) -> ScopeError {
+    ScopeError::new(
+        MATTE_REGION_UNAVAILABLE,
+        format!(
+            "could not render the matte proof for clip {} effect {} at project frame {frame}: {error}",
+            region.clip_id, region.effect_id
+        ),
+    )
+    .with_details(json!({
+        "field": "matte_region",
+        "observed": {
+            "clip_id": region.clip_id.0,
+            "effect_id": region.effect_id.0,
+            "project_frame": frame.0,
+            "message": error.to_string(),
+        },
+        "allowed": "an active matte-carrying colour node this build's renderer can proof",
+        "recovery_action": "Call inspect_grade_matte for the node's coverage, or drop matte_region; no population is invented here.",
+    }))
+}
+
 /// Build the CC5 §4.3 analysis-only frame copy a matte-scoped scope measures.
 ///
 /// The document, the render, and the layer alpha are never touched: the matte
@@ -1320,27 +1389,13 @@ fn apply_matte_region(
         return Ok((image, None));
     };
     let proof = analysis
-        .matte_proof_for_document(Arc::clone(document), frame, region.clip_id, region.effect_id)
-        .map_err(|error| {
-            ScopeError::new(
-                MATTE_REGION_UNAVAILABLE,
-                format!(
-                    "could not render the matte proof for clip {} effect {} at project frame {frame}: {error}",
-                    region.clip_id, region.effect_id
-                ),
-            )
-            .with_details(json!({
-                "field": "matte_region",
-                "observed": {
-                    "clip_id": region.clip_id.0,
-                    "effect_id": region.effect_id.0,
-                    "project_frame": frame.0,
-                    "message": error.to_string(),
-                },
-                "allowed": "an active matte-carrying colour node this build's renderer can proof",
-                "recovery_action": "Call inspect_grade_matte for the node's coverage, or drop matte_region; no population is invented here.",
-            }))
-        })?;
+        .matte_proof_for_document(
+            Arc::clone(document),
+            frame,
+            region.clip_id,
+            region.effect_id,
+        )
+        .map_err(|error| matte_failure(&error, frame, region))?;
     let covered_pixel_count = kinewright_core::matte_coverage_statistics(&proof.coverage)
         .map(|statistics| statistics.covered_pixel_count)
         .map_err(|error| {
@@ -1540,23 +1595,7 @@ fn scope_response(
         "resolution": request.resolution.value(),
         "full_resolution": !request.resolution.proxy,
         "roi": request.roi.value(),
-        "temporal": {
-            "frames": request.frames.iter().map(|frame| frame.0).collect::<Vec<_>>(),
-            "requested_range": request.requested_range.map_or(Value::Null, |(start, end)| json!({
-                "start": start.0,
-                "end": end.0,
-                "half_open": true,
-            })),
-            "sampled_frames": {
-                "first": request.frames.first().map_or(Value::Null, |frame| json!(frame.0)),
-                "last": request.frames.last().map_or(Value::Null, |frame| json!(frame.0)),
-                "count": request.frames.len(),
-            },
-            "step_frames": request.step_frames.map_or(Value::Null, |step| json!(step.0)),
-            "step_source": request.step_source,
-            "sample_count": request.frames.len(),
-            "maximum_samples": MAX_SCOPE_SAMPLES,
-        },
+        "temporal": request.selection.value(),
         "provenance": {
             "timeline_revision": revision.0,
             "document_resolution": {"width": document.resolution.0, "height": document.resolution.1},
@@ -1616,9 +1655,9 @@ fn measure_core_scopes(
 ) -> Result<ScopeEvidence, ScopeError> {
     let resolution = CoreScopeResolution::new(
         u16::try_from(request.histogram_bins).unwrap_or(u16::MAX),
-        u16::try_from(request.waveform_columns).unwrap_or(u16::MAX),
+        request.waveform_columns,
         256,
-        u16::try_from(request.waveform_columns).unwrap_or(u16::MAX),
+        request.waveform_columns,
         256,
         u16::try_from(request.vector_bins).unwrap_or(u16::MAX),
     )

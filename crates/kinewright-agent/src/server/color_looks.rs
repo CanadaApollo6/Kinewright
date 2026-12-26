@@ -1638,10 +1638,15 @@ impl KinewrightMcp {
         args: &VideoScopesV2Args,
     ) -> Result<CallToolResult, McpError> {
         let (revision, document) = self.snapshot()?;
+        let label = if args.stage == kinewright_core::hdr_scopes::STAGE {
+            "HDR scopes in nits"
+        } else {
+            "CC2 scopes"
+        };
         match video_scopes_v2(&document, revision, self.analysis.as_ref(), args) {
             Ok(value) => Ok(success_structured(
                 format!(
-                    "CC2 scopes at timeline revision {revision}: {} sample(s), stage={}",
+                    "{label} at timeline revision {revision}: {} sample(s), stage={}",
                     value["temporal"]["sample_count"], value["stage"]
                 ),
                 value,

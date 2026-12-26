@@ -223,6 +223,8 @@ fn matte_coverage_replaces_alpha_and_intersects_the_roi() {
     assert_eq!(meta["visible_pixel_count"], 2);
     assert_eq!(meta["transparent_pixel_count"], 2);
     assert_eq!(meta["matte_region"]["covered_pixel_count"], 4);
+    assert_eq!(meta["matte_region"]["clip"], 1);
+    assert_eq!(meta["matte_region"]["effect"], 1);
     assert_eq!(value["matte_region"], meta["matte_region"]);
     assert_eq!(
         value["sample_results"][0]["matte_region"],
@@ -309,6 +311,9 @@ fn invalid_second_proof_never_returns_a_partial_result() {
     let mut sdr = working(1.0);
     sdr.metadata.encoding = kinewright_core::WORKING_PROOF_ENCODING.into();
     assert_eq!(check(Ok(sdr)).details()["field"], "encoding");
+    let mut mislabeled = working(1.0);
+    mislabeled.metadata.stage = "monitoring_post_composite".into();
+    assert_eq!(check(Ok(mislabeled)).details()["field"], "stage");
     assert_eq!(
         check(Ok(working(f32::NAN))).code(),
         "non_finite_scope_sample"
@@ -418,4 +423,35 @@ fn registry_names_the_float_stage_and_its_units() {
     let description = scopes.description.as_deref().unwrap();
     assert!(description.contains("nits"));
     assert!(description.contains("257"));
+}
+
+#[test]
+fn empty_frames_do_not_invent_black_or_hide_visible_frames() {
+    let mut empty = working(0.0);
+    empty.image.pixels.fill(0.0);
+    let analysis = StubAnalysis {
+        working: BTreeMap::from([(TimeCode(0), Ok(empty)), (TimeCode(1), Ok(working(1.0)))]),
+        ..Default::default()
+    };
+    let document = hdr_document();
+    let args = json!({"frames":[0,1],"include_grids":false});
+    let result = scopes(&document, &analysis, args).unwrap();
+    assert_eq!(
+        result["sample_results"][0]["code"],
+        "empty_scope_population"
+    );
+    assert_eq!(
+        result["core_evidence"]["metadata"]["visible_pixel_count"],
+        2
+    );
+    let mean = result["core_evidence"]["statistics"]["luma"]["mean_nits"]
+        .as_f64()
+        .unwrap();
+    assert!((mean - 203.0).abs() < 0.5);
+    assert_eq!(
+        scopes(&document, &analysis, json!({"frame":0}))
+            .unwrap_err()
+            .code(),
+        "empty_scope_population"
+    );
 }

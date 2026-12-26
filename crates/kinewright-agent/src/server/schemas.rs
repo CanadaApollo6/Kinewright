@@ -2139,7 +2139,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "get_video_scopes_v2",
-            "Measure bounded CC2 waveform, RGB parade, vectorscope, histogram, clipping, and gamut evidence at an explicit named monitoring stage. Full-resolution managed monitor proofs are the default; proxy sampling requires an explicit opt-in and is labeled in provenance. Requests support a half-open range with a positive step or explicit project frames plus a normalized geometric ROI, and fail closed on unsupported stages, unavailable media, invalid bounds, stale revisions, or excessive samples.",
+            "Measure waveform, RGB parade, histograms and statistics for frames or a half-open range, optionally within an ROI or matte. The default monitoring_post_composite stage includes clipping and vectorscope data. Only monitor scopes allow explicit proxy sampling. On HDR timelines request post_grade_scene_float for full-resolution working light in nits at project white and peak, with 257 histogram bins.",
             schema_object::<VideoScopesV2Args>(),
         )
         .with_annotations(read_only()),
