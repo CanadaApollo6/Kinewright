@@ -2992,6 +2992,8 @@ mod tests {
         test_support::{GeneratedMedia, TempDirectory, single_clip_document},
     };
 
+    mod cc8_integration;
+
     #[test]
     fn cc8_video_cache_includes_each_interpretation_input() {
         use kinewright_core::{
