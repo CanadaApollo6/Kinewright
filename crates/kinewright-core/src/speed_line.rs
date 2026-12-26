@@ -374,7 +374,17 @@ impl SpeedLine {
                 self.divisor = clock.divisor;
                 clock.position(at)?
             } else if line.fractions.is_some() {
-                line.split_position(TimeCode(at))
+                let (place, remainder, factor) = line.inserted_position(TimeCode(at))?;
+                if factor > 1 {
+                    self.divisor = self.divisor.checked_mul(factor)?;
+                    for knot in &mut self.knots {
+                        knot.remainder *= factor;
+                    }
+                }
+                (place, remainder)
+            } else if self.clock.is_some_and(|clock| clock.matches_rounded(&line)) {
+                let ends = [line.curve.keyframes[0], *line.curve.keyframes.last()?];
+                (source_position_up(&ends, at), 0)
             } else {
                 (source_position_up(&self.keys(), at), 0)
             };
@@ -525,7 +535,10 @@ impl SpeedLine {
             return false;
         }
         // Solving again from a rounded point can move the two outer keys.
-        if self.clock.is_some_and(|clock| clock.matches(&self.whole())) {
+        if self.clock.is_some_and(|clock| {
+            let line = self.whole();
+            clock.matches(&line) || clock.matches_rounded(&line)
+        }) {
             self.knots.remove(index);
             self.stretches.remove(index);
             return true;
@@ -875,11 +888,6 @@ impl SpeedLine {
 
     /// Work out where every knot lands, outwards from the clip's first frame.
     fn solve(&mut self) {
-        // A speed change draws new segments in whole thousandths.
-        self.divisor = 1;
-        for knot in &mut self.knots {
-            knot.remainder = 0;
-        }
         let old = self.knots.clone();
         let anchor = (old.partition_point(|knot| knot.at <= 0)).saturating_sub(1);
         let duration = self.duration;
@@ -920,6 +928,9 @@ impl SpeedLine {
             place = self.within(place + travel);
             self.knots[next].at = self.knots[index].at + frames;
             self.knots[next].place = rounded_up(place, unit);
+            if !matches!(self.stretches[index], Stretch::Kept(_)) {
+                self.knots[next].remainder = 0;
+            }
         }
         let after = self.duration;
         if let Some(last) = old.iter().rposition(|knot| knot.at <= after) {
@@ -953,6 +964,9 @@ impl SpeedLine {
             place = self.within(place - travel);
             self.knots[index].at = self.knots[next].at - frames;
             self.knots[index].place = rounded_up(place, unit);
+            if !matches!(self.stretches[index], Stretch::Kept(_)) {
+                self.knots[index].remainder = 0;
+            }
         }
     }
 
@@ -1046,7 +1060,11 @@ impl SpeedLine {
             .take(curve.keyframes.len())
             .map(|knot| knot.remainder);
         TimeRemap {
-            fractions: crate::TimeRemapFractions::for_points(self.divisor, parts),
+            fractions: crate::TimeRemapFractions::for_stretches(
+                &curve.keyframes,
+                self.divisor,
+                parts,
+            ),
             curve,
             duration: TimeCode(self.duration),
             sampling: self.sampling,

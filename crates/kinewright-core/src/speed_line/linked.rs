@@ -338,7 +338,9 @@ impl SpeedLine {
     fn only_points(&self, was: &Self, remap: &TimeRemap) -> bool {
         remap.duration == was.duration()
             && remap.sampling == was.sampling
-            && self.clock.is_some_and(|clock| clock.matches(remap))
+            && self
+                .clock
+                .is_some_and(|clock| clock.matches(remap) || clock.matches_rounded(remap))
     }
 
     /// Copy the times of unchanged points. Scaling their rounded source

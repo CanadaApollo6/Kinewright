@@ -1495,7 +1495,7 @@ fn speed_prefix_opens_a_rounded_line_with_its_original_source_cut() {
     let before = document.clone();
     // Rounded positions saved at 30000/1001 fps on a 24 fps timeline.
     document.tracks[0].clips[0].time_remap = Some(Box::new(line(
-        &[(-17, -1228), (79, 118652), (177, 241029)],
+        &[(-17, -1228), (79, 118_652), (177, 241_029)],
         160,
     )));
     let mut reopened: Document =

@@ -60,6 +60,27 @@ pub struct TimeRemapFractions {
 }
 
 impl TimeRemapFractions {
+    // Only a straight segment uses fractions. A point at the boundary
+    // of a ramp still belongs to the straight line on its other side.
+    fn on_line(keys: &[Keyframe], index: usize) -> bool {
+        (index > 0 && keys[index - 1].interpolation == KeyframeInterpolation::Linear)
+            || (index + 1 < keys.len()
+                && keys[index].interpolation == KeyframeInterpolation::Linear)
+    }
+
+    pub(super) fn for_stretches(
+        keys: &[Keyframe],
+        divisor: u64,
+        parts: impl Iterator<Item = u64>,
+    ) -> Option<Box<Self>> {
+        Self::for_points(
+            divisor,
+            parts
+                .enumerate()
+                .map(|(i, p)| if Self::on_line(keys, i) { p } else { 0 }),
+        )
+    }
+
     pub(super) fn for_points(
         divisor: u64,
         remainders: impl Iterator<Item = u64>,
@@ -222,6 +243,34 @@ impl SourceClock {
         ))
     }
 
+    // Early speed lines rounded the outside positions up, then sampled
+    // their straight chord for each added point. Recognise only that exact
+    // construction, so the original unplayed cut can still be reopened.
+    pub(super) fn matches_rounded(self, remap: &TimeRemap) -> bool {
+        let [first, points @ .., last] = remap.curve.keyframes.as_slice() else {
+            return false;
+        };
+        let rounds_to = |key: &Keyframe| {
+            self.position(key.at.0).is_some_and(|(value, part)| {
+                value.checked_add(i64::from(part != 0)) == Some(key.value)
+            })
+        };
+        remap.fractions.is_none()
+            && first.at < TimeCode::ZERO
+            && last.at >= remap.duration
+            && first.value < last.value
+            && rounds_to(first)
+            && rounds_to(last)
+            && remap
+                .curve
+                .keyframes
+                .iter()
+                .all(|k| k.interpolation == KeyframeInterpolation::Linear)
+            && points
+                .iter()
+                .all(|k| k.value == source_position_up(&[*first, *last], k.at.0))
+    }
+
     pub(super) fn matches(self, remap: &TimeRemap) -> bool {
         let keys = &remap.curve.keyframes;
         let [first, .., last] = keys.as_slice() else {
@@ -255,7 +304,8 @@ impl Clip {
             return false;
         };
         map_source_range_to_project(self.source_range.clone(), rate, fps) == Ok(remap.duration)
-            && SourceClock::new(self, source, fps).is_some_and(|clock| clock.matches(remap))
+            && SourceClock::new(self, source, fps)
+                .is_some_and(|clock| clock.matches(remap) || clock.matches_rounded(remap))
     }
 
     /// Whether the clip plays its source at its natural speed throughout. One
@@ -365,16 +415,40 @@ impl TimeRemap {
     }
 
     pub(super) fn split_position(&self, local: TimeCode) -> (i64, u64) {
+        let (place, part, ..) = self.position_with_residue(local);
+        (place, part)
+    }
+
+    // Splitting a segment can require a finer unit than either endpoint.
+    // Return the multiplier for the existing divisor along with the new key.
+    pub(super) fn inserted_position(&self, at: TimeCode) -> Option<(i64, u64, u64)> {
+        let (place, part, residue, span) = self.position_with_residue(at);
+        let common = crate::audible::gcd(residue, span);
+        let factor = span / common;
+        let unit = self.fractions.as_ref()?.divisor;
+        unit.checked_mul(factor)?;
+        Some((place, part * factor + residue / common, factor))
+    }
+
+    // Whole thousandths, whole units of the stored divisor, and the
+    // remaining fraction of one such unit. Playback needs only the first.
+    fn position_with_residue(&self, local: TimeCode) -> (i64, u64, u64, u64) {
         let keys = &self.curve.keyframes;
         let Some(parts) = self.fractions.as_deref() else {
-            return (source_position(keys, local.0), 0);
+            return (source_position(keys, local.0), 0, 0, 1);
         };
         let next = keys.partition_point(|key| key.at <= local);
         if next == 0 || next == keys.len() {
             let i = next.saturating_sub(1);
-            return (keys[i].value, parts.remainders[i]);
+            return (keys[i].value, parts.remainders[i], 0, 1);
         }
         let (left, right) = (keys[next - 1], keys[next]);
+        if left.at == local {
+            return (left.value, parts.remainders[next - 1], 0, 1);
+        }
+        if left.interpolation != KeyframeInterpolation::Linear {
+            return (source_position(keys, local.0), 0, 0, 1);
+        }
         let span = i128::from(right.at.0 - left.at.0);
         let at = i128::from(local.0 - left.at.0);
         // Divide the whole thousandths first. Only the remainder (at
@@ -388,6 +462,8 @@ impl TimeRemap {
         (
             left.value + i64::try_from(moved).expect("between the two source positions"),
             u64::try_from(rest / span % unit).expect("less than one unit"),
+            u64::try_from(rest % span).expect("less than one span"),
+            u64::try_from(span).expect("positive frame count"),
         )
     }
 
@@ -428,9 +504,11 @@ impl TimeRemap {
             {
                 return Err("each speed point needs a fraction between zero and one");
             }
-            if keys
+            if parts
+                .remainders
                 .iter()
-                .any(|key| key.interpolation != KeyframeInterpolation::Linear)
+                .enumerate()
+                .any(|(index, &part)| part != 0 && !TimeRemapFractions::on_line(keys, index))
             {
                 return Err("fractional source positions require straight speed segments");
             }
