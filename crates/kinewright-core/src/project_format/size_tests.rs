@@ -800,3 +800,75 @@ fn a_shape_animated_in_the_same_pixels_is_absent_from_the_resize_report() {
         }
     }
 }
+
+fn assert_shape_moves_between_samples(
+    transform: Effect,
+    last: i64,
+    width: u32,
+    witness: i64,
+    x: [i64; 2],
+) {
+    let report = |transform| {
+        let mut clip = at_start(
+            1,
+            ClipContent::Shape(ShapeKind::Rectangle),
+            0,
+            vec![effect("shape", &[]), transform],
+        );
+        clip.source_range.end = TimeCode(last + 1);
+        let document = stack(vec![clip]);
+        size_change(&document, (width, 1080), false).placed
+    };
+    for frame in [0, last / 2, last] {
+        assert!(report(transform.evaluated_at(TimeCode(frame))).is_empty());
+    }
+    let frozen = report(transform.evaluated_at(TimeCode(witness)));
+    assert_eq!(frozen.len(), 1);
+    assert_eq!(frozen[0].position, x.map(|offset| [offset, 0]));
+
+    let placed = report(transform);
+    assert_eq!(placed.len(), 1);
+    assert_eq!(placed[0].position, [[0, 0]; 2]);
+    assert_eq!(placed[0].size, [[432, 432]; 2]);
+    assert!(placed[0].moves);
+}
+
+#[test]
+fn a_shape_turning_twice_about_an_offset_anchor_moves_in_a_wider_frame() {
+    let pivot = effect("transform", &[("anchor_x_basis_points", 4_000)]);
+    let turn = keyed(pivot, "rotation_centidegrees", [-36_000, 36_000]);
+    assert_shape_moves_between_samples(turn, 40, 2560, 10, [-384, -512]);
+}
+
+#[test]
+fn a_shape_can_move_one_pixel_only_between_samples() {
+    let mut slide = keyed(effect("transform", &[]), "x_basis_points", [0, 8]);
+    slide.keyframes.get_mut("x_basis_points").unwrap().keyframes[1].at = TimeCode(8);
+    assert_shape_moves_between_samples(slide, 8, 2400, 7, [1, 2]);
+}
+
+#[test]
+fn a_wider_frame_only_moves_the_shape_if_its_parent_moves_horizontally() {
+    let child_placement = |axis| {
+        let parent = solid(1, vec![keyed(effect("transform", &[]), axis, [0, 10])]);
+        let mut child = at_start(
+            2,
+            ClipContent::Shape(ShapeKind::Rectangle),
+            0,
+            vec![effect("shape", &[])],
+        );
+        child.parent = Some(Box::new(crate::ParentLink {
+            clip: Some(ClipId(1)),
+            ..crate::ParentLink::default()
+        }));
+        let document = stack(vec![parent, child]);
+        size_change(&document, (2560, 1080), false)
+            .placed
+            .into_iter()
+            .find(|placed| placed.clip == ClipId(2))
+    };
+    let horizontal = child_placement("x_percent").unwrap();
+    assert_eq!(horizontal.position, [[0, 0]; 2]);
+    assert!(horizontal.moves);
+    assert_eq!(child_placement("y_percent"), None);
+}
