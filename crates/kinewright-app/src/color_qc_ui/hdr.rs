@@ -94,9 +94,11 @@ pub(super) fn measure(
     cancelled: &ExportCancellation,
 ) -> Result<Box<Measurement>, WorkerError> {
     source.check(analysis)?;
-    let super::SharedProof { proof, domains } =
+    let super::SharedProof { proof, domains, .. } =
         cache.read_with(key.proof_key(), Some(source), || {
-            analysis.working_proof_with_domains_for_document(Arc::clone(document), key.frame)
+            analysis
+                .working_proof_with_domains_for_document(Arc::clone(document), key.frame)
+                .map(super::SharedProof::hdr)
         })?;
     if cancelled.is_cancelled() {
         return Err(MediaError::Cancelled.into());

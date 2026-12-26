@@ -27,9 +27,9 @@ use eframe::egui;
 use kinewright_core::{
     Analysis, ClipId, ColorQcCheck, ColorQcReport, ColorQcRequest, DeliveryEncodeDepth,
     DeliveryLane, Document, EffectId, ExportCancellation, IncidentObservation, IncidentSubject,
-    MatteRegionDescription, MatteRegionScope, MediaError, QaSeverity, TimeCode, TimelineRevision,
-    WorkingProof, WorkingProofMetadata, WorkingSpace, delivery_color_for_depth,
-    matte_coverage_statistics, measure_color_qc,
+    InputTransformReport, MatteRegionDescription, MatteRegionScope, MediaError, NodeDomainReport,
+    QaSeverity, TimeCode, TimelineRevision, WorkingProof, WorkingProofMetadata, WorkingSpace,
+    delivery_color_for_depth, matte_coverage_statistics, measure_color_qc,
 };
 
 use crate::{
@@ -99,12 +99,29 @@ struct CachedProof {
     read: SharedProof,
 }
 
-pub(crate) type Readout = (WorkingProof, Option<Vec<kinewright_core::NodeDomainReport>>);
-
 #[derive(Clone)]
-struct SharedProof {
+pub(crate) struct SharedProof {
     proof: Arc<WorkingProof>,
-    domains: Option<Arc<[kinewright_core::NodeDomainReport]>>,
+    domains: Option<Arc<[NodeDomainReport]>>,
+    inputs: Option<Arc<[InputTransformReport]>>,
+}
+
+impl SharedProof {
+    fn sdr((proof, inputs): (WorkingProof, Option<Vec<InputTransformReport>>)) -> Self {
+        Self {
+            proof: Arc::new(proof),
+            domains: None,
+            inputs: inputs.map(Into::into),
+        }
+    }
+
+    fn hdr((proof, domains): (WorkingProof, Option<Vec<NodeDomainReport>>)) -> Self {
+        Self {
+            proof: Arc::new(proof),
+            domains: domains.map(Into::into),
+            inputs: None,
+        }
+    }
 }
 
 impl std::fmt::Debug for WorkingProofCache {
@@ -134,14 +151,20 @@ impl WorkingProofCache {
         document: Arc<Document>,
         key: WorkingProofKey,
     ) -> Result<Arc<WorkingProof>, MediaError> {
+        self.measurement(source, document, key)
+            .map(|read| read.proof)
+    }
+
+    fn measurement(
+        &self,
+        source: &dyn ColorQcSource,
+        document: Arc<Document>,
+        key: WorkingProofKey,
+    ) -> Result<SharedProof, MediaError> {
         let binding = source.checked_binding()?;
-        let proof = self
-            .read_with(key, binding, move || {
-                source.read_with_domains(document, key)
-            })?
-            .proof;
+        let read = self.read_with(key, binding, move || source.read_proof(document, key))?;
         source.checked_binding()?;
-        Ok(proof)
+        Ok(read)
     }
 
     /// Drop the stored proof when it no longer describes the editor context.
@@ -166,21 +189,24 @@ impl WorkingProofCache {
     }
 
     /// The proof for `key`, rendered by `render` only if nobody has one.
+    #[cfg(test)]
     fn proof_with(
         &self,
         key: WorkingProofKey,
         binding: Option<&hdr::Source>,
         render: impl FnOnce() -> Result<WorkingProof, MediaError>,
     ) -> Result<Arc<WorkingProof>, MediaError> {
-        self.read_with(key, binding, || render().map(|proof| (proof, None)))
-            .map(|read| read.proof)
+        self.read_with(key, binding, || {
+            render().map(|proof| SharedProof::sdr((proof, None)))
+        })
+        .map(|read| read.proof)
     }
 
     fn read_with(
         &self,
         key: WorkingProofKey,
         binding: Option<&hdr::Source>,
-        render: impl FnOnce() -> Result<Readout, MediaError>,
+        render: impl FnOnce() -> Result<SharedProof, MediaError>,
     ) -> Result<SharedProof, MediaError> {
         let mut entry = self.entry.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(stored) = entry.as_ref()
@@ -189,11 +215,7 @@ impl WorkingProofCache {
         {
             return Ok(stored.read.clone());
         }
-        let (proof, domains) = render()?;
-        let read = SharedProof {
-            proof: Arc::new(proof),
-            domains: domains.map(Into::into),
-        };
+        let read = render()?;
         *entry = Some(CachedProof {
             key,
             binding: binding.cloned(),
@@ -225,12 +247,13 @@ pub(crate) trait ColorQcSource: Send + Sync + 'static {
         key: WorkingProofKey,
     ) -> Result<WorkingProof, MediaError>;
 
-    fn read_with_domains(
+    fn read_proof(
         &self,
         document: Arc<Document>,
         key: WorkingProofKey,
-    ) -> Result<Readout, MediaError> {
-        self.working_proof(document, key).map(|proof| (proof, None))
+    ) -> Result<SharedProof, MediaError> {
+        self.working_proof(document, key)
+            .map(|proof| SharedProof::sdr((proof, None)))
     }
 
     /// The report, its per-node attribution, and the provenance of the render
@@ -284,18 +307,21 @@ impl ColorQcSource for AnalysisColorQcSource {
             .working_proof_for_document(document, key.frame)
     }
 
-    fn read_with_domains(
+    fn read_proof(
         &self,
         document: Arc<Document>,
         key: WorkingProofKey,
-    ) -> Result<Readout, MediaError> {
+    ) -> Result<SharedProof, MediaError> {
         if document.color_context.management.working_reference.space
             == kinewright_core::WorkingSpace::Hdr2020
         {
             self.analysis
                 .working_proof_with_domains_for_document(document, key.frame)
+                .map(SharedProof::hdr)
         } else {
-            self.working_proof(document, key).map(|proof| (proof, None))
+            self.analysis
+                .working_proof_with_inputs_for_document(document, key.frame)
+                .map(SharedProof::sdr)
         }
     }
 
@@ -378,22 +404,35 @@ impl Analysis for BaselineProofAnalysis {
         document: Arc<Document>,
         at: TimeCode,
     ) -> Result<WorkingProof, MediaError> {
-        let proof = if at == self.key.frame && Arc::ptr_eq(&document, &self.document) {
-            let inner = Arc::clone(&self.inner);
-            let shared = self
-                .cache
-                .proof_with(self.key, self.binding.as_ref(), move || {
-                    inner.working_proof_for_document(document, at)
-                })?;
-            (*shared).clone()
-        } else {
-            self.inner.working_proof_for_document(document, at)?
-        };
-        let mut baseline = self.baseline.lock().unwrap_or_else(PoisonError::into_inner);
-        if baseline.is_none() {
-            *baseline = Some(proof.metadata.clone());
+        if at == self.key.frame && Arc::ptr_eq(&document, &self.document) {
+            return self
+                .working_proof_with_inputs_for_document(document, at)
+                .map(|(proof, _)| proof);
         }
-        Ok(proof)
+        self.inner.working_proof_for_document(document, at)
+    }
+
+    fn working_proof_with_inputs_for_document(
+        &self,
+        document: Arc<Document>,
+        at: TimeCode,
+    ) -> Result<(WorkingProof, Option<Vec<InputTransformReport>>), MediaError> {
+        if at != self.key.frame || !Arc::ptr_eq(&document, &self.document) {
+            return self
+                .inner
+                .working_proof_with_inputs_for_document(document, at);
+        }
+        let shared = self.cache.read_with(self.key, self.binding.as_ref(), || {
+            self.inner
+                .working_proof_with_inputs_for_document(document, at)
+                .map(SharedProof::sdr)
+        })?;
+        let mut baseline = self.baseline.lock().unwrap_or_else(PoisonError::into_inner);
+        *baseline = Some(shared.proof.metadata.clone());
+        Ok((
+            (*shared.proof).clone(),
+            shared.inputs.map(|rows| rows.to_vec()),
+        ))
     }
 
     fn probe(&self, path: &std::path::Path) -> Result<kinewright_core::MediaAsset, MediaError> {
@@ -1215,11 +1254,12 @@ fn measure_on_worker(
             .measure_with_nodes(document, proof_key, &request)
             .map_err(WorkerError::from)?
     } else {
-        let proof = cache
-            .proof(source, document, proof_key)
+        let SharedProof { proof, inputs, .. } = cache
+            .measurement(source, document, proof_key)
             .map_err(WorkerError::from)?;
-        let report =
+        let mut report =
             measure_color_qc(&proof, &request).map_err(|error| WorkerError::Media(error.into()))?;
+        report.input_transforms = inputs.unwrap_or_default().to_vec();
         (report, proof.metadata.clone())
     };
     Ok(Box::new(ColorQcMeasurement {
@@ -1528,6 +1568,7 @@ const fn delivery_depth_label(depth: DeliveryEncodeDepth) -> &'static str {
 pub(crate) fn color_qc_sections(ui: &mut egui::Ui, measurement: &ColorQcMeasurement) {
     let report = &measurement.report;
     region_line(ui, report);
+    input_section(ui, &report.input_transforms);
     range_section(ui, report);
     gamut_section(ui, report);
     skin_section(
@@ -1539,6 +1580,33 @@ pub(crate) fn color_qc_sections(ui: &mut egui::Ui, measurement: &ColorQcMeasurem
     nodes_section(ui, report);
     exceptions_section(ui, report);
     provenance_footer(ui, measurement);
+}
+
+fn input_section(ui: &mut egui::Ui, inputs: &[InputTransformReport]) {
+    if inputs.is_empty() {
+        return;
+    }
+    section_heading(ui, "HDR INPUTS");
+    for row in inputs {
+        ui.label(format!(
+            "Asset {} · frame {} · {} source pixels",
+            row.asset.0, row.source_frame.0, row.decoded_pixels
+        ));
+        ui.monospace(format!(
+            "Clipped channels {} / {}",
+            row.clipped_channels,
+            row.decoded_pixels.saturating_mul(3)
+        ));
+        if row.below_black_channels > 0 {
+            ui.monospace(format!("Channels below black {}", row.below_black_channels));
+        }
+        if row.compressed_pixels > 0 || row.clamped_luma_pixels > 0 {
+            ui.monospace(format!(
+                "Gamut compressed {} · Luma clamped {}",
+                row.compressed_pixels, row.clamped_luma_pixels
+            ));
+        }
+    }
 }
 
 fn section_heading(ui: &mut egui::Ui, title: &str) {

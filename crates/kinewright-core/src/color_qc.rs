@@ -667,6 +667,10 @@ pub struct ColorQcReport {
     pub skin: Option<SkinDiagnostics>,
     pub tags: Option<DeliveryTagCheck>,
     pub nodes: Option<ColorQcNodeContributions>,
+    /// HDR inputs decoded for this SDR baseline, before compositing or cropping.
+    /// Each row counts its entire source raster, independently of the QC region.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_transforms: Vec<crate::InputTransformReport>,
     pub exceptions: Vec<ColorQcException>,
     /// No `Error`-severity exception. Warnings do not clear it: a blown
     /// highlight is frequently a deliberate creative choice, while a mis-tagged
@@ -993,6 +997,7 @@ pub fn measure_color_qc(
         skin,
         tags,
         nodes: None,
+        input_transforms: Vec::new(),
         exceptions: Vec::new(),
         technical_pass: true,
         evidence_only: true,

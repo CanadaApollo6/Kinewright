@@ -189,10 +189,12 @@ pub(crate) fn get_color_qc(
         nodes::measure_color_qc_with_nodes(analysis, document, at, &request)
             .map_err(|error| media_refusal(&error, "per_node"))?
     } else {
-        let proof = analysis
-            .working_proof_for_document(Arc::clone(document), at)
+        let (proof, inputs) = analysis
+            .working_proof_with_inputs_for_document(Arc::clone(document), at)
             .map_err(|error| media_refusal(&error, "working_proof"))?;
-        measure_color_qc(&proof, &request).map_err(|error| qc_refusal(&error))?
+        let mut report = measure_color_qc(&proof, &request).map_err(|error| qc_refusal(&error))?;
+        report.input_transforms = inputs.unwrap_or_default();
+        report
     };
     Ok(response(revision, &report, &checks, depth, per_node))
 }
@@ -206,6 +208,10 @@ fn response(
     depth: DeliveryEncodeDepth,
     per_node: bool,
 ) -> Value {
+    let mut assumptions = assumptions(checks, depth, per_node);
+    if !report.input_transforms.is_empty() {
+        assumptions.push("HDR input counts cover each decoded source frame before scaling, compositing or ROI selection. Channel counts use three channels per decoded pixel.".to_owned());
+    }
     json!({
         "timeline_revision": revision.0,
         "evidence_only": true,
@@ -213,7 +219,7 @@ fn response(
         "stage": WORKING_PROOF_STAGE,
         "full_resolution": report.full_resolution,
         "report": report,
-        "assumptions": assumptions(checks, depth, per_node),
+        "assumptions": assumptions,
         "exceptions": report.exceptions,
     })
 }
