@@ -16,7 +16,7 @@ use crate::{
     mask_window_parameter_names, matte_window_parameter_names, title_layout,
     window_count_parameter,
 };
-use carried::{Carried, carried, first_frame};
+use carried::{Carriers, carried, carrier_at, refitted, uses_resized_side};
 use mattes::{MattePair, matte_groups, matte_pairs};
 
 const SHAPE: &str = "target_aspect_basis_points";
@@ -105,7 +105,8 @@ pub fn size_change(document: &Document, to: (u32, u32), keep_shapes: bool) -> Si
         }
     }
     let mut after = Vec::with_capacity(layers.len());
-    let carried = carried(document, to, keep_shapes);
+    let fitted = refitted(document, to, keep_shapes);
+    let parents = carried(document, fitted.as_ref().unwrap_or(document), to);
     for layer in &layers {
         let remedy = remedies.get(&layer.key());
         if remedy.is_some() {
@@ -119,7 +120,11 @@ pub fn size_change(document: &Document, to: (u32, u32), keep_shapes: bool) -> Si
             remedy.apply(&mut clip);
         }
         if layer.resized() {
-            (change.placed).extend(layer.placed(&clip, carried.get(&layer.key())));
+            let chain = clip
+                .parent
+                .as_ref()
+                .and_then(|_| parents.get(&layer.timeline.id));
+            (change.placed).extend(layer.placed(&clip, chain));
         }
         let cannot_crop = keep_shapes && matches!(remedy, Some(Err(_)));
         for check in layer.checks(&clip, cannot_crop) {
@@ -156,7 +161,7 @@ pub fn layer_places(
         let parents = Parents::of(timeline, wanted.iter().copied());
         for clip in wanted {
             let view = View::of(clip, TimeCode::ZERO);
-            let by = first_frame(&parents, clip, timeline.resolution);
+            let by = carrier_at(&parents, clip, TimeCode::ZERO);
             places.insert(
                 clip.id,
                 view.place(clip, TimeCode::ZERO, timeline.resolution, by),
@@ -348,16 +353,15 @@ impl Layer<'_> {
         View::of(clip, at).map(shape(self.picture[size]), pixels(self.frame[size]))
     }
 
-    fn placed(&self, after: &Clip, carried: Option<&Carried>) -> Option<PlacedLayer> {
+    fn placed(&self, after: &Clip, parents: Option<&Carriers<'_>>) -> Option<PlacedLayer> {
         let views = [self.clip, after].map(|clip| View::of(clip, TimeCode::ZERO));
         let is_shape = matches!(self.clip.content, ClipContent::Shape(_));
-        let parent_moves = carried.is_some_and(|parent| parent.moves);
+        let parent_moves = parents.is_some_and(|pair| pair[0].above(self.clip).any(moves));
         let moves =
             parent_moves || moves(self.clip) || (is_shape && drawing_curves(self.clip).any(varies));
-        if !moves && !is_shape && carried.is_none() && views.iter().all(View::fills_the_frame) {
+        if !moves && !is_shape && parents.is_none() && views.iter().all(View::fills_the_frame) {
             return None;
         }
-        let by = carried.map_or([Affine::NOTHING; 2], |carried| carried.by);
         let places = |at| {
             [0, 1].map(|index| {
                 let view = if at == TimeCode::ZERO {
@@ -365,21 +369,20 @@ impl Layer<'_> {
                 } else {
                     View::of([self.clip, after][index], at)
                 };
-                view.place(self.clip, at, self.frame[index], by[index])
+                let by = parents.map_or(Affine::NOTHING, |pair| {
+                    carrier_at(&pair[index], self.clip, at)
+                });
+                view.place(self.clip, at, self.frame[index], by)
             })
         };
         let [old, new] = places(TimeCode::ZERO);
-        // A shape can start at zero width and grow differently after a crop.
-        // Conversely, a wider frame can keep the same short side and leave
-        // every keyed size unchanged. Still report its first-frame values.
         let differs_later = || {
             is_shape
                 && moves
-                && (parent_moves
-                    || shape_frames(self.clip).any(|at| {
-                        let [before, resized] = places(at);
-                        before != resized
-                    }))
+                && self.shape_changes(parents, |at| {
+                    let [before, resized] = places(at);
+                    before != resized
+                })
         };
         (old != new || differs_later()).then_some(PlacedLayer {
             timeline: self.timeline.id,
@@ -388,6 +391,69 @@ impl Layer<'_> {
             size: [old.1, new.1],
             moves,
         })
+    }
+
+    /// Without a crop, a drawing uses the short side. Only offsets and
+    /// off-centre anchors use the individual sides, even through a rotation.
+    fn shape_changes(
+        &self,
+        parents: Option<&Carriers<'_>>,
+        differs: impl Fn(TimeCode) -> bool,
+    ) -> bool {
+        const MAX_FRAMES: usize = 512;
+        let [(width, height), (new_width, new_height)] = self.frame;
+        let family = || {
+            std::iter::once(self.clip).chain(
+                parents
+                    .into_iter()
+                    .flat_map(|pair| pair[0].above(self.clip)),
+            )
+        };
+        let resized = [width != new_width, height != new_height];
+        let refitted = parents.is_some_and(|[old, new]| {
+            old.above(self.clip)
+                .zip(new.above(self.clip))
+                .any(|(a, b)| view_effects(a, "transform").ne(view_effects(b, "transform")))
+        });
+        if width.min(height) == new_width.min(new_height)
+            && !refitted
+            && view_effects(self.clip, "reframe").next().is_none()
+            && !family().any(|clip| uses_resized_side(clip, resized))
+        {
+            return false;
+        }
+
+        let duration = self.timeline.clip_duration(self.clip).unwrap_or_default();
+        let last = (duration.0 - 1).max(0);
+        let drawing = drawing_curves(self.clip).map(|curve| (0, curve));
+        let transforms = family().flat_map(|clip| {
+            let shift = clip.timeline_start.0 - self.clip.timeline_start.0;
+            view_curves(clip, "transform").map(move |curve| (shift, curve))
+        });
+        let mut checked = BTreeSet::new();
+        for (shift, curve) in drawing.chain(transforms) {
+            let local = |at: TimeCode| at.0.saturating_add(shift).clamp(0, last);
+            for keys in curve.keyframes.windows(2) {
+                let start = local(keys[0].at);
+                let end = local(keys[1].at);
+                if keys[0].value == keys[1].value || start >= end {
+                    continue;
+                }
+                let first = if keys[0].interpolation == crate::KeyframeInterpolation::Hold {
+                    end
+                } else {
+                    start + 1
+                };
+                // A rounded pixel can differ for a single frame. Report an
+                // unresolved animation rather than miss it or walk the timeline.
+                for at in first..=end {
+                    if checked.insert(at) && (checked.len() > MAX_FRAMES || differs(TimeCode(at))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Whether it is drawn anew for the new frame, so that its parts move.
@@ -642,13 +708,17 @@ fn moves(clip: &Clip) -> bool {
     view_curves(clip, "transform").any(varies)
 }
 
+fn view_effects<'a>(clip: &'a Clip, name: &'a str) -> impl Iterator<Item = &'a Effect> {
+    clip.effects
+        .iter()
+        .filter(move |effect| effect.name == name && may_apply(effect))
+}
+
 fn view_curves<'a>(
     clip: &'a Clip,
     name: &'a str,
 ) -> impl Iterator<Item = &'a crate::AutomationCurve> {
-    clip.effects
-        .iter()
-        .filter(move |effect| effect.name == name && may_apply(effect))
+    view_effects(clip, name)
         .flat_map(|effect| effect.keyframes.values().chain(&effect.enabled_curve))
 }
 
@@ -664,22 +734,6 @@ fn drawing_curves(clip: &Clip) -> impl Iterator<Item = &crate::AutomationCurve> 
         .into_iter()
         .filter_map(|name| crate::shape_effect(clip)?.keyframes.get(name));
     dimensions.chain(view_curves(clip, "reframe"))
-}
-
-/// Compare the ends and middle of animated stretches without walking a
-/// potentially long timeline. A trim can leave either key outside the clip.
-fn shape_frames(clip: &Clip) -> impl Iterator<Item = TimeCode> + '_ {
-    let last = (clip.source_range.end.0 - clip.source_range.start.0 - 1).max(0);
-    drawing_curves(clip)
-        .chain(view_curves(clip, "transform"))
-        .flat_map(|curve| curve.keyframes.windows(2))
-        .filter(|pair| pair[0].value != pair[1].value)
-        .flat_map(move |pair| {
-            let start = pair[0].at.0.clamp(0, last);
-            let end = pair[1].at.0.clamp(0, last);
-            [start, start.midpoint(end), end].map(TimeCode)
-        })
-        .filter(|at| *at != TimeCode::ZERO)
 }
 
 fn may_apply(effect: &Effect) -> bool {

@@ -2,57 +2,66 @@
 
 use std::collections::BTreeMap;
 
-use super::{Affine, Key, keep_shapes, pixels, shape};
-use crate::{Document, Parents, Placement, TimeCode, TrackKind};
+use super::{Affine, keep_shapes, pixels, shape, view_effects};
+use crate::{Clip, CompositeId, Document, Parents, Placement, TimeCode};
 
-/// A layer that follows another one, or that has an offset.
-pub(super) struct Carried {
-    /// What its parents do at its first frame, in pixels from the middle of
-    /// the old and the new frame.
-    pub by: [Affine; 2],
-    /// Whether the keys of a parent move it from there.
-    pub moves: bool,
-}
-
-/// Every carried layer. Nothing is copied when there are none.
-pub(super) fn carried(document: &Document, to: (u32, u32), keep: bool) -> BTreeMap<Key, Carried> {
-    let mut found = BTreeMap::new();
-    let mut links = (document.every_clip()).filter(|clip| clip.parent.is_some());
-    if links.next().is_none() {
-        return found;
+/// Only a change to a parent's fit needs another copy of its effects.
+pub(super) fn refitted(document: &Document, to: (u32, u32), keep: bool) -> Option<Document> {
+    if !keep || !document.every_clip().any(|clip| clip.parent.is_some()) {
+        return None;
     }
     let mut after = document.clone();
-    if keep {
-        keep_shapes(&mut after, to);
-    }
-    for shot in &mut after.composites {
-        if shot.resolution == document.resolution {
-            shot.resolution = to;
+    keep_shapes(&mut after, to);
+    Some(after)
+}
+
+pub(super) type Carriers<'a> = [Parents<'a>; 2];
+
+/// Keep both chains available at every frame of an animated shape.
+pub(super) fn carried<'a>(
+    document: &'a Document,
+    after: &'a Document,
+    to: (u32, u32),
+) -> BTreeMap<CompositeId, Carriers<'a>> {
+    let mut found = BTreeMap::new();
+    for (old, mut new) in document.timelines().zip(after.timelines()) {
+        if old.resolution == document.resolution {
+            new.resolution = to;
         }
-    }
-    after.resolution = to;
-    for (old, new) in document.timelines().zip(after.timelines()) {
-        let clips = || {
-            (old.tracks.iter())
-                .filter(|track| track.kind == TrackKind::Video)
-                .flat_map(|track| &track.clips)
-                .filter(|clip| clip.parent.is_some())
-        };
-        // The links are the same in both.
-        let parents = [old, new].map(|timeline| Parents::of(timeline, clips()));
-        for clip in clips() {
-            let by = [old, new].map(|timeline| timeline.resolution);
-            let by = [0, 1].map(|size| {
-                (parents[size].carrier(clip, clip.timeline_start))
-                    .map_or(Affine::NOTHING, |carrier| {
-                        Affine::carrier(&carrier, by[size])
-                    })
-            });
-            let moves = parents[0].above(clip).any(super::moves);
-            found.insert((old.id, clip.id), Carried { by, moves });
+        let clips = || old.video_clips().filter(|clip| clip.parent.is_some());
+        if clips().next().is_some() {
+            found.insert(
+                old.id,
+                [old, new].map(|timeline| Parents::of(timeline, clips())),
+            );
         }
     }
     found
+}
+
+/// Shifts and pivots in the chain are shares of the frame. Keys replace
+/// the stored value, including when every key is neutral.
+pub(super) fn uses_resized_side(clip: &Clip, [width, height]: [bool; 2]) -> bool {
+    if let Some(link) = &clip.parent {
+        let [x, y] = link.offset.shift;
+        if (width && x != 0) || (height && y != 0) {
+            return true;
+        }
+    }
+    view_effects(clip, "transform").any(|effect| {
+        let uses = |name: &str, neutral| match effect.keyframes.get(name) {
+            Some(curve) => curve.keyframes.iter().any(|key| key.value != neutral),
+            None => effect.static_integer_parameter(name).unwrap_or(neutral) != neutral,
+        };
+        (width
+            && (uses("x_percent", 0)
+                || uses("x_basis_points", 0)
+                || uses("anchor_x_basis_points", 5_000)))
+            || (height
+                && (uses("y_percent", 0)
+                    || uses("y_basis_points", 0)
+                    || uses("anchor_y_basis_points", 5_000)))
+    })
 }
 
 impl Affine {
@@ -77,8 +86,9 @@ impl Affine {
     }
 }
 
-/// Where a layer is at its first frame, for [`super::layer_places`].
-pub(super) fn first_frame(parents: &Parents<'_>, clip: &crate::Clip, frame: (u32, u32)) -> Affine {
-    let at: TimeCode = clip.timeline_start;
-    (parents.carrier(clip, at)).map_or(Affine::NOTHING, |by| Affine::carrier(&by, frame))
+pub(super) fn carrier_at(parents: &Parents<'_>, clip: &Clip, local: TimeCode) -> Affine {
+    let at = TimeCode(clip.timeline_start.0.saturating_add(local.0));
+    parents.carrier(clip, at).map_or(Affine::NOTHING, |by| {
+        Affine::carrier(&by, parents.timeline().resolution)
+    })
 }
