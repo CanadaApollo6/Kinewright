@@ -3,7 +3,7 @@
 use super::{
     AudioSampleSpan, COMPOSITE_DEPTH_MAX, CompositeId, HashMap, SoundSegment, SoundSource, Timeline,
 };
-use kinewright_core::{AUDIO_EDIT_RATE, rescale_audio_sample};
+use kinewright_core::AUDIO_EDIT_RATE;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct EditClock(i128);
@@ -41,7 +41,7 @@ impl EditClock {
         rate: u32,
     ) -> Vec<MixRun<'a>> {
         let mut shots = HashMap::new();
-        let mut runs: Vec<_> = segments
+        segments
             .into_iter()
             .map(|segment| {
                 let mut child = Self::default();
@@ -53,14 +53,9 @@ impl EditClock {
                     child = Self(
                         self.0 + i128::from(edit.project_start) - i128::from(edit.source_start),
                     );
-                    AudioSampleSpan {
-                        project_start: self.at(edit.project_start, rate),
-                        project_end: self.at(edit.project_end, rate),
-                        source_start: child.at(edit.source_start, rate),
-                        source_end: child.at(edit.source_end, rate),
-                    }
-                } else if segment.clip.sample_audio().is_some() {
-                    segment.samples(timeline.fps, AUDIO_EDIT_RATE)
+                    self.project(edit, rate)
+                } else if rate != AUDIO_EDIT_RATE && segment.clip.sample_audio().is_some() {
+                    self.project(segment.samples(timeline.fps, AUDIO_EDIT_RATE), rate)
                 } else {
                     segment.samples(timeline.fps, rate)
                 };
@@ -70,43 +65,19 @@ impl EditClock {
                     child,
                 }
             })
-            .collect();
-        if rate != AUDIO_EDIT_RATE {
-            for pieces in runs.chunk_by_mut(continuous) {
-                if pieces[0].segment.clip.sample_audio().is_some() {
-                    self.project_recording(pieces, rate);
-                }
-            }
-        }
-        runs
+            .collect()
     }
 
-    // Both clocks advance together across a split. Fit the whole selection
-    // once, before discarding any pieces that precede a seek.
-    fn project_recording(self, pieces: &mut [MixRun<'_>], rate: u32) {
-        let head = pieces[0].span;
-        let tail = pieces[pieces.len() - 1].span;
-        let start = self.at(head.project_start, rate);
-        let end = self.at(tail.project_end, rate);
-        let source = rescale_audio_sample(head.source_start, rate)
-            .max(rescale_audio_sample(tail.source_end, rate).saturating_sub(end - start));
-        for piece in pieces {
-            let span = &mut piece.span;
-            span.project_start = self.at(span.project_start, rate);
-            span.project_end = self.at(span.project_end, rate);
-            span.source_start = source.saturating_add(span.project_start - start);
-            span.source_end = source.saturating_add(span.project_end - start);
+    fn project(self, edit: AudioSampleSpan, rate: u32) -> AudioSampleSpan {
+        let origin = i128::from(edit.project_start) - i128::from(edit.source_start);
+        let source = Self(self.0 + origin);
+        AudioSampleSpan {
+            project_start: self.at(edit.project_start, rate),
+            project_end: self.at(edit.project_end, rate),
+            source_start: source.at(edit.source_start, rate),
+            source_end: source.at(edit.source_end, rate),
         }
     }
-}
-
-fn continuous(left: &MixRun<'_>, right: &MixRun<'_>) -> bool {
-    left.segment.track.id == right.segment.track.id
-        && left.segment.source == right.segment.source
-        && left.segment.clip.sample_audio().is_some()
-        && right.segment.clip.sample_audio().is_some()
-        && left.span.project_end == right.span.project_start
-        && left.span.source_end == right.span.source_start
 }
 
 fn has_sample_audio(

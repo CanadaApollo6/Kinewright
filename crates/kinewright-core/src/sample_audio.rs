@@ -242,12 +242,13 @@ impl AudioSampleSpan {
                 project_start.clamp(start, end)
             };
             let last = project_end.clamp(first, end);
-            // Fit the projected duration to the selection, then crop it.
-            // If only one partial edge fits, keep the last full source
-            // sample. An extra sample can only touch the trailing fraction.
-            let source_origin =
-                scale(audio.source.start).max(scale(audio.source.end).saturating_sub(end - start));
-            let source_at = |sample: u64| source_origin.saturating_add(sample - start);
+            // The position of source zero survives a split or trim. Floor it
+            // on the same clock as both project edges, even before time zero.
+            let origin =
+                (i128::from(audio.at) - i128::from(audio.source.start)) * i128::from(output_rate);
+            let zero = origin.div_euclid(i128::from(AUDIO_EDIT_RATE));
+            let source_at =
+                |sample: u64| u64::try_from(i128::from(sample) - zero).unwrap_or(u64::MAX);
             return Self {
                 project_start: first,
                 project_end: last,
