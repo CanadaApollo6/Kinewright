@@ -1,10 +1,10 @@
 //! The same clip envelope for delivery and device-rate playback.
-use super::{AudioGainRamp, db_gain};
-use kinewright_core::{AUDIO_EDIT_RATE, SampleAudio, rescale_audio_sample};
+use super::{AudioGainRamp, EditClock, db_gain};
+use kinewright_core::{AUDIO_EDIT_RATE, SampleAudio};
 
 #[derive(Debug, Clone)]
 pub(super) struct SampleGain {
-    origin: u64,
+    origin: i128,
     length: u64,
     offset: u64,
     fade_in: u64,
@@ -13,14 +13,13 @@ pub(super) struct SampleGain {
 }
 
 impl SampleGain {
-    pub(super) fn new(audio: &SampleAudio, rate: u32) -> Option<Self> {
+    pub(super) fn new(audio: &SampleAudio, rate: u32, clock: EditClock) -> Option<Self> {
         let shape = audio.envelope()?;
+        let (origin, offset) = clock.envelope(audio.at, shape.offset, rate);
         Some(Self {
-            // Anchor the original envelope, even if a moved piece puts its
-            // beginning before project zero.
-            origin: rescale_audio_sample(audio.at.saturating_sub(shape.offset), rate),
+            origin,
             length: shape.length,
-            offset: shape.offset.saturating_sub(audio.at),
+            offset,
             fade_in: shape.fade_in,
             fade_out: shape.fade_out,
             anchors: shape
@@ -36,7 +35,7 @@ impl SampleGain {
     }
 
     pub(super) fn at(&self, sample: u64, rate: u32) -> f32 {
-        let delta = sample.saturating_sub(self.origin);
+        let delta = u64::try_from((i128::from(sample) - self.origin).max(0)).unwrap_or(u64::MAX);
         let elapsed = if rate == AUDIO_EDIT_RATE {
             delta
         } else {

@@ -639,3 +639,33 @@ fn device_source_fractional_edge_uses_only_samples_touching_the_selection() {
         check_pcm(&playback(&doc, 0, 44_100), expected);
     }
 }
+
+#[test]
+fn device_nested_empty_interval_stays_silent_when_the_local_clock_rounds_up() {
+    let (media, _) = native_recording();
+    let mut doc = fixture(media.path(), false);
+    // 1612 and 1613 both round to 1481. Local 11 and 12 round to 10 and 11.
+    put_recording(&mut doc, 1612, 0..1, 8000);
+    check_pcm(&playback(&doc, 0, 44_100), &vec![0.0; 1481 * 2]);
+    wrap_audio(&mut doc, 1);
+    check_pcm(&playback(&doc, 0, 44_100), &vec![0.0; 2942 * 2]);
+}
+
+#[test]
+fn device_nested_seek_at_96000_starts_on_the_second_channel_pair() {
+    crate::initialize_ffmpeg().unwrap();
+    let mut pcm = vec![0.0; 16_000 * 2];
+    pcm[..6].copy_from_slice(&[0.125, -0.25, 0.375, -0.5, -0.625, 0.75]);
+    let media = GeneratedMedia::from_bytes("nested-double", "wav", &wav_f32(&pcm, 96_000, 2));
+    let mut doc = fixture(media.path(), true);
+    put_recording(&mut doc, 1601, 0..1, 8000);
+    let mut expected = vec![0.0; 3202 * 2];
+    expected.extend_from_slice(&pcm[..4]);
+    check_pcm(&playback(&doc, 0, 96_000), &expected);
+    expected.resize(6406 * 2, 0.0);
+    for id in 1..=2 {
+        wrap_audio(&mut doc, id);
+        check_pcm(&playback(&doc, 0, 96_000), &expected);
+        check_pcm(&playback(&doc, 1, 96_000), &expected[3203 * 2..]);
+    }
+}
