@@ -1725,3 +1725,51 @@ fn speed_prefix_linked_recordings_cancel_shared_factors_before_combining_units()
         assert_eq!(parts.remainders, vec![2, 5, 2]);
     }
 }
+
+#[test]
+fn speed_prefix_a_late_recording_keeps_the_fraction_at_the_join() {
+    for (picture_rate, sound_rate, unit, last, sound_start, sound_unit, sound_parts) in [
+        (30, 30, u64::MAX, 1999, 999, 6, [5, 2]),
+        (30, 60, u64::MAX, 1001, 1999, 5, [4, 4]),
+        (30, 30, u64::MAX - 3, 1001, 1499, 10, [4, 9]),
+    ] {
+        let mut document = project();
+        document.media_pool[0].fps = Rational::new(picture_rate, 1).unwrap();
+        document.media_pool[1].fps = Rational::new(sound_rate, 1).unwrap();
+        let picture = place(&mut document, V1, 1, 0, 50);
+        let sound = place(&mut document, A1, 2, 1, 50);
+        let mut master = line(&[(0, 0), (2, last)], 3);
+        master.fractions = Some(Box::new(TimeRemapFractions {
+            divisor: unit,
+            remainders: vec![unit / 3; 2],
+        }));
+        let mut follower = line(
+            &[
+                (0, sound_start),
+                (1, if sound_rate == 60 { 3000 } else { 1999 }),
+            ],
+            2,
+        );
+        follower.fractions = Some(Box::new(TimeRemapFractions {
+            divisor: sound_unit,
+            remainders: sound_parts.to_vec(),
+        }));
+        ramp(&mut document, picture, &master);
+        ramp(&mut document, sound, &follower);
+        apply(
+            &mut document,
+            &Operation::LinkClips {
+                clips: vec![picture, sound],
+            },
+        );
+        let before = shown(&document);
+        edit_speed_line(&mut document, |line| {
+            line.add_point(TimeCode(1)).unwrap();
+        });
+        assert_eq!(
+            shown(&document),
+            before,
+            "sound at {sound_rate}, start {sound_start}"
+        );
+    }
+}
