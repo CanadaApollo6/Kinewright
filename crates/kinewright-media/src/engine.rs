@@ -4794,6 +4794,43 @@ mod tests {
         Arc::new(document)
     }
 
+    #[test]
+    fn cc8_working_proof_identifies_the_composited_signal_before_monitor_conversion() {
+        use kinewright_core::{ColorContext, HDR_WORKING_PROOF_ENCODING};
+
+        initialize_ffmpeg().unwrap();
+        let media = matte_source("working-proof-encoding");
+        let mut document = matte_document(&media, vec![]);
+        let engine = FfmpegMediaEngine::new_with_test_data_dir(
+            fallback_gpu().context(),
+            crate::test_support::TempDirectory::new("cc8-proof-engine"),
+        )
+        .unwrap()
+        .into_legacy_fixture();
+
+        let mut sdr = None;
+        for (context, encoding) in [
+            (ColorContext::default(), WORKING_PROOF_ENCODING),
+            (ColorContext::hdr_rec2020(), HDR_WORKING_PROOF_ENCODING),
+            (ColorContext::default(), WORKING_PROOF_ENCODING),
+        ] {
+            Arc::make_mut(&mut document).color_context = context;
+            let proof = engine
+                .working_proof_for_document(Arc::clone(&document), TimeCode::ZERO)
+                .unwrap();
+            assert_eq!(proof.metadata.stage, WORKING_PROOF_STAGE);
+            assert_eq!(proof.metadata.encoding, encoding);
+            assert_eq!(proof.image.pixels.len(), 64 * 36 * 4);
+            if encoding == HDR_WORKING_PROOF_ENCODING {
+                assert_ne!(sdr.as_ref(), Some(&proof.image.pixels));
+            } else if let Some(before) = &sdr {
+                assert_eq!(before, &proof.image.pixels);
+            } else {
+                sdr = Some(proof.image.pixels);
+            }
+        }
+    }
+
     /// The set of pixel indices the proof reports as covered, asserting the
     /// coverage encoding itself on every pixel: opaque, grey, and bi-level for
     /// a `feather = 0` window.

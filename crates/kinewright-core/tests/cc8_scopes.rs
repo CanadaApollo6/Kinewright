@@ -544,3 +544,38 @@ fn summary_wire_evidence_is_closed_and_has_no_grid_or_sdr_stage() {
     assert_eq!(metadata["stage"]["const"], "post_grade_scene_float");
     assert_eq!(metadata["units"]["const"], "nits");
 }
+
+#[test]
+fn a_mean_outside_the_recorded_light_range_cannot_produce_a_delta() {
+    let raster = proof(1, &[[1.0; 4]]);
+    let white = measure(&request(), 0, &raster, None).unwrap();
+    assert!(compare(&white, &white).is_ok());
+    for mean in [0.0, 9999.0] {
+        let mut corrupt = white.clone();
+        corrupt.statistics.red.mean_nits = mean;
+        incomparable(&white, &corrupt, "statistics.red");
+        incomparable(&corrupt, &white, "statistics.red");
+    }
+}
+
+#[test]
+fn measured_light_requires_the_original_white_peak_and_working_space() {
+    let mut req = request();
+    req.working_reference.peak_nits = 4000;
+    let summary = measure(&req, 0, &proof(1, &[[1.0; 4]]), None).unwrap();
+    let wire = serde_json::to_value(&summary).unwrap();
+    let roundtrip: Evidence = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(roundtrip.metadata.working_reference, req.working_reference);
+    scope_comparable(&summary, &roundtrip).unwrap();
+    for field in ["peak_nits", "reference_white_nits", "space"] {
+        let mut broken = wire.clone();
+        let reference = broken["metadata"]["working_reference"]
+            .as_object_mut()
+            .unwrap();
+        assert!(reference.remove(field).is_some());
+        assert!(
+            serde_json::from_value::<Evidence>(broken).is_err(),
+            "{field}"
+        );
+    }
+}
