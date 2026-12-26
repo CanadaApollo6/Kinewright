@@ -318,6 +318,67 @@ fn the_source_range_is_the_frames_shown() {
     }
 }
 
+fn check_visible_extremes(remap: &TimeRemap) {
+    remap.check().unwrap();
+    // Include the shorter prefix used to check final-frame rounding.
+    let last = remap.duration.0 - 1;
+    for end in [0, (last - 1).max(0), last] {
+        let positions = (0..=end).map(|i| remap.position(TimeCode(i)));
+        let min = positions.clone().min().unwrap();
+        let max = positions.max().unwrap();
+        assert_eq!(remap.places_reached(end), (min, max), "end frame {end}");
+    }
+}
+
+#[test]
+fn cut_curves_reach_the_same_extremes_as_sampling_every_frame() {
+    let mut random = Random(431);
+    for divisor in [3, u64::MAX] {
+        for _ in 0..512 {
+            let mut remap = random.hand_drawn();
+            for key in &mut remap.curve.keyframes {
+                key.value -= 250_000;
+            }
+            check_visible_extremes(&remap);
+            let count = remap.curve.keyframes.len();
+            remap.fractions = Some(Box::new(TimeRemapFractions {
+                divisor,
+                remainders: (0..count).map(|_| random.next() % divisor).collect(),
+            }));
+            check_visible_extremes(&remap);
+        }
+    }
+}
+
+#[test]
+fn cutting_a_full_curve_keeps_only_visible_extremes_in_both_directions() {
+    let mut random = Random(165);
+    let bezier = KeyframeInterpolation::Bezier {
+        x1: 233,
+        y1: 26,
+        x2: 19,
+        y2: 245,
+    };
+    let count = i64::try_from(TIME_REMAP_KEYS_MAX).unwrap();
+    for step in [1, 7] {
+        let curve = TimeRemap {
+            duration: TimeCode((count - 1) * step + 1),
+            sampling: FrameSampling::Blend,
+            curve: AutomationCurve {
+                keyframes: (0..count)
+                    .map(|i| key(i * step, random.range(0..500_000), bezier))
+                    .collect(),
+                motion: None,
+            },
+            fractions: None,
+        };
+        check_visible_extremes(&curve);
+        let cut = curve.trimmed(TimeCode(count / 2 * step + 2), TimeCode(32));
+        check_visible_extremes(&cut);
+        check_visible_extremes(&cut.mirrored().unwrap());
+    }
+}
+
 #[test]
 fn every_run_that_shows_a_source_frame_is_found() {
     let mut random = Random(23);
