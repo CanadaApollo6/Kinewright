@@ -385,6 +385,16 @@ fn export_conformance(
     Ok(ExportConformance::from_report(&report))
 }
 
+fn worker_conformance(
+    document: &Document,
+    profile: DeliveryProfile,
+    settings: &ExportSettings,
+) -> Result<ExportConformance, MediaError> {
+    settings.managed_lane(document)?;
+    let report = delivery_conformance_for_settings(document, profile, settings);
+    Ok(ExportConformance::from_report(&report))
+}
+
 /// Re-check every fail-closed gate on the worker, against the exact documents
 /// and sources the encoder is about to read.
 fn run_export_after_preflight<T>(
@@ -1843,14 +1853,10 @@ impl KinewrightApp {
                 );
                 let verify_document = Arc::clone(&worker_document);
                 let verify_settings = settings.clone();
-                let result = settings
-                    .managed_lane(&worker_document)
-                    .map(|_| {
-                        delivery_conformance_for_settings(&worker_document, profile, &settings)
-                    })
-                    .and_then(|report| {
+                let result = worker_conformance(&worker_document, profile, &settings).and_then(
+                    |conformance| {
                         run_export_after_preflight(
-                            &ExportConformance::from_report(&report),
+                            &conformance,
                             &media_preflight,
                             &lut_preflight,
                             || {
@@ -1862,7 +1868,8 @@ impl KinewrightApp {
                                 )
                             },
                         )
-                    });
+                    },
+                );
                 let request =
                     DeliveryVerificationRequest::new(depth, verify_settings.delivery_color.clone());
                 let verification =

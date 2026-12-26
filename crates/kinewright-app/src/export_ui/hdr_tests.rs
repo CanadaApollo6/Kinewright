@@ -409,3 +409,19 @@ fn plain_sdr_and_hdr_job_bytes_follow_each_profile_independently_of_preview() {
         }
     }
 }
+
+#[test]
+fn cancelled_export_preflight_never_reports_a_colour_error() {
+    let profile = DeliveryProfile::SourceMaster;
+    let document = Document {
+        color_context: ColorContext::hdr_rec2020(),
+        duration: TimeCode(4),
+        ..Document::default()
+    };
+    let settings =
+        MovieDelivery::YoutubeHlg.settings(profile, &document, ExportCancellation::default());
+    assert!(worker_conformance(&document, profile, &settings).is_ok());
+    settings.cancellation.cancel();
+    let stopped = worker_conformance(&document, profile, &settings);
+    assert!(matches!(stopped, Err(MediaError::Cancelled)), "{stopped:?}");
+}
