@@ -18,6 +18,12 @@ A first seek may need the recording index. If playback cannot confirm the positi
 - Enter source **In** and **Out** and choose **Trim** to change the edges while keeping the surviving sound in sync. **Slip to in** uses only **In** and keeps the timeline position and length.
 - **Loop** opens Loop Cut around the picture frame containing the cursor. At the exclusive end it uses the last sample. Adjust the handles in Loop Cut and choose **Stop loop** to resume editing. Audition plays the timeline mix.
 
+## Find a spoken word
+
+In the transcript panel, choose **Selected asset** and click the word you want to hear. If the same recording appears more than once, select the cut first. The editor uses the word’s position in the recording, so repeated words can lead to different points in the same cut.
+
+After a trim, captions follow the retained words. For example, if the sound starts 200 ms after the picture, trimming the first 9,600 silent samples keeps the first spoken word. Caption creation stops if a recording needs timing information that the editor could not verify. You can still jump to a word in another clip with verified timing.
+
 ## Set levels
 
 Enter fade lengths in samples and choose **Set fades**. Enter dB in tenths and choose **Gain** for a constant level. **Set key** writes the level at the cursor. Use **Prev key**, **Next key** and **Delete key** to adjust the envelope. Keys override the constant level until the last key is removed.
