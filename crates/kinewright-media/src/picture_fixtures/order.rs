@@ -424,3 +424,33 @@ fn a_parent_places_a_blurred_layer_once_before_its_glow_and_shadow() {
         close(&actual, &reference, label);
     }
 }
+
+#[test]
+fn a_parent_zoom_keeps_the_source_detail_of_a_light_blur() {
+    let Some(compositor) = compositor() else {
+        return;
+    };
+    let bars = sized((768, 432), |[x, y]| {
+        if (x + y) % 6 < 3 {
+            [1.0; 4]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        }
+    });
+    let soft = blur(&[("radius_basis_points", 20)]);
+    let zoom = transform(&[("scale_percent", 400)]);
+    let own = Layer::picture(&bars, vec![soft.clone(), zoom]);
+    let carried = Layer::picture(&bars, vec![soft]).moving(TransitionRenderParams {
+        carrier: Some(crate::carrier::Carrier {
+            rows: [4.0, 0.0, 0.0, 0.0, 4.0, 0.0],
+        }),
+        ..TransitionRenderParams::default()
+    });
+    let expected = drawn(&compositor, SIZE, &[own]);
+    assert!(expected.pixels[..24].iter().step_by(4).any(|&r| r > 0.8));
+    close(
+        &drawn(&compositor, SIZE, &[carried]),
+        &expected,
+        "inherited zoom",
+    );
+}

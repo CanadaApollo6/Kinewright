@@ -324,3 +324,38 @@ fn a_tall_source_keeps_at_least_one_column_for_blur() {
     assert_eq!((picture.width, picture.height), (32, 64));
     assert!(picture.pixels.iter().all(|value| value.is_finite()));
 }
+
+#[test]
+fn a_fractional_shadow_keeps_both_edge_columns_at_the_texture_limit() {
+    let Some(compositor) = compositor() else {
+        return;
+    };
+    let size = (8_192, 64);
+    let ends = sized(size, |[x, y]| {
+        if (x == 0 || x == 8_191) && y < 32 {
+            [1.0; 4]
+        } else {
+            [0.0; 4]
+        }
+    });
+    // Ten pixels down, a tenth of a pixel to the right or left. Try a
+    // sharp shadow and one with just enough blur for the vertical pass.
+    for (angle, softness) in [(17_943, 0), (-17_943, 0), (17_943, 60), (-17_943, 60)] {
+        let cast = shadow(&[
+            ("shadow_red", 255),
+            ("opacity_percent", 100),
+            ("distance_basis_points", 1_563),
+            ("angle_centidegrees", angle),
+            ("softness_basis_points", softness),
+        ]);
+        let result = drawn(&compositor, size, &[Layer::picture(&ends, vec![cast])]);
+        let red = |x: usize| result.pixels[4 * (35 * 8_192 + x)];
+        for x in [0, 8_191] {
+            assert!(
+                (red(x) - 0.9).abs() < 0.004,
+                "angle {angle}, softness {softness}, column {x}: {}",
+                red(x)
+            );
+        }
+    }
+}

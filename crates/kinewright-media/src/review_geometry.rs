@@ -174,17 +174,7 @@ impl Spread {
             f64::from(params.scale_x.abs()) * stretch,
             f64::from(params.scale_y.abs()),
         ];
-        let (sin, cos) = f64::from(params.rotation).sin_cos();
-        // Map the layer's axes into output pixels. Carrier rows are in
-        // clip space, where y points up and both axes span two units.
-        let axes = [[cos, -sin], [sin, cos]];
-        let axes = if params.carrier_on == 0.0 {
-            axes
-        } else {
-            let [xx, xy, _, yx, yy, _] = params.carrier.map(f64::from);
-            [[xx, -xy * ratio(raster)], [-yx / ratio(raster), yy]]
-                .map(|[x, y]| [x * cos + y * sin, y * cos - x * sin])
-        };
+        let axes = params.picture_axes(raster);
         let (mut blur, mut halo) = ([0.0_f64; 2], Self::default());
         for effect in effects {
             match PictureEffect::of(effect, at) {

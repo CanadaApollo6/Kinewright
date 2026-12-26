@@ -797,7 +797,7 @@ impl Stages<'_, '_, '_> {
         blur: &Blur,
         shape: f64,
     ) -> (u32, u32) {
-        let scale = whole.scale_x.abs().max(whole.scale_y.abs());
+        let scale = whole.picture_scale(self.raster);
         let larger = if scale <= 1.0 {
             1
         } else if scale <= 2.0 {
@@ -1113,7 +1113,9 @@ impl Stages<'_, '_, '_> {
         let size = wanted.map(|wanted| wanted.min(most));
         let origin = [0, 1].map(|axis| {
             let first = 0.0 - around[axis];
-            let read = (0.0 - shift[axis] * ratio[axis]).floor();
+            // Only a whole texel of shift puts an edge texel out of
+            // reach. Keep the fractional part for sampling on either side.
+            let read = (-shift[axis] * ratio[axis]).trunc();
             read.clamp(first, first + wanted[axis] - size[axis])
         });
         Plane {
@@ -1121,11 +1123,9 @@ impl Stages<'_, '_, '_> {
             origin,
             low: [0.0; 2],
             high: size,
-            // A texture at the device limit can have no guard texels
-            // on the axis that stayed at full size during a reduction.
-            clear_outside: source.clear_outside
-                && (size[0] < wanted[0] || size[1] < wanted[1])
-                && shift.iter().all(|&value| value == 0.0),
+            // At the texture limit there can be no guard texels for a
+            // reduction or for the fractional part of a shadow offset.
+            clear_outside: source.clear_outside && (size[0] < wanted[0] || size[1] < wanted[1]),
             ratio,
         }
     }

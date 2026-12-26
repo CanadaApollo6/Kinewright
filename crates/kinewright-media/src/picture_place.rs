@@ -165,6 +165,30 @@ impl Canvas {
 
 /// What a layer with a picture effect asks of its parameters.
 impl LayerParams {
+    /// The layer's directions in output pixels, before its own scale. The
+    /// parent rows act in clip space, where y points up and both axes span
+    /// two units. Apply them after turning the layer in pixel space.
+    pub(crate) fn picture_axes(&self, raster: (u32, u32)) -> [[f64; 2]; 2] {
+        let (sin, cos) = f64::from(self.rotation).sin_cos();
+        if self.carrier_on == 0.0 {
+            return [[cos, -sin], [sin, cos]];
+        }
+        let [xx, xy, _, yx, yy, _] = self.carrier.map(f64::from);
+        let aspect = ratio(raster);
+        [[xx, -xy * aspect], [-yx / aspect, yy]]
+            .map(|[x, y]| [x * cos + y * sin, y * cos - x * sin])
+    }
+
+    /// Magnification along the more enlarged of the two picture axes.
+    pub(super) fn picture_scale(&self, raster: (u32, u32)) -> f64 {
+        let [x, y] = [self.scale_x, self.scale_y].map(|v| f64::from(v.abs()));
+        if self.carrier_on == 0.0 {
+            return x.max(y);
+        }
+        let [[xx, xy], [yx, yy]] = self.picture_axes(raster);
+        (x * xx.hypot(yx)).max(y * xy.hypot(yy))
+    }
+
     /// The point a transform turns and scales around, from -1 to 1, right and
     /// down.
     fn anchor(&self) -> [f64; 2] {
