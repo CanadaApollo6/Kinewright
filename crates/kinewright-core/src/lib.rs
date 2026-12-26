@@ -240,7 +240,8 @@ pub use incident::{
 pub use journal::JournalCommand;
 pub use mask_windows::{
     MASK_COMBINE_PARAMETER, MASK_INVERT_PARAMETER, MASK_WINDOW_COUNT_PARAMETER,
-    mask_window_conversion, mask_window_parameter_names, mask_windows, window_count_parameter,
+    drop_unused_mask_windows, mask_window_conversion, mask_window_parameter_names,
+    mask_window_reach, mask_windows, window_count_parameter,
 };
 pub use motion_track::{
     MotionCorrection, MotionFollower, MotionSample, MotionTarget, MotionTrack, TrackMotion,

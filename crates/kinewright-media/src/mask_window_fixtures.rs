@@ -5,16 +5,16 @@
 //! 255 for a coverage view.
 
 use kinewright_core::{
-    BlendMode, Clip, ClipId, Document, Effect, EffectId, MatteParams, ParamValue, TimeCode,
-    mask_window_conversion, mask_windows,
+    AutomationCurve, BlendMode, Clip, ClipId, Document, Effect, EffectId, Keyframe,
+    KeyframeInterpolation, MatteParams, ParamValue, TimeCode, mask_window_conversion, mask_windows,
 };
 
 use crate::{
     color_pipeline::Matte,
     gpu_test_support::fixture_gpu_or_skip,
     mo2_fixtures::{
-        BLUE, GREY, H, ORANGE, W, assert_r27, document, effect, matched, opacity, px, solid,
-        with_transition, working as linear,
+        BLUE, GREY, H, ORANGE, W, adjustment, assert_r27, document, effect, matched, opacity, px,
+        solid, with_transition, working as linear,
     },
     mo3_fixtures::{ONE_STEP, difference, grouped, working},
     mo5_fixtures::{exports_as_it_previews, moving, plate},
@@ -198,7 +198,7 @@ fn a_single_shape_keeps_its_look_as_a_window() {
                         .insert((*name).to_owned(), ParamValue::Integer(*value));
                 }
                 assert_eq!(working(&mut r, &unused, 4), before, "{label}");
-                for operation in mask_window_conversion(ClipId(2), &single) {
+                for operation in mask_window_conversion(ClipId(2), &single, TimeCode(10)) {
                     operation.apply(&mut document).expect("the edit applies");
                 }
                 let after = matched(&mut r, &document, 4, &label);
@@ -211,6 +211,68 @@ fn a_single_shape_keeps_its_look_as_a_window() {
                 let aside = if feather == 0 { 0.0 } else { 1.5 * 1e-4 / band };
                 assert!(worst <= 2e-3 + aside, "{label}: {worst}, not {aside}");
             }
+        }
+    }
+}
+
+/// The picture stays the same over the whole clip while the size and the
+/// feather move by keys at different frames with different easing.
+#[test]
+fn a_moving_shape_keeps_its_look_as_a_window() {
+    let Some(mut r) = renderer() else {
+        return;
+    };
+    let curve = |values: &[(i64, i64)], interpolation| AutomationCurve {
+        keyframes: (values.iter())
+            .map(|&(at, value)| Keyframe {
+                at: TimeCode(at),
+                value,
+                interpolation,
+                tangent_in: 0,
+                tangent_out: 0,
+            })
+            .collect(),
+        motion: None,
+    };
+    let (still, soft) = (
+        KeyframeInterpolation::Linear,
+        KeyframeInterpolation::EaseInOut,
+    );
+    for shape in [1, 2] {
+        for (label, width, height) in [
+            ("standing", vec![(0, 80), (8, 80)], vec![(0, 60), (8, 60)]),
+            (
+                "moving",
+                vec![(0, 40), (5, 90), (8, 70)],
+                vec![(1, 90), (6, 40)],
+            ),
+        ] {
+            let mut single = effect(1, "mask", &[("shape_token", shape)]);
+            for (name, curve) in [
+                ("width_percent", curve(&width, soft)),
+                ("height_percent", curve(&height, still)),
+                (
+                    "feather_percent",
+                    curve(&[(0, 40), (3, 100), (8, 50)], still),
+                ),
+            ] {
+                single.keyframes.insert(name.to_owned(), curve);
+            }
+            let before = document(vec![plate(), masked(vec![single.clone()])]);
+            let mut after = before.clone();
+            for operation in mask_window_conversion(ClipId(2), &single, TimeCode(9)) {
+                operation.apply(&mut after).expect("the edit applies");
+            }
+            let worst = (0..9)
+                .map(|at| {
+                    let (now, then) = (working(&mut r, &after, at), working(&mut r, &before, at));
+                    difference(&now, &then)
+                })
+                .fold(0.0, f32::max);
+            println!("MASK_CONVERSION {label} shape={shape} worst={worst:e}");
+            // The single shape draws whole percents, so its edge is up to half
+            // a percent from where its keys put it, on ramps this wide.
+            assert!(worst <= 0.05, "{label} shape={shape}: {worst}");
         }
     }
 }
@@ -259,6 +321,30 @@ fn the_mask_view_shows_the_mask_the_clip_is_drawn_with() {
     }
     let refused = coverage(&mut r, &document, 1).expect_err("a later mask replaces it");
     assert!(refused.contains("replaced_by_a_later_one"), "{refused}");
+}
+
+/// Where an adjustment does not reach, its mask and its colour matte keep
+/// nothing, and the picture below it is not taken for coverage.
+#[test]
+fn the_view_of_an_adjustment_shows_nothing_of_the_picture_below() {
+    let Some(mut r) = renderer() else {
+        return;
+    };
+    let half = effect(1, "transform", &[("scale_percent", 50)]);
+    let below = solid(1, [255, 255, 255], BlendMode::Normal, vec![]);
+    let matte = [
+        ("saturation_percent", 30),
+        ("matte_enabled", 1),
+        ("matte_window_count", 1),
+    ];
+    for (name, parameters) in [("mask", &[][..]), ("primary_correction", &matte)] {
+        let shown = effect(2, name, parameters);
+        let clip = adjustment(2, BlendMode::Normal, vec![half.clone(), shown]);
+        let seen = coverage(&mut r, &document(vec![below.clone(), clip]), 2);
+        let seen = seen.expect("a view");
+        assert_eq!(seen[0], 0, "{name} outside the adjustment");
+        assert_eq!(seen[seen.len() / 2 + W as usize / 2], 255, "{name}");
+    }
 }
 
 /// What is previewed is what is exported, through an encoder and back. The

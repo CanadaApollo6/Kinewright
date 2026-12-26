@@ -149,7 +149,7 @@ fn valid_target(
                 && (!motion.scale() || motion_mode.scale())
                 && (!motion.rotation() || motion_mode.rotation())
         }
-        MotionTarget::Mask => effect.name == "mask" && !effect.has_stored_mask_window(0),
+        MotionTarget::Mask => effect.name == "mask" && crate::mask_window_reach(effect) == 0,
         MotionTarget::MatteWindow { window } => effect.has_stored_matte_window(window),
         MotionTarget::MaskWindow { window } => effect.has_stored_mask_window(window),
     }

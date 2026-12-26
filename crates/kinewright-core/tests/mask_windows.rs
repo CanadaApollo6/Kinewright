@@ -6,12 +6,13 @@ use std::collections::BTreeMap;
 use kinewright_core::{
     AutomationCurve, ClipId, Document, Effect, EffectId, Keyframe, KeyframeInterpolation,
     MAIN_TIMELINE, MATTE_WINDOW_LIMIT, MotionFollower, MotionSample, MotionTarget, MotionTrack,
-    OpError, Operation, ParamValue, SolidColor, TimeCode, Track, TrackId, TrackKind, TrackMotion,
-    effect_descriptor, is_hold_only_parameter, mask_window_conversion, mask_window_parameter_names,
-    mask_windows, matte_window_parameters,
+    OpError, Operation, ParamValue, ProtectedFrames, SolidColor, TimeCode, Track, TrackId,
+    TrackKind, TrackMotion, effect_descriptor, is_hold_only_parameter, mask_window_conversion,
+    mask_window_parameter_names, mask_windows, matte_window_parameters,
 };
 
 const CLIP: ClipId = ClipId(1);
+const LENGTH: TimeCode = TimeCode(120);
 
 fn mask(parameters: &[(&str, i64)]) -> Effect {
     Effect {
@@ -42,7 +43,7 @@ fn document(effect: Effect) -> Document {
         Operation::AddSolidClip {
             track: TrackId(1),
             timeline_start: TimeCode(0),
-            duration: TimeCode(30),
+            duration: LENGTH,
             color: SolidColor { r: 9, g: 9, b: 9 },
         },
         Operation::AddEffect { clip: CLIP, effect },
@@ -185,7 +186,7 @@ fn a_single_shape_becomes_a_window_with_the_same_edge() {
                 ("feather_percent", feather),
                 ("invert", 1),
             ]));
-            for operation in mask_window_conversion(CLIP, effect(&document)) {
+            for operation in mask_window_conversion(CLIP, effect(&document), LENGTH) {
                 operation.apply(&mut document).unwrap();
             }
             let params = mask_windows(effect(&document)).unwrap();
@@ -200,7 +201,7 @@ fn a_single_shape_becomes_a_window_with_the_same_edge() {
                     "{percent}% feathered {feather}%: {edge:?}"
                 );
             }
-            assert!(mask_window_conversion(CLIP, effect(&document)).is_empty());
+            assert!(mask_window_conversion(CLIP, effect(&document), LENGTH).is_empty());
         }
     }
 }
@@ -217,7 +218,7 @@ fn a_single_shape_hands_its_keys_to_the_window() {
             .unwrap();
     }
     let before = effect(&document).clone();
-    for operation in mask_window_conversion(CLIP, &before) {
+    for operation in mask_window_conversion(CLIP, &before, LENGTH) {
         operation.apply(&mut document).unwrap();
     }
     let after = effect(&document);
@@ -315,4 +316,310 @@ fn a_followed_single_shape_is_detached_before_it_holds_windows() {
         Err(OpError::LinkedColourWindows)
     );
     assert_eq!(document.motion_tracks["Subject"].followers.len(), 1);
+}
+
+fn convert(document: &mut Document) {
+    for operation in mask_window_conversion(CLIP, effect(document), LENGTH) {
+        operation.apply(document).unwrap();
+    }
+}
+
+/// How far the edges of the window stand from those of the single shape, at
+/// most, over the whole clip. In thousandths of a percent of the picture.
+fn furthest_edge(before: &Effect, after: &Effect) -> i64 {
+    let mut most = 0;
+    for frame in 0..LENGTH.0 {
+        let at = TimeCode(frame);
+        let old = |name| before.integer_parameter_at(name, at).unwrap();
+        let window = mask_windows(&after.evaluated_at(at)).unwrap().windows[0];
+        for (percent, half) in [
+            (old("width_percent"), window.half_width_bp),
+            (old("height_percent"), window.half_height_bp),
+        ] {
+            let single = single_edge(percent, old("feather_percent"));
+            let now = window_edge(half, window.feather_bp);
+            for edge in 0..2 {
+                most = most.max((now[edge] - single[edge]).abs());
+            }
+        }
+    }
+    most
+}
+
+fn eased() -> [KeyframeInterpolation; 6] {
+    [
+        KeyframeInterpolation::Hold,
+        KeyframeInterpolation::Linear,
+        KeyframeInterpolation::EaseInOut,
+        KeyframeInterpolation::EaseIn,
+        KeyframeInterpolation::EaseOut,
+        KeyframeInterpolation::Bezier {
+            x1: 220,
+            y1: 10,
+            x2: 30,
+            y2: 250,
+        },
+    ]
+}
+
+#[test]
+fn a_window_keeps_the_edge_while_the_size_and_the_feather_move() {
+    let (mut most, mut most_keys) = (0, 0);
+    for size in eased() {
+        for feather in eased() {
+            let mut document = document(mask(&[]));
+            for (name, curve) in [
+                ("width_percent", keys(&[(0, 80), (100, 20)], size)),
+                (
+                    "height_percent",
+                    keys(&[(10, 10), (55, 100), (90, 40)], feather),
+                ),
+                (
+                    "feather_percent",
+                    keys(&[(0, 0), (30, 100), (70, 15), (110, 60)], feather),
+                ),
+            ] {
+                set_keys(name, curve).apply(&mut document).unwrap();
+            }
+            let before = effect(&document).clone();
+            convert(&mut document);
+            let after = effect(&document);
+            let far = furthest_edge(&before, after);
+            // While it moves, the shape itself is up to a quarter of a percent
+            // from where its keys put it: it draws whole percents.
+            assert!(far <= 600, "{size:?} with {feather:?}: {far}");
+            most = most.max(far);
+            let count: usize = (after.keyframes.values())
+                .map(|curve| curve.keyframes.len())
+                .max()
+                .unwrap();
+            most_keys = most_keys.max(count);
+            assert!(count <= 60, "{size:?} with {feather:?}: {count} keys");
+        }
+    }
+    println!("furthest edge: {most} thousandths of a percent, most keys: {most_keys}");
+}
+
+/// The review's case: the feather's keys lie between those of a size that
+/// stands still.
+#[test]
+fn a_window_follows_feather_keys_the_size_does_not_have() {
+    let mut document = document(mask(&[]));
+    let linear = KeyframeInterpolation::Linear;
+    for (name, values) in [
+        ("width_percent", vec![(0, 80), (100, 80)]),
+        ("height_percent", vec![(0, 80), (100, 80)]),
+        ("feather_percent", vec![(0, 0), (30, 100), (100, 0)]),
+    ] {
+        set_keys(name, keys(&values, linear))
+            .apply(&mut document)
+            .unwrap();
+    }
+    let before = effect(&document).clone();
+    convert(&mut document);
+    let after = effect(&document);
+    let width = &after.keyframes["window0_half_width_basis_points"];
+    assert_eq!(width.value_at(TimeCode(30)), Some(3_000));
+    assert!(furthest_edge(&before, after) <= 250);
+}
+
+/// Keys that nothing pulls apart keep their places, easing and fit to the
+/// clip's length. Added keys are fitted to the clip as it is now.
+#[test]
+fn converted_keys_keep_their_timing() {
+    let fitted = |values: &[(i64, i64)]| {
+        let mut curve = keys(values, KeyframeInterpolation::EaseInOut);
+        curve
+            .fit_motion(ProtectedFrames { intro: 5, outro: 5 }, TimeCode(60), LENGTH)
+            .unwrap();
+        curve
+    };
+    let mut document = document(mask(&[("feather_percent", 20)]));
+    let width = fitted(&[(0, 20), (30, 90), (59, 40)]);
+    set_keys("width_percent", width.clone())
+        .apply(&mut document)
+        .unwrap();
+    let single = document.clone();
+    convert(&mut document);
+    let moved = &effect(&document).keyframes["window0_half_width_basis_points"];
+    assert_eq!(moved.motion, width.motion);
+    for (now, before) in moved.keyframes.iter().zip(&width.keyframes) {
+        assert_eq!(
+            (now.at, now.interpolation),
+            (before.at, before.interpolation)
+        );
+    }
+    let mut document = single;
+    set_keys("feather_percent", fitted(&[(0, 0), (20, 100), (59, 0)]))
+        .apply(&mut document)
+        .unwrap();
+    convert(&mut document);
+    let merged = &effect(&document).keyframes["window0_half_width_basis_points"];
+    assert_eq!(
+        merged.motion.as_ref().unwrap().protected(),
+        ProtectedFrames { intro: 5, outro: 5 }
+    );
+    document.validate().unwrap();
+}
+
+/// Values that windows left behind before they were taken away must not turn
+/// up again. A saved project can hold them.
+#[test]
+fn a_new_first_window_starts_without_an_older_ones_leavings() {
+    let mut document = document(mask(&[("window_count", 1)]));
+    for (name, value) in [
+        ("window0_rotation_centidegrees", 4_500),
+        ("window0_invert", 1),
+        ("combine_token", 1),
+    ] {
+        set(name, value).apply(&mut document).unwrap();
+        set_keys(name, keys(&[(0, value)], KeyframeInterpolation::Hold))
+            .apply(&mut document)
+            .unwrap();
+    }
+    set("window_count", 0).apply(&mut document).unwrap();
+    convert(&mut document);
+    for frame in [0, 50] {
+        let params = mask_windows(&effect(&document).evaluated_at(TimeCode(frame))).unwrap();
+        let window = params.windows[0];
+        assert_eq!(window.rotation_cd, 0);
+        assert!(!window.is_inverted() && !params.intersects());
+    }
+}
+
+/// No edit stores a window's value on a mask that shows none.
+#[test]
+fn a_mask_without_windows_takes_no_window_values() {
+    let hold = KeyframeInterpolation::Hold;
+    let name = "window0_center_x_basis_points";
+    let refused = |name: &str| {
+        Err(OpError::MaskHasNoWindows {
+            name: name.to_owned(),
+        })
+    };
+    let mut single = document(mask(&[]));
+    let untouched = single.clone();
+    let key = Keyframe {
+        at: TimeCode(3),
+        value: 1,
+        interpolation: hold,
+        tangent_in: 0,
+        tangent_out: 0,
+    };
+    for operation in [
+        set(name, 1),
+        set_keys(name, keys(&[(0, 1)], hold)),
+        Operation::UpsertEffectKeyframe {
+            clip: CLIP,
+            effect: EffectId(1),
+            name: name.into(),
+            key,
+        },
+        Operation::AddEffect {
+            clip: CLIP,
+            effect: Effect {
+                id: EffectId(2),
+                ..mask(&[(name, 1)])
+            },
+        },
+    ] {
+        assert_eq!(operation.apply(&mut single), refused(name));
+    }
+    assert_eq!(
+        set("combine_token", 1).apply(&mut single),
+        refused("combine_token")
+    );
+    assert_eq!(single, untouched);
+    // Keyed windows are windows.
+    set_keys("window_count", keys(&[(0, 0), (9, 2)], hold))
+        .apply(&mut single)
+        .unwrap();
+    set(name, 1).apply(&mut single).unwrap();
+}
+
+/// Copying a mask over another never leaves window values nothing shows.
+#[test]
+fn a_copied_mask_brings_no_window_values_it_does_not_show() {
+    let hold = KeyframeInterpolation::Hold;
+    let mut document = document(mask(&[("width_percent", 40)]));
+    let add = Operation::AddSolidClip {
+        track: TrackId(1),
+        timeline_start: LENGTH,
+        duration: LENGTH,
+        color: SolidColor { r: 9, g: 9, b: 9 },
+    };
+    add.apply(&mut document).unwrap();
+    let windowed = Operation::AddEffect {
+        clip: ClipId(2),
+        effect: mask(&[("window_count", 1)]),
+    };
+    windowed.apply(&mut document).unwrap();
+    let name = "window0_center_x_basis_points";
+    Operation::SetEffectKeyframes {
+        clip: ClipId(2),
+        effect: EffectId(1),
+        name: name.into(),
+        curve: keys(&[(0, 10), (9, 90)], hold),
+    }
+    .apply(&mut document)
+    .unwrap();
+    Operation::CopyClipAttributes {
+        from_clip: CLIP,
+        to_clip: ClipId(2),
+        names: None,
+        include_keyframes: false,
+    }
+    .apply(&mut document)
+    .unwrap();
+    let copied = &document.clip(ClipId(2)).unwrap().effects[0];
+    assert!(copied.keyframes.is_empty(), "{copied:?}");
+    assert_eq!(copied.parameters, effect(&document).parameters);
+}
+
+#[test]
+fn a_followed_single_shape_gets_no_windows_by_keys_or_by_copying() {
+    let hold = KeyframeInterpolation::Hold;
+    let mut document = document(mask(&[]));
+    Operation::AddSolidClip {
+        track: TrackId(1),
+        timeline_start: LENGTH,
+        duration: LENGTH,
+        color: SolidColor { r: 9, g: 9, b: 9 },
+    }
+    .apply(&mut document)
+    .unwrap();
+    let mut keyed = mask(&[]);
+    keyed
+        .keyframes
+        .insert("window_count".into(), keys(&[(0, 2)], hold));
+    Operation::AddEffect {
+        clip: ClipId(2),
+        effect: keyed,
+    }
+    .apply(&mut document)
+    .unwrap();
+    follow(MotionTarget::Mask).apply(&mut document).unwrap();
+    let linked = document.clone();
+    for operation in [
+        set_keys("window_count", keys(&[(0, 0), (9, 1)], hold)),
+        Operation::CopyClipAttributes {
+            from_clip: ClipId(2),
+            to_clip: CLIP,
+            names: None,
+            include_keyframes: true,
+        },
+    ] {
+        assert_eq!(
+            operation.apply(&mut document),
+            Err(OpError::LinkedColourWindows)
+        );
+    }
+    assert_eq!(document, linked);
+    // A mask whose keys show windows is not a single shape to follow.
+    let mut other = linked.clone();
+    other.motion_tracks.clear();
+    set_keys("window_count", keys(&[(0, 0), (9, 1)], hold))
+        .apply(&mut other)
+        .unwrap();
+    assert!(follow(MotionTarget::Mask).apply(&mut other).is_err());
 }

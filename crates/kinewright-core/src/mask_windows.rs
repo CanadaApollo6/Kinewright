@@ -6,11 +6,12 @@
 //! bounds, neutrals and geometry.
 
 use crate::{
-    AutomationCurve, ClipId, Effect, EffectParameterDescriptor, EffectUniform,
-    KeyframeInterpolation, MATTE_WINDOW_HALF_EXTENT_MAX_BASIS_POINTS,
-    MATTE_WINDOW_HALF_EXTENT_MIN_BASIS_POINTS, MATTE_WINDOW_LIMIT, MATTE_WINDOW_PARAMETER_COUNT,
-    MatteParams, MatteWindowParams, Operation, ParamValue, TimeCode,
+    Effect, EffectParameterDescriptor, EffectUniform, MATTE_WINDOW_LIMIT,
+    MATTE_WINDOW_PARAMETER_COUNT, MatteParams, MatteWindowParams,
 };
+
+mod conversion;
+pub use conversion::mask_window_conversion;
 
 /// How many windows a mask draws. 0 keeps its original single shape.
 pub const MASK_WINDOW_COUNT_PARAMETER: &str = "window_count";
@@ -21,15 +22,6 @@ pub const MASK_INVERT_PARAMETER: &str = "invert";
 
 /// The parameters a mask had before it could hold windows.
 const SINGLE_SHAPE_PARAMETER_COUNT: usize = 7;
-/// The parameters that place the single shape, which windows leave unused.
-const SINGLE_SHAPE_KEYS: [&str; 6] = [
-    "shape_token",
-    "center_x_percent",
-    "center_y_percent",
-    "width_percent",
-    "height_percent",
-    "feather_percent",
-];
 /// Every parameter of the `mask` descriptor.
 pub(crate) const MASK_PARAMETER_COUNT: usize =
     SINGLE_SHAPE_PARAMETER_COUNT + 2 + MATTE_WINDOW_LIMIT * MATTE_WINDOW_PARAMETER_COUNT;
@@ -155,116 +147,50 @@ pub fn window_count_parameter(effect_name: &str) -> &'static str {
     }
 }
 
-/// The half extent and feather of the window that draws a single shape whose
-/// extent is `percent` wide and feathered inwards by `feather` percent.
-fn half_extent(percent: i64, feather: i64) -> i64 {
-    rounded(percent * (400 - feather), 8).clamp(
-        MATTE_WINDOW_HALF_EXTENT_MIN_BASIS_POINTS,
-        MATTE_WINDOW_HALF_EXTENT_MAX_BASIS_POINTS,
-    )
-}
-
-fn feather_band(feather: i64) -> i64 {
-    rounded(feather * 10_000, 400 - feather)
-}
-
-const fn rounded(value: i64, by: i64) -> i64 {
-    (value + by / 2).div_euclid(by)
-}
-
-/// The edits that turn a mask's single shape into window 0 of a mask that
-/// looks the same. Empty when it already holds windows.
-///
-/// Keys move across with their timing. The picture is the same at every key
-/// and between them, except between keys that move the size and the feather at
-/// once, where the edge can differ while they travel.
+/// The most windows a mask stores or shows at any frame. 0 when it is a single
+/// shape throughout.
 #[must_use]
-pub fn mask_window_conversion(clip: ClipId, effect: &Effect) -> Vec<Operation> {
-    if effect.name != "mask"
-        || effect.keyframes.contains_key(MASK_WINDOW_COUNT_PARAMETER)
-        || effect
-            .static_integer_parameter(MASK_WINDOW_COUNT_PARAMETER)
-            .unwrap_or_default()
-            > 0
-    {
-        return Vec::new();
+pub fn mask_window_reach(effect: &Effect) -> usize {
+    if effect.name != "mask" {
+        return 0;
     }
-    let at = |name: &str, neutral: i64, frame: TimeCode| {
-        effect.integer_parameter_at(name, frame).unwrap_or(neutral)
-    };
-    let feather_at = |frame| at("feather_percent", 0, frame).clamp(0, 100);
-    let clear = |name: &str| Operation::ClearEffectKeyframes {
-        clip,
-        effect: effect.id,
-        name: name.to_owned(),
-    };
-    let mut operations = Vec::new();
-    let mut write = |source: &'static str,
-                     timing: &'static str,
-                     name: &'static str,
-                     neutral: i64,
-                     convert: &dyn Fn(i64, TimeCode) -> i64| {
-        let fixed = effect.static_integer_parameter(source).unwrap_or(neutral);
-        operations.push(Operation::SetEffectParam {
-            clip,
-            effect: effect.id,
-            name: name.to_owned(),
-            value: ParamValue::Integer(convert(fixed, TimeCode::ZERO)),
-        });
-        let Some(curve) = (effect.keyframes.get(source)).or_else(|| effect.keyframes.get(timing))
-        else {
-            if effect.keyframes.contains_key(name) {
-                operations.push(clear(name));
-            }
-            return;
-        };
-        let mut curve: AutomationCurve = curve.clone();
-        for key in &mut curve.keyframes {
-            key.value = convert(at(source, neutral, key.at), key.at);
-            if source == "shape_token" {
-                key.interpolation = KeyframeInterpolation::Hold;
-            }
-        }
-        operations.push(Operation::SetEffectKeyframes {
-            clip,
-            effect: effect.id,
-            name: name.to_owned(),
-            curve,
-        });
-    };
-    let [shape, center_x, center_y, width, height, _, feather, _] = WINDOW_NAMES[0];
-    write("shape_token", "shape_token", shape, 1, &|value, _| value);
-    let centre = |value: i64, _: TimeCode| value.clamp(0, 100) * 100;
-    write(
-        "center_x_percent",
-        "center_x_percent",
-        center_x,
-        50,
-        &centre,
-    );
-    write(
-        "center_y_percent",
-        "center_y_percent",
-        center_y,
-        50,
-        &centre,
-    );
-    let extent = |value: i64, frame: TimeCode| half_extent(value.clamp(1, 200), feather_at(frame));
-    write("width_percent", "feather_percent", width, 100, &extent);
-    write("height_percent", "feather_percent", height, 100, &extent);
-    let band = |value: i64, _: TimeCode| feather_band(value.clamp(0, 100));
-    write("feather_percent", "feather_percent", feather, 0, &band);
-    operations.extend(
-        SINGLE_SHAPE_KEYS
-            .into_iter()
-            .filter(|name| effect.keyframes.contains_key(*name))
-            .map(clear),
-    );
-    operations.push(Operation::SetEffectParam {
-        clip,
-        effect: effect.id,
-        name: MASK_WINDOW_COUNT_PARAMETER.to_owned(),
-        value: ParamValue::Integer(1),
-    });
-    operations
+    let stored = effect.static_integer_parameter(MASK_WINDOW_COUNT_PARAMETER);
+    let keyed = (effect
+        .keyframes
+        .get(MASK_WINDOW_COUNT_PARAMETER)
+        .into_iter())
+    .flat_map(|curve| curve.keyframes.iter().map(|key| key.value));
+    let most = stored.into_iter().chain(keyed).max().unwrap_or_default();
+    usize::try_from(most)
+        .unwrap_or_default()
+        .min(MATTE_WINDOW_LIMIT)
+}
+
+/// Whether only a mask's windows read this parameter.
+fn belongs_to_windows(name: &str) -> bool {
+    name == MASK_COMBINE_PARAMETER || WINDOW_NAMES.iter().flatten().any(|own| *own == name)
+}
+
+/// Whether writing `name` on this effect would store a window's value on a
+/// mask that never shows a window.
+pub(crate) fn is_unused_window_value(effect: &Effect, name: &str) -> bool {
+    effect.name == "mask" && belongs_to_windows(name) && mask_window_reach(effect) == 0
+}
+
+/// The first window value a mask holds that it never shows.
+pub(crate) fn unused_window_value(effect: &Effect) -> Option<&str> {
+    (effect.parameters.keys())
+        .chain(effect.keyframes.keys())
+        .find(|name| is_unused_window_value(effect, name))
+        .map(String::as_str)
+}
+
+/// Take the window values off a mask that never shows a window.
+pub fn drop_unused_mask_windows(effect: &mut Effect) {
+    if effect.name == "mask" && mask_window_reach(effect) == 0 {
+        effect
+            .parameters
+            .retain(|name, _| !belongs_to_windows(name));
+        effect.keyframes.retain(|name, _| !belongs_to_windows(name));
+    }
 }
