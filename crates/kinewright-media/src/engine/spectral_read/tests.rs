@@ -618,3 +618,150 @@ fn resampling_across_a_gap_keeps_silence_and_seeks_in_phase() {
         );
     }
 }
+
+#[test]
+fn certified_reads_require_the_current_asset_before_and_after_decode() {
+    let engine = engine();
+    let a = wav(&vec![0.25; 2 * 48_000]);
+    let b = wav(&vec![-0.25; 2 * 48_000]);
+    let source = certify(a.path(), Arc::new(|_| Ok(Arc::new(()))));
+    let (a, b) = (asset(&a), asset(&b));
+    assert_eq!(a.id, b.id);
+    let inputs = PlaybackInputs::admit(
+        Arc::new(single_clip_document(a.clone())),
+        [(a.id, source)].into(),
+        Arc::default(),
+        Arc::new(()),
+        ManifestFonts::bind([]),
+    )
+    .unwrap();
+    let media = engine.certified_media(Arc::new(inputs));
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    let read = |asset| media.read_spectral_audio(asset, 11..100, &ExportCancellation::default());
+    assert!(read(&a).is_ok());
+
+    let replacement = Arc::new(single_clip_document(b.clone()));
+    let session = Arc::clone(&media);
+    let changed = hooked(
+        move |point| {
+            if point == Point::Opened {
+                kinewright_core::Playback::set_document(&*session, Arc::clone(&replacement));
+            }
+        },
+        || read(&a),
+    );
+    assert!(matches!(changed, Err(MediaError::MediaAdmissionRequired)));
+    hooked(
+        |_| panic!("opened a decoder after the document changed"),
+        || {
+            assert!(matches!(read(&a), Err(MediaError::MediaAdmissionRequired)));
+            assert!(matches!(read(&b), Err(MediaError::MediaAdmissionRequired)));
+        },
+    );
+}
+
+#[test]
+fn physical_eof_includes_the_last_resampled_impulses() {
+    let engine = engine();
+    let mut pcm = vec![0.0; 2 * 44_100];
+    pcm[2 * 44_090] = 0.75;
+    pcm[2 * 44_099 + 1] = -0.75;
+    let file = GeneratedMedia::from_bytes("spectral-tail", "wav", &wav_f32(&pcm, 44_100, 2));
+    let asset = asset(&file);
+    let media = legacy(&engine, &asset);
+    let read = |range| media.read_spectral_audio(&asset, range, &ExportCancellation::default());
+    let whole = read(0..50_000).unwrap();
+    assert_eq!(whole.source_frames(), Some(48_000));
+    assert_eq!(whole.frames(), 0..48_000);
+    let samples = whole.excerpt().samples;
+    assert_eq!(samples.len(), 2 * 48_000);
+    assert!(samples[2 * 47_989] > 0.5);
+    assert!(samples[2 * 47_999 + 1] < -0.5);
+    for query in [45_951..45_952, 45_952..45_954, 47_999..48_001] {
+        let part = read(query.clone()).unwrap();
+        let first = usize::try_from(query.start - 2047).unwrap();
+        let end = usize::try_from((query.end + 2047).min(48_000)).unwrap();
+        assert_eq!(part.frames(), query.start..query.end.min(48_000));
+        assert_eq!(part.excerpt().samples, &samples[2 * first..2 * end]);
+    }
+    assert!(read(48_000..48_001).is_err());
+    assert!(read(48_000..48_000).is_err());
+}
+
+fn check_gap(at_ms: u64, gap_ms: u64, rate: u32) {
+    let engine = engine();
+    let source = GeneratedMedia::ffmpeg(
+        "spectral-steady",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("aevalsrc=0.25:s={rate}:n={}:d=33", rate / 50),
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    let file = GeneratedMedia::ffmpeg(
+        "spectral-short-gap",
+        &[
+            "-i",
+            source.path().to_str().unwrap(),
+            "-c",
+            "copy",
+            "-bsf:a",
+            &format!("setts=ts=TS+gte(TS\\,{at_ms})*{gap_ms}"),
+        ],
+        "mkv",
+    );
+    let asset = asset(&file);
+    let media = legacy(&engine, &asset);
+    let hole = at_ms * 48..(at_ms + gap_ms) * 48;
+    let eof = 33 * 48_000 + gap_ms * 48;
+    for query in [
+        1_439_999..1_440_001,
+        hole.start - 1..hole.end + 1,
+        4 * 48_000..34 * 48_000,
+        eof - 500..eof + 100,
+    ] {
+        let read = media
+            .read_spectral_audio(&asset, query.clone(), &ExportCancellation::default())
+            .unwrap();
+        assert_eq!(read.frames(), query.start..query.end.min(eof));
+        assert_eq!(
+            read.source_frames(),
+            (query.end + 2047 > eof).then_some(eof)
+        );
+        let input = read.excerpt();
+        assert_eq!(input.start, query.start - 2047);
+        let end = (query.end + 2047).min(eof);
+        assert_eq!(input.samples.len() as u64, 2 * (end - input.start));
+        for (i, pair) in input.samples.as_chunks::<2>().0.iter().enumerate() {
+            let at = input.start + i as u64;
+            assert!(
+                pair.iter().all(|s| if hole.contains(&at) {
+                    *s == 0.0
+                } else {
+                    *s > 0.1
+                }),
+                "{query:?} at {at} with gap {hole:?} at {rate} Hz: {pair:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn both_guards_inside_a_short_gap_across_the_seek_boundary_are_silent() {
+    check_gap(29_900, 150, 48_000);
+}
+
+#[test]
+fn an_eighty_ms_gap_keeps_the_next_packet_in_place() {
+    check_gap(10_000, 80, 48_000);
+}
+
+#[test]
+fn a_hundred_fifty_ms_gap_is_one_contiguous_hole() {
+    check_gap(10_000, 150, 48_000);
+    check_gap(10_000, 150, 44_100);
+}

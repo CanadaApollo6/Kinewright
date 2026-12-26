@@ -269,7 +269,8 @@ fn aac_with_noise_synthesis_matches_on_both_sides_of_a_late_seek() {
             "-f",
             "lavfi",
             "-i",
-            "aevalsrc=0.3*sin(2*PI*451*t)+0.05*(random(0)-0.5):s=44100:d=35",
+            // Impulses 441 native samples either side of 30 seconds.
+            r"aevalsrc=0.9*(eq(n\,1322559)+eq(n\,1323441))+0.05*sin(2*PI*451*t)+0.05*(random(0)-0.5):s=44100:d=35",
             "-c:a",
             "aac",
             "-b:a",
@@ -284,7 +285,17 @@ fn aac_with_noise_synthesis_matches_on_both_sides_of_a_late_seek() {
     let end = 34 * 48_000;
     let whole = read(from..end);
     assert_eq!(whole.samples.len() as u64, 2 * (end - from));
-    assert!(whole.samples.iter().any(|s| s.abs() > 0.01));
+    for at in [30 * 48_000 - 480, 30 * 48_000 + 480] {
+        let first = usize::try_from(at - from - 200).unwrap();
+        let window = &whole.samples.as_chunks::<2>().0[first..first + 401];
+        let (peak, pair) = window
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a[0].abs().total_cmp(&b[0].abs()))
+            .unwrap();
+        assert!(pair[0].abs() > 0.15);
+        assert_eq!(peak, 200, "impulse at {at}");
+    }
     for start in [from + 701, 30 * 48_000 - 509, 32 * 48_000 + 111] {
         let seek = read(start..start + 4_800);
         let offset = usize::try_from(2 * (start - from)).unwrap();
@@ -317,4 +328,56 @@ fn rounded_matroska_stamps_agree_across_the_gap() {
         let last = (first + 12_000).min(whole.samples.len());
         assert!(part.samples == whole.samples[first..last], "at {start}");
     }
+}
+
+#[test]
+fn positioned_audio_keeps_coarse_stamps_and_late_opus_packets_contiguous() {
+    crate::initialize_ffmpeg().unwrap();
+    for name in [
+        "late-packets-opus-music.webm",
+        "late-packets-opus-speech.webm",
+    ] {
+        let path = stored(name);
+        let mut decoder = AudioDecoder::open(&path, 48_000, 2, 0, u64::MAX).unwrap();
+        let mut expected = Vec::new();
+        while let Some(chunk) = decoder.next_chunk().unwrap() {
+            expected.extend(chunk);
+        }
+        let whole =
+            read_positioned_stereo(&path, None, 0..10 * 48_000, &ExportCancellation::default())
+                .unwrap();
+        assert_eq!(whole.source_frames, Some(expected.len() as u64 / 2));
+        assert!(whole.samples == expected, "{name}");
+    }
+}
+
+#[test]
+fn gradual_timestamp_drift_does_not_break_a_continuous_run() {
+    crate::initialize_ffmpeg().unwrap();
+    let steady = GeneratedMedia::ffmpeg(
+        "spectral-drift",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.25+0.05*(random(0)-0.5):s=48000:n=960:d=135",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    let drifting = copied(steady.path(), &[], &["-bsf:a", "setts=ts=TS*1.0008"], "mkv");
+    let read = |path: &Path| {
+        read_positioned_stereo(
+            path,
+            None,
+            124 * 48_000..136 * 48_000,
+            &ExportCancellation::default(),
+        )
+        .unwrap()
+    };
+    let expected = read(steady.path());
+    let actual = read(drifting.path());
+    assert_eq!(actual.source_frames, Some(135 * 48_000));
+    assert!(actual.samples == expected.samples);
 }
