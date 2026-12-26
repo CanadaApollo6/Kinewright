@@ -146,7 +146,7 @@ impl Clip {
                     }
                 }
                 if enabled && frame.enabled && crate::color_node_inactive_reason(&frame).is_none() {
-                    let end = changes.peek().map_or(duration, |(&next, _)| next);
+                    let end = changes.peek().map_or(duration, |next| *next.0);
                     runs.push((
                         crate::LutNodeParams::from_effect(&frame).lut_asset_id,
                         start..end,
