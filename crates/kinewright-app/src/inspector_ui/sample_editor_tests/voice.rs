@@ -276,3 +276,50 @@ fn shot_take_adds_the_asset_to_the_project_and_edits_only_the_open_shot() {
     ui.settle();
     assert_eq!(ui.app.focused().document, before);
 }
+
+#[test]
+fn identical_takes_on_two_halves_share_one_asset_and_keep_the_split_fade() {
+    let mut ui = saved();
+    ui.enter("sample_fade_in", "30000");
+    ui.enter("sample_fade_out", "1103");
+    ui.click("Set fades");
+    let whole = ui.audio(0).project().unwrap();
+    let split = whole.start.midpoint(whole.end);
+    let half = split - whole.start;
+    assert_eq!(half, whole.end - split);
+    let envelope = ui.audio(0).envelope().unwrap().clone();
+    assert!(envelope.fade_in > half);
+    ui.enter("sample_cursor", &split.to_string());
+    ui.click("Split");
+    ui.click("Next");
+    let original = ui.doc().clone();
+    let tail = ui.audio(1).envelope().unwrap().clone();
+    assert_eq!(tail.offset, half);
+    render(&mut ui);
+    ui.click("Apply take");
+    assert_eq!(ui.audio(1).project().unwrap(), split..whole.end);
+    assert_eq!(ui.audio(1).source, 0..half);
+    assert_eq!(ui.audio(1).envelope(), Some(&tail));
+    assert!(visible(&mut ui, &format!("Envelope +{half} · Locked")));
+    ui.click("Set fades");
+    let once = ui.doc().clone();
+    assert_eq!(ui.audio(1).envelope(), Some(&tail));
+    assert_eq!(once.media_pool.len(), 2);
+    ui.click("Prev");
+    render(&mut ui);
+    ui.click("Apply take");
+    assert_eq!(ui.audio(0).project().unwrap(), whole.start..split);
+    assert_eq!(ui.audio(0).source, 0..half);
+    assert_eq!(ui.audio(0).envelope(), Some(&envelope));
+    assert!(visible(&mut ui, "Envelope +0 · Locked"));
+    assert_eq!(ui.doc().media_pool, once.media_pool);
+    for clip in &ui.doc().tracks[1].clips {
+        assert_eq!(clip.asset, once.media_pool[1].id);
+    }
+    ui.app.undo();
+    ui.settle();
+    assert_eq!(ui.doc(), &once);
+    ui.app.undo();
+    ui.settle();
+    assert_eq!(ui.doc(), &original);
+}
