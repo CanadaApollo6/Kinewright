@@ -169,6 +169,11 @@ impl Bench {
         settle(&mut self.app);
     }
 
+    fn redo(&mut self) {
+        self.app.redo();
+        settle(&mut self.app);
+    }
+
     fn close(mut self) {
         in1_shutdown(&mut self.app);
         drop(self.engine);
@@ -338,6 +343,31 @@ const GONE: Operation = Operation::RemoveEffect {
     effect: MASK,
 };
 
+/// The mask replaced in its place, as applying a saved move does it.
+fn swapped() -> Vec<Operation> {
+    let Operation::AddEffect { clip, effect } = successor("mask") else {
+        unreachable!()
+    };
+    let index = 1;
+    let next = Operation::InsertEffect {
+        clip,
+        index,
+        effect,
+    };
+    vec![GONE, next]
+}
+
+/// An edit that is none of the mask's business.
+fn elsewhere(percent: i64) -> Vec<Operation> {
+    let name = "scale_percent".to_owned();
+    vec![Operation::SetEffectParam {
+        clip: CLIP,
+        effect: EffectId(2),
+        name,
+        value: ParamValue::Integer(percent),
+    }]
+}
+
 /// Numbers are given out again. An open tool goes with the effect it was
 /// opened on, and neither its successor nor an undo brings it back.
 #[test]
@@ -345,10 +375,7 @@ fn an_open_tool_goes_with_its_effect() {
     let edits = [
         vec![GONE],
         vec![Operation::DeleteClip { clip: CLIP }],
-        // One edit that puts another effect under the same number, even one
-        // of the same kind.
         vec![GONE, successor("chroma_key")],
-        vec![GONE, successor("mask")],
     ];
     for edit in edits {
         let mut bench = Bench::new(document(&[("window_count", 1)]));
@@ -367,13 +394,154 @@ fn an_open_tool_goes_with_its_effect() {
         assert!(bench.app.matte_overlay_context().is_none(), "{edit:?}");
         bench.undo();
         assert_eq!(bench.app.focused().viewer_tool, None, "{edit:?}");
-        if edit.len() > 1 {
-            // Open again on the mask, the swap is done once more.
-            bench.open(ToolKind::Matte);
-            bench.app.redo();
-            settle(&mut bench.app);
-            assert_eq!(bench.app.focused().viewer_tool, None, "{edit:?} again");
+        bench.close();
+    }
+}
+
+/// Only the edit that swaps the mask, undone or done again, closes the tool
+/// and ends a drag. The edits before and after it leave both alone.
+#[test]
+fn a_swap_closes_the_tool_and_later_edits_do_not() {
+    let mut bench = Bench::new(document(&[("window_count", 1)]));
+    let open = Some(bench.open(ToolKind::Handles));
+    bench.edit(elsewhere(70));
+    bench.edit(swapped());
+    assert_eq!(bench.app.focused().viewer_tool, None);
+
+    // The successor holds a single shape, which the drag makes a window.
+    bench.open(ToolKind::Handles);
+    let centre = image().center();
+    let to = |y| centre + egui::vec2(0.0, y);
+    bench.drag(centre, &[to(6.0), to(12.0)]);
+    bench.edit(elsewhere(60));
+    for _ in 0..2 {
+        bench.undo();
+        assert_eq!(bench.app.focused().viewer_tool, open);
+    }
+    for _ in 0..2 {
+        bench.redo();
+        assert_eq!(bench.app.focused().viewer_tool, open);
+    }
+    // A held drag outlives the undo of another edit, not that of the swap.
+    bench.grab(to(12.0), &[to(20.0), to(26.0)]);
+    assert!(bench.app.matte_overlay.drag().is_some());
+    bench.undo();
+    bench.undo();
+    assert!(bench.app.matte_overlay.drag().is_some());
+    bench.undo();
+    assert_eq!(bench.mask().parameters.len(), 0, "the successor, untouched");
+    assert!(bench.app.matte_overlay.drag().is_some());
+    bench.undo();
+    assert!(bench.app.matte_overlay.drag().is_none());
+    assert_eq!(bench.app.focused().viewer_tool, None);
+
+    bench.open(ToolKind::Handles);
+    bench.redo();
+    assert_eq!(bench.app.focused().viewer_tool, None, "swapped again");
+    bench.undo();
+
+    // A new edit drops the swap from the history for good.
+    bench.open(ToolKind::Handles);
+    bench.edit(elsewhere(50));
+    for _ in 0..3 {
+        bench.undo();
+        bench.redo();
+        bench.redo();
+        assert_eq!(bench.app.focused().viewer_tool, open);
+    }
+    bench.close();
+}
+
+/// A clip can take the number, the source and the mask of the one it replaced
+/// in the same edit. The tool still belongs to the one it was opened on.
+#[test]
+fn a_tool_never_crosses_to_a_clip_with_the_same_number() {
+    let mut document = document(&[("window_count", 1)]);
+    let mut other = document.tracks[0].clips[0].clone();
+    other.id = kinewright_core::ClipId(CLIP.0 - 1);
+    other.timeline_start = TimeCode(100);
+    other.effects.clear();
+    document.tracks[0].clips.push(other);
+    document.duration = TimeCode(130);
+    document.validate().expect("a legal project");
+    let solid = Operation::AddSolidClip {
+        track: TrackId(1),
+        timeline_start: TimeCode(20),
+        duration: TimeCode(30),
+        color: kinewright_core::SolidColor { r: 9, g: 9, b: 9 },
+    };
+    let same_source = Operation::AddClip {
+        track: TrackId(1),
+        asset: kinewright_core::AssetId(1),
+        at: TimeCode(20),
+        source: TimeCode(0)..TimeCode(30),
+    };
+    for next in [solid, same_source] {
+        let mut bench = Bench::new(document.clone());
+        let swap = vec![
+            Operation::DeleteClip { clip: CLIP },
+            next.clone(),
+            successor("mask"),
+        ];
+        bench.edit(swap.clone());
+        assert_eq!(bench.app.focused().viewer_tool, None, "{next:?}");
+        // The same swap once more: now both clips are alike in every way.
+        for _ in 0..2 {
+            bench.open(ToolKind::Handles);
+            bench.edit(swap.clone());
+            assert_eq!(bench.app.focused().viewer_tool, None, "{next:?}");
         }
+        for back in [true, true, true, false, false, false] {
+            bench.open(ToolKind::Handles);
+            let context = bench.context();
+            bench.app.matte_overlay.begin_drag(MatteDrag {
+                session_id: context.key.session_id,
+                target: TARGET,
+                window: 0,
+                hit: crate::matte_overlay_ui::MatteHit::Move,
+                start: context.matte.windows[0],
+                start_pointer: image().center(),
+            });
+            if back {
+                bench.undo();
+            } else {
+                bench.redo();
+            }
+            assert_eq!(bench.app.focused().viewer_tool, None, "{next:?} {back}");
+            assert!(bench.app.matte_overlay.drag().is_none(), "{next:?} {back}");
+        }
+        bench.close();
+    }
+}
+
+/// A project that arrives whole, without the edits that made it, keeps the
+/// tool open only on the very effect it was opened on.
+#[test]
+fn a_project_from_elsewhere_keeps_the_tool_on_the_same_effect_only() {
+    let start = document(&[("window_count", 1)]);
+    let mut unrelated = start.clone();
+    unrelated.tracks[0].clips[0].effects[0]
+        .parameters
+        .insert("scale_percent".to_owned(), ParamValue::Integer(40));
+    let mut other_mask = start.clone();
+    other_mask.tracks[0].clips[0].effects[1] =
+        document(&[("window_count", 2)]).tracks[0].clips[0].effects[1].clone();
+    let mut other_clip = start.clone();
+    other_clip.tracks[0].clips[0].content =
+        kinewright_core::ClipContent::Solid(kinewright_core::SolidColor { r: 9, g: 9, b: 9 });
+    for (arrived, stays) in [
+        (start.clone(), true),
+        (unrelated, true),
+        (other_mask, false),
+        (other_clip, false),
+    ] {
+        let mut bench = Bench::new(start.clone());
+        let tool = bench.open(ToolKind::Handles);
+        let before = Arc::clone(&bench.app.focused().document);
+        bench.app.focused_mut().adopt_document(Arc::new(arrived));
+        bench.app.settle_viewer_tool(0, &before, None, None);
+        assert_eq!(bench.app.focused().viewer_tool, stays.then_some(tool));
+        assert_eq!(bench.app.matte_overlay_context().is_some(), stays);
         bench.close();
     }
 }

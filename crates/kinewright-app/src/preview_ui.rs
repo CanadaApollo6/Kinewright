@@ -1293,6 +1293,12 @@ impl KinewrightApp {
     fn matte_overlay_context(&self) -> Option<MatteOverlayContext> {
         let target = self.matte_overlay.expanded()?;
         let session = self.focused();
+        // The project can lose the tool before its card stops reporting it.
+        if self.matte_overlay.shows_clip_tool()
+            && session.viewer_tool.is_none_or(|tool| tool.target != target)
+        {
+            return None;
+        }
         let mut context = matte_overlay_context_for(
             session.view(),
             session.selected_clip,

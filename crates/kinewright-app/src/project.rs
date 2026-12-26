@@ -259,8 +259,6 @@ pub(crate) struct ProjectSession {
     pub(crate) investigator: Option<InvestigatorSession>,
     /// The tool a mask or key card holds open in the Program viewer.
     pub(crate) viewer_tool: Option<crate::viewer_tool::ViewerTool>,
-    /// Effects an edit replaced by another one with the same number.
-    pub(crate) swapped_effects: Vec<crate::matte_overlay_ui::MatteTarget>,
 }
 
 // AW1 S1: the session derefs to its sidecar half (cutover compatibility).
@@ -547,7 +545,6 @@ impl ProjectSession {
                     .unwrap_or_default(),
             )),
             viewer_tool: None,
-            swapped_effects: Vec::new(),
         };
         let ports = session.media();
         session.threads.push(AgentThread::new(
@@ -963,7 +960,9 @@ impl ProjectSession {
             // The answer would have come with the events before these.
             self.pasting = None;
             // The preview follows when the owner installs the new inputs.
+            let before = Arc::clone(&self.document);
             self.adopt_document(view.document);
+            self.keep_same_tool(&before);
             self.revision = view.revision;
         }
         let Some(ja1) = &self.ja1 else {

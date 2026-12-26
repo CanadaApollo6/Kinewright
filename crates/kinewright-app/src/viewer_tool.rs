@@ -73,42 +73,28 @@ fn operations(command: &JournalCommand) -> &[Operation] {
     }
 }
 
-/// The effects one edit took away while it gave their numbers to others.
-fn swapped_effects(operations: &[Operation]) -> impl Iterator<Item = MatteTarget> {
-    let mut removed = Vec::new();
-    operations.iter().filter_map(move |operation| {
-        let (Operation::AddEffect { clip, effect } | Operation::InsertEffect { clip, effect, .. }) =
-            operation.edit()
-        else {
-            if let Operation::RemoveEffect { clip, effect } = operation.edit() {
-                removed.push(MatteTarget::new(*clip, *effect));
-            }
-            return None;
-        };
-        let target = MatteTarget::new(*clip, effect.id);
-        removed.contains(&target).then_some(target)
-    })
-}
-
-/// Whether the effect was gone at some point of one edit. Numbers are given out
-/// again once they are free, so the project after it can hold another effect
-/// with the same one, on a clip with the same number even.
-fn gone_on_the_way(operations: &[Operation], before: &Document, target: MatteTarget) -> bool {
-    if operations.len() < 2 || operations.iter().all(only_sets_values) {
+/// Whether an edit, made on `base`, takes the effect away or puts another in
+/// its place on the way. Numbers are given out again once they are free, so the
+/// project before it and the one after it can hold two different effects, on two
+/// different clips even, under the same ones.
+fn gone_on_the_way(edit: &[Operation], base: &Document, target: MatteTarget) -> bool {
+    if edit.iter().all(only_sets_values) {
         return false;
     }
-    let mut document = before.clone();
-    operations.iter().any(|operation| {
-        operation.apply(&mut document).is_err() || effect_at(&document, target).is_none()
+    let Some(own) = effect_at(base, target) else {
+        return true;
+    };
+    let mut document = base.clone();
+    edit.iter().any(|operation| {
+        operation.apply_to_unpublished(&mut document).is_err()
+            || effect_at(&document, target).is_none_or(|effect| effect.name != own.name)
     })
 }
 
-/// Whether two projects hold different clips under one number.
-fn other_clip(before: &Document, after: &Document, target: MatteTarget) -> bool {
-    let source = |document| {
-        clip_at(document, target).map(|clip| (clip.asset, std::mem::discriminant(&clip.content)))
-    };
-    source(before) != source(after)
+/// Whether two projects hold the very same effect on the same clip source.
+fn same_effect(before: &Document, after: &Document, target: MatteTarget) -> bool {
+    let source = |document| clip_at(document, target).map(|clip| (clip.asset, &clip.content));
+    source(before) == source(after) && effect_at(before, target) == effect_at(after, target)
 }
 
 impl ProjectSession {
@@ -119,6 +105,14 @@ impl ProjectSession {
         self.viewer_tool = self.viewer_tool.filter(|tool| {
             effect_at(document, tool.target).is_some_and(|effect| tool.kind.works_on(&effect.name))
         });
+    }
+
+    /// Close the open tool unless its effect is just as it was. For a project
+    /// that was put in place of another without the edits between them.
+    pub(crate) fn keep_same_tool(&mut self, before: &Document) {
+        let after = &self.document;
+        self.viewer_tool =
+            (self.viewer_tool).filter(|tool| same_effect(before, after, tool.target));
     }
 }
 
@@ -225,29 +219,25 @@ impl KinewrightApp {
 
     /// After an edit, an undo or a redo: a tool or a drag never passes from the
     /// effect it was opened on to another one with the same number.
+    /// `replayed` is the edit that an undo or a redo went through.
     pub(crate) fn settle_viewer_tool(
         &mut self,
         project_index: usize,
         before: &Document,
         command: Option<&JournalCommand>,
+        replayed: Option<&[Operation]>,
     ) {
         let session = &mut self.projects[project_index];
         let after = Arc::clone(&session.document);
-        let edits = command.map_or(&[][..], operations);
-        let undone = matches!(command, Some(JournalCommand::Undo | JournalCommand::Redo));
-        for target in swapped_effects(edits) {
-            // Undoing and redoing this edit swaps the two effects again.
-            if !session.swapped_effects.contains(&target) {
-                session.swapped_effects.push(target);
-            }
-        }
-        let swapped = &session.swapped_effects;
+        let replayed = replayed.unwrap_or_default();
         let another = |target: MatteTarget| {
             effect_at(&after, target).is_none()
-                || if undone {
-                    swapped.contains(&target) || other_clip(before, &after, target)
-                } else {
-                    gone_on_the_way(edits, before, target)
+                || match command {
+                    // An undone edit led from the project as it is now.
+                    Some(JournalCommand::Undo) => gone_on_the_way(replayed, &after, target),
+                    Some(JournalCommand::Redo) => gone_on_the_way(replayed, before, target),
+                    Some(edit) => gone_on_the_way(operations(edit), before, target),
+                    None => !same_effect(before, &after, target),
                 }
         };
         session.viewer_tool = session.viewer_tool.filter(|tool| !another(tool.target));

@@ -201,10 +201,20 @@ fn a_click_never_takes_a_colour_from_another_frame() {
 fn a_click_where_the_clip_is_not_takes_nothing() {
     for method in [0, KEY_METHOD_SCREEN] {
         let mut bench = Bench::new();
-        let mut keyed = (*bench.app.focused().document).clone();
-        let key = &mut keyed.tracks[0].clips[0].effects[1];
-        (key.parameters).insert(KEY_METHOD_PARAMETER.to_owned(), ParamValue::Integer(method));
-        bench.app.projects[0].document = Arc::new(keyed);
+        let key_method = Operation::SetEffectParam {
+            clip: CLIP,
+            effect: KEY,
+            name: KEY_METHOD_PARAMETER.to_owned(),
+            value: ParamValue::Integer(method),
+        };
+        let sent =
+            (bench.app.focused_mut()).send_manual_command(kinewright_core::Command::Do(key_method));
+        assert!(sent.is_ok(), "the core takes edits");
+        settle(&mut bench.app);
+        let key = &bench.app.focused().view().clip(CLIP).unwrap().effects[1];
+        let stored = key.static_integer_parameter(KEY_METHOD_PARAMETER);
+        assert_eq!(stored, Some(method));
+        bench.draw();
         let before = bench.picked();
         bench.click(egui::pos2(390.0, 105.0));
         assert_eq!(bench.picked(), before, "method {method}");

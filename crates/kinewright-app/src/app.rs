@@ -3982,6 +3982,7 @@ impl KinewrightApp {
                     revision,
                     last_op,
                     journal_command,
+                    replayed,
                     token: _,
                 } => {
                     let previous_document = Arc::clone(&self.projects[project_index].document);
@@ -4084,6 +4085,7 @@ impl KinewrightApp {
                         project_index,
                         &previous_document,
                         journal_command.as_ref(),
+                        replayed.as_deref(),
                     );
                     self.settle_paste(project_index, &previous_document, journal_command.as_ref());
                     if stepped_out && project_index == self.focused_project {
@@ -8056,6 +8058,7 @@ pub(crate) mod in1_tests {
                 doc,
                 revision,
                 journal_command,
+                replayed,
                 ..
             } = event
             {
@@ -8063,7 +8066,12 @@ pub(crate) mod in1_tests {
                 app.projects[project_index].adopt_document(doc);
                 app.projects[project_index].revision = revision;
                 app.settle_made_shot(project_index);
-                app.settle_viewer_tool(project_index, &before, journal_command.as_ref());
+                app.settle_viewer_tool(
+                    project_index,
+                    &before,
+                    journal_command.as_ref(),
+                    replayed.as_deref(),
+                );
             }
         }
     }

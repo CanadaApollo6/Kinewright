@@ -1111,6 +1111,7 @@ impl State {
                             revision: self.revision,
                             last_op: None,
                             journal_command: None,
+                            replayed: None,
                             token: None,
                         })
                         .map_err(|error| Refusal { error, token: None });
@@ -1310,6 +1311,7 @@ impl State {
                                 revision: self.revision,
                                 last_op: None,
                                 journal_command: None,
+                                replayed: None,
                                 token: None,
                             })
                             .map_err(|error| Refusal { error, token: None });
@@ -1642,15 +1644,23 @@ impl State {
                 if let Some(bytes) = &journal_bytes {
                     self.publish_journal(bytes);
                 }
+                let history = self.history()?.history();
+                let replayed = match &journal {
+                    JournalCommand::Undo if changed => history.redo().last(),
+                    JournalCommand::Redo if changed => history.undo().back(),
+                    _ => None,
+                }
+                .map(|step| step.operations().cloned().collect());
                 let last_op = match &journal {
                     JournalCommand::Do(operation) => Some(operation.clone()),
                     _ => None,
                 };
                 Ok(Event::DocumentChanged {
-                    doc: Arc::clone(self.history()?.history().document()),
+                    doc: Arc::clone(history.document()),
                     revision,
                     last_op,
                     journal_command: Some(journal),
+                    replayed,
                     token,
                 })
             }

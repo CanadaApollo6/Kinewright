@@ -948,6 +948,12 @@ impl MatteOverlayState {
         self.pending.is_some()
     }
 
+    /// Whether a mask's or key's tool is what the viewer shows.
+    #[must_use]
+    pub(crate) const fn shows_clip_tool(&self) -> bool {
+        self.clip_tool.is_some()
+    }
+
     /// Whether a click in the viewer takes a key's colour from the picture.
     #[must_use]
     pub(crate) const fn picking(&self) -> bool {
