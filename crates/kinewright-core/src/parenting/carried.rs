@@ -213,15 +213,28 @@ impl<'a> Change<'a> {
         })
     }
 
+    // A split can reuse the highest ID just removed. A new piece on a
+    // different track from an unrelated recording can have that ID.
+    fn kept_id(&self, layer: &Clip) -> Option<&'a Clip> {
+        let (old_track, old) = self.old.place(layer.id)?;
+        if layer.time_remap.is_some() && old.asset != layer.asset {
+            let (new_track, _) = self.new.place(layer.id)?;
+            if self.old.timeline.tracks[old_track].id != self.new.timeline.tracks[new_track].id {
+                return None;
+            }
+        }
+        Some(old)
+    }
+
     /// The clip as it was before the edit, or the one it was cut from.
     fn origin(&self, layer: &Clip) -> Option<&'a Clip> {
-        if let Some(was) = self.old.clip(layer.id) {
+        if let Some(was) = self.kept_id(layer) {
             return Some(was);
         }
         if let Some(&found) = self.origins.borrow().get(&layer.id) {
             return found;
         }
-        let found = self.cut_from(layer);
+        let found = self.cut_from(layer).or_else(|| self.old.clip(layer.id));
         self.origins.borrow_mut().insert(layer.id, found);
         found
     }
@@ -307,7 +320,7 @@ impl<'a> Change<'a> {
             .and_then(|parent| self.origin(parent))
             .is_some_and(|was| {
                 parent.id == was.id
-                    || self.can_inherit(parent, was, at)
+                    || self.can_inherit(whole, parent, was, at)
                     || (self.old.end(parent) == Some(at) && was.timeline_start == at)
             })
     }
@@ -315,9 +328,14 @@ impl<'a> Change<'a> {
     // On deletion a child follows the nearest surviving part on either
     // side. It may have moved before or after that handover. The only
     // further step is a cut at that part's end, which takes the right
-    // child to the next part of the parent.
-    fn can_inherit(&self, gone: &Clip, heir: &Clip, at: TimeCode) -> bool {
-        if self.new.clip(gone.id).is_some() {
+    // child to the next part of the parent. The left child must have
+    // followed the intervening part for that cut to reach the next one.
+    fn can_inherit(&self, whole: &Clip, gone: &Clip, heir: &Clip, at: TimeCode) -> bool {
+        if self
+            .new
+            .clip(gone.id)
+            .is_some_and(|piece| self.kept_id(piece).is_some())
+        {
             return false;
         }
         let Some((track, _)) = self.old.place(gone.id) else {
@@ -332,7 +350,12 @@ impl<'a> Change<'a> {
             .take_while(|clip| clip.timeline_start < last)
             .all(|clip| {
                 self.new.clip(clip.id).is_none()
-                    || (heir.timeline_start == at && self.old.end(clip) == Some(at))
+                    || (heir.timeline_start == at
+                        && self.old.end(clip) == Some(at)
+                        && self
+                            .new
+                            .clip(whole.id)
+                            .is_none_or(|left| left.parent_clip() == Some(clip.id)))
             })
     }
 
@@ -374,12 +397,14 @@ impl<'a> Change<'a> {
         let (Some(old), Some(new)) = (a.clip, b.clip) else {
             return a == b;
         };
-        if self.old.clip(new).is_some() {
-            return self.same_link(*a, *b);
-        }
         let (Some(left), Some(right)) = (self.old.clip(old), self.new.clip(new)) else {
             return false;
         };
+        // An old ID can now belong to a new split. Only a retained
+        // parent can be compared here without resolving another cut.
+        if self.kept_id(right).is_some() {
+            return self.same_link(*a, *b);
+        }
         a.offset == b.offset
             && shows_the_same(left, right)
             && match (&left.time_remap, &right.time_remap) {
@@ -398,7 +423,7 @@ impl<'a> Change<'a> {
         let ranges = taken.entry(track).or_insert_with(|| {
             let mut unique = Vec::new();
             for piece in &self.new.timeline.tracks[track].clips {
-                if piece.time_remap.is_none() || self.old.clip(piece.id).is_some() {
+                if piece.time_remap.is_none() || self.kept_id(piece).is_some() {
                     continue;
                 }
                 let mut fits = originals
