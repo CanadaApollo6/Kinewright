@@ -438,6 +438,7 @@ impl Control {
 }
 
 mod comparison;
+mod programme_light;
 mod shot_proof;
 pub use comparison::{ComparisonPlayer, ComparisonSide, ComparisonSource, PreparedComparison};
 
