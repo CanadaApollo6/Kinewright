@@ -1917,6 +1917,18 @@ fn a_parent_keeps_time_with_a_cut_child_until_the_cut_piece_moves() {
             },
         );
         if keys.len() == 1 {
+            let mut rebased = start.clone();
+            apply(
+                &mut rebased,
+                &Operation::TrimRemappedClip {
+                    clip: child,
+                    start: TimeCode(10),
+                    end: TimeCode(70),
+                },
+            );
+            assert_eq!(rebased.clip(child).unwrap().timeline_start, TimeCode(10));
+            assert!(slipped_layers(&start, &rebased).is_empty());
+            assert!(CarriedLayers::between(&start, &rebased).moved.is_empty());
             let mut held = start.clone();
             ramp(&mut held, child, &line(&[(59, 47_000)], 60));
             assert_eq!(shown(&start), shown(&held));
@@ -1974,11 +1986,21 @@ fn a_parent_keeps_time_with_a_cut_child_until_the_cut_piece_moves() {
 #[test]
 fn overwriting_two_identical_freezes_keeps_the_second_tail_in_time_with_its_parent() {
     for both in [true, false] {
-        check_overwritten_tail(both);
+        check_overwritten_tail(both, 120, 91);
     }
 }
 
-fn check_overwritten_tail(both: bool) {
+#[test]
+fn a_moved_freeze_can_land_on_the_other_recordings_old_position() {
+    check_overwritten_tail(false, 120, 30);
+}
+
+#[test]
+fn a_frozen_tail_moving_after_its_parent_stops_stays_in_step() {
+    check_overwritten_tail(true, 90, 91);
+}
+
+fn check_overwritten_tail(both: bool, last_motion: i64, moved_to: i64) {
     let mut before = project();
     before.tracks[1].kind = TrackKind::Video;
     let parent = place(&mut before, V1, 1, 0, 121);
@@ -1992,7 +2014,7 @@ fn check_overwritten_tail(both: bool) {
                 parameters: BTreeMap::new(),
                 keyframes: BTreeMap::from([(
                     "x_percent".into(),
-                    line(&[(0, 0), (120, 90)], 121).curve,
+                    line(&[(0, 0), (last_motion, 90)], 121).curve,
                 )]),
                 enabled: true,
                 enabled_curve: None,
@@ -2042,16 +2064,29 @@ fn check_overwritten_tail(both: bool) {
     let tail = tail.id;
     assert!(before.clip(tail).is_none());
     assert!(slipped_layers(&before, &after).is_empty());
-
+    if moved_to < 90 {
+        apply(
+            &mut after,
+            &Operation::MoveClip {
+                clip: cover,
+                to_track: A1,
+                to: TimeCode(120),
+            },
+        );
+    }
     apply(
         &mut after,
         &Operation::MoveClip {
             clip: tail,
             to_track: A1,
-            to: TimeCode(91),
+            to: TimeCode(moved_to),
         },
     );
-    assert_eq!(slipped_layers(&before, &after), [tail]);
+    if last_motion <= 90 && moved_to >= last_motion {
+        assert!(slipped_layers(&before, &after).is_empty());
+    } else {
+        assert_eq!(slipped_layers(&before, &after), [tail]);
+    }
 }
 
 #[test]
@@ -2219,4 +2254,85 @@ fn speed_prefix_a_faster_linked_recording_cancels_fractional_origins_after_conve
             remainders: vec![1; 3]
         })
     );
+}
+
+#[test]
+fn speed_prefix_unequal_divisors_fit_before_changing_the_shared_origin() {
+    let mut doc = project();
+    doc.media_pool[0].fps = doc.fps;
+    doc.media_pool[1].fps = doc.fps;
+    let picture = place(&mut doc, V1, 1, 0, 7);
+    let sound = place(&mut doc, A1, 2, 1, 6);
+    let unit = 3_000_000_000_000_000_001;
+    for (clip, start, len, end, divisor) in [(picture, 0, 7, 3001, 10), (sound, -1, 6, 3004, unit)]
+    {
+        let mut remap = line(&[(start, 0), (start + 6, end)], len);
+        remap.fractions = Some(Box::new(TimeRemapFractions {
+            divisor,
+            remainders: vec![1; 2],
+        }));
+        ramp(&mut doc, clip, &remap);
+    }
+    apply(
+        &mut doc,
+        &Operation::LinkClips {
+            clips: vec![picture, sound],
+        },
+    );
+    let before = shown(&doc);
+    edit_speed_line(&mut doc, |line| {
+        line.add_point(TimeCode(3)).unwrap();
+    });
+    assert_eq!(shown(&doc)[&(A1, 1)], before[&(A1, 1)]);
+    let map = doc.clip(sound).unwrap().time_remap.as_ref().unwrap();
+    assert!(map.curve.keyframes.iter().any(|key| key.at == TimeCode(2)));
+}
+
+#[test]
+fn speed_prefix_beyond_a_saved_rounded_recording_stays_linked_after_reopening() {
+    let mut doc = project();
+    doc.fps = Rational::new(24000, 1001).unwrap();
+    doc.media_pool[0].fps = doc.fps;
+    doc.media_pool[1].fps = Rational::new(5, 1).unwrap();
+    let picture = place(&mut doc, V1, 1, 0, 500);
+    let sound = place(&mut doc, A1, 2, 0, 100);
+    edit_speed_line(&mut doc, |line| {
+        line.add_point(TimeCode(23)).unwrap();
+    });
+    ramp(
+        &mut doc,
+        sound,
+        &line(&[(-1, -208), (23, 4797), (959, 199_992)], 959),
+    );
+    apply(
+        &mut doc,
+        &Operation::LinkClips {
+            clips: vec![picture, sound],
+        },
+    );
+    let original = doc.clone();
+    let before = shown(&doc);
+    edit_speed_line(&mut doc, |line| {
+        line.add_point(TimeCode(980)).unwrap();
+    });
+    assert_eq!(shown(&doc), before);
+    let mut reopened: Document =
+        serde_json::from_slice(&serde_json::to_vec(&doc).unwrap()).unwrap();
+    remove_speed_point(&mut reopened, 23);
+    let recording = reopened.clip(sound).unwrap();
+    assert!(!recording.plays_in_real_time());
+    assert!(
+        recording
+            .time_remap
+            .as_ref()
+            .unwrap()
+            .curve
+            .keyframes
+            .iter()
+            .any(|key| key.at == TimeCode(980))
+    );
+    remove_speed_point(&mut reopened, 980);
+    assert!(reopened.clip(sound).unwrap().plays_in_real_time());
+    remove_speed_point(&mut doc, 980);
+    assert_eq!(doc, original);
 }
