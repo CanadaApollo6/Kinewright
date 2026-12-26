@@ -1099,10 +1099,13 @@ impl FrameRenderer {
             .sum()
     }
 
-    /// All that counts against the cache budget now.
+    /// The bytes of every video frame held now, ready to show or kept as the
+    /// decoder made it. Counted apart from what the budget works with.
     #[cfg(test)]
     pub(crate) fn held_bytes(&self) -> usize {
-        self.total_cache_bytes()
+        (self.video_sources.values())
+            .map(|source| source.cache.byte_len() + source.decoder.kept_bytes())
+            .sum()
     }
 
     /// Total decoder seeks across video sources — the test-only churn
@@ -1729,9 +1732,6 @@ impl FrameRenderer {
                 continue;
             }
             let used = claimed.entry(key.clone()).or_default();
-            // Runs of two clips can hold the same frames. Each keeps its own.
-            let back = (self.video_sources.iter())
-                .any(|(slot_key, source)| slot_key.source == key && source.travel.is_back());
             let preferred = self
                 .video_sources
                 .iter()
@@ -1743,12 +1743,8 @@ impl FrameRenderer {
                             || source.decoder.keeps(layer.source.source_at)
                             || source.travel.reaches(layer.source.source_at))
                 })
-                .map(|(slot_key, source)| {
-                    let far = source.travel.distance(layer.source.source_at);
-                    (if back { far } else { 0 }, slot_key.slot)
-                })
-                .min()
-                .map(|(_, slot)| slot);
+                .map(|(slot_key, _)| slot_key.slot)
+                .min();
             let slot = preferred.unwrap_or_else(|| {
                 (0..=u32::MAX)
                     .find(|candidate| !used.contains(candidate))

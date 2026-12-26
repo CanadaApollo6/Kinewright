@@ -215,8 +215,25 @@ fn opening_another_project_or_shot_lets_go_of_a_drag() {
 fn a_blended_clip_slips_right_up_to_the_end_of_its_source() {
     let mut document = shot();
     document.media_pool[0].duration = TimeCode(170);
+    // Halfway between two frames, so the last picture mixes in one more.
+    let halfway = [
+        (0, 0, KeyframeInterpolation::Linear),
+        (60, 60, KeyframeInterpolation::Linear),
+    ];
+    let mut halfway = remap(&halfway, 60);
+    halfway.sampling = FrameSampling::Blend;
+    for key in &mut halfway.curve.keyframes {
+        key.value += 100_500;
+    }
+    Operation::SetClipTimeRemap {
+        clip: ClipId(1),
+        remap: halfway,
+    }
+    .apply(&mut document)
+    .unwrap();
+    let range = &document.clip(ClipId(1)).unwrap().source_range;
+    assert_eq!(range.end, TimeCode(161));
     let mut bench = Bench::new(document);
-    bench.apply(1, SpeedEdit::Blend(true));
     bench.app.timeline_tool = TimelineTool::Slip;
     let from = bench.clip_rect(1).center();
     bench.drag(from, egui::vec2(-bench.frames(11), 0.0));

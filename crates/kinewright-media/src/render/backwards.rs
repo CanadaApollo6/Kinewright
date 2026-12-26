@@ -37,17 +37,10 @@ impl Travel {
         }
     }
 
-    pub(super) const fn is_back(self) -> bool {
-        self.back
-    }
-
-    pub(super) const fn distance(self, at: TimeCode) -> u64 {
-        self.shown.0.abs_diff(at.0)
-    }
-
-    /// Whether `at` is a next step back from here.
+    /// Whether `at` is a next step back from here. A clip whose run ends keeps
+    /// its decoder then, and does not take that of another clip of the file.
     pub(super) const fn reaches(self, at: TimeCode) -> bool {
-        self.back && at.0 <= self.shown.0 && self.distance(at) <= RUN_MOST as u64
+        self.back && at.0 <= self.shown.0 && self.shown.0.abs_diff(at.0) <= RUN_MOST as u64
     }
 }
 
