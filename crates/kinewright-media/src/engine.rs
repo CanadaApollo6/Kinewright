@@ -2474,6 +2474,8 @@ impl Analysis for SessionMedia {
         document: Arc<Document>,
         at: TimeCode,
     ) -> Result<WorkingProof, MediaError> {
+        use kinewright_core::{HDR_WORKING_PROOF_ENCODING, WorkingSpace};
+
         let mut renderer = self.renderer_for(&document)?;
         let resolution = document.resolution;
         let scale = RenderScale::FullResolution;
@@ -2488,7 +2490,11 @@ impl Analysis for SessionMedia {
                     resolution,
                 ),
                 stage: WORKING_PROOF_STAGE.to_owned(),
-                encoding: WORKING_PROOF_ENCODING.to_owned(),
+                encoding: match document.color_context.management.working_reference.space {
+                    WorkingSpace::Sdr709 => WORKING_PROOF_ENCODING,
+                    WorkingSpace::Hdr2020 => HDR_WORKING_PROOF_ENCODING,
+                }
+                .to_owned(),
                 raster_aspect_millionths,
             },
             image,
