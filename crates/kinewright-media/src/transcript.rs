@@ -947,7 +947,8 @@ impl TimelineWords {
             (WordTiming::Recognized(Some(timing)), true) => {
                 Ok(projection.recorded(&timing.clock, timing.spans[index].clone(), requested))
             }
-            (WordTiming::Recognized(None), true) => Err(MediaError::Backend("Recording transcript timing is unavailable".into())),
+            // A bounded recognition can end entirely before the first picture.
+            (WordTiming::Recognized(None), true) => Ok(None),
             _ => {
                 let word = &self.frames.words[index];
                 projection.span(&(word.source_start..word.source_end), requested)
