@@ -2259,6 +2259,75 @@ fn two_moved_tails_cannot_both_use_the_same_frames_of_a_freeze() {
     }
 }
 
+#[test]
+fn copying_a_frozen_tail_does_not_move_the_original_away_from_its_parent() {
+    let (mut before, _, [first, second]) = two_frozen_children(true, 90);
+    apply(
+        &mut before,
+        &Operation::TrimRemappedClip {
+            clip: first,
+            start: TimeCode(0),
+            end: TimeCode(50),
+        },
+    );
+    for (start, linked) in [(30, false), (155, false), (155, true)] {
+        let mut after = before.clone();
+        apply(
+            &mut after,
+            &Operation::TrimRemappedClip {
+                clip: first,
+                start: TimeCode(0),
+                end: TimeCode(20),
+            },
+        );
+        let tail = after.next_clip_id().unwrap();
+        apply(
+            &mut after,
+            &Operation::SplitClip {
+                clip: second,
+                at: TimeCode(90),
+            },
+        );
+        let mut copy = after.clip(tail).unwrap().clone();
+        copy.id = after.next_clip_id().unwrap();
+        copy.timeline_start = TimeCode(start);
+        if !linked {
+            copy.parent = None;
+        }
+        let pasted = copy.id;
+        apply(
+            &mut after,
+            &Operation::PasteClips {
+                mode: ThreePointMode::Overwrite,
+                clips: vec![PastedClip {
+                    track: A1,
+                    clip: copy,
+                }],
+                remove: Vec::new(),
+            },
+        );
+        apply(
+            &mut after,
+            &Operation::TrimRemappedClip {
+                clip: tail,
+                start: TimeCode(0),
+                end: TimeCode(20),
+            },
+        );
+        for (id, duration) in [(tail, 20), (pasted, 30)] {
+            assert_eq!(
+                after.clip(id).unwrap().time_remap.as_deref(),
+                Some(&line(&[(-30, 47_000)], duration))
+            );
+        }
+        assert_eq!(after.clip(tail).unwrap().timeline_start, TimeCode(90));
+        assert!(
+            !slipped_layers(&before, &after).contains(&tail),
+            "copy at {start}, linked {linked}"
+        );
+    }
+}
+
 fn check_overwritten_tail(both: bool, last_motion: i64, moved_to: i64) {
     let (mut before, parent, _) = two_frozen_children(both, last_motion);
     let cover = place(&mut before, A1, 3, 120, 70);
