@@ -1,15 +1,14 @@
 use super::*;
+use crate::audio::{AudioDecoder, AudioMixer};
+use crate::owned_io::{ManifestFonts, PlaybackInputs};
 use crate::review_scan::plan::Plan;
 use crate::review_scan::speech::JoinVerdict;
 use kinewright_core::{AudioEdit, Operation};
 
-/// The same 200..1200 ms selection on a frame clip, in a shot edited in
-/// samples, then on a main timeline sample clip. The stream sounds at
-/// 0..160 and 600..900 ms. The movie has two seconds of picture.
-fn review(offset_ms: i32, gap: bool) -> (sound::SourceSound, speech::JoinScan) {
+fn movie(name: &str, offset_ms: i32, stamps: Option<&str>) -> Sources {
     crate::initialize_ffmpeg().unwrap();
     let directory = TempDirectory::new("review-recording");
-    let mut path = directory.path("movie.mkv");
+    let mut path = directory.path(name);
     run_ffmpeg(
         &[
             "-itsoffset",
@@ -31,17 +30,10 @@ fn review(offset_ms: i32, gap: bool) -> (sound::SourceSound, speech::JoinScan) {
         ],
         &path,
     );
-    if gap {
+    if let Some(stamps) = stamps {
         let gapped = directory.path("gap.mkv");
         run_ffmpeg(
-            &[
-                "-i",
-                path.to_str().unwrap(),
-                "-c",
-                "copy",
-                "-bsf:a",
-                r"setts=ts=TS+gte(TS\,700)*30",
-            ],
+            &["-i", path.to_str().unwrap(), "-c", "copy", "-bsf:a", stamps],
             &gapped,
         );
         path = gapped;
@@ -49,14 +41,20 @@ fn review(offset_ms: i32, gap: bool) -> (sound::SourceSound, speech::JoinScan) {
     let pinned = certify(&path)
         .with_selected_streams(Some(0), Some(1))
         .unwrap();
-    let sources = Sources {
+    Sources {
         directory,
         look: Look::default(),
         heads: Vec::new(),
         speech: asset(&path, SPEECH, &pinned),
         music: asset(&path, MUSIC, &pinned),
         pinned: Pinned(BTreeMap::from([(SPEECH, pinned)])),
-    };
+    }
+}
+
+/// The same 200..1200 ms selection on a frame clip, in a shot edited in
+/// samples, then on a main timeline sample clip. The stream sounds at
+/// 0..160 and 600..900 ms. The movie has two seconds of picture.
+fn review(sources: &Sources) -> (sound::SourceSound, speech::JoinScan) {
     let cut = Cut {
         parts: vec![
             Part {
@@ -80,10 +78,17 @@ fn review(offset_ms: i32, gap: bool) -> (sound::SourceSound, speech::JoinScan) {
         frames: 99,
         ..standard_cut()
     };
-    let (mut doc, mut expected) = frozen(&sources, &cut);
+    let (mut doc, mut expected) = frozen(sources, &cut);
+    doc.media_pool.retain(|asset| asset.id == SPEECH);
     doc.tracks[0].kind = TrackKind::Audio;
     expected.segments.retain(|s| s.id.lane == ReviewLane::Audio);
-    let decoded_frames = u64::try_from(1600 + offset_ms + if gap { 30 } else { 0 }).unwrap() * 48;
+    let pinned = sources.pinned.source(SPEECH).unwrap();
+    let decoded_frames = crate::audio::count_audio_frames(
+        &sources.speech.path,
+        Some(&pinned),
+        &ExportCancellation::default(),
+    )
+    .unwrap();
     for clip in [ClipId(2), ClipId(3)] {
         Operation::EditSampleAudio {
             clip,
@@ -100,9 +105,10 @@ fn review(offset_ms: i32, gap: bool) -> (sound::SourceSound, speech::JoinScan) {
         .take(3)
         .enumerate()
         .map(|(i, segment)| {
-            let shift = if i == 0 { 0 } else { offset_ms };
-            // A known word within the second burst supplies the voice level.
-            let at = segment.output.start.floor() + u64::try_from(550 + shift).unwrap() * 1000;
+            // The second burst has 700 ms of silence after it. Anchor a word
+            // inside it on each clock for the guard's voice measurement.
+            let length_ms = if i == 0 { 1600 } else { decoded_frames / 48 };
+            let at = segment.output.start.floor() + (length_ms - 1050) * 1000;
             KeptWord {
                 transcript: transcript(),
                 word_index: 1,
@@ -114,10 +120,32 @@ fn review(offset_ms: i32, gap: bool) -> (sound::SourceSound, speech::JoinScan) {
         })
         .collect();
     expected.kept_words = inventory(words, AbsenceProof::NoRecognizedSpeechInKeptRanges);
+    expected.speech_windows = inventory(
+        expected
+            .kept_words
+            .known()
+            .map(|word| word.output.clone())
+            .collect(),
+        AbsenceProof::NoRecognizedSpeechInKeptRanges,
+    );
     let settings = settings(&doc, false);
-    let pcm = crate::export::mix_audio(&doc, &settings).unwrap();
+    let playback = PlaybackInputs::admit(
+        Arc::new(doc.clone()),
+        sources.pinned.0.clone(),
+        Arc::new(crate::LutLibrary::default()),
+        Arc::new(()),
+        ManifestFonts::bind([]),
+    )
+    .unwrap();
+    let pcm = {
+        let _deny = crate::locator::DenyLocatorOpens::enter();
+        AudioMixer::for_range(&doc, TimeCode::ZERO..doc.duration, RATE, 2, Some(&playback))
+            .unwrap()
+            .render_remaining()
+            .unwrap()
+    };
     let frames = raw_frames((0..cut.frames).map(|_| vec![16; WIDTH * HEIGHT]), false);
-    let encoded = encode_raw(&sources, "cut", &frames, &pcm, PLAIN);
+    let encoded = encode_raw(sources, "cut", &frames, &pcm, PLAIN);
     let _deny = crate::locator::DenyLocatorOpens::enter();
     let inputs = ReviewScanInputs {
         timing: &encoded.timing,
@@ -138,6 +166,22 @@ fn review(offset_ms: i32, gap: bool) -> (sound::SourceSound, speech::JoinScan) {
     .unwrap();
     let joins =
         speech::guard_joins(&inputs, &plan, &RetainedSpeechConfig::default(), &cancel).unwrap();
+    for part in 0..3 {
+        let heard: Vec<_> = pcm
+            .as_chunks::<960>()
+            .0
+            .iter()
+            .skip(part * 100)
+            .take(100)
+            .enumerate()
+            .filter(|(_, hop)| hop.iter().any(|&v| v != 0.0))
+            .map(|(hop, _)| u32::try_from(hop).unwrap())
+            .collect();
+        assert_eq!(
+            sounding_hops(&sound.sources, u32::try_from(part).unwrap()),
+            heard
+        );
+    }
     (sound.sources, joins)
 }
 
@@ -154,7 +198,7 @@ fn sounding_hops(sources: &sound::SourceSound, part: u32) -> Vec<u32> {
 
 #[test]
 fn delayed_sound_survives_the_trim_at_sample_9600() {
-    let (sources, _) = review(200, false);
+    let (sources, _) = review(&movie("movie.mkv", 200, None));
     assert_eq!(sounding_hops(&sources, 0), (40..70).collect::<Vec<_>>());
     for part in [2, 1] {
         assert_eq!(
@@ -166,7 +210,7 @@ fn delayed_sound_survives_the_trim_at_sample_9600() {
 
 #[test]
 fn joins_at_the_same_source_time_guard_each_clock_separately() {
-    let (_, joins) = review(200, false);
+    let (_, joins) = review(&movie("movie.mkv", 200, None));
     assert!(joins.failed.is_empty(), "{:?}", joins.failed);
     let count = joins.joins.len();
     let mut in_sound = Vec::new();
@@ -186,7 +230,7 @@ fn joins_at_the_same_source_time_guard_each_clock_separately() {
 
 #[test]
 fn sound_before_picture_does_not_shift_the_trim() {
-    let (sources, _) = review(-200, false);
+    let (sources, _) = review(&movie("movie.mov", -200, None));
     assert_eq!(sounding_hops(&sources, 0), (40..70).collect::<Vec<_>>());
     for part in [1, 2] {
         assert_eq!(sounding_hops(&sources, part), (20..50).collect::<Vec<_>>());
@@ -194,13 +238,81 @@ fn sound_before_picture_does_not_shift_the_trim() {
 }
 
 #[test]
+fn early_matroska_audio_matches_the_admitted_mix() {
+    // In this container the first picture can fall beyond the certified
+    // probe. Compare against the recording clock the admitted mixer used.
+    let (sources, _) = review(&movie("movie.mkv", -200, None));
+    assert_eq!(sounding_hops(&sources, 0), (40..70).collect::<Vec<_>>());
+    let nested = sounding_hops(&sources, 1);
+    assert_eq!(nested.len(), 30);
+    assert_eq!(sounding_hops(&sources, 2), nested);
+}
+
+#[test]
 fn a_real_packet_gap_is_silent_only_on_the_recording_clock() {
-    let (sources, _) = review(0, true);
+    let (sources, _) = review(&movie("movie.mkv", 0, Some(r"setts=ts=TS+gte(TS\,700)*30")));
     assert_eq!(sounding_hops(&sources, 0), (40..70).collect::<Vec<_>>());
     for part in [1, 2] {
         assert_eq!(
             sounding_hops(&sources, part),
             (40..50).chain(53..73).collect::<Vec<_>>()
         );
+    }
+}
+
+#[test]
+fn a_long_review_read_stops_at_cancellation_between_blocks() {
+    let sources = movie("movie.mkv", 200, None);
+    let pinned = sources.pinned.source(SPEECH).unwrap();
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    let cancel = ExportCancellation::default();
+    let mut blocks = 0;
+    let result = AudioDecoder::review_recording(
+        &sources.speech.path,
+        &pinned,
+        9_600..1 << 32,
+        RATE,
+        2,
+        &cancel,
+        |chunk| {
+            blocks += 1;
+            assert_eq!(&chunk[..2], &[0.25, 0.125]);
+            cancel.cancel();
+            Ok(true)
+        },
+    );
+    assert!(matches!(result, Err(MediaError::Cancelled)), "{result:?}");
+    assert_eq!(blocks, 1);
+}
+
+#[test]
+fn a_review_read_refuses_unselected_short_or_overlapping_sound() {
+    let sources = movie("movie.mkv", 200, None);
+    let overlap = movie(
+        "movie.mkv",
+        0,
+        Some(r"setts=ts=TS-max(0\,min(50\,(TS-700)/2))"),
+    );
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    let pinned = sources.pinned.source(SPEECH).unwrap();
+    let video = pinned.clone().with_selected_streams(Some(0), None).unwrap();
+    let disputed = overlap.pinned.source(SPEECH).unwrap();
+    for (rate, channels) in [(RATE, 2), (16_000, 1)] {
+        let read = |source: &CertifiedSource, start_ms: u64| {
+            let start = start_ms * u64::from(rate) / 1000;
+            AudioDecoder::review_recording(
+                &sources.speech.path,
+                source,
+                start..start + u64::from(rate) / 10,
+                rate,
+                channels,
+                &ExportCancellation::default(),
+                |_| Ok(true),
+            )
+        };
+        read(&pinned, 200).unwrap();
+        assert!(read(&video, 200).is_err());
+        assert!(read(&pinned, 1750).is_err());
+        assert!(read(&disputed, 650).is_err());
     }
 }

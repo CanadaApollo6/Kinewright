@@ -11,7 +11,7 @@ use kinewright_core::{
 use super::plan::{AudioPart, Plan, samples_at};
 use super::reader::{AudioReader, Placement, open_input};
 use super::{MAX_SOURCE_HOP_ENTRIES, MAX_TIMING_EVENTS, ReviewScanInputs, TechnicalScanConfig};
-use crate::audio::{AudioDecoder, ClipAudioShaping};
+use crate::audio::ClipAudioShaping;
 
 /// Digital zero in centi-dB.
 pub(super) const ZERO_CDB: i16 = i16::MIN;
@@ -462,25 +462,15 @@ fn decode_part(
     let source_end = samples_at(segment.source.end, rate);
     let output_start = samples_at(segment.output.start, rate);
     let output_end = samples_at(segment.output.end, rate);
-    let project_start = ExactMicros::frames(segment.project.start, plan.project_fps)
-        .map(|at| samples_at(at, rate))
-        .map_err(|error| MediaError::Backend(super::reason(&error)))?;
-    // Sound inside a shot can start between two project frames. The mix shares
-    // the project's clock, so its output position is its project position.
-    let project_start = if segment.inside.is_empty() {
-        project_start
+    // Sample edits and sound inside a shot can start between project frames.
+    let project_start = if segment.inside.is_empty() && clip.sample_audio().is_none() {
+        ExactMicros::frames(segment.project.start, plan.project_fps)
+            .map(|at| samples_at(at, rate))
+            .map_err(|error| MediaError::Backend(super::reason(&error)))?
     } else {
         output_start
     };
     let shaping = ClipAudioShaping::new(clip, plan.clip_duration(clip), rate, plan.project_fps);
-    let mut decoder = AudioDecoder::open_cancellable(
-        &asset.path,
-        rate,
-        output.channels,
-        source_start..source_end,
-        Some(&certified),
-        cancellation,
-    )?;
     let channels = usize::from(output.channels);
     let mut hops = HopMeter::new(rate, channels, max_hop);
     // Skip to the part's first output sample without keeping the hops
@@ -490,31 +480,33 @@ fn decode_part(
     let first = hops.index;
     let mut written = 0_u64;
     let wanted = output_end.saturating_sub(output_start);
-    while let Some(mut chunk) = decoder.next_chunk()? {
-        if cancellation.is_cancelled() {
-            return Err(MediaError::Cancelled);
-        }
-        let frames = u64::try_from(chunk.len() / channels.max(1)).unwrap_or(0);
-        let keep = frames.min(wanted.saturating_sub(written));
-        chunk.truncate(usize::try_from(keep).unwrap_or(0) * channels);
-        for (offset, frame) in chunk.chunks_exact_mut(channels.max(1)).enumerate() {
-            let at = output_start + written + u64::try_from(offset).unwrap_or(0);
-            let project = (at - output_start).saturating_add(project_start);
-            let gain = shaping.gain_at(project);
-            for value in frame.iter_mut() {
-                *value *= gain;
+    plan.audio[index].clock.read(
+        asset,
+        &certified,
+        (rate, output.channels),
+        source_start..source_end,
+        cancellation,
+        |mut chunk| {
+            let frames = u64::try_from(chunk.len() / channels.max(1)).unwrap_or(0);
+            let keep = frames.min(wanted.saturating_sub(written));
+            chunk.truncate(usize::try_from(keep).unwrap_or(0) * channels);
+            for (offset, frame) in chunk.chunks_exact_mut(channels.max(1)).enumerate() {
+                let at = output_start + written + u64::try_from(offset).unwrap_or(0);
+                let project = (at - output_start).saturating_add(project_start);
+                let gain = shaping.gain_at(project);
+                for value in frame.iter_mut() {
+                    *value *= gain;
+                }
             }
-        }
-        hops.samples(
-            i64::try_from(output_start + written).unwrap_or(i64::MAX),
-            &chunk,
-            channels,
-        );
-        written += keep;
-        if written >= wanted || hops.truncated {
-            break;
-        }
-    }
+            hops.samples(
+                i64::try_from(output_start + written).unwrap_or(i64::MAX),
+                &chunk,
+                channels,
+            );
+            written += keep;
+            Ok(written < wanted && !hops.truncated)
+        },
+    )?;
     let (levels, truncated) = hops.finish();
     let hop_samples = u64::from(rate) / 100 + 1;
     if !truncated && written.saturating_add(hop_samples) < wanted {

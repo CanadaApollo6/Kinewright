@@ -1,12 +1,61 @@
-//! Decoded artifact streams on the output clock: the recorded streams only,
-//! with the resampler drained at the end of the stream.
+//! Pinned source audio on its clip clock and decoded artifact streams on
+//! the output clock, with the output resampler drained at the end.
 use std::fs::File;
 use std::io::Seek as _;
+use std::ops::Range;
 
 use ffmpeg_next as ffmpeg;
-use kinewright_core::{ExportCancellation, MediaError};
+use kinewright_core::{ExportCancellation, MediaAsset, MediaError};
 
+use super::plan::SourceClock;
+use crate::audio::AudioDecoder;
 use crate::decode::backend;
+use crate::owned_io::CertifiedSource;
+
+impl SourceClock {
+    /// Visit interleaved chunks until the requested range ends or the visitor returns false.
+    pub(super) fn read(
+        self,
+        asset: &MediaAsset,
+        source: &CertifiedSource,
+        (rate, channels): (u32, u16),
+        range: Range<u64>,
+        cancellation: &ExportCancellation,
+        mut visit: impl FnMut(Vec<f32>) -> Result<bool, MediaError>,
+    ) -> Result<(), MediaError> {
+        match self {
+            Self::Recording { .. } => AudioDecoder::review_recording(
+                &asset.path,
+                source,
+                range,
+                rate,
+                channels,
+                cancellation,
+                visit,
+            ),
+            Self::Stream => {
+                let mut decoder = AudioDecoder::open_cancellable(
+                    &asset.path,
+                    rate,
+                    channels,
+                    range,
+                    Some(source),
+                    cancellation,
+                )?;
+                while let Some(chunk) = decoder.next_chunk()? {
+                    if cancellation.is_cancelled() {
+                        return Err(MediaError::Cancelled);
+                    }
+                    if !visit(chunk)? {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            Self::Unresolved => Err(MediaError::Backend("audio origin not found".into())),
+        }
+    }
+}
 
 #[allow(clippy::needless_pass_by_value, reason = "used as a map_err adapter")]
 pub(super) fn io_error(error: std::io::Error) -> MediaError {
