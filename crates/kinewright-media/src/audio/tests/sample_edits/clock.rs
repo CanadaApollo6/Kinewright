@@ -63,29 +63,38 @@ fn a_gap_keeps_every_stereo_pair_in_place() {
         ],
         "mkv",
     );
-    let file = GeneratedMedia::ffmpeg(
-        "numbered-gap",
-        &[
-            "-i",
-            source.path().to_str().unwrap(),
-            "-c",
-            "copy",
-            "-bsf:a",
-            "setts=ts=TS+gte(TS\\,200)*30",
-        ],
-        "mkv",
-    );
-    let mut dry = (0_i16..24_000)
+    let pcm = (0_i16..24_000)
         .flat_map(|n| [f32::from(n + 1) / 32768., f32::from(n - 24_000) / 32768.])
         .collect::<Vec<_>>();
-    dry.splice(2 * 9600..2 * 9600, [0.; 2 * 1440]);
-    let mut doc = fixture(file.path(), false);
-    doc.media_pool[0].duration = TimeCode(14);
-    put_recording(&mut doc, 0, 0..25_440, 25_440);
-    let cancel = ExportCancellation::default();
-    assert_eq!(decoded_audio_frames(file.path(), &cancel).unwrap(), 25_440);
-    check_pcm(&delivered(&doc), &dry);
-    check_seeks(&doc, 48_000, &dry);
+    // This file has 1 ms timestamp ticks. Small deviations don't insert silence.
+    for (jump_ms, silence) in [(10, 0), (21, 0), (22, 1056), (30, 1440)] {
+        let file = GeneratedMedia::ffmpeg(
+            "numbered-gap",
+            &[
+                "-i",
+                source.path().to_str().unwrap(),
+                "-c",
+                "copy",
+                "-bsf:a",
+                &format!(r"setts=ts=TS+gte(TS\,200)*{jump_ms}"),
+            ],
+            "mkv",
+        );
+        let mut dry = pcm.clone();
+        dry.splice(2 * 9600..2 * 9600, std::iter::repeat_n(0., 2 * silence));
+        let count = 24_000 + u64::try_from(silence).unwrap();
+        let mut doc = fixture(file.path(), false);
+        doc.media_pool[0].duration = TimeCode(14);
+        put_recording(&mut doc, 0, 0..count, count);
+        let cancel = ExportCancellation::default();
+        assert_eq!(
+            decoded_audio_frames(file.path(), &cancel).unwrap(),
+            count,
+            "{jump_ms} ms"
+        );
+        check_pcm(&delivered(&doc), &dry);
+        check_seeks(&doc, 48_000, &dry);
+    }
 }
 #[test]
 fn measured_recording_skips_only_the_pairs_before_picture() {

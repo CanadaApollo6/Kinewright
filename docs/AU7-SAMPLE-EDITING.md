@@ -4,7 +4,9 @@ Select a recording on an audio track or its linked picture. Open **Inspector** a
 
 **Timeline** and **Source** count stereo samples at 48 kHz, starting at zero. Each end is exclusive. A range of `3203..3204` contains one sample. Source positions refer to the recording. Timeline positions refer to the open timeline. The picture stays in place.
 
-For sound in a movie, source zero is the start of the picture. A recording that starts 200 ms later has 9,600 silent samples at the front. Sound before the first picture falls outside the editable range. Gaps keep their duration. The waveform, edits and export use that same timing. Conversion can change what you hear if the original frame clip played from the first audio packet or rounded the end of a resampled recording.
+For sound in a movie, source zero is the start of the picture. A recording that starts 200 ms later has 9,600 silent samples at the front. Sound before the first picture falls outside the editable range. The waveform, edits and export use that same timing. Conversion can change what you hear if the original frame clip played from the first audio packet or rounded the end of a resampled recording.
+
+The editor treats small jumps in audio timestamps as recorder jitter. The tolerance is 20 ms plus one timestamp tick, with at least 1 ms allowed for the tick. For example, on a millisecond clock a 10 ms jump keeps the sound continuous. A 30 ms gap adds 1,440 silent samples. If a short pause must survive a cut, use recorded silence or leave space between clips.
 
 A first seek may need the recording index. If playback cannot confirm the position, wait for indexing to finish and try again. Overlapping audio timestamps can leave two different sounds at the same position. The editor refuses a cut through an overlap it detects.
 
