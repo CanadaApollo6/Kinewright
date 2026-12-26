@@ -178,7 +178,7 @@ mod tests {
             MediaError::Backend("read failed".into()),
         ] {
             let result = with_verified_recording(&source, &expected, |pinned| {
-                let mut reason = reason;
+                let mut reason = reason.clone();
                 if let MediaError::UnsupportedDecoderFormat { path, .. } = &mut reason {
                     *path = pinned.into();
                 }
@@ -194,13 +194,19 @@ mod tests {
             let message = result.to_string();
             assert!(message.contains(&source.display().to_string()), "{message}");
             assert!(!message.contains("/proc/self/fd/"), "{message}");
-            match result {
-                MediaError::SourceColorForAsset(refusal) => assert_eq!(refusal.path, source),
-                MediaError::UnsupportedDecoderFormat { path, .. } => {
-                    assert_eq!(path.as_ref(), source)
+            match (reason, result) {
+                (MediaError::SourceColor(cause), MediaError::SourceColorForAsset(refusal)) => {
+                    assert_eq!(refusal.error, cause);
+                    assert_eq!(refusal.path, source);
                 }
-                MediaError::Backend(_) => (),
-                other => panic!("{other}"),
+                (
+                    MediaError::UnsupportedDecoderFormat { .. },
+                    MediaError::UnsupportedDecoderFormat { path, .. },
+                ) => {
+                    assert_eq!(path.as_ref(), source);
+                }
+                (MediaError::Backend(_), MediaError::Backend(_)) => (),
+                (before, after) => panic!("{before} became {after}"),
             }
         }
     }
