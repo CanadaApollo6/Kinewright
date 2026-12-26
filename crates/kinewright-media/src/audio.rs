@@ -4446,7 +4446,7 @@ fn mixer_runs(
     clock: EditClock,
 ) -> Result<Vec<MixRun<'_>>, MediaError> {
     let mut runs = resolved_runs(timeline, shot, input.clone(), output_rate, clock)?;
-    clock.pair_inputs(&mut runs, timeline, output_rate, input.start)?;
+    clock.pair_inputs(&mut runs, timeline, output_rate, &input)?;
     Ok(runs)
 }
 
@@ -4517,11 +4517,12 @@ impl MixRun<'_> {
                     setup,
                     self.child,
                 )?);
-                if let Input::Paired(tap) = self.input
+                if let Input::Paired(tap) | Input::Joined(tap) = self.input
                     && let Some(child) = timeline.project.composite_timeline(composite)
                     && let Some(edge) = &mut mixer.edge
                 {
-                    edge.share_inputs(tap, child);
+                    let delay = matches!(self.input, Input::Joined(_)).then_some(mixer.latency);
+                    edge.share_inputs(tap, child, delay);
                 }
                 SoundFeed::Shot { composite, mixer }
             }

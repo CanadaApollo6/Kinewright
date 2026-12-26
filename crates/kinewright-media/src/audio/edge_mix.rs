@@ -120,18 +120,30 @@ impl EdgeMix {
             program.bus_stage_frames,
         );
         program.master.pad.process_buffer(&mut master, channels);
+        if let Some(full) = &self.full
+            && let Some(at) = full.join_at
+        {
+            let end = position(at);
+            master[..end].copy_from_slice(&full.output[..end]);
+        }
         Ok(master)
     }
 }
 
 struct FullMix {
     tap: Tap,
+    join_at: Option<u64>,
     processor: AudioMixProcessor,
     output: Vec<f32>,
 }
 
 impl EdgeMix {
-    pub(super) fn share_inputs(&mut self, tap: Tap, timeline: Timeline<'_>) {
+    pub(super) fn share_inputs(
+        &mut self,
+        tap: Tap,
+        timeline: Timeline<'_>,
+        join_delay: Option<u64>,
+    ) {
         let mut processor = AudioMixProcessor::new(
             timeline,
             self.detector.sample_rate,
@@ -141,6 +153,7 @@ impl EdgeMix {
         processor.key_tracks.clone_from(&self.detector.key_tracks);
         self.full = Some(Box::new(FullMix {
             tap,
+            join_at: join_delay.map(|delay| self.edge.start.saturating_add(delay)),
             processor,
             output: Vec::new(),
         }));

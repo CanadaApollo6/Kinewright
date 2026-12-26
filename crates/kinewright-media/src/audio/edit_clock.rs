@@ -92,6 +92,7 @@ pub(super) enum Input {
     Program,
     Detector,
     Paired(Tap),
+    Joined(Tap),
 }
 
 impl EditClock {
@@ -407,13 +408,10 @@ impl EditClock {
         self,
         shot: Timeline<'_>,
         kind: TrackKind,
-        samples: AudioSampleSpan,
+        edge: Edge,
+        from: u64,
         rate: u32,
     ) -> Result<Option<Tap>, MediaError> {
-        let Some(edge) = self.edge else {
-            return Ok(None);
-        };
-        let from = self.decode_start(shot, samples.source_start, rate);
         let delay = graph_latency_frames(&shot.audio_mix.lookahead_milliseconds(), rate) as u64;
         let inputs = |clock, end: u64| {
             resolved_runs(
@@ -424,13 +422,18 @@ impl EditClock {
                 clock,
             )
         };
-        let program = inputs(self, samples.source_end)?;
-        if !program.iter().any(|r| r.input == Input::Detector) {
+        let program = inputs(self, edge.end)?;
+        let Some(first_detector) = program.iter().find(|run| run.input == Input::Detector) else {
             return Ok(None);
-        }
+        };
         let full = inputs(self.both_inputs(), edge.start)?;
-        let context = program.iter().filter(|r| r.input != Input::Program);
-        if context.clone().count() == full.len() && context.zip(&full).all(|(a, b)| a.same_input(b))
+        let context = program.iter().filter(|run| run.input != Input::Program);
+        // Shared and detector tracks are summed separately. Preserve the
+        // ordinary track's addition order if both groups use the same track.
+        let last_shared = program.iter().rfind(|run| run.input == Input::Shared);
+        if last_shared.is_none_or(|run| run.segment.track.id != first_detector.segment.track.id)
+            && context.clone().count() == full.len()
+            && context.zip(&full).all(|(a, b)| a.same_input(b))
         {
             return Ok(Some(Tap::BeforeCut));
         }
@@ -440,7 +443,9 @@ impl EditClock {
             && own.input == Input::Program
             && detector.input == Input::Detector
             && let [both, tail] = full.as_slice()
+            && own.same_clip(detector)
             && detector.same_input(both)
+            && both.span.project_end == edge.start
             && tail.span.project_start == edge.start
             && tail.span.project_end == edge.end
             && own.covers_edge(tail, shot, rate, from)
@@ -455,38 +460,76 @@ impl EditClock {
         runs: &mut Vec<MixRun<'_>>,
         timeline: Timeline<'_>,
         rate: u32,
-        from: u64,
+        input: &std::ops::Range<u64>,
     ) -> Result<(), MediaError> {
-        let Some(edge) = self.edge else { return Ok(()) };
-        if let [own, detector] = runs.as_mut_slice()
-            && own.input == Input::Program
-            && detector.input == Input::Detector
-            && own.same_clip(detector)
-            && let SoundSource::Shot(id) = own.segment.source
-            && own.child.both_inputs() == detector.child
-            && own.span.project_start == detector.span.project_start
-            && own.span.source_start == detector.span.source_start
-            && own.span.project_end == edge.end
-            && detector.span.project_end == edge.start
-            && let Some(cut) = own.child.edge
-            && cut.start == detector.span.source_end
-            && cut.end == own.span.source_end
-            && let Some(shot) = timeline.project.composite_timeline(id)
-            && let Some(tap) = own.child.tap(
-                shot,
-                own.segment.track.kind,
-                own.span.from_sample(from),
-                rate,
-            )?
-        {
-            own.input = Input::Paired(tap);
-            runs.pop();
+        if let Some(edge) = self.edge {
+            if let [own, detector] = runs.as_mut_slice()
+                && own.input == Input::Program
+                && detector.input == Input::Detector
+                && own.span.project_start == detector.span.project_start
+                && own.span.source_start == detector.span.source_start
+                && own.span.project_end == edge.end
+                && detector.span.project_end == edge.start
+                && let Some(tap) = own.shared_tap(detector, timeline, rate, input.start)?
+            {
+                own.input = Input::Paired(tap);
+                runs.pop();
+            }
+        } else if rate != AUDIO_EDIT_RATE && runs.iter().any(|run| run.child.edge.is_some()) {
+            let mut joined: Vec<MixRun<'_>> = Vec::with_capacity(runs.len());
+            for run in runs.drain(..) {
+                if let Some(left) = joined.last_mut()
+                    && left.input == Input::Shared
+                    && left.span.project_end == run.span.project_start
+                    && left.span.source_end == run.span.source_start
+                    && run.span.project_end <= input.end
+                    && let Some(tap) = run.shared_tap(left, timeline, rate, input.start)?
+                {
+                    left.span.project_end = run.span.project_end;
+                    left.span.source_end = run.span.source_end;
+                    left.child = run.child;
+                    left.input = Input::Joined(tap);
+                } else {
+                    joined.push(run);
+                }
+            }
+            *runs = joined;
         }
         Ok(())
     }
 }
 
 impl MixRun<'_> {
+    // The same child can supply two simultaneous tracks to an edge mixer,
+    // or one continuous output ending with the edge. Both must start with
+    // exactly the history each separate request would have decoded.
+    fn shared_tap(
+        &self,
+        full: &Self,
+        timeline: Timeline<'_>,
+        rate: u32,
+        from: u64,
+    ) -> Result<Option<Tap>, MediaError> {
+        if let Some(edge) = self.child.edge
+            && self.same_clip(full)
+            && self.child.both_inputs() == full.child
+            && edge.start == full.span.source_end
+            && edge.end == self.span.source_end
+            && let SoundSource::Shot(id) = self.segment.source
+            && let Some(shot) = timeline.project.composite_timeline(id)
+        {
+            let start = self.span.from_sample(from).source_start;
+            let full_start = full.span.from_sample(from).source_start;
+            let anchor = self.child.decode_start(shot, start, rate);
+            if start == full_start || anchor == self.child.decode_start(shot, full_start, rate) {
+                return self
+                    .child
+                    .tap(shot, self.segment.track.kind, edge, anchor, rate);
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn trim_for_edge(&mut self, edge: Edge, input: &std::ops::Range<u64>) -> bool {
         let span = &mut self.span;
         let end = span.project_end.min(input.end);
