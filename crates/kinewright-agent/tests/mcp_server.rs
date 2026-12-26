@@ -2884,7 +2884,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (180, 536_869, 358_419, 148_907),
+        (180, 537_412, 358_419, 149_450),
         "registry={registry_metrics:?}"
     );
 
@@ -10842,7 +10842,7 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (180, 536_869, 358_419, 148_907),
+        (180, 537_412, 358_419, 149_450),
         "registry={registry_metrics:?}"
     );
     let state = registry

@@ -2091,7 +2091,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "plan_graphic_copy",
-            "Prepare an independent copy of a shot with titles or shapes on the main timeline. Read template_fields in get_composite_shot. For each change give a field name (ASCII case ignored) or clip id and either text or color, or a clip id and outline for a shape's outline color. When all layers are editable by default, use clip ids. Change each once. The shot may contain titles, solids, shapes and adjustment layers. Optional duration changes only the still part between entrance and exit. Check source_hold for the original frame range and minimum_duration. Uses the top video track if free or adds one. Review the prepared_edit_plan before commit_edit_plan.",
+            "Prepare an independent copy of a shot with titles or shapes on the main timeline. Read template_fields in get_composite_shot. For each change give a field name (ASCII case ignored) or clip id and either text or color, or a clip id and outline for a shape's outline color. When all layers are editable by default, use clip ids. Change each once. A color equal to the field's present one keeps its keys. The shot may contain titles, solids, shapes and adjustment layers. Optional duration changes only the still part between entrance and exit. Check source_hold for the original frame range and minimum_duration. Uses the top video track if free or adds one. Review the prepared_edit_plan before commit_edit_plan.",
             schema_object::<super::graphic_copies::Request>(),
         )
         .with_annotations(read_only()),

@@ -431,7 +431,7 @@ pub(crate) fn describe_task_shot_operation(name: &str, variant: &mut Value) {
         }
         "rename_composite" => "Rename a composite shot.",
         "set_template_fields" => {
-            "Choose and name the title texts, solid colors and shape colors people can change in copies of a composite shot, in form order. Use the clip ids listed for that shot in the timeline evidence. outline chooses a shape's outline color over its fill. \"all\" goes back to every title, solid and shape."
+            "Choose and name the title texts, solid colors and shape colors people can change in copies of a composite shot, in form order. Use the clip ids listed for that shot in the timeline evidence. outline chooses a shape's outline color over its fill; leave it out for a line. \"all\" goes back to every title, solid and shape."
         }
         "remove_composite" => "Remove a composite shot that no clip shows.",
         "add_composite_clip" => {
@@ -773,7 +773,7 @@ fn operation_tool(
         ),
         "RenameComposite" => description.push_str(" Names are shown to the person; give the shot one they would recognise."),
         "SetTemplateFields" => description.push_str(
-            " fields is \"all\", the default, for every title, solid and shape, or {\"selected\":[{\"clip\":3,\"name\":\"Speaker\"}]} for a complete replacement list in form order. A shape's field is its fill color, or its outline color with outline true, the only one a line has. An empty list allows no changes. Clip ids are those get_composite_shot reports. Names are shown to the person and must differ. The layers themselves do not change and stay editable; plan_graphic_copy refuses the ones left out, and copies keep the list.",
+            " fields is \"all\", the default, for every title, solid and shape, or {\"selected\":[{\"clip\":3,\"name\":\"Speaker\"}]} for a complete replacement list in form order. A shape's field is its fill color, or its outline color with outline true. A line has one field, its color, without outline. An empty list allows no changes. Clip ids are those get_composite_shot reports. Names are shown to the person and must differ. The layers themselves do not change and stay editable; plan_graphic_copy refuses the ones left out, and copies keep the list.",
         ),
         "RemoveComposite" => description.push_str(
             " Refused while any clip shows the shot, on the main timeline or in another shot; delete those clips first.",
@@ -797,9 +797,15 @@ fn operation_tool(
         "SetProjectFormat" => description.push_str(
             " get_timeline_state shows the current size and fps. Send both, repeating the one that stays. Sides are even, from 16 to 8192. Composite shots that had the old size follow; others keep theirs. Positions and scales stay the same share of the frame. Footage is stretched over a frame of another shape unless keep_shapes is true, which crops it. preview.size_change of the prepared plan lists the clips this stretches or crops, the layers that move, and what to check afterwards. The rate changes only while the project has no clips, markers, motion tracks or synced cameras. The person is asked before the format of a project with clips changes.",
         ),
-        "AddShapeClip" => description.push_str(
-            " duration is in project frames. shape is \"rectangle\", \"ellipse\", {\"line\":{\"start\":\"flat\",\"end\":\"arrow\"}} or {\"polygon\":{\"sides\":6}}. Line ends are flat, round or arrow; polygons have 3 to 12 sides. The look is the clip's one shape effect, which takes keys like any other and is added when effects leaves it out: a white shape 4000 wide and high. Its lengths are basis points of the frame's shorter side, so 10000 is a whole side. fill_* and outline_* are display sRGB bytes. corner_radius_basis_points rounds rectangles and polygons. An outline lies inside the edge. drawn_basis_points is how much of the outline is there, clockwise from the top or the top left. A line runs left to right for its width; outline_width is its thickness and outline_* its color; it has no height or fill. Key drawn_basis_points from 0 to 10000 for a line that draws itself, with the arrow head at its tip. Place, turn and scale with a transform effect: an arrow from A to B is centred between them and turned with rotation_centidegrees. A shape works as a track matte. Effects, blend, transitions and enable apply as on any clip.",
-        ),
+        "AddShapeClip" => {
+            description.push_str(
+                " duration is in project frames. shape is \"rectangle\", \"ellipse\", {\"line\":{\"start\":\"flat\",\"end\":\"arrow\"}} or {\"polygon\":{\"sides\":6}}. Line ends are flat, round or arrow; polygons have 3 to 12 sides. The look is the clip's one shape effect, which takes keys like any other and is added when effects leaves it out. Its parameters: ",
+            );
+            description.push_str(&shape_documentation());
+            description.push_str(
+                ". Lengths are shares of the frame's shorter side, 10000 for the whole side. Colors are display sRGB bytes. The corner radius rounds rectangles and polygons. An outline lies inside the edge. drawn_basis_points is how much of the outline is there, clockwise from the top or the top left. A line runs left to right for its width, with the outline's width as its thickness and the outline's color; it has no height or fill. Key drawn_basis_points from 0 to 10000 for a line that draws itself, with the arrow head at its tip. Place, turn and scale with a transform effect: an arrow from A to B is centred between them and turned with rotation_centidegrees. A shape works as a track matte. Effects, blend, transitions and enable apply as on any clip.",
+            );
+        }
         "SetShapeKind" => description.push_str(
             " Only shape clips accept it. shape is written as in add_shape_clip. Change size, corner radius, colors, outline and how much of it is drawn with set_effect_param or keys on the clip's shape effect, which cannot be removed or turned off.",
         ),
@@ -874,6 +880,21 @@ fn effect_documentation() -> String {
         ". cube_lut additionally requires parameters.path as a non-empty text path to a 3D .cube file; intensity_percent remains integer-automatable.",
     );
     documentation
+}
+
+/// The parameters of a shape's look, for the operation that adds one.
+fn shape_documentation() -> String {
+    let parameters = kinewright_core::effect_descriptor(kinewright_core::SHAPE_EFFECT)
+        .map_or(&[][..], |effect| effect.parameters);
+    (parameters.iter())
+        .map(|parameter| {
+            format!(
+                "{} {} to {}, default {}",
+                parameter.name, parameter.min, parameter.max, parameter.neutral
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// The canonical CC3 curves effect name, kept local so the compact-description
@@ -2352,6 +2373,32 @@ audio_true_peak_limiter.",
             );
         }
     }
+    /// Whoever adds a shape reads every parameter of its look, once.
+    #[test]
+    fn adding_a_shape_names_the_parameters_of_its_look() {
+        let tools = operation_tools().unwrap();
+        let description = |name: &str| {
+            let found = tools.iter().find(|definition| definition.tool.name == name);
+            found.unwrap().tool.description.clone().unwrap()
+        };
+        let add = description("add_shape_clip");
+        let look = kinewright_core::effect_descriptor(kinewright_core::SHAPE_EFFECT).unwrap();
+        for parameter in look.parameters {
+            let line = format!(
+                "{} {} to {}, default {}",
+                parameter.name, parameter.min, parameter.max, parameter.neutral
+            );
+            assert_eq!(add.matches(&line).count(), 1, "{line}: {add}");
+        }
+        let short = add.replace("outline_width_basis_points", "");
+        assert!(!short.contains("outline_width"), "{add}");
+        let fields = description("set_template_fields");
+        assert!(
+            fields.contains("A line has one field, its color, without outline."),
+            "{fields}"
+        );
+    }
+
     #[test]
     fn legacy_colour_effects_are_labelled_in_the_effect_documentation() {
         const LEGACY_LABEL: &str =
