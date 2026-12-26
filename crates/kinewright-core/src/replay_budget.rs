@@ -146,6 +146,7 @@ fn fraction_bytes(remap: &crate::TimeRemap) -> Result<u64, BudgetError> {
 fn clip_payload(clip: &Clip) -> Result<u64, BudgetError> {
     sum([
         content_payload(&clip.content)?,
+        u64::from(clip.parent.is_some()) * (size_of::<crate::ParentLink>() as u64 + 16),
         clip.transition_in
             .as_ref()
             .map_or(0, |entry| entry.name.len() as u64),
