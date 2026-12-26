@@ -1067,10 +1067,32 @@ impl KinewrightMcp {
         operations: Vec<Operation>,
     ) -> Result<PreparedEditPlan, crate::runtime::PreparePlanError> {
         if let Some(endpoint) = &self.task_endpoint {
+            use crate::orchestration::policy::TaskBatchError;
+            use crate::runtime::PreparePlanError;
+            use kinewright_core::{BatchError, OpError};
+
             endpoint
-                .validate_batch(document, &operations)
-                .map_err(|e| {
-                    if self.task_control.is_some() {
+                .validate_batch_typed(document, &operations)
+                .map_err(|refusal| {
+                    let e = match refusal {
+                        TaskBatchError::Core {
+                            number,
+                            error: BatchError::OperationFailed { error, .. },
+                            ..
+                        } if matches!(
+                            error,
+                            OpError::InvalidColorManagement { .. }
+                                | OpError::UnsupportedColorNodeDomain { .. }
+                        ) =>
+                        {
+                            return PreparePlanError::InvalidPlan(BatchError::OperationFailed {
+                                op_number: number,
+                                error,
+                            });
+                        }
+                        other => other.to_string(),
+                    };
+                    PreparePlanError::Refused(if self.task_control.is_some() {
                         format!(
                             "{}: {e}",
                             if crate::orchestration::tasks::is_liveness_refusal(&e) {
@@ -1081,7 +1103,7 @@ impl KinewrightMcp {
                         )
                     } else {
                         e
-                    }
+                    })
                 })?;
         }
         if let Some(control) = &self.task_control {

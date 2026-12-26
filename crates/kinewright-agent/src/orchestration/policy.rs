@@ -107,6 +107,18 @@ enum Domain {
     Colour,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TaskBatchError {
+    #[error("{0}")]
+    Refused(String),
+    #[error("operation {number} ({name}): {error}")]
+    Core {
+        number: usize,
+        name: &'static str,
+        error: kinewright_core::BatchError,
+    },
+}
+
 impl TaskPolicy {
     /// Validate every declared target and every intermediate Core effect on a
     /// private document. The supplied document is never mutated, even on success.
@@ -121,49 +133,62 @@ impl TaskPolicy {
         document: &Document,
         operations: &[Operation],
     ) -> Result<(), String> {
-        self.validate_scope()?;
+        self.validate_batch_typed(document, operations)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn validate_batch_typed(
+        &self,
+        document: &Document,
+        operations: &[Operation],
+    ) -> Result<(), TaskBatchError> {
+        use TaskBatchError::Refused;
+        self.validate_scope().map_err(Refused)?;
         if operations.is_empty() {
-            return Err("empty operation batch".into());
+            return Err(Refused("empty operation batch".into()));
         }
         if self.role == Role::Reviewer {
-            return Err("reviewer is mutation-free".into());
+            return Err(Refused("reviewer is mutation-free".into()));
         }
         let mut private = document.clone();
         for (index, operation) in operations.iter().enumerate() {
-            let mut validate = || -> Result<(), String> {
-                // An edit inside a shot needs the grant for that edit, so
-                // `in_composite` alone allows nothing.
-                let edit = operation_name(operation.edit());
-                if !self.scope.operations.contains(edit) {
-                    return Err(format!("operation outside scope: {edit}"));
+            let number = index + 1;
+            let name = operation_name(operation);
+            let refused =
+                |reason: String| Refused(format!("operation {number} ({name}): {reason}"));
+            // An edit inside a shot needs the grant for that edit, so
+            // `in_composite` alone allows nothing.
+            let edit = operation_name(operation.edit());
+            if !self.scope.operations.contains(edit) {
+                return Err(refused(format!("operation outside scope: {edit}")));
+            }
+            let mut tracks = BTreeSet::new();
+            self.validate_operation(&private, operation, &mut tracks)
+                .map_err(refused)?;
+            let before = private.clone();
+            apply_batch(&mut private, std::slice::from_ref(operation)).map_err(|error| {
+                TaskBatchError::Core {
+                    number,
+                    name,
+                    error,
                 }
-                let mut tracks = BTreeSet::new();
-                self.validate_operation(&private, operation, &mut tracks)?;
-                let before = private.clone();
-                apply_batch(&mut private, std::slice::from_ref(operation))
-                    .map_err(|error| error.to_string())?;
-                self.validate_changes(&before, &private, &mut tracks)?;
-                let audio_operation = matches!(
-                    operation.edit(),
-                    Operation::UpsertAudioBus { .. }
-                        | Operation::RemoveAudioBus { .. }
-                        | Operation::SetAudioMaster { .. }
-                        | Operation::SetPanLaw { .. }
-                        | Operation::SetTrackMix { .. }
-                        | Operation::SetTrackAutomation { .. }
-                        | Operation::SetClipAudio { .. }
-                        | Operation::SetClipGainEnvelope { .. }
-                );
-                let edited = audio_operation.then(|| operation.timeline(before.timeline_id()));
-                self.validate_sound(&before, &private, &tracks, edited)
-            };
-            validate().map_err(|error| {
-                format!(
-                    "operation {} ({}): {error}",
-                    index + 1,
-                    operation_name(operation)
-                )
             })?;
+            self.validate_changes(&before, &private, &mut tracks)
+                .map_err(refused)?;
+            let audio_operation = matches!(
+                operation.edit(),
+                Operation::UpsertAudioBus { .. }
+                    | Operation::RemoveAudioBus { .. }
+                    | Operation::SetAudioMaster { .. }
+                    | Operation::SetPanLaw { .. }
+                    | Operation::SetTrackMix { .. }
+                    | Operation::SetTrackAutomation { .. }
+                    | Operation::SetClipAudio { .. }
+                    | Operation::SetClipGainEnvelope { .. }
+            );
+            let edited = audio_operation.then(|| operation.timeline(before.timeline_id()));
+            self.validate_sound(&before, &private, &tracks, edited)
+                .map_err(refused)?;
         }
         Ok(())
     }
