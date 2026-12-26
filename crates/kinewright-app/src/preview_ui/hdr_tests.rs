@@ -342,6 +342,7 @@ fn comparison_stills_keep_their_own_certified_preview_after_switch_and_suspend()
     let mut bundles = Vec::new();
     for (slot, peak) in [125, 725].into_iter().enumerate() {
         let mut doc = cuts();
+        doc.resolution = (1920, 1080);
         doc.color_context.management.preview.target_peak_nits = Some(peak);
         let core = kinewright_project::operation_actor::Core::for_test(doc).unwrap();
         let mut bundle = ProjectBundle::activate(
@@ -368,6 +369,29 @@ fn comparison_stills_keep_their_own_certified_preview_after_switch_and_suspend()
     app.capture_studio_still(0, &ctx);
     let output = ctx.run_ui(egui::RawInput::default(), |ui| app.studio_compare(ui));
     let painted = labels(&output);
+    app.focused_mut().studio.tab = crate::studio::Tab::Compare;
+    app.focused_mut().studio.mode = crate::studio::Mode::Studio;
+    for width in [900., 540.] {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 700.));
+        let rail = crate::studio::Layout::new(screen, false).rail;
+        let narrow = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.studio_layout(ui),
+        );
+        let captions:Vec<_>=narrow.shapes.iter().filter_map(|shape| {
+            let egui::Shape::Text(text)=&shape.shape else {return None};
+            if !text.galley.text().contains("SDR preview") { return None }
+            let rect=shape.shape.visual_bounding_rect();
+            assert!(rail.contains_rect(rect)&&shape.clip_rect.contains_rect(rect),
+                "at width {width}, still caption {rect:?} must fit in {rail:?}, clipped to {:?}",shape.clip_rect);
+            Some(text.galley.text())
+        }).collect();
+        assert_eq!(captions.len(), 2, "{width} pt, {captions:?}");
+        assert!(captions[0].contains("125 nits") && captions[1].contains("725 nits"));
+    }
     in1_shutdown(&mut app);
     assert_eq!(painted.matches("SDR preview").count(), 2, "{painted}");
     assert_eq!(painted.matches("125 nits").count(), 1, "{painted}");
