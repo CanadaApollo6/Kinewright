@@ -348,6 +348,27 @@ impl EditClock {
 }
 
 impl MixRun<'_> {
+    pub(super) fn trim_for_edge(&mut self, edge: Edge, input: &std::ops::Range<u64>) -> bool {
+        let span = &mut self.span;
+        let end = span.project_end.min(input.end);
+        // EdgeMix substitutes the program here. Keep a detector that plays
+        // beyond the cut continuous so its filters retain their own history.
+        if self.input == Input::Detector && end <= edge.end {
+            span.project_end = span.project_end.min(edge.start);
+            if span.project_end <= span.project_start.max(input.start) {
+                return false;
+            }
+        }
+        if let SoundSource::Shot(_) = self.segment.source {
+            // Crop the requested output. The child adds its own preroll and lookahead.
+            let length = span.project_end.min(input.end) - span.project_start;
+            span.source_end = span
+                .source_end
+                .min(span.source_start.saturating_add(length));
+        }
+        true
+    }
+
     fn shares_cut(&self, next: &Self) -> bool {
         let flat = |run: &SoundSegment<'_>| {
             run.clip.audio_gain_curve.is_none()

@@ -4463,18 +4463,8 @@ fn mixer_runs(
         {
             runs.clear();
         }
-        if clock.edge().is_some() {
-            // A child need only plan the part of its shot this processor reads.
-            // Its own lookahead is added by the nested mixer.
-            for run in &mut runs {
-                if let SoundSource::Shot(_) = run.segment.source {
-                    let span = &mut run.span;
-                    let length = input.end.min(span.project_end) - span.project_start;
-                    span.source_end = span
-                        .source_end
-                        .min(span.source_start.saturating_add(length));
-                }
-            }
+        if let Some(edge) = clock.edge() {
+            runs.retain_mut(|run| run.trim_for_edge(edge, &input));
         }
     }
     Ok(runs)
