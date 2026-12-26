@@ -839,3 +839,48 @@ fn sample_editor_refresh_during_verification_keeps_the_split() {
     ui.finish_worker();
     assert_eq!(ui.doc().tracks[1].clips.len(), 2);
 }
+
+#[test]
+fn sample_editor_paint_never_contacts_the_snapshot_owner_but_conversion_does() {
+    use kinewright_media::owned_io::ReadAuthority;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fixtures = crate::studio::tests::fixtures();
+    let context = &fixtures.contexts[0];
+    let mut ui = Inspector::new(|_| {});
+    let fixture = context.playback_inputs().unwrap();
+    let inputs = fixture
+        .with_document(Arc::new(context.document.clone()))
+        .unwrap();
+    let origin = kinewright_core::MediaSourceOrigin::new_project();
+    let ui_thread = std::thread::current().id();
+    let calls = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let observed = calls.clone();
+    let authority = ReadAuthority::new(
+        origin.legacy_media().unwrap(),
+        "Inspector".into(),
+        Arc::new(move || {
+            let on_worker = usize::from(std::thread::current().id() != ui_thread);
+            observed[on_worker].fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }),
+    );
+    crate::studio::tests::attach(&mut ui.app, fixtures.owners.into_iter().next().unwrap());
+    ui.app.focused_mut().studio.manual_inputs =
+        Some(Arc::new(inputs.with_read_authority(authority).unwrap()));
+    ui.app.focused_mut().selected_clip = Some(AUDIO);
+    calls[0].store(0, Ordering::SeqCst);
+    ui.frame(vec![]);
+    drop(std::mem::take(&mut ui.app.media_workers));
+    ui.settle();
+    assert_eq!(calls[0].load(Ordering::SeqCst), 0);
+    calls[1].store(0, Ordering::SeqCst);
+    ui.start_click("Edit in samples");
+    drop(std::mem::take(&mut ui.app.media_workers));
+    assert!(calls[1].load(Ordering::SeqCst) > 0);
+    assert_eq!(calls[0].load(Ordering::SeqCst), 0);
+    origin.revoke_legacy_media();
+    ui.finish_worker();
+    ui.finish_worker();
+    assert!(ui.doc().clip(AUDIO).unwrap().sample_audio().is_none());
+}
