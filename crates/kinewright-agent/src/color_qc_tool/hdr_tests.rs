@@ -190,7 +190,7 @@ async fn mcp_measures_delivery_white_without_publishing_programme_or_decoded_evi
     )
     .await;
     assert_eq!(ten["report"]["predicted_ycbcr"]["bit_depth"], 10);
-    assert!(ten["report"]["tags"].is_null());
+    assert_eq!(ten["report"].get("tags"), Some(&Value::Null));
     assert_eq!(ten["report"]["light_estimate"], sdr["light_estimate"]);
     let hlg = call(
         &client,
@@ -305,7 +305,7 @@ fn graded_matte_intersects_the_roi_and_skin_is_withheld() {
     assert_eq!(report["light_estimate"]["pixel_count"], 16 * 18);
     close(&report["light_estimate"]["mean_max_rgb_nits"], 466.37);
     assert_eq!(report["skin_withheld_reason"], "skin_sdr_only");
-    assert!(report["skin"].is_null());
+    assert!(report.get("skin").is_none());
     eprintln!("HLG graded region: {}", report["light_estimate"]);
     Arc::make_mut(&mut graded).tracks[0].clips[0].effects[0]
         .parameters

@@ -133,36 +133,7 @@ async fn cc8_proof_follows_the_locked_input_and_labels_the_preview() {
         ColorContext, ColorPrimaries, ColorTransfer, ColorWhitePoint, Insertion, IntentId,
         SourceInterpretation, VersionedIntent,
     };
-    let file = GeneratedMedia::ffmpeg(
-        "proof-hlg",
-        &[
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=128x72:rate=24",
-            "-frames:v",
-            "8",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p10le",
-            "-profile:v",
-            "high10",
-            "-vf",
-            "setparams=range=limited:color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc",
-            "-x264-params",
-            "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc",
-            "-color_primaries",
-            "bt2020",
-            "-color_trc",
-            "arib-std-b67",
-            "-colorspace",
-            "bt2020nc",
-            "-color_range",
-            "tv",
-        ],
-        "mp4",
-    );
+    let file = proof_hlg_source();
     let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
     let asset = media.probe(file.path()).unwrap();
     assert_eq!(asset.color_description.transfer, ColorTransfer::AribStdB67);
@@ -170,7 +141,13 @@ async fn cc8_proof_follows_the_locked_input_and_labels_the_preview() {
     doc.color_context = ColorContext::hdr_rec2020();
     doc.color_context.management.preview.target_peak_nits = Some(120);
     let mut hashes = Vec::new();
-    for locked in [false, true, false] {
+    let mut measurements = Vec::new();
+    for (locked, clipped) in [(false, false), (true, false), (false, false), (false, true)] {
+        if clipped {
+            let hard_clip = VersionedIntent::new(IntentId::HardClipInspect);
+            doc.color_context.management.preview.tone_intent = hard_clip;
+            doc.color_context.management.preview.gamut_intent = hard_clip;
+        }
         if locked {
             doc.color_context.management.sources.insert(
                 doc.media_pool[0].id,
@@ -210,6 +187,13 @@ async fn cc8_proof_follows_the_locked_input_and_labels_the_preview() {
         .await;
         let manifest = proof.structured_content.as_ref().unwrap();
         assert_eq!(proof.is_error, Some(false), "{manifest}");
+        let title = &proof.content[0].as_text().unwrap().text;
+        let expected = if clipped {
+            "SDR preview · 120 nits · Hard clip · Clip gamut"
+        } else {
+            "SDR preview · 120 nits · EETF · Compress gamut"
+        };
+        assert!(title.contains(expected), "{title}");
         let fingerprint = hdr_proof_hashes(manifest, locked);
         hashes.push(
             fingerprint["before_rgba8_pixels_sha256"]
@@ -217,11 +201,58 @@ async fn cc8_proof_follows_the_locked_input_and_labels_the_preview() {
                 .unwrap()
                 .to_owned(),
         );
+        let qc = invoke_capability(
+            &client,
+            "get_color_qc",
+            json!({"timecode":3,"delivery_lane":"youtube_hlg"}),
+        )
+        .await;
+        assert_eq!(qc.is_error, Some(false), "{qc:?}");
+        let light = qc.structured_content.unwrap()["report"]["light_estimate"].clone();
+        assert_eq!(light["pixel_count"], 128 * 72);
+        measurements.push(light);
         client.cancel().await.unwrap();
         server.shutdown();
     }
     assert_ne!(hashes[0], hashes[1]);
     assert_eq!(hashes[0], hashes[2]);
+    assert_ne!(hashes[0], hashes[3]);
+    assert_ne!(measurements[0], measurements[1]);
+    assert_eq!(measurements[0], measurements[2]);
+    assert_eq!(measurements[0], measurements[3]);
+}
+
+fn proof_hlg_source() -> GeneratedMedia {
+    GeneratedMedia::ffmpeg(
+        "proof-hlg",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=128x72:rate=24",
+            "-frames:v",
+            "8",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-profile:v",
+            "high10",
+            "-vf",
+            "setparams=range=limited:color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc",
+            "-x264-params",
+            "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "arib-std-b67",
+            "-colorspace",
+            "bt2020nc",
+            "-color_range",
+            "tv",
+        ],
+        "mp4",
+    )
 }
 
 fn hdr_proof_hashes(manifest: &serde_json::Value, locked: bool) -> &serde_json::Value {
