@@ -105,16 +105,17 @@ fn a_new_key_takes_the_screen_out_and_an_old_one_keeps_its_controls() {
     ] {
         assert!(has(&text, label), "{label} in {text:?}");
     }
-    assert!(!has(&text, "threshold_percent"));
+    assert!(!has(&text, "Threshold"));
 
     let mut old = document(true);
     let (text, _) = section(&mut old, None);
-    assert!(has(&text, "threshold_percent") && has(&text, "spill_percent"));
+    assert!(has(&text, "Threshold") && has(&text, "Spill removal"));
+    assert!(!text.iter().any(|text| text.contains('_')), "{text:?}");
     assert!(!has(&text, "Screen removal"));
     section(&mut old, Some("Screen"));
     assert!(is_screen(key(&old), TimeCode(0)));
     let (text, _) = section(&mut old, None);
-    assert!(has(&text, "Screen removal") && !has(&text, "threshold_percent"));
+    assert!(has(&text, "Screen removal") && !has(&text, "Threshold"));
 }
 
 #[test]
@@ -135,6 +136,37 @@ fn a_reset_key_still_takes_the_screen_out() {
     assert!(is_screen(key, TimeCode(0)));
     let removal = key.integer_parameter_at("screen_removal_percent", TimeCode(0));
     assert_eq!(removal, Some(25));
+}
+
+/// Reset puts back what the key uses. The other way keeps its values, and an
+/// old key says nothing it did not say before.
+#[test]
+fn reset_leaves_the_other_way_alone() {
+    let read = |document: &Document, name: &str| key(document).parameters.get(name).cloned();
+    for (old, own, other) in [
+        (true, "threshold_percent", "screen_removal_percent"),
+        (false, "screen_removal_percent", "threshold_percent"),
+    ] {
+        let mut document = document(old);
+        let effect = key(&document).id;
+        let set = |name: &str| Operation::SetEffectParam {
+            clip: CLIP,
+            effect,
+            name: name.to_owned(),
+            value: ParamValue::Integer(70),
+        };
+        set(own).apply(&mut document).unwrap();
+        section(&mut document, Some("motion_reset_effect"));
+        assert_ne!(read(&document, own), Some(ParamValue::Integer(70)));
+        let names: Vec<_> = key(&document).parameters.keys().cloned().collect();
+        if old {
+            let newer = |name: &String| name.starts_with("screen_") || name == "method_token";
+            assert!(!names.iter().any(newer), "{names:?}");
+        }
+        set(other).apply(&mut document).unwrap();
+        section(&mut document, Some("motion_reset_effect"));
+        assert_eq!(read(&document, other), Some(ParamValue::Integer(70)));
+    }
 }
 
 #[test]

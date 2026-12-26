@@ -259,6 +259,8 @@ pub(crate) struct ProjectSession {
     pub(crate) investigator: Option<InvestigatorSession>,
     /// The tool a mask or key card holds open in the Program viewer.
     pub(crate) viewer_tool: Option<crate::viewer_tool::ViewerTool>,
+    /// Effects an edit replaced by another one with the same number.
+    pub(crate) swapped_effects: Vec<crate::matte_overlay_ui::MatteTarget>,
 }
 
 // AW1 S1: the session derefs to its sidecar half (cutover compatibility).
@@ -545,6 +547,7 @@ impl ProjectSession {
                     .unwrap_or_default(),
             )),
             viewer_tool: None,
+            swapped_effects: Vec::new(),
         };
         let ports = session.media();
         session.threads.push(AgentThread::new(

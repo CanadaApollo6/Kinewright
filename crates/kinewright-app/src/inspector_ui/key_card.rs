@@ -27,9 +27,11 @@ pub(super) fn label(name: &str) -> &str {
         "key_red" => "Red",
         "key_green" => "Green",
         "key_blue" => "Blue",
+        "threshold_percent" => "Threshold",
+        "softness_percent" => "Softness",
+        "spill_percent" | "screen_spill_percent" => "Spill removal",
         "screen_removal_percent" => "Screen removal",
         "screen_softness_percent" => "Edge softness",
-        "screen_spill_percent" => "Spill removal",
         "screen_balance_percent" => "Spill balance",
         KEY_METHOD_PARAMETER => "Key by",
         _ => name,
@@ -42,9 +44,11 @@ pub(super) fn new_parameters() -> std::collections::BTreeMap<String, ParamValue>
     [(KEY_METHOD_PARAMETER.to_owned(), method)].into()
 }
 
-/// "Reset effect" keeps the way a key keys.
-pub(super) fn keeps(operation: &Operation) -> bool {
-    matches!(operation, Operation::SetEffectParam { name, .. } if name == KEY_METHOD_PARAMETER)
+/// "Reset effect" keeps the way a key keys, and leaves the values of the other
+/// way alone.
+pub(super) fn keeps(effect: &Effect, operation: &Operation, at: TimeCode) -> bool {
+    effect.name == "chroma_key"
+        && matches!(operation, Operation::SetEffectParam { name, .. } if !shows(effect, name, at))
 }
 
 /// Key by a colour of the picture. Values with keys are keyed at `at`.

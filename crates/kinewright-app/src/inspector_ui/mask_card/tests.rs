@@ -199,11 +199,14 @@ fn an_old_mask_keeps_its_card_until_a_window_is_added() {
     }
     .apply(&mut bench.document)
     .unwrap();
-    let before = shown_windows(CLIP, bench.mask(), TimeCode(10));
+    let before = shown_windows(CLIP, bench.mask(), TimeCode(10), TimeCode(200));
     assert_eq!(before.windows[0].center_x_bp, 5_000);
     let (_, edits, text) = bench.frame(Vec::new());
     assert!(edits.operations().is_empty(), "looking changes nothing");
-    assert!(text.iter().any(|text| text == "width_percent"), "{text:?}");
+    for label in ["Shape", "Centre X", "Width", "Height", "Feather", "Invert"] {
+        assert!(text.iter().any(|text| text == label), "{label}: {text:?}");
+    }
+    assert!(!text.iter().any(|text| text.contains('_')), "{text:?}");
 
     bench.press("mask_add_window");
     let after = mask_windows(&bench.mask().evaluated_at(TimeCode(10))).unwrap();
@@ -247,6 +250,8 @@ fn a_followed_or_keyed_mask_keeps_its_windows() {
     let mut bench = Bench::new(&[("window_count", 2)]);
     bench.shown.linked = vec![MASK];
     assert!(bench.press("mask_remove_window").operations().is_empty());
+    // More windows are no harm to the ones that follow.
+    assert!(!bench.press("mask_add_window").operations().is_empty());
     bench.shown.linked.clear();
     Operation::SetEffectKeyframes {
         clip: CLIP,
@@ -299,4 +304,98 @@ fn reset_puts_the_windows_back_and_keeps_how_many_there_are() {
         ..MatteParams::NEUTRAL
     };
     assert_eq!(bench.windows(), neutral);
+}
+
+/// A single shape that follows a saved track has no window to hand it to.
+#[test]
+fn a_followed_single_shape_gets_no_window() {
+    let mut bench = Bench::new(&[("width_percent", 40)]);
+    bench.shown.linked = vec![MASK];
+    let before = bench.document.clone();
+    assert!(bench.press("mask_add_window").operations().is_empty());
+    assert_eq!(bench.document, before);
+}
+
+/// The keys that say how many windows there are stay in reach at a frame
+/// where they say none.
+#[test]
+fn the_count_row_shows_wherever_it_has_keys() {
+    let mut bench = Bench::new(&[]);
+    Operation::SetEffectKeyframes {
+        clip: CLIP,
+        effect: MASK,
+        name: MASK_WINDOW_COUNT_PARAMETER.to_owned(),
+        curve: curve(&[(0, 0), (50, 2)], KeyframeInterpolation::Hold),
+    }
+    .apply(&mut bench.document)
+    .unwrap();
+    let (.., text) = bench.frame(Vec::new());
+    assert!(text.iter().any(|text| text == "Windows"), "{text:?}");
+    assert!(!text.iter().any(|text| text.contains("window_count")));
+}
+
+/// Labels name a control and explain nothing, also while the pointer rests on
+/// one that cannot be pressed.
+#[test]
+fn a_control_that_is_off_explains_nothing() {
+    let mut bench = Bench::new(&[("window_count", 1)]);
+    bench.frame(Vec::new());
+    let (rects, ..) = bench.frame(Vec::new());
+    let (_, remove) = (rects.iter())
+        .find(|(name, _)| name == "mask_remove_window")
+        .expect("the button");
+    let mut seen = Vec::new();
+    bench.frame(vec![egui::Event::PointerMoved(remove.center())]);
+    for _ in 0..120 {
+        seen = bench.frame(Vec::new()).2;
+    }
+    assert!(seen.iter().any(|text| text == "Remove window"), "{seen:?}");
+    let said = |text: &String| text.contains("Detach") || text.contains("at least one");
+    assert!(!seen.iter().any(said), "{seen:?}");
+}
+
+/// Windows that only keys show are put back too.
+#[test]
+fn reset_covers_a_keyed_window_count() {
+    let mut bench = Bench::new(&[]);
+    let keys = curve(&[(0, 2)], KeyframeInterpolation::Hold);
+    for operation in [
+        Operation::SetEffectKeyframes {
+            clip: CLIP,
+            effect: MASK,
+            name: MASK_WINDOW_COUNT_PARAMETER.to_owned(),
+            curve: keys.clone(),
+        },
+        Operation::SetEffectParam {
+            clip: CLIP,
+            effect: MASK,
+            name: "window1_feather_basis_points".to_owned(),
+            value: ParamValue::Integer(900),
+        },
+    ] {
+        operation.apply(&mut bench.document).unwrap();
+    }
+    bench.press("motion_reset_effect");
+    let mask = bench.mask();
+    assert_eq!(mask.keyframes[MASK_WINDOW_COUNT_PARAMETER], keys);
+    let windows = mask_windows(&mask.evaluated_at(TimeCode(10))).unwrap();
+    assert_eq!(windows.windows[1], MatteWindowParams::NEUTRAL);
+}
+
+/// The tool of another card, left over under this one's number, is not this
+/// card's: nothing here is open, and it is not kept open from here.
+#[test]
+fn a_card_knows_only_its_own_tools() {
+    let mut bench = Bench::new(&[("window_count", 1)]);
+    let own = |kind| ViewerTool {
+        target: MatteTarget::new(CLIP, MASK),
+        kind,
+    };
+    bench.shown.tool = Some(own(ToolKind::Pick));
+    let (_, edits, _) = bench.frame(Vec::new());
+    assert_eq!(edits.viewer_tool_report(), None);
+    let pressed = bench.press("viewer_tool");
+    let handles = ToolChoice::Open(own(ToolKind::Handles));
+    assert_eq!(pressed.viewer_tool_choice(), Some(handles));
+    assert_eq!(pressed.viewer_tool_report(), None);
 }

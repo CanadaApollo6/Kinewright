@@ -6,7 +6,7 @@
 
 use kinewright_core::{
     MASK_COMBINE_PARAMETER, MASK_INVERT_PARAMETER, MASK_WINDOW_COUNT_PARAMETER, effect_descriptor,
-    mask_window_conversion, mask_window_parameter_names, mask_windows,
+    mask_window_conversion, mask_window_parameter_names, mask_window_reach, mask_windows,
 };
 
 use super::{
@@ -34,18 +34,22 @@ fn window_control(name: &str) -> Option<&str> {
     window.parse::<usize>().ok().map(|_| control)
 }
 
-/// What a card calls one parameter: a window's and a key's controls have names
-/// of their own, everything else keeps the one it is stored under.
+/// What a card calls one parameter of a mask or a key. Those of other effects
+/// keep the name they are stored under.
 pub(super) fn label(name: &str) -> &str {
-    match window_control(name) {
-        Some("center_x_basis_points") => "Centre X",
-        Some("center_y_basis_points") => "Centre Y",
-        Some("half_width_basis_points") => "Half width",
-        Some("half_height_basis_points") => "Half height",
-        Some("rotation_centidegrees") => "Rotation",
-        Some("feather_basis_points") => "Feather",
-        Some("shape_token") => "Shape",
-        Some("invert") => "Invert window",
+    match window_control(name).unwrap_or(name) {
+        "center_x_basis_points" | "center_x_percent" => "Centre X",
+        "center_y_basis_points" | "center_y_percent" => "Centre Y",
+        "half_width_basis_points" => "Half width",
+        "half_height_basis_points" => "Half height",
+        "width_percent" => "Width",
+        "height_percent" => "Height",
+        "rotation_centidegrees" if name.starts_with("window") => "Rotation",
+        "feather_basis_points" | "feather_percent" => "Feather",
+        "shape_token" => "Shape",
+        MASK_INVERT_PARAMETER if name == MASK_INVERT_PARAMETER => "Invert",
+        MASK_INVERT_PARAMETER => "Invert window",
+        _ if name == MASK_WINDOW_COUNT_PARAMETER => "Windows",
         _ if name == MASK_COMBINE_PARAMETER => "Combine",
         _ => super::key_card::label(name),
     }
@@ -53,8 +57,12 @@ pub(super) fn label(name: &str) -> &str {
 
 /// The mask with windows, and the edits that turn the stored one into it.
 /// There are none when it already has them.
-pub(crate) fn windowed(clip: ClipId, effect: &Effect) -> (Vec<Operation>, Effect) {
-    let operations = mask_window_conversion(clip, effect);
+pub(crate) fn windowed(
+    clip: ClipId,
+    effect: &Effect,
+    duration: TimeCode,
+) -> (Vec<Operation>, Effect) {
+    let operations = mask_window_conversion(clip, effect, duration);
     let mut effect = effect.clone();
     for operation in &operations {
         match operation {
@@ -75,8 +83,14 @@ pub(crate) fn windowed(clip: ClipId, effect: &Effect) -> (Vec<Operation>, Effect
 
 /// The windows a mask shows at one of its frames. A single shape is shown as
 /// the window it would become.
-pub(crate) fn shown_windows(clip: ClipId, effect: &Effect, at: TimeCode) -> MatteParams {
-    mask_windows(&windowed(clip, effect).1.evaluated_at(at)).unwrap_or(MatteParams::NEUTRAL)
+pub(crate) fn shown_windows(
+    clip: ClipId,
+    effect: &Effect,
+    at: TimeCode,
+    duration: TimeCode,
+) -> MatteParams {
+    let windowed = windowed(clip, effect, duration).1;
+    mask_windows(&windowed.evaluated_at(at)).unwrap_or(MatteParams::NEUTRAL)
 }
 
 /// The same windows on a colour correction.
@@ -109,8 +123,8 @@ fn on_mask(mut operations: Vec<Operation>) -> Vec<Operation> {
 }
 
 /// Add a window. A single shape becomes the first window on the way.
-pub(super) fn add_window(clip: ClipId, effect: &Effect) -> Vec<Operation> {
-    let (mut operations, effect) = windowed(clip, effect);
+pub(super) fn add_window(clip: ClipId, effect: &Effect, duration: TimeCode) -> Vec<Operation> {
+    let (mut operations, effect) = windowed(clip, effect, duration);
     operations.extend(on_mask(matte_add_window_operations(
         clip,
         &as_matte(&effect),
@@ -175,11 +189,13 @@ pub(crate) fn drag_operations(
 }
 
 /// What "Reset effect" writes on a mask with windows: every window it has back
-/// to the middle, joined and the right way round.
+/// to the middle, joined and the right way round. Windows that only keys show
+/// count too.
 pub(super) fn reset(clip: ClipId, effect: &Effect) -> Option<Vec<Operation>> {
-    let count = usize::try_from(stored_count(effect))
-        .ok()
-        .filter(|&n| n > 0)?;
+    let count = mask_window_reach(effect);
+    if count == 0 {
+        return None;
+    }
     let descriptor = effect_descriptor("mask")?;
     let mut operations: Vec<_> = (0..count)
         .filter_map(mask_window_parameter_names)
@@ -315,6 +331,7 @@ pub(super) fn show(ui: &mut egui::Ui, card: Card<'_>, pending: &mut InspectorEdi
     let selected = shown.window.min(count.saturating_sub(1));
     // The count itself has keys: they say how many windows there are.
     let counted = card.keyed(MASK_WINDOW_COUNT_PARAMETER);
+    let linked = shown.linked.contains(&card.id());
     ui.horizontal_wrapped(|ui| {
         toggles(
             ui,
@@ -331,33 +348,29 @@ pub(super) fn show(ui: &mut egui::Ui, card: Card<'_>, pending: &mut InspectorEdi
             }
         }
         let add = ui.add_enabled(
-            !counted && count < MATTE_WINDOW_LIMIT,
+            !counted && count < MATTE_WINDOW_LIMIT && !(linked && count == 0),
             egui::Button::new("Add window").small(),
         );
         crate::mixer_ui::record_strip_rect("mask_add_window", add.rect);
         if add.clicked() {
-            pending.extend(add_window(clip, effect));
+            pending.extend(add_window(clip, effect, card.duration));
             let added = count.max(1);
             pending.record_matte_window_selection(added, added + 1);
         }
         if count > 0 {
-            let linked = shown.linked.contains(&card.id());
-            let remove = ui
-                .add_enabled(
-                    !counted && !linked && count > 1,
-                    egui::Button::new("Remove window").small(),
-                )
-                .on_disabled_hover_text(if linked {
-                    "Detach this mask's windows in Saved tracks first."
-                } else {
-                    "A mask keeps at least one window."
-                });
+            let remove = ui.add_enabled(
+                !counted && !linked && count > 1,
+                egui::Button::new("Remove window").small(),
+            );
             crate::mixer_ui::record_strip_rect("mask_remove_window", remove.rect);
             if remove.clicked() {
                 pending.extend(remove_window(clip, effect, selected));
             }
         }
     });
+    if counted {
+        card.row(ui, MASK_WINDOW_COUNT_PARAMETER, pending);
+    }
     let Some(windows) = windows else {
         return false;
     };
@@ -380,9 +393,6 @@ pub(super) fn show(ui: &mut egui::Ui, card: Card<'_>, pending: &mut InspectorEdi
             &joins,
             pending,
         );
-    }
-    if counted {
-        card.row(ui, MASK_WINDOW_COUNT_PARAMETER, pending);
     }
     card.row(ui, MASK_INVERT_PARAMETER, pending);
     true

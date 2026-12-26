@@ -1,10 +1,15 @@
-use kinewright_core::{AutomationCurve, Document, Keyframe, KeyframeInterpolation, ParamValue};
+use kinewright_core::{
+    AutomationCurve, Command, Document, Keyframe, KeyframeInterpolation, MotionFollower,
+    MotionSample, MotionTarget, MotionTrack, ParamValue, TrackMotion,
+};
 
-use super::mo2_tests::{CLIP, select, settle, transform_document};
+use super::mo2_tests::{CLIP, settle, show_clip, transform_document};
 use super::*;
 use crate::app::in1_tests::{in1_drain_core, in1_harness, in1_shutdown};
 use crate::matte_overlay_ui::{feather_handle_point, rotation_handle_point, window_handle_points};
+use crate::project::ProjectSession;
 use crate::viewer_tool::{ToolChoice, ToolKind, ViewerTool};
+use kinewright_project::sidecar::SidecarMode;
 
 const MASK: EffectId = EffectId(7);
 const TARGET: MatteTarget = MatteTarget::new(CLIP, MASK);
@@ -51,7 +56,11 @@ struct Bench {
 impl Bench {
     fn new(document: Document) -> Self {
         let (mut app, engine) = in1_harness(document.clone());
-        select(&mut app, document, Some(CLIP), 25);
+        show_clip(&mut app, document, Some(CLIP), 25);
+        app.focused_mut().viewer_tool = Some(ViewerTool {
+            target: TARGET,
+            kind: ToolKind::Handles,
+        });
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let mut bench = Self {
@@ -99,7 +108,48 @@ impl Bench {
             let context = app.matte_overlay_context().expect("the handles show");
             app.handle_matte_pointer(&response, image(), &context);
         });
-        in1_drain_core(&mut self.app, 0);
+        for project in 0..self.app.projects.len() {
+            in1_drain_core(&mut self.app, project);
+        }
+    }
+
+    /// Open a tool the way its card does.
+    fn open(&mut self, kind: ToolKind) -> ViewerTool {
+        let tool = ViewerTool {
+            target: TARGET,
+            kind,
+        };
+        let mut edits = InspectorEdits::default();
+        edits.choose_viewer_tool(ToolChoice::Open(tool));
+        self.app.submit_inspector_edits(edits);
+        assert_eq!(self.app.focused().viewer_tool, Some(tool));
+        tool
+    }
+
+    fn edit(&mut self, operations: Vec<Operation>) {
+        let before = self.app.focused().revision;
+        let sent = (self.app.focused_mut()).send_manual_command(Command::DoBatch(operations));
+        assert!(sent.is_ok(), "the core takes edits");
+        settle(&mut self.app);
+        assert_ne!(
+            self.app.focused().revision,
+            before,
+            "the edit is a legal one"
+        );
+    }
+
+    /// Press, move along a path and hold on.
+    fn grab(&mut self, from: egui::Pos2, path: &[egui::Pos2]) {
+        let press = egui::Event::PointerButton {
+            pos: from,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.frame(vec![egui::Event::PointerMoved(from), press]);
+        for to in path {
+            self.frame(vec![egui::Event::PointerMoved(*to)]);
+        }
     }
 
     fn drag(&mut self, from: egui::Pos2, path: &[egui::Pos2]) {
@@ -109,10 +159,7 @@ impl Bench {
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
-        self.frame(vec![egui::Event::PointerMoved(from), button(from, true)]);
-        for to in path {
-            self.frame(vec![egui::Event::PointerMoved(*to)]);
-        }
+        self.grab(from, path);
         self.frame(vec![button(*path.last().expect("a path"), false)]);
         settle(&mut self.app);
     }
@@ -268,5 +315,261 @@ fn the_tool_stays_with_its_project_and_goes_with_its_card() {
     app.matte_overlay.expire_unreported();
     app.matte_overlay.expire_unreported();
     assert!(app.matte_overlay_context().is_none());
+    bench.close();
+}
+
+/// An effect with the mask's number.
+fn successor(name: &str) -> Operation {
+    Operation::AddEffect {
+        clip: CLIP,
+        effect: Effect {
+            enabled: true,
+            enabled_curve: None,
+            id: MASK,
+            name: name.to_owned(),
+            parameters: std::collections::BTreeMap::new(),
+            keyframes: std::collections::BTreeMap::new(),
+        },
+    }
+}
+
+const GONE: Operation = Operation::RemoveEffect {
+    clip: CLIP,
+    effect: MASK,
+};
+
+/// Numbers are given out again. An open tool goes with the effect it was
+/// opened on, and neither its successor nor an undo brings it back.
+#[test]
+fn an_open_tool_goes_with_its_effect() {
+    let edits = [
+        vec![GONE],
+        vec![Operation::DeleteClip { clip: CLIP }],
+        // One edit that puts another effect under the same number, even one
+        // of the same kind.
+        vec![GONE, successor("chroma_key")],
+        vec![GONE, successor("mask")],
+    ];
+    for edit in edits {
+        let mut bench = Bench::new(document(&[("window_count", 1)]));
+        let tool = bench.open(ToolKind::Matte);
+        // Its own values are the tool's business.
+        bench.edit(vec![Operation::SetEffectParam {
+            clip: CLIP,
+            effect: MASK,
+            name: "window0_feather_basis_points".to_owned(),
+            value: ParamValue::Integer(300),
+        }]);
+        assert_eq!(bench.app.focused().viewer_tool, Some(tool));
+
+        bench.edit(edit.clone());
+        assert_eq!(bench.app.focused().viewer_tool, None, "{edit:?}");
+        assert!(bench.app.matte_overlay_context().is_none(), "{edit:?}");
+        bench.undo();
+        assert_eq!(bench.app.focused().viewer_tool, None, "{edit:?}");
+        if edit.len() > 1 {
+            // Open again on the mask, the swap is done once more.
+            bench.open(ToolKind::Matte);
+            bench.app.redo();
+            settle(&mut bench.app);
+            assert_eq!(bench.app.focused().viewer_tool, None, "{edit:?} again");
+        }
+        bench.close();
+    }
+}
+
+/// A project that comes with another effect under the number closes the tool,
+/// whichever way it came.
+#[test]
+fn a_tool_closes_on_an_effect_it_does_not_work_on() {
+    let mut bench = Bench::new(document(&[("window_count", 1)]));
+    for (kind, name, fits) in [
+        (ToolKind::Handles, "mask", true),
+        (ToolKind::Matte, "mask", true),
+        (ToolKind::Pick, "mask", false),
+        (ToolKind::Handles, "chroma_key", false),
+        (ToolKind::Matte, "chroma_key", true),
+        (ToolKind::Pick, "chroma_key", true),
+        (ToolKind::Matte, "opacity", false),
+    ] {
+        let tool = bench.open(kind);
+        let mut other = document(&[]);
+        name.clone_into(&mut other.tracks[0].clips[0].effects[1].name);
+        bench.app.focused_mut().adopt_document(Arc::new(other));
+        let open = bench.app.focused().viewer_tool;
+        assert_eq!(open, fits.then_some(tool), "{kind:?} on {name}");
+    }
+    bench.close();
+}
+
+/// A choice is what the viewer draws next. The card that made it was drawn
+/// with the old tool, which stays closed.
+#[test]
+fn a_choice_of_tool_shows_at_once_and_a_closed_tool_stays_closed() {
+    let mut bench = Bench::new(document(&[("window_count", 1)]));
+    let handles = bench.open(ToolKind::Handles);
+    assert!(bench.app.matte_overlay_context().is_some());
+    assert!(!bench.app.matte_overlay.matte_view());
+    let matte = ViewerTool {
+        kind: ToolKind::Matte,
+        ..handles
+    };
+    for (choice, shown) in [
+        (ToolChoice::Open(matte), Some(true)),
+        (ToolChoice::Open(handles), Some(false)),
+        (ToolChoice::Close, None),
+    ] {
+        let mut edits = InspectorEdits::default();
+        let old = bench.app.focused().viewer_tool.expect("an open tool");
+        edits.choose_viewer_tool(choice);
+        edits.report_viewer_tool(old);
+        bench.app.submit_inspector_edits(edits);
+        bench.app.matte_overlay.expire_unreported();
+        let app = &bench.app;
+        let seen = (app.matte_overlay_context()).map(|_| app.matte_overlay.matte_view());
+        assert_eq!(seen, shown, "{choice:?}");
+    }
+    bench.close();
+}
+
+/// While a matte is drawn in the background the window asks to be drawn again,
+/// so the matte shows with the mouse at rest.
+#[test]
+fn a_matte_on_its_way_shows_without_the_mouse() {
+    let mut bench = Bench::new(document(&[("window_count", 1)]));
+    bench.open(ToolKind::Matte);
+    let mut waits = Vec::new();
+    for _ in 0..4 {
+        let app = &mut bench.app;
+        app.matte_overlay.report_clip_tool(TARGET, ToolKind::Matte);
+        let output = bench.ctx.run_ui(egui::RawInput::default(), |ui| {
+            let context = app.matte_overlay_context().expect("the matte is open");
+            let _ = app.matte_view_texture(ui.ctx(), false, &context);
+        });
+        let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        waits.push((bench.app.matte_overlay.view_is_pending(), delay));
+    }
+    let (_, delay) = (waits.iter().rev())
+        .find(|(pending, _)| *pending)
+        .expect("a render on its way");
+    assert!(*delay <= std::time::Duration::from_millis(50), "{waits:?}");
+    bench.close();
+}
+
+/// A single shape that follows a saved track stays one: its handles show where
+/// it is, and no drag of any length writes a window's values.
+#[test]
+fn a_followed_single_shape_is_not_dragged() {
+    let mut document = document(&[("width_percent", 50), ("height_percent", 50)]);
+    let sample = |frame| MotionSample {
+        frame: TimeCode(frame),
+        center: [5_000, 5_000],
+        scale_basis_points: 10_000,
+        rotation_centidegrees: 0,
+        confidence: 10_000,
+        held: false,
+        pose_carried: false,
+        recovered: false,
+    };
+    let track = MotionTrack {
+        timeline: kinewright_core::MAIN_TIMELINE,
+        source_clip: Some(CLIP),
+        source_signature: "b".repeat(64),
+        center: [5_000, 5_000],
+        box_size: [1_000, 1_000],
+        step_frames: 10,
+        corrections: Vec::new(),
+        motion: TrackMotion::Position,
+        samples: [20, 30].map(sample).to_vec(),
+        followers: vec![MotionFollower {
+            clip: CLIP,
+            effect: MASK,
+            target: MotionTarget::Mask,
+            signature: "a".repeat(64),
+        }],
+    };
+    document.motion_tracks.insert("Subject".to_owned(), track);
+    document.validate().expect("a legal project");
+    let mut bench = Bench::new(document);
+    let stored = (*bench.app.focused().document).clone();
+    let centre = image().center();
+    let steps = [6.0, 12.0, 18.0, 24.0].map(|y| centre + egui::vec2(0.0, y));
+    bench.grab(centre, &steps);
+    assert!(bench.app.matte_overlay.drag().is_none());
+    settle(&mut bench.app);
+    assert_eq!(*bench.app.focused().document, stored);
+    bench.close();
+}
+
+/// Every frame of a drag stands on its own: until the project holds windows,
+/// it brings them along.
+#[test]
+fn every_frame_of_a_first_drag_makes_the_window() {
+    let bench = Bench::new(document(&[("width_percent", 50)]));
+    let context = bench.context();
+    let mut next = context.matte.windows[0];
+    let drag = MatteDrag {
+        session_id: context.key.session_id,
+        target: TARGET,
+        window: 0,
+        hit: crate::matte_overlay_ui::MatteHit::Move,
+        start: next,
+        start_pointer: image().center(),
+    };
+    next.center_x_bp += 700;
+    let (operations, _) = context.drag_operations(&drag, &next);
+    let mut document = (*bench.app.focused().document).clone();
+    for operation in &operations {
+        operation.apply(&mut document).expect("a legal edit");
+    }
+    let clip = document.clip(CLIP).expect("the clip");
+    let windows = kinewright_core::mask_windows(&clip.effects[1]).expect("a window");
+    assert_eq!(windows.windows[0].center_x_bp, 5_700);
+    bench.close();
+}
+
+/// A drag changes the project it began in. It ends when another takes the
+/// focus, though that one holds the same clip, effect and open tool.
+#[test]
+fn a_drag_belongs_to_one_project() {
+    let document = document(&[("window_count", 1)]);
+    let mut bench = Bench::new(document.clone());
+    bench.open(ToolKind::Handles);
+    let second = ProjectSession::create(
+        2,
+        "B",
+        document.clone(),
+        kinewright_project::bundle::BundleWriteAdmission::new_document(),
+        None,
+        crate::media_access::MediaBackend::Engine(Arc::clone(&bench.engine)),
+        &SidecarMode::None,
+        None,
+        None,
+        &kinewright_project::operation_history::HistoryPool::new(
+            kinewright_project::operation_history::PoolLimits::default(),
+        ),
+        &bench.app.data_dir,
+    );
+    bench.app.projects.push(second.expect("a second project"));
+    let tool = bench.app.focused().viewer_tool;
+    let second = &mut bench.app.projects[1];
+    second.selected_clip = Some(CLIP);
+    second.position = TimeCode(25);
+    second.viewer_tool = tool;
+
+    let centre = image().center();
+    let to = |y| centre + egui::vec2(0.0, y);
+    bench.grab(centre, &[to(6.0), to(12.0)]);
+    let begun = bench.app.matte_overlay.drag().expect("a drag");
+    bench.app.focus_project(1);
+    assert!(bench.app.matte_overlay.drag().is_none(), "it ended");
+    assert_eq!(bench.context().target, TARGET, "B's own tool shows");
+    // Even one that was still held writes nothing here.
+    bench.app.matte_overlay.begin_drag(begun);
+    bench.frame(vec![egui::Event::PointerMoved(to(24.0))]);
+    bench.frame(vec![egui::Event::PointerMoved(to(30.0))]);
+    settle(&mut bench.app);
+    in1_drain_core(&mut bench.app, 1);
+    assert_eq!(*bench.app.projects[1].document, document);
     bench.close();
 }

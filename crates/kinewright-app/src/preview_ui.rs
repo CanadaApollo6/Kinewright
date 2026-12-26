@@ -4,7 +4,7 @@ use eframe::egui;
 use kinewright_core::{
     Clip, Effect, EffectId, EffectUniform, IncidentObservation, IncidentSubject, LabelIncident,
     MatteParams, MatteWindowParams, MediaKind, Operation, ThreePointMode, TimeCode,
-    TimelineRevision, TrackId, TrackKind,
+    TimelineRevision, TrackId, TrackKind, mask_window_reach,
 };
 
 use crate::{
@@ -71,9 +71,13 @@ struct MatteOverlayContext {
     /// whole transform (CC5 §5.2).
     transform: LayerTransform,
     key: MatteViewKey,
+    duration: TimeCode,
     /// The mask these windows belong to and its own time at the playhead.
     /// `None` on a colour correction.
     mask: Option<(Effect, TimeCode)>,
+    /// A single shape that follows a saved track: it cannot become a window,
+    /// so its handles only show where it is.
+    locked: bool,
 }
 
 impl MatteOverlayContext {
@@ -83,7 +87,8 @@ impl MatteOverlayContext {
     }
 
     /// What one frame of a drag writes, and whether the project already says
-    /// so.
+    /// so. While the project still holds a single shape, every frame turns it
+    /// into a window too: the values mean nothing without it.
     fn drag_operations(
         &self,
         drag: &MatteDrag,
@@ -96,9 +101,15 @@ impl MatteOverlayContext {
                 *next == self.matte.windows[drag.window],
             );
         };
-        let windowed = mask_card::windowed(clip, mask).1;
-        let operations =
-            mask_card::drag_operations(clip, &windowed, drag.window, drag.hit, next, *at);
+        let (mut operations, windowed) = mask_card::windowed(clip, mask, self.duration);
+        operations.extend(mask_card::drag_operations(
+            clip,
+            &windowed,
+            drag.window,
+            drag.hit,
+            next,
+            *at,
+        ));
         let unchanged = operations
             .iter()
             .all(|operation| crate::inspector_ui::effect_value_matches(mask, operation, *at));
@@ -851,10 +862,13 @@ fn matte_overlay_context_for(
     }
     let mask = (effect.name == "mask").then(|| (effect.clone(), local_at));
     let matte = if mask.is_some() {
-        mask_card::shown_windows(clip.id, effect, local_at)
+        mask_card::shown_windows(clip.id, effect, local_at, duration)
     } else {
         MatteParams::from_effect(&effect.evaluated_at(local_at))
     };
+    let locked = mask.is_some()
+        && mask_window_reach(effect) == 0
+        && document.has_linked_windows(clip.id, effect.id);
     let (width, height) = document.resolution;
     Some(MatteOverlayContext {
         target,
@@ -868,7 +882,9 @@ fn matte_overlay_context_for(
             target,
             picking: false,
         },
+        duration,
         mask,
+        locked,
     })
 }
 
@@ -1304,27 +1320,19 @@ impl KinewrightApp {
         // What was pressed, not where the pointer got to before it was a drag.
         let pressed = response.ctx.input(|input| input.pointer.press_origin());
         if response.drag_started()
+            && !context.locked
             && let Some(pointer) = pressed
             && let Some((window, hit)) = self.matte_hit(pointer, image_rect, context)
         {
             edits.begin_gesture();
             self.matte_overlay.begin_drag(MatteDrag {
+                session_id: context.key.session_id,
                 target: context.target,
                 window,
                 hit,
                 start: context.matte.windows[window],
                 start_pointer: pointer,
             });
-            if let Some((mask, _)) = &context.mask {
-                // The first drag of an old single shape turns it into a window,
-                // in the same undo step as the drag.
-                let target = context.target;
-                edits.extend_live_value(
-                    mask_card::windowed(target.clip, mask).0,
-                    matte_gesture_coalesce_key(hit, target.clip, target.effect, window),
-                    false,
-                );
-            }
         }
         if response.clicked()
             && let Some(pointer) = response.interact_pointer_pos()
@@ -1332,6 +1340,14 @@ impl KinewrightApp {
         {
             self.matte_overlay
                 .select_window(window, context.matte.window_count);
+        }
+        // An undo or an agent can take the window away under the pointer.
+        if let Some(drag) = self.matte_overlay.drag()
+            && (drag.session_id != context.key.session_id
+                || drag.window >= context.matte.window_count
+                || context.locked)
+        {
+            self.matte_overlay.end_drag();
         }
         if let Some(drag) = self.matte_overlay.drag()
             && drag.target == context.target
@@ -1341,19 +1357,17 @@ impl KinewrightApp {
         {
             let next =
                 crate::matte_overlay_ui::drag_to_params(&drag, pointer, context.frame(image_rect));
-            {
-                let (operations, unchanged) = context.drag_operations(&drag, &next);
-                edits.extend_live_value(
-                    operations,
-                    matte_gesture_coalesce_key(
-                        drag.hit,
-                        context.target.clip,
-                        context.target.effect,
-                        drag.window,
-                    ),
-                    unchanged,
-                );
-            }
+            let (operations, unchanged) = context.drag_operations(&drag, &next);
+            edits.extend_live_value(
+                operations,
+                matte_gesture_coalesce_key(
+                    drag.hit,
+                    context.target.clip,
+                    context.target.effect,
+                    drag.window,
+                ),
+                unchanged,
+            );
         }
         if response.drag_stopped() {
             self.matte_overlay.end_drag();
@@ -1494,6 +1508,9 @@ impl KinewrightApp {
         let document = Arc::clone(self.focused().view());
         self.matte_overlay
             .request_view_if_needed(blocked, source, document, key);
+        if self.matte_overlay.view_is_pending() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
         if let Some(texture) = self.matte_overlay.texture_for(key) {
             return Some(texture.clone());
         }
@@ -2782,7 +2799,7 @@ pub(crate) mod mo2_tests {
         document
     }
 
-    pub(super) fn select(
+    pub(super) fn show_clip(
         app: &mut KinewrightApp,
         document: Document,
         clip: Option<ClipId>,
@@ -2798,17 +2815,17 @@ pub(crate) mod mo2_tests {
     #[test]
     fn mo2_the_transform_overlay_targets_the_selected_clip_under_the_playhead() {
         let (mut app, _engine) = in1_harness(transform_document(true));
-        select(&mut app, transform_document(true), Some(CLIP), 25);
+        show_clip(&mut app, transform_document(true), Some(CLIP), 25);
         let (clip, effect, local) = app.transform_drag_target().expect("a target");
         assert_eq!((clip.id, effect, local), (CLIP, TRANSFORM, TimeCode(5)));
-        select(&mut app, transform_document(true), None, 25);
+        show_clip(&mut app, transform_document(true), None, 25);
         assert!(app.transform_drag_target().is_none(), "nothing selected");
-        select(&mut app, transform_document(true), Some(CLIP), 50);
+        show_clip(&mut app, transform_document(true), Some(CLIP), 50);
         assert!(
             app.transform_drag_target().is_none(),
             "playhead off the clip"
         );
-        select(&mut app, transform_document(false), Some(CLIP), 25);
+        show_clip(&mut app, transform_document(false), Some(CLIP), 25);
         assert!(app.transform_drag_target().is_none(), "transform disabled");
         let production = include_str!("preview_ui.rs");
         assert!(
@@ -2910,7 +2927,7 @@ pub(crate) mod mo2_tests {
     #[test]
     fn mo2_a_transform_overlay_drag_is_one_undo_step() {
         let (mut app, _engine) = in1_harness(transform_document(true));
-        select(&mut app, transform_document(true), Some(CLIP), 25);
+        show_clip(&mut app, transform_document(true), Some(CLIP), 25);
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let mut time = 0.0;
@@ -2961,7 +2978,7 @@ pub(crate) mod mo2_tests {
             .insert("scale_percent".into(), ParamValue::Integer(50));
         doc.tracks[0].clips[0].effects.push(disabled);
         let (mut app, _engine) = in1_harness(doc.clone());
-        select(&mut app, doc, Some(CLIP), 25);
+        show_clip(&mut app, doc, Some(CLIP), 25);
         let ctx = egui::Context::default();
         let mut time = 0.0;
         viewer_frame(&ctx, &mut app, Vec::new(), time);
@@ -2990,7 +3007,7 @@ pub(crate) mod mo2_tests {
             .parameters
             .insert("scale_x_percent".into(), ParamValue::Integer(50));
         let (mut app, _engine) = in1_harness(doc.clone());
-        select(&mut app, doc, Some(CLIP), 25);
+        show_clip(&mut app, doc, Some(CLIP), 25);
         let ctx = egui::Context::default();
         let mut time = 0.0;
         viewer_frame(&ctx, &mut app, Vec::new(), time);
@@ -3029,7 +3046,7 @@ pub(crate) mod mo2_tests {
             parameters.insert(name.into(), ParamValue::Integer(value));
         }
         let (mut app, _engine) = in1_harness(doc.clone());
-        select(&mut app, doc, Some(CLIP), 25);
+        show_clip(&mut app, doc, Some(CLIP), 25);
         let ctx = egui::Context::default();
         let mut time = 0.0;
         viewer_frame(&ctx, &mut app, Vec::new(), time);
@@ -3067,7 +3084,7 @@ pub(crate) mod mo2_tests {
             },
         );
         let (mut app, _engine) = in1_harness(doc.clone());
-        select(&mut app, doc.clone(), Some(CLIP), 25);
+        show_clip(&mut app, doc.clone(), Some(CLIP), 25);
         let ctx = egui::Context::default();
         let mut time = 0.0;
         viewer_frame(&ctx, &mut app, Vec::new(), time);
@@ -3119,7 +3136,7 @@ pub(crate) mod mo2_tests {
             keys.insert("x_percent".into(), curve);
         }
         let (mut app, _engine) = in1_harness(doc.clone());
-        select(&mut app, doc, Some(CLIP), 25);
+        show_clip(&mut app, doc, Some(CLIP), 25);
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let texture = ctx.load_texture(
@@ -3206,7 +3223,7 @@ pub(crate) mod mo2_tests {
         let revision = app.focused().revision;
         let mut outdated = (*stable).clone();
         outdated.tracks[0].clips[0].effects[0].id = TRANSFORM;
-        select(&mut app, outdated, Some(CLIP), 25);
+        show_clip(&mut app, outdated, Some(CLIP), 25);
         let ctx = egui::Context::default();
         let mut time = 0.0;
         viewer_frame(&ctx, &mut app, vec![], time);
@@ -3306,7 +3323,7 @@ pub(crate) mod mo2_tests {
             }
             doc.validate().unwrap();
             let (mut app, _engine) = in1_harness(doc.clone());
-            select(&mut app, doc.clone(), Some(CLIP), 25);
+            show_clip(&mut app, doc.clone(), Some(CLIP), 25);
             let ctx = egui::Context::default();
             crate::theme::install(&ctx);
             let proof = app

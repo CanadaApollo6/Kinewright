@@ -1,6 +1,9 @@
-use kinewright_core::{Effect, KEY_METHOD_PARAMETER, KEY_METHOD_SCREEN, ParamValue};
+use kinewright_core::{
+    Effect, KEY_METHOD_PARAMETER, KEY_METHOD_SCREEN, Operation, ParamValue, SolidColor, Track,
+    TrackId, TrackKind,
+};
 
-use super::super::mo2_tests::{CLIP, select, settle, transform_document};
+use super::super::mo2_tests::{CLIP, settle, show_clip, transform_document};
 use super::super::viewer_sense;
 use super::*;
 use crate::app::in1_tests::{in1_drain_core, in1_harness, in1_shutdown};
@@ -47,6 +50,9 @@ impl MatteProofSource for Drawn {
         let mut pixels = Vec::new();
         for index in 0..100 {
             pixels.extend(match (index % 10, index / 10) {
+                // The clip ends short of the top of the frame, and what lies
+                // there is a green nobody can see.
+                (_, 0) => [46, 190, 72, 12],
                 (0..5, _) => [120, 120, 120, 255],
                 (7, 5) => [71, 190, 47, 255],
                 _ => [46, 190, 72, 255],
@@ -74,7 +80,7 @@ impl Bench {
     /// The picker open on the key, with the clip's picture drawn.
     fn new() -> Self {
         let (mut app, engine) = in1_harness(document());
-        select(&mut app, document(), Some(CLIP), 25);
+        show_clip(&mut app, document(), Some(CLIP), 25);
         app.focused_mut().viewer_tool = Some(TOOL);
         app.matte_overlay.report_clip_tool(TARGET, ToolKind::Pick);
         let ctx = egui::Context::default();
@@ -188,6 +194,91 @@ fn a_click_never_takes_a_colour_from_another_frame() {
     bench.click(egui::pos2(390.0, 210.0));
     assert_ne!(bench.picked(), before);
     bench.close();
+}
+
+/// Beside the clip's own picture there is nothing to take, in either method.
+#[test]
+fn a_click_where_the_clip_is_not_takes_nothing() {
+    for method in [0, KEY_METHOD_SCREEN] {
+        let mut bench = Bench::new();
+        let mut keyed = (*bench.app.focused().document).clone();
+        let key = &mut keyed.tracks[0].clips[0].effects[1];
+        (key.parameters).insert(KEY_METHOD_PARAMETER.to_owned(), ParamValue::Integer(method));
+        bench.app.projects[0].document = Arc::new(keyed);
+        let before = bench.picked();
+        bench.click(egui::pos2(390.0, 105.0));
+        assert_eq!(bench.picked(), before, "method {method}");
+        assert!(!bench.app.matte_overlay.pick_refused());
+        assert_eq!(bench.app.focused().viewer_tool, Some(TOOL));
+        // Just inside that edge there is.
+        bench.click(egui::pos2(390.0, 125.0));
+        assert_eq!(bench.picked(), [Some(46), Some(190), Some(72)]);
+        bench.close();
+    }
+}
+
+/// The picture to pick from is the clip's own, switched off or not, and tells
+/// where the clip is not.
+#[test]
+fn a_disabled_clip_shows_its_picture_and_where_it_ends() {
+    let (mut app, engine) = in1_harness(Document::default());
+    let analysis = app.focused().analysis();
+    let mut document = Document::default();
+    let effect = |id, name: &str, parameters: &[(&str, i64)]| Effect {
+        enabled: true,
+        enabled_curve: None,
+        id: EffectId(id),
+        name: name.to_owned(),
+        parameters: (parameters.iter())
+            .map(|(name, value)| ((*name).to_owned(), ParamValue::Integer(*value)))
+            .collect(),
+        keyframes: std::collections::BTreeMap::new(),
+    };
+    for operation in [
+        Operation::AddTrack {
+            track: Track {
+                id: TrackId(1),
+                kind: TrackKind::Video,
+                name: None,
+                sync_lock: true,
+                clips: Vec::new(),
+            },
+        },
+        Operation::AddSolidClip {
+            track: TrackId(1),
+            timeline_start: TimeCode(0),
+            duration: TimeCode(30),
+            color: SolidColor {
+                r: 40,
+                g: 190,
+                b: 70,
+            },
+        },
+        Operation::AddEffect {
+            clip: ClipId(1),
+            effect: effect(1, "transform", &[("scale_percent", 50)]),
+        },
+        Operation::AddEffect {
+            clip: ClipId(1),
+            effect: effect(7, "chroma_key", &[]),
+        },
+        Operation::SetClipEnabled {
+            clip: ClipId(1),
+            enabled: false,
+        },
+    ] {
+        operation.apply(&mut document).expect("a legal edit");
+    }
+    let picture = UnkeyedPicture(analysis)
+        .matte_proof(Arc::new(document), TimeCode(5), ClipId(1), KEY)
+        .expect("a picture");
+    let green = colour_at(&picture, egui::vec2(0.5, 0.5)).expect("the clip is here");
+    assert!(green[1] > 150 && is_screen_color(green), "{green:?}");
+    for beside in [[0.1, 0.1], [0.9, 0.5], [0.0, 1.0]] {
+        assert_eq!(colour_at(&picture, beside.into()), None, "{beside:?}");
+    }
+    in1_shutdown(&mut app);
+    drop(engine);
 }
 
 /// The matte and the picture to pick from never stand in for each other.

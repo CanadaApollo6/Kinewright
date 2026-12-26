@@ -1564,6 +1564,7 @@ impl KinewrightApp {
         self.visual_cache = crate::visual_cache::VisualCache::new(crossbeam_channel::never());
         self.focused_mut().studio.feedback.cancel_recovery_retry();
         self.focused_project = index;
+        self.show_project_tool();
         if let Some(context) = self.focused().studio.selection.clone() {
             let position = self.focused().studio.position;
             if let Err(error) = self.install_studio_context(context) {
@@ -4079,6 +4080,11 @@ impl KinewrightApp {
                     self.projects[project_index].reconcile_source_state();
                     self.projects[project_index].keep_position_inside();
                     self.settle_made_shot(project_index);
+                    self.settle_viewer_tool(
+                        project_index,
+                        &previous_document,
+                        journal_command.as_ref(),
+                    );
                     self.settle_paste(project_index, &previous_document, journal_command.as_ref());
                     if stepped_out && project_index == self.focused_project {
                         "The shot that was open is no longer in the project"
@@ -8046,10 +8052,18 @@ pub(crate) mod in1_tests {
             .collect();
         for event in events {
             app.note_core_event_for_router(project_index, &event);
-            if let Event::DocumentChanged { doc, revision, .. } = event {
+            if let Event::DocumentChanged {
+                doc,
+                revision,
+                journal_command,
+                ..
+            } = event
+            {
+                let before = Arc::clone(&app.projects[project_index].document);
                 app.projects[project_index].adopt_document(doc);
                 app.projects[project_index].revision = revision;
                 app.settle_made_shot(project_index);
+                app.settle_viewer_tool(project_index, &before, journal_command.as_ref());
             }
         }
     }

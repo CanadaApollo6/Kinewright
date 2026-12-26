@@ -601,6 +601,9 @@ pub(crate) fn matte_hit_test(
 /// integers it started from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MatteDrag {
+    /// The project it changes. Another one can hold a clip and an effect with
+    /// the same numbers.
+    pub(crate) session_id: u64,
     pub(crate) target: MatteTarget,
     pub(crate) window: usize,
     pub(crate) hit: MatteHit,
@@ -924,6 +927,25 @@ impl MatteOverlayState {
             self.invalidate_view();
         }
         self.set_matte_view(matches!(kind, ToolKind::Matte | ToolKind::Pick));
+    }
+
+    /// Put a mask's or key's tool away now, without waiting for its card.
+    pub(crate) fn close_clip_tool(&mut self) {
+        if self.clip_tool.is_some() {
+            self.set_expanded(None);
+        }
+    }
+
+    /// Forget what the viewer showed of a project that lost the focus.
+    pub(crate) fn leave_project(&mut self) {
+        self.set_expanded(None);
+        self.selected_window = 0;
+    }
+
+    /// Whether the picture or matte to show is still being drawn.
+    #[must_use]
+    pub(crate) const fn view_is_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// Whether a click in the viewer takes a key's colour from the picture.
@@ -1667,6 +1689,7 @@ mod tests {
 
     fn drag(hit: MatteHit, start: MatteWindowParams, start_pointer: Pos2) -> MatteDrag {
         MatteDrag {
+            session_id: 1,
             target: MatteTarget::new(ClipId(1), EffectId(2)),
             window: 0,
             hit,

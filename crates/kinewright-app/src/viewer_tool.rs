@@ -4,10 +4,15 @@
 //! it from [`Shown`], which the inspector publishes before it draws them, and
 //! ask for a change through [`InspectorEdits`].
 
-use eframe::egui;
-use kinewright_core::{Clip, Document, EffectId};
+use std::sync::Arc;
 
-use crate::{app::KinewrightApp, inspector_ui::InspectorEdits, matte_overlay_ui::MatteTarget};
+use eframe::egui;
+use kinewright_core::{Clip, Document, Effect, EffectId, JournalCommand, Operation};
+
+use crate::{
+    app::KinewrightApp, inspector_ui::InspectorEdits, matte_overlay_ui::MatteTarget,
+    project::ProjectSession,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolKind {
@@ -19,10 +24,102 @@ pub(crate) enum ToolKind {
     Pick,
 }
 
+impl ToolKind {
+    const fn works_on(self, effect: &str) -> bool {
+        match effect.as_bytes() {
+            b"mask" => matches!(self, Self::Handles | Self::Matte),
+            b"chroma_key" => matches!(self, Self::Pick | Self::Matte),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ViewerTool {
     pub(crate) target: MatteTarget,
     pub(crate) kind: ToolKind,
+}
+
+fn clip_at(document: &Document, target: MatteTarget) -> Option<&Clip> {
+    let timeline = document.timeline_of_clip(target.clip)?;
+    let mut timelines = document.timelines();
+    let tracks = timelines.find(|candidate| candidate.id == timeline)?.tracks;
+    (tracks.iter().flat_map(|track| &track.clips)).find(|clip| clip.id == target.clip)
+}
+
+/// The effect a number names in a project, in whichever shot its clip is.
+fn effect_at(document: &Document, target: MatteTarget) -> Option<&Effect> {
+    let mut effects = clip_at(document, target)?.effects.iter();
+    effects.find(|effect| effect.id == target.effect)
+}
+
+fn only_sets_values(operation: &Operation) -> bool {
+    matches!(
+        operation.edit(),
+        Operation::SetEffectParam { .. }
+            | Operation::SetEffectKeyframes { .. }
+            | Operation::UpsertEffectKeyframe { .. }
+            | Operation::RemoveEffectKeyframe { .. }
+            | Operation::ClearEffectKeyframes { .. }
+    )
+}
+
+fn operations(command: &JournalCommand) -> &[Operation] {
+    match command {
+        JournalCommand::Do(operation) => std::slice::from_ref(operation),
+        JournalCommand::DoBatch(operations)
+        | JournalCommand::DoBatchCoalesced { operations, .. } => operations,
+        JournalCommand::Undo | JournalCommand::Redo => &[],
+    }
+}
+
+/// The effects one edit took away while it gave their numbers to others.
+fn swapped_effects(operations: &[Operation]) -> impl Iterator<Item = MatteTarget> {
+    let mut removed = Vec::new();
+    operations.iter().filter_map(move |operation| {
+        let (Operation::AddEffect { clip, effect } | Operation::InsertEffect { clip, effect, .. }) =
+            operation.edit()
+        else {
+            if let Operation::RemoveEffect { clip, effect } = operation.edit() {
+                removed.push(MatteTarget::new(*clip, *effect));
+            }
+            return None;
+        };
+        let target = MatteTarget::new(*clip, effect.id);
+        removed.contains(&target).then_some(target)
+    })
+}
+
+/// Whether the effect was gone at some point of one edit. Numbers are given out
+/// again once they are free, so the project after it can hold another effect
+/// with the same one, on a clip with the same number even.
+fn gone_on_the_way(operations: &[Operation], before: &Document, target: MatteTarget) -> bool {
+    if operations.len() < 2 || operations.iter().all(only_sets_values) {
+        return false;
+    }
+    let mut document = before.clone();
+    operations.iter().any(|operation| {
+        operation.apply(&mut document).is_err() || effect_at(&document, target).is_none()
+    })
+}
+
+/// Whether two projects hold different clips under one number.
+fn other_clip(before: &Document, after: &Document, target: MatteTarget) -> bool {
+    let source = |document| {
+        clip_at(document, target).map(|clip| (clip.asset, std::mem::discriminant(&clip.content)))
+    };
+    source(before) != source(after)
+}
+
+impl ProjectSession {
+    /// Close the open tool when its clip or effect is gone, or is not one that
+    /// the tool works on.
+    pub(crate) fn keep_fitting_tool(&mut self) {
+        let document = &self.document;
+        self.viewer_tool = self.viewer_tool.filter(|tool| {
+            effect_at(document, tool.target).is_some_and(|effect| tool.kind.works_on(&effect.name))
+        });
+    }
 }
 
 /// What a card asks of the viewer.
@@ -63,7 +160,7 @@ pub(crate) fn toggles(
 ) {
     let open = Shown::read(ui.ctx())
         .tool
-        .filter(|tool| tool.target == target);
+        .filter(|tool| tool.target == target && kinds.iter().any(|(kind, _)| *kind == tool.kind));
     for (kind, label) in kinds {
         let tool = ViewerTool {
             target,
@@ -72,6 +169,8 @@ pub(crate) fn toggles(
         let toggle = ui.selectable_label(open == Some(tool), *label);
         crate::mixer_ui::record_strip_rect("viewer_tool", toggle.rect);
         if toggle.clicked() {
+            // The viewer is drawn before the cards: it follows one frame on.
+            ui.ctx().request_repaint();
             pending.choose_viewer_tool(if open == Some(tool) {
                 ToolChoice::Close
             } else {
@@ -103,13 +202,71 @@ impl KinewrightApp {
     /// Take a card's choice of tool, and keep the open one open while its card
     /// is drawn.
     pub(crate) fn follow_viewer_tool(&mut self, edits: &InspectorEdits) {
-        if let Some(choice) = edits.viewer_tool_choice() {
-            self.focused_mut().viewer_tool = match choice {
-                ToolChoice::Open(tool) => Some(tool),
-                ToolChoice::Close => None,
-            };
+        // A card reports the tool it drew, which a choice in the same frame
+        // has already replaced.
+        let shown = match edits.viewer_tool_choice() {
+            Some(ToolChoice::Open(tool)) => Some(tool),
+            Some(ToolChoice::Close) => {
+                self.matte_overlay.close_clip_tool();
+                None
+            }
+            None => {
+                if let Some(tool) = edits.viewer_tool_report() {
+                    self.matte_overlay.report_clip_tool(tool.target, tool.kind);
+                }
+                return;
+            }
+        };
+        self.focused_mut().viewer_tool = shown;
+        if let Some(tool) = shown {
+            self.matte_overlay.report_clip_tool(tool.target, tool.kind);
         }
-        if let Some(tool) = edits.viewer_tool_report() {
+    }
+
+    /// After an edit, an undo or a redo: a tool or a drag never passes from the
+    /// effect it was opened on to another one with the same number.
+    pub(crate) fn settle_viewer_tool(
+        &mut self,
+        project_index: usize,
+        before: &Document,
+        command: Option<&JournalCommand>,
+    ) {
+        let session = &mut self.projects[project_index];
+        let after = Arc::clone(&session.document);
+        let edits = command.map_or(&[][..], operations);
+        let undone = matches!(command, Some(JournalCommand::Undo | JournalCommand::Redo));
+        for target in swapped_effects(edits) {
+            // Undoing and redoing this edit swaps the two effects again.
+            if !session.swapped_effects.contains(&target) {
+                session.swapped_effects.push(target);
+            }
+        }
+        let swapped = &session.swapped_effects;
+        let another = |target: MatteTarget| {
+            effect_at(&after, target).is_none()
+                || if undone {
+                    swapped.contains(&target) || other_clip(before, &after, target)
+                } else {
+                    gone_on_the_way(edits, before, target)
+                }
+        };
+        session.viewer_tool = session.viewer_tool.filter(|tool| !another(tool.target));
+        let drag = (self.matte_overlay.drag()).filter(|drag| drag.session_id == session.id);
+        if drag.is_some_and(|drag| another(drag.target)) {
+            self.matte_overlay.end_drag();
+        }
+        if self.projects[project_index].viewer_tool.is_none()
+            && project_index == self.focused_project
+        {
+            self.matte_overlay.close_clip_tool();
+        }
+    }
+
+    /// Show the tool of the project that just took the focus. Nothing the
+    /// viewer held for the one before it carries over.
+    pub(crate) fn show_project_tool(&mut self) {
+        self.matte_overlay.leave_project();
+        if let Some(tool) = self.focused().viewer_tool {
             self.matte_overlay.report_clip_tool(tool.target, tool.kind);
         }
     }

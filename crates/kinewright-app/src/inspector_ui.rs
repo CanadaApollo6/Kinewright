@@ -4998,7 +4998,8 @@ fn hidden_motion_channel(
         return;
     }
     ui.separator();
-    ui.monospace(format!("{} #{} · {name}", effect.name, effect.id));
+    let label = mask_card::label(name);
+    ui.monospace(format!("{} #{} · {label}", effect.name, effect.id));
     if let Some(CurveWrite::Set(curve)) = motion_timing_control(ui, curve) {
         pending.push(Operation::SetEffectKeyframes {
             clip,
@@ -5468,9 +5469,10 @@ fn motion_effect_card(
                 let operations = mask_card::reset(clip.id, effect).unwrap_or_else(|| {
                     motion_reset_operations(clip.id, effect.id, descriptor, keep_fit)
                 });
-                for operation in operations.into_iter().filter(|op| !key_card::keeps(op)) {
-                    pending.push(operation);
-                }
+                pending.extend(
+                    (operations.into_iter())
+                        .filter(|operation| !key_card::keeps(effect, operation, at)),
+                );
             }
             let remove = ui.small_button("Remove");
             crate::mixer_ui::record_strip_rect("motion_remove", remove.rect);
