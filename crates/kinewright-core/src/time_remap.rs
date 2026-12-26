@@ -239,43 +239,29 @@ impl SourceClock {
         // Beyond either saved end, playback holds that exact position.
         // Linked points can divide only this hold outside the saved chord.
         let holds = |place| move |&i: &usize| remap.remainder(i) == 0 && keys[i].value == place;
-        let left = (0..keys.len())
-            .take_while(holds(first.value))
-            .find(rounds_to)?;
-        let right = (0..keys.len())
-            .rev()
-            .take_while(holds(last.value))
-            .find(rounds_to)?;
         if first.value >= last.value
-            || keys[left].at >= TimeCode::ZERO
-            || keys[right].at < remap.duration
             || keys
                 .iter()
                 .any(|key| key.interpolation != KeyframeInterpolation::Linear)
         {
             return None;
         }
-        // Later insertions can divide the chord between two saved points
-        // exactly, including below one thousandth. Check every such split
-        // against those two points before accepting the saved cut.
-        let divisor = remap
-            .fractions
-            .as_ref()
-            .map_or(1, |parts| i128::from(parts.divisor));
-        let mut start = left;
-        for i in remap.rounded_anchors((left, right)).skip(1) {
-            let key = &keys[i];
-            for j in start + 1..i {
-                let (base, travel, span) = position_parts(&[keys[start], *key], keys[j].at.0);
-                if i128::from(keys[j].value - base) != travel.div_euclid(span)
-                    || i128::from(remap.remainder(j)) * span != travel.rem_euclid(span) * divisor
-                {
-                    return None;
-                }
-            }
-            start = i;
-        }
-        (start == right).then_some((left, right))
+        // Several times can round up to one place at low rates. Keep
+        // the bounds closest to the visible clip if the chord still fits.
+        let mut starts = (0..keys.len())
+            .take_while(holds(first.value))
+            .filter(|&i| keys[i].at < TimeCode::ZERO)
+            .filter(rounds_to);
+        let mut ends = (0..keys.len())
+            .rev()
+            .take_while(holds(last.value))
+            .filter(|&i| keys[i].at >= remap.duration)
+            .filter(rounds_to);
+        let (first, last) = (starts.next()?, ends.next()?);
+        let (left, right) = (starts.last().unwrap_or(first), ends.last().unwrap_or(last));
+        [(left, right), (first, right), (left, last), (first, last)]
+            .into_iter()
+            .find(|&(a, b)| remap.matches_chord(a, b))
     }
 
     pub(super) fn matches(self, remap: &TimeRemap) -> bool {
@@ -440,6 +426,31 @@ impl TimeRemap {
     pub(super) fn split_position(&self, local: TimeCode) -> (i64, u64) {
         let (place, part, ..) = self.position_with_residue(local);
         (place, part)
+    }
+
+    fn matches_chord(&self, left: usize, right: usize) -> bool {
+        let keys = &self.curve.keyframes;
+        // Later insertions can divide the chord between two saved points
+        // exactly, including below one thousandth. Check every such split
+        // against those two points before accepting the saved cut.
+        let divisor = self
+            .fractions
+            .as_ref()
+            .map_or(1, |parts| i128::from(parts.divisor));
+        let mut start = left;
+        for i in self.rounded_anchors((left, right)).skip(1) {
+            let key = &keys[i];
+            for j in start + 1..i {
+                let (base, travel, span) = position_parts(&[keys[start], *key], keys[j].at.0);
+                if i128::from(keys[j].value - base) != travel.div_euclid(span)
+                    || i128::from(self.remainder(j)) * span != travel.rem_euclid(span) * divisor
+                {
+                    return false;
+                }
+            }
+            start = i;
+        }
+        start == right
     }
 
     // The unrounded points were added later between the saved anchors.
