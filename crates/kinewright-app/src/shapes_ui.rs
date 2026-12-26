@@ -434,11 +434,17 @@ impl KinewrightApp {
         if response.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        let quick = quick_stroke(ui, response);
-        if let Some(from) = quick
-            .map(|(from, _)| from)
-            .or_else(|| pressed_at(ui, response))
-        {
+        let release = primary_release(ui);
+        let start = match release {
+            Some(end) => end.from.filter(|&from| {
+                [from, end.to].into_iter().all(|pos| {
+                    response.interact_rect.contains(pos)
+                        && ui.ctx().layer_id_at(pos) == Some(response.layer_id)
+                })
+            }),
+            None => pressed_at(ui, response),
+        };
+        if let Some(from) = start {
             let at = self.hold_the_picture();
             self.focused_mut().shapes.press(Some(Press { from, at }));
         }
@@ -446,60 +452,68 @@ impl KinewrightApp {
         let Some(Press { from, at }) = press else {
             return;
         };
-        let released = quick.is_some() || response.clicked() || response.drag_stopped();
-        if released || !response.is_pointer_button_down_on() {
+        if release.is_some() || !response.is_pointer_button_down_on() {
             self.focused_mut().shapes.press(None);
         }
-        let to = quick
-            .map(|(_, to)| to)
-            .or_else(|| response.interact_pointer_pos())
-            .unwrap_or(from);
+        let (to, even) = if let Some(end) = release {
+            (end.to, end.shift)
+        } else {
+            let Some(to) = response.interact_pointer_pos() else {
+                return;
+            };
+            (to, ui.input(|input| input.modifiers.shift))
+        };
         let slipped = from.distance(to) < SLIP;
-        if released && slipped {
+        if release.is_some() && slipped {
             self.add_drawn_shape(tool, Drawn::placed(from, image), at);
             return;
         }
-        let even = ui.input(|input| input.modifiers.shift);
         if !slipped {
             paint_sketch(&ui.painter_at(response.rect), tool.kind(), from, to, even);
         }
-        if released {
+        if release.is_some() {
             let drawn = Drawn::dragged(tool.kind(), from, to, even, image);
             self.add_drawn_shape(tool, drawn, at);
         }
     }
 }
 
-/// egui clears the press on release and reports no drag if both events
-/// arrived together. Only recover strokes that belong to this viewer.
-fn quick_stroke(ui: &egui::Ui, response: &egui::Response) -> Option<(egui::Pos2, egui::Pos2)> {
-    let (from, to) = ui.input(|input| {
-        if !input.pointer.primary_pressed() || !input.pointer.primary_released() {
+#[derive(Clone, Copy)]
+struct Release {
+    /// egui forgets the origin when a whole stroke arrives in one frame.
+    from: Option<egui::Pos2>,
+    to: egui::Pos2,
+    shift: bool,
+}
+
+/// The pointer and Shift may have changed again by the end of the frame.
+fn primary_release(ui: &egui::Ui) -> Option<Release> {
+    ui.input(|input| {
+        if !input.pointer.primary_released() {
             return None;
         }
-        let mut press = None;
+        let mut from = None;
         for event in &input.events {
             if let egui::Event::PointerButton {
                 button: egui::PointerButton::Primary,
                 pos,
                 pressed,
-                ..
+                modifiers,
             } = event
             {
                 if *pressed {
-                    press = Some(*pos);
-                } else if let Some(from) = press {
-                    return Some((from, *pos));
+                    from = Some(*pos);
+                } else {
+                    return Some(Release {
+                        from,
+                        to: *pos,
+                        shift: modifiers.shift,
+                    });
                 }
             }
         }
         None
-    })?;
-    (response.interact_rect.contains(from)
-        && response.interact_rect.contains(to)
-        && ui.ctx().layer_id_at(from) == Some(response.layer_id)
-        && ui.ctx().layer_id_at(to) == Some(response.layer_id))
-    .then_some((from, to))
+    })
 }
 
 /// Where the button went down on this widget, in the frame it did.
