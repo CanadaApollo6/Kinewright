@@ -1690,6 +1690,10 @@ pub(crate) struct ManagedSource {
     conversion: Conversion,
 }
 
+fn source_color(error: ColorSourceError) -> MediaError {
+    MediaError::SourceColor(error)
+}
+
 impl ManagedSource {
     #[cfg(test)]
     pub(crate) fn with_conversion(
@@ -2650,6 +2654,7 @@ impl VideoDecoder {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn open_certified(
         path: &Path,
         fps: Rational,
@@ -2691,7 +2696,7 @@ impl VideoDecoder {
         // `SourceColorRefusal`'s `#[error(...)]` template once
         // `contextual_managed_decode_error` has added the asset and the path,
         // so no caller sees a different string.
-        let source = ManagedSource::from_input(input).map_err(MediaError::SourceColor)?;
+        let source = ManagedSource::from_input(input).map_err(source_color)?;
         let _declared_depth = declared_integer_depth(description).map_err(|error| {
             unsupported_decoder_format(
                 path,

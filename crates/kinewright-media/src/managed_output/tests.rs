@@ -458,3 +458,27 @@ fn reference_sweep_includes_transfer_seams_signed_colours_and_distinct_peaks() {
         }
     }
 }
+
+#[test]
+fn transparent_output_keeps_coverage_and_the_light_of_an_uncovered_glow() {
+    let settings = hdr();
+    let white = reference::eetf_to_target(203., 1000., 100.).unwrap().value / 100.;
+    let mut layer = image(3, &[[0.; 3], [0.25; 3], [1.; 3]]);
+    layer.pixels[3] = 0.;
+    layer.pixels[7] = 0.25;
+    map_transparent_layer(&mut layer, false, &settings).unwrap();
+    for (index, coverage) in [0., 0.25, 1.].into_iter().enumerate() {
+        let rgba = &layer.pixels[index * 4..][..4];
+        near(f64::from(rgba[3]), coverage, 0.);
+        for &v in &rgba[..3] {
+            near(f64::from(v), coverage * white, 0.000_01);
+        }
+    }
+    let mut halo = image(1, &[[1.; 3]]);
+    halo.pixels[3] = 0.;
+    map_transparent_layer(&mut halo, true, &settings).unwrap();
+    near(f64::from(halo.pixels[3]), 0., 0.);
+    for &component in &halo.pixels[..3] {
+        near(f64::from(component), white, 0.000_01);
+    }
+}

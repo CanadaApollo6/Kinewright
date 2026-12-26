@@ -384,22 +384,30 @@ fn no_frame(asset: AssetId, at: TimeCode) -> MediaError {
     MediaError::Backend(format!("no video frame decoded for asset {asset} at {at}"))
 }
 
-/// Bind the interpretation to the same asset as the source key. Preserve
-/// managed-source diagnostics even if no decoder can be opened.
-fn resolve_input(
+fn managed_result<T>(
+    result: Result<T, MediaError>,
+    asset: AssetId,
+    path: &Path,
+    description: &ColorDescription,
+    assumption: Option<ColorSourceProfileAssumption>,
+) -> Result<T, MediaError> {
+    result.map_err(|error| {
+        contextual_managed_decode_error(asset, path, description, assumption, error)
+    })
+}
+
+/// Bind the same asset to failures during resolution and the decoder open.
+pub(crate) fn resolve_input(
     management: &ColorManagement,
     asset: &kinewright_core::MediaAsset,
 ) -> Result<ResolvedInput, MediaError> {
-    ResolvedInput::new(management, asset).map_err(|error| match error {
-        MediaError::SourceColor(_) => contextual_managed_decode_error(
-            asset.id,
-            &asset.path,
-            &asset.color_description,
-            d65_assumption(&asset.color_description),
-            error,
-        ),
-        other => other,
-    })
+    managed_result(
+        ResolvedInput::new(management, asset),
+        asset.id,
+        &asset.path,
+        &asset.color_description,
+        d65_assumption(&asset.color_description),
+    )
 }
 
 fn open_managed(
@@ -410,16 +418,12 @@ fn open_managed(
     input: &ResolvedInput,
     (threads, stop): (usize, Option<&Arc<AtomicBool>>),
 ) -> Result<VideoDecoder, MediaError> {
-    VideoDecoder::open_resolved_threads(path, fps, max_width, input, threads, stop).map_err(
-        |error| {
-            contextual_managed_decode_error(
-                asset,
-                path,
-                &input.description,
-                input.assumption,
-                error,
-            )
-        },
+    managed_result(
+        VideoDecoder::open_resolved_threads(path, fps, max_width, input, threads, stop),
+        asset,
+        path,
+        &input.description,
+        input.assumption,
     )
 }
 

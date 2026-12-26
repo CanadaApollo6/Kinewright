@@ -76,13 +76,22 @@ fn full_range(frame: &ffmpeg::frame::Video) -> bool {
 
 /// Box averages of `sample(x, y)` over the grid.
 fn boxed(width: usize, height: usize, mut sample: impl FnMut(usize, usize) -> f32) -> Vec<f32> {
+    try_boxed::<std::convert::Infallible>(width, height, |x, y| Ok(sample(x, y)))
+        .unwrap_or_else(|never| match never {})
+}
+
+fn try_boxed<E>(
+    width: usize,
+    height: usize,
+    mut sample: impl FnMut(usize, usize) -> Result<f32, E>,
+) -> Result<Vec<f32>, E> {
     let (columns, rows) = LUMA_GRID;
     let mut sums = vec![(0.0_f64, 0_u32); CELLS];
     for y in 0..height {
         let row = y * rows / height;
         for x in 0..width {
             let cell = &mut sums[row * columns + x * columns / width];
-            cell.0 += f64::from(sample(x, y));
+            cell.0 += f64::from(sample(x, y)?);
             cell.1 += 1;
         }
     }
@@ -90,7 +99,8 @@ fn boxed(width: usize, height: usize, mut sample: impl FnMut(usize, usize) -> f3
         clippy::cast_possible_truncation,
         reason = "a mean of 0..1 samples fits f32"
     )]
-    sums.into_iter()
+    Ok(sums
+        .into_iter()
         .map(|(sum, count)| {
             if count == 0 {
                 0.0
@@ -98,7 +108,7 @@ fn boxed(width: usize, height: usize, mut sample: impl FnMut(usize, usize) -> f3
                 (sum / f64::from(count)) as f32
             }
         })
-        .collect()
+        .collect())
 }
 
 /// Luma grid of a decoded frame. YUV formats read the luma plane at their
@@ -172,6 +182,26 @@ pub(super) fn from_working(width: u32, height: u32, pixels: &[half::f16]) -> Opt
         let code = |channel: usize| encode_bt709(pixels[at + channel].to_f32()).clamp(0.0, 1.0);
         (0.2126 * code(0) + 0.7152 * code(1) + 0.0722 * code(2)).clamp(0.0, 1.0)
     }))
+}
+
+/// Apply the export transform to each input pixel before box averaging.
+pub(super) fn from_hdr_working(
+    frame: &crate::frame::WorkingFrame,
+    luma: &crate::managed_output::ReviewLuma,
+) -> Result<Vec<f32>, MediaError> {
+    let width = frame.width as usize;
+    let height = frame.height as usize;
+    let (pixels, remainder) = frame.pixels.as_chunks::<4>();
+    if width == 0
+        || height == 0
+        || width.checked_mul(height) != Some(pixels.len())
+        || !remainder.is_empty()
+    {
+        return Err(MediaError::Backend(
+            "review source has an invalid raster".into(),
+        ));
+    }
+    try_boxed(width, height, |x, y| luma.at(&pixels[y * width + x]))
 }
 
 /// Converts frames without a luma plane to small RGBA pictures.

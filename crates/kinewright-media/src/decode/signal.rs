@@ -11,7 +11,7 @@ use crate::frame::{WorkingFrame, take_working_buffer};
 
 fn depth(desc: &ColorDescription) -> Result<u8, MediaError> {
     integer_depth_value(&desc.bit_depth).ok_or_else(|| {
-        MediaError::SourceColor(ColorSourceError::UnsupportedBitDepth(
+        super::source_color(ColorSourceError::UnsupportedBitDepth(
             desc.bit_depth.clone(),
         ))
     })
@@ -34,9 +34,9 @@ pub(super) fn format_name(desc: &ColorDescription, alpha: bool) -> Result<String
             }
         }
         _ => {
-            return Err(MediaError::SourceColor(
-                ColorSourceError::UnsupportedMatrix(desc.matrix.clone()),
-            ));
+            return Err(super::source_color(ColorSourceError::UnsupportedMatrix(
+                desc.matrix.clone(),
+            )));
         }
     };
     Ok(match depth(desc)? {
@@ -63,7 +63,7 @@ impl Signal {
             ColorRange::Full => (0.0, max, max),
             ColorRange::Limited => (16.0 * scale, 219.0 * scale, 224.0 * scale),
             ColorRange::Unknown => {
-                return Err(MediaError::SourceColor(ColorSourceError::UnknownRange));
+                return Err(super::source_color(ColorSourceError::UnknownRange));
             }
         };
         let ncl = match desc.matrix {
@@ -71,9 +71,9 @@ impl Signal {
             ColorMatrix::Bt2020Ncl => Some((0.2627, 0.0593)),
             ColorMatrix::Bt709 => Some((0.2126, 0.0722)),
             _ => {
-                return Err(MediaError::SourceColor(
-                    ColorSourceError::UnsupportedMatrix(desc.matrix.clone()),
-                ));
+                return Err(super::source_color(ColorSourceError::UnsupportedMatrix(
+                    desc.matrix.clone(),
+                )));
             }
         };
         Ok(Self {

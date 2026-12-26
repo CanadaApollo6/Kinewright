@@ -271,6 +271,72 @@ impl Transform {
     }
 }
 
+/// The source and the encoded picture must use the same Y′ scale in review.
+pub(crate) struct ReviewLuma {
+    transform: Transform,
+    weights: [f32; 3],
+}
+
+impl ReviewLuma {
+    pub(crate) fn new(
+        management: &ColorManagement,
+        lane: DeliveryLane,
+    ) -> Result<Self, MediaError> {
+        let weights = match lane {
+            DeliveryLane::SdrFromHdr => [0.2126, 0.7152, 0.0722],
+            DeliveryLane::YoutubeHlg => [0.2627, 0.6780, 0.0593],
+            DeliveryLane::PreviewSdr => {
+                return Err(invalid(
+                    "lane",
+                    format!("{lane:?}"),
+                    "a delivery lane",
+                    ColorFailureKind::Settings,
+                ));
+            }
+        };
+        Ok(Self {
+            transform: Transform::new(management, lane)?,
+            weights,
+        })
+    }
+
+    pub(crate) fn at(&self, pixel: &[half::f16; 4]) -> Result<f32, MediaError> {
+        let [r, g, b] = self
+            .transform
+            .pixel(&pixel.map(half::f16::to_f32))
+            .map_err(kernel)?
+            .signal;
+        let [yr, yg, yb] = self.weights;
+        Ok((yr * r + yg * g + yb * b).clamp(0., 1.))
+    }
+}
+
+/// PNG stores straight sRGB. Return linear Rec.709 with coverage applied so
+/// the sequence writer can unpremultiply and encode exactly once. A glow can
+/// carry light without coverage, so fit that image as seen over black.
+pub(crate) fn map_transparent_layer(
+    image: &mut LinearRgbaImage,
+    has_glow: bool,
+    management: &ColorManagement,
+) -> Result<(), MediaError> {
+    let transform = Transform::delivery(image, management, DeliveryLane::SdrFromHdr)?;
+    for pixel in image.pixels.as_chunks_mut::<4>().0 {
+        let [r, g, b, a] = *pixel;
+        let coverage = if has_glow { 1.0 } else { a };
+        if coverage == 0.0 {
+            pixel[..3].fill(0.0);
+            continue;
+        }
+        let straight = [r / coverage, g / coverage, b / coverage, 1.0];
+        let fit = transform.pixel(&straight).map_err(kernel)?.fit;
+        let linear = fit
+            .value
+            .map(|nits| (nits / transform.target_peak).clamp(0.0, 1.0) * coverage);
+        pixel[..3].copy_from_slice(&linear);
+    }
+    Ok(())
+}
+
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,

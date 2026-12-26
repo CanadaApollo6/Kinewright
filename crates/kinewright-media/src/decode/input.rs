@@ -100,7 +100,7 @@ fn resolution_error(
     if let Err(cause) = classify_source_with_assumption(&desc, normative_d65_assumption(&desc))
         && matches!(error, OpError::InvalidColorManagement { field, .. } if *field == cause.field())
     {
-        return MediaError::SourceColor(cause);
+        return super::source_color(cause);
     }
     settings_error(error, asset.id)
 }
@@ -133,6 +133,7 @@ impl Reference {
 }
 
 impl ResolvedInput {
+    #[cfg(test)]
     pub(super) fn legacy(
         description: &ColorDescription,
         assumption: Option<ColorSourceProfileAssumption>,

@@ -1,14 +1,14 @@
 use std::{fs::File, io::Seek, ops::Range};
 
 use super::{ExportChecks, PlaybackInputs, check_cancelled, delivery_encode_depth};
-use crate::decode::{ResolvedInput, backend, color_description_from_decoder, decoder_format_name};
+use crate::decode::{backend, color_description_from_decoder, decoder_format_name};
 use ffmpeg::codec::profile::{H264, Profile};
 use ffmpeg::color::{Primaries, Space, TransferCharacteristic};
 use ffmpeg_next as ffmpeg;
 use kinewright_core::{
     DeliveryColorError, DeliveryColorMismatch, DeliveryEncodeDepth, DeliveryLane,
     DeliveryTagSource, Document, ExportSettings, MediaError, ProgrammeLight, TimeCode,
-    delivery_tag_check, normative_d65_assumption,
+    delivery_tag_check,
 };
 
 #[derive(Clone, Copy)]
@@ -96,15 +96,7 @@ impl Output {
             let asset = document.asset(id).ok_or_else(|| {
                 MediaError::InvalidDocument(Box::new(kinewright_core::OpError::MissingAsset(id)))
             })?;
-            ResolvedInput::new(&document.color_context.management, asset).map_err(|error| {
-                crate::render::contextual_managed_decode_error(
-                    id,
-                    &asset.path,
-                    &asset.color_description,
-                    normative_d65_assumption(&asset.color_description),
-                    error,
-                )
-            })?;
+            crate::render::resolve_input(&document.color_context.management, asset)?;
         }
         let light = if lane.is_some() {
             let pinned = checks
