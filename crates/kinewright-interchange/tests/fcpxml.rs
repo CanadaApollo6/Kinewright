@@ -267,7 +267,9 @@ fn fx_video_generator_keeps_an_anchored_title() {
         .flat_map(|track| &track.clips)
         .next()
         .unwrap();
-    assert!(matches!(&title.content, ClipContent::Title(title) if title.text == "Caption"));
+    assert!(
+        matches!(&title.content, ClipContent::Title(title) if title.text.as_ref() == "Caption")
+    );
     assert_eq!(title.timeline_start, TimeCode(36));
     assert_eq!(document.clip_duration(title).unwrap(), TimeCode(12));
     let loss = record
@@ -304,7 +306,9 @@ fn fx_retimed_generator_maps_its_anchored_title() {
     let [title] = clips.as_slice() else {
         panic!("only the anchored title should be rendered");
     };
-    assert!(matches!(&title.content, ClipContent::Title(title) if title.text == "Caption"));
+    assert!(
+        matches!(&title.content, ClipContent::Title(title) if title.text.as_ref() == "Caption")
+    );
     // The generator runs at 2×. The title starts at 10 + 2/2 seconds and lasts 1/2 second.
     assert_eq!(title.timeline_start, TimeCode(264));
     assert_eq!(document.clip_duration(title).unwrap(), TimeCode(12));

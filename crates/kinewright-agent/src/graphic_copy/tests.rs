@@ -101,7 +101,7 @@ fn project() -> Document {
             5,
             25,
             Title {
-                text: "Ada Lovelace".to_owned(),
+                text: "Ada Lovelace".into(),
                 alignment: TitleAlignment::Left,
                 background_scrim: false,
                 fade_out_frames: TimeCode(4),
@@ -114,7 +114,7 @@ fn project() -> Document {
             30,
             30,
             Title {
-                text: "Analyst".to_owned(),
+                text: "Analyst".into(),
                 ..Title::default()
             },
         ),
@@ -143,7 +143,7 @@ fn project() -> Document {
         Operation::AddTransition {
             clip: PERSON,
             transition: Transition {
-                name: "crossfade".to_owned(),
+                name: "crossfade".into(),
                 duration: TimeCode(6),
             },
         },
@@ -396,7 +396,7 @@ fn new_words_and_colours_change_only_the_copy() {
     let ClipContent::Title(title) = &mut expected[1].clips[0].content else {
         panic!("the name is a title");
     };
-    title.text = "Rear Admiral Grace Hopper".to_owned();
+    title.text = "Rear Admiral Grace Hopper".into();
     title.words_revealed_curve = Some(Box::new(curve(&[(0, 0), (10, 4)])));
     assert_eq!(look(&after, plan.composite), expected);
 }

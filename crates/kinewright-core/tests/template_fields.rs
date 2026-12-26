@@ -30,7 +30,7 @@ fn title(track: TrackId, at: i64) -> Operation {
         at: TimeCode(at),
         duration: TimeCode(10),
         title: Title {
-            text: "words".to_owned(),
+            text: "words".into(),
             ..Title::default()
         },
     }

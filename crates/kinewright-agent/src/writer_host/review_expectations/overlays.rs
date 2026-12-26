@@ -352,7 +352,7 @@ fn base(
     if let ClipContent::Title(title) = &clip.content {
         return match title_layout(title, raster) {
             Some(layout) => (
-                OverlayText::Expected(title.text.clone()),
+                OverlayText::Expected(title.text.to_string()),
                 OverlayPixels::RenderedText,
                 Ok(layout.visual_bounds),
             ),

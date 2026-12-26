@@ -63,7 +63,7 @@ fn document() -> Document {
         at: TimeCode(0),
         duration: TimeCode(100),
         title: Title {
-            text: "\nName\nRole".to_owned(),
+            text: "\nName\nRole".into(),
             ..Title::default()
         },
     };

@@ -440,7 +440,7 @@ impl<'a> Layer<'a> {
 fn titled<'a>(clip: &'a Clip, change: Option<&Field>) -> Option<Cow<'a, Title>> {
     let title = clip.content.title()?;
     match change {
-        Some(Field::Text { value, .. }) if *value != title.text => {
+        Some(Field::Text { value, .. }) if value.as_str() != title.text.as_ref() => {
             let mut edited = title.clone();
             edited.set_text(value.clone());
             Some(Cow::Owned(edited))

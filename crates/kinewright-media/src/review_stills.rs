@@ -996,7 +996,7 @@ fn composite_expected_overlay(
                 ));
             };
             let expected_title = Title {
-                text: text.clone(),
+                text: text.as_str().into(),
                 ..clip_title.clone()
             };
             transition.alpha *= title_alpha(timeline, clip, &expected_title, project_at)?;

@@ -20,7 +20,7 @@ pub(crate) const BLUE: SolidColor = SolidColor {
 
 pub(crate) fn title(text: &str) -> ClipContent {
     ClipContent::Title(Title {
-        text: text.to_owned(),
+        text: text.into(),
         ..Title::default()
     })
 }
@@ -137,7 +137,7 @@ fn card() -> Document {
             name: name.to_owned(),
         });
         let words = ClipContent::Title(Title {
-            text: text.to_owned(),
+            text: text.into(),
             font_size_token,
             alignment,
             background_scrim: false,
@@ -1046,7 +1046,7 @@ fn a_copy_with_a_warning_is_placed_as_typed_and_one_undo_takes_it_back() {
     let ClipContent::Title(surname) = &mut expected[2] else {
         unreachable!()
     };
-    TOO_WIDE.clone_into(&mut surname.text);
+    surname.text = TOO_WIDE.into();
     assert_eq!(contents(&after.composites[3]), expected);
 
     bench.app.undo();
@@ -1159,7 +1159,7 @@ fn pasted_statistics_fill_one_copy_and_one_undo_takes_it_back() {
     assert_eq!(after.duration.0, before.duration.0 + 90);
     let words: Vec<_> = contents(copy)
         .iter()
-        .map(|content| content.title().unwrap().text.clone())
+        .map(|content| content.title().unwrap().text.to_string())
         .collect();
     assert_eq!(
         words,
@@ -1216,7 +1216,7 @@ fn a_pasted_name_and_colour_check_the_length_again() {
     let copy = contents(&document.composites[3]);
     assert_eq!(document.composites[3].duration, TimeCode(100));
     assert_eq!(copy[0], ClipContent::Solid(SolidColor { r: 250, ..BLUE }));
-    assert_eq!(copy[1].title().unwrap().text, "Sam Lee");
+    assert_eq!(copy[1].title().unwrap().text.as_ref(), "Sam Lee");
 }
 
 #[test]

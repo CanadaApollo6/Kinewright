@@ -568,7 +568,7 @@ fn export_fixture(engine: &dyn Analysis) -> Document {
                         keyframes: BTreeMap::new(),
                     }],
                     transition_in: Some(Transition {
-                        name: "crossfade".to_owned(),
+                        name: "crossfade".into(),
                         duration: TimeCode(5),
                     }),
                     link: None,
@@ -686,7 +686,7 @@ fn two_track_effect_export_matches_preview_after_h264_redecode() {
 
     let mut fade_document = document.clone();
     fade_document.tracks[1].clips[0].transition_in = Some(Transition {
-        name: "fade_from_white".to_owned(),
+        name: "fade_from_white".into(),
         duration: TimeCode(5),
     });
     fade_document.validate().unwrap();
@@ -736,7 +736,7 @@ fn two_track_effect_export_matches_preview_after_h264_redecode() {
 #[test]
 fn title_export_pixels_match_preview_after_h264_redecode() {
     let lit = title_export_matches_preview(Title {
-        text: "Preview = Export".to_owned(),
+        text: "Preview = Export".into(),
         ..Title::default()
     });
     assert!(lit > 500, "only {lit} lit title pixels");
@@ -749,7 +749,7 @@ fn aligned_title_export_matches_preview_after_h264_redecode() {
         kinewright_core::TitleAlignment::Right,
     ] {
         title_export_matches_preview(Title {
-            text: "Alex Morgan\n27 goals in 61 games".to_owned(),
+            text: "Alex Morgan\n27 goals in 61 games".into(),
             position: kinewright_core::TitlePosition::LowerThird,
             alignment,
             ..Title::default()
@@ -760,7 +760,7 @@ fn aligned_title_export_matches_preview_after_h264_redecode() {
 #[test]
 fn typewriter_title_export_matches_preview_after_h264_redecode() {
     let title = Title {
-        text: "Reveal Reveal Reveal".to_owned(),
+        text: "Reveal Reveal Reveal".into(),
         font_size_token: 2,
         background_scrim: false,
         ..Title::default()
@@ -791,7 +791,7 @@ fn typewriter_title_export_matches_preview_after_h264_redecode() {
 fn moving_letters_export_as_previewed_after_h264_redecode() {
     use kinewright_core::{Lettering, TextMove, TextOffsets, TextOrder, TextUnit};
     let title = Title {
-        text: "HHHHHH".to_owned(),
+        text: "HHHHHH".into(),
         font_size_token: 5,
         background_scrim: false,
         ..Title::default()

@@ -232,7 +232,7 @@ fn a_fade_with_a_moving_crop_is_checked_before_and_after_its_time() {
         let ClipContent::Title(title) = &mut in_shot(&mut document, 0, 1).content else {
             unreachable!()
         };
-        title.text = format!("JANE DOE{}DIRECTOR", " ".repeat(16));
+        title.text = format!("JANE DOE{}DIRECTOR", " ".repeat(16)).into_boxed_str();
         let plain = document.clone();
         treat(&mut document);
         document.validate().expect("a valid fixture");

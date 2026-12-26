@@ -635,7 +635,7 @@ fn document_and_every_operation_variant_round_trip_through_json() {
         Operation::AddTransition {
             clip: ClipId(1),
             transition: Transition {
-                name: "crossfade".to_owned(),
+                name: "crossfade".into(),
                 duration: TimeCode(10),
             },
         },
@@ -1515,7 +1515,7 @@ fn title_clips_reuse_move_trim_split_ripple_link_and_undo_contracts() {
         at: TimeCode(30),
         duration: TimeCode(90),
         title: Title {
-            text: "Lower third".to_owned(),
+            text: "Lower third".into(),
             position: TitlePosition::LowerThird,
             fade_in_frames: TimeCode(10),
             fade_out_frames: TimeCode(12),
@@ -1609,7 +1609,7 @@ fn title_clips_reuse_move_trim_split_ripple_link_and_undo_contracts() {
     let ClipContent::Title(title) = &undone.clip(ClipId(2)).unwrap().content else {
         panic!("clip must remain a title");
     };
-    assert_eq!(title.text, "Lower third");
+    assert_eq!(title.text.as_ref(), "Lower third");
 }
 
 #[test]
@@ -3377,7 +3377,7 @@ fn transition_operations_validate_crossfade_duration_and_are_atomic() {
     Operation::AddTransition {
         clip: ClipId(1),
         transition: Transition {
-            name: "crossfade".to_owned(),
+            name: "crossfade".into(),
             duration: TimeCode(12),
         },
     }
@@ -3386,7 +3386,7 @@ fn transition_operations_validate_crossfade_duration_and_are_atomic() {
     assert_eq!(
         doc.clip(ClipId(1)).unwrap().transition_in,
         Some(Transition {
-            name: "crossfade".to_owned(),
+            name: "crossfade".into(),
             duration: TimeCode(12),
         })
     );
@@ -3396,7 +3396,7 @@ fn transition_operations_validate_crossfade_duration_and_are_atomic() {
         Operation::AddTransition {
             clip: ClipId(1),
             transition: Transition {
-                name: "crossfade".to_owned(),
+                name: "crossfade".into(),
                 duration: TimeCode(4),
             },
         }
@@ -3412,7 +3412,7 @@ fn transition_operations_validate_crossfade_duration_and_are_atomic() {
         Operation::AddTransition {
             clip: ClipId(1),
             transition: Transition {
-                name: "crossfade".to_owned(),
+                name: "crossfade".into(),
                 duration: TimeCode(31),
             },
         }
@@ -3429,7 +3429,7 @@ fn transition_operations_validate_crossfade_duration_and_are_atomic() {
         Operation::AddTransition {
             clip: ClipId(1),
             transition: Transition {
-                name: "unknown".to_owned(),
+                name: "unknown".into(),
                 duration: TimeCode(4),
             },
         }
@@ -3442,7 +3442,7 @@ fn transition_operations_validate_crossfade_duration_and_are_atomic() {
         Operation::AddTransition {
             clip: ClipId(1),
             transition: Transition {
-                name: "fade_from_black".to_owned(),
+                name: "fade_from_black".into(),
                 duration: TimeCode::ZERO,
             },
         }
@@ -3479,7 +3479,7 @@ fn transition_descriptors_validate_all_registered_names_and_document_loads() {
         Operation::AddTransition {
             clip: ClipId(1),
             transition: Transition {
-                name: name.to_owned(),
+                name: name.into(),
                 duration: TimeCode(12),
             },
         }
@@ -3496,7 +3496,8 @@ fn transition_descriptors_validate_all_registered_names_and_document_loads() {
                 .transition_in
                 .as_ref()
                 .unwrap()
-                .name,
+                .name
+                .as_ref(),
             name
         );
     }

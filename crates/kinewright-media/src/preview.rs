@@ -4636,7 +4636,7 @@ pub(crate) mod tests {
         );
         let solid = span(solid, kinewright_core::AssetId::default(), 0, 24, 0);
         let title = ClipContent::Title(Title {
-            text: "C-5".to_owned(),
+            text: "C-5".into(),
             position: TitlePosition::Center,
             ..Title::default()
         });

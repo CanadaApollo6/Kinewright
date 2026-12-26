@@ -6628,7 +6628,7 @@ mod tests {
         clip.audio_gain_tenth_db = -60;
         clip.audio_fade_in_frames = TimeCode(2);
         clip.transition_in = Some(Transition {
-            name: "crossfade".to_owned(),
+            name: "crossfade".into(),
             duration: TimeCode(4),
         });
         let shaping =
@@ -6645,7 +6645,7 @@ mod tests {
         clip.audio_fade_in_frames = TimeCode(1);
         clip.audio_fade_out_frames = TimeCode(1);
         clip.transition_in = Some(Transition {
-            name: "crossfade".to_owned(),
+            name: "crossfade".into(),
             duration: TimeCode(1),
         });
         let shaping =
@@ -6679,7 +6679,7 @@ mod tests {
         let fps = Rational::new(10, 1).unwrap();
         let mut document = parity_document(voice.path(), bed.path(), fps);
         document.tracks[0].clips[1].transition_in = Some(Transition {
-            name: "fade_from_black".to_owned(),
+            name: "fade_from_black".into(),
             duration: TimeCode(2),
         });
         document.validate().unwrap();
@@ -7629,7 +7629,7 @@ mod tests {
 
     fn transitioned(mut document: Document) -> Document {
         document.tracks[0].clips[1].transition_in = Some(Transition {
-            name: "fade_from_black".to_owned(),
+            name: "fade_from_black".into(),
             duration: TimeCode(2),
         });
         document.validate().unwrap();

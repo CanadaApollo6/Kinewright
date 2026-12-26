@@ -1706,7 +1706,7 @@ fn check_overlay_source(overlay: &ReviewOverlay, clip: &Clip) -> Result<(), Unsc
             let ClipContent::Title(title) = &clip.content else {
                 return Err("text overlay does not map to a Title clip in frozen document".into());
             };
-            if &title.text != expected_text {
+            if title.text.as_ref() != expected_text {
                 return Err(format!(
                     "frozen document title text disagrees with expectation record on clip {}",
                     overlay.element
