@@ -1566,6 +1566,17 @@ fn an_interrupted_export_is_never_padded_with_silence() {
     }
 }
 
+fn last_track_clip_ids(timeline: &Document) -> Vec<ClipId> {
+    timeline
+        .tracks
+        .last()
+        .unwrap()
+        .clips
+        .iter()
+        .map(|clip| clip.id)
+        .collect()
+}
+
 #[test]
 fn sample_review_budget_reserves_gain_anchors_for_each_sound_in_a_shot() {
     use kinewright_core::{AudioEdit, SampleGain};
@@ -1592,14 +1603,7 @@ fn sample_review_budget_reserves_gain_anchors_for_each_sound_in_a_shot() {
         .unwrap();
     }
     let mut reference = doc.clone();
-    let ids = doc
-        .tracks
-        .last()
-        .unwrap()
-        .clips
-        .iter()
-        .map(|c| c.id)
-        .collect::<Vec<_>>();
+    let ids = last_track_clip_ids(&doc);
     for &clip in &ids {
         Operation::EditSampleAudio {
             clip,
@@ -1643,14 +1647,7 @@ fn sample_review_budget_reserves_gain_anchors_for_each_sound_in_a_shot() {
         }
         .apply(timeline)
         .unwrap();
-        let clips = timeline
-            .tracks
-            .last()
-            .unwrap()
-            .clips
-            .iter()
-            .map(|clip| clip.id)
-            .collect();
+        let clips = last_track_clip_ids(timeline);
         Operation::MakeComposite {
             composite: CompositeId(2),
             name: "Repeated".into(),
