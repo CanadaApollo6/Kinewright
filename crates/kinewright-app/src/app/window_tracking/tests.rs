@@ -339,9 +339,7 @@ fn cancel_and_range_changes_discard_even_a_queued_reply() {
     }
 }
 
-#[test]
-fn tracking_discards_the_review_if_the_viewer_loses_its_window() {
-    use crate::app::in1_tests::{in1_harness, in1_shutdown, in1_silence_media_events};
+fn two_windows_until_twenty() -> (Document, kinewright_media::test_support::GeneratedMedia) {
     use kinewright_core::{AutomationCurve, Keyframe, KeyframeInterpolation, ParamValue};
     let source = cc7_tracked_source();
     let media = FfmpegMediaEngine::legacy_fixture().unwrap();
@@ -367,6 +365,80 @@ fn tracking_discards_the_review_if_the_viewer_loses_its_window() {
     };
     effect.keyframes.insert("matte_window_count".into(), count);
     document.validate().unwrap();
+    (document, source)
+}
+
+fn window_one_keys_through_fifteen() -> Vec<Operation> {
+    let mut keys = kinewright_core::cc7_scenarios::cc7_track_keyframe_operations();
+    for op in &mut keys {
+        let Operation::SetEffectKeyframes { name, curve, .. } = op else {
+            unreachable!()
+        };
+        *name = name.replace("window0", "window1");
+        curve.keyframes.retain(|key| key.at.0 <= 15);
+        assert!(curve.keyframes.len() >= 2);
+    }
+    keys
+}
+
+#[test]
+fn tracking_off_clip_uses_the_first_frame_when_the_last_window_disappears() {
+    use crate::app::in1_tests::{in1_harness, in1_shutdown, in1_silence_media_events};
+    let (mut document, _source) = two_windows_until_twenty();
+    document.tracks[0].clips[0].timeline_start = TimeCode(10);
+    document.duration.0 += 10;
+    document.validate().unwrap();
+    let end = document.duration;
+    let (mut app, _engine) = in1_harness(document.clone());
+    in1_silence_media_events(&mut app);
+    let node = MatteTarget::new(ClipId(1), EffectId(1));
+    app.focused_mut().selected_clip = Some(node.clip);
+    app.matte_overlay.report_expanded(node);
+    app.matte_overlay.select_window(1, 2);
+    for position in [TimeCode::ZERO, end] {
+        app.focused_mut().position = position;
+        app.open_window_tracking(node, 1);
+        let dialog = app
+            .window_tracking
+            .take()
+            .expect("W1 is active at local zero");
+        assert_eq!(dialog.target.window, 1);
+        assert_eq!(dialog.range.first, 0);
+    }
+    let mut expected = document.clone();
+    let keys = window_one_keys_through_fifteen();
+    apply_batch(&mut expected, &keys).unwrap();
+    assert!(
+        expected.tracks[0].clips[0].effects[0]
+            .keyframes
+            .contains_key("matte_window1_center_x_basis_points")
+    );
+    let (mut dialog, _progress, reply) = waiting(app.window_target().unwrap());
+    reply.send(Ok(Reply::Apply(keys))).unwrap();
+    dialog.range.last = 15;
+    let State::Busy(worker) = &mut dialog.state else {
+        unreachable!()
+    };
+    worker.range = dialog.range;
+    app.window_tracking = Some(dialog);
+    let ctx = egui::Context::default();
+    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        app.show_window_tracking(ui.ctx());
+    });
+    app.focused()
+        .core
+        .request(Command::Query(kinewright_core::Query::Document))
+        .unwrap();
+    app.poll_background(&ctx);
+    app.take_timeline_step(&ctx);
+    assert_eq!(*app.focused().document, expected, "{}", app.status);
+    in1_shutdown(&mut app);
+}
+
+#[test]
+fn tracking_discards_the_review_if_the_viewer_loses_its_window() {
+    use crate::app::in1_tests::{in1_harness, in1_shutdown, in1_silence_media_events};
+    let (document, _source) = two_windows_until_twenty();
     let (mut app, _engine) = in1_harness(document.clone());
     in1_silence_media_events(&mut app);
     let node = MatteTarget::new(ClipId(1), EffectId(1));
@@ -386,7 +458,7 @@ fn tracking_discards_the_review_if_the_viewer_loses_its_window() {
     };
     worker.range = pending.range;
     reply
-        .send(Ok(Reply::Apply(operations[1..].to_vec())))
+        .send(Ok(Reply::Apply(window_one_keys_through_fifteen())))
         .unwrap();
     app.window_tracking = Some(pending);
     app.focused_mut().position = TimeCode(20);
