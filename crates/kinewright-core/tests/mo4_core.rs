@@ -1255,3 +1255,25 @@ fn a_point_just_past_a_fractional_cut_keeps_the_last_visible_sample() {
     remove_speed_point(&mut document, 202);
     assert_eq!(document, original);
 }
+
+#[test]
+fn a_point_one_thousandth_before_the_next_frame_stays_on_the_previous_picture() {
+    let mut document = mixed_rate_cut(Rational::new(30_000, 1_001).unwrap(), 1_000, true);
+    let original = document.clone();
+    let frames = shown(&original);
+    // At 201 the source offset is 250 + 1,000 / 1,001. Rounding its
+    // thousandths up must not advance the source picture to 251.
+    for at in [201, 202] {
+        edit_speed_line(&mut document, |line| {
+            line.add_point(TimeCode(at)).unwrap();
+        });
+        let actual = shown(&document);
+        assert_eq!(actual[&(V1, 201)].1.frame, TimeCode(270));
+        assert_eq!(actual, frames);
+    }
+    for at in [202, 201] {
+        remove_speed_point(&mut document, at);
+        assert_eq!(shown(&document), frames);
+    }
+    assert_eq!(document, original);
+}
