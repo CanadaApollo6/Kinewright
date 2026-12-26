@@ -916,6 +916,9 @@ impl ProjectSession {
                 .as_ref()
                 .is_some_and(crate::ja1_attachment::Ja1Attachment::history_pending)
     }
+    pub(crate) const fn media_placement_pending(&self) -> bool {
+        self.local_history.media_pending()
+    }
     pub(crate) fn pending_core_events(&mut self) -> crossbeam_channel::TryIter<'_, Notification> {
         self.local_history.poll();
         self.core_events.try_iter()

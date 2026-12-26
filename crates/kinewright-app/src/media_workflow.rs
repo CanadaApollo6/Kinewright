@@ -2656,7 +2656,12 @@ impl KinewrightApp {
         });
         if lut_import_is_ready(self.lut_import_reservation, reserved_document.as_deref()) {
             self.lut_import_reservation = None;
-            if let Ok(response) = self.lut_import_rx.try_recv() {
+            if !self
+                .projects
+                .iter()
+                .any(|project| project.media_placement_pending())
+                && let Ok(response) = self.lut_import_rx.try_recv()
+            {
                 changed = true;
                 self.handle_lut_import_response(response);
             }

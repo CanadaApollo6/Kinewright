@@ -3887,9 +3887,6 @@ impl KinewrightApp {
         self.poll_speech_model(ctx);
         self.recover_stranded_ab_hold(ctx);
         self.release_hidden_monitor_gain();
-        if self.poll_lut_workers() {
-            ctx.request_repaint();
-        }
         // Appendix B row 20, the third aggregate: **one incident per asset**,
         // because a per-asset failure is per-asset by construction and the
         // dedup key collapses the repeats correctly (`IN1b` §5.1 rule 14).
@@ -4247,6 +4244,11 @@ impl KinewrightApp {
                 }
                 Event::RevisionConflict { token: Some(_), .. } | Event::QueryResult(_) => {}
             }
+        }
+        // A sibling picture can advance the revision twice, once on arrival
+        // and once for placement. Plan the look on the published document.
+        if self.poll_lut_workers() {
+            ctx.request_repaint();
         }
         self.forget_dropped_pastes();
 
