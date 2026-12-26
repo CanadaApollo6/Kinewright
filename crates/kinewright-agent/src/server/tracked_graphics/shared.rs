@@ -313,6 +313,30 @@ pub fn targets(document: &Document, path: &MotionTrack, id: ClipId) -> Vec<Targe
     targets
 }
 
+/// The Inspector must not overwrite a saved follower, even one whose keys
+/// have been edited since it was attached.
+pub(in crate::server) fn check_colour_window(
+    document: &Document,
+    clip: &Clip,
+    effect: &kinewright_core::Effect,
+    window: u8,
+    first: TimeCode,
+    last: TimeCode,
+) -> Result<(), String> {
+    let target = Target::MatteWindow {
+        effect: effect.id,
+        window,
+    };
+    if linked_owner(document, clip.id, target).is_some() {
+        return Err("Detach the follower in Saved tracks first.".into());
+    }
+    centres::check_target(clip, effect, Some(window), first, last)
+        .map_err(|_| "Keep the clip, correction and window active throughout the range.")?;
+    centres::check_geometry(clip, first, last).map_err(|_| {
+        "Choose a range with a fixed layer transform and no spatial transition.".into()
+    })
+}
+
 fn check_owner(document: &Document, clip: ClipId, choice: Target) -> Result<(), String> {
     if let Some(owner) = linked_owner(document, clip, choice) {
         return Err(format!(

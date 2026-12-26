@@ -4186,7 +4186,7 @@ const CC7_APP_TESTS: [&str; 7] = [
     "cc7_c_a_person_can_import_and_bind_the_technical_lut",
     "cc7_d_a_person_can_author_the_product_qualifier_by_hand",
     "cc7_d2_a_person_can_author_the_window_only_matte_by_hand",
-    "cc7_f_the_person_path_is_not_available_and_says_so",
+    "cc7_f_a_person_can_track_a_colour_window",
     // look_browser_ui.rs
     "cc7_e_a_person_can_add_the_built_in_warm_look",
 ];

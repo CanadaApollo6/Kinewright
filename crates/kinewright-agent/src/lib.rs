@@ -96,7 +96,7 @@ mod schema;
 /// application's own tests reach it under `default-features = false`.
 mod scripted;
 mod server;
-pub use server::tracked_graphics;
+pub use server::{matte_tracking, tracked_graphics};
 /// The session pump (IN2 §3.5). Not feature-gated, for the same reason.
 mod session;
 mod shots;
@@ -115,6 +115,7 @@ pub use branch::{
     BranchApplyOutcome, BranchComparison, BranchError, TimelineBranch, apply_rebased_to_live,
     apply_to_live,
 };
+pub use color_scopes::plan_measured_shot_match;
 pub use copilot::{COPILOT_SANDBOX_NOTICE, CopilotDriver, copilot_models};
 pub use cursor::{CURSOR_SANDBOX_NOTICE, CursorAcpDriver, cursor_models};
 pub use drivers::{CODEX_SANDBOX_NOTICE, ClaudeCodeDriver, CodexDriver};

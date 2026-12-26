@@ -76,6 +76,12 @@ impl RenderScale {
     }
 }
 
+/// Output dimensions of an analysis thumbnail, before allocating its RGBA buffer.
+#[must_use]
+pub fn thumbnail_resolution(source: (u32, u32), max_width: u32) -> (u32, u32) {
+    RenderScale::Proxy { max_width }.output_resolution(source)
+}
+
 /// One staged visual layer, in production z-order, before any output
 /// transform is selected.
 ///

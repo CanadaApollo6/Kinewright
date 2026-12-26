@@ -1748,13 +1748,7 @@ fn cc7_canonical_operations_are_accepted_by_core_in_order() {
         .into_iter()
         .filter(|scenario| cc7_spec(*scenario).person_path == Cc7PersonPath::Expressible)
         .count();
-    assert_eq!(expressible, 5);
-    match cc7_spec(Cc7Scenario::TrackedSecondary).person_path {
-        Cc7PersonPath::NotApplicable { reason } => {
-            assert!(reason.contains("track_matte_window"));
-        }
-        Cc7PersonPath::Expressible => panic!("scenario (f) is person-N/A by construction"),
-    }
+    assert_eq!(expressible, CC7_SCENARIOS.len());
     // Only scenario (c) is objective-only.
     let questioned = CC7_SCENARIOS
         .into_iter()

@@ -90,7 +90,7 @@ impl<T: Send + 'static> Job<T> {
         let media = app
             .focused()
             .media()
-            .dialogue
+            .session
             .ok_or("Recording unavailable.")?;
         let (tx, reply) = crossbeam_channel::bounded(1);
         let cancel = AgentCancel::default();

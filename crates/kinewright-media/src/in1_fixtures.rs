@@ -355,13 +355,28 @@ fn in1_the_assumed_description_decodes_managed() {
         .expect("the recovery must actually recover: the same file decodes managed");
 }
 
-/// The one `match` arm in the crate that *destructures* `SourceColor` rather
-/// than building one: `contextual_managed_decode_error`'s new arm
-/// (`render.rs:710`). It is excluded by its exact text rather than by "contains
-/// a fat arrow", because a construction on the **right-hand** side of an arm —
-/// `Err(error) => MediaError::SourceColor(error),` — is exactly the site
-/// §4.2 rule 11 exists to catch.
-const IN1_SOURCE_COLOR_DESTRUCTURING_ARM: &str = "MediaError::SourceColor(error) => {";
+/// Only the patterns in these two files read an existing refusal. Keep the
+/// whole right-hand side in the scan so even an inline constructor is counted.
+fn in1_after_pattern<'a>(name: &str, line: &'a str) -> &'a str {
+    let pattern = match name {
+        "render.rs" => "MediaError::SourceColor(error) =>",
+        "engine/shot_proof.rs" => "MediaError::SourceColorForAsset(refusal) =>",
+        _ => return line,
+    };
+    line.strip_prefix(pattern).map_or(line, str::trim_start)
+}
+
+#[test]
+fn in1_a_constructor_in_the_body_of_an_error_arm_still_counts() {
+    let name = "engine/shot_proof.rs";
+    let arm =
+        "MediaError::SourceColorForAsset(refusal) => MediaError::SourceColorForAsset(refusal),";
+    assert_eq!(
+        in1_after_pattern(name, arm),
+        "MediaError::SourceColorForAsset(refusal),"
+    );
+    assert_eq!(in1_after_pattern("another.rs", arm), arm);
+}
 
 /// IN1 §4.2 rule 11: one construction site each, so the typed refusal cannot
 /// be minted anywhere the contract did not put it.
@@ -392,10 +407,7 @@ fn in1_the_typed_refusals_have_one_construction_site_each() {
             continue;
         }
         for line in in1_production_lines(source) {
-            let line = line.trim();
-            if line == IN1_SOURCE_COLOR_DESTRUCTURING_ARM {
-                continue;
-            }
+            let line = in1_after_pattern(name, line.trim());
             if line.contains("MediaError::SourceColorForAsset") {
                 for_asset.push((name.as_str(), line));
             } else if line.contains("MediaError::SourceColor") {
