@@ -48,7 +48,7 @@ impl Replay {
         for source in &mixer.sources {
             match &source.feed {
                 SoundFeed::Shot { mixer, .. } => self.count(mixer),
-                SoundFeed::Media { .. } if source.opened => {
+                SoundFeed::Media { .. } if feed_opened(source) => {
                     *self.anchors.entry(mixer.decode_from).or_default() += 1;
                     self.media_frames += source.next_project_sample - source.project_sample_start;
                 }

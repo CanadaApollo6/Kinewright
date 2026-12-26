@@ -76,6 +76,8 @@ pub(super) struct Recording {
     pub(super) selection: Option<Selection>,
     input: Input,
     native: Option<bool>,
+    #[cfg(test)]
+    pub(super) read_positioned: bool,
 }
 
 impl Recording {
@@ -84,6 +86,8 @@ impl Recording {
             selection,
             input: Input::default(),
             native: None,
+            #[cfg(test)]
+            read_positioned: false,
         })
     }
 
@@ -186,6 +190,10 @@ impl Recording {
             until,
             super::recording_bytes(direct, self.selection.is_some()),
         )?;
+        #[cfg(test)]
+        {
+            self.read_positioned = true;
+        }
         if at(end - 1) >= excerpt.source_frames {
             return Err(short_recording());
         }
