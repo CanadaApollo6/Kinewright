@@ -351,7 +351,7 @@ fn taking_out_a_layer_leaves_the_mattes_of_the_others() {
     let picture = |document: &Document| {
         let (mut renderer, staged) = stage(document);
         renderer
-            .render_staged_delivery(document, at, RESOLUTION, &staged, None)
+            .render_staged_delivery(FrameTarget::sdr(document, at, RESOLUTION), &staged, None)
             .unwrap()
             .rgba64le
     };
@@ -365,7 +365,7 @@ fn taking_out_a_layer_leaves_the_mattes_of_the_others() {
     };
     let whole = picture(&document);
     let (mut renderer, mut staged) = stage(&document);
-    let target = (&document, at, RESOLUTION);
+    let target = FrameTarget::sdr(&document, at, RESOLUTION);
     let name = path(&[10, 22]);
     assert_eq!(
         staged.layers_over(&name),
@@ -394,7 +394,7 @@ fn taking_out_a_layer_leaves_the_mattes_of_the_others() {
         assert!(bare.rgba64le == without(&gone), "without it: {gone:?}");
     }
     let after = renderer
-        .render_staged_delivery(&document, at, RESOLUTION, &staged, None)
+        .render_staged_delivery(target, &staged, None)
         .unwrap();
     assert!(after.rgba64le == whole, "every layer is put back");
 }

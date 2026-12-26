@@ -5,7 +5,7 @@
 //! A layer holds its own copy of what shapes it, so taking it out takes that
 //! along and leaves a layer shaped by the same track as it was. What only
 //! shapes a layer is not a layer here: it covers nothing and is never reached.
-use kinewright_core::{ClipId, Document, MediaError, TimeCode};
+use kinewright_core::{ClipId, DeliveryLane, Document, MediaError, TimeCode, WorkingSpace};
 
 use super::{
     DecodeStrategy, DecodedLayer, DeliveryFrame, FrameRenderer, RenderScale, StagedClipLayer,
@@ -15,8 +15,26 @@ use super::{
 };
 use crate::timeline::{TimelineVisualLayer, visual_layers_at};
 
-/// The frame being drawn: its document, project frame and output raster.
-pub(crate) type FrameTarget<'a> = (&'a Document, TimeCode, (u32, u32));
+/// One output target shared by the full frame and every overlay reference.
+#[derive(Clone, Copy)]
+pub(crate) struct FrameTarget<'a> {
+    pub(crate) document: &'a Document,
+    pub(crate) at: TimeCode,
+    pub(crate) resolution: (u32, u32),
+    pub(crate) lane: Option<DeliveryLane>,
+}
+
+impl<'a> FrameTarget<'a> {
+    pub(crate) fn sdr(document: &'a Document, at: TimeCode, resolution: (u32, u32)) -> Self {
+        let space = document.color_context.management.working_reference.space;
+        Self {
+            document,
+            at,
+            resolution,
+            lane: (space == WorkingSpace::Hdr2020).then_some(DeliveryLane::SdrFromHdr),
+        }
+    }
+}
 
 /// A layer taken out of a staged frame and the place it goes back to.
 struct Taken {
@@ -225,13 +243,13 @@ impl FrameRenderer {
         frame
     }
 
-    fn render_refs(
-        &mut self,
-        (document, at, resolution): FrameTarget<'_>,
+    pub(super) fn render_refs(
+        &self,
+        target: FrameTarget<'_>,
         layers: &[&DecodedLayer],
     ) -> Result<DeliveryFrame, MediaError> {
-        self.composite_delivery(document, resolution, &compositor_layers_from_refs(layers))
-            .map_err(|error| attribute_layer_refs(layers, at, error))
+        self.composite_delivery(target, &compositor_layers_from_refs(layers))
+            .map_err(|error| attribute_layer_refs(layers, target.at, error))
     }
 }
 

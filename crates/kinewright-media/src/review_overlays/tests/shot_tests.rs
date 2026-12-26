@@ -6,6 +6,7 @@ use kinewright_core::{CompositeId, CompositeShot, Transition};
 use super::*;
 use crate::{
     mo2_fixtures::effect,
+    render::FrameTarget,
     review_shots::{ShotPicture, shot_picture_runs},
 };
 
@@ -466,9 +467,9 @@ fn the_followed_bounds_hold_the_pixels_the_renderer_draws() {
                         DecodeStrategy::Seek,
                     )
                     .unwrap();
-                let target = (&document, at, RESOLUTION);
+                let target = FrameTarget::sdr(&document, at, RESOLUTION);
                 let with = renderer
-                    .render_staged_delivery(&document, at, RESOLUTION, &staged, None)
+                    .render_staged_delivery(target, &staged, None)
                     .unwrap();
                 let without = renderer
                     .render_without_shot_layer(target, &mut staged, &overlay.clip_path())

@@ -1454,29 +1454,36 @@ impl FrameRenderer {
         Ok(StagedDeliveryLayers { layers })
     }
 
-    /// Frame proofs and overlay comparisons use the document's SDR target.
-    /// An encoded movie chooses its independent output target at export.
     fn composite_delivery(
         &self,
-        document: &Document,
-        resolution: (u32, u32),
+        FrameTarget {
+            document,
+            resolution,
+            lane,
+            ..
+        }: FrameTarget<'_>,
         layers: &[CompositorLayer<'_, DecodedLayer>],
     ) -> Result<DeliveryFrame, MediaError> {
         let management = &document.color_context.management;
         let reference = management.working_reference;
-        if reference.space == WorkingSpace::Hdr2020 {
+        if let Some(lane) = lane {
             let image = self.compositor.render_working_with_reference(
                 resolution,
                 layers,
                 Some(&self.lut_library),
                 reference,
             )?;
-            return crate::managed_output::render_delivery(
-                &image,
-                management,
-                DeliveryLane::SdrFromHdr,
-            )
-            .map(|(frame, _)| frame);
+            return crate::managed_output::render_delivery(&image, management, lane)
+                .map(|(frame, _)| frame);
+        }
+        if reference.space != WorkingSpace::Sdr709 {
+            return Err(MediaError::ColorContextInvalid {
+                field: "delivery",
+                observed: "no output lane".into(),
+                allowed: "SDR from HDR or YouTube HLG",
+                location: None,
+                reason: kinewright_core::ColorFailureKind::Settings,
+            });
         }
         self.compositor.render_delivery_with_luts(
             resolution,
@@ -1490,9 +1497,7 @@ impl FrameRenderer {
     /// optionally excluding one overlay clip for the L14 without-overlay reference.
     pub(crate) fn render_staged_delivery(
         &mut self,
-        document: &Document,
-        project_at: TimeCode,
-        resolution: (u32, u32),
+        target: FrameTarget<'_>,
         staged: &StagedDeliveryLayers,
         excluded_clip: Option<ClipId>,
     ) -> Result<DeliveryFrame, MediaError> {
@@ -1502,9 +1507,7 @@ impl FrameRenderer {
             .filter(|(_, layer)| excluded_clip.is_none_or(|id| layer.clip != id))
             .map(|(_, layer)| layer)
             .collect();
-        let layers = compositor_layers_from_refs(&filtered);
-        self.composite_delivery(document, resolution, &layers)
-            .map_err(|error| attribute_layer_refs(&filtered, project_at, error))
+        self.render_refs(target, &filtered)
     }
 
     /// Stage a single overlay clip from its most visible in-cue frame (`visibility_at`),
@@ -1565,9 +1568,7 @@ impl FrameRenderer {
     /// z-order (used for L14 outside-cue early/lingering overlay checks).
     pub(crate) fn render_staged_delivery_with_injected(
         &mut self,
-        document: &Document,
-        project_at: TimeCode,
-        resolution: (u32, u32),
+        target: FrameTarget<'_>,
         staged: &StagedDeliveryLayers,
         injected: &StagedClipLayer,
     ) -> Result<DeliveryFrame, MediaError> {
@@ -1585,9 +1586,7 @@ impl FrameRenderer {
         if !inserted {
             combined.push(&injected.layer);
         }
-        let layers = compositor_layers_from_refs(&combined);
-        self.composite_delivery(document, resolution, &layers)
-            .map_err(|error| attribute_layer_refs(&combined, project_at, error))
+        self.render_refs(target, &combined)
     }
 
     /// Composite one project frame for the document's delivery target.
@@ -1616,7 +1615,7 @@ impl FrameRenderer {
             Video::Decode(strategy),
         )?;
         let layers = compositor_layers(&decoded_layers);
-        self.composite_delivery(document, resolution, &layers)
+        self.composite_delivery(FrameTarget::sdr(document, project_at, resolution), &layers)
             .map_err(attribute_layer(&decoded_layers, project_at))
     }
 
