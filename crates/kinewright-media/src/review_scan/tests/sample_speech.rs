@@ -277,3 +277,44 @@ fn a_shot_starts_one_second_into_the_recordings_fade() {
         report.speech
     );
 }
+
+#[test]
+fn spectral_attenuation_is_part_of_the_expected_sound_on_main_and_in_a_shot() {
+    let sources = recording("0");
+    let (mut doc, mut expected) = sample_cut(&sources, &standard_cut(), &[ClipId(1), ClipId(2)]);
+    let dry = mix_cut(&sources, &doc);
+    for (clip, start) in [(ClipId(1), 0), (ClipId(2), 144_000)] {
+        Operation::EditSampleAudio {
+            clip,
+            edit: AudioEdit::SpectralRepair {
+                repair: Some(kinewright_core::SpectralCorrection {
+                    frames: start + 38_400..start + 67_200,
+                    band_hz: 0..24_000,
+                    attenuation_tenth_db: 300,
+                    enabled: true,
+                }),
+            },
+        }
+        .apply(&mut doc)
+        .unwrap();
+    }
+    into_shot(&mut doc, &mut expected, |_| {});
+    let mut pcm = mix_cut(&sources, &doc);
+    for start in [0, 144_000] {
+        let middle = 2 * (start + 43_200)..2 * (start + 62_400);
+        let peak = |samples: &[f32]| samples.iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+        assert!(peak(&pcm[middle.clone()]) < 0.05 * peak(&dry[middle]));
+    }
+    let encoded = encode_mix(&sources, &doc, &pcm);
+    let report = review(&sources, &doc, &expected, &encoded);
+    assert_pass("spectral repair", &report.speech);
+    assert!(!report.defects.has(gain_changed), "{:?}", report.defects);
+
+    pcm[2 * sample_of_us(2_900_000)..2 * sample_of_us(3_300_000)].fill(0.0);
+    let encoded = encode_mix(&sources, &doc, &pcm);
+    let missing = review(&sources, &doc, &expected, &encoded).speech;
+    assert!(
+        missing.has(|k| matches!(k, FindingKind::WordMissing { word_index: 5, .. })),
+        "{missing:?}"
+    );
+}
