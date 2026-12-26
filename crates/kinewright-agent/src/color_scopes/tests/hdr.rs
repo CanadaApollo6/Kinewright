@@ -502,7 +502,7 @@ fn empty_hdr_roi_keeps_the_full_moving_matte_coverage() {
     .unwrap();
     let samples = &value["sample_results"];
     assert_eq!(samples[0]["code"], "empty_scope_population");
-    assert!(samples[0]["statistics"].is_null());
+    assert_eq!(samples[0].get("statistics"), Some(&Value::Null));
     assert_eq!(samples[1]["metadata"]["visible_pixel_count"], 4);
     for (frame, covered) in [(0, 2), (1, 4)] {
         let sample = &samples[frame];
