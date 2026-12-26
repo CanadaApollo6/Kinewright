@@ -242,8 +242,12 @@ impl Version {
                 samples.extend_from_slice(&chunk);
             }
             drop(mixer);
-            let count = usize::try_from(range.end.0 - range.start.0).unwrap_or_default();
-            if samples.len() != 2 * window.edges[count] {
+            // An edit may finish partway through the last picture. Check
+            // every requested sample before padding to the common window.
+            let first = frame_to_samples(range.start, window.rate, doc.fps);
+            let end = doc.timeline().audio_end(range.end, window.rate);
+            let expected = usize::try_from(end.saturating_sub(first)).map_err(backend)?;
+            if expected > window.samples() || samples.len() != 2 * expected {
                 return Err(MediaError::Backend("Incomplete preview audio mix".into()));
             }
             if pictures.is_empty() {
