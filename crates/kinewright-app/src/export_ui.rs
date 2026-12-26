@@ -1802,6 +1802,10 @@ impl KinewrightApp {
         if self.export_job.is_some() || self.export_edit_pending() {
             return;
         }
+        // A retry can fail preflight before it has a worker or a new review.
+        self.export_dialog.verification = None;
+        self.export_dialog.audio_report = None;
+        self.export_dialog.audio_verification = None;
         self.lock_frame_size_to_delivery_aspect();
         if self.focused().document.duration <= TimeCode::ZERO {
             self.note_export_refusal("Add a clip to the timeline before exporting");
