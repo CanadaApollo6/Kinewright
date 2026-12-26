@@ -354,6 +354,52 @@ fn cancelled_render_and_wrong_length_can_be_retried_without_a_write() {
 }
 
 #[test]
+fn voice_apply_refuses_a_changed_wav_during_the_last_source_check() {
+    for missing in [false, true] {
+        let mut ui = saved();
+        render(&mut ui);
+        let before = ui.doc().clone();
+        let revision = ui.app.focused().revision;
+        ui.app.sample_editor.after_voice_probe = Some(if missing {
+            |path| std::fs::remove_file(path).unwrap()
+        } else {
+            |path| {
+                let mut bytes = std::fs::read(path).unwrap();
+                *bytes.last_mut().unwrap() ^= 1;
+                std::fs::write(path, bytes).unwrap();
+            }
+        });
+        ui.click("Apply take");
+        ui.finish_worker();
+        assert_eq!(ui.app.focused().revision, revision, "missing {missing}");
+        assert_eq!(ui.doc(), &before);
+        assert!(visible(&mut ui, "Apply take"));
+        if missing {
+            ui.app.sample_editor.after_voice_probe = None;
+            ui.app.sample_editor.voice_render = None;
+            ui.click("Apply take");
+            assert_eq!(ui.doc().media_pool.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn voice_apply_survives_a_rejected_trim_of_the_same_recording() {
+    let mut ui = saved();
+    render(&mut ui);
+    let before = ui.doc().clone();
+    ui.enter("sample_out", "57024");
+    ui.click("Trim");
+    ui.finish_worker();
+    assert_eq!(ui.doc(), &before);
+    assert!(visible(&mut ui, "Apply take"));
+    ui.app.sample_editor.voice_render = None;
+    ui.click("Apply take");
+    assert_eq!(ui.doc().media_pool.len(), 2);
+    assert_ne!(ui.doc().clip(AUDIO).unwrap().asset, AssetId(1));
+}
+
+#[test]
 fn failed_storage_retries_the_rendered_samples() {
     let mut ui = saved();
     render(&mut ui);

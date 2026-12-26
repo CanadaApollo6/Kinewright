@@ -57,6 +57,7 @@ fn store(
     writer: &LockfileHandle,
     admission: &BundleWriteAdmission,
     cancel: &ExportCancellation,
+    #[cfg(test)] after_probe: Option<fn(&std::path::Path)>,
 ) -> Result<MediaAsset, String> {
     let path = writer.resolved_identity();
     let check = || {
@@ -82,6 +83,10 @@ fn store(
         return Err("Voice take changed.".into());
     }
     probed.name = take.name;
+    #[cfg(test)]
+    if let Some(change) = after_probe {
+        change(&probed.path);
+    }
     check()?;
     Ok(probed)
 }
@@ -112,13 +117,24 @@ pub(super) fn save(
     };
     let writer = project.recovery.writer().ok_or("Project unavailable.")?;
     let admission = project.source_admission.clone();
+    #[cfg(test)]
+    let after_probe = app.sample_editor.after_voice_probe;
     Job::start(app, ctx, move |media, cancel| {
         if !writer.names_project(&path) {
             return Err("Project path changed.".into());
         }
-        store(media, &asset, &samples, &writer, &admission, cancel)
-            .map(Box::new)
-            .map(Prepared::Linked)
+        store(
+            media,
+            &asset,
+            &samples,
+            &writer,
+            &admission,
+            cancel,
+            #[cfg(test)]
+            after_probe,
+        )
+        .map(Box::new)
+        .map(Prepared::Linked)
     })
 }
 

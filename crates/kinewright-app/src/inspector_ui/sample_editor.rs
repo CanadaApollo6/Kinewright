@@ -36,6 +36,8 @@ pub(crate) struct SampleEditor {
     pub(super) voice_model: Option<std::path::PathBuf>,
     #[cfg(test)]
     pub(super) voice_render: Option<voice::Render>,
+    #[cfg(test)]
+    pub(super) after_voice_probe: Option<fn(&std::path::Path)>,
 }
 
 #[derive(Clone)]
