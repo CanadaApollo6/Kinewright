@@ -57,3 +57,39 @@ fn the_whole_of_a_ramped_clip_maps_to_what_it_shows() {
         }
     }
 }
+
+#[test]
+fn reviewing_only_the_rounded_last_frame_uses_the_picture_that_plays() {
+    let fps = Rational::new(25, 1).unwrap();
+    let micros = |frame: u64| frame * 40_000;
+    for sampling in [FrameSampling::Nearest, FrameSampling::Blend] {
+        let mut clip = doubled(2);
+        let remap = clip.time_remap.as_mut().unwrap();
+        remap.sampling = sampling;
+        remap.curve.keyframes[0].value = 98_500;
+        remap.curve.keyframes[1].at = TimeCode(1);
+        remap.curve.keyframes[1].value = 100_999;
+        clip.source_range = remap.source_range(Some(TimeCode(100))).unwrap();
+        assert_eq!(clip.source_range, TimeCode(98)..TimeCode(100));
+        for (start, end, first, past) in [
+            (1, 2, 99, 100),
+            (
+                0,
+                1,
+                98,
+                if sampling == FrameSampling::Blend {
+                    100
+                } else {
+                    99
+                },
+            ),
+            (0, 2, 98, 100),
+        ] {
+            assert_eq!(
+                source_span(&clip, (micros(start), micros(end)), fps, fps),
+                Some((micros(first), micros(past))),
+                "{sampling:?} on {start}..{end}"
+            );
+        }
+    }
+}

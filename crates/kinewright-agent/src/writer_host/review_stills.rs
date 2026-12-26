@@ -10,6 +10,7 @@ use image::{
 };
 use kinewright_core::{
     Clip, Document, ExactMicros, ExportCancellation, MediaError, Rational, TimeCode, TrackKind,
+    clip_time_map,
     output_review::{
         OverlayPixels, ReviewExpectations, ReviewLane, ReviewRowResult, ReviewSpan, SegmentSampling,
     },
@@ -722,8 +723,19 @@ fn source_span(
         // into the frame after it.
         let end = end.clamp(1, remap.duration.0);
         let first = first.min(end - 1);
-        let part = remap.trimmed(TimeCode(first), TimeCode(end - first));
-        let shown = part.source_range(Some(clip.source_range.end)).ok()?;
+        let shown = if first == end - 1 {
+            // The last position can round beyond the source. Use playback's
+            // clamped frame and include the next picture only if it blends.
+            let moment = clip_time_map(source_fps, clip)
+                .ok()?
+                .moment(&clip.source_range, TimeCode(first), fps)
+                .ok()?;
+            let frames = if moment.next == 0 { 1 } else { 2 };
+            moment.frame..moment.frame.checked_add(TimeCode(frames))?
+        } else {
+            let part = remap.trimmed(TimeCode(first), TimeCode(end - first));
+            part.source_range(Some(clip.source_range.end)).ok()?
+        };
         (at(shown.start)?, at(shown.end)?)
     } else {
         let start = u128::from(at(clip.source_range.start)?);
