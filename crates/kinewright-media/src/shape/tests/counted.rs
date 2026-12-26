@@ -264,7 +264,7 @@ impl Counted {
                     let nearest = (steps.iter().map(|step| gap(p, step)))
                         .min_by(|a, b| a.0.total_cmp(&b.0))
                         .expect("some step is nearest");
-                    let outlined = nearest.0 <= self.thick && nearest.1 <= *stop;
+                    let outlined = *stop > 0.0 && nearest.0 <= self.thick && nearest.1 <= *stop;
                     inside.then_some(usize::from(!outlined))
                 }
                 (None, ShapeKind::Line { start, end }) => {
@@ -281,8 +281,8 @@ impl Counted {
     }
 }
 
-/// How far the reference is from counting, over the pixels an edge crosses: the
-/// most for 99 of 100, and the most of all.
+/// How far the reference is from counting for 99 of 100 pixels an edge
+/// crosses, and the worst error over the whole frame.
 fn apart(kind: ShapeKind, stored: [i64; 5], way: Way, frame: (u32, u32)) -> [f64; 2] {
     let shape = placed(kind, &look(stored), way, frame);
     let pixels = stored.map(|value| {
@@ -300,28 +300,31 @@ fn apart(kind: ShapeKind, stored: [i64; 5], way: Way, frame: (u32, u32)) -> [f64
         back: [[d / area, -b / area], [-c / area, a / area]],
         middle: way.1,
     };
-    let mut errors = Vec::new();
+    let mut edges = Vec::new();
+    let mut worst = 0.0_f64;
     for y in 0..frame.1 {
         for x in 0..frame.0 {
             let expected = counted.pixel([x, y].map(f64::from));
             let [red, green, _, alpha] =
                 shape_reference::color(&shape, [x as usize, y as usize]).map(f64::from);
             let found = [red * alpha, green * alpha];
+            let error = (found[0] - expected[0])
+                .abs()
+                .max((found[1] - expected[1]).abs());
+            worst = worst.max(error);
             if (expected.iter().chain(&found)).any(|share| *share > 1e-3 && *share < 0.999) {
-                errors.push((0..2).fold(0.0, |worst: f64, part| {
-                    worst.max((found[part] - expected[part]).abs())
-                }));
+                edges.push(error);
             }
         }
     }
-    errors.sort_by(f64::total_cmp);
+    edges.sort_by(f64::total_cmp);
     // A line two pixels wide has few of them.
-    assert!(errors.len() >= 8, "{kind:?} {stored:?}: {}", errors.len());
-    [errors[errors.len() * 99 / 100], errors[errors.len() - 1]]
+    assert!(edges.len() >= 8, "{kind:?} {stored:?}: {}", edges.len());
+    [edges[edges.len() * 99 / 100], worst]
 }
 
 /// The shapes counted under every transform.
-const SHAPES: [(ShapeKind, [i64; 5]); 22] = {
+const SHAPES: [(ShapeKind, [i64; 5]); 23] = {
     use LineEnd::{Arrow, Flat, Round};
     use ShapeKind::{Ellipse, Rectangle};
     [
@@ -329,6 +332,8 @@ const SHAPES: [(ShapeKind, [i64; 5]); 22] = {
         (Rectangle, [9_100, 6_300, 1_700, 900, 6_100]),
         (Rectangle, [8_700, 8_700, 4_350, 700, 7_300]),
         (Rectangle, [9_100, 6_300, 0, 900, 3_000]),
+        // With none of the outline drawn, the fill reaches the edge.
+        (Ellipse, [4_000, 8_000, 0, 800, 0]),
         (Ellipse, [11_300, 6_700, 0, 800, 10_000]),
         (Ellipse, [11_300, 6_700, 0, 800, 3_300]),
         (Ellipse, [13_000, 2_600, 0, 300, 8_200]),

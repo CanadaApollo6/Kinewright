@@ -49,9 +49,12 @@ pub(crate) fn color(shape: &ShapeParams, pixel: [usize; 2]) -> [f32; 4] {
     if covered <= 0.0 {
         return [0.0; 4];
     }
-    let mut outlined = covered - region(shape, p, thickness).min(covered);
-    if outlined > 0.0 && stop < whole {
-        outlined *= drawn(shape, p);
+    let mut outlined = 0.0;
+    if stop > 0.0 {
+        outlined = covered - region(shape, p, thickness).min(covered);
+        if outlined > 0.0 && stop < whole {
+            outlined *= drawn(shape, p);
+        }
     }
     let fill = shape.fill.map(f64::from);
     let filled = (covered - outlined) * fill[3];

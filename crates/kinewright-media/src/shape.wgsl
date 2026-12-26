@@ -484,9 +484,13 @@ fn shape_color(position: vec2<f32>) -> vec4<f32> {
     if covered <= 0.0 {
         return vec4<f32>(0.0);
     }
-    var outlined = covered - min(region_coverage(p, shape.outline.x), covered);
-    if outlined > 0.0 && shape.outline.z < shape.outline.w {
-        outlined *= drawn_share(p);
+    // At zero length the ends coincide. Antialiasing them can leave a mark.
+    var outlined = 0.0;
+    if shape.outline.z > 0.0 {
+        outlined = covered - min(region_coverage(p, shape.outline.x), covered);
+        if outlined > 0.0 && shape.outline.z < shape.outline.w {
+            outlined *= drawn_share(p);
+        }
     }
     let filled = (covered - outlined) * shape.fill.a;
     let alpha = outlined + filled;

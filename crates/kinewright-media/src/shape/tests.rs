@@ -134,6 +134,50 @@ fn every_shape_is_drawn_like_the_reference() {
     }
 }
 
+/// A white outline on black makes the rendered red channel its coverage.
+/// The top of the ellipse straddles a pixel at the start of the outline.
+#[test]
+fn every_outline_starts_empty_and_ends_full() {
+    let Some(mut r) = renderer() else {
+        return;
+    };
+    let size = (1_000, 1_000);
+    for kind in KINDS {
+        // Ten pixels inside the top edge, or the middle of a line.
+        let y = if kind.is_line() { 500 } else { 310 };
+        for (drawn, expected) in [(10_000, 1.0), (0, 0.0)] {
+            let look = effect(
+                1,
+                SHAPE_EFFECT,
+                &[
+                    (SHAPE_WIDTH, 2_000),
+                    (SHAPE_HEIGHT, 4_000),
+                    (SHAPE_OUTLINE_WIDTH, 200),
+                    (SHAPE_FILL_OPACITY, 0),
+                    (SHAPE_DRAWN, drawn),
+                ],
+            );
+            let shift = effect(2, "transform", &[("x_basis_points", 1)]);
+            let clip = shape(1, kind, look, vec![shift]);
+            let layer = params_for(&clip.effects, TransitionRenderParams::default());
+            let params = ShapeParams::new(kind, &clip.effects, &layer, size);
+            let alpha = crate::shape_reference::color(&params, [500, y as usize])[3];
+            let image = working(&mut r, &document_sized(size, vec![clip]), 4);
+            let red = px(&image, 500, y)[0];
+            assert!(
+                (red - expected).abs() <= f32::EPSILON && (alpha - expected).abs() <= f32::EPSILON,
+                "{kind:?} drawn {drawn} at (500, {y}): renderer {red}, reference {alpha}"
+            );
+            if drawn == 0 {
+                assert!(
+                    image.pixels.iter().step_by(4).all(|red| *red == 0.0),
+                    "{kind:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Sizes no pixel can hold, and ones past the frame.
 #[test]
 fn shapes_of_any_size_are_drawn_like_the_reference() {
