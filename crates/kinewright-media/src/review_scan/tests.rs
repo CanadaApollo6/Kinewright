@@ -2743,10 +2743,31 @@ fn hdr_picture_review_excludes_only_translucent_frames_over_a_backdrop() {
         composite,
         "adjusted backdrop"
     );
-    document.tracks[1].clips[0].effects[0].enabled = false;
-    assert_eq!(
-        review(&document).frames[2].state,
-        compared,
-        "bypassed adjustment"
-    );
+    let mut adjustment = document.tracks[1].clips[0].effects[0].clone();
+    for (label, enabled, bypass, lift) in [
+        ("disabled", false, 0, 1500),
+        ("bypassed", true, 1, 1500),
+        ("neutral", true, 0, 0),
+    ] {
+        adjustment.enabled = enabled;
+        for (parameter, value) in [("bypass", bypass), ("lift_master_basis_points", lift)] {
+            adjustment.parameters.insert(
+                parameter.into(),
+                kinewright_core::ParamValue::Integer(value),
+            );
+        }
+        document.tracks[1].clips[0].effects[0] = adjustment.clone();
+        let scanned = review(&document);
+        for (frame, code) in [(1, 16.), (2, 200.)] {
+            let result = &scanned.frames[frame];
+            assert_eq!(
+                result.state, compared,
+                "{label} adjustment on frame {frame}"
+            );
+            assert!(
+                (result.mad - (224. - code) / 219.).abs() < 0.01,
+                "{label} adjustment on frame {frame}"
+            );
+        }
+    }
 }
