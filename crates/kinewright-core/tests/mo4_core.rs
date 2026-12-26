@@ -2083,6 +2083,202 @@ fn a_frozen_tail_still_belongs_to_the_first_freeze_after_it_moves_past_the_secon
 }
 
 #[test]
+fn a_frozen_tail_keeps_its_origin_when_the_other_parent_piece_takes_over() {
+    for has_effect in [true, false] {
+        let (mut before, parent, children @ [first, second]) = two_frozen_children(true, 90);
+        distinguish_freezes(&mut before, parent, children, true);
+        if has_effect {
+            distinguish_freezes(&mut before, parent, children, false);
+        }
+        let right = before.clip(second).unwrap().parent_clip().unwrap();
+        let mut after = before.clone();
+        let tail = after.next_clip_id().unwrap();
+        apply(
+            &mut after,
+            &Operation::SplitClip {
+                clip: first,
+                at: TimeCode(30),
+            },
+        );
+        apply(
+            &mut after,
+            &Operation::TrimRemappedClip {
+                clip: second,
+                start: TimeCode::ZERO,
+                end: TimeCode(20),
+            },
+        );
+        apply(
+            &mut after,
+            &Operation::MoveClip {
+                clip: tail,
+                to_track: A1,
+                to: TimeCode(91),
+            },
+        );
+        assert_eq!(slipped_layers(&before, &after), [tail]);
+        apply(&mut after, &Operation::DeleteClip { clip: parent });
+        assert!(after.clip(parent).is_none());
+        for id in [first, second, tail] {
+            assert_eq!(after.clip(id).unwrap().parent_clip(), Some(right));
+        }
+        assert_eq!(
+            slipped_layers(&before, &after),
+            [tail],
+            "effect {has_effect}"
+        );
+    }
+}
+
+#[test]
+fn a_frozen_tail_still_follows_the_far_end_when_the_left_parent_is_removed() {
+    check_middle_heir(true);
+}
+
+#[test]
+fn a_frozen_tail_still_follows_the_near_end_when_the_right_parent_is_removed() {
+    check_middle_heir(false);
+}
+
+fn check_middle_heir(delete_left: bool) {
+    let (mut before, left, children @ [first, second]) = two_frozen_children(true, 90);
+    distinguish_freezes(&mut before, left, children, true);
+    let right = before.clip(second).unwrap().parent_clip().unwrap();
+    let middle = before.next_clip_id().unwrap();
+    apply(
+        &mut before,
+        &Operation::SplitClip {
+            clip: left,
+            at: TimeCode(40),
+        },
+    );
+    assert_eq!(before.clip(first).unwrap().parent_clip(), Some(left));
+    assert_eq!(before.clip(second).unwrap().parent_clip(), Some(right));
+
+    let mut after = before.clone();
+    let tail = after.next_clip_id().unwrap();
+    let trim = |clip, end| Operation::TrimRemappedClip {
+        clip,
+        start: TimeCode::ZERO,
+        end: TimeCode(end),
+    };
+    let (removed, inherited, kept) = if delete_left {
+        apply(&mut after, &trim(first, 30));
+        apply(
+            &mut after,
+            &Operation::SplitClip {
+                clip: second,
+                at: TimeCode(90),
+            },
+        );
+        apply(&mut after, &trim(second, 20));
+        (left, first, right)
+    } else {
+        apply(
+            &mut after,
+            &Operation::SplitClip {
+                clip: first,
+                at: TimeCode(30),
+            },
+        );
+        apply(&mut after, &trim(second, 30));
+        (right, second, left)
+    };
+    apply(
+        &mut after,
+        &Operation::MoveClip {
+            clip: tail,
+            to_track: A1,
+            to: TimeCode(91),
+        },
+    );
+    let expected = if delete_left { vec![] } else { vec![tail] };
+    assert_eq!(slipped_layers(&before, &after), expected);
+
+    apply(&mut after, &Operation::DeleteClip { clip: removed });
+    assert_eq!(after.clip(inherited).unwrap().parent_clip(), Some(middle));
+    assert_eq!(after.clip(tail).unwrap().parent_clip(), Some(kept));
+    assert_eq!(slipped_layers(&before, &after), expected);
+}
+
+#[test]
+fn a_frozen_tail_can_change_parents_again_at_a_join_after_a_handover() {
+    // Moving this tail slips it from the moving part of its parent
+    // onto the still part. A cut at 30 puts it on the same parent as
+    // its sibling, before either moves.
+    for keep_stationary_tail in [false, true] {
+        let (mut before, left, children @ [first, second]) = two_frozen_children(true, 90);
+        distinguish_freezes(&mut before, left, children, false);
+        let right = before.next_clip_id().unwrap();
+        apply(
+            &mut before,
+            &Operation::SplitClip {
+                clip: left,
+                at: TimeCode(30),
+            },
+        );
+        let middle = before.next_clip_id().unwrap();
+        apply(
+            &mut before,
+            &Operation::SplitClip {
+                clip: left,
+                at: TimeCode(20),
+            },
+        );
+        let trim = |clip, end| Operation::TrimRemappedClip {
+            clip,
+            start: TimeCode::ZERO,
+            end: TimeCode(end),
+        };
+        if keep_stationary_tail {
+            apply(&mut before, &trim(first, 50));
+        }
+
+        let mut after = before.clone();
+        apply(&mut after, &Operation::DeleteClip { clip: left });
+        assert_eq!(after.clip(first).unwrap().parent_clip(), Some(middle));
+        let tail = after.next_clip_id().unwrap();
+        apply(
+            &mut after,
+            &Operation::SplitClip {
+                clip: first,
+                at: TimeCode(30),
+            },
+        );
+        assert_eq!(after.clip(tail).unwrap().parent_clip(), Some(right));
+        assert_eq!(after.clip(second).unwrap().parent_clip(), Some(right));
+        let to = if keep_stationary_tail {
+            apply(&mut after, &trim(first, 20));
+            apply(
+                &mut after,
+                &Operation::SplitClip {
+                    clip: second,
+                    at: TimeCode(90),
+                },
+            );
+            TimeCode(155)
+        } else {
+            apply(&mut after, &trim(second, 20));
+            TimeCode(91)
+        };
+        assert!(slipped_layers(&before, &after).is_empty());
+        apply(
+            &mut after,
+            &Operation::MoveClip {
+                clip: tail,
+                to_track: A1,
+                to,
+            },
+        );
+        assert_eq!(
+            slipped_layers(&before, &after),
+            [tail],
+            "stationary tail {keep_stationary_tail}"
+        );
+    }
+}
+
+#[test]
 fn a_frozen_tail_can_follow_the_next_piece_of_an_already_cut_parent() {
     let (mut before, parent, [first, second]) = two_frozen_children(true, 120);
     let right = before.next_clip_id().unwrap();
@@ -2350,23 +2546,41 @@ fn check_two_moved_tails(split_before: Option<bool>) {
 
 #[test]
 fn a_frozen_tail_cannot_borrow_the_frames_of_a_stationary_longer_cut() {
-    check_stationary_claim(false, false);
+    check_stationary_claim(FrozenEdit::TrimFirst);
 }
 
 #[test]
 fn a_frozen_tail_still_belongs_to_a_moved_pair_after_the_pair_is_split() {
-    check_stationary_claim(true, false);
+    check_stationary_claim(FrozenEdit::SplitMovedTail);
 }
 
 #[test]
 fn a_frozen_tail_keeps_its_own_clock_when_the_parent_was_split_between_siblings() {
-    check_stationary_claim(false, true);
+    check_stationary_claim(FrozenEdit::SplitParent);
 }
 
-fn check_stationary_claim(move_pair: bool, split_parent: bool) {
+#[test]
+fn a_frozen_tail_cannot_borrow_stationary_frames_after_a_parent_handover() {
+    check_stationary_claim(FrozenEdit::RemoveLeftParent);
+}
+
+enum FrozenEdit {
+    TrimFirst,
+    SplitMovedTail,
+    SplitParent,
+    RemoveLeftParent,
+}
+
+fn check_stationary_claim(edit: FrozenEdit) {
+    let move_pair = matches!(edit, FrozenEdit::SplitMovedTail);
+    let hand_over = matches!(edit, FrozenEdit::RemoveLeftParent);
+    let split_parent = hand_over || matches!(edit, FrozenEdit::SplitParent);
     let (mut before, parent, children @ [first, second]) = two_frozen_children(true, 90);
     if !move_pair {
         distinguish_freezes(&mut before, parent, children, split_parent);
+    }
+    if hand_over {
+        distinguish_freezes(&mut before, parent, children, false);
     }
     let trim = |end| Operation::TrimRemappedClip {
         clip: first,
@@ -2419,6 +2633,13 @@ fn check_stationary_claim(move_pair: bool, split_parent: bool) {
             piece.time_remap.as_deref(),
             Some(&line(&[(-30, 47_000)], duration))
         );
+    }
+    if hand_over {
+        let right = before.clip(second).unwrap().parent_clip().unwrap();
+        assert_eq!(after.clip(moved).unwrap().parent_clip(), Some(parent));
+        apply(&mut after, &Operation::DeleteClip { clip: parent });
+        assert_eq!(after.clip(moved).unwrap().parent_clip(), Some(right));
+        assert_eq!(after.clip(stationary).unwrap().parent_clip(), Some(right));
     }
     assert_eq!(slipped_layers(&before, &after), warned);
     // A one-frame move of the long tail is still on the flat part of
