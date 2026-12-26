@@ -507,8 +507,12 @@ fn saved_toggles_keep_the_replacement_box_cut_and_zoom_until_apply() {
         ui.click(button);
         saved.enabled = enabled;
         assert_eq!(ui.audio(0).spectral_repair(), Some(&saved));
+        let hold = ui.app.focused().legacy_media().unwrap().hold_work();
         assert!(!plot_visible(&mut ui));
+        ui.start_click("Apply");
+        drop(hold);
         ui.finish_worker();
+        assert_eq!(ui.audio(0).spectral_repair(), Some(&saved));
         assert!(plot_visible(&mut ui));
         assert_field(&mut ui, "spectral_start", "8585");
         assert_field(&mut ui, "spectral_end", "35495");

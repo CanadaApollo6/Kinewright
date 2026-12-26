@@ -11,7 +11,7 @@ use kinewright_media::{
     spectral::{HOP, MAX_QUERY_FRAMES, Spectrogram, spectrogram},
 };
 
-use super::{Action, Job, Panel};
+use super::{Action, Job, Panel, SourceDisplayState};
 use crate::{
     app::KinewrightApp, mixer_ui::record_strip_rect, spectral_plot::SpectralPlot, theme::color,
 };
@@ -30,12 +30,6 @@ struct Editor {
     visible: Range<u64>,
     analysis: Analysis,
     fields: Fields,
-}
-
-pub(super) enum Access {
-    Available,
-    Checking,
-    Unavailable,
 }
 
 enum Analysis {
@@ -128,13 +122,12 @@ impl Section {
         }
     }
 
-    pub(super) fn reopen(mut self, keep_draft: bool) -> Self {
-        if keep_draft {
-            self.discard_read();
-        } else {
-            self.editor = None;
+    pub(super) fn reopen(&mut self, keep_draft: bool) -> Self {
+        self.discard_read();
+        Self {
+            open: self.open,
+            editor: if keep_draft { self.editor.take() } else { None },
         }
-        self
     }
 
     pub(super) fn show(
@@ -144,7 +137,7 @@ impl Section {
         asset: &MediaAsset,
         audio: &SampleAudio,
         panel: &mut Panel,
-        access: Access,
+        status: Option<SourceDisplayState>,
     ) -> Option<Result<Action, &'static str>> {
         let mut action = None;
         ui.horizontal_wrapped(|ui| {
@@ -164,14 +157,14 @@ impl Section {
         });
         if !self.open {
             self.editor = None;
-        } else if matches!(access, Access::Checking)
+        } else if status == Some(SourceDisplayState::Checking)
             && let Some(editor) = &mut self.editor
             && let Analysis::Reading { recheck_studio, .. } = &mut editor.analysis
         {
             // Local availability rehashes the file. Studio only checks the
             // document, so verify the pinned recording again before display.
             *recheck_studio = app.focused().studio.manual_inputs.is_some();
-        } else if !matches!(access, Access::Available) {
+        } else if status != Some(SourceDisplayState::OnlineVerified) {
             self.discard_read();
         } else {
             let cursor = panel.source_position(audio);

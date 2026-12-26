@@ -10,7 +10,7 @@ use eframe::egui;
 use kinewright_core::{
     AUDIO_EDIT_RATE, AgentCancel, Analysis, AudioEdit, Clip, ClipId, Command, CommandToken,
     CompositeId, Document, Event, ExportCancellation, IncidentSubject, LegacyMediaGrant,
-    MediaAsset, MediaSourceFingerprint, Operation, TimelineRevision, Track, TrackKind,
+    MediaAsset, MediaSourceFingerprint, Operation, SampleAudio, TimelineRevision, Track, TrackKind,
     frame_to_samples,
 };
 use kinewright_media::{SessionMedia, owned_io::PlaybackInputs};
@@ -183,10 +183,7 @@ impl View {
         let Some(clip) = previous.clip(self.target.recording) else {
             return false;
         };
-        let Some(saved) = clip
-            .sample_audio()
-            .and_then(|audio| audio.spectral_repair())
-        else {
+        let Some(saved) = clip.sample_audio().and_then(SampleAudio::spectral_repair) else {
             return false;
         };
         previous.asset(clip.asset) == next.asset(clip.asset)
@@ -203,7 +200,7 @@ impl View {
         target: Target,
         review_generation: u64,
         clip: &Clip,
-        previous: Option<Self>,
+        mut previous: Option<Self>,
     ) -> Self {
         let state = if let Some(audio) = clip.sample_audio() {
             let end = audio.at + (audio.source.end - audio.source.start);
@@ -236,10 +233,11 @@ impl View {
             drawn: 0,
             state,
             spectrum: previous
+                .as_mut()
                 .map(|view| {
-                    let keep_draft = matches!(view.dispatch,
+                    let keep_draft = matches!(&view.dispatch,
                         Dispatch::Toggled { revision, document }
-                            if revision == project.revision
+                            if *revision == project.revision
                                 && document.ptr_eq(&Arc::downgrade(&project.document))
                     );
                     view.spectrum.reopen(keep_draft)
@@ -557,7 +555,8 @@ impl KinewrightApp {
         let mut view = self.sample_view(selected, clip);
         view.drawn = ui.ctx().cumulative_pass_nr();
         let access = self.sample_access(ui.ctx(), asset, &view);
-        let refreshing = matches!(access, Ok(SourceDisplayState::Checking));
+        let status = access.as_ref().ok().copied();
+        let refreshing = status == Some(SourceDisplayState::Checking);
         let reason = match access {
             Ok(SourceDisplayState::OnlineVerified | SourceDisplayState::Checking) => None,
             Ok(SourceDisplayState::Changed) => Some("The recording has changed.".into()),
@@ -566,13 +565,6 @@ impl KinewrightApp {
         };
         let looping = self.edit_loop.is_some();
         let unavailable = reason.is_some() || looping;
-        let spectrum_access = if unavailable {
-            spectrum::Access::Unavailable
-        } else if refreshing {
-            spectrum::Access::Checking
-        } else {
-            spectrum::Access::Available
-        };
         let blocked = unavailable || refreshing || !matches!(view.dispatch, Dispatch::Idle);
         let action = ui
             .push_id(("sample", view.target, view.revision), |ui| {
@@ -615,7 +607,7 @@ impl KinewrightApp {
                                     asset,
                                     audio,
                                     panel,
-                                    spectrum_access,
+                                    status.filter(|_| !unavailable),
                                 );
                                 let shape = panel.shape(ui, audio);
                                 cut.or(repair).or(shape)
