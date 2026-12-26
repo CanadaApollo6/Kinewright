@@ -350,17 +350,16 @@ impl Layer<'_> {
         let moves = moves(self.clip)
             || shape_placement_changes(self.clip)
             || carried.is_some_and(|carried| carried.moves);
-        if !moves
-            && !matches!(self.clip.content, ClipContent::Shape(_))
-            && carried.is_none()
-            && views.iter().all(View::fills_the_frame)
-        {
+        let is_shape = matches!(self.clip.content, ClipContent::Shape(_));
+        if !moves && !is_shape && carried.is_none() && views.iter().all(View::fills_the_frame) {
             return None;
         }
         let by = carried.map_or([Affine::NOTHING; 2], |carried| carried.by);
         let [old, new] =
             [0, 1].map(|index| views[index].place(self.clip, self.frame[index], by[index]));
-        (old != new).then_some(PlacedLayer {
+        // A shape can start at zero size in both frames and grow to different
+        // sizes later. Keep the first-frame measurements for animated shapes.
+        (old != new || (is_shape && moves)).then_some(PlacedLayer {
             timeline: self.timeline.id,
             clip: self.clip.id,
             position: [old.0, new.0],
