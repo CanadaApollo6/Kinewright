@@ -1,4 +1,4 @@
-//! One repair per media run. The decoder and FFT use absolute 48 kHz stereo
+//! One recording clock per sample run. The decoder and FFT use absolute 48 kHz stereo
 //! frames, including context outside the cut. Only the result goes to the device.
 
 use super::{
@@ -51,16 +51,18 @@ impl Selection {
     }
 }
 
-pub(super) struct Repair {
-    pub(super) selection: Selection,
+pub(super) struct Recording {
+    pub(super) selection: Option<Selection>,
     input: Input,
+    native: Option<bool>,
 }
 
-impl Repair {
-    pub(super) fn new(selection: Selection) -> Box<Self> {
+impl Recording {
+    pub(super) fn new(selection: Option<Selection>) -> Box<Self> {
         Box::new(Self {
             selection,
             input: Input::default(),
+            native: None,
         })
     }
 
@@ -68,18 +70,58 @@ impl Repair {
         self.input = Input::default();
     }
 
+    // A PCM WAV at the device rate has a contiguous sample clock. Keep
+    // those dry samples verbatim instead of round-tripping through 48 kHz.
+    pub(super) fn positioned(
+        &mut self,
+        path: &Path,
+        options: &ReadOptions<'_>,
+        project: u64,
+        rate: u32,
+    ) -> Result<bool, MediaError> {
+        if rate == AUDIO_EDIT_RATE {
+            return Ok(true);
+        }
+        if self.native.is_none() {
+            let stream = super::OpenedStream::open(path, rate, 0, options)?;
+            self.native = Some(
+                stream.input.format().name() == "wav"
+                    && stream.stream.rate == rate
+                    && stream.stream.start == 0
+                    && stream.decoder.id().name().starts_with("pcm_"),
+            );
+        }
+        if self.native == Some(true)
+            && !self
+                .selection
+                .as_ref()
+                .is_some_and(|s| s.project.contains(&project))
+        {
+            self.reset();
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     pub(super) fn render(
         &mut self,
         path: &Path,
         options: &ReadOptions<'_>,
         source: Range<u64>,
+        project_at: u64,
         rate: u32,
         channels: u16,
     ) -> Result<Vec<f32>, MediaError> {
         packet_index::check_wanted(options.cancel.as_ref())?;
         let direct = rate == AUDIO_EDIT_RATE && channels == 2;
         let frames = (CHUNK * u64::from(rate) / u64::from(AUDIO_EDIT_RATE)).clamp(1, CHUNK);
-        let end = source.end.min(source.start.saturating_add(frames));
+        let mut end = source.end.min(source.start.saturating_add(frames));
+        let selection = self.selection.as_ref().filter(|s| project_at < s.project.end);
+        let edit = selection.filter(|s| project_at >= s.project.start).map(|s| &s.edit);
+        if let Some(s) = selection {
+            let edge = if edit.is_some() { s.project.end } else { s.project.start };
+            end = end.min(source.start + (edge - project_at));
+        }
         let at = |frame: u64| {
             u64::try_from(u128::from(frame) * u128::from(AUDIO_EDIT_RATE) / u128::from(rate.max(1)))
                 .unwrap_or(u64::MAX)
@@ -91,32 +133,48 @@ impl Repair {
         };
         let mut output =
             at(source.start).saturating_sub(guard)..at(end - 1).saturating_add(guard + 1);
-        let edit = &self.selection.edit;
-        let required = edit
-            .required_input(u64::MAX, output.clone())
-            .map_err(backend)?;
-        // Include the last projected frame's full guard in the decoder
-        // limit so an index dispute cannot slip through between chunks.
-        let last = at(source.end - 1);
-        let until = edit
-            .required_input(
-                u64::MAX,
-                last.saturating_sub(guard)..last.saturating_add(guard + 1),
-            )
-            .map_err(backend)?
-            .end
-            .max(required.end);
-        let excerpt = self.input.read(path, options, required, until)?;
-        output.end = output.end.min(excerpt.source_frames);
-        if output.is_empty() || edit.frames.end > excerpt.source_frames {
+        let mut required = output.clone();
+        let mut until = at(source.end - 1).saturating_add(guard + 1);
+        if let Some(selection) = selection {
+            if let Some(edit) = edit {
+                required = edit
+                    .required_input(u64::MAX, output.clone())
+                    .map_err(backend)?;
+            } else {
+                // Keep enough of the dry prefix to synthesize the first wet pair.
+                required.start = required.start.saturating_sub(2047);
+            }
+                let last = at(source.start + (selection.project.end - project_at) - 1);
+                let tail = selection
+                    .edit
+                    .required_input(
+                        u64::MAX,
+                        last.saturating_sub(guard)..last.saturating_add(guard + 1),
+                    )
+                    .map_err(backend)?;
+                until = until.max(tail.end).max(required.end);
+        }
+        let excerpt = self
+            .input
+            .read(path, options, required, until, self.selection.is_some())?;
+        if direct && output.end > excerpt.source_frames {
             return Err(short_recording());
         }
-        let wet = edit.apply(excerpt, output.clone()).map_err(backend)?;
+        output.end = output.end.min(excerpt.source_frames);
+        if output.is_empty() || edit.is_some_and(|edit| edit.frames.end > excerpt.source_frames) {
+            return Err(short_recording());
+        }
+        let stereo = if let Some(edit) = edit {
+            edit.apply(excerpt, output.clone()).map_err(backend)?
+        } else {
+            let offset = |at| usize::try_from(2 * (at - excerpt.start)).expect("bounded input");
+            excerpt.samples[offset(output.start)..offset(output.end)].to_vec()
+        };
         packet_index::check_wanted(options.cancel.as_ref())?;
         if direct {
-            Ok(wet)
+            Ok(stereo)
         } else {
-            project(&wet, output.start, source.start..end, rate, channels, guard)
+            project(&stereo, output.start, source.start..end, rate, channels, guard)
         }
     }
 }
@@ -137,10 +195,12 @@ impl Input {
         options: &ReadOptions<'_>,
         frames: Range<u64>,
         until: u64,
+        repair: bool,
     ) -> Result<StereoExcerpt<'_>, MediaError> {
         // Delivery carries its cancellation signal into every nested shot
         // and reserves all runs up front. Playback and review pay as they go.
-        if options.cancel.is_none()
+        if repair
+            && options.cancel.is_none()
             && self.reservation.is_none()
             && let Some(source) = options.source
         {
@@ -231,7 +291,7 @@ fn project(
 }
 
 impl super::AudioMixSource {
-    pub(crate) fn repaired_export(
+    pub(crate) fn recording_export(
         timeline: kinewright_core::Timeline<'_>,
         segment: &super::SoundSegment<'_>,
         inputs: Option<&crate::owned_io::PlaybackInputs>,
@@ -239,9 +299,10 @@ impl super::AudioMixSource {
     ) -> Result<Option<Box<Self>>, MediaError> {
         let span = segment.samples(timeline.fps, AUDIO_EDIT_RATE);
         let clock = EditClock::default();
-        let Some(selection) = Selection::for_run(segment.clip, span, clock, AUDIO_EDIT_RATE) else {
+        if segment.clip.sample_audio().is_none() {
             return Ok(None);
-        };
+        }
+        let selection = Selection::for_run(segment.clip, span, clock, AUDIO_EDIT_RATE);
         let run = clock
             .resolve(timeline, vec![segment.clone()], AUDIO_EDIT_RATE)
             .pop()
@@ -255,13 +316,9 @@ impl super::AudioMixSource {
             live: None,
             depth: 0,
         };
-        Ok(Some(Box::new(run.mix_source(
-            timeline,
-            span,
-            setup,
-            clock,
-            Some(selection),
-        )?)))
+        Ok(Some(Box::new(
+            run.mix_source(timeline, span, setup, clock, selection)?,
+        )))
     }
 }
 

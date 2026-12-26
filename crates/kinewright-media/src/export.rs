@@ -1410,7 +1410,7 @@ pub(crate) fn mix_audio_stems(
 /// Audio for one segment. A mixer source applies its own clip shaping.
 enum ClipSound {
     Decoded(Vec<f32>),
-    Repaired(Box<crate::audio::AudioMixSource>),
+    Recording(Box<crate::audio::AudioMixSource>),
     /// MO3: the live mixer's own code, so a shot sounds the same exported.
     Shot(Box<AudioMixer>),
 }
@@ -1423,13 +1423,13 @@ fn open_segment(
 ) -> Result<ClipSound, MediaError> {
     match segment.source {
         SoundSource::Media(id) => {
-            if let Some(source) = crate::audio::AudioMixSource::repaired_export(
+            if let Some(source) = crate::audio::AudioMixSource::recording_export(
                 timeline,
                 segment,
                 checks.inputs,
                 &checks.settings.cancellation,
             )? {
-                return Ok(ClipSound::Repaired(source));
+                return Ok(ClipSound::Recording(source));
             }
             let asset = timeline
                 .project
@@ -1440,7 +1440,7 @@ fn open_segment(
             decode_audio_samples_with_source(
                 &asset.path,
                 samples.source_start..samples.source_end,
-                segment.clip.sample_audio().is_some(),
+                false,
                 AUDIO_RATE,
                 AUDIO_CHANNELS,
                 &checks.settings.cancellation,
@@ -1522,7 +1522,7 @@ fn add_segment(
     };
     match sound {
         ClipSound::Decoded(samples) => add(&samples),
-        ClipSound::Repaired(mut source) => {
+        ClipSound::Recording(mut source) => {
             for chunk in output.chunks_mut(channels * MIX_CHUNK_SAMPLE_FRAMES) {
                 checks.check()?;
                 source.add_samples(chunk)?;
