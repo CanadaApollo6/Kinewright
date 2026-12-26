@@ -193,7 +193,8 @@ pub(crate) fn get_color_qc(
             .working_proof_with_inputs_for_document(Arc::clone(document), at)
             .map_err(|error| media_refusal(&error, "working_proof"))?;
         let mut report = measure_color_qc(&proof, &request).map_err(|error| qc_refusal(&error))?;
-        report.input_transforms = inputs.unwrap_or_default();
+        (report.input_transforms, report.input_transforms_truncated) =
+            inputs.unwrap_or_default().into_parts();
         report
     };
     Ok(response(revision, &report, &checks, depth, per_node))
@@ -210,6 +211,11 @@ fn response(
 ) -> Value {
     let mut assumptions = assumptions(checks, depth, per_node);
     if !report.input_transforms.is_empty() {
+        if report.input_transforms_truncated {
+            assumptions.push(
+                "Additional HDR source frames were omitted from input_transforms.".to_owned(),
+            );
+        }
         assumptions.push("HDR input counts cover each decoded source frame before scaling, compositing or ROI selection. Channel counts use three channels per decoded pixel.".to_owned());
     }
     json!({

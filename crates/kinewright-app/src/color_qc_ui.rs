@@ -27,9 +27,10 @@ use eframe::egui;
 use kinewright_core::{
     Analysis, ClipId, ColorQcCheck, ColorQcReport, ColorQcRequest, DeliveryEncodeDepth,
     DeliveryLane, Document, EffectId, ExportCancellation, IncidentObservation, IncidentSubject,
-    InputTransformReport, MatteRegionDescription, MatteRegionScope, MediaError, NodeDomainReport,
-    QaSeverity, TimeCode, TimelineRevision, WorkingProof, WorkingProofMetadata, WorkingSpace,
-    delivery_color_for_depth, matte_coverage_statistics, measure_color_qc,
+    InputTransformEvidence, InputTransformReport, MatteRegionDescription, MatteRegionScope,
+    MediaError, NodeDomainReport, QaSeverity, TimeCode, TimelineRevision, WorkingProof,
+    WorkingProofMetadata, WorkingSpace, delivery_color_for_depth, matte_coverage_statistics,
+    measure_color_qc,
 };
 
 use crate::{
@@ -103,11 +104,11 @@ struct CachedProof {
 pub(crate) struct SharedProof {
     proof: Arc<WorkingProof>,
     domains: Option<Arc<[NodeDomainReport]>>,
-    inputs: Option<Arc<[InputTransformReport]>>,
+    inputs: Option<Arc<InputTransformEvidence>>,
 }
 
 impl SharedProof {
-    fn sdr((proof, inputs): (WorkingProof, Option<Vec<InputTransformReport>>)) -> Self {
+    fn sdr((proof, inputs): (WorkingProof, Option<InputTransformEvidence>)) -> Self {
         Self {
             proof: Arc::new(proof),
             domains: None,
@@ -416,7 +417,7 @@ impl Analysis for BaselineProofAnalysis {
         &self,
         document: Arc<Document>,
         at: TimeCode,
-    ) -> Result<(WorkingProof, Option<Vec<InputTransformReport>>), MediaError> {
+    ) -> Result<(WorkingProof, Option<InputTransformEvidence>), MediaError> {
         if at != self.key.frame || !Arc::ptr_eq(&document, &self.document) {
             return self
                 .inner
@@ -429,10 +430,7 @@ impl Analysis for BaselineProofAnalysis {
         })?;
         let mut baseline = self.baseline.lock().unwrap_or_else(PoisonError::into_inner);
         *baseline = Some(shared.proof.metadata.clone());
-        Ok((
-            (*shared.proof).clone(),
-            shared.inputs.map(|rows| rows.to_vec()),
-        ))
+        Ok(((*shared.proof).clone(), shared.inputs.as_deref().cloned()))
     }
 
     fn probe(&self, path: &std::path::Path) -> Result<kinewright_core::MediaAsset, MediaError> {
@@ -1259,7 +1257,8 @@ fn measure_on_worker(
             .map_err(WorkerError::from)?;
         let mut report =
             measure_color_qc(&proof, &request).map_err(|error| WorkerError::Media(error.into()))?;
-        report.input_transforms = inputs.unwrap_or_default().to_vec();
+        (report.input_transforms, report.input_transforms_truncated) =
+            inputs.as_deref().cloned().unwrap_or_default().into_parts();
         (report, proof.metadata.clone())
     };
     Ok(Box::new(ColorQcMeasurement {
@@ -1568,7 +1567,11 @@ const fn delivery_depth_label(depth: DeliveryEncodeDepth) -> &'static str {
 pub(crate) fn color_qc_sections(ui: &mut egui::Ui, measurement: &ColorQcMeasurement) {
     let report = &measurement.report;
     region_line(ui, report);
-    input_section(ui, &report.input_transforms);
+    input_section(
+        ui,
+        &report.input_transforms,
+        report.input_transforms_truncated,
+    );
     range_section(ui, report);
     gamut_section(ui, report);
     skin_section(
@@ -1582,11 +1585,17 @@ pub(crate) fn color_qc_sections(ui: &mut egui::Ui, measurement: &ColorQcMeasurem
     provenance_footer(ui, measurement);
 }
 
-fn input_section(ui: &mut egui::Ui, inputs: &[InputTransformReport]) {
+fn input_section(ui: &mut egui::Ui, inputs: &[InputTransformReport], truncated: bool) {
     if inputs.is_empty() {
         return;
     }
     section_heading(ui, "HDR INPUTS");
+    if truncated {
+        ui.colored_label(
+            color::STATUS_WARNING,
+            format!("Partial list · {} source frames", inputs.len()),
+        );
+    }
     for row in inputs {
         ui.label(format!(
             "Asset {} · frame {} · {} source pixels",

@@ -95,7 +95,10 @@ fn contributions_with_baseline(
     let (baseline_proof, inputs) =
         analysis.working_proof_with_inputs_for_document(Arc::clone(document), at)?;
     let mut baseline = measure_color_qc(&baseline_proof, request).map_err(MediaError::ColorQc)?;
-    baseline.input_transforms = inputs.unwrap_or_default();
+    (
+        baseline.input_transforms,
+        baseline.input_transforms_truncated,
+    ) = inputs.unwrap_or_default().into_parts();
     let baseline_range = baseline.range.clamped_basis_points;
     let baseline_gamut = baseline.gamut.out_of_gamut_basis_points;
 

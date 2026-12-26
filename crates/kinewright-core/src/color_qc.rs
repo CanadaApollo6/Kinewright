@@ -671,6 +671,9 @@ pub struct ColorQcReport {
     /// Each row counts its entire source raster, independently of the QC region.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_transforms: Vec<crate::InputTransformReport>,
+    /// Additional distinct HDR source frames were read during the proof.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub input_transforms_truncated: bool,
     pub exceptions: Vec<ColorQcException>,
     /// No `Error`-severity exception. Warnings do not clear it: a blown
     /// highlight is frequently a deliberate creative choice, while a mis-tagged
@@ -998,6 +1001,7 @@ pub fn measure_color_qc(
         tags,
         nodes: None,
         input_transforms: Vec::new(),
+        input_transforms_truncated: false,
         exceptions: Vec::new(),
         technical_pass: true,
         evidence_only: true,

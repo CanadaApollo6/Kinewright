@@ -17,7 +17,7 @@ use kinewright_core::{
     AudioRepairReport, AudioRepairRequest, BeatStatus, ClipContent, ClipId, CompositeShot,
     DeliveryAudioVerification, DeliveryVerification, DeliveryVerificationRequest, Document,
     EffectId, Export, ExportCancellation, ExportReport, ExportSettings, FrameStamp,
-    InputTransformReport, LiveAudioChange, LoudnessSnapshot, LoudnessTarget, LutAvailabilityKind,
+    InputTransformEvidence, LiveAudioChange, LoudnessSnapshot, LoudnessTarget, LutAvailabilityKind,
     LutAvailabilityStatus, MATTE_COVERAGE_ENCODING, MATTE_COVERAGE_SCALE, MatteParams, MatteProof,
     MatteProofError, MatteProofMetadata, MediaAsset, MediaAvailabilityKind,
     MediaAvailabilityStatus, MediaCacheClearResult, MediaCacheFamily, MediaCacheFamilyStatus,
@@ -2543,10 +2543,10 @@ impl Analysis for SessionMedia {
         &self,
         document: Arc<Document>,
         at: TimeCode,
-    ) -> Result<(WorkingProof, Option<Vec<InputTransformReport>>), MediaError> {
-        let mut inputs = InputReports::new();
+    ) -> Result<(WorkingProof, Option<InputTransformEvidence>), MediaError> {
+        let mut inputs = InputReports::default();
         let (proof, _) = self.working_proof(&document, at, false, Some(&mut inputs))?;
-        Ok((proof, Some(inputs.into_values().collect())))
+        Ok((proof, Some(inputs)))
     }
 
     fn working_proof_with_domains_for_document(
@@ -4951,7 +4951,7 @@ mod tests {
         let (proof, rows) = engine
             .working_proof_with_inputs_for_document(Arc::clone(&document), TimeCode::ZERO)
             .unwrap();
-        assert_eq!(rows, Some(vec![]));
+        assert_eq!(rows, Some(InputReports::default()));
         assert_eq!(
             proof,
             engine

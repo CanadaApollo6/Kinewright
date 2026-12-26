@@ -56,7 +56,11 @@ fn measured(session: &SessionMedia, document: &Document, at: i64) -> Vec<InputTr
         proof,
         session.working_proof_for_document(document, at).unwrap()
     );
-    reports.expect("the production proof must report HDR input conversions")
+    let (rows, truncated) = reports
+        .expect("the production proof must report HDR input conversions")
+        .into_parts();
+    assert!(!truncated);
+    rows
 }
 
 #[test]
@@ -167,7 +171,7 @@ fn cc8_input_proof_follows_cached_pictures_across_seeks_and_interpretations() {
         .unwrap();
     let seeks = renderer.video_seek_count();
     let mut read = |doc: &Document, at: i64| {
-        let mut rows = InputReports::new();
+        let mut rows = InputReports::default();
         let (image, _) = renderer
             .render_working_report(
                 doc,
@@ -178,11 +182,7 @@ fn cc8_input_proof_follows_cached_pictures_across_seeks_and_interpretations() {
                 Some(&mut rows),
             )
             .unwrap();
-        (
-            rows.into_values().collect::<Vec<_>>(),
-            image,
-            renderer.video_seek_count(),
-        )
+        (rows.into_parts().0, image, renderer.video_seek_count())
     };
     let (bright, clipped, after) = read(&doc, 1);
     assert_eq!(after, seeks);
@@ -268,4 +268,27 @@ fn cc8_input_proof_reports_both_blend_samples_and_distinct_assets() {
             }
         ]
     );
+}
+
+#[test]
+fn cc8_input_rows_stay_bounded_and_in_source_order_across_repeats() {
+    use crate::render::InputReports;
+    let limit = i64::try_from(InputReports::LIMIT).unwrap();
+    let mut reports = InputReports::default();
+    for frame in (1..=limit).rev() {
+        reports.record(row(frame));
+        reports.record(row(frame));
+    }
+    let (at_limit, truncated) = reports.clone().into_parts();
+    assert!(!truncated);
+    assert_eq!(at_limit, (1..=limit).map(row).collect::<Vec<_>>());
+    // New low keys displace higher keys. A repeated high key stays omitted.
+    reports.record(row(0));
+    for frame in limit..=10_000 {
+        reports.record(row(frame));
+        reports.record(row(1));
+    }
+    let (subset, truncated) = reports.into_parts();
+    assert!(truncated);
+    assert_eq!(subset, (0..limit).map(row).collect::<Vec<_>>());
 }

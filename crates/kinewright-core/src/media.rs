@@ -694,6 +694,42 @@ pub struct InputTransformReport {
     pub clamped_luma_pixels: u64,
 }
 
+/// Native pictures contributing to one SDR proof. Keep the first 64
+/// distinct (asset, source frame) pairs in identifier order even if the
+/// renderer traverses their layers in another order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InputTransformEvidence {
+    rows: Vec<InputTransformReport>,
+    truncated: bool,
+}
+
+impl InputTransformEvidence {
+    pub const LIMIT: usize = 64;
+
+    pub fn record(&mut self, report: InputTransformReport) {
+        let key = (report.asset, report.source_frame);
+        let Err(index) = self
+            .rows
+            .binary_search_by_key(&key, |row| (row.asset, row.source_frame))
+        else {
+            return;
+        };
+        if self.rows.len() == Self::LIMIT {
+            self.truncated = true;
+            if index == Self::LIMIT {
+                return;
+            }
+            self.rows.pop();
+        }
+        self.rows.insert(index, report);
+    }
+
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<InputTransformReport>, bool) {
+        (self.rows, self.truncated)
+    }
+}
+
 /// The input and reference interval measured by an HDR working proof.
 #[derive(
     Debug,
@@ -2659,6 +2695,7 @@ pub trait Analysis: Send + Sync {
     }
     /// Report the HDR inputs converted to SDR in this proof render, once per
     /// asset and requested source frame, including conversions with zero counts.
+    /// A truncated report still describes only the retained source frames.
     /// An empty list means no conversions ran. Backends without measurement
     /// return the ordinary proof and `None`.
     ///
@@ -2669,7 +2706,7 @@ pub trait Analysis: Send + Sync {
         &self,
         document: Arc<Document>,
         at: TimeCode,
-    ) -> Result<(WorkingProof, Option<Vec<InputTransformReport>>), MediaError> {
+    ) -> Result<(WorkingProof, Option<InputTransformEvidence>), MediaError> {
         self.working_proof_for_document(document, at)
             .map(|proof| (proof, None))
     }

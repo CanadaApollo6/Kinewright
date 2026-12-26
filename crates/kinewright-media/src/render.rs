@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     path::Path,
     slice,
     sync::{
@@ -834,7 +834,7 @@ fn source_times(source: &TimelineSource) -> impl Iterator<Item = i64> + use<> {
 
 /// One proof's actual reads, in stable source order. A frame requested by
 /// several layers counts once. A layer mixing two frames requests both.
-pub(crate) type InputReports = BTreeMap<(AssetId, TimeCode), InputTransformReport>;
+pub(crate) type InputReports = kinewright_core::InputTransformEvidence;
 
 struct VideoSource {
     decoder: VideoDecoder,
@@ -2432,17 +2432,15 @@ impl FrameRenderer {
         if let Some(reports) = reports
             && input.converts_hdr_to_sdr()
         {
-            reports
-                .entry((asset, source_at))
-                .or_insert(InputTransformReport {
-                    asset,
-                    source_frame: source_at,
-                    decoded_pixels: u64::from(frame.width) * u64::from(frame.height),
-                    below_black_channels: counts.below_black_channels,
-                    clipped_channels: counts.clipped_channels,
-                    compressed_pixels: counts.compressed_pixels,
-                    clamped_luma_pixels: counts.clamped_luma_pixels,
-                });
+            reports.record(InputTransformReport {
+                asset,
+                source_frame: source_at,
+                decoded_pixels: u64::from(frame.width) * u64::from(frame.height),
+                below_black_channels: counts.below_black_channels,
+                clipped_channels: counts.clipped_channels,
+                compressed_pixels: counts.compressed_pixels,
+                clamped_luma_pixels: counts.clamped_luma_pixels,
+            });
         }
         self.touch_source(slot_key);
         self.reserve_for(0, None);
