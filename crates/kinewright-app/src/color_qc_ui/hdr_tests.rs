@@ -516,3 +516,256 @@ fn studio_cache_hits_revalidate_on_the_worker_and_revoke_on_paint() {
     assert!(held.upgrade().is_none());
     in1_shutdown(&mut app);
 }
+
+fn studio_dialog(document: Document) -> (TempDirectory, KinewrightApp, egui::Context) {
+    use kinewright_media::owned_io::{ManifestFonts, PlaybackInputs};
+    let (root, mut app, ctx) = dialog(document);
+    let inputs = PlaybackInputs::admit(
+        Arc::clone(&app.focused().document),
+        BTreeMap::new(),
+        Arc::default(),
+        Arc::new(()),
+        ManifestFonts::bind([]),
+    )
+    .unwrap();
+    app.focused_mut().studio.manual_inputs = Some(Arc::new(inputs));
+    (root, app, ctx)
+}
+
+fn program(app: &mut KinewrightApp, ctx: &egui::Context) -> String {
+    let out = ctx.run_ui(egui::RawInput::default(), |ui| app.program_viewer(ui, 200.));
+    theme::painted_text(&out).join("\n")
+}
+
+#[test]
+fn frozen_selection_withholds_manual_qc_in_both_working_spaces() {
+    let fixtures = crate::studio::tests::fixtures();
+    for context in [ColorContext::hdr_rec2020(), ColorContext::sdr_rec709()] {
+        let (_root, mut app, ctx) = studio_dialog(Document {
+            color_context: context,
+            ..white()
+        });
+        let revision = app.focused().revision;
+        measure(&mut app, &ctx);
+        assert!(app.color_qc.current.is_some());
+        app.install_studio_context(Arc::clone(&fixtures.contexts[0]))
+            .unwrap();
+        let shown = draw(&mut app, &ctx);
+        assert!(app.color_qc.current.is_none(), "{shown}");
+        click(&mut app, &ctx, "Measure current frame");
+        let session = app.focused();
+        app.request_color_qc_measurement(
+            session.screen_id(),
+            revision.0,
+            session.position,
+            None,
+            None,
+        );
+        assert_eq!(app.color_qc.spawned_workers(), 1);
+        app.return_to_current_edit();
+        assert_eq!(revision, app.focused().revision);
+        measure(&mut app, &ctx);
+        assert!(app.color_qc.current.is_some());
+        in1_shutdown(&mut app);
+    }
+}
+
+#[test]
+fn frozen_selection_retires_undrained_qc_and_mask_even_with_dialog_closed() {
+    use crate::preview_ui::{QcMaskConditions, QcMaskKey, QcMaskStatus, QcMaskView};
+
+    let fixtures = crate::studio::tests::fixtures();
+    let (_root, mut app, ctx) = studio_dialog(white());
+    let session = app.focused();
+    let key = QcMaskKey {
+        session_id: session.screen_id(),
+        revision: session.revision.0,
+        frame: session.position,
+    };
+    click(&mut app, &ctx, "Measure current frame");
+    app.color_qc.open = false;
+    app.qc_mask.set_view(QcMaskView::Clipping);
+    program(&mut app, &ctx);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !app.color_qc.active.as_ref().unwrap().is_finished() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(app.color_qc.is_pending() && app.qc_mask.is_pending());
+    app.install_studio_context(Arc::clone(&fixtures.contexts[0]))
+        .unwrap();
+    draw(&mut app, &ctx);
+    assert!(!app.qc_mask.is_pending());
+    assert!(!app.color_qc.is_pending());
+    app.return_to_current_edit();
+    let revision = app.focused().revision;
+    assert_eq!(revision.0, key.revision);
+    app.color_qc.poll(revision);
+    app.qc_mask.poll(revision);
+    app.color_qc.open = true;
+    assert!(!draw(&mut app, &ctx).contains("Frame estimate"));
+    assert_ne!(
+        app.qc_mask.status(key, QcMaskConditions::default()),
+        QcMaskStatus::Ready
+    );
+    assert!(measure(&mut app, &ctx).contains("Frame estimate"));
+    in1_shutdown(&mut app);
+}
+
+fn mask_key(app: &KinewrightApp) -> crate::preview_ui::QcMaskKey {
+    let session = app.focused();
+    crate::preview_ui::QcMaskKey {
+        session_id: session.screen_id(),
+        revision: session.revision.0,
+        frame: session.position,
+    }
+}
+
+fn finish_mask(app: &mut KinewrightApp, ctx: &egui::Context) -> (String, Vec<[u8; 4]>) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.qc_mask.is_pending() {
+        assert!(Instant::now() < deadline);
+        app.qc_mask.poll(app.focused().revision);
+        thread::sleep(Duration::from_millis(2));
+    }
+    let output = ctx.run_ui(egui::RawInput::default(), |ui| app.program_viewer(ui, 200.));
+    let text = theme::painted_text(&output).join(" ");
+    let texture = app
+        .qc_mask
+        .texture_for(mask_key(app))
+        .unwrap_or_else(|| panic!("{text}"));
+    let (_, upload) = output
+        .textures_delta
+        .set
+        .iter()
+        .find(|(id, _)| *id == texture.id())
+        .expect("fresh mask");
+    let egui::ImageData::Color(image) = &upload.image;
+    (
+        text,
+        image.pixels.iter().map(|pixel| pixel.to_array()).collect(),
+    )
+}
+
+#[test]
+fn studio_mask_joins_the_inflight_working_proof_and_rebinds_on_renewal() {
+    use crate::preview_ui::{QC_MASK_UNDER_RANGE_COLOR, QcMaskView};
+    use kinewright_media::owned_io::{ManifestFonts, PlaybackInputs};
+
+    let (_root, mut app, ctx) = studio_dialog(white());
+    let document = Arc::clone(app.focused().view());
+    let cache = Arc::clone(&app.working_proof_cache);
+    let binding = hdr::Source::for_session(app.focused());
+    let key = mask_key(&app);
+    let frame = WorkingProofKey {
+        session_id: key.session_id,
+        revision: key.revision,
+        frame: key.frame,
+    };
+    let analysis = app.focused().analysis();
+    let (started, running) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let producer = thread::spawn(move || {
+        cache
+            .proof_with(frame, Some(&binding), || {
+                let mut proof = analysis.working_proof_for_document(document, frame.frame)?;
+                proof.image.pixels[0] = -0.5;
+                started.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(proof)
+            })
+            .unwrap()
+    });
+    running.recv_timeout(Duration::from_secs(30)).unwrap();
+    app.qc_mask.set_view(QcMaskView::Clipping);
+    program(&mut app, &ctx);
+    assert!(app.qc_mask.is_pending());
+    release.send(()).unwrap();
+    let proof = producer.join().unwrap();
+    let (_, pixels) = finish_mask(&mut app, &ctx);
+    assert_eq!(pixels[0], QC_MASK_UNDER_RANGE_COLOR);
+    assert_ne!(pixels[1], QC_MASK_UNDER_RANGE_COLOR);
+    measure(&mut app, &ctx);
+    assert_eq!(
+        app.color_qc
+            .current_hdr()
+            .unwrap()
+            .report
+            .working_gamut
+            .out_of_gamut_pixel_count,
+        1
+    );
+    assert!(Arc::ptr_eq(
+        &proof,
+        &app.working_proof_cache.cached_proof().unwrap()
+    ));
+
+    let inputs = PlaybackInputs::admit(
+        Arc::clone(app.focused().view()),
+        BTreeMap::new(),
+        Arc::default(),
+        Arc::new(()),
+        ManifestFonts::bind([]),
+    )
+    .unwrap();
+    app.focused_mut().studio.manual_inputs = Some(Arc::new(inputs));
+    program(&mut app, &ctx);
+    assert!(app.qc_mask.texture_for(key).is_none());
+    let (_, renewed) = finish_mask(&mut app, &ctx);
+    assert_ne!(renewed[0], QC_MASK_UNDER_RANGE_COLOR);
+    assert!(!Arc::ptr_eq(
+        &proof,
+        &app.working_proof_cache.cached_proof().unwrap()
+    ));
+    in1_shutdown(&mut app);
+}
+
+#[test]
+fn hdr_mask_uses_the_working_gamut_and_selected_delivery_clips() {
+    use crate::preview_ui::{QC_MASK_OVER_RANGE_COLOR, QC_MASK_UNDER_RANGE_COLOR, QcMaskView};
+    let (_root, mut app, ctx) = dialog(white());
+    let document = Arc::clone(app.focused().view());
+    let source = hdr::Source::for_session(app.focused());
+    let mask = mask_key(&app);
+    let key = WorkingProofKey {
+        session_id: mask.session_id,
+        revision: mask.revision,
+        frame: mask.frame,
+    };
+    app.working_proof_cache
+        .proof_with(key, Some(&source), || {
+            let mut proof = app
+                .focused()
+                .analysis()
+                .working_proof_for_document(document, key.frame)?;
+            proof.image.pixels[..16].copy_from_slice(&[
+                2., 2., 2., 1., 5., 5., 5., 1., -0.1, 0.5, 0.5, 1., 1.25, 0., 0., 1.,
+            ]);
+            Ok(proof)
+        })
+        .unwrap();
+    app.qc_mask.set_view(QcMaskView::Clipping);
+    for (lane, clips) in [("SDR · 8-bit", 1), ("YouTube HLG · 10-bit", 0)] {
+        click(&mut app, &ctx, lane);
+        measure(&mut app, &ctx);
+        let report = &app.color_qc.current_hdr().unwrap().report;
+        assert_eq!(report.eetf_clipped_pixels, clips);
+        assert_eq!(report.working_gamut.out_of_gamut_pixel_count, 1);
+        program(&mut app, &ctx);
+        assert!(app.qc_mask.texture_for(mask).is_none());
+        let (labels, pixels) = finish_mask(&mut app, &ctx);
+        assert_eq!(
+            pixels[0][0], pixels[0][1],
+            "legal HDR highlight {:?}",
+            pixels[0]
+        );
+        assert_eq!(pixels[2], QC_MASK_UNDER_RANGE_COLOR);
+        assert_eq!(pixels[3][0], pixels[3][1]);
+        assert_eq!(pixels[1] == QC_MASK_OVER_RANGE_COLOR, clips == 1);
+        assert!(
+            !labels.contains("SDR preview") && !labels.contains("Rec.709 gamut"),
+            "{labels}"
+        );
+    }
+    in1_shutdown(&mut app);
+}
