@@ -1,6 +1,8 @@
 use super::*;
 use kinewright_core::{AudioEdit, Operation, SampleGain};
 
+mod history;
+
 fn fixture(source: &Path, lookahead: bool) -> Document {
     let fps = Rational::new(30_000, 1001).unwrap();
     let mut doc = impulse_document(source, fps);
@@ -741,7 +743,12 @@ fn device_clock_tail_trim_preserves_impulses_and_gain() {
         assert_eq!(whole.len(), 147 * 2);
         edit(&mut doc, 1, AudioEdit::Trim { source: 1..161 });
         check_pcm(&playback(&doc, 0, 44_100), &whole);
-        if !shaped {
+        if shaped {
+            // Device samples 145 and 146 are edit samples 157 and 158.
+            let a = -0.75 * (3.0 / 9.0);
+            let b = 0.125 * (2.0 / 9.0);
+            check_pcm(&whole[145 * 2..], &[a, -a, b, -b]);
+        } else {
             check_pcm(&whole, &pcm[2..148 * 2]);
         }
         edit(&mut doc, 1, AudioEdit::Trim { source: 1..160 });
