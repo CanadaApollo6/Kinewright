@@ -158,7 +158,7 @@ impl Inspector {
         }
     }
 
-    fn click(&mut self, name: &str) {
+    fn start_click(&mut self, name: &str) {
         self.frame(vec![]);
         let rows = texts(&self.frame(vec![]));
         let pos = rows
@@ -174,6 +174,48 @@ impl Inspector {
             .center();
         self.click_at(pos);
         self.settle();
+    }
+
+    fn finish_worker(&mut self) -> egui::FullOutput {
+        drop(std::mem::take(&mut self.app.media_workers));
+        let out = self.frame(vec![]);
+        self.settle();
+        out
+    }
+
+    fn click(&mut self, name: &str) {
+        self.start_click(name);
+        self.finish_worker();
+    }
+
+    fn assert_cursor(&mut self, expected: &str) {
+        let field = self.rect("sample_cursor");
+        let rows = texts(&self.frame(vec![]));
+        assert!(
+            rows.iter()
+                .any(|(text, rect)| text == expected && field.contains(rect.center())),
+            "expected cursor {expected} in {field:?}, got {rows:?}"
+        );
+    }
+
+    fn assert_changed(&mut self) -> egui::FullOutput {
+        drop(std::mem::take(&mut self.app.media_workers));
+        self.settle();
+        let out = self.frame(vec![]);
+        let rows = texts(&out);
+        assert!(
+            rows.iter()
+                .any(|(s, _)| s.contains("recording has changed")),
+            "{rows:?}"
+        );
+        out
+    }
+
+    fn replace_wav(&self, frames: usize) {
+        let path = &self.doc().media_pool[0].path;
+        let replacement = path.with_extension("replacement.wav");
+        std::fs::write(&replacement, wav_f32(&vec![0.5; 2 * frames], 48_000, 2)).unwrap();
+        std::fs::rename(replacement, path).unwrap();
     }
 
     fn rect(&mut self, name: &str) -> egui::Rect {
@@ -236,10 +278,18 @@ impl Drop for Inspector {
 fn sample_editor_converts_the_linked_recording_and_splits_twice_inside_one_frame() {
     let mut ui = Inspector::new(|_| {});
     let picture = ui.doc().tracks[0].clone();
+    let frames = ui.doc().tracks[1].clone();
     assert!(ui.doc().clip(AUDIO).unwrap().sample_audio().is_none());
     ui.convert();
     assert_eq!(ui.audio(0).source, 3203..7987);
     assert_eq!(ui.audio(0).decoded_frames, 7987);
+    ui.app.undo();
+    ui.settle();
+    assert_eq!(ui.doc().tracks[1], frames);
+    assert_eq!(ui.doc().tracks[0], picture);
+    ui.app.redo();
+    ui.settle();
+    assert_eq!(ui.audio(0).source, 3203..7987);
     ui.click("+1");
     ui.click("Split");
     ui.click("Next");
@@ -319,7 +369,9 @@ fn sample_editor_moves_slips_trims_and_shapes_without_replacing_an_inherited_clo
         ]
     );
     ui.click("Prev key");
+    ui.assert_cursor("3220");
     ui.click("Next key");
+    ui.assert_cursor("3224");
     ui.click("Delete key");
     assert_eq!(ui.audio(0).envelope().unwrap().gain, full.gain[..1]);
     ui.app.undo();
@@ -374,7 +426,7 @@ fn sample_editor_rejects_invalid_bounds_and_playback_without_losing_focus_or_aud
 fn sample_editor_skips_a_late_conversion_after_selection_or_revision_changes() {
     for change_selection in [true, false] {
         let mut ui = Inspector::new(|_| {});
-        ui.click("Edit in samples");
+        ui.start_click("Edit in samples");
         if change_selection {
             ui.app.focused_mut().selected_clip = Some(AUDIO);
         } else {
@@ -483,10 +535,9 @@ fn sample_editor_loop_targets_the_containing_frame_and_leaves_the_transport_in_p
 fn sample_editor_rejects_incompatible_frame_fades_without_changing_the_clip() {
     let mut ui = Inspector::new(|doc| doc.tracks[1].clips[0].audio_fade_in_frames = TimeCode(1));
     let original = ui.doc().tracks.clone();
-    ui.click("Edit in samples");
-    drop(std::mem::take(&mut ui.app.media_workers));
-    ui.frame(vec![]);
-    ui.settle();
+    ui.start_click("Edit in samples");
+    ui.finish_worker();
+    ui.finish_worker();
     let rows = texts(&ui.frame(vec![]));
     assert!(
         rows.iter().any(|(s, _)| s.contains("frame fades")),
@@ -499,9 +550,9 @@ fn sample_editor_rejects_incompatible_frame_fades_without_changing_the_clip() {
 fn sample_editor_cancel_drops_a_pending_measurement_and_allows_a_retry() {
     let mut ui = Inspector::new(|_| {});
     let hold = ui.app.focused().legacy_media().unwrap().hold_work();
-    ui.click("Edit in samples");
+    ui.start_click("Edit in samples");
     hold.wait(1);
-    ui.click("Cancel");
+    ui.start_click("Cancel");
     drop(hold);
     drop(std::mem::take(&mut ui.app.media_workers));
     ui.frame(vec![]);
@@ -516,7 +567,7 @@ fn sample_editor_rejects_a_changed_recording() {
     let mut changed = Inspector::new(|doc| {
         doc.media_pool[0].source_fingerprint.content_sha256 = Some("a".repeat(64));
     });
-    changed.click("Edit in samples");
+    changed.start_click("Edit in samples");
     drop(std::mem::take(&mut changed.app.media_workers));
     let rows = texts(&changed.frame(vec![]));
     changed.settle();
@@ -575,28 +626,31 @@ fn sample_editor_uses_certified_audio_and_locks_the_frozen_studio_version() {
     assert_eq!(ui.doc().tracks, original);
 }
 
+fn paged_recording(doc: &mut Document) {
+    let mut samples = vec![0.; 57_023 * 2];
+    samples[51_204 * 2] = 0.5;
+    let asset = &mut doc.media_pool[0];
+    std::fs::write(&asset.path, wav_f32(&samples, 48_000, 2)).unwrap();
+    asset.source_fingerprint = kinewright_media::source_fingerprint(&asset.path).unwrap();
+    asset.duration = TimeCode(36);
+    for track in &mut doc.tracks {
+        track.clips[0].source_range.end = TimeCode(36);
+    }
+    doc.duration = TimeCode(36);
+    kinewright_core::Operation::EditSampleAudio {
+        clip: AUDIO,
+        edit: kinewright_core::AudioEdit::Convert {
+            decoded_frames: 57_023,
+        },
+    }
+    .apply(doc)
+    .unwrap();
+}
+
 #[test]
 fn sample_editor_pages_beyond_one_second_and_reads_the_requested_source_slice() {
-    let mut ui = Inspector::new(|doc| {
-        let mut samples = vec![0.; 57_023 * 2];
-        samples[51_204 * 2] = 0.5;
-        let asset = &mut doc.media_pool[0];
-        std::fs::write(&asset.path, wav_f32(&samples, 48_000, 2)).unwrap();
-        asset.source_fingerprint = kinewright_media::source_fingerprint(&asset.path).unwrap();
-        asset.duration = TimeCode(36);
-        for track in &mut doc.tracks {
-            track.clips[0].source_range.end = TimeCode(36);
-        }
-        doc.duration = TimeCode(36);
-        kinewright_core::Operation::EditSampleAudio {
-            clip: AUDIO,
-            edit: kinewright_core::AudioEdit::Convert {
-                decoded_frames: 57_023,
-            },
-        }
-        .apply(doc)
-        .unwrap();
-    });
+    let mut ui = Inspector::new(paged_recording);
+
     let rows = texts(&ui.frame(vec![]));
     assert!(rows.iter().any(|(s, _)| s == "48000 samples"));
     drop(std::mem::take(&mut ui.app.media_workers));
@@ -622,4 +676,127 @@ fn sample_editor_pages_beyond_one_second_and_reads_the_requested_source_slice() 
     ui.click_at(impulse);
     ui.click("Split");
     assert_eq!(ui.audio(1).source, 51_204..57_023);
+}
+
+#[test]
+fn sample_editor_drag_uses_the_release_sample_for_split() {
+    let mut ui = Inspector::new(converted);
+    for _ in 0..5 {
+        ui.click("+");
+    }
+    let plot = ui.rect("sample_wave").shrink(4.0);
+    let at = |offset: f32| egui::pos2(plot.left() + offset * plot.width() / 15.0, plot.center().y);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    ui.frame(vec![Event::PointerMoved(at(0.0)), button(at(0.0), true)]);
+    ui.frame(vec![Event::PointerMoved(at(1.0))]);
+    ui.frame(vec![Event::PointerMoved(at(2.0)), button(at(2.0), false)]);
+    ui.click("Split");
+    assert_eq!(ui.audio(0).source, 3203..3205);
+    assert_eq!(ui.audio(1).source, 3205..7987);
+}
+
+#[test]
+fn sample_editor_checks_again_when_consuming_a_completed_measurement() {
+    for frames in [4000, 7987] {
+        let mut ui = Inspector::new(|_| {});
+        let original = ui.doc().tracks.clone();
+        ui.start_click("Edit in samples");
+        drop(std::mem::take(&mut ui.app.media_workers));
+        ui.replace_wav(frames);
+        ui.frame(vec![]);
+        ui.finish_worker();
+        assert!(
+            ui.doc().clip(AUDIO).unwrap().sample_audio().is_none(),
+            "converted after replacement with {frames} frames"
+        );
+        assert_eq!(ui.doc().tracks, original);
+        ui.assert_changed();
+    }
+}
+
+fn has_waveform(out: &egui::FullOutput, plot: egui::Rect) -> bool {
+    out.shapes.iter().any(|s| {
+        matches!(&s.shape,
+            egui::Shape::LineSegment { points, stroke }
+            if stroke.color == crate::theme::color::ACCENT && plot.contains(points[0])
+        )
+    })
+}
+
+#[test]
+fn sample_editor_never_displays_a_replacement_on_the_next_waveform_page() {
+    for frames in [57_023, 4000] {
+        let mut ui = Inspector::new(paged_recording);
+        let plot = ui.rect("sample_wave");
+        assert!(has_waveform(&ui.finish_worker(), plot));
+        ui.replace_wav(frames);
+        ui.click("›");
+        ui.assert_cursor("51203");
+        let out = ui.finish_worker();
+        assert!(
+            !has_waveform(&out, plot),
+            "painted a replacement with {frames} frames"
+        );
+        ui.assert_changed();
+        ui.click("Split");
+        assert_eq!(ui.doc().tracks[1].clips.len(), 1);
+    }
+}
+
+#[test]
+fn sample_editor_rechecks_split_even_with_a_cached_verified_waveform() {
+    for frames in [4000, 7987] {
+        let mut ui = Inspector::new(converted);
+        ui.click("+1");
+        let plot = ui.rect("sample_wave");
+        assert!(has_waveform(&ui.finish_worker(), plot));
+        ui.replace_wav(frames);
+        ui.click("Split");
+        assert_eq!(
+            ui.doc().tracks[1].clips.len(),
+            1,
+            "split after replacement with {frames} frames"
+        );
+        assert!(!has_waveform(&ui.assert_changed(), plot));
+    }
+}
+
+#[test]
+fn sample_editor_drops_a_checked_split_when_its_target_or_access_changes() {
+    for change in ["selection", "revision", "session", "playing", "cancel"] {
+        let mut ui = Inspector::new(converted);
+        ui.click("+1");
+        let hold =
+            (change == "cancel").then(|| ui.app.focused().legacy_media().unwrap().hold_work());
+        ui.start_click("Split");
+        if let Some(hold) = &hold {
+            hold.wait(1);
+        } else {
+            drop(std::mem::take(&mut ui.app.media_workers));
+        }
+        assert_eq!(ui.doc().tracks[1].clips.len(), 1, "sent before check");
+        match change {
+            "selection" => ui.app.focused_mut().selected_clip = Some(AUDIO),
+            "revision" => {
+                ui.app
+                    .send_operations(vec![super::clip_audio_operation(AUDIO, -40, 0, 0)]);
+                ui.settle();
+                assert_eq!(ui.doc().clip(AUDIO).unwrap().audio_gain_tenth_db, -40);
+            }
+            "session" => ui.app.focused_mut().id += 1,
+            "playing" => ui.app.playing = true,
+            "cancel" => ui.start_click("Cancel"),
+            _ => unreachable!(),
+        }
+        drop(hold);
+        ui.finish_worker();
+        ui.app.playing = false;
+        ui.finish_worker();
+        assert_eq!(ui.doc().tracks[1].clips.len(), 1, "{change}");
+    }
 }
