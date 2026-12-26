@@ -301,11 +301,24 @@ impl ReviewLuma {
     }
 
     pub(crate) fn at(&self, pixel: [half::f16; 4]) -> Result<f32, MediaError> {
-        let [r, g, b] = self
-            .transform
-            .pixel(&pixel.map(half::f16::to_f32))
-            .map_err(kernel)?
-            .signal;
+        let [r, g, b, alpha] = pixel.map(f16::to_f32);
+        if !(0.0..=1.0).contains(&alpha) {
+            return Err(invalid(
+                "working_sample",
+                format!("alpha {alpha}"),
+                "finite alpha in [0, 1]",
+                ColorFailureKind::NonFiniteSample,
+            ));
+        }
+        // The decoder gives us straight colour. Match the opaque canvas's
+        // half-float store over black before applying the delivery transform.
+        let mut stored = [r, g, b, 1.0];
+        if alpha < 1.0 {
+            for value in &mut stored[..3] {
+                *value = f16::from_f32(*value * alpha).to_f32();
+            }
+        }
+        let [r, g, b] = self.transform.pixel(&stored).map_err(kernel)?.signal;
         let [yr, yg, yb] = self.weights;
         Ok((yr * r + yg * g + yb * b).clamp(0., 1.))
     }
