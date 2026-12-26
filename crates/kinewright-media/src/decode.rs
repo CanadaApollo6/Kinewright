@@ -16,6 +16,7 @@ use crate::{
     sha256::source_fingerprint_observed,
 };
 
+pub(crate) mod hdr_metadata;
 mod input;
 #[cfg(test)]
 mod input_tests;
@@ -87,6 +88,7 @@ pub(crate) fn probe_path_observed(
         }
     };
 
+    let mut hdr_source_metadata = Vec::new();
     let (fps, resolution, duration, color_description, kind) = if let Some(stream) = video {
         let timing = analyze_video_packets(
             path,
@@ -113,7 +115,7 @@ pub(crate) fn probe_path_observed(
         // one-frame video, exactly as before) so the audio never strands.
         let still =
             audio.is_none() && is_still_image_codec(decoder.id()) && timing.packet_count == 1;
-        if still {
+        let (fps, resolution, duration, kind) = if still {
             let orientation = crate::still_orientation::still_file_orientation(path);
             let rotation = orientation.map_or(rotation, |found| found.rotation);
             let resolution = rotation.display_dimensions(decoder.width(), decoder.height());
@@ -131,27 +133,13 @@ pub(crate) fn probe_path_observed(
                     resolution.1,
                 )));
             }
-            // G3: untagged stills keep the decoder-known range and matrix
-            // (PNG: full + RGB; JPEG: full + BT.601) — never reset to
-            // fully unknown. The unknown primaries/transfer still route
-            // them into the source-colour incident path, while the kept
-            // fields let the recovery refuse honestly (rule 37) instead
-            // of crushing full-range stills with a limited expansion.
-            let color_description = color_description_from_decoder(
-                &decoder,
-                negotiated_pixel_format(path, stream.index(), &probe_io),
-            );
             (
                 Rational::default(),
-                Some(resolution),
+                resolution,
                 TimeCode(1),
-                color_description,
                 MediaKind::Image,
             )
         } else {
-            let negotiated_pixel_format = negotiated_pixel_format(path, stream.index(), &probe_io);
-            let color_description =
-                color_description_from_decoder(&decoder, negotiated_pixel_format);
             let stream_duration =
                 timestamp_to_grid_ceil(stream.duration(), stream.time_base(), rate);
             let packet_duration = timing.duration.map_or(0, |duration| {
@@ -165,8 +153,21 @@ pub(crate) fn probe_path_observed(
                 container_duration
             });
             let resolution = rotation.display_dimensions(decoder.width(), decoder.height());
-            (rate, Some(resolution), duration, color_description, av_kind)
-        }
+            (rate, resolution, duration, av_kind)
+        };
+        hdr_source_metadata = hdr_metadata::stream_records(&stream);
+        let pixel_format = first_video_frame(path, stream.index(), &probe_io).map(|frame| {
+            hdr_metadata::append_first_frame(&mut hdr_source_metadata, &frame);
+            frame.format()
+        });
+        // G3: untagged stills keep the decoder-known range and matrix
+        // (PNG: full + RGB; JPEG: full + BT.601) — never reset to
+        // fully unknown. The unknown primaries/transfer still route
+        // them into the source-colour incident path, while the kept
+        // fields let the recovery refuse honestly (rule 37) instead
+        // of crushing full-range stills with a limited expansion.
+        let color_description = color_description_from_decoder(&decoder, pixel_format);
+        (fps, Some(resolution), duration, color_description, kind)
     } else {
         let rate = Rational::default();
         (
@@ -203,7 +204,7 @@ pub(crate) fn probe_path_observed(
         resolution,
         source_fingerprint,
         color_description,
-        hdr_source_metadata: Vec::new(),
+        hdr_source_metadata,
         assumed_from: None,
     })
 }
@@ -237,17 +238,17 @@ pub(crate) fn color_description_from_decoder(
     }
 }
 
-/// Return the pixel format negotiated by the first decoded frame.
+/// Probe the first decoded frame for its negotiated format and side data.
 ///
 /// Some codecs leave `AVCodecContext::pix_fmt` at `AV_PIX_FMT_NONE` until the
 /// first decoded frame. Probe-time color metadata uses the negotiated frame
 /// format when available and preserves `Unknown` when the stream never yields
 /// one.
-fn negotiated_pixel_format(
+fn first_video_frame(
     path: &Path,
     stream_index: usize,
     probe_io: &ProbeIo<'_>,
-) -> Option<ffmpeg::format::Pixel> {
+) -> Option<ffmpeg::frame::Video> {
     let mut input = probe_io.open(path).ok()?;
     let mut decoder = {
         let stream = input
@@ -264,17 +265,15 @@ fn negotiated_pixel_format(
         }
         decoder.send_packet(&packet).ok()?;
         match decoder.receive_frame(&mut frame) {
-            Ok(()) => return Some(frame.format()),
+            Ok(()) => return Some(frame),
             Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {}
             Err(_) => return None,
         }
     }
 
     decoder.send_eof().ok()?;
-    match decoder.receive_frame(&mut frame) {
-        Ok(()) => Some(frame.format()),
-        Err(_) => None,
-    }
+    decoder.receive_frame(&mut frame).ok()?;
+    Some(frame)
 }
 
 /// Score how completely the probe described the source rather than claiming

@@ -13,8 +13,10 @@ use std::{
 };
 
 use ffmpeg_next as ffmpeg;
-use kinewright_core::{ColorDescription, MediaKind, Rational, TimeCode};
+use kinewright_core::{ColorDescription, HdrMetadataRecord, MediaKind, Rational, TimeCode};
 use kinewright_hash::Sha256;
+
+use crate::decode::hdr_metadata;
 
 #[cfg(test)]
 pub(crate) use bridge::set_decoder_colour_numbers_for_test;
@@ -612,11 +614,18 @@ impl CertifiedSource {
         self.probe_with_cancellation(Some(cancel))
     }
 
-    #[allow(clippy::too_many_lines)]
     pub fn probe_with_cancellation(
         &self,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<CertifiedProbe, OwnedIoError> {
+        self.probe_with_metadata(cancel).map(|(probe, _)| probe)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn probe_with_metadata(
+        &self,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<(CertifiedProbe, Vec<HdrMetadataRecord>), OwnedIoError> {
         let mut input = CertifiedInput::open(self, cancel)?;
         let streams = input
             .format
@@ -678,6 +687,7 @@ impl CertifiedSource {
             (None, Some(_)) => MediaKind::Audio,
             (None, None) => return Err(decoder_error("no decodable audio or video streams")),
         };
+        let mut hdr_source_metadata = Vec::new();
         let mut result = CertifiedProbe {
             streams,
             duration_microseconds,
@@ -696,6 +706,7 @@ impl CertifiedSource {
             let time_base = stream.time_base();
             let stream_duration = stream.duration();
             let mut rotation = crate::decode::stream_rotation(&stream).map_err(decoder_error)?;
+            hdr_source_metadata = hdr_metadata::stream_records(&stream);
             let rate = [stream.avg_frame_rate(), stream.rate()]
                 .into_iter()
                 .find_map(|rate| {
@@ -727,6 +738,7 @@ impl CertifiedSource {
             let frame = video
                 .next_frame()?
                 .ok_or_else(|| decoder_error("video has no decoded frame"))?;
+            hdr_metadata::append_first_frame(&mut hdr_source_metadata, &frame);
             if still {
                 let mut cursor =
                     self.cursor_with_cancellation(video.input.avio.cursor().cancel.clone())?;
@@ -787,7 +799,7 @@ impl CertifiedSource {
         {
             return Err(decoder_error("missing or zero media duration/dimensions"));
         }
-        Ok(result)
+        Ok((result, hdr_source_metadata))
     }
 
     pub fn probe_asset(
@@ -796,7 +808,7 @@ impl CertifiedSource {
         locator: &std::path::Path,
         cancel: Arc<AtomicBool>,
     ) -> Result<kinewright_core::MediaAsset, OwnedIoError> {
-        let probe = self.probe(cancel)?;
+        let (probe, hdr_source_metadata) = self.probe_with_metadata(Some(cancel))?;
         let mut sha256 = String::with_capacity(64);
         for byte in self.0.identity.source_sha256 {
             write!(sha256, "{byte:02x}").expect("writing to a String cannot fail");
@@ -819,7 +831,7 @@ impl CertifiedSource {
                 byte_len: Some(self.0.identity.source_length),
             },
             color_description: probe.color_description,
-            hdr_source_metadata: Vec::new(),
+            hdr_source_metadata,
             assumed_from: None,
         })
     }
