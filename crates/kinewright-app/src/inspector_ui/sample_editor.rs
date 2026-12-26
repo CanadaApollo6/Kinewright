@@ -41,7 +41,6 @@ struct Measurement {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Target {
     session: u64,
-    review_generation: u64,
     timeline: CompositeId,
     selected: ClipId,
     recording: ClipId,
@@ -49,6 +48,7 @@ struct Target {
 
 struct View {
     target: Target,
+    review_generation: u64,
     revision: TimelineRevision,
     document: Weak<Document>,
     grant: Option<LegacyMediaGrant>,
@@ -61,7 +61,7 @@ struct View {
 
 enum Dispatch {
     Idle,
-    Checking { job: Job<Action>, interrupted: bool },
+    Checking(Job<Action>),
     Sent(CommandToken),
 }
 
@@ -154,6 +154,7 @@ impl View {
     fn open(
         project: &ProjectSession,
         target: Target,
+        review_generation: u64,
         clip: &Clip,
         previous: Option<&Self>,
     ) -> Self {
@@ -180,6 +181,7 @@ impl View {
         };
         Self {
             target,
+            review_generation,
             revision: project.revision,
             document: Arc::downgrade(project.view()),
             grant: project.legacy_media(),
@@ -353,12 +355,7 @@ impl KinewrightApp {
                 .map_err(|e| e.to_string())?;
             Ok(action)
         }) {
-            Ok(job) => {
-                view.dispatch = Dispatch::Checking {
-                    job,
-                    interrupted: false,
-                }
-            }
+            Ok(job) => view.dispatch = Dispatch::Checking(job),
             Err(error) => view.error = Some(error),
         }
     }
@@ -371,23 +368,18 @@ impl KinewrightApp {
         blocked: bool,
         refreshing: bool,
     ) {
-        let Dispatch::Checking { job, interrupted } = &mut view.dispatch else {
+        let Dispatch::Checking(job) = &mut view.dispatch else {
             return;
         };
         if blocked || cancel_requested(ui, "Checking source…") {
             view.dispatch = Dispatch::Idle;
             return;
         }
-        if refreshing {
-            *interrupted = true;
-            return;
-        }
-        if let Some(result) = job.poll(self, asset) {
-            let recheck = *interrupted;
+        // Both the edit and the availability refresh verify this recording.
+        // Wait for both results without restarting a long fingerprint read.
+        if !refreshing && let Some(result) = job.poll(self, asset) {
             view.dispatch = Dispatch::Idle;
             match result {
-                // A cached availability refresh can outlive a completed source check.
-                Ok(action) if recheck => self.check_sample_edit(ui.ctx(), view, asset, action),
                 Ok(action) => self.submit_sample_edit(view, action),
                 Err(error) => view.error = Some(error),
             }
@@ -432,7 +424,6 @@ impl KinewrightApp {
         let project = self.focused();
         let target = Target {
             session: project.id,
-            review_generation: self.branch_review_generation,
             timeline: project.open_timeline(),
             selected,
             recording: clip.id,
@@ -443,9 +434,22 @@ impl KinewrightApp {
             .take()
             .filter(|view| view.target == target);
         let project = self.focused();
+        let generation = self.branch_review_generation;
         match previous {
-            Some(view) if view.current(project) => view,
-            old => View::open(project, target, clip, old.as_ref()),
+            Some(mut view) if view.current(project) => {
+                if view.review_generation != generation {
+                    view.review_generation = generation;
+                    if matches!(view.dispatch, Dispatch::Checking(_)) {
+                        view.dispatch = Dispatch::Idle;
+                    }
+                    match &mut view.state {
+                        State::Frames(job) => *job = None,
+                        State::Samples(_, wave) => wave.discard_read(),
+                    }
+                }
+                view
+            }
+            old => View::open(project, target, generation, clip, old.as_ref()),
         }
     }
 
@@ -483,9 +487,7 @@ impl KinewrightApp {
             .push_id(("sample", view.target, view.revision), |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(space::ONE, space::HALF);
                 match (&mut view.state, clip.sample_audio()) {
-                    (State::Frames(_), None)
-                        if matches!(view.dispatch, Dispatch::Checking { .. }) =>
-                    {
+                    (State::Frames(_), None) if matches!(view.dispatch, Dispatch::Checking(_)) => {
                         Ok(None)
                     }
                     (State::Frames(job @ Some(_)), None) if refreshing && !looping => {

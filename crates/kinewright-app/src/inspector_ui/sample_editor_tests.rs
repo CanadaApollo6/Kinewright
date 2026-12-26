@@ -510,7 +510,13 @@ fn sample_editor_loop_targets_the_containing_frame_and_leaves_the_transport_in_p
     });
     ui.enter("sample_cursor", "6406");
     ui.click("+");
+    ui.click("+");
     ui.assert_cursor("6406");
+    assert!(
+        texts(&ui.frame(vec![]))
+            .iter()
+            .any(|(s, _)| s == "299 samples")
+    );
     ui.click("Loop");
     assert!(ui.app.edit_loop.is_some(), "{}", ui.app.status);
     assert!(!ui.app.playing);
@@ -531,6 +537,11 @@ fn sample_editor_loop_targets_the_containing_frame_and_leaves_the_transport_in_p
     ui.click("Stop loop");
     assert!(ui.app.edit_loop.is_none());
     ui.assert_cursor("6406");
+    assert!(
+        texts(&ui.frame(vec![]))
+            .iter()
+            .any(|(s, _)| s == "299 samples")
+    );
     ui.click("Split");
     assert_eq!(ui.audio(1).at, 6406);
     assert_eq!(ui.app.focused().position, TimeCode(2));
