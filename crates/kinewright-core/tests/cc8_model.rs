@@ -707,6 +707,7 @@ fn colour_incidents_only_offer_operations_with_typed_recovery_evidence() {
     let node = OpError::UnsupportedColorNodeDomain {
         node: "matte_qualifier",
         qualifier_animated: false,
+        disable_in: Some(MAIN_TIMELINE),
         clip: ClipId(7),
         effect: EffectId(8),
         space: WorkingSpace::Hdr2020,

@@ -57,6 +57,7 @@ pub(crate) fn validate_qualifier(
             return Err(OpError::UnsupportedColorNodeDomain {
                 node: "matte_qualifier",
                 qualifier_animated: effect.keyframes.contains_key("matte_qualifier_enabled"),
+                disable_in: None,
                 clip: clip.id,
                 effect: effect.id,
                 space: WorkingSpace::Hdr2020,

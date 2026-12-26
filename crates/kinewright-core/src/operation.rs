@@ -920,9 +920,7 @@ pub(crate) fn apply_validated_step(
         } else {
             None
         };
-    apply_unchecked(operation, candidate)?;
-    candidate.recompute_duration()?;
-    validate_document(candidate)?;
+    apply_and_validate(operation, candidate)?;
     Ok(before.map(|(clips, mut tracks)| {
         let kept: std::collections::BTreeSet<_> =
             candidate.every_track().map(|track| track.id).collect();
@@ -984,13 +982,33 @@ fn identity_effect(
     }
 }
 
+fn apply_and_validate(operation: &Operation, candidate: &mut Document) -> Result<(), OpError> {
+    apply_unchecked(operation, candidate)?;
+    candidate.recompute_duration()?;
+    validate_document(candidate).map_err(|mut error| {
+        // A context change leaves every clip and effect in place on rollback.
+        if let OpError::UnsupportedColorNodeDomain {
+            clip,
+            qualifier_animated: false,
+            disable_in,
+            ..
+        } = &mut error
+            && matches!(operation.edit(), Operation::SetColorContext { .. })
+        {
+            // A bare edit addresses the open timeline. InComposite only accepts shots.
+            *disable_in = candidate.timeline_of_clip(*clip).filter(|owner| {
+                *owner != crate::MAIN_TIMELINE || candidate.timeline_id() == *owner
+            });
+        }
+        error
+    })
+}
+
 impl ApplyOp for Operation {
     fn apply(&self, doc: &mut Document) -> Result<(), OpError> {
         validate_document(doc)?;
         let mut candidate = doc.clone();
-        apply_unchecked(self, &mut candidate)?;
-        candidate.recompute_duration()?;
-        validate_document(&candidate)?;
+        apply_and_validate(self, &mut candidate)?;
         *doc = candidate;
         Ok(())
     }
@@ -1013,6 +1031,8 @@ pub enum OpError {
         effect: EffectId,
         node: &'static str,
         qualifier_animated: bool,
+        /// Timeline where a static disable still targets this effect after the step rolls back.
+        disable_in: Option<CompositeId>,
         space: crate::WorkingSpace,
         supported: crate::WorkingSpace,
     },

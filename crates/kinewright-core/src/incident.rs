@@ -1014,6 +1014,9 @@ pub enum IncidentEvidence {
         frame: Option<crate::TimeCode>,
         clip: Option<ClipId>,
         effect: Option<EffectId>,
+        /// The timeline to address after the rejected edit or plan rolls back.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disable_in: Option<crate::CompositeId>,
         op_number: Option<usize>,
     },
     /// A CC1 source-colour refusal on the managed decode path.
@@ -1526,6 +1529,7 @@ impl IncidentObservation {
                 frame: None,
                 clip: None,
                 effect: None,
+                disable_in: None,
                 op_number: None,
             },
             OpError::UnsupportedColorNodeDomain {
@@ -1533,6 +1537,7 @@ impl IncidentObservation {
                 effect,
                 node,
                 qualifier_animated,
+                disable_in,
                 space,
                 supported,
             } => IncidentEvidence::ColorManagement {
@@ -1548,6 +1553,7 @@ impl IncidentObservation {
                 frame: None,
                 clip: Some(*clip),
                 effect: Some(*effect),
+                disable_in: *disable_in,
                 op_number: None,
             },
             _ => IncidentEvidence::OpError {
@@ -1614,8 +1620,16 @@ impl IncidentObservation {
                     message.clone_from(&observation.observed);
                 }
                 IncidentEvidence::ColorManagement {
-                    op_number: number, ..
-                } => *number = Some(*op_number),
+                    op_number: number,
+                    disable_in,
+                    ..
+                } => {
+                    *number = Some(*op_number);
+                    // Earlier steps may have created, moved or keyed this effect.
+                    if *op_number > 1 {
+                        *disable_in = None;
+                    }
+                }
                 _ => unreachable!("operation producer always carries edit evidence"),
             }
             return observation;
@@ -1807,6 +1821,7 @@ impl IncidentObservation {
                     frame: location.as_ref().and_then(|at| at.frame),
                     clip: None,
                     effect: None,
+                    disable_in: None,
                     op_number: None,
                 },
                 revision,
@@ -2898,6 +2913,7 @@ pub fn deterministic_recovery(
             reason,
             clip,
             effect,
+            disable_in,
             ..
         } = evidence
         else {
@@ -2916,7 +2932,8 @@ pub fn deterministic_recovery(
                     effect: *effect,
                     name: "matte_qualifier_enabled".into(),
                     value: crate::ParamValue::Integer(0),
-                },
+                }
+                .inside((*disable_in)?),
             ),
             (IncidentCode::ColorContextInvalid, ColorFailureKind::Settings, ..) => (
                 "Reset colour settings to SDR",
@@ -6893,6 +6910,7 @@ mod tests {
                     frame: Some(crate::TimeCode(i64::MIN)),
                     clip: Some(crate::ClipId(u64::MAX)),
                     effect: Some(crate::EffectId(u64::MAX)),
+                    disable_in: Some(crate::CompositeId(u64::MAX)),
                     op_number: Some(usize::MAX),
                 }
             }

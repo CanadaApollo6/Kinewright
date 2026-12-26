@@ -17785,6 +17785,7 @@ mod tests {
                     frame: Some(kinewright_core::TimeCode(i64::MIN)),
                     clip: Some(kinewright_core::ClipId(u64::MAX)),
                     effect: Some(kinewright_core::EffectId(u64::MAX)),
+                    disable_in: Some(kinewright_core::CompositeId(u64::MAX)),
                     op_number: Some(usize::MAX),
                 }
             }
