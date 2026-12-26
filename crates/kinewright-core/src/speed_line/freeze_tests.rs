@@ -195,15 +195,36 @@ fn freezing_a_deeply_trimmed_curve_only_pins_visible_frames() {
 
 #[test]
 fn freezing_a_trimmed_end_keeps_the_pictures_a_trim_can_restore() {
-    let keys = [(-4, 1_235, Shape::EaseInOut), (1, 100_000, Shape::Linear)];
-    let document = film(&keys, 1, FrameSampling::Blend);
-    let clip = document.clip(PICTURE).unwrap();
-    let before = clip.time_remap.as_ref().unwrap();
-    let mut line = SpeedLine::of(&document, clip).unwrap();
-    assert!(line.freeze(TimeCode(1), 30));
-    let after = line.remap();
-    for at in -4..=0 {
-        let at = TimeCode(at);
-        assert_eq!(after.position(at), before.position(at), "frame {at:?}");
+    for (start, value) in [(-4, 1_235), (-5_000, 99_850)] {
+        let keys = [
+            (start, value, Shape::EaseInOut),
+            (1, 100_000, Shape::Linear),
+        ];
+        let document = film(&keys, 1, FrameSampling::Blend);
+        let clip = document.clip(PICTURE).unwrap();
+        let before = clip.time_remap.as_ref().unwrap();
+        let mut line = SpeedLine::of(&document, clip).unwrap();
+        assert!(line.freeze(TimeCode(1), 30));
+        let after = line.remap();
+        after.check().unwrap();
+        for at in start..=0 {
+            let at = TimeCode(at);
+            assert_eq!(after.position(at), before.position(at), "frame {at:?}");
+        }
+    }
+}
+
+#[test]
+fn a_freeze_leaves_room_for_visible_frames_on_a_nearly_full_curve() {
+    let count = i64::try_from(TIME_REMAP_KEYS_MAX).unwrap();
+    for (room, start, value, shape, last) in [
+        (4, -4, 1_235, Shape::EaseInOut, 1),
+        (6, -5, 1_237, Shape::Linear, 4),
+    ] {
+        let mut keys = (start - (count - room)..start)
+            .map(|at| (at, at.rem_euclid(2) * 10_000, Shape::Linear))
+            .collect::<Vec<_>>();
+        keys.extend([(start, value, shape), (last, 100_000, Shape::Linear)]);
+        check_freeze(&keys, last, FrameSampling::Blend);
     }
 }

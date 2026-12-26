@@ -520,9 +520,32 @@ impl SpeedLine {
         let clamped = self.end.filter(|&end| {
             at.0 == self.duration - 1 && source_position_up(&self.keys(), at.0) >= end
         });
-        if clamped.is_some() && at.0 > 0 {
-            self.pin_before_freeze(at.0 - 1);
+        if clamped.is_some()
+            && at.0 > 0
+            && let Some(index) = self.stretch_at(at.0 - 1)
+        {
+            // Linear corners need no scan. Bound the hidden frames we test
+            // on a cubic, since a trim may hide millions of them.
+            const MAX_HIDDEN_FRAMES: i64 = 1 << 16;
+            let start = self.knots[index].at;
+            let linear = self.stretches[index] == Stretch::Kept(KeyframeInterpolation::Linear);
+            if start < 0 && (linear || start >= -MAX_HIDDEN_FRAMES) {
+                let mut exact = self.clone();
+                exact.pin_before_freeze(index, at.0 - 1, start);
+                // The hold can add a point and drop a held endpoint.
+                if exact.hold_frame(at, frames, clamped)
+                    && exact.whole().curve.keyframes.len() <= TIME_REMAP_KEYS_MAX
+                {
+                    *self = exact;
+                    return true;
+                }
+            }
+            self.pin_before_freeze(index, at.0 - 1, 0);
         }
+        self.hold_frame(at, frames, clamped)
+    }
+
+    fn hold_frame(&mut self, at: TimeCode, frames: i64, clamped: Option<i64>) -> bool {
         let Some(index) = self.add_point(at) else {
             return false;
         };
@@ -550,16 +573,13 @@ impl SpeedLine {
 
     /// Only the last frame may overshoot the source. Moving it back changes
     /// the incoming curve, even when a point is put one frame before it.
-    fn pin_before_freeze(&mut self, at: i64) {
-        let Some(index) = self.stretch_at(at) else {
-            return;
-        };
+    fn pin_before_freeze(&mut self, index: usize, at: i64, first_frame: i64) {
         let keys = self.keys();
         let (from, to) = (keys[index], keys[index + 1]);
         if from.at.0 == at || from.interpolation == KeyframeInterpolation::Hold {
             return;
         }
-        let prefix = freeze_prefix([from, to], at);
+        let prefix = freeze_prefix([from, to], at, first_frame);
         let pins = prefix[1..]
             .iter()
             .map(|key| {
@@ -969,7 +989,7 @@ impl SpeedLine {
 
 /// End a stretch at its sampled position on `at`, keeping the positions
 /// playback rounds down to, including the thousandths used for blending.
-fn freeze_prefix(original: [Keyframe; 2], at: i64) -> Vec<Keyframe> {
+fn freeze_prefix(original: [Keyframe; 2], at: i64, first_frame: i64) -> Vec<Keyframe> {
     let [from, to] = original;
     let sample = |frame| Keyframe {
         at: TimeCode(frame),
@@ -979,9 +999,15 @@ fn freeze_prefix(original: [Keyframe; 2], at: i64) -> Vec<Keyframe> {
     let span = to.at.0 - from.at.0;
     let head = at - from.at.0;
     if from.interpolation == KeyframeInterpolation::Linear {
-        return linear_corners(to.value - from.value, span, 0, head)
+        let start = from.at.0.max(first_frame);
+        let rise = to.value - from.value;
+        // Carry the fractional part at the first visible frame into the hull.
+        let bias = (start - from.at.0) * rise.rem_euclid(span) % span;
+        let corners = linear_corners(rise, span, bias, at - start);
+        return (start > from.at.0)
+            .then_some(from)
             .into_iter()
-            .map(|offset| sample(from.at.0 + offset))
+            .chain(corners.into_iter().map(|offset| sample(start + offset)))
             .collect();
     }
 
@@ -993,12 +1019,10 @@ fn freeze_prefix(original: [Keyframe; 2], at: i64) -> Vec<Keyframe> {
     let mut prefix = Vec::new();
     while let Some([mut start, end]) = pending.pop() {
         let span = end.at.0 - start.at.0;
-        // A trimmed curve may start millions of frames before this clip.
-        // Keep its original key, but only pin pictures the clip can show.
-        let first_visible = (start.at.0 + 1).max(0);
+        let first_sample = (start.at.0 + 1).max(first_frame);
         if start.value == end.value
-            || (end.at.0 - first_visible < i64::try_from(TIME_REMAP_KEYS_MAX).unwrap()
-                && (first_visible..end.at.0).all(|frame| {
+            || (end.at.0 - first_sample < i64::try_from(TIME_REMAP_KEYS_MAX).unwrap()
+                && (first_sample..end.at.0).all(|frame| {
                     source_position(&original, frame) == source_position(&[start, end], frame)
                 }))
         {
@@ -1008,8 +1032,8 @@ fn freeze_prefix(original: [Keyframe; 2], at: i64) -> Vec<Keyframe> {
                 break;
             }
         } else {
-            let divide = if start.at.0 < 0 {
-                -start.at.0
+            let divide = if start.at.0 < first_frame {
+                first_frame - start.at.0
             } else {
                 span / 2
             };
