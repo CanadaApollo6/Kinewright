@@ -7,7 +7,8 @@
 3. Move the playhead to the other shot. Select that clip or clear the selection.
    To inspect the signed differences first, click **Sample current frame**.
 4. Check the clip and frame beside **Match to reference**. Click it once.
-   Scopes measures the target if needed. **Undo** reverses the whole match.
+   Scopes reads both frames again and checks the media. If the reference
+   changed, capture it again. **Undo** reverses the whole match.
 
 The match adjusts exposure, temperature and tint on one primary correction.
 It creates a node if needed and leaves saturation alone. An unchanged proposal
@@ -18,8 +19,9 @@ before another match. Changing the ROI or timeline clears the reference.
 Both frames need one visible media or freeze clip, verified media and a
 full-resolution monitor proof. Avoid transitions and overlapping layers.
 Matte-scoped samples are for inspection only. Adjust the grade manually if
-the target primary is disabled, masked, duplicated or animated on a proposed
-control. Changing the target or starting playback cancels a pending match.
+the target primary is disabled, masked or duplicated, or if its enable switch,
+matte or any proposed control is animated. Changing the target or starting
+playback cancels a pending match.
 
 ## Editor job and boundary
 

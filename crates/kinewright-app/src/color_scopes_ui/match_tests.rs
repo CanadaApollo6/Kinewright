@@ -173,7 +173,7 @@ fn match_to_reference_improves_render_and_round_trips_as_one_edit() {
     assert_eq!(matched.tracks[0].clips[1].effects.len(), 1);
     let after = panel.sample();
     eprintln!("luma mean (millionths) reference {reference}, before {before}, after {after}");
-    assert!(reference.abs_diff(after) < reference.abs_diff(before));
+    assert!(reference.abs_diff(after) * 2 < reference.abs_diff(before));
     panel.press("Match to reference");
     assert!(
         !panel.app.color_scopes.is_pending(),
@@ -353,11 +353,11 @@ fn match_never_takes_a_reference_from_another_timeline_with_the_same_low_bits() 
         name: "Other timeline".to_owned(),
         tracks: vec![nested],
         markers: vec![],
-        audio_mix: Default::default(),
+        audio_mix: kinewright_core::AudioMix::default(),
         fps: document.fps,
         duration: document.duration,
         resolution: document.resolution,
-        template_fields: Default::default(),
+        template_fields: kinewright_core::TemplateFields::default(),
     });
     document.validate().unwrap();
     let mut panel = Panel::new(document.clone());
@@ -425,7 +425,7 @@ fn match_cannot_use_measurements_from_a_temporary_replacement() {
         panel.settle();
         if changed == 0 {
             assert_eq!(*panel.app.focused().document, document);
-            assert_ne!(panel.app.status, "No correction proposed");
+            assert_eq!(panel.app.status, "Reference changed. Capture it again.");
             panel.seek(0, 1);
             panel.sample();
             panel.press("Capture reference shot");

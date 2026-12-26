@@ -775,10 +775,15 @@ pub fn plan_measured_shot_match(
                     == Some(kinewright_core::ColorNodeKind::Primary)
             }) {
                 if !effect.is_enabled_at(local)
+                    || effect.enabled_curve.is_some()
+                    || effect
+                        .keyframes
+                        .keys()
+                        .any(|name| kinewright_core::is_matte_parameter(name))
                     || kinewright_core::MatteParams::from_effect(&effect.evaluated_at(local))
                         .has_matte()
                 {
-                    return Err("Primary correction is disabled or masked.".into());
+                    return Err("The primary correction is disabled, masked or has animated enable or matte controls.".into());
                 }
             }
         }

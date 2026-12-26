@@ -73,7 +73,7 @@ impl KinewrightApp {
                 .ja1
                 .as_ref()
                 .is_some_and(crate::ja1_attachment::Ja1Attachment::manual_edits_pending)
-            || scopes.matte_scope_requested()
+            || scopes.is_matte_scoped()
             || !usable(
                 reference,
                 ScopeRequestKey {
@@ -138,31 +138,34 @@ impl KinewrightApp {
         let Some(reference) = self.color_scopes.reference.clone() else {
             return;
         };
-        let current = self.color_scopes.current.take();
         let analysis = self.focused().analysis();
         let document = Arc::clone(self.focused().view());
         let key = target.key;
         let intent = MatchIntent { target, last_frame };
         self.color_scopes.queue_sample(key, Some(intent), move || {
-            let candidate = if let Some(current) = current {
-                current
-            } else {
+            // A source can be replaced and restored without an editor revision.
+            // Never apply a correction from an earlier, unverified inspection.
+            let measure = |key: ScopeRequestKey| {
                 let proof = analysis
                     .monitor_proof_for_document(Arc::clone(&document), key.frame)
                     .map_err(WorkerError::from)?;
                 scope_measurement_from_proof(proof, key, key.roi, document.resolution, None)
-                    .map_err(WorkerError::from)?
+                    .map_err(WorkerError::from)
             };
-            let plan = if usable(&candidate, key) {
+            let fresh = measure(reference.key)?;
+            let candidate = measure(key)?;
+            let plan = if !usable(&fresh, reference.key) || !usable(&candidate, key) {
+                Err("Full-resolution sample unavailable.".into())
+            } else if fresh.evidence != reference.evidence {
+                Err("Reference changed. Capture it again.".into())
+            } else {
                 plan_measured_shot_match(
                     &document,
                     TimelineRevision(key.revision),
                     analysis.as_ref(),
-                    (target.reference, &reference.evidence),
+                    (target.reference, &fresh.evidence),
                     (target.clip, &candidate.evidence),
                 )
-            } else {
-                Err("Full-resolution sample unavailable.".into())
             };
             Ok((candidate, Some(plan)))
         });

@@ -141,7 +141,7 @@ pub(crate) struct RoiNormalization {
 /// `Document` pointer so tests can prove stale response rejection cheaply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ScopeRequestKey {
-    pub(crate) session_id: u64,
+    pub(crate) screen: (u64, kinewright_core::CompositeId),
     pub(crate) revision: u64,
     pub(crate) frame: TimeCode,
     pub(crate) roi: ScopeRoi,
@@ -480,20 +480,25 @@ impl ColorScopesState {
 
     /// Navigation and edits invalidate pending and current evidence. A reference
     /// survives for comparison on the same timeline, even across revisions.
-    pub(crate) fn observe_context(&mut self, session_id: u64, revision: u64, frame: TimeCode) {
+    pub(crate) fn observe_context(
+        &mut self,
+        screen: (u64, kinewright_core::CompositeId),
+        revision: u64,
+        frame: TimeCode,
+    ) {
         let context = ScopeRequestKey {
-            session_id,
+            screen,
             revision,
             frame,
             roi: self.roi,
         };
         if let Some(previous) = self.current_context
-            && (previous.session_id != context.session_id
+            && (previous.screen != context.screen
                 || previous.revision != context.revision
                 || previous.frame != context.frame
                 || previous.roi != context.roi)
         {
-            self.invalidate(previous.session_id == context.session_id);
+            self.invalidate(previous.screen == context.screen);
         }
         self.current_context = Some(context);
     }
@@ -504,7 +509,7 @@ impl ColorScopesState {
         &mut self,
         analysis: Arc<dyn Analysis>,
         document: Arc<Document>,
-        session_id: u64,
+        screen: (u64, kinewright_core::CompositeId),
         revision: u64,
         frame: TimeCode,
     ) {
@@ -515,7 +520,7 @@ impl ColorScopesState {
         self.request_sample_from(
             Arc::new(AnalysisProofSource(analysis)),
             document,
-            session_id,
+            screen,
             revision,
             frame,
             matte,
@@ -537,13 +542,13 @@ impl ColorScopesState {
         &mut self,
         source: Arc<dyn ScopeProofSource>,
         document: Arc<Document>,
-        session_id: u64,
+        screen: (u64, kinewright_core::CompositeId),
         revision: u64,
         frame: TimeCode,
         matte: Option<MatteSample>,
     ) {
         let key = ScopeRequestKey {
-            session_id,
+            screen,
             revision,
             frame,
             roi: self.roi,
@@ -800,11 +805,10 @@ impl KinewrightApp {
     /// Measure and compare independently of the explicit match action.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn color_scopes_panel(&mut self, ui: &mut egui::Ui) {
-        let session_id = self.focused().screen_id();
+        let screen = (self.focused().id, self.focused().open_timeline());
         let revision = self.focused().revision.0;
         let frame = self.focused().position;
-        self.color_scopes
-            .observe_context(session_id, revision, frame);
+        self.color_scopes.observe_context(screen, revision, frame);
 
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("SCOPES").font(theme::semibold(type_size::CAPTION)));
@@ -855,7 +859,7 @@ impl KinewrightApp {
             let analysis = Arc::clone(&self.focused().analysis());
             let document = Arc::clone(self.focused().view());
             self.color_scopes
-                .request_sample(analysis, document, session_id, revision, frame);
+                .request_sample(analysis, document, screen, revision, frame);
         }
 
         if let Some(measurement) = self.color_scopes.current.as_ref() {
@@ -1479,7 +1483,7 @@ mod tests {
         state.request_sample_from(
             Arc::clone(&source) as Arc<_>,
             Arc::clone(&document),
-            1,
+            (1, kinewright_core::MAIN_TIMELINE),
             0,
             TimeCode(1),
             None,
@@ -1491,7 +1495,7 @@ mod tests {
         state.request_sample_from(
             Arc::clone(&source) as Arc<_>,
             Arc::clone(&document),
-            1,
+            (1, kinewright_core::MAIN_TIMELINE),
             0,
             TimeCode(2),
             None,
@@ -1499,7 +1503,7 @@ mod tests {
         state.request_sample_from(
             Arc::clone(&source) as Arc<_>,
             Arc::clone(&document),
-            1,
+            (1, kinewright_core::MAIN_TIMELINE),
             0,
             TimeCode(3),
             None,
@@ -1550,7 +1554,7 @@ mod tests {
         state.request_sample_from(
             Arc::clone(&source) as Arc<_>,
             Arc::clone(&document),
-            1,
+            (1, kinewright_core::MAIN_TIMELINE),
             0,
             TimeCode(1),
             None,
@@ -1560,7 +1564,7 @@ mod tests {
         state.request_sample_from(
             Arc::clone(&source) as Arc<_>,
             Arc::clone(&document),
-            1,
+            (1, kinewright_core::MAIN_TIMELINE),
             0,
             TimeCode(5),
             None,
@@ -1648,7 +1652,7 @@ mod tests {
     fn invalidation_clears_pending_and_current_evidence() {
         let mut state = ColorScopesState::default();
         let key = ScopeRequestKey {
-            session_id: 1,
+            screen: (1, kinewright_core::MAIN_TIMELINE),
             revision: 0,
             frame: TimeCode::ZERO,
             roi: ScopeRoi::full_frame(),
@@ -1669,19 +1673,19 @@ mod tests {
     #[test]
     fn context_changes_invalidate_current_frame_but_retain_reference() {
         let mut state = ColorScopesState::default();
-        state.observe_context(7, 3, TimeCode::ZERO);
+        state.observe_context((7, kinewright_core::MAIN_TIMELINE), 3, TimeCode::ZERO);
         let key = ScopeRequestKey {
-            session_id: 7,
+            screen: (7, kinewright_core::MAIN_TIMELINE),
             revision: 3,
             frame: TimeCode::ZERO,
             roi: ScopeRoi::full_frame(),
         };
         state.current = Some(test_measurement(key, [10, 20, 30]));
         assert!(state.capture_reference());
-        state.observe_context(7, 3, TimeCode(1));
+        state.observe_context((7, kinewright_core::MAIN_TIMELINE), 3, TimeCode(1));
         assert!(state.current.is_none());
         assert!(state.has_reference());
-        state.observe_context(8, 0, TimeCode::ZERO);
+        state.observe_context((8, kinewright_core::MAIN_TIMELINE), 0, TimeCode::ZERO);
         assert!(!state.has_reference());
     }
 
@@ -1689,7 +1693,7 @@ mod tests {
     fn roi_change_invalidates_reference_and_current_evidence() {
         let mut state = ColorScopesState::default();
         let key = ScopeRequestKey {
-            session_id: 7,
+            screen: (7, kinewright_core::MAIN_TIMELINE),
             revision: 3,
             frame: TimeCode::ZERO,
             roi: ScopeRoi::full_frame(),
@@ -1717,7 +1721,7 @@ mod tests {
     fn late_response_is_rejected_by_generation_and_key() {
         let mut state = ColorScopesState::default();
         let key = ScopeRequestKey {
-            session_id: 1,
+            screen: (1, kinewright_core::MAIN_TIMELINE),
             revision: 0,
             frame: TimeCode::ZERO,
             roi: ScopeRoi::full_frame(),
@@ -1747,7 +1751,7 @@ mod tests {
     #[test]
     fn reference_is_retained_for_same_roi_and_comparison_is_signed() {
         let key = ScopeRequestKey {
-            session_id: 1,
+            screen: (1, kinewright_core::MAIN_TIMELINE),
             revision: 0,
             frame: TimeCode::ZERO,
             roi: ScopeRoi::full_frame(),
@@ -1784,7 +1788,7 @@ mod tests {
     fn superseded_workers_cannot_strand_the_panel_on_the_live_request() {
         let mut state = ColorScopesState::default();
         let key = ScopeRequestKey {
-            session_id: 1,
+            screen: (1, kinewright_core::MAIN_TIMELINE),
             revision: 0,
             frame: TimeCode::ZERO,
             roi: ScopeRoi::full_frame(),
@@ -1832,7 +1836,7 @@ mod tests {
     fn a_worker_that_never_delivers_resolves_the_panel_with_an_error() {
         let mut state = ColorScopesState::default();
         let key = ScopeRequestKey {
-            session_id: 1,
+            screen: (1, kinewright_core::MAIN_TIMELINE),
             revision: 0,
             frame: TimeCode::ZERO,
             roi: ScopeRoi::full_frame(),
@@ -1866,7 +1870,7 @@ mod tests {
     fn a_retired_worker_stays_silent_and_leaves_the_next_request_pending() {
         let mut state = ColorScopesState::default();
         let key = ScopeRequestKey {
-            session_id: 1,
+            screen: (1, kinewright_core::MAIN_TIMELINE),
             revision: 0,
             frame: TimeCode::ZERO,
             roi: ScopeRoi::full_frame(),
@@ -1912,7 +1916,7 @@ mod tests {
     #[test]
     fn comparison_survives_differing_source_dimensions() {
         let key = ScopeRequestKey {
-            session_id: 1,
+            screen: (1, kinewright_core::MAIN_TIMELINE),
             revision: 0,
             frame: TimeCode::ZERO,
             roi: ScopeRoi::full_frame(),
@@ -1953,7 +1957,7 @@ mod tests {
     #[test]
     fn full_resolution_requires_a_full_raster_proof_of_the_document_resolution() {
         let key = ScopeRequestKey {
-            session_id: 1,
+            screen: (1, kinewright_core::MAIN_TIMELINE),
             revision: 0,
             frame: TimeCode::ZERO,
             roi: ScopeRoi::full_frame(),
@@ -2005,12 +2009,12 @@ mod tests {
         assert!(!state.has_reference());
 
         let key = ScopeRequestKey {
-            session_id: 4,
+            screen: (4, kinewright_core::MAIN_TIMELINE),
             revision: 9,
             frame: TimeCode(12),
             roi: ScopeRoi::full_frame(),
         };
-        state.observe_context(key.session_id, key.revision, key.frame);
+        state.observe_context(key.screen, key.revision, key.frame);
         state.generation = 1;
         state.pending = Some(PendingScope {
             matching: None,
@@ -2093,7 +2097,7 @@ mod tests {
     #[test]
     fn a_matte_scoped_measurement_measures_the_covered_set_and_nothing_else() {
         let key = ScopeRequestKey {
-            session_id: 1,
+            screen: (1, kinewright_core::MAIN_TIMELINE),
             revision: 0,
             frame: TimeCode::ZERO,
             roi: ScopeRoi::full_frame(),
@@ -2168,7 +2172,7 @@ mod tests {
     #[test]
     fn a_coverage_raster_of_the_wrong_size_is_refused() {
         let key = ScopeRequestKey {
-            session_id: 1,
+            screen: (1, kinewright_core::MAIN_TIMELINE),
             revision: 0,
             frame: TimeCode::ZERO,
             roi: ScopeRoi::full_frame(),
@@ -2207,7 +2211,7 @@ mod tests {
     #[test]
     fn toggling_the_matte_scope_invalidates_the_reference() {
         let key = ScopeRequestKey {
-            session_id: 1,
+            screen: (1, kinewright_core::MAIN_TIMELINE),
             revision: 0,
             frame: TimeCode::ZERO,
             roi: ScopeRoi::full_frame(),
@@ -2244,7 +2248,7 @@ mod tests {
     #[test]
     fn a_scoped_panel_invalidates_the_reference_when_the_expanded_node_moves() {
         let key = ScopeRequestKey {
-            session_id: 1,
+            screen: (1, kinewright_core::MAIN_TIMELINE),
             revision: 0,
             frame: TimeCode::ZERO,
             roi: ScopeRoi::full_frame(),
@@ -2292,7 +2296,7 @@ mod tests {
     #[test]
     fn a_reference_survives_expanding_a_matte_section_with_the_toggle_off() {
         let key = ScopeRequestKey {
-            session_id: 1,
+            screen: (1, kinewright_core::MAIN_TIMELINE),
             revision: 0,
             frame: TimeCode::ZERO,
             roi: ScopeRoi::full_frame(),
@@ -2345,7 +2349,7 @@ mod tests {
         );
 
         let key = ScopeRequestKey {
-            session_id: 1,
+            screen: (1, kinewright_core::MAIN_TIMELINE),
             revision: 0,
             frame: TimeCode(0),
             roi: ScopeRoi::full_frame(),
