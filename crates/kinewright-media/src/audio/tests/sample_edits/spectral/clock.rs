@@ -460,3 +460,121 @@ fn measured_recording_skips_only_the_pairs_before_picture() {
         Err(short_recording())
     );
 }
+
+#[test]
+fn cancellation_during_a_live_seek_wins_over_a_missing_index() {
+    use packet_index::tests::{Point, hooked, named};
+    let (file, doc) = long_recording("cancel-live-seek");
+    let name = named(file.path(), None).for_edits();
+    let _counting = INDEXES.claim(&name).unwrap();
+    let cancel = kinewright_core::AgentCancel::default();
+    let stop = cancel.clone();
+    let result = hooked(
+        move |point| {
+            if point == Point::Wait {
+                stop.cancel();
+            }
+        },
+        || cancel.scope(|| live_chunk(&doc, 31 * 25)),
+    );
+    assert_eq!(result, Err(MediaError::Cancelled));
+}
+
+#[test]
+fn export_rejects_the_first_disputed_pair_even_before_the_conflicting_packet() {
+    crate::initialize_ffmpeg().unwrap();
+    let clean = GeneratedMedia::ffmpeg(
+        "overlap-source",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.25|-0.25:s=48000:n=4800:d=1",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    let file = GeneratedMedia::ffmpeg(
+        "overlap-export",
+        &[
+            "-i",
+            clean.path().to_str().unwrap(),
+            "-c",
+            "copy",
+            "-bsf:a",
+            r"setts=ts=TS-90*gte(TS\,500)",
+        ],
+        "mkv",
+    );
+    let boundary = 410 * 48;
+    let clip = |source| {
+        let mut doc = fixture(file.path(), false);
+        doc.media_pool[0].duration = TimeCode(25);
+        put_recording(&mut doc, 0, source, 48_000);
+        doc
+    };
+    let mut disputed = clip(boundary..boundary + 1);
+    let reject = |doc: &Document| {
+        assert_eq!(
+            crate::export::mix_audio(doc, &parity_settings(doc.fps)),
+            Err(positioned::uncertain())
+        );
+        assert_eq!(live_chunk(doc, 0), Err(positioned::uncertain()));
+    };
+    reject(&disputed);
+    set(&mut disputed, 1, correction(boundary..boundary + 1));
+    reject(&disputed);
+    let mut safe = clip(boundary - 1..boundary);
+    check_pcm(&delivered(&safe), &[0.25, -0.25]);
+    set(&mut safe, 1, correction(boundary - 1..boundary));
+    reject(&safe);
+}
+
+#[test]
+fn a_certified_cut_can_use_the_count_that_finished_after_play_started() {
+    use crate::owned_io::{ManifestFonts, PlaybackInputs};
+    use packet_index::tests::{Point, exact, hooked, named};
+    let (file, mut doc) = long_recording("certified-cut");
+    let late = 31 * 48_000;
+    edit(&mut doc, 1, AudioEdit::Trim { source: 0..1024 });
+    put_recording(&mut doc, 1024, late..late + 1024, 64 * 48_000);
+    doc.media_pool[0].source_fingerprint = crate::decode::probe_path(file.path(), AssetId(1))
+        .unwrap()
+        .source_fingerprint;
+    let source = interruption_tests::Lease::default().source(file.path());
+    let inputs = PlaybackInputs::admit(
+        Arc::new(doc.clone()),
+        BTreeMap::from([(AssetId(1), source.clone())]),
+        Arc::new(crate::LutLibrary::default()),
+        Arc::new(()),
+        ManifestFonts::bind([]),
+    )
+    .unwrap();
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    let name = named(file.path(), Some(&source)).for_edits();
+    let counting = INDEXES.claim(&name).unwrap();
+    let mut mixer =
+        AudioMixer::open_with_inputs(&doc, TimeCode::ZERO, 48_000, 2, None, Some(&inputs)).unwrap();
+    let first = hooked(
+        |point| assert_ne!(point, Point::Wait),
+        || mixer.next_chunk().unwrap().unwrap(),
+    );
+    drop(counting);
+    let options = ReadOptions {
+        source: Some(&source),
+        ..ReadOptions::default()
+    };
+    exact(file.path(), &name, &options).unwrap();
+    let second = mixer.next_chunk().unwrap().unwrap();
+    for (start, heard) in [(0, first), (late, second)] {
+        let expected = read_positioned_stereo(
+            file.path(),
+            Some(&source),
+            start..start + 1024,
+            &ExportCancellation::default(),
+        )
+        .unwrap();
+        check_pcm(&heard, &expected.samples);
+    }
+}
