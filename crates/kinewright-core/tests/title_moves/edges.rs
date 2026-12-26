@@ -273,3 +273,34 @@ fn undo_brings_back_what_a_cut_hid() {
     apply(&mut same, [trim(MIDDLE, 4, 36)]);
     assert_eq!(same, before);
 }
+
+#[test]
+fn covering_a_whole_move_restarts_it_at_the_new_edge() {
+    let mut document = fixture("abcdef", 40);
+    add_a_shot_and_another_track(&mut document);
+    // A plain split hides all of the 14-frame exit on the left and
+    // entrance on the right. An edit that makes new ends must retain both.
+    let mut trimmed = document.clone();
+    apply(&mut trimmed, [trim(TITLE, 0, 20)]);
+    let expected = titles(&trimmed).next().unwrap().1;
+    for (mode, at, pieces) in [
+        (ThreePointMode::Insert, 20, 2),
+        (ThreePointMode::Overwrite, 20, 1),
+        (ThreePointMode::Overwrite, 0, 1),
+    ] {
+        let mut after = document.clone();
+        let edit = Operation::ThreePointEdit {
+            track: TrackId(1),
+            asset: AssetId(1),
+            source_in: Some(TimeCode::ZERO),
+            source_out: Some(TimeCode(20)),
+            timeline_in: Some(TimeCode(at)),
+            timeline_out: None,
+            mode,
+        };
+        apply(&mut after, [edit]);
+        let found: Vec<_> = titles(&after).map(|(_, title)| title).collect();
+        assert_eq!(found, vec![expected; pieces], "{mode:?} at {at}");
+        whole_moves_reach_their_ends(&after);
+    }
+}

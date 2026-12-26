@@ -491,10 +491,9 @@ pub fn title_drawing(title: &Title, size: (u32, u32)) -> Option<TitleDrawing> {
             }
         }
     }
-    let mut shown = (shown / letters.max(1) as f32).min(1.0);
-    if title.background_scrim {
-        shown = f32::midpoint(1.0, shown);
-    }
+    // The scrim contributes to the bounds, but a dark scrim over black
+    // cannot stand in for the letters when choosing a frame to measure.
+    let shown = (shown / letters.max(1) as f32).min(1.0);
     Some(TitleDrawing {
         bounds,
         shown,

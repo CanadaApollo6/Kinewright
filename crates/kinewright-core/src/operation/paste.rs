@@ -1,8 +1,9 @@
 //! Whole clips landing in one edit.
 use super::{
-    ClipId, Document, LinkId, OpError, TimeCode, Timeline, TrackId, delete_clip, edges, find_clip,
+    ClipId, Document, LinkId, OpError, TimeCode, Timeline, TitleEnds, TrackId, delete_clip,
+    find_clip,
     overwrite::{Covered, clear, covered_by},
-    ripple_insert_for_tracks, validate_clip_selection,
+    ripple_insert_for_tracks, split_clip, validate_clip_selection,
 };
 use crate::{Clip, ThreePointMode};
 use schemars::JsonSchema;
@@ -151,7 +152,7 @@ fn cut_at(
     let mut pieces = BTreeMap::<LinkId, Vec<ClipId>>::new();
     for (clip, link) in straddling {
         let piece = doc.next_clip_id()?;
-        edges::part(doc, clip, at)?;
+        split_clip(doc, clip, at, TitleEnds::Restart)?;
         if let Some(link) = link {
             pieces.entry(link).or_default().push(piece);
         }

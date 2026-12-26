@@ -203,3 +203,20 @@ fn an_export_with_other_letters_on_the_way_does_not_pass() {
         assert_eq!(report.row_result, ReviewRowResult::Failed, "{name}");
     }
 }
+
+#[test]
+fn the_scrim_alone_is_not_a_measure_of_the_letters_over_black() {
+    for (preset, text) in [
+        (TextMovePreset::Rise, "Maya Li"),
+        (TextMovePreset::Type, "A"),
+    ] {
+        let mut reviewed = document(LENGTH, Some(&preset_moves(preset)));
+        reviewed.tracks[0].clips[0] =
+            solid_clip(1, START * 2 + LENGTH, SolidColor { r: 0, g: 0, b: 0 });
+        let ClipContent::Title(title) = &mut reviewed.tracks[2].clips[0].content else {
+            unreachable!()
+        };
+        title.text = text.into();
+        passes(preset.name(), &reviewed);
+    }
+}

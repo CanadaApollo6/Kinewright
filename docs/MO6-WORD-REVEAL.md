@@ -66,6 +66,8 @@ description. `set_title_param` with `letter_spacing` sets a fixed spacing.
   the new start, and one that moves the end plays its exit up to the new end. An insert or an overwrite
   that cuts a title does the same at the ends it makes. The other end keeps what the split hid, unless the
   moves no longer fit. Then both play as they do in an uncut title of that length.
+  For a caption animated by line, this decision allows for a change in picture size. It counts up
+  to one line per letter, so a trim can restart both moves even if the current layout has room.
 - **Copies of a graphic.** The still part starts after the last unit arrives and ends before the first one
   leaves, worked out with the copy's own words and the lines they make at the size of the shot. A longer
   name takes longer to arrive.
@@ -87,8 +89,9 @@ description. `set_title_param` with `letter_spacing` sets a fixed spacing.
 - Preview, export and the agent's pictures all draw the title that `Title::evaluated_at` returns for the
   frame. A moving title is drawn again for each frame, and only the latest frame is kept. Frames between
   the moves all use one picture.
-- The version review looks for the letters where they are drawn on each frame, and does not look on a
-  frame that draws none. The safe area check reads the text in its place.
+- The version review follows the letters as they move. It includes the scrim in the area to check,
+  but a frame showing only the scrim gives no evidence that the letters appeared. The safe area check
+  uses the text at rest.
 
 ### Saved files
 

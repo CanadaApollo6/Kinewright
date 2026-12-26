@@ -1,4 +1,5 @@
 mod edges;
+pub(crate) use edges::TitleEnds;
 pub(crate) mod overwrite;
 pub use overwrite::ClipMove;
 pub(crate) mod paste;
@@ -1692,7 +1693,7 @@ fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<(), OpError> 
             asset,
             source_frame,
         } => add_freeze_frame(doc, *track, *at, *duration, *asset, *source_frame),
-        Operation::SplitClip { clip, at } => split_clip(doc, *clip, *at),
+        Operation::SplitClip { clip, at } => split_clip(doc, *clip, *at, TitleEnds::Cut),
         Operation::TrimClip { clip, new_source } => trim_clip(doc, *clip, new_source.clone()),
         Operation::OverwriteMove { moves } => overwrite::apply(doc, moves),
         Operation::MoveClip { clip, to_track, to } => move_clip(doc, *clip, *to_track, *to),
@@ -2823,7 +2824,12 @@ fn add_freeze_frame(
     Ok(())
 }
 
-fn split_clip(doc: &mut Document, clip_id: ClipId, at: TimeCode) -> Result<(), OpError> {
+fn split_clip(
+    doc: &mut Document,
+    clip_id: ClipId,
+    at: TimeCode,
+    ends: TitleEnds,
+) -> Result<(), OpError> {
     let (track_index, clip_index) = find_clip(doc, clip_id)?;
     let original = doc.tracks[track_index].clips[clip_index].clone();
     let end = doc.clip_end(&original)?;
@@ -2877,12 +2883,12 @@ fn split_clip(doc: &mut Document, clip_id: ClipId, at: TimeCode) -> Result<(), O
     if let ClipContent::Title(title) = &mut doc.tracks[track_index].clips[clip_index].content {
         title.fade_in_frames = title.fade_in_frames.min(offset);
         title.fade_out_frames = TimeCode::ZERO;
-        title.cut_moves(TimeCode::ZERO, TimeCode(end.0 - at.0), whole);
+        ends.apply(title, TimeCode::ZERO, TimeCode(end.0 - at.0), whole);
     }
     if let ClipContent::Title(title) = &mut right.content {
         title.fade_in_frames = TimeCode::ZERO;
         let right_duration = end.checked_sub(at).ok_or(OpError::TimeOverflow)?;
-        title.cut_moves(offset, TimeCode::ZERO, whole);
+        ends.apply(title, offset, TimeCode::ZERO, whole);
         title.fade_out_frames = title.fade_out_frames.min(right_duration);
     }
     doc.tracks[track_index].clips[clip_index].audio_fade_out_frames = TimeCode::ZERO;
@@ -3074,12 +3080,12 @@ fn three_point_edit(
                 })
                 .collect::<Vec<_>>();
             for clip in straddling {
-                edges::part(doc, clip, timeline.start)?;
+                split_clip(doc, clip, timeline.start, TitleEnds::Restart)?;
             }
             ripple_insert_gap(doc, track_id, timeline.start, duration)?;
         }
         ThreePointMode::Overwrite => {
-            edges::overwrite(doc, track_id, timeline.clone())?;
+            clear_track_range(doc, track_id, timeline.clone(), TitleEnds::Restart)?;
         }
     }
     add_clip(doc, track_id, asset_id, timeline.start, source)
@@ -3232,13 +3238,13 @@ fn patched_three_point_edit(
                 })
                 .collect::<Vec<_>>();
             for clip in straddling {
-                edges::part(doc, clip, timeline.start)?;
+                split_clip(doc, clip, timeline.start, TitleEnds::Restart)?;
             }
             ripple_insert_gap_for_tracks(doc, &target_tracks, timeline.start, duration)?;
         }
         ThreePointMode::Overwrite => {
             for track_id in &target_tracks {
-                edges::overwrite(doc, *track_id, timeline.clone())?;
+                clear_track_range(doc, *track_id, timeline.clone(), TitleEnds::Restart)?;
             }
         }
     }
@@ -3316,6 +3322,7 @@ pub(crate) fn clear_track_range(
     doc: &mut Document,
     track_id: TrackId,
     range: std::ops::Range<TimeCode>,
+    ends: TitleEnds,
 ) -> Result<(), OpError> {
     for boundary in [range.end, range.start] {
         let candidate = doc
@@ -3330,7 +3337,7 @@ pub(crate) fn clear_track_range(
                 (clip.timeline_start < boundary && boundary < end).then_some(clip.id)
             });
         if let Some(clip) = candidate {
-            split_clip(doc, clip, boundary)?;
+            split_clip(doc, clip, boundary, ends)?;
         }
     }
 
