@@ -432,8 +432,10 @@ fn assert_drifting_restart(filter: &str, gap: usize) {
         let reference = &expected[2 * range.start..2 * range.end.min(end)];
         for (i, (actual, wanted)) in read
             .samples
-            .chunks_exact(2)
-            .zip(reference.chunks_exact(2))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(reference.as_chunks::<2>().0)
             .enumerate()
         {
             assert_eq!(actual, wanted, "{filter} at frame {}", range.start + i);
@@ -516,7 +518,7 @@ fn gradual_timestamp_drift_does_not_break_a_continuous_run() {
     let expected = read(steady.path());
     let check_cached_seek = |path: &Path| {
         let late = cached_edit(path, 124 * 48_000);
-        assert!(late == expected.samples[..1_920]);
+        assert_eq!(late, expected.samples[..1_920]);
     };
     check_cached_seek(steady.path());
     for drift in ["1.0008", "0.9992"] {
