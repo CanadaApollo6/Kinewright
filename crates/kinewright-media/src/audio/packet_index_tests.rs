@@ -1199,3 +1199,16 @@ fn a_saved_packet_index_keeps_the_first_disputed_sample() {
         assert!(PacketIndex::decode(&bytes[..bytes.len() - 1]).is_none());
     }
 }
+
+/// Lower the table limit for just this count. Other readers use the usual cache.
+pub(in crate::audio) fn count_with_limit(path: &Path, limit: usize) -> Arc<PacketIndex> {
+    let recording = named(path, None).for_edits();
+    let mut reader = AudioDecoder::open(path, 48_000, 1, 0, u64::MAX).unwrap();
+    reader
+        .count_with(missing(&recording).unwrap(), None)
+        .unwrap();
+    reader.count.as_mut().unwrap().packet_limit = limit;
+    let index = reader.finish_count(|| Ok(())).unwrap().unwrap();
+    assert_eq!(index.bytes(), 0);
+    index
+}

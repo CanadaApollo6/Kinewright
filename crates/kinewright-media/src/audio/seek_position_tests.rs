@@ -715,10 +715,35 @@ fn a_backward_stamp_can_dispute_sound_inside_the_previous_packet() {
     }
 }
 
+fn check_numbered_stereo(start: u64, samples: &[f32]) {
+    for (n, pair) in (start..).zip(samples.as_chunks::<2>().0) {
+        let low = u16::try_from(n % 30_000 + 1).unwrap();
+        let high = u16::try_from(n / 30_000 + 1).unwrap();
+        let expected = [f32::from(low) / 32768.0, -f32::from(high) / 32768.0];
+        assert_eq!(pair, &expected, "at {n}");
+    }
+}
+
+fn converted_mix(path: &Path, end: u64, cancel: ExportCancellation) -> Vec<f32> {
+    use kinewright_core::{AudioEdit, DeliveryEncodeDepth, DeliveryProfile, Operation};
+    let asset = crate::decode::probe_path(path, AssetId(1)).unwrap();
+    let mut doc = crate::test_support::single_clip_document(asset);
+    doc.tracks[0].kind = TrackKind::Audio;
+    Operation::EditSampleAudio {
+        clip: ClipId(1),
+        edit: AudioEdit::Convert {
+            decoded_frames: end,
+        },
+    }
+    .apply(&mut doc)
+    .unwrap();
+    let settings =
+        DeliveryProfile::SourceMaster.export_settings(&doc, DeliveryEncodeDepth::Eight, cancel);
+    crate::export::mix_audio(&doc, &settings).unwrap()
+}
+
 #[test]
 fn a_late_nut_seek_keeps_the_counted_samples_after_timestamp_jitter() {
-    use kinewright_core::{AudioEdit, DeliveryEncodeDepth, DeliveryProfile, Operation};
-
     crate::initialize_ffmpeg().unwrap();
     let file = GeneratedMedia::ffmpeg(
         "nut-jitter",
@@ -739,29 +764,115 @@ fn a_late_nut_seek_keeps_the_counted_samples_after_timestamp_jitter() {
     assert_eq!(end, 32 * 48_000);
     let start = 30 * 48_000 - 1;
     let read = read_positioned_stereo(file.path(), None, start..end + 1, &cancel).unwrap();
-    for (n, pair) in (start..end).zip(read.samples.as_chunks::<2>().0) {
-        let low = u16::try_from(n % 30_000 + 1).unwrap();
-        let high = u16::try_from(n / 30_000 + 1).unwrap();
-        let expected = [f32::from(low) / 32768.0, -f32::from(high) / 32768.0];
-        assert_eq!(pair, &expected, "at {n}");
-    }
+    check_numbered_stereo(start, &read.samples);
     assert_eq!(read.source_frames, Some(end));
     assert_eq!(read.samples.len() as u64, 2 * (end - start));
 
-    let asset = crate::decode::probe_path(file.path(), AssetId(1)).unwrap();
-    let mut doc = crate::test_support::single_clip_document(asset);
-    doc.tracks[0].kind = TrackKind::Audio;
-    Operation::EditSampleAudio {
-        clip: ClipId(1),
-        edit: AudioEdit::Convert {
-            decoded_frames: end,
-        },
-    }
-    .apply(&mut doc)
-    .unwrap();
-    let settings =
-        DeliveryProfile::SourceMaster.export_settings(&doc, DeliveryEncodeDepth::Eight, cancel);
-    let exported = crate::export::mix_audio(&doc, &settings).unwrap();
+    let exported = converted_mix(file.path(), end, cancel);
     let offset = usize::try_from(2 * start).unwrap();
     assert_eq!(exported[offset..], read.samples);
+}
+
+fn tiny_nut(stamps: &str) -> GeneratedMedia {
+    crate::initialize_ffmpeg().unwrap();
+    GeneratedMedia::ffmpeg(
+        "tiny-nut",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            r"aevalsrc=(1+mod(n\,30000))/32768|-(1+floor(n/30000))/32768:s=48000:n=48:d=32",
+            "-c:a",
+            "pcm_s16le",
+            "-bsf:a",
+            stamps,
+        ],
+        "nut",
+    )
+}
+
+#[test]
+fn oversized_nut_keeps_numbered_stereo_through_seeks_and_export() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let file = tiny_nut("setts=ts=TS");
+    let path = file.path();
+    packet_index::tests::count_with_limit(path, 1_024);
+    let cancel = ExportCancellation::default();
+    let end = decoded_audio_frames(path, &cancel).unwrap();
+    assert_eq!(end, 32 * 48_000);
+    let restart = 30 * 48_000;
+    for range in [restart..restart + 1, restart - 1..end + 1, end - 113..end] {
+        let packets = Rc::new(Cell::new(0));
+        let seen = Rc::clone(&packets);
+        let part = packet_index::tests::hooked(
+            move |point| {
+                if point == packet_index::tests::Point::Packet {
+                    seen.set(seen.get() + 1);
+                }
+            },
+            || read_positioned_stereo(path, None, range.clone(), &cancel),
+        )
+        .unwrap();
+        eprintln!("seek {range:?} read {} packets", packets.get());
+        assert!(packets.get() < 6_000, "replayed the prefix");
+        assert_eq!(part.source_frames, (range.end > end).then_some(end));
+        assert_eq!(
+            part.samples.len() as u64,
+            2 * (range.end.min(end) - range.start)
+        );
+        check_numbered_stereo(range.start, &part.samples);
+    }
+
+    let exported = converted_mix(path, end, cancel);
+    assert_eq!(exported.len() as u64, 2 * end);
+    check_numbered_stereo(0, &exported);
+    assert_eq!(packet_index::tests::scans(path), 0);
+    let whole = read(path, 48_000, 0..end);
+    assert_eq!(
+        read(path, 48_000, restart..end),
+        whole[usize::try_from(restart).unwrap()..]
+    );
+}
+
+#[test]
+fn oversized_nut_refuses_jitter_before_or_after_discarding_the_table() {
+    // A single early packet is enough. Later stamps agree again.
+    for stamp in [48_000, 960_000] {
+        let file = tiny_nut(&format!(r"setts=ts=TS-24*eq(TS\,{stamp})"));
+        let path = file.path();
+        let index = packet_index::tests::count_with_limit(path, 1_024);
+        assert!(index.is_empty());
+        let cancel = ExportCancellation::default();
+        assert_eq!(decoded_audio_frames(path, &cancel).unwrap(), 32 * 48_000);
+        let restart = 30 * 48_000;
+        let read = read_positioned_stereo(path, None, restart..restart + 1, &cancel);
+        assert!(matches!(read, Err(MediaError::Backend(_))));
+    }
+}
+
+#[test]
+fn oversized_nut_keeps_the_first_disputed_pair_after_discarding_the_table() {
+    crate::initialize_ffmpeg().unwrap();
+    let file = GeneratedMedia::ffmpeg(
+        "nut-overlap",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.1|-0.2:s=48000:n=4800:d=32",
+            "-c:a",
+            "pcm_s16le",
+            "-bsf:a",
+            r"setts=ts=TS-4320*gte(TS\,1440000)",
+        ],
+        "nut",
+    );
+    let index = packet_index::tests::count_with_limit(file.path(), 128);
+    let disputed = 30 * 48_000 - 4_320;
+    assert_eq!(index.disputed_from, Some(disputed));
+    let cancel = ExportCancellation::default();
+    let read = read_positioned_stereo(file.path(), None, 0..disputed.cast_unsigned() + 1, &cancel);
+    assert!(matches!(read, Err(MediaError::Backend(_))));
 }

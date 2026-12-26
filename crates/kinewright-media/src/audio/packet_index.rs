@@ -762,6 +762,8 @@ pub(super) struct PacketCount {
     undecodable: bool,
     /// `None` once the packets turn out not to be countable.
     ends: Option<Vec<(u64, i64)>>,
+    #[cfg(test)]
+    packet_limit: usize,
 }
 
 impl PacketCount {
@@ -783,6 +785,8 @@ impl PacketCount {
             clock: None,
             undecodable: false,
             ends: Some(Vec::new()),
+            #[cfg(test)]
+            packet_limit: MAX_PACKETS,
         })
     }
 
@@ -899,7 +903,11 @@ impl PacketCount {
             }
         };
         let ordered = ends.last().is_none_or(|(last, _)| *last <= packet.position);
-        if packet.position == u64::MAX || !ordered || ends.len() == MAX_PACKETS {
+        #[cfg(test)]
+        let full = ends.len() == self.packet_limit;
+        #[cfg(not(test))]
+        let full = ends.len() == MAX_PACKETS;
+        if packet.position == u64::MAX || !ordered || full {
             self.ends = None;
             self.charges.clear();
             return Ok(());
