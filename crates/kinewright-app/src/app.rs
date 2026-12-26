@@ -4596,8 +4596,8 @@ impl KinewrightApp {
     pub(crate) fn handle_look_drop_input(&mut self, ctx: &egui::Context) {
         if self.lut_import_choice.is_none() {
             self.keyboard_shortcuts(ctx);
-            self.import_dropped_files(ctx);
         }
+        self.import_dropped_files(ctx);
     }
 
     /// The CC4 §7 `Look` menu: import a `.cube` and browse the catalogue.

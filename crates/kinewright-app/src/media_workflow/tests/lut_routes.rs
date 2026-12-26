@@ -3,7 +3,7 @@ use crate::app::in1_tests::{in1_drain_core, in1_harness, in1_shutdown};
 use crate::ix1_tests::{click_text, layout_text_position};
 use kinewright_core::{ColorContext, Event};
 
-fn drop_cubes(app: &mut KinewrightApp, ctx: &egui::Context, paths: &[PathBuf]) {
+fn drop_files(app: &mut KinewrightApp, ctx: &egui::Context, paths: &[PathBuf]) {
     let input = egui::RawInput {
         dropped_files: paths
             .iter()
@@ -65,7 +65,7 @@ fn finish(app: &mut KinewrightApp) -> Arc<Document> {
 fn hdr_drop_waits_for_a_choice_before_starting_a_worker() {
     let dir = TempDirectory::new("hdr-lut-drop");
     let (mut app, ctx) = import_app(&dir, true);
-    drop_cubes(
+    drop_files(
         &mut app,
         &ctx,
         &[cube(&dir, "one.cube"), cube(&dir, "two.CUBE")],
@@ -93,7 +93,7 @@ fn mixed_drop_preserves_spaces_and_order_with_one_undo() {
     let (mut app, ctx) = import_app(&dir, true);
     app.focused_mut().selected_clip = Some(ClipId(10));
     let before = Arc::clone(&app.focused().document);
-    drop_cubes(
+    drop_files(
         &mut app,
         &ctx,
         &[cube(&dir, "one.cube"), cube(&dir, "two.CUBE")],
@@ -125,7 +125,7 @@ fn mixed_drop_preserves_spaces_and_order_with_one_undo() {
 fn sdr_drop_without_selection_registers_709_immediately() {
     let dir = TempDirectory::new("sdr-lut-drop");
     let (mut app, ctx) = import_app(&dir, false);
-    drop_cubes(&mut app, &ctx, &[cube(&dir, "one.cube")]);
+    drop_files(&mut app, &ctx, &[cube(&dir, "one.cube")]);
     let after = finish(&mut app);
     assert_eq!(after.lut_assets[0].authored_space, WorkingSpace::Sdr709);
     assert!(after.clip(ClipId(10)).unwrap().effects.is_empty());
@@ -139,14 +139,14 @@ fn a_stale_hdr_choice_cannot_import_into_a_new_context() {
     let path = cube(&dir, "one.cube");
     for change in 0..3 {
         app.focused_mut().selected_clip = Some(ClipId(10));
-        drop_cubes(&mut app, &ctx, std::slice::from_ref(&path));
+        drop_files(&mut app, &ctx, std::slice::from_ref(&path));
         match change {
             0 => app.focused_mut().selected_clip = None,
             1 => app.focused_mut().id += 1,
             _ => app.focused_mut().revision.0 += 1,
         }
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            app.show_lut_import_choice(ui.ctx())
+            app.show_lut_import_choice(ui.ctx());
         });
         assert!(theme::painted_text(&output).is_empty());
         assert!(app.lut_import_choice.is_none());
@@ -161,7 +161,7 @@ fn changing_selection_or_revision_before_worker_results_refuses_the_edit() {
     let (mut app, ctx) = import_app(&dir, true);
     for change_selection in [true, false] {
         app.focused_mut().selected_clip = Some(ClipId(10));
-        drop_cubes(&mut app, &ctx, &[cube(&dir, "one.cube")]);
+        drop_files(&mut app, &ctx, &[cube(&dir, "one.cube")]);
         choose(&mut app, &ctx, "one.cube", "Authored in Rec.2020");
         if change_selection {
             app.focused_mut().selected_clip = None;
@@ -229,7 +229,7 @@ fn an_sdr_default_cannot_cross_an_hdr_switch() {
     for drain in [false, true] {
         let dir = TempDirectory::new("sdr-lut-switch");
         let (mut app, ctx) = import_app(&dir, false);
-        drop_cubes(&mut app, &ctx, &[cube(&dir, "one.cube")]);
+        drop_files(&mut app, &ctx, &[cube(&dir, "one.cube")]);
         let changed = app
             .focused()
             .core
@@ -257,7 +257,7 @@ fn a_bad_second_cube_reports_the_failure_and_keeps_the_others() {
     let bad = dir.path("bad.cube");
     std::fs::write(&bad, "LUT_3D_SIZE 2\n").unwrap();
     let before = Arc::clone(&app.focused().document);
-    drop_cubes(
+    drop_files(
         &mut app,
         &ctx,
         &[cube(&dir, "one.cube"), bad, cube(&dir, "third.cube")],
@@ -269,6 +269,7 @@ fn a_bad_second_cube_reports_the_failure_and_keeps_the_others() {
     assert_eq!(after.lut_assets.len(), 2);
     assert_eq!(after.lut_assets[0].authored_space, WorkingSpace::Hdr2020);
     assert_eq!(after.lut_assets[1].authored_space, WorkingSpace::Sdr709);
+    assert!(app.status.contains("1 failed"));
     let [failure] = app.pending_observations.as_slice() else {
         panic!("expected one look import failure");
     };
@@ -293,7 +294,7 @@ fn locate_and_replace_keep_the_declared_space_without_prompting() {
     let (mut app, ctx) = import_app(&dir, true);
     app.focused_mut().selected_clip = Some(ClipId(10));
     let path = cube(&dir, "wide.cube");
-    drop_cubes(&mut app, &ctx, std::slice::from_ref(&path));
+    drop_files(&mut app, &ctx, std::slice::from_ref(&path));
     choose(&mut app, &ctx, "wide.cube", "Authored in Rec.2020");
     let first = finish(&mut app);
     in1_drain_core(&mut app, 0);
@@ -351,8 +352,8 @@ fn poll_until(app: &mut KinewrightApp, ctx: &egui::Context, done: impl Fn(&Kinew
 fn a_second_drop_while_choosing_keeps_both_cubes() {
     let dir = TempDirectory::new("hdr-lut-second");
     let (mut app, ctx) = import_app(&dir, true);
-    drop_cubes(&mut app, &ctx, &[cube(&dir, "one.cube")]);
-    drop_cubes(&mut app, &ctx, &[cube(&dir, "two.cube")]);
+    drop_files(&mut app, &ctx, &[cube(&dir, "one.cube")]);
+    drop_files(&mut app, &ctx, &[cube(&dir, "two.cube")]);
     choose(&mut app, &ctx, "one.cube", "Authored in Rec.2020");
     choose(&mut app, &ctx, "two.cube", "Authored in Rec.709");
     let after = finish(&mut app);
@@ -375,13 +376,20 @@ fn a_png_published_before_choosing_does_not_cancel_a_generic_cube() {
     theme::install(&ctx);
     for (index, name) in ["one", "two"].into_iter().enumerate() {
         let png = dir.path(&format!("{name}.png"));
-        image::RgbaImage::new(32, 32).save(&png).unwrap();
-        drop_cubes(&mut app, &ctx, &[png, cube(&dir, &format!("{name}.cube"))]);
+        let color = if index == 0 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        };
+        image::RgbaImage::from_pixel(32, 32, image::Rgba(color))
+            .save(&png)
+            .unwrap();
+        drop_files(&mut app, &ctx, &[png, cube(&dir, &format!("{name}.cube"))]);
         poll_until(&mut app, &ctx, |app| {
             app.focused().document.tracks[0].clips.len() == index + 1
         });
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            app.show_lut_import_choice(ui.ctx())
+            app.show_lut_import_choice(ui.ctx());
         });
         assert!(
             app.lut_import_choice.is_some(),
@@ -399,7 +407,9 @@ fn a_png_published_before_choosing_does_not_cancel_a_generic_cube() {
     let assets = &project.document.lut_assets;
     assert_eq!(assets[0].authored_space, WorkingSpace::Hdr2020);
     assert_eq!(assets[1].authored_space, WorkingSpace::Sdr709);
+    assert_eq!(project.lut_library.len(), 2);
     for asset in assets {
+        assert!(project.lut_library.get(asset.id).is_some());
         assert_eq!(
             project.lut_availability[&asset.id].kind,
             kinewright_core::LutAvailabilityKind::Verified
@@ -410,5 +420,24 @@ fn a_png_published_before_choosing_does_not_cancel_a_generic_cube() {
         panic!("Undo failed");
     };
     assert_eq!(doc, before);
+    in1_shutdown(&mut app);
+}
+
+#[test]
+fn a_new_project_never_inherits_the_previous_drop() {
+    let dir = TempDirectory::new("hdr-lut-first-project");
+    let other_dir = TempDirectory::new("hdr-lut-next-project");
+    let (mut app, ctx) = import_app(&dir, true);
+    let (mut other, _) = import_app(&other_dir, true);
+    other.focused_mut().id = app.focused().id + 1;
+    app.projects.push(other.projects.pop().unwrap());
+    drop_files(&mut app, &ctx, &[cube(&dir, "before.cube")]);
+    app.focused_project = 1;
+    drop_files(&mut app, &ctx, &[cube(&other_dir, "after.cube")]);
+    choose(&mut app, &ctx, "after.cube", "Authored in Rec.709");
+    let after = finish(&mut app);
+    assert_eq!(after.lut_assets.len(), 1);
+    assert_eq!(after.lut_assets[0].title, "after");
+    assert!(!app.projects[0].lut_store.as_ref().unwrap().root().exists());
     in1_shutdown(&mut app);
 }

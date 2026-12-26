@@ -1818,6 +1818,8 @@ impl KinewrightApp {
     }
 }
 
+type LutImportResult = Result<(LutAssetImport, WorkingSpace), (PathBuf, MediaError)>;
+
 /// One file or a group of dropped cubes, in the order the user chose them.
 ///
 /// Parsing, hashing, and the store write are the same worker-thread shape M41
@@ -1829,7 +1831,7 @@ pub(crate) struct LutImportResponse {
     intent: LutImportIntent,
     /// Save As may have moved the project since the worker wrote these bytes.
     store: LutStore,
-    result: Result<Vec<(LutAssetImport, WorkingSpace)>, (PathBuf, MediaError)>,
+    results: Vec<LutImportResult>,
 }
 
 /// One finished `Locate file…` restore, delivered from the worker thread.
@@ -1851,6 +1853,19 @@ pub(crate) struct LutEditContext {
     revision: TimelineRevision,
     selection: crate::selection::Selection,
     space: WorkingSpace,
+}
+
+impl LutEditContext {
+    fn accepts_import(&self, current: &Self, intent: &LutImportIntent) -> bool {
+        // A sibling media import can advance the revision while a cube waits.
+        // Registering an unbound asset does not rely on a particular clip.
+        self.session_id == current.session_id
+            && self.space == current.space
+            && self.timeline == current.timeline
+            && self.selection == current.selection
+            && (self.revision == current.revision
+                || matches!(intent, LutImportIntent::Apply { clip: None, .. }))
+    }
 }
 
 impl KinewrightApp {
@@ -2318,7 +2333,7 @@ impl KinewrightApp {
         self.lut_worker_pending = self.lut_worker_pending.saturating_add(1);
         self.status = format!("Importing look {}…", path.display());
         let spawn = self.spawn_media_worker("kinewright-lut-import", move || {
-            let result = files
+            let results = files
                 .into_iter()
                 .map(|(path, space)| {
                     store
@@ -2331,7 +2346,7 @@ impl KinewrightApp {
                 context,
                 intent,
                 store,
-                result,
+                results,
             });
         });
         if let Err(error) = spawn {
@@ -2422,7 +2437,9 @@ impl KinewrightApp {
         if matches!(response.intent, LutImportIntent::Apply { .. })
             && (reference.space != response.context.space
                 || (reference.space == WorkingSpace::Hdr2020
-                    && self.lut_edit_context() != response.context))
+                    && !response
+                        .context
+                        .accepts_import(&self.lut_edit_context(), &response.intent)))
         {
             self.status = "Look import cancelled. The project or selection changed.".into();
             return None;
@@ -2440,23 +2457,39 @@ impl KinewrightApp {
         Some(project_index)
     }
 
+    fn successful_lut_imports(
+        &mut self,
+        results: Vec<LutImportResult>,
+    ) -> Vec<(LutAssetImport, WorkingSpace)> {
+        let mut imports = Vec::with_capacity(results.len());
+        for result in results {
+            match result {
+                Ok(import) => imports.push(import),
+                Err((path, error)) => {
+                    let observation = self.lut_media_observation(
+                        IncidentSubject::Project,
+                        lut_failure_message(&path, &error),
+                        &error,
+                    );
+                    self.note_observation(observation);
+                }
+            }
+        }
+        imports
+    }
+
     fn handle_lut_import_response(&mut self, response: LutImportResponse) {
         self.lut_worker_pending = self.lut_worker_pending.saturating_sub(1);
         let Some(project_index) = self.lut_import_project(&response) else {
             return;
         };
-        let imports = match response.result {
-            Ok(imports) => imports,
-            Err((path, error)) => {
-                let observation = self.lut_media_observation(
-                    IncidentSubject::Project,
-                    lut_failure_message(&path, &error),
-                    &error,
-                );
-                self.note_observation(observation);
-                return;
-            }
-        };
+        let total = response.results.len();
+        let imports = self.successful_lut_imports(response.results);
+        let imported = imports.len();
+        if imported == 0 {
+            self.status = "Look import failed.".into();
+            return;
+        }
         // The clip's own timeline: the person may have stepped out of it.
         let project = &self.projects[project_index];
         let timeline = response
@@ -2496,20 +2529,23 @@ impl KinewrightApp {
         };
         let lut_asset = last.asset.id;
         let title = last.asset.title.clone();
-        let lost = last.target_lost.clone();
+        let target_lost = last.target_lost.clone();
         let operations = batches
             .into_iter()
             .flat_map(|batch| batch.operations)
             .collect();
-        let command = if matches!(response.intent, LutImportIntent::Apply { .. }) {
-            // HDR requires the original revision above. Independent SDR imports
-            // can follow one another as each reservation clears.
-            Command::DoBatchIfRevision {
-                expected: project.revision,
-                operations,
+        // An explicitly declared, unbound LUT can register alongside media
+        // edits. A clip target or implicit SDR default needs the revision checked.
+        let command = match &response.intent {
+            LutImportIntent::Apply { clip, .. }
+                if clip.is_some() || response.context.space == WorkingSpace::Sdr709 =>
+            {
+                Command::DoBatchIfRevision {
+                    expected: project.revision,
+                    operations,
+                }
             }
-        } else {
-            response.intent.command(operations)
+            intent => intent.command(operations),
         };
         if let Err(error) = self.projects[project_index].send_manual_to(timeline, command, None) {
             // Appendix B row 102.
@@ -2524,7 +2560,7 @@ impl KinewrightApp {
             session_id: response.context.session_id,
             asset: lut_asset,
         });
-        if let Some(lost) = lost {
+        if let Some(lost) = target_lost {
             // Appendix B row 103: `look_incomplete`, because the look **was**
             // registered and only its application is missing — a degraded
             // result, not a blocked one.
@@ -2537,7 +2573,13 @@ impl KinewrightApp {
                 ),
             );
         }
-        self.status = format!("Imported look {title}");
+        self.status = if imported < total {
+            format!("{imported} imported · {} failed", total - imported)
+        } else if imported > 1 {
+            format!("Imported {imported} looks")
+        } else {
+            format!("Imported look {title}")
+        };
     }
 
     fn handle_lut_restore_response(&mut self, response: LutRestoreResponse) {
@@ -3468,7 +3510,7 @@ mod tests {
                 stage: ColorStage::Look,
             },
             store,
-            result: Ok(vec![(imported, WorkingSpace::Sdr709)]),
+            results: vec![Ok((imported, WorkingSpace::Sdr709))],
         });
         assert!(app.status.contains("Importing a look is unavailable"));
         assert!(app.lut_import_reservation.is_none());

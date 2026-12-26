@@ -53,10 +53,11 @@ impl KinewrightApp {
         if self.lut_import_store().is_none() {
             return;
         }
-        if let Some(pending) = &mut self.lut_import_choice {
-            if pending.context == context && pending.intent == intent {
-                pending.remaining.push_back(path);
-            }
+        if let Some(pending) = &mut self.lut_import_choice
+            && pending.intent == intent
+            && pending.context.accepts_import(&context, &intent)
+        {
+            pending.remaining.push_back(path);
             return;
         }
         self.lut_import_choice = Some(LutImportChoice {
@@ -71,7 +72,10 @@ impl KinewrightApp {
         let Some(mut pending) = self.lut_import_choice.take() else {
             return;
         };
-        if pending.context != self.lut_edit_context() {
+        if !pending
+            .context
+            .accepts_import(&self.lut_edit_context(), &pending.intent)
+        {
             self.status = "Look import cancelled. The project or selection changed.".into();
             return;
         }
