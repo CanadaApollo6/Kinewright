@@ -88,6 +88,14 @@ case " ${RUSTFLAGS:-} " in
     *) export RUSTFLAGS="$ffmpeg_rust_link_flag${RUSTFLAGS:+ $RUSTFLAGS}" ;;
 esac
 
+# Cargo.toml turns incremental builds off to bound target/ on Windows and in CI. Here an
+# edit to two core crates costs about a quarter of the CPU with them on, so turn them on
+# for dev and test builds only. CARGO_INCREMENTAL=0 still turns them off.
+if [[ "${CI:-}" != true ]]; then
+    export CARGO_PROFILE_DEV_INCREMENTAL="${CARGO_PROFILE_DEV_INCREMENTAL:-true}"
+    export CARGO_PROFILE_TEST_INCREMENTAL="${CARGO_PROFILE_TEST_INCREMENTAL:-true}"
+fi
+
 if [[ -n "${GITHUB_ENV:-}" ]]; then
     {
         echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH"
