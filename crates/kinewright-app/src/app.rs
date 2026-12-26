@@ -547,9 +547,9 @@ pub(crate) struct KinewrightApp {
     /// Review A F4: a scrub released while playing resumes from `.1` once
     /// the release target is bound under a stamp no older than `.0`.
     pub(crate) pending_resume: Option<(kinewright_core::FrameStamp, TimeCode)>,
-    /// The Program viewer's reserved STALE caption slot for this pass, set
+    /// The viewer's reserved preview status slot for this pass, set
     /// by `finalize_preview` from the finalized binding.
-    pub(crate) stale_caption: Option<(egui::Painter, egui::layers::ShapeIdx, egui::Rect)>,
+    pub(crate) stale_caption: Option<crate::preview_ui::hdr::Caption>,
     pub(crate) transcript_scope: TranscriptScope,
     pub(crate) material_tab: MaterialTab,
     pub(crate) show_material_strip: bool,
@@ -4491,10 +4491,8 @@ impl KinewrightApp {
                 self.set_program_position(at);
             }
         }
-        if let Some((painter, slot, image_rect)) = self.stale_caption.take()
-            && self.presenter.stale()
-        {
-            painter.set(slot, crate::preview_ui::stale_caption(&painter, image_rect));
+        if let Some(caption) = self.stale_caption.take() {
+            caption.finish(self);
         }
         if self.pending_resume.is_some() {
             ctx.request_repaint();

@@ -990,7 +990,11 @@ impl KinewrightApp {
                 at(ui, "studio-picture", layout.picture, |ui| {
                     self.studio_picture(ui);
                 });
-                at(ui, "studio-plate", layout.plate, |ui| {
+                let mut plate = layout.plate;
+                if layout.narrow && self.stale_caption.is_some() {
+                    plate = plate.translate(egui::vec2(0.0, space::ONE_HALF));
+                }
+                at(ui, "studio-plate", plate, |ui| {
                     self.studio_plate(ui, layout.narrow);
                 });
                 at(ui, "studio-composer", layout.composer, |ui| {
@@ -1339,6 +1343,10 @@ impl KinewrightApp {
             self.presenter
                 .marker(epoch, self.paint_clock())
                 .add_to(ui.painter(), image);
+            if crate::preview_ui::hdr::Preview::resolve(self.program_document()).is_some() {
+                self.stale_caption =
+                    Some(crate::preview_ui::hdr::Caption::studio(ui, texture, rect));
+            }
             self.feedback_overlay(ui, rect, size);
         } else {
             ui.painter().text(
@@ -2090,6 +2098,13 @@ impl KinewrightApp {
                     column.add(
                         egui::Image::new(still.image.image()).max_width(column.available_width()),
                     );
+                    if let Some(context) = &still.cell.context
+                        && !still.cell.stale
+                        && let Some(preview) =
+                            crate::preview_ui::hdr::Preview::resolve(context.inputs.document())
+                    {
+                        preview.show(column);
+                    }
                     let version = still
                         .cell
                         .context

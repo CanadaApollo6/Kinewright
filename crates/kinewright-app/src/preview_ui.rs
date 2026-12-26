@@ -1055,16 +1055,17 @@ impl KinewrightApp {
         );
         // PF1 R-5: the Program picture is the bound preview frame: mark its
         // paint (over the image rect, clipped to the viewer) for the ack.
-        let program = picture.is_some() && picture == texture.as_ref();
-        if let (true, Some(image_rect)) = (program, frame.image_rect) {
+        if let (Some((id, _)), Some(image_rect)) = (picture, frame.image_rect)
+            && matte.is_none()
+            && mask.is_none()
+        {
             let epoch = ui.ctx().cumulative_frame_nr_for(egui::ViewportId::ROOT);
             let marker = (self.presenter).marker(epoch, self.paint_clock());
-            marker.add_to(&ui.painter_at(frame.response.rect), image_rect);
+            let viewer = frame.response.rect;
+            marker.add_to(&ui.painter_at(viewer), image_rect);
             // Nit: the caption is decided by `finalize_preview`, after every
             // transport call of the pass; it describes the finalized binding.
-            let caption = ui.painter_at(image_rect);
-            let slot = caption.add(egui::Shape::Noop);
-            self.stale_caption = Some((caption, slot, image_rect));
+            self.stale_caption = Some(hdr::Caption::program(ui, *id, viewer, image_rect));
         }
         if let Some(image_rect) = frame.image_rect {
             crate::mixer_ui::record_strip_rect("program_picture", image_rect);
@@ -3504,5 +3505,6 @@ pub(crate) fn stale_caption(painter: &egui::Painter, image_rect: egui::Rect) -> 
 mod mask_handles_tests;
 mod pick;
 
+pub(crate) mod hdr;
 #[cfg(test)]
 mod hdr_tests;
