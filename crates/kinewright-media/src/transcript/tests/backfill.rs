@@ -267,3 +267,54 @@ fn an_unavailable_recording_clock_cannot_authorize_partial_captions() {
     assert_eq!(frames[0].clip, ClipId(10));
     assert!(matches!(query(None), Err(MediaError::Backend(_))));
 }
+
+#[test]
+fn changed_wav_cannot_publish_a_profile_under_the_original_digest() {
+    use crate::sound_profile::{ProfileIdentity, SoundProfileCache};
+    use crate::test_support::wav_f32;
+    crate::initialize_ffmpeg().unwrap();
+    let data = TempDirectory::new("changed-wav");
+    let path = data.path("source.wav");
+    let original = wav_f32(&[0.125; 3_200], 16_000, 1);
+    let changed = wav_f32(&[0.5; 3_200], 16_000, 1);
+    fs::write(&path, &original).unwrap();
+    fs::File::open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let requests = Requests::new();
+    let mut job = worker_job(&requests, &path, 1);
+    job.asset.source_fingerprint = crate::source_fingerprint(&path).unwrap();
+    let key = ProfileIdentity::new(&job.asset.source_fingerprint, 0).unwrap();
+    let cache = SoundProfileCache::new(data.root()).unwrap();
+    let worker = TranscriptWorker::new(
+        data.root().into(),
+        cache_root(data.root(), "transcripts", CACHE_VERSION).unwrap(),
+        requests,
+    );
+    let input = Input::open(&job).unwrap();
+    let target = || {
+        worker
+            .profile_target(&job.asset, &input.content, &input.path, None)
+            .unwrap()
+            .unwrap()
+    };
+    let replay_target = target();
+    let recognized = recognizer::queue::measurement_tests::recognize_fixture(
+        &input.path,
+        &job.cancellation,
+        &job.recipe.identity,
+        Some(target()),
+        || fs::write(&path, &changed).unwrap(),
+    )
+    .unwrap();
+    assert!(recognized.recording.is_some());
+    assert!(input.verify(&job).is_err());
+    assert!(
+        cache.load(&key).unwrap().is_none(),
+        "published before verifying the decoded WAV"
+    );
+    assert!(timing::replay(&job, &input, Some(replay_target)).is_err());
+    fs::write(&path, &original).unwrap();
+    assert!(cache.load(&key).unwrap().is_none());
+}

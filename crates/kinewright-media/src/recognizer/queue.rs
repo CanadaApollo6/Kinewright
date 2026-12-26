@@ -915,7 +915,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod measurement_tests {
+pub(crate) mod measurement_tests {
     use super::*;
     struct RecordedAudio {
         identity: Identity,
@@ -953,6 +953,41 @@ mod measurement_tests {
             Ok(None)
         }
     }
+    pub(crate) fn recognize_fixture(
+        path: &Path,
+        cancel: &ExportCancellation,
+        identity: &Identity,
+        mut target: Option<crate::sound_profile::ProfileTarget>,
+        on_load: impl Fn(),
+    ) -> Result<Recognized, Error> {
+        Models::new().run_with_gpu_fallback(
+            "fixture",
+            identity,
+            cancel,
+            |_| true,
+            |id| {
+                on_load();
+                Ok(RecordedAudio {
+                    identity: id.clone(),
+                    fed: Vec::new(),
+                    finished: false,
+                })
+            },
+            |recognizer| {
+                drive_file(
+                    recognizer,
+                    path,
+                    1_600,
+                    cancel,
+                    None,
+                    &mut target,
+                    None,
+                    &mut |_| {},
+                )
+            },
+        )
+    }
+
     #[test]
     fn dq_media_file_job_preserves_bounded_asr_pcm_and_caches_the_whole_source() {
         use crate::sound_profile::{
