@@ -388,7 +388,42 @@ const fn is_all_words(words: &u16) -> bool {
     *words == TITLE_MAX_WORDS
 }
 
+/// What a cut divides between the two parts of a title. All the rest is the
+/// same in both, and none of this moves the picture.
+pub(crate) struct DividedByACut<'a> {
+    pub(crate) fade_in_frames: &'a mut TimeCode,
+    pub(crate) fade_out_frames: &'a mut TimeCode,
+    pub(crate) words_revealed_curve: &'a mut Option<Box<AutomationCurve>>,
+}
+
 impl Title {
+    /// The only fields of a title that a cut may change.
+    pub(crate) fn divided_by_a_cut(&mut self) -> DividedByACut<'_> {
+        DividedByACut {
+            fade_in_frames: &mut self.fade_in_frames,
+            fade_out_frames: &mut self.fade_out_frames,
+            words_revealed_curve: &mut self.words_revealed_curve,
+        }
+    }
+
+    /// Whether the two could be parts of one title that was cut.
+    pub(crate) fn is_alike_but_for_a_cut(&self, other: &Self) -> bool {
+        self == other
+            || self.text == other.text && {
+                let [mut one, mut two] = [self, other].map(Self::clone);
+                let (own, others) = (one.divided_by_a_cut(), two.divided_by_a_cut());
+                let DividedByACut {
+                    fade_in_frames,
+                    fade_out_frames,
+                    words_revealed_curve,
+                } = own;
+                *fade_in_frames = *others.fade_in_frames;
+                *fade_out_frames = *others.fade_out_frames;
+                words_revealed_curve.clone_from(others.words_revealed_curve);
+                one == two
+            }
+    }
+
     /// How many words the text has. Words are separated by whitespace.
     #[must_use]
     pub fn word_count(&self) -> usize {

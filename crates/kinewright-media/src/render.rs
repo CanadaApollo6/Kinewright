@@ -2531,6 +2531,7 @@ fn merge_boundary_placement(visibility: &mut TimelineVisualLayer, placement: &Ti
     let (vis_effects, vis_transition) = layer_effects_and_transition_mut(visibility);
     let (place_effects, place_transition) = layer_effects_and_transition(placement);
     vis_transition.offset = place_transition.offset;
+    vis_transition.carrier = place_transition.carrier;
 
     // Remove spatial-only effects from the visibility frame; they will be replaced by the
     // placement frame's evaluated spatial transforms.
@@ -2992,6 +2993,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             }],
             ..Document::default()
@@ -3881,6 +3883,7 @@ mod tests {
             enabled_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
         let document = Document {
             resolution: (64, 36),

@@ -607,3 +607,69 @@ fn the_places_of_layers_are_found_on_every_timeline() {
     assert_eq!(layer_places(&opened, &asked), expected);
     assert_eq!(layer_places(&document, &BTreeSet::new()), BTreeMap::new());
 }
+
+/// A layer that follows another is listed where it is drawn, and looked at
+/// again when the frame takes another shape.
+#[test]
+fn carried_layers_are_listed_where_their_parents_put_them() {
+    let link = |parent| {
+        Some(Box::new(crate::ParentLink {
+            clip: Some(ClipId(parent)),
+            ..crate::ParentLink::default()
+        }))
+    };
+    let arm = effect(
+        "transform",
+        &[("rotation_centidegrees", 9_000), ("y_percent", 10)],
+    );
+    let mut hand = solid(2, vec![effect("transform", &[("x_percent", 25)])]);
+    hand.parent = link(1);
+    let mut plain = solid(3, vec![]);
+    plain.parent = link(2);
+    let document = stack(vec![solid(1, vec![arm]), hand, plain]);
+    // A quarter turn takes 480 to the right to 480 down.
+    let quarter = ([0, 480 + 108], [1920, 1080]);
+    let asked = BTreeSet::from([ClipId(2), ClipId(3)]);
+    assert_eq!(
+        layer_places(&document, &asked),
+        BTreeMap::from([(ClipId(2), quarter), (ClipId(3), quarter)])
+    );
+    let change = size_change(&document, PORTRAIT, true);
+    let listed: Vec<_> = (change.placed.iter())
+        .map(|placed| (placed.clip.0, placed.position))
+        .collect();
+    let wide_and_tall = [[0, 588], [0, 270 + 192]];
+    assert_eq!(
+        listed,
+        [
+            (1, [[0, 108], [0, 192]]),
+            (2, wide_and_tall),
+            (3, wide_and_tall)
+        ]
+    );
+    let shifted = [(2, FormatCheck::Parent), (3, FormatCheck::Parent)];
+    assert_eq!(checks(&document, PORTRAIT), shifted);
+    assert_eq!(checks(&document, (3840, 2160)), []);
+}
+
+/// Carried by the same parent, a matte stays on its layer. Carried by another,
+/// it has to be looked at.
+#[test]
+fn a_matte_that_follows_another_parent_is_looked_at() {
+    for (parent, expected) in [(Some(3), false), (None, true)] {
+        let mut document = shaped(media(1, 1, vec![]), media(2, 1, vec![]));
+        document.tracks.push(track(3, vec![solid(3, vec![])]));
+        let link = |clip: u64| {
+            Some(Box::new(crate::ParentLink {
+                clip: Some(ClipId(clip)),
+                ..crate::ParentLink::default()
+            }))
+        };
+        for (track, parent) in [(0, Some(3)), (1, parent)] {
+            document.tracks[track].clips[0].parent = parent.and_then(link);
+        }
+        document.validate().unwrap();
+        let found = checks(&document, PORTRAIT);
+        assert_eq!(found.contains(&(1, FormatCheck::TrackMatte)), expected);
+    }
+}

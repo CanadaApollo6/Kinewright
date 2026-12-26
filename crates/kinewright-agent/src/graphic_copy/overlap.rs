@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use kinewright_core::{
-    Clip, ClipId, CompositeShot, Document, TemplateFields, TimeCode, Title, TitlePixelBounds,
-    title_layout,
+    Clip, ClipId, CompositeShot, Document, Parents, TemplateFields, TimeCode, Title,
+    TitlePixelBounds, title_layout,
 };
 use kinewright_media::{OverlayGeometry, project_text_box, review_layer_reshapes_below_at};
 
@@ -54,17 +54,18 @@ pub(super) fn text_overlaps(
         },
     };
     let shown: Vec<_> = layers(copy).filter(|clip| is_shown(clip, at)).collect();
+    let parents = Parents::of(document.stored_timeline(copy), shown.iter().copied());
     // An adjustment layer that moves or crops the picture takes every title
     // below it somewhere this cannot follow.
     let lowest = shown
         .iter()
-        .rposition(|clip| review_layer_reshapes_below_at(clip, at))
+        .rposition(|clip| review_layer_reshapes_below_at(&parents, clip, at))
         .unwrap_or(0);
     let mut titles: Vec<_> = shown[lowest..]
         .iter()
         .filter_map(|clip| {
             let title = clip.content.title()?;
-            let before = text_area(document, clip, title, at)?;
+            let before = text_area(&parents, clip, title, at)?;
             let after = match edited(clip, changes) {
                 Some(text) => {
                     let replacement = Title {
@@ -72,7 +73,7 @@ pub(super) fn text_overlaps(
                         words_revealed_curve: None,
                         ..*title
                     };
-                    text_area(document, clip, &replacement, at)?
+                    text_area(&parents, clip, &replacement, at)?
                 }
                 None => before,
             };
@@ -123,7 +124,7 @@ fn is_shown(clip: &Clip, at: TimeCode) -> bool {
 /// All the words count, even where an original that appears word by word still
 /// waits for some. An overlap in the finished design is not a new one.
 fn text_area(
-    document: &Document,
+    parents: &Parents<'_>,
     clip: &Clip,
     title: &Title,
     at: TimeCode,
@@ -131,9 +132,9 @@ fn text_area(
     if title.word_count() == 0 {
         return Some(TitlePixelBounds::default());
     }
-    let size = document.resolution;
+    let size = parents.timeline().resolution;
     let bounds = title_layout(title, size)?.text_bounds;
-    match project_text_box(document, clip, at, bounds).ok()? {
+    match project_text_box(parents, clip, at, bounds).ok()? {
         OverlayGeometry::Hidden => Some(TitlePixelBounds::default()),
         OverlayGeometry::Unresolved => None,
         OverlayGeometry::Visible(area) => Some(area),

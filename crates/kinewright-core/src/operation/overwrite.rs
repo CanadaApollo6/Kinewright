@@ -1,8 +1,8 @@
 //! One timeline drop. All destinations are read from the original timeline,
 //! and project automation is clamped only after the whole selection has landed.
 use super::{
-    ClipId, Document, LinkId, OpError, TimeCode, Timeline, TrackId, find_clip, move_clip,
-    split_clip,
+    ClipId, Document, LinkId, OpError, TimeCode, Timeline, TrackId, delete_clips, find_clip,
+    move_clip, split_clip_beside,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -96,17 +96,24 @@ type Survivors = BTreeMap<(LinkId, Option<TimeCode>, Option<TimeCode>), Vec<Clip
 
 pub(super) fn apply(doc: &mut Document, moves: &[ClipMove]) -> Result<(), OpError> {
     let covered = coverage(doc.timeline(), moves)?;
-    clear(doc, covered)?;
+    clear(doc, covered, &[], &HashSet::new())?;
     for movement in moves {
         move_clip(doc, movement.clip, movement.to_track, movement.to)?;
     }
     Ok(())
 }
 
-/// Cut the covered parts out, keeping matching pieces of a link together.
-pub(super) fn clear(doc: &mut Document, covered: Covered) -> Result<(), OpError> {
+/// Cut the covered parts out, keeping matching pieces of a link together, and
+/// take the clips in `whole` away with them. The ones in `pasted` are already
+/// on the tracks.
+pub(super) fn clear(
+    doc: &mut Document,
+    covered: Covered,
+    whole: &[ClipId],
+    pasted: &HashSet<ClipId>,
+) -> Result<(), OpError> {
     let mut survivors = Survivors::new();
-    let mut removed = HashSet::new();
+    let mut removed: HashSet<_> = whole.iter().copied().collect();
     for (id, ranges) in covered {
         let original = doc.clip(id).ok_or(OpError::MissingClip(id))?;
         let start = original.timeline_start;
@@ -126,7 +133,7 @@ pub(super) fn clear(doc: &mut Document, covered: Covered) -> Result<(), OpError>
         for range in ranges.iter().rev() {
             if range.end < end {
                 let right = doc.next_clip_id()?;
-                split_clip(doc, id, range.end)?;
+                split_clip_beside(doc, id, range.end, pasted)?;
                 keep(right, Some(range.end), next);
             }
             if range.start <= start {
@@ -134,7 +141,7 @@ pub(super) fn clear(doc: &mut Document, covered: Covered) -> Result<(), OpError>
                 break;
             }
             removed.insert(doc.next_clip_id()?);
-            split_clip(doc, id, range.start)?;
+            split_clip_beside(doc, id, range.start, pasted)?;
             end = range.start;
             next = Some(end);
         }
@@ -148,9 +155,7 @@ pub(super) fn clear(doc: &mut Document, covered: Covered) -> Result<(), OpError>
             }
         }
     }
-    for track in &mut doc.tracks {
-        track.clips.retain(|clip| !removed.contains(&clip.id));
-    }
+    delete_clips(doc, &removed, pasted);
     for group in survivors.values() {
         let link = if group.len() > 1 {
             Some(doc.next_link_id()?)

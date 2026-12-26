@@ -8,8 +8,8 @@ use kinewright_core::output_review::{
     ReviewAnnotations, ReviewOverlay,
 };
 use kinewright_core::{
-    Clip, ClipContent, ClipId, Document, FrameRounding, MediaKind, TimeCode, TitlePixelBounds,
-    TrackKind, map_frames_with_rounding, title_layout,
+    Clip, ClipContent, ClipId, Document, FrameRounding, MediaKind, Parents, TimeCode,
+    TitlePixelBounds, TrackKind, map_frames_with_rounding, title_layout,
 };
 use kinewright_media::{
     OverlayGeometry, ShotPictureRun, review_layer_can_reshape_below,
@@ -46,6 +46,7 @@ pub(super) fn derive(
     let mut text_cards: BTreeSet<_> = annotations.text_cards.iter().copied().collect();
     let mut annotated_off_output = Vec::new();
     let upper = upper_layers(document)?;
+    let parents = Parents::of(document.timeline(), document.timeline().video_clips());
     let mut plans = Vec::new();
     for (track_index, track) in document.tracks.iter().enumerate() {
         if track.kind != TrackKind::Video {
@@ -71,15 +72,19 @@ pub(super) fn derive(
                         && project.start < layer.project.end
                 })
                 .collect();
-            let dynamic = dynamic_overlay(clip) || !backdrop.is_empty();
+            let dynamic =
+                dynamic_overlay(clip) || parents.carrier_has_keys(clip) || !backdrop.is_empty();
             let evaluations = if dynamic {
                 usize::try_from(frames.end.0 - frames.start.0).unwrap_or(usize::MAX)
             } else {
                 1
             };
-            let cost = backdrop.iter().fold(work.frame_cost(clip), |cost, layer| {
-                cost.saturating_add(work.frame_cost(layer.clip))
-            });
+            // What each of them follows is worked out for every frame as well.
+            let cost = (std::iter::once(clip).chain(backdrop.iter().map(|layer| layer.clip)))
+                .flat_map(|clip| std::iter::once(clip).chain(parents.above(clip)))
+                .fold(0_usize, |cost, clip| {
+                    cost.saturating_add(work.frame_cost(clip))
+                });
             work.charge(evaluations.saturating_mul(cost))?;
             plans.push(OverlayPlan {
                 clip,
@@ -116,7 +121,7 @@ pub(super) fn derive(
     };
     inside.into_iter().for_each(&mut place);
     for plan in plans {
-        let expectation = overlay(input, &plan, &mut bounds_runs)?;
+        let expectation = overlay(input, &parents, &plan, &mut bounds_runs)?;
         if expectation.as_ref().is_none_or(|overlay| {
             overlay
                 .visible
@@ -382,6 +387,7 @@ fn base(
 
 fn overlay(
     input: &ReviewExpectationInput<'_>,
+    parents: &Parents<'_>,
     plan: &OverlayPlan<'_>,
     bounds_runs: &mut usize,
 ) -> Result<Option<ReviewOverlay>, ReviewExpectationError> {
@@ -407,26 +413,23 @@ fn overlay(
         }
         enabled_on_output = true;
         let bounds = match base {
-            Ok(bounds) => match review_overlay_geometry(
-                document,
-                clip,
-                at,
-                bounds,
-                input.settings.resolution,
-            )? {
-                OverlayGeometry::Hidden => continue,
-                OverlayGeometry::Visible(bounds) => {
-                    if plan.backdrop.iter().any(|layer| {
-                        layer.project.contains(&at)
-                            && review_layer_reshapes_below_at(layer.clip, at)
-                    }) {
-                        Err(OverlayUnknown::UpperLayerGeometry)
-                    } else {
-                        Ok(bounds)
+            Ok(bounds) => {
+                match review_overlay_geometry(parents, clip, at, bounds, input.settings.resolution)?
+                {
+                    OverlayGeometry::Hidden => continue,
+                    OverlayGeometry::Visible(bounds) => {
+                        if plan.backdrop.iter().any(|layer| {
+                            layer.project.contains(&at)
+                                && review_layer_reshapes_below_at(parents, layer.clip, at)
+                        }) {
+                            Err(OverlayUnknown::UpperLayerGeometry)
+                        } else {
+                            Ok(bounds)
+                        }
                     }
+                    OverlayGeometry::Unresolved => Err(OverlayUnknown::GeometryUnavailable),
                 }
-                OverlayGeometry::Unresolved => Err(OverlayUnknown::GeometryUnavailable),
-            },
+            }
             Err(reason) => Err(reason),
         };
         let next = if plan.dynamic {

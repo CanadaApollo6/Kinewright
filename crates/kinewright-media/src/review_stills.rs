@@ -9,7 +9,7 @@ use std::{
 
 use kinewright_core::{
     BlendMode, Clip, ClipContent, ClipId, Document, ExactMicros, ExportCancellation, FrameRounding,
-    MediaError, TimeCode, Title, TrackKind, map_frames_with_rounding,
+    MediaError, Parents, TimeCode, Title, TrackKind, map_frames_with_rounding,
     output_review::{OverlayPixels, OverlayText, ReviewExpectations, ReviewLane, ReviewSpan},
 };
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ use crate::{
         expected_frame_pts, is_transformed, output_span_to_frames, quad_covers_pixel, quad_uv,
         sample_rgba_bilinear, transition_covers_pixel,
     },
-    timeline::{title_alpha, transition_render_params},
+    timeline::{placed_render_params, title_alpha},
     title::TitleRasterizer,
 };
 
@@ -969,7 +969,9 @@ fn composite_expected_overlay(
         return Ok(Some(reason));
     }
     let local = TimeCode(project_at.0.saturating_sub(clip.timeline_start.0));
-    let mut transition = transition_render_params(clip, project_at);
+    let timeline = frozen_document.timeline();
+    let parents = Parents::of(timeline, [clip]);
+    let mut transition = placed_render_params(&parents, clip, project_at);
     let (src_w, src_h, src_rgba): (u32, u32, Arc<Vec<u8>>) = match overlay.pixels {
         OverlayPixels::RenderedText => {
             let OverlayText::Expected(text) = &overlay.text else {
@@ -984,7 +986,7 @@ fn composite_expected_overlay(
                 text: text.clone(),
                 ..clip_title.clone()
             };
-            transition.alpha *= title_alpha(frozen_document, clip, &expected_title, project_at)?;
+            transition.alpha *= title_alpha(timeline, clip, &expected_title, project_at)?;
             let rendered = rasterizer.rasterize(&expected_title.evaluated_at(local), resolution)?;
             (rendered.width, rendered.height, rendered.rgba)
         }
