@@ -775,3 +775,46 @@ fn long_split_and_slip_share_the_interior_and_read_only_the_missing_ends() {
     }
     in1_shutdown(&mut app);
 }
+
+#[test]
+fn a_trim_reads_its_opening_once_even_if_the_edge_reservation_merges_overview_peaks() {
+    use kinewright_media::test_support::wav_f32;
+
+    let mut pcm = vec![0.; 524_288];
+    pcm[..4].copy_from_slice(&[-1., 0.75, 0., -0.5]);
+    let file = GeneratedMedia::from_bytes("timeline-edge", "wav", &wav_f32(&pcm, 48_000, 1));
+    let mut doc = sample_document(std::slice::from_ref(&file), 524_288);
+    let original = doc.tracks[0].clips[0].clone();
+    Operation::EditSampleAudio {
+        clip: original.id,
+        edit: AudioEdit::Trim { source: 1..524_288 },
+    }
+    .apply(&mut doc)
+    .unwrap();
+    let trimmed = doc.tracks[0].clips[0].clone();
+    let asset = doc.media_pool[0].clone();
+    let root = TempDirectory::new("timeline-edge");
+    let mut retire = Retire::default();
+    let mut app = offscreen(doc, &root, &mut retire);
+    let ctx = egui::Context::default();
+    let analysis = app.focused().analysis();
+    for clip in [&original, &trimmed] {
+        let audio = clip.sample_audio().unwrap();
+        let _ = app.sample_peaks(&ctx, analysis.as_ref(), &asset, audio);
+        assert_eq!(app.media_workers.len(), 1);
+        drop(std::mem::take(&mut app.media_workers));
+        app.visual_cache.poll_scoped(&ctx, analysis.as_ref());
+    }
+    let audio = trimmed.sample_audio().unwrap();
+    let view = app
+        .sample_peaks(&ctx, analysis.as_ref(), &asset, audio)
+        .unwrap();
+    assert!(
+        app.media_workers.is_empty(),
+        "opening read repeated after merge"
+    );
+    let inside = view.peak(audio, 1..4).unwrap();
+    assert_eq!((inside.minimum, inside.maximum), (-16_384, 24_576));
+    assert!(view.peak(audio, 0..1).is_none());
+    in1_shutdown(&mut app);
+}
