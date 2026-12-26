@@ -18275,6 +18275,9 @@ mod tests {
     ///   estimated-source relink description move the registry only.
     /// - **Transparent export: +1 906 / +923 / +811.** One registry-only
     ///   action, `queue_transparent_export`. Served quad unchanged.
+    /// - Sample cue placement reduces the registry by 58 bytes. The two
+    ///   new fields and shorter descriptions save 28 schema bytes and
+    ///   30 tool description bytes. The served tools stay unchanged.
     #[test]
     fn served_surface_is_small_and_keeps_the_internal_registry_discoverable() {
         let registry = KinewrightMcp::capability_tools().unwrap();
@@ -18302,15 +18305,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (592_266, 5_660),
+            (592_208, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 396_464,
+            registry_metrics.input_schema_bytes, 396_436,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 165_156,
+            registry_metrics.description_bytes, 165_126,
             "registry={registry_metrics:?}"
         );
         assert_eq!(

@@ -1933,7 +1933,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "plan_sound_cue",
-            "On the main timeline, place an imported audio-only effect so its hit lands as close as possible to a frame, marker or clip-local frame. Set impact_sample to the offset at 48 kHz (default 0). The signed error in samples is positive for a late hit. The whole file plays on a free SFX track or a new one unless track_id specifies a free audio lane. Audition the prepared plan with get_review_range before commit_edit_plan.",
+            "Align an imported audio-only hit to a main timeline frame, marker or clip-local frame. impact_sample defaults to 0 at 48 kHz. Frame rounding shows positive error for late hits. exact=true uses samples and fade_out_samples instead of fade_out_frames. Gain defaults to -140 tenths of a dB (-600 to 120). Use a free audio track_id or SFX. Review with get_review_range before commit_edit_plan.",
             schema_object::<super::sound_cues::Request>(),
         )
         .with_annotations(read_only()),
