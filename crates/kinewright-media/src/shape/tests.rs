@@ -631,18 +631,31 @@ fn horizontal_blur_softens_only_the_vertical_sides_of_a_square() {
     assert_r27(&px(&image, 80, 66), &grey, "below the square");
 }
 
+fn horizontal_blur(edge: i64) -> Effect {
+    effect(
+        4,
+        "gaussian_blur",
+        &[
+            ("radius_basis_points", 150),
+            ("horizontal_percent", 100),
+            ("vertical_percent", 0),
+            ("edge_token", edge),
+        ],
+    )
+}
+
 #[test]
 fn a_rectangle_above_the_picture_casts_its_shadow_into_view() {
     let Some(mut r) = renderer() else {
         return;
     };
-    for (height, scale) in [(20_000, 100), (10_000, 200)] {
+    let mut draw = |height, scale, edge: Option<i64>| {
         let rectangle = look(&[
             (SHAPE_WIDTH, 5_000),
             (SHAPE_HEIGHT, height),
             (SHAPE_OUTLINE_WIDTH, 0),
         ]);
-        let mut effects = Vec::new();
+        let mut effects: Vec<_> = edge.map(horizontal_blur).into_iter().collect();
         if scale != 100 {
             effects.push(effect(2, "transform", &[("scale_y_percent", scale)]));
         }
@@ -661,10 +674,81 @@ fn a_rectangle_above_the_picture_casts_its_shadow_into_view() {
             shape(2, ShapeKind::Rectangle, rectangle, effects),
         ]);
         let image = working(&mut r, &frame, 4);
-        let label = format!("height {height}, Y scale {scale}%");
+        let label = format!("height {height}, Y scale {scale}%, blur edge {edge:?}");
         assert_r27(&px(&image, 97, 5), &linear(ORANGE), &label);
         // Both rectangles reach y = -44. The shadow here comes from (97, -6).
         assert_r27(&px(&image, 108, 5), &[0.0; 3], &label);
         assert_r27(&px(&image, 115, 5), &linear(GREY), &label);
+        image
+    };
+    for edge in [None, Some(0), Some(1)] {
+        let large = draw(20_000, 100, edge);
+        let scaled = draw(10_000, 200, edge);
+        let error = difference(&large, &scaled);
+        assert!(error <= ONE_STEP, "blur edge {edge:?}: {error}");
     }
+}
+
+#[test]
+fn a_parent_brings_the_blurred_rectangle_above_the_frame_into_view() {
+    use kinewright_core::{ClipId, ParentLink};
+    let Some(mut r) = renderer() else {
+        return;
+    };
+    let parent = solid(
+        2,
+        BLUE,
+        BlendMode::Normal,
+        vec![effect(1, "transform", &[("y_percent", 25)]), opacity(2, 0)],
+    );
+    for edge in [0, 1] {
+        let rectangle = look(&[(SHAPE_WIDTH, 5_000), (SHAPE_HEIGHT, 20_000)]);
+        let mut child = shape(
+            3,
+            ShapeKind::Rectangle,
+            rectangle,
+            vec![horizontal_blur(edge)],
+        );
+        child.parent = Some(Box::new(ParentLink {
+            clip: Some(ClipId(2)),
+            ..ParentLink::default()
+        }));
+        let frame = document(vec![plate(), parent.clone(), child.clone()]);
+        let image = working(&mut r, &frame, 4);
+        assert_r27(&px(&image, 80, 5), &linear(ORANGE), "above the old frame");
+
+        child
+            .effects
+            .push(effect(3, "crop", &[("top_percent", 25)]));
+        let frame = document(vec![plate(), parent.clone(), child]);
+        let image = working(&mut r, &frame, 4);
+        assert_r27(&px(&image, 80, 43), &linear(GREY), "above the crop");
+        assert_r27(&px(&image, 80, 44), &linear(ORANGE), "inside the crop");
+    }
+}
+
+#[test]
+fn a_blurred_rectangle_wider_than_a_texture_still_fills_the_frame() {
+    let Some(mut r) = renderer() else {
+        return;
+    };
+    let rectangle = look(&[(SHAPE_WIDTH, 100_000), (SHAPE_HEIGHT, 5_000)]);
+    let effects = vec![
+        effect(2, "transform", &[("scale_x_percent", 10)]),
+        horizontal_blur(0),
+    ];
+    let wide = shape(2, ShapeKind::Rectangle, rectangle, effects);
+    let image = working(
+        &mut r,
+        &document_sized((1_024, 1_024), vec![plate(), wide]),
+        4,
+    );
+    for x in [20, 512, 1_003] {
+        assert_r27(
+            &px(&image, x, 512),
+            &linear(ORANGE),
+            "inside the wide rectangle",
+        );
+    }
+    assert_r27(&px(&image, 512, 200), &linear(GREY), "above the rectangle");
 }
