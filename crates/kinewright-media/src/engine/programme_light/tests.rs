@@ -1,25 +1,33 @@
 use super::super::{FfmpegMediaEngine, SessionMedia};
 use crate::{
+    OwnedExport, OwnedExportTarget,
     audio::simulated::SimulatedAudio,
     cc1_fixtures::{fallback_gpu, simple_document},
     decode::probe_path,
+    owned_io::{CertifiedSource, ManifestFonts, PlaybackInputs, ReadAuthority},
     test_support::{TempDirectory, run_ffmpeg},
 };
 use kinewright_core::{
     Analysis, AssetId, ColorContext, ColorDescription, DeliveryEncodeDepth, DeliveryProfile,
-    Document, Export, ExportCancellation, ExportSettings, MediaSourceOrigin, TimeCode,
+    Document, Export, ExportCancellation, ExportSettings, MediaError, MediaSourceOrigin, TimeCode,
 };
 use std::sync::Arc;
 
-fn fixture(dir: &TempDirectory) -> (Arc<FfmpegMediaEngine>, Arc<Document>, ExportSettings) {
-    let engine = FfmpegMediaEngine::new_for_harness(
-        fallback_gpu().context(),
-        dir.path("engine"),
-        Some(SimulatedAudio::paced()),
-        Arc::default(),
-        Arc::default(),
+fn engine_in(dir: &TempDirectory) -> Arc<FfmpegMediaEngine> {
+    Arc::new(
+        FfmpegMediaEngine::new_for_harness(
+            fallback_gpu().context(),
+            dir.path("engine"),
+            Some(SimulatedAudio::paced()),
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap(),
     )
-    .unwrap();
+}
+
+fn fixture(dir: &TempDirectory) -> (Arc<FfmpegMediaEngine>, Arc<Document>, ExportSettings) {
+    let engine = engine_in(dir);
     let path = dir.path("input.mp4");
     run_ffmpeg(
         &[
@@ -57,7 +65,7 @@ fn fixture(dir: &TempDirectory) -> (Arc<FfmpegMediaEngine>, Arc<Document>, Expor
         ExportCancellation::default(),
     );
     job.delivery_color = ColorDescription::youtube_hlg();
-    (Arc::new(engine), Arc::new(doc), job)
+    (engine, Arc::new(doc), job)
 }
 
 fn miss(media: &SessionMedia, doc: &Arc<Document>, settings: &ExportSettings) {
@@ -237,13 +245,11 @@ fn cancelled_failed_and_ordinary_sdr_exports_do_not_publish() {
     miss(&media, &doc, &sdr);
 }
 
-fn admit(
-    doc: &Arc<Document>,
+fn certified_source(
     path: &std::path::Path,
     stream: usize,
     origin: &MediaSourceOrigin,
-) -> Arc<crate::owned_io::PlaybackInputs> {
-    use crate::owned_io::{CertifiedSource, ManifestFonts, PlaybackInputs, ReadAuthority};
+) -> CertifiedSource {
     fn hash(bytes: &[u8]) -> [u8; 32] {
         let mut digest = kinewright_hash::Sha256::new();
         digest.update(bytes);
@@ -252,7 +258,7 @@ fn admit(
     let bytes = std::fs::read(path).unwrap();
     assert!(bytes.len() < crate::owned_io::CHUNK_BYTES);
     let digest = hash(&bytes);
-    let source = CertifiedSource::verify(
+    CertifiedSource::verify(
         std::fs::File::open(path).unwrap(),
         digest,
         bytes.len() as u64,
@@ -269,13 +275,31 @@ fn admit(
         "source".into(),
         Arc::new(|| Ok(())),
     ))
-    .unwrap();
+    .unwrap()
+}
+
+fn admit(
+    doc: &Arc<Document>,
+    path: &std::path::Path,
+    stream: usize,
+    origin: &MediaSourceOrigin,
+) -> Arc<PlaybackInputs> {
+    admit_sources(
+        doc,
+        [(AssetId(1), certified_source(path, stream, origin))].into(),
+    )
+}
+
+fn admit_sources(
+    doc: &Arc<Document>,
+    sources: std::collections::BTreeMap<AssetId, CertifiedSource>,
+) -> Arc<PlaybackInputs> {
     let lease = MediaSourceOrigin::new_project().legacy_media().unwrap();
     let binding = format!("lease-{}", lease.identity());
     Arc::new(
         PlaybackInputs::admit(
             Arc::clone(doc),
-            [(AssetId(1), source)].into(),
+            sources,
             Arc::default(),
             Arc::new(()),
             ManifestFonts::bind([]),
@@ -286,9 +310,84 @@ fn admit(
     )
 }
 
+fn owned_target(destination: &std::path::Path) -> OwnedExportTarget<'_> {
+    OwnedExportTarget {
+        destination,
+        staging_bytes: 1 << 20,
+        reserve_staging: &|_| Ok(Arc::new(())),
+        reserve_working: &|_| Ok(Arc::new(())),
+        commit: &|install| install(),
+    }
+}
+
+#[test]
+fn certified_miss_skips_unrelated_recordings_but_a_hit_requires_every_source() {
+    let dir = TempDirectory::new("light-certified-miss");
+    let (engine, mut doc, hlg) = fixture(&dir);
+    let visible = doc.media_pool[0].path.clone();
+    let unused = dir.path("unused.mp4");
+    std::fs::copy(&visible, &unused).unwrap();
+    Arc::make_mut(&mut doc)
+        .media_pool
+        .push(probe_path(&unused, AssetId(2)).unwrap());
+    let sdr = DeliveryProfile::SourceMaster.export_settings(
+        &doc,
+        DeliveryEncodeDepth::Eight,
+        ExportCancellation::default(),
+    );
+    let origin = MediaSourceOrigin::new_project();
+    let inputs = admit_sources(
+        &doc,
+        [
+            (
+                AssetId(1),
+                certified_source(&visible, 0, &MediaSourceOrigin::new_project()),
+            ),
+            (AssetId(2), certified_source(&unused, 0, &origin)),
+        ]
+        .into(),
+    );
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let output = dir.path("certified-hlg.mp4");
+    let target = owned_target(&output);
+    let OwnedExport::Clean(receipt) = engine
+        .export_owned_document(&inputs, target, &hlg, &tx)
+        .unwrap()
+    else {
+        panic!("unexpected cleanup")
+    };
+    let separate = engine_in(&dir).certified_media(Arc::clone(&inputs));
+    miss(&separate, &doc, &hlg);
+    let media = engine.certified_media(inputs);
+    assert!(matches!(
+        media.export(&dir.path("ordinary.mp4"), hlg.clone(), tx),
+        Err(MediaError::OwnedMediaOperationUnavailable)
+    ));
+    let lookup = || media.programme_light_for_document(Arc::clone(&doc), &hlg);
+    assert_eq!(
+        lookup().unwrap().unwrap(),
+        *receipt.report.programme_light.unwrap()
+    );
+    std::fs::write(&unused, b"changed after export").unwrap();
+    media
+        .working_proof_for_document(Arc::clone(&doc), TimeCode::ZERO)
+        .unwrap();
+    assert!(matches!(lookup(), Err(MediaError::Backend(_))));
+    miss(&media, &doc, &sdr);
+
+    origin.revoke_legacy_media();
+    assert!(matches!(lookup(), Err(MediaError::MediaAdmissionRequired)));
+    miss(&media, &doc, &sdr);
+    sdr.cancellation.cancel();
+    assert!(matches!(
+        media.programme_light_for_document(doc, &sdr),
+        Err(MediaError::Cancelled)
+    ));
+}
+
 #[test]
 fn certified_hits_recheck_the_descriptor_stream_and_read_grants_without_opening_locators() {
-    use crate::{OwnedExport, OwnedExportTarget};
     let dir = TempDirectory::new("light-certified");
     let (engine, mut doc, job) = fixture(&dir);
     let path = doc.media_pool[0].path.clone();
@@ -298,13 +397,8 @@ fn certified_hits_recheck_the_descriptor_stream_and_read_grants_without_opening_
     let inputs = admit(&doc, &path, 0, &origin);
     let weak = Arc::downgrade(&inputs);
     let (tx, _rx) = crossbeam_channel::unbounded();
-    let target = OwnedExportTarget {
-        destination: &dir.path("studio.mp4"),
-        staging_bytes: 1 << 20,
-        reserve_staging: &|_| Ok(Arc::new(())),
-        reserve_working: &|_| Ok(Arc::new(())),
-        commit: &|install| install(),
-    };
+    let output = dir.path("studio.mp4");
+    let target = owned_target(&output);
     let rejected = OwnedExportTarget {
         commit: &|_| Err(kinewright_core::MediaError::Cancelled),
         ..target
@@ -460,6 +554,9 @@ fn check_renewal(
         renewed.programme_light_for_document(Arc::clone(doc), job),
         Err(kinewright_core::MediaError::MediaReadTemporarilyUnavailable)
     ));
+    let mut other = job.clone();
+    other.video_bitrate += 1;
+    miss(&renewed, doc, &other);
     available.store(true, Ordering::Relaxed);
     assert_eq!(
         renewed
