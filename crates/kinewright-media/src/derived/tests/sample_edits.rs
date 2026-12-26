@@ -291,7 +291,7 @@ fn recording_clock_repairs_unsealed_and_damaged_audio_caches_on_reopen() {
     let beat = BeatStore::new(root.child("beats").unwrap(), BeatDetectionConfig::default());
     for path in [silence.path_for(&hash), beat.path_for(&hash)] {
         let intact: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        for case in 0..5 {
+        for case in 0..6 {
             let mut entry = intact.clone();
             match case {
                 0 => {
@@ -304,6 +304,7 @@ fn recording_clock_repairs_unsealed_and_damaged_audio_caches_on_reopen() {
                 1 => entry["recording"]["runs"][0]["start"] = 0.into(),
                 2 => entry["recording"]["runs"] = "bad".into(),
                 3 => entry["recording"] = serde_json::Value::Null,
+                4 => entry["recording"]["checksum"] = serde_json::Value::from([0_u8; 32].to_vec()),
                 _ => {
                     entry.as_object_mut().unwrap().remove("recording").unwrap();
                 }
@@ -323,6 +324,37 @@ fn recording_clock_repairs_unsealed_and_damaged_audio_caches_on_reopen() {
             fs::metadata(&path).unwrap().modified().unwrap(),
             std::time::UNIX_EPOCH
         );
+    }
+}
+
+#[test]
+fn recording_clock_preserves_measured_empty_video_and_unavailable_frame_results() {
+    let directory = TempDirectory::new("energy-empty");
+    let root = cache_directory(directory.root()).unwrap();
+    let store = BeatStore::new(root.child("beats").unwrap(), BeatDetectionConfig::default());
+    let beats = AssetBeats {
+        asset: AssetId(1),
+        content_sha256: "a".repeat(64),
+        source_fps: Rational::new(25, 1).unwrap(),
+        source_frames: TimeCode(25),
+        estimated_bpm_milli: 0,
+        beats: Vec::new(),
+    };
+    let empty = RecordingClock {
+        audio: (1, (1, 1_000), 0),
+        video: Some((0, (1, 1_000), 1_200)),
+        runs: Vec::new(),
+        checksum: [0; 32],
+    }
+    .bound(&beats.content_sha256);
+    for clock in [Some(empty), None] {
+        store.save(&beats, clock.as_ref()).unwrap();
+        let (loaded, measured) = store
+            .load(&beats.content_sha256, beats.source_fps, beats.source_frames)
+            .unwrap()
+            .unwrap();
+        assert!(loaded.beats.is_empty());
+        assert_eq!(measured, clock);
     }
 }
 
