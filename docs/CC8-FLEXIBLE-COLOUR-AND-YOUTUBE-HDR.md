@@ -242,29 +242,22 @@ revision-gated, journalled):
 **R29 [S2].** These defaults, reference resolutions, and validation rules apply
 identically to operations, deserialization, replay, and rendering.
 
-The minimum-version predicate and compatibility ceiling below were withdrawn on 2026-11-10 by Riel’s decision; this build writes and reads one format version.
+**S2 format policy (R2, R3).** Riel withdrew the v1/v2 minimum-version
+predicate and compatibility ceiling on 2026-11-10. The shared project writer
+continues to save ordinary documents as v4 and retained Studio roots as v3.
+Omitting the new defaults preserves ordinary SDR bytes. The S2 writer
+control compares 87 historical documents with the pre-change writer.
 
-Format policy (after AW1 S1, through `kinewright-project`). v2 predicate =
-**any** of: `space=Hdr2020`; non-default white/peak; any source override;
-retained HDR source metadata; any non-default `OutputTarget`/intent selection;
-any `authored_space=Hdr2020` tag (B7/E5); nonempty HDR metadata and every
-nondefault new node-domain tag, incl. `matte_domain_token` (P4). No persisted programme derived
-records exist in CC8 (report/cache-only, R33 — rev-2 predicate item dropped).
-Minimal-version writing: v1 iff no v2-only content. Overwrite guard (N3):
-`can_overwrite_save` compares the retained file version against the
-**application's supported format ceiling** (max readable), never against the
-document's minimum-required version — removing the last HDR field re-enables
-saving; minimum-required is used **only when writing**. IN2B newer-file
-advisory-open/overwrite-refusal behaviour preserved; no new format code.
-Through AW1's shared serializer (sidecar-before-project, digests); cover
-save/reopen, undo, journals, eval loading, actual IN2B-era older-reader
-refusal. Stated: journal protection may reject even an SDR journal in an older
-build; Save As stays intentionally lossy (B7).
+**Using the model.** Start with `ColorContext::hdr_rec2020()` or
+`ColorContext::sdr_rec709()`. Submit the full context through
+`SetColorContext` at the expected revision. Add assets before referring to
+their IDs. To unlock a source, remove its map entry or select `Auto`.
+`get_color_context` reports the effective profile, reference mismatch and
+raw HDR records. S2 stores settings only. The legacy renderer refuses HDR
+working space, active sources requiring a transform and active HDR LUTs
+until the corresponding S3 adapters are available.
 
-**R2 [S2].** The enumerated v2 predicate, version separation, and wire
-round-trip behave as above; SDR saves stay v1 byte-identical. **R3 [S0+S2].**
-Ordinary SDR saves are byte-identical pre/post CC8 (same envelope, same v1
-bytes); the G2 corpus asserts it. **R4 [S2].** Changing working reference,
+**R4 [S2].** Changing working reference,
 white, peak, intents, or targets is undoable, revision-gated, journalled, and
 re-renders; it never rewrites source probe data (R7).
 
@@ -627,13 +620,12 @@ Refusal → code → policy mapping (Edit 7; no `Backend` strings for new refusa
 
 | Typed refusal | `incident_code()` | POLICY row / class / severity | Investigator |
 |---|---|---|---|
-| `ColorSourceError` (13 existing, R5) | existing source codes | existing rows | per existing decision |
+| `ColorSourceError` (12 existing, R5) | existing source codes | existing rows | per existing decision |
 | `DeliveryColorError` (4 existing, R19) | existing delivery codes | existing rows | per existing decision |
-| new `OpError::UnsupportedColorNodeDomain { node, space, supported }` (family `ColorPolicy` subject-hint + per-variant code override, IN1b §3.1r6 precedent) | new `color_node_domain_unsupported` | 75 / Explain / Blocks | **off** (restates card) |
-| new `OpError::InvalidColorManagement { field, observed, allowed }` (bad white/peak/intent id+version/lane dup/working contradiction; same family+override pattern) | new `color_context_invalid` | 76 / Explain / Blocks | **off** (restates card) |
-| `MediaError::ColorContextInvalid { field, observed, allowed }` (render-time context/intent; replaces `validate_managed_context` `Backend`) | `color_context_invalid` via explicit `from_media_error` arm | 76 | off |
+| new `OpError::UnsupportedColorNodeDomain { node, space, supported }` (family `ColorPolicy` subject-hint + per-variant code override, IN1b §3.1r6 precedent) | new `color_node_domain_unsupported` | 72 / Explain / Blocks | **off** (restates card) |
+| new `OpError::InvalidColorManagement { field, observed, allowed }` (bad white/peak/intent id+version/lane dup/working contradiction; same family+override pattern) | new `color_context_invalid` | 73 / Explain / Blocks | **off** (restates card) |
+| `MediaError::ColorContextInvalid { field, observed, allowed }` (render-time context/intent; replaces `validate_managed_context` `Backend`) | `color_context_invalid` via explicit `from_media_error` arm | 73 | off |
 | render-time colour failure with asset+frame (incl. non-finite, R35) | source cause → existing source code; else `color_context_invalid` with asset/frame in `observed` | per code | per code |
-| format v2 in v1 reader | existing `project_newer_format` | existing | existing |
 
 Recovery (P6 — repository payloads; replaces rev 3's invented action shapes).
 Both new codes use `PolicyClass::Explain`, `Blocks`, and investigator
@@ -656,11 +648,11 @@ Nothing executes automatically; no `use_range_qualifier`,
 `switch_timeline_space`, or `choose_compatible_override` shapes exist.
 Allowlist stays 54; `POLICY` count is not a design goal (B8).
 
-**R23 [S2].** `incident_family()` exhaustive with no wildcard over the grown
-enum (both new variants `ColorPolicy` + code overrides, covered by the
-override-agreement test); `from_code` round-trips over 76; exhaustiveness,
-headline, and serialised-size tests extended; both new codes asserted absent
-from the allowlist with reasons recorded.
+**R23 [S2].** `incident_family()` covers both new variants as `ColorPolicy`
+with per-variant code overrides. `from_code` round-trips all 73 current codes,
+including the 12 existing source codes. The exhaustiveness, headline and
+serialised-size tests cover both new rows. Both codes stay off the investigator
+allowlist because investigation would repeat the explanation.
 
 ## 12. Agent surface
 
@@ -830,7 +822,7 @@ after AW1 lifecycle (R25).
 |---|---|---|
 | S0 contract + SDR baseline | docs/test infra | R1, R3, R11 — unchanged SDR corpus captured pre-change (base = main + accepted AW1 cutover, stated); baseline detects an intentional pixel change |
 | S1 numeric kernel | core | R13–R15, R28, R30, R35 — App. N anchors (EETF 88.243641, U bounds, s_white, γ table) vs independent vectors; forward∘inverse identity; saturated primaries, seams, near-black, 10k peak, white extremes; wrong-transform controls fail; PB1–PB4; non-finite refusal |
-| S2 model, incidents, format | core + project | R2, R4–R5, R8, R17, R23, R29 — structs/precedence/atomicity/locks; save/reopen, undo/redo, journal replay, wire round trip, older-reader overwrite refusal (actual old reader), SDR saves byte-identical, family+code mapping |
+| S2 model, incidents, format | core + project | R2, R4–R5, R8, R17, R23, R29 — structs/precedence/atomicity/locks; save/reopen, undo/redo, journal replay, wire round trip, current v4 ordinary saves and v3 retained roots, SDR saves byte-identical, family+code mapping |
 | S3 input, render, preview | media | R6–R7, R9–R10, R12, R22, R28, R32, R36 — untouched-probe imports, insertion equality + both intents, full matrix, images/freezes/titles/disabled, legacy branch, transform-aware caches + warm renderer, wrapper tests, preview parity + unreachability from delivery |
 | S4 delivery | media + core delivery | R18–R19, R34 — lane table, refusal matrix, exact tags + native planes (**explicit legality assertions**, not warning-only `range_exceptions`, S9), real encode/decode, AU behaviour, SDR pre/post equality |
 | S5 QC, measurement, agent | core + agent | R16, R20–R21, R24–R25, R31, R33 — Edit-8 fixture 400/203/67.8, programme-vs-estimate, binding invalidation, report/cache-only storage, dual-triangle, 257-bin scopes + predicate, selector equations + nits units, exact eval outcomes + preserved old outcomes, served quad, re-pins |
