@@ -219,29 +219,26 @@ impl<'a> Change<'a> {
             }
         });
         let first = candidates.next()?;
-        // Frozen neighbours can have identical curves. Prefer the original
-        // whose shifted keys still play at their old timeline positions.
+        // Identical freezes can leave indistinguishable tails. The original
+        // parent still identifies a clip moved onto its neighbour's old span.
+        // Among siblings prefer the one whose keys moved the fewest frames.
         let Some(part) = &layer.time_remap else {
             return Some(first);
         };
         let offset = part.curve.keyframes.first()?.at.0;
-        // If the tail moved too, its original parent can still distinguish
-        // identical holds on this track.
-        let mut same_parent = None;
-        for whole in std::iter::once(first).chain(candidates) {
-            let Some(curve) = &whole.time_remap else {
-                continue;
-            };
-            if curve.curve.keyframes.first().is_some_and(|key| {
-                layer.timeline_start.0 - whole.timeline_start.0 == key.at.0 - offset
-            }) {
-                return Some(whole);
-            }
-            if same_parent.is_none() && whole.parent == layer.parent {
-                same_parent = Some(whole);
-            }
-        }
-        same_parent.or(Some(first))
+        std::iter::once(first)
+            .chain(candidates)
+            .min_by_key(|whole| {
+                let distance = whole
+                    .time_remap
+                    .as_ref()
+                    .and_then(|curve| curve.curve.keyframes.first())
+                    .map_or(u64::MAX, |key| {
+                        let elapsed = layer.timeline_start.0 - whole.timeline_start.0;
+                        elapsed.abs_diff(key.at.0 - offset)
+                    });
+                (whole.parent != layer.parent, distance)
+            })
     }
 
     /// What carried a layer before, with the new values of any parent that was
@@ -316,16 +313,19 @@ impl<'a> Change<'a> {
     fn moved_by(&self, old: &Clip, new: &Clip) -> i64 {
         let start = new.timeline_start.0 - old.timeline_start.0;
         match (&old.time_remap, &new.time_remap) {
-            // A single key holds the whole clip. Moving that key within
-            // the unchanged span cannot move the clip on its parent.
-            (Some(a), Some(b))
-                if a.duration == b.duration
+            (Some(a), Some(b)) => {
+                let offset = ramp_offset(a, b).unwrap_or(0);
+                // Trimming can rebase a single held key and keep the same
+                // duration. Edits to that key alone cannot move the hold.
+                if offset != start
+                    && a.duration == b.duration
                     && a.curve.keyframes.len() == 1
-                    && b.curve.keyframes.len() == 1 =>
-            {
-                return start;
+                    && b.curve.keyframes.len() == 1
+                {
+                    return start;
+                }
+                return start - offset;
             }
-            (Some(a), Some(b)) => return start - ramp_offset(a, b).unwrap_or(0),
             (None, None) => {}
             _ => return start,
         }
