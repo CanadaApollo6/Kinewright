@@ -29,6 +29,10 @@
 # Source: the ignored tests of green CI run 36377867892 (identical on Linux and Windows),
 # plus the two on-demand software-renderer performance-evidence tests.
 
+# CC8 G2
+kinewright_media cc8_sdr::render_sdr crates/kinewright-media/src/cc8_sdr.rs linux on-demand  # scripts/cc8_sdr.py supplies the adapter and fresh output directory
+cc8_sdr_projects save_sdr crates/kinewright-project/tests/cc8_sdr_projects.rs linux on-demand  # scripts/cc8_sdr.py supplies the rendered documents
+
 # generated_media
 generated_media audio_device_play_pause_and_seek_smoke_test crates/kinewright-media/tests/generated_media.rs any hardware  # requires an audio device; run with KINEWRIGHT_AUDIO_TEST=1 and --ignored
 generated_media multi_track_audio_device_play_pause_and_seek_smoke_test crates/kinewright-media/tests/generated_media.rs any hardware  # requires an audio device; run with KINEWRIGHT_AUDIO_TEST=1 and --ignored
