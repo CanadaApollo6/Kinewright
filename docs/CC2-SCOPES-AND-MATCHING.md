@@ -17,7 +17,9 @@ the captured reference remains available for comparison. Capture it again
 before another match. Changing the ROI or timeline clears the reference.
 
 Both frames need one visible media or freeze clip, verified media and a
-full-resolution monitor proof. Avoid transitions and overlapping layers.
+full-resolution monitor proof. For local files, Match checks the recording and
+reads the same open file throughout the measurement. A changed file stops
+the edit. Avoid transitions and overlapping layers.
 Matte-scoped samples are for inspection only. Adjust the grade manually if
 the target primary is disabled, masked or duplicated, or if its enable switch,
 matte or any proposed control is animated. Changing the target or starting

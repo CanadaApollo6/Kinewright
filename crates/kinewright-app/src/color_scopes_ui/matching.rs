@@ -138,7 +138,10 @@ impl KinewrightApp {
         let Some(reference) = self.color_scopes.reference.clone() else {
             return;
         };
-        let analysis = self.focused().analysis();
+        let Some(analysis) = self.focused().media().session else {
+            self.status = "Shot media unavailable.".into();
+            return;
+        };
         let document = Arc::clone(self.focused().view());
         let key = target.key;
         let intent = MatchIntent { target, last_frame };
@@ -147,7 +150,7 @@ impl KinewrightApp {
             // Never apply a correction from an earlier, unverified inspection.
             let measure = |key: ScopeRequestKey| {
                 let proof = analysis
-                    .monitor_proof_for_document(Arc::clone(&document), key.frame)
+                    .shot_match_proof(Arc::clone(&document), key.frame)
                     .map_err(WorkerError::from)?;
                 scope_measurement_from_proof(proof, key, key.roi, document.resolution, None)
                     .map_err(WorkerError::from)
