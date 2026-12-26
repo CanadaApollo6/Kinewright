@@ -189,8 +189,7 @@ fn beat_belongs_only_to_the_piece_containing_its_onset() {
     assert!(mapped(&document, Some(TimeCode(2)..TimeCode(3))).is_empty());
 }
 
-#[test]
-fn recording_clock_places_detected_silence_and_beats_and_reloads_the_same_results() {
+fn delayed_recording() -> (crate::test_support::GeneratedMedia, Document) {
     use crate::test_support::GeneratedMedia;
     crate::initialize_ffmpeg().unwrap();
     let file = GeneratedMedia::ffmpeg(
@@ -213,7 +212,6 @@ fn recording_clock_places_detected_silence_and_beats_and_reloads_the_same_result
         ],
         "mkv",
     );
-    let directory = TempDirectory::new("energy-clock");
     let mut doc = fixture_document();
     doc.fps = Rational::new(25, 1).unwrap();
     doc.media_pool[0].fps = doc.fps;
@@ -235,37 +233,95 @@ fn recording_clock_places_detected_silence_and_beats_and_reloads_the_same_result
         },
     );
 
+    (file, doc)
+}
+
+fn check_timeline(directory: &TempDirectory, doc: &Document) {
     let grant = crate::locator::fixture_grant();
     let _scope = crate::locator::LocatorAuthority::enter(&grant);
-    for _ in 0..2 {
-        let mut service =
-            DerivedAnalysisService::new(directory.root(), DerivedAnalysisConfig::default())
-                .unwrap();
-        let (tx, queue) = unbounded();
-        service.jobs = crate::worker::OwnedWorker::inline(tx);
-        service.request_silences(doc.media_pool[0].clone(), grant.clone());
-        service.request_beats(doc.media_pool[0].clone(), grant.clone());
-        let mut worker = service.worker_for_test();
-        for job in queue.try_iter() {
-            assert!(worker.handle_scoped(job));
-        }
+    let mut service =
+        DerivedAnalysisService::new(directory.root(), DerivedAnalysisConfig::default()).unwrap();
+    let (tx, queue) = unbounded();
+    service.jobs = crate::worker::OwnedWorker::inline(tx);
+    service.request_silences(doc.media_pool[0].clone(), grant.clone());
+    service.request_beats(doc.media_pool[0].clone(), grant.clone());
+    let mut worker = service.worker_for_test();
+    for job in queue.try_iter() {
+        assert!(worker.handle_scoped(job));
+    }
 
-        let _deny = crate::locator::DenyLocatorOpens::enter();
-        let spans = service.timeline_silences(&doc, None, TimeCode(1)).unwrap();
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    let spans = service.timeline_silences(doc, None, TimeCode(1)).unwrap();
+    assert_eq!(
+        spans
+            .iter()
+            .map(|s| s.project_start.0..s.project_end.0)
+            .collect::<Vec<_>>(),
+        [0..10, 15..25, 25..30, 35..50]
+    );
+    let beats = service.timeline_beats(doc, None, 9_000).unwrap();
+    assert_eq!(
+        beats
+            .iter()
+            .map(|b| (b.source_frame.0, b.project_frame.0))
+            .collect::<Vec<_>>(),
+        [(10, 10), (5, 30)]
+    );
+}
+
+#[test]
+fn recording_clock_places_detected_silence_and_beats_and_reloads_the_same_results() {
+    let (_file, doc) = delayed_recording();
+    let directory = TempDirectory::new("energy-clock");
+    check_timeline(&directory, &doc);
+    check_timeline(&directory, &doc);
+}
+
+#[test]
+fn recording_clock_repairs_unsealed_and_damaged_audio_caches_on_reopen() {
+    let (file, doc) = delayed_recording();
+    let directory = TempDirectory::new("energy-repair");
+    check_timeline(&directory, &doc);
+    let hash = crate::sha256_file(file.path()).unwrap();
+    let root = cache_directory(directory.root()).unwrap();
+    let silence = SilenceStore::new(
+        root.child("silences").unwrap(),
+        SilenceDetectionConfig::default(),
+    );
+    let beat = BeatStore::new(root.child("beats").unwrap(), BeatDetectionConfig::default());
+    for path in [silence.path_for(&hash), beat.path_for(&hash)] {
+        let intact: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for case in 0..5 {
+            let mut entry = intact.clone();
+            match case {
+                0 => {
+                    entry["recording"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("checksum")
+                        .unwrap();
+                }
+                1 => entry["recording"]["runs"][0]["start"] = 0.into(),
+                2 => entry["recording"]["runs"] = "bad".into(),
+                3 => entry["recording"] = serde_json::Value::Null,
+                _ => {
+                    entry.as_object_mut().unwrap().remove("recording").unwrap();
+                }
+            }
+            fs::write(&path, serde_json::to_vec(&entry).unwrap()).unwrap();
+            check_timeline(&directory, &doc);
+            let repaired: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(repaired, intact);
+        }
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        check_timeline(&directory, &doc);
         assert_eq!(
-            spans
-                .iter()
-                .map(|s| s.project_start.0..s.project_end.0)
-                .collect::<Vec<_>>(),
-            [0..10, 15..25, 25..30, 35..50]
-        );
-        let beats = service.timeline_beats(&doc, None, 9_000).unwrap();
-        assert_eq!(
-            beats
-                .iter()
-                .map(|b| (b.source_frame.0, b.project_frame.0))
-                .collect::<Vec<_>>(),
-            [(10, 10), (5, 30)]
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            std::time::UNIX_EPOCH
         );
     }
 }
