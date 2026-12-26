@@ -265,6 +265,20 @@ fn sections(ui: &mut egui::Ui, measurement: &hdr::Measurement) {
                 ui.end_row();
             }
         });
+    if let Some(measured) = &measurement.programme {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("Programme · {} frames", measured.frames_measured));
+            ui.monospace(format!("MaxCLL {:.2} nits", measured.max_cll_nits));
+            ui.monospace(format!("MaxFALL {:.2} nits", measured.max_fall_nits));
+        });
+    }
+    if let Some(rows) = measurement
+        .domains
+        .as_deref()
+        .filter(|rows| !rows.is_empty())
+    {
+        grade_counts(ui, rows);
+    }
     let (triangle, matrix) = match report.matrix {
         ColorMatrix::Bt2020Ncl => ("Rec.2020", "BT.2020 NCL"),
         ColorMatrix::Bt709 => ("Rec.709", "BT.709"),
@@ -313,6 +327,31 @@ fn sections(ui: &mut egui::Ui, measurement: &hdr::Measurement) {
             format!("{} · {}", render.backend, render.adapter),
         );
     });
+}
+
+fn grade_counts(ui: &mut egui::Ui, rows: &[kinewright_core::NodeDomainReport]) {
+    use kinewright_core::NodeDomainStage;
+    section_heading(ui, "GRADE INPUT · FULL FRAME");
+    for row in rows {
+        let label = match row.stage {
+            NodeDomainStage::PrimaryTonal => "Primary",
+            NodeDomainStage::Curves => "Curves",
+            NodeDomainStage::Wheels => "Wheels",
+            NodeDomainStage::Qualifier => "Qualifier",
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!(
+                "{label} · clip {} · effect {}",
+                row.clip.0, row.effect.0
+            ));
+            ui.monospace(format!(
+                "Outside {} / {}",
+                row.outside_pixels, row.evaluated_pixels
+            ));
+            ui.monospace(format!("Below {}", row.below_pixels));
+            ui.monospace(format!("Above {}", row.above_pixels));
+        });
+    }
 }
 
 fn gamut(ui: &mut egui::Ui, label: &str, gamut: &ColorGamutReport) {

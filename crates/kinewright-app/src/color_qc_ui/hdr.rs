@@ -84,6 +84,8 @@ impl Source {
 pub(super) struct Measurement {
     pub report: hdr_qc::Report,
     pub metadata: WorkingProofMetadata,
+    pub programme: Option<kinewright_core::ProgrammeLight>,
+    pub domains: Option<Arc<[kinewright_core::NodeDomainReport]>>,
 }
 
 pub(super) fn measure(
@@ -95,9 +97,10 @@ pub(super) fn measure(
     cancelled: &AtomicBool,
 ) -> Result<Box<Measurement>, WorkerError> {
     source.check(analysis)?;
-    let proof = cache.proof_with(key.proof_key(), Some(source), || {
-        analysis.working_proof_for_document(Arc::clone(document), key.frame)
-    })?;
+    let super::SharedProof { proof, domains } =
+        cache.read_with(key.proof_key(), Some(source), || {
+            analysis.working_proof_with_domains_for_document(Arc::clone(document), key.frame)
+        })?;
     if cancelled.load(Ordering::Acquire) {
         return Err(MediaError::Cancelled.into());
     }
@@ -116,11 +119,37 @@ pub(super) fn measure(
         return Err(MediaError::Cancelled.into());
     }
     let report = estimate(document, key, &proof, matte)?;
+    let programme = programme(analysis, document, key)?;
+    if cancelled.load(Ordering::Acquire) {
+        return Err(MediaError::Cancelled.into());
+    }
     source.check(analysis)?;
     Ok(Box::new(Measurement {
         report,
         metadata: proof.metadata.clone(),
+        programme,
+        domains,
     }))
+}
+
+fn programme(
+    analysis: &dyn Analysis,
+    document: &Arc<Document>,
+    key: ColorQcKey,
+) -> Result<Option<kinewright_core::ProgrammeLight>, MediaError> {
+    use kinewright_core::{ColorDescription, DeliveryProfile, ExportCancellation};
+    let mut settings = DeliveryProfile::SourceMaster.export_settings(
+        document,
+        key.depth,
+        ExportCancellation::default(),
+    );
+    if key.lane == Some(DeliveryLane::YoutubeHlg) {
+        settings.delivery_color = ColorDescription::youtube_hlg();
+    }
+    match analysis.programme_light_for_document(Arc::clone(document), &settings) {
+        Err(MediaError::Backend(_) | MediaError::OwnedExportInputUnavailable { .. }) => Ok(None),
+        other => other,
+    }
 }
 
 fn region(

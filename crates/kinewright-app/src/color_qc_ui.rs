@@ -97,7 +97,15 @@ pub(crate) struct WorkingProofCache {
 struct CachedProof {
     key: WorkingProofKey,
     binding: Option<hdr::Source>,
+    read: SharedProof,
+}
+
+pub(crate) type Readout = (WorkingProof, Option<Vec<kinewright_core::NodeDomainReport>>);
+
+#[derive(Clone)]
+struct SharedProof {
     proof: Arc<WorkingProof>,
+    domains: Option<Arc<[kinewright_core::NodeDomainReport]>>,
 }
 
 impl std::fmt::Debug for WorkingProofCache {
@@ -113,7 +121,7 @@ impl WorkingProofCache {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .map(|entry| Arc::clone(&entry.proof))
+            .map(|entry| Arc::clone(&entry.read.proof))
     }
     /// The proof for `key`, rendered by `source` only if nobody has one.
     ///
@@ -128,7 +136,11 @@ impl WorkingProofCache {
         key: WorkingProofKey,
     ) -> Result<Arc<WorkingProof>, MediaError> {
         let binding = source.checked_binding()?;
-        let proof = self.proof_with(key, binding, move || source.working_proof(document, key))?;
+        let proof = self
+            .read_with(key, binding, move || {
+                source.read_with_domains(document, key)
+            })?
+            .proof;
         source.checked_binding()?;
         Ok(proof)
     }
@@ -161,20 +173,34 @@ impl WorkingProofCache {
         binding: Option<&hdr::Source>,
         render: impl FnOnce() -> Result<WorkingProof, MediaError>,
     ) -> Result<Arc<WorkingProof>, MediaError> {
+        self.read_with(key, binding, || render().map(|proof| (proof, None)))
+            .map(|read| read.proof)
+    }
+
+    fn read_with(
+        &self,
+        key: WorkingProofKey,
+        binding: Option<&hdr::Source>,
+        render: impl FnOnce() -> Result<Readout, MediaError>,
+    ) -> Result<SharedProof, MediaError> {
         let mut entry = self.entry.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(stored) = entry.as_ref()
             && stored.key == key
             && stored.binding.as_ref() == binding
         {
-            return Ok(Arc::clone(&stored.proof));
+            return Ok(stored.read.clone());
         }
-        let proof = Arc::new(render()?);
+        let (proof, domains) = render()?;
+        let read = SharedProof {
+            proof: Arc::new(proof),
+            domains: domains.map(Into::into),
+        };
         *entry = Some(CachedProof {
             key,
             binding: binding.cloned(),
-            proof: Arc::clone(&proof),
+            read: read.clone(),
         });
-        Ok(proof)
+        Ok(read)
     }
 }
 
@@ -199,6 +225,14 @@ pub(crate) trait ColorQcSource: Send + Sync + 'static {
         document: Arc<Document>,
         key: WorkingProofKey,
     ) -> Result<WorkingProof, MediaError>;
+
+    fn read_with_domains(
+        &self,
+        document: Arc<Document>,
+        key: WorkingProofKey,
+    ) -> Result<Readout, MediaError> {
+        self.working_proof(document, key).map(|proof| (proof, None))
+    }
 
     /// The report, its per-node attribution, and the provenance of the render
     /// they were both measured on (CC6 §3.7).
@@ -249,6 +283,21 @@ impl ColorQcSource for AnalysisColorQcSource {
     ) -> Result<WorkingProof, MediaError> {
         self.analysis
             .working_proof_for_document(document, key.frame)
+    }
+
+    fn read_with_domains(
+        &self,
+        document: Arc<Document>,
+        key: WorkingProofKey,
+    ) -> Result<Readout, MediaError> {
+        if document.color_context.management.working_reference.space
+            == kinewright_core::WorkingSpace::Hdr2020
+        {
+            self.analysis
+                .working_proof_with_domains_for_document(document, key.frame)
+        } else {
+            self.working_proof(document, key).map(|proof| (proof, None))
+        }
     }
 
     fn measure_with_nodes(
