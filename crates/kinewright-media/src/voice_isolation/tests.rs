@@ -56,6 +56,38 @@ fn bounds_are_checked_before_slicing_or_processing() {
 }
 
 #[test]
+fn wet_input_rejects_overload_even_in_handles_and_bypass_keeps_the_cut() {
+    let mut input = vec![0.1; 2 * 4900];
+    for index in [0, 2 * 100 + 1, input.len() - 1] {
+        input[index] = if index == 0 { -1.01 } else { 1.01 };
+        let error = without_model(&input, 50..4850, 50).unwrap_err();
+        assert!(error.to_string().contains("invalid PCM level"), "{error}");
+        let dry = without_model(&input, 50..4850, 0).unwrap();
+        assert!(
+            dry.iter()
+                .zip(&input[100..9700])
+                .all(|(l, r)| l.to_bits() == r.to_bits())
+        );
+        input[index] = 0.1;
+    }
+}
+
+#[test]
+fn asymmetric_preroll_preserves_quiet_centered_speech_through_an_identity_pass() {
+    let mut input = [0.001, 0.001].repeat(11_000);
+    input[0] = 1.0;
+    let mut peaks = Vec::new();
+    let out = process(&input, 1000..9000, 100, &AtomicBool::new(false), |mono| {
+        peaks.push(mono[1000]);
+        Ok(mono.to_vec())
+    })
+    .unwrap();
+    assert!((peaks[0] - 0.0005).abs() < 1e-7);
+    assert!((peaks[1] - 0.064).abs() < 1e-7);
+    assert!(out.iter().all(|sample| (*sample - 0.001).abs() < 1e-7));
+}
+
+#[test]
 fn real_handles_keep_wet_audio_until_the_exit_fade_and_eof_stays_dry() {
     for (post, guard) in [(0, 1920), (480, 1440), (4800, 0)] {
         let start = 731;
@@ -100,8 +132,8 @@ fn channel_gain_is_bounded_reversible_and_keeps_sample_offsets() {
     })
     .unwrap();
     assert_eq!(peaks.len(), 2);
-    assert!((0.06..=0.13).contains(&peaks[0]));
-    assert!((-0.6..0.0).contains(&peaks[1]));
+    assert!((peaks[0] - 0.128).abs() < 1e-7);
+    assert!((peaks[1] + 0.5).abs() < 1e-7);
     assert!((out[4002] - 0.001).abs() < 1e-7);
     assert!((out[4003] + 0.375).abs() < 1e-7);
     assert!((out[4004] - 0.0005).abs() < 1e-7);

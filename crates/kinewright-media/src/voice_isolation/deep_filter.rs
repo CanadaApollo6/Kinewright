@@ -70,10 +70,13 @@ pub(super) fn run(
 ) -> Result<Vec<f32>, MediaError> {
     let mut random = [0; 16];
     getrandom::fill(&mut random).map_err(error)?;
-    let dir = std::env::temp_dir().join(format!(
-        "kinewright-voice-{:032x}",
-        u128::from_le_bytes(random)
-    ));
+    // Bubblewrap runs from / even when the caller sets a relative TMPDIR.
+    let dir = std::path::absolute(std::env::temp_dir())
+        .map_err(error)?
+        .join(format!(
+            "kinewright-voice-{:032x}",
+            u128::from_le_bytes(random)
+        ));
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&dir)
