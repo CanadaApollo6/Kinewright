@@ -140,6 +140,9 @@ mod cc6_fixtures;
 #[cfg(test)]
 mod cc7_fixtures;
 
+#[cfg(test)]
+mod cc8_sdr;
+
 /// AU5 §5.4's seam lanes. They live in `src/` rather than in
 /// `tests/au5_fixtures.rs` for exactly AU5 §0 R62's reason and are recorded as
 /// R100: the seam pin compares `export::mix_audio`'s samples against a

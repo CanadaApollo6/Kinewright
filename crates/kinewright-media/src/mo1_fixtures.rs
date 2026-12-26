@@ -1628,7 +1628,7 @@ fn mo1_bar_video(label: &str, frames: i64) -> GeneratedMedia {
 }
 
 /// A bar still (the Ken Burns half of the R29 timeline).
-fn mo1_bar_still(label: &str, width: u32, height: u32) -> GeneratedMedia {
+pub(crate) fn mo1_bar_still(label: &str, width: u32, height: u32) -> GeneratedMedia {
     let raw = GeneratedMedia::from_bytes(
         &format!("{label}-bars"),
         "yuv",
@@ -2029,7 +2029,7 @@ fn scale_ramp_curve() -> AutomationCurve {
 }
 
 /// A Hold step through `(at, value)` keys.
-fn hold_step_curve(keys: &[(i64, i64)]) -> AutomationCurve {
+pub(crate) fn hold_step_curve(keys: &[(i64, i64)]) -> AutomationCurve {
     AutomationCurve {
         motion: None,
         keyframes: keys
