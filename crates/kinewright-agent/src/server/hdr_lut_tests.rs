@@ -23,7 +23,13 @@ fn cc8_import_authored_spaces_reuses_only_like_records_and_preserves_legacy_bind
         }
         let request = CallToolRequestParams::new("import_lut_asset").with_arguments(args);
         let result = invoke_in_background(service.clone(), request);
-        assert!(broker.approve(wait_for_request(&broker).id));
+        let approval = wait_for_request(&broker);
+        assert!(
+            approval
+                .description
+                .contains(if id == 1 { "Rec.2020" } else { "Rec.709" })
+        );
+        assert!(broker.approve(approval.id));
         let result = result
             .recv_timeout(Duration::from_secs(5))
             .unwrap()

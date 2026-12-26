@@ -3689,6 +3689,7 @@ impl LookAssetContext {
     pub(crate) fn asset_summary(&self, asset: &LutAsset) -> Value {
         json!({
             "lut_asset_id": asset.id.0,
+            "authored_space": asset.authored_space,
             "title": asset.title,
             "sha256": asset.sha256,
             "kind": asset.kind.as_str(),
@@ -5458,10 +5459,10 @@ pub(crate) fn legacy_look_conversion(
             let token = stored_parameter(Some(effect), "preset_token", 0);
             let builtin = kinewright_media::BuiltinLook::from_preset_token(token)
                 .ok_or(LegacyLookConversionError::InvalidPresetToken { observed: token })?;
-            let existing = document
-                .lut_assets
-                .iter()
-                .find(|asset| asset.sha256 == builtin.pinned_sha256());
+            let existing = document.lut_assets.iter().find(|asset| {
+                asset.sha256 == builtin.pinned_sha256()
+                    && asset.authored_space == kinewright_core::WorkingSpace::Sdr709
+            });
             let (lut_asset, register) = if let Some(asset) = existing {
                 (asset.id, None)
             } else {

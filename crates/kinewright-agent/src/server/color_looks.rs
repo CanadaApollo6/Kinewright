@@ -211,8 +211,12 @@ impl KinewrightMcp {
             .ok()
             .filter(std::fs::Metadata::is_file)
             .map(|metadata| metadata.len());
+        let primaries = match args.authored_space {
+            kinewright_core::WorkingSpace::Sdr709 => "Rec.709",
+            kinewright_core::WorkingSpace::Hdr2020 => "Rec.2020",
+        };
         let description = format!(
-            "The agent wants to import the LUT file {} ({}) into this project's LUT store at {}. The bytes are copied under the project directory and registered as an undoable AddLutAsset operation.",
+            "Import {} ({}) as a {primaries} LUT into {}?",
             args.path.display(),
             observed_bytes.map_or_else(
                 || "size unknown".to_owned(),
@@ -239,11 +243,9 @@ impl KinewrightMcp {
             Ok(import) => import,
             Err(error) => return Ok(lut_store_error_result("import_lut_asset", &error)),
         };
-        if let Some(existing) = document
-            .lut_assets
-            .iter()
-            .find(|asset| asset.sha256 == import.sha256)
-        {
+        if let Some(existing) = document.lut_assets.iter().find(|asset| {
+            asset.sha256 == import.sha256 && asset.authored_space == args.authored_space
+        }) {
             let looks = self.look_context(&document);
             return Ok(success_structured(
                 format!(
@@ -276,6 +278,7 @@ impl KinewrightMcp {
         };
         let store_path = store.path_for(&import.sha256).ok();
         let mut asset = import.into_lut_asset(lut_asset_id);
+        asset.authored_space = args.authored_space;
         if let Some(title) = args.title.as_ref().map(|title| title.trim())
             && !title.is_empty()
         {
@@ -283,6 +286,7 @@ impl KinewrightMcp {
         }
         let summary = serde_json::json!({
             "lut_asset_id": asset.id.0,
+            "authored_space": asset.authored_space,
             "title": asset.title,
             "sha256": asset.sha256,
             "kind": asset.kind.as_str(),
@@ -600,11 +604,10 @@ impl KinewrightMcp {
             Err(error) => return Err(lut_store_error_result("convert_legacy_look", &error)),
         };
         // Content addressing again: the same bytes are the same asset.
-        if let Some(existing) = document
-            .lut_assets
-            .iter()
-            .find(|asset| asset.sha256 == import.sha256)
-        {
+        if let Some(existing) = document.lut_assets.iter().find(|asset| {
+            asset.sha256 == import.sha256
+                && asset.authored_space == kinewright_core::WorkingSpace::Sdr709
+        }) {
             return Ok((existing.clone(), None, true, store.root().to_path_buf()));
         }
         let lut_asset_id = match document.next_lut_asset_id() {

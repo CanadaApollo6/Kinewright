@@ -756,6 +756,9 @@ pub(super) struct ImportLutAssetArgs {
     /// parses, hashes, and copies it into the project store before Core sees
     /// the record; the path itself is never opened by the renderer.
     pub(super) path: PathBuf,
+    /// Working primaries the cube was authored for. Defaults to sdr709.
+    #[serde(default)]
+    pub(super) authored_space: kinewright_core::WorkingSpace,
     /// Optional display title. Defaults to the file's `TITLE` keyword, or its
     /// file stem when the file declares none.
     #[serde(default)]
@@ -1656,13 +1659,13 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "list_look_assets",
-            "Return the timeline revision, the built-in generated look catalogue (name, title, size, pinned sha256), and every project LUT asset with its id, title, sha256, kind, size, byte length, provenance, live availability, expected store path, and the clip/effect ids referencing it. Compact: no samples. Availability is runtime state and is never persisted; it reports unknown_no_store until the project is saved.",
+            "Return the timeline revision, the built-in generated look catalogue (name, title, size, pinned sha256), and every project LUT asset with its id, title, sha256, kind, size, byte length, authored space, provenance, live availability, expected store path, and the clip/effect ids referencing it. Compact: no samples. Availability is runtime state and is never persisted; it reports unknown_no_store until the project is saved.",
             schema_object::<EmptyArgs>(),
         )
         .with_annotations(read_only()),
         Tool::new(
             "import_lut_asset",
-            "Parse, hash, and copy one 3D .cube file into this project's LUT store, then register it with one undoable AddLutAsset operation at the expected revision. This is the only path that can create a LUT asset record. It asks for confirmation before reading or writing any byte, so a refusal leaves no store file and no document change. Requires a saved project; otherwise it returns project_not_saved.",
+            "Import a 3D .cube into the saved project's LUT store after confirmation. Register an undoable AddLutAsset at the expected revision. Reuse requires matching bytes and authored_space. Refusal leaves files and document unchanged. Unsaved projects return project_not_saved.",
             schema_object::<ImportLutAssetArgs>(),
         )
         .with_annotations(
@@ -1674,7 +1677,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         ),
         Tool::new(
             "convert_legacy_look",
-            "Replace one legacy look_lut or cube_lut with an equivalent managed creative_look at its exact vector position, at the expected revision, as one journaled and undoable batch. A look_lut resolves its preset_token to the built-in generated asset (0 identity, 1 warm, 2 cool, 3 monochrome, 4 bleach_bypass) and registers it, reusing an already registered record with the same content hash; a cube_lut's external path is imported into the project LUT store first, which asks for confirmation before reading or writing any byte and needs a saved project. This is the only path that can submit the [AddLutAsset, ConvertLegacyLook] batch: AddLutAsset is refused on every plan path. The result is deliberately not bit-identical to the legacy stage, which clamped to [0, 1] in display space and mixed intensity in the encoded domain, so conversion is never automatic. Call get_color_context first: legacy_look_conversions lists every convertible node with its status and recovery_action.",
+            "Replace one legacy look_lut or cube_lut with an equivalent managed creative_look at its exact vector position, at the expected revision, as one journaled and undoable batch. A look_lut resolves its preset_token to the built-in generated asset (0 identity, 1 warm, 2 cool, 3 monochrome, 4 bleach_bypass) and registers it, reusing an SDR record with the same content hash; a cube_lut's external path is imported into the project LUT store first, which asks for confirmation before reading or writing any byte and needs a saved project. This is the only path that can submit the [AddLutAsset, ConvertLegacyLook] batch: AddLutAsset is refused on every plan path. The result is deliberately not bit-identical to the legacy stage, which clamped to [0, 1] in display space and mixed intensity in the encoded domain, so conversion is never automatic. Call get_color_context first: legacy_look_conversions lists every convertible node with its status and recovery_action.",
             schema_object::<ConvertLegacyLookArgs>(),
         )
         .with_annotations(
