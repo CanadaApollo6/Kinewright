@@ -403,3 +403,51 @@ fn a_disabled_or_muted_recording_cannot_advance_the_frame_eq_tail() {
         }
     }
 }
+
+#[test]
+fn repaired_preroll_drives_the_limiter_in_a_trimmed_shot_at_zero() {
+    let (_file, dry) = limited_recording(48_000, 0..6000);
+    let mut repaired = dry.clone();
+    Operation::EditSampleAudio {
+        clip: repaired.composites[0].tracks[0].clips[0].id,
+        edit: AudioEdit::SpectralRepair {
+            repair: Some(kinewright_core::SpectralCorrection {
+                frames: 0..7200,
+                band_hz: 0..24_000,
+                attenuation_tenth_db: 300,
+                enabled: true,
+            }),
+        },
+    }
+    .inside(CompositeId(1))
+    .apply(&mut repaired)
+    .unwrap();
+    let mut cut = repaired.clone();
+    Operation::DeleteClip {
+        clip: cut.tracks[0].clips[0].id,
+    }
+    .apply(&mut cut)
+    .unwrap();
+    Operation::AddCompositeClip {
+        track: TrackId(1),
+        composite: CompositeId(1),
+        at: TimeCode::ZERO,
+        source: TimeCode(5)..TimeCode(10),
+    }
+    .apply(&mut cut)
+    .unwrap();
+    cut.validate().unwrap();
+    for rate in [48_000, 96_000] {
+        let from = usize::try_from(frame_to_samples(TimeCode(5), rate, dry.fps)).unwrap() * 2;
+        let reference = playback(&repaired, 0, rate);
+        let baseline = playback(&dry, 0, rate);
+        let actual = playback(&cut, 0, rate);
+        eprintln!(
+            "{rate} Hz, first sample with repair {}, without {}, trimmed {}",
+            reference[from], baseline[from], actual[0]
+        );
+        assert!(reference[from] > baseline[from] + 0.03);
+        check_pcm(&actual, &reference[from..]);
+        check_seeks(&cut, rate, &actual, &[1, 3]);
+    }
+}
