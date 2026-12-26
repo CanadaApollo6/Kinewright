@@ -216,3 +216,21 @@ fn a_parent_in_a_shot_needs_the_layers_that_follow_it_there() {
         assert!(refused.contains(&clip), "{refused}");
     }
 }
+
+#[test]
+fn a_one_frame_nudge_needs_every_follower_even_between_keyframes() {
+    let mut edit = case(Role::Editor, false);
+    let curve = serde_json::json!({"keyframes": [
+        {"at": 0, "value": 0, "interpolation": "linear"},
+        {"at": 60, "value": 4, "interpolation": "linear"}
+    ]});
+    Operation::SetEffectKeyframes {
+        clip: PARENT,
+        effect: EffectId(1),
+        name: "x_percent".into(),
+        curve: serde_json::from_value(curve).unwrap(),
+    }
+    .apply(&mut edit.document)
+    .unwrap();
+    edit.needs_every_follower(&[to(121)]);
+}

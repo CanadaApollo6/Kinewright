@@ -4,13 +4,15 @@
 //! frames, before the edit and after it. That is worked out and compared, at
 //! the frames where it can differ.
 
-use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 
 use super::cuts::{Index, same_motion, same_transforms, shows_the_same, transforms};
 use super::{PARENT_DEPTH_MAX, ParentLink, ParentOffset, Placement};
 use crate::composite::Timeline;
-use crate::{AutomationCurve, Clip, ClipId, Document, Effect, TimeCode, TrackId};
+use crate::{
+    AutomationCurve, Clip, ClipId, Document, Effect, KeyframeInterpolation, TimeCode, TrackId,
+};
 
 /// One link up from a layer.
 #[derive(Clone, Copy)]
@@ -121,6 +123,9 @@ impl CarriedLayers {
 
 /// One timeline before and after an edit.
 struct Change<'a> {
+    /// Additional work to prove equal placements between keys, shared by
+    /// the layers on this timeline. A constant interval needs one comparison.
+    remaining: Cell<usize>,
     old: Index<'a>,
     new: Index<'a>,
     /// Clips there were that no longer show all they did, by track.
@@ -135,6 +140,7 @@ fn changes<'a>(before: &'a Document, after: &'a Document) -> impl Iterator<Item 
     (after.timelines()).filter_map(move |new| {
         let old = before.timelines().find(|timeline| timeline.id == new.id)?;
         (linked(new) || linked(old)).then(|| Change {
+            remaining: Cell::new(1_000_000),
             old: Index::of(old),
             new: Index::of(new),
             cut: OnceCell::new(),
@@ -256,13 +262,34 @@ impl<'a> Change<'a> {
     /// or cutting one moves nothing.
     fn moved_by(&self, old: &Clip, new: &Clip) -> i64 {
         let start = new.timeline_start.0 - old.timeline_start.0;
-        if self.old.end(old) == self.new.end(new)
-            || (start == 0 && old.source_range.start == new.source_range.start)
-        {
+        let [from, to] = [old, new].map(|clip| clip.source_range.start);
+        if start == 0 && from == to {
             return 0;
         }
-        let [from, to] = [old, new].map(|clip| clip.source_range.start);
-        if from == to || old.speed_percent != new.speed_percent {
+        if self.old.end(old) == self.new.end(new) {
+            // Rolling a cut resizes the span on the right without changing
+            // its source in-point. Moving it and trimming its tail instead
+            // leaves the same end, but does not roll the preceding clip.
+            let preceding = |index: &Index<'_>, clip: &Clip| {
+                let (track, _) = index.place(clip.id)?;
+                let track = &index.timeline.tracks[track];
+                let before = track
+                    .clips
+                    .partition_point(|other| other.timeline_start < clip.timeline_start);
+                let left = track.clips.get(before.checked_sub(1)?)?;
+                (index.end(left)? == clip.timeline_start).then_some((track.id, left.id))
+            };
+            if from != to
+                || preceding(&self.old, old)
+                    .is_some_and(|left| Some(left) == preceding(&self.new, new))
+            {
+                return 0;
+            }
+        }
+        if from == to {
+            return start;
+        }
+        if old.speed_percent != new.speed_percent {
             return start;
         }
         let between = Clip {
@@ -315,31 +342,77 @@ impl<'a> Change<'a> {
         }
         let first = layer.timeline_start.0;
         let last = (self.new.end(layer)).map_or(first, |end| (end.0 - 1).max(first));
-        let mut frames = BTreeSet::from([first, last]);
-        let then = old.iter().filter_map(|step| along(step, moved_by));
-        for (effects, start) in then.chain(new.iter().filter_map(|step| step.parent)) {
-            frames.extend(
-                (transforms(effects)
-                    .filter(|effect| effect.enabled || effect.enabled_curve.is_some()))
-                .flat_map(|effect| effect.keyframes.values().chain(&effect.enabled_curve))
-                .flat_map(|curve: &AutomationCurve| &curve.keyframes)
-                .map(|key| key.at.0.saturating_add(start))
-                .filter(|at| (first..=last).contains(at)),
-            );
-        }
-        let keys: Vec<_> = frames.iter().copied().collect();
-        // Eased keys can agree at both ends and in the middle.
-        frames.extend(keys.windows(2).flat_map(|pair| {
-            let span = pair[1] - pair[0];
-            [1, 2, 3].map(|part| pair[0] + span * part / 4)
-        }));
         let frame = self.new.timeline.resolution;
         let place = |steps: &[Step<'_>], at: i64| {
-            let steps = steps.iter().copied();
-            carry(Placement::FULL_FRAME, steps, TimeCode(at), frame)
+            carry(
+                Placement::FULL_FRAME,
+                steps.iter().copied(),
+                TimeCode(at),
+                frame,
+            )
         };
-        frames
-            .into_iter()
-            .any(|at| !place(old, at - moved_by).is_near(&place(new, at)))
+        let mut at = first;
+        loop {
+            let then = at.saturating_sub(moved_by);
+            if place(old, then) != place(new, at) {
+                return true;
+            }
+            if at == last {
+                return false;
+            }
+            let mut span = last - at + 1;
+            let mut cost = 1;
+            constrain_run(old, then, &mut span, &mut cost);
+            constrain_run(new, at, &mut span, &mut cost);
+            if span > last - at {
+                return false;
+            }
+            // An edit must never be authorized on a sample of frames. If
+            // comparing the rest would be too costly, require the layer.
+            let Some(left) = self.remaining.get().checked_sub(cost) else {
+                return true;
+            };
+            self.remaining.set(left);
+            at += span;
+        }
     }
+}
+
+/// How many frames, including this one, have the same transform inputs?
+/// Between unequal keys even a linear curve can change on a single frame
+/// because the renderer rounds each parameter before composing the chain.
+fn constrain_run(steps: &[Step<'_>], at: i64, span: &mut i64, cost: &mut usize) {
+    for (effects, start) in steps.iter().filter_map(|step| step.parent) {
+        let local = TimeCode(at.saturating_sub(start));
+        *cost += effects.len();
+        for effect in transforms(effects) {
+            let mut limit = |curve: &AutomationCurve| {
+                *cost += curve.keyframes.len();
+                *span = (*span).min(constant_frames(curve, local));
+            };
+            if let Some(enabled) = &effect.enabled_curve {
+                limit(enabled);
+            }
+            if effect.is_enabled_at(local) {
+                for curve in effect.keyframes.values() {
+                    limit(curve);
+                }
+            }
+        }
+    }
+}
+
+fn constant_frames(curve: &AutomationCurve, at: TimeCode) -> i64 {
+    let keys = &curve.keyframes;
+    let next = keys.partition_point(|key| key.at <= at);
+    let Some(end) = keys.get(next) else {
+        return i64::MAX;
+    };
+    if let Some(start) = keys[..next].last()
+        && start.interpolation != KeyframeInterpolation::Hold
+        && start.value != end.value
+    {
+        return 1;
+    }
+    end.at.0.saturating_sub(at.0)
 }

@@ -454,3 +454,36 @@ fn nothing_is_said_when_nothing_moves_on_screen() {
         [2]
     );
 }
+
+#[test]
+fn a_one_frame_nudge_moves_a_layer_between_keyframes() {
+    let mut start = pair((0, 64), (0, 80));
+    edit(&mut start, &keys(1, "x_percent", &[(0, 0), (60, 4)])).unwrap();
+    let mut after = start.clone();
+    edit(&mut after, &to(1, 1, 1)).unwrap();
+    // The rounded offsets differ only at frames 8, 23, 38 and 53.
+    assert_eq!(slipped_layers(&start, &after), [ClipId(2)]);
+    assert_eq!(CarriedLayers::between(&start, &after).moved, [ClipId(2)]);
+}
+
+#[test]
+fn moving_a_child_and_shortening_its_tail_still_shifts_its_frames() {
+    let start = travelling((0, 100), (0, 100), 0, 99);
+    let trim = Operation::TrimClip {
+        clip: ClipId(2),
+        new_source: TimeCode(0)..TimeCode(90),
+    };
+    assert_eq!(slipped(&start, &[to(2, 2, 10), trim]), [2]);
+}
+
+#[test]
+fn a_long_pause_between_keys_can_be_skipped() {
+    let end = 10_000_000;
+    let mut start = pair((0, end + 10), (0, end));
+    let mut motion = keys(1, "x_percent", &[(0, 0), (end, 4)]);
+    if let Operation::SetEffectKeyframes { curve, .. } = &mut motion {
+        curve.keyframes[0].interpolation = KeyframeInterpolation::Hold;
+    }
+    edit(&mut start, &motion).unwrap();
+    assert_eq!(slipped(&start, &[to(1, 1, 1)]), NONE);
+}
