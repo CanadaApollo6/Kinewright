@@ -7,6 +7,9 @@ use crate::{
 
 mod visibility;
 
+#[cfg(test)]
+mod tests;
+
 type Span = Range<TimeCode>;
 
 impl ExportSettings {
@@ -78,6 +81,8 @@ fn collect(
                 // Invert the shot clock one level at a time. A speed ramp may
                 // visit the same source interval several times or skip it.
                 let shown = |wanted: &Span| {
+                    #[cfg(test)]
+                    tests::clock_probe(settings);
                     let at = |local| clip.timeline_start.checked_add(local).ok_or_else(overflow);
                     for local in map
                         .showing(&clip.source_range, wanted, timeline.fps)
