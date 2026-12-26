@@ -49,6 +49,7 @@ mod shape;
 mod shape_reference;
 mod sound_match;
 pub mod sound_profile;
+pub mod spectral;
 mod spectrum;
 mod stats;
 mod timeline;
