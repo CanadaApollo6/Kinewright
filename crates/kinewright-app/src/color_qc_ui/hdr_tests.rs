@@ -928,3 +928,56 @@ fn switching_delivery_retires_the_inflight_source_fingerprint() {
     release.send(()).unwrap();
     assert!(stopped_before_worker_returned);
 }
+
+#[test]
+fn pq_input_clipping_survives_a_cached_mask_and_sdr_attribution() {
+    use kinewright_media::test_support::{GeneratedMedia, single_clip_document};
+
+    let root = TempDirectory::new("pq-input-qc");
+    let engine = FfmpegMediaEngine::new_with_paced_test_audio(
+        FfmpegMediaEngine::test_gpu_context().unwrap(),
+        root.path("engine"),
+    )
+    .unwrap()
+    .into_legacy_fixture();
+    let clip = GeneratedMedia::pq_highlight();
+    let asset = engine.probe(clip.path()).unwrap();
+    let mut document = single_clip_document(asset);
+    document.resolution = (32, 18);
+    let (_root, mut app, ctx) = dialog(document);
+    app.focused_mut().position = TimeCode(2);
+    assert!(app.color_scopes.set_roi(ScopeRoi {
+        right: 5000,
+        ..ScopeRoi::full_frame()
+    }));
+    let source =
+        AnalysisColorQcSource::for_session(app.focused(), Arc::clone(&app.working_proof_cache));
+    let rendered = app
+        .working_proof_cache
+        .proof(
+            &source,
+            Arc::clone(app.focused().view()),
+            WorkingProofKey {
+                session_id: app.focused().screen_id(),
+                revision: app.focused().revision.0,
+                frame: TimeCode(2),
+            },
+        )
+        .unwrap();
+    for nodes in [true, false] {
+        app.color_qc.set_per_node(nodes);
+        let painted = measure(&mut app, &ctx);
+        let report = &app.color_qc.current().unwrap().report;
+        assert_eq!(report.visible_pixel_count, 16 * 18);
+        assert_eq!(report.nodes.is_some(), nodes);
+        assert!(Arc::ptr_eq(
+            &rendered,
+            &app.working_proof_cache.cached_proof().unwrap()
+        ));
+        assert!(
+            painted.contains("HDR INPUTS") && painted.contains("Clipped channels 6912 / 6912"),
+            "{painted}"
+        );
+    }
+    in1_shutdown(&mut app);
+}

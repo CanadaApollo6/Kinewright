@@ -154,6 +154,35 @@ impl Drop for TempDirectory {
 pub struct GeneratedMedia(PathBuf);
 
 impl GeneratedMedia {
+    /// A neutral PQ patch above the SDR input ceiling, 64 × 36 before scaling.
+    #[must_use]
+    pub fn pq_highlight() -> Self {
+        Self::ffmpeg(
+            "pq-highlight",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=white:size=64x36:rate=24",
+                "-frames:v",
+                "6",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-color_primaries",
+                "bt2020",
+                "-color_trc",
+                "smpte2084",
+                "-colorspace",
+                "bt2020nc",
+                "-color_range",
+                "tv",
+            ],
+            "mp4",
+        )
+    }
+
     #[must_use]
     pub fn ffmpeg(label: &str, arguments: &[&str], extension: &str) -> Self {
         let output = std::env::temp_dir().join(format!("{}.{}", unique_stem(label), extension));

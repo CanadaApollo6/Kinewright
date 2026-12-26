@@ -269,6 +269,7 @@ fn graded_matte_intersects_the_roi_and_skin_is_withheld() {
     assert_eq!(before["report"]["delivery_bit_depth"], 8);
     assert_eq!(before["assumptions"].as_array().unwrap().len(), 6);
     assert!(before["report"].get("light_estimate").is_none());
+    assert!(before["report"].get("input_transforms").is_none());
     let mut graded = (*doc).clone();
     graded.color_context = ColorContext::hdr_rec2020();
     graded.tracks[0].clips[0].effects.push(Effect {
@@ -471,4 +472,42 @@ fn missing_footage_elsewhere_does_not_erase_a_valid_hdr_frame_measurement() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn pq_input_clipping_survives_sdr_qc_with_and_without_node_attribution() {
+    let root = TempDirectory::new("pq-to-sdr-qc");
+    let media = engine(&root);
+    let clip = GeneratedMedia::pq_highlight();
+    let asset = media.probe(clip.path()).unwrap();
+    let id = asset.id;
+    let mut document = single_clip_document(asset);
+    document.resolution = (32, 18);
+    let doc = Arc::new(document);
+    for checks in [json!(["range"]), json!(["range", "per_node"])] {
+        let result = inspect(
+            &doc,
+            &media,
+            json!({
+                "timecode": 2, "checks": checks,
+                "roi": NormalizedRoi::new(0, 0, 5000, 10000)
+            }),
+        )
+        .unwrap();
+        let report = &result["report"];
+        assert_eq!(report["visible_pixel_count"], 16 * 18);
+        assert_eq!(
+            report["input_transforms"],
+            json!([{
+                "asset": id, "source_frame": 2,
+                "decoded_pixels": 64*36, "clipped_channels": 3*64*36,
+                "compressed_pixels": 0, "below_black_channels": 0, "clamped_luma_pixels": 0
+            }])
+        );
+        assert!(report.get("light_estimate").is_none());
+        assert_eq!(
+            report["nodes"].is_object(),
+            checks.as_array().unwrap().len() == 2
+        );
+    }
 }
