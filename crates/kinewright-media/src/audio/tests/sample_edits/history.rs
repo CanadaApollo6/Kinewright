@@ -237,12 +237,8 @@ fn mixed_bed(
     } else {
         (recording, frames)
     };
-    for pair in bed.chunks_exact_mut(2) {
-        pair.copy_from_slice(&[0.25, -0.125]);
-    }
-    for pair in loud[2 * burst.start..2 * burst.end].chunks_exact_mut(2) {
-        pair.copy_from_slice(&[0.75, -0.375]);
-    }
+    bed.as_chunks_mut::<2>().0.fill([0.25, -0.125]);
+    loud.as_chunks_mut::<2>().0[burst].fill([0.75, -0.375]);
     let media = GeneratedMedia::from_bytes("mixed-release", "wav", &wav_f32(&pcm, rate, 2));
     let mut doc = fixture(media.path(), false);
     doc.media_pool[0].fps = doc.fps;
@@ -294,7 +290,7 @@ fn trim(doc: &mut Document, start: i64, end: i64) {
 
 fn check_mixed_release((rate, edge, frame): (u32, usize, usize), frame_bed: bool) {
     let loud_end = usize::try_from(1599 * rate / 48_000).unwrap();
-    let (_media, mut doc) = mixed_bed(rate, frame_bed, 0..loud_end);
+    let (_media, doc) = mixed_bed(rate, frame_bed, 0..loud_end);
     let dry = playback(&doc, 0, rate);
     check_pcm(&dry[..2], &[1.0, -0.5]);
     check_pcm(&dry[2 * edge..2 * frame], &[0.25, -0.125]);
@@ -305,14 +301,15 @@ fn check_mixed_release((rate, edge, frame): (u32, usize, usize), frame_bed: bool
     check_pcm(&dry_right[..2 * first], &vec![0.0; 2 * first]);
     check_pcm(&dry_right[2 * first..], &dry[2 * first..]);
 
-    doc.composites[0].audio_mix.master.effects = limiter();
-    let whole = playback(&doc, 0, rate);
-    assert!((0.12..0.13).contains(&whole[2 * edge]));
-    assert_eq!(whole[2 * edge + 1], -0.5 * whole[2 * edge]);
-    for nested in [false, true] {
+    for (nested, limiter_index) in [(false, 0), (true, 0), (true, 1)] {
+        let mut doc = doc.clone();
         if nested {
             wrap_audio(&mut doc, 2);
         }
+        doc.composites[limiter_index].audio_mix.master.effects = limiter();
+        let whole = playback(&doc, 0, rate);
+        assert!((0.12..0.13).contains(&whole[2 * edge]));
+        assert_eq!(whole[2 * edge + 1], -0.5 * whole[2 * edge]);
         let mut right = doc.clone();
         trim(&mut right, 1, 2);
         let mut expected = whole.clone();
@@ -365,17 +362,31 @@ fn the_first_recording_sample_uses_frame_lookahead_but_excludes_the_previous_fra
 }
 
 #[test]
-fn a_disabled_recording_cannot_advance_the_frame_eq_tail() {
+fn a_disabled_or_muted_recording_cannot_advance_the_frame_eq_tail() {
     for (rate, edge, frame) in [CUT_44100, CUT_96000] {
-        let (_media, mut doc) = mixed_bed(rate, false, edge - 1..edge);
-        doc.composites[0].tracks[1].clips[0].enabled = false;
-        doc.composites[0].audio_mix.master.effects =
-            vec![audio_effect(1, "audio_eq", &[("low_gain_tenth_db", -240)])];
-        let mut expected = playback(&doc, 0, rate);
-        assert!(expected[2 * edge].abs() > 0.001);
-        assert!(expected[2 * frame].abs() > 0.001);
-        expected[..2 * frame].fill(0.0);
-        trim(&mut doc, 1, 2);
-        check_seeks(&doc, rate, &expected, &[0, 1]);
+        let (_media, doc) = mixed_bed(rate, false, edge - 1..edge);
+        for (outer, muted) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut cut = doc.clone();
+            let shot = &mut cut.composites[0];
+            if muted {
+                let track = shot.tracks[1].id;
+                shot.audio_mix
+                    .tracks
+                    .push(track_mix(track.0, 0, 0, true, false));
+            } else {
+                shot.tracks[1].clips[0].enabled = false;
+            }
+            if outer {
+                wrap_audio(&mut cut, 2);
+            }
+            cut.composites[usize::from(outer)].audio_mix.master.effects =
+                vec![audio_effect(1, "audio_eq", &[("low_gain_tenth_db", -240)])];
+            let mut expected = playback(&cut, 0, rate);
+            assert!(expected[2 * edge].abs() > 0.001);
+            assert!(expected[2 * frame].abs() > 0.001);
+            expected[..2 * frame].fill(0.0);
+            trim(&mut cut, 1, 2);
+            check_seeks(&cut, rate, &expected, &[0, 1]);
+        }
     }
 }
