@@ -1831,43 +1831,22 @@ impl KinewrightApp {
             .map_or_else(Vec::new, |running| running.broker.pending_requests())
     }
 
+    /// The running session's broker and branch core, for a test to read after
+    /// the session has ended and dropped its own.
     #[cfg(test)]
-    pub(crate) fn investigator_take_and_reject_confirmation_requests(
+    pub(crate) fn investigator_broker_and_branch_core(
         &self,
         project_index: usize,
-    ) -> Vec<kinewright_agent::ConfirmationRequest> {
-        let Some(running) = self.projects[project_index]
-            .investigator
-            .as_ref()
-            .and_then(|session| session.running.as_ref())
-        else {
-            return Vec::new();
-        };
-        let requests = running.broker.pending_requests();
-        for request in &requests {
-            running
-                .broker
-                .reject(request.id, INVESTIGATOR_CONFIRMATION_REFUSAL);
-        }
-        requests
-    }
-
-    #[cfg(test)]
-    pub(crate) fn investigator_branch_applied_operation_count(
-        &self,
-        project_index: usize,
-    ) -> Option<usize> {
+    ) -> Option<(
+        kinewright_agent::ConfirmationBroker,
+        kinewright_project::operation_actor::Core,
+    )> {
         let running = self.projects[project_index]
             .investigator
             .as_ref()?
             .running
             .as_ref()?;
-        running
-            .branch
-            .core()
-            .operations(false)
-            .ok()
-            .map(|operations| operations.len())
+        Some((running.broker.clone(), running.branch.core()))
     }
 }
 

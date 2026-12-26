@@ -16,12 +16,12 @@ use std::ops::Range;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::operation::{clear_track_range, validate_clip_selection};
-use crate::track_matte;
+use crate::operation::{TitleEnds, clear_track_range, validate_clip_selection};
 use crate::{
     AudioMix, Clip, ClipContent, ClipId, Document, LinkId, Marker, OpError, PanLaw, Rational,
     TimeCode, Track, TrackId, TrackKind, TrackMix, model::CompositeId, rebase_clip_curve,
 };
+use crate::{parenting, track_matte};
 
 /// The id the main timeline is parked under while a shot is open. No shot may
 /// use it, and no clip may reference it.
@@ -339,7 +339,10 @@ impl Document {
         }
     }
 
-    fn stored_timeline<'a>(&'a self, shot: &'a CompositeShot) -> Timeline<'a> {
+    /// The timeline of `shot`, which may be a changed copy that is not in the
+    /// project.
+    #[must_use]
+    pub fn stored_timeline<'a>(&'a self, shot: &'a CompositeShot) -> Timeline<'a> {
         Timeline {
             project: self,
             id: shot.id,
@@ -1014,6 +1017,7 @@ pub(crate) fn make_composite(
     let span = start..end;
     let stacking = Stacking::of(doc, &selected)?;
     let mattes = track_matte::Making::of(doc, &selected)?;
+    parenting::check_going(doc, &selected)?;
 
     unlink_split_groups(doc, &selected);
     let moved = move_clips_inside(doc, &selected, start)?;
@@ -1409,12 +1413,14 @@ pub(crate) fn break_composite(doc: &mut Document, clips: &[ClipId]) -> Result<()
     for track in 0..inside.tracks.len() {
         let track = inside.tracks[track].id;
         let past = inside.duration.max(window.end).0.saturating_add(1);
-        clear_track_range(&mut inside, track, TimeCode::ZERO..window.start)?;
-        clear_track_range(&mut inside, track, window.end..TimeCode(past))?;
+        for range in [TimeCode::ZERO..window.start, window.end..TimeCode(past)] {
+            clear_track_range(&mut inside, track, range, TitleEnds::Cut)?;
+        }
     }
 
     let mut links = BTreeMap::new();
     let mut landed = BTreeMap::new();
+    let mut pairs = BTreeMap::new();
     for (outer, _) in &shown {
         let kind = doc.tracks[track_index(doc, *outer)?].kind;
         let shapes = track_matte::used_during(doc.timeline(), *outer, &(at..until))?;
@@ -1462,6 +1468,7 @@ pub(crate) fn break_composite(doc: &mut Document, clips: &[ClipId]) -> Result<()
             for clip in &track.clips {
                 let mut copy = clip.clone();
                 copy.id = doc.next_clip_id()?;
+                pairs.insert(clip.id, copy.id);
                 copy.timeline_start = clip
                     .timeline_start
                     .checked_sub(window.start)
@@ -1482,9 +1489,12 @@ pub(crate) fn break_composite(doc: &mut Document, clips: &[ClipId]) -> Result<()
     }
     let copies = doc.tracks.iter_mut().flat_map(|track| &mut track.clips);
     track_matte::rename(copies, &landed);
+    parenting::after_break(doc, &pairs, shown[0].1.id)?;
+    let gone = clips.iter().copied().collect();
+    parenting::hand_over(doc, &gone, &pairs.values().copied().collect());
     // Last, so that no copy takes the id of a clip it replaces.
     for track in &mut doc.tracks {
-        track.clips.retain(|clip| !clips.contains(&clip.id));
+        track.clips.retain(|clip| !gone.contains(&clip.id));
     }
     Ok(())
 }
@@ -1555,6 +1565,9 @@ fn check_breakable(doc: &Document, shown: &[(TrackId, Clip)]) -> Result<Composit
         }
         if clip.track_matte.is_some() {
             return refuse("it has a track matte of its own");
+        }
+        if clip.parent.is_some() {
+            return refuse("it follows another clip, or keeps an offset to one");
         }
         let heard = (shot.tracks.iter())
             .filter(|track| track.kind == kind)

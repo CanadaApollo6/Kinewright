@@ -119,4 +119,13 @@ impl Export for FfmpegMediaEngine {
     ) -> Result<ExportReport, MediaError> {
         Err(MediaError::MediaAdmissionRequired)
     }
+    fn export_transparent(
+        &self,
+        _: &kinewright_core::IsolatedClip,
+        _: &Path,
+        _: kinewright_core::ExportCancellation,
+        _: ProgressSink,
+    ) -> Result<kinewright_core::TransparentExportReport, MediaError> {
+        Err(MediaError::MediaAdmissionRequired)
+    }
 }

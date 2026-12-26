@@ -1,4 +1,6 @@
-use kinewright_core::{EffectId, MotionFollower, MotionTarget, MotionTrack};
+use kinewright_core::{
+    EffectId, MASK_WINDOW_COUNT_PARAMETER, MotionFollower, MotionTarget, MotionTrack,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +19,7 @@ pub enum Target {
     Graphic { motion: TrackMotion },
     Mask { effect: EffectId },
     MatteWindow { effect: EffectId, window: u8 },
+    MaskWindow { effect: EffectId, window: u8 },
 }
 
 pub fn tracks(document: &Document) -> impl Iterator<Item = (&str, &MotionTrack)> {
@@ -71,8 +74,9 @@ fn source_layers<'a>(
 fn linked_names(target: MotionTarget) -> Result<Vec<&'static str>, String> {
     Ok(match target {
         MotionTarget::Graphic { motion } => super::channels(motion).to_vec(),
-        MotionTarget::Mask => centres::names(None)?.to_vec(),
-        MotionTarget::MatteWindow { window } => centres::names(Some(window))?.to_vec(),
+        MotionTarget::Mask => centres::names("mask", None)?.to_vec(),
+        MotionTarget::MatteWindow { window } => centres::names("", Some(window))?.to_vec(),
+        MotionTarget::MaskWindow { window } => centres::names("mask", Some(window))?.to_vec(),
     })
 }
 
@@ -175,17 +179,25 @@ fn signature(
                 &clip.enabled_curve,
                 centres::spatial_transition(clip),
             ));
+            // A mask is replaced by a later one, so every mask counts.
+            let on_mask = !matches!(link.target, MotionTarget::MatteWindow { .. });
             for node in &clip.effects {
-                if node.id == link.effect
-                    || (link.target == MotionTarget::Mask && node.name == "mask")
-                {
-                    let activation = [
+                if node.id == link.effect || (on_mask && node.name == "mask") {
+                    let mut switches = vec![
                         "bypass",
                         "matte_enabled",
                         "matte_window_count",
                         "matte_mix_basis_points",
-                    ]
-                    .map(|name| (node.parameters.get(name), node.keyframes.get(name)));
+                    ];
+                    // Left out while absent, so earlier signatures still match.
+                    let count = MASK_WINDOW_COUNT_PARAMETER;
+                    if node.parameters.contains_key(count) || node.keyframes.contains_key(count) {
+                        switches.push(count);
+                    }
+                    let activation: Vec<_> = switches
+                        .into_iter()
+                        .map(|name| (node.parameters.get(name), node.keyframes.get(name)))
+                        .collect();
                     controls.push((
                         layer.take(),
                         node.id,
@@ -394,17 +406,26 @@ fn keys(
             let ops = graphic_keys(document, clip, &resolved, motion, &plan)?;
             (resolved.effect_id, MotionTarget::Graphic { motion }, ops)
         }
-        Target::Mask { effect } | Target::MatteWindow { effect, .. } => {
-            let (window, kind) = if let Target::MatteWindow { window, .. } = target {
-                (Some(window), MotionTarget::MatteWindow { window })
-            } else {
-                (None, MotionTarget::Mask)
+        Target::Mask { effect }
+        | Target::MatteWindow { effect, .. }
+        | Target::MaskWindow { effect, .. } => {
+            let (window, kind) = match target {
+                Target::MatteWindow { window, .. } => {
+                    (Some(window), MotionTarget::MatteWindow { window })
+                }
+                Target::MaskWindow { window, .. } => {
+                    (Some(window), MotionTarget::MaskWindow { window })
+                }
+                _ => (None, MotionTarget::Mask),
             };
             let node = clip
                 .effects
                 .iter()
                 .find(|e| e.id == effect)
                 .ok_or("Missing effect on this clip.")?;
+            if (node.name == "mask") == matches!(target, Target::MatteWindow { .. }) {
+                return Err("Use mask or mask_window for a mask effect, and matte_window for a colour node.".into());
+            }
             let curves = centres::curves(document, clip, node, window, &plan.samples)?;
             let mut ops = Vec::new();
             for (name, curve) in curves {
@@ -441,6 +462,7 @@ pub fn target(link: &MotionFollower) -> Target {
         MotionTarget::Graphic { motion } => Target::Graphic { motion },
         MotionTarget::Mask => Target::Mask { effect },
         MotionTarget::MatteWindow { window } => Target::MatteWindow { effect, window },
+        MotionTarget::MaskWindow { window } => Target::MaskWindow { effect, window },
     }
 }
 

@@ -3018,6 +3018,7 @@ fn audio_tail_document(
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         }],
         media_pool: vec![asset.clone()],
@@ -9657,6 +9658,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             }],
             media_pool: vec![asset],
@@ -9737,6 +9739,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         }
     }
 
@@ -9863,6 +9866,7 @@ mod tests {
                 words_revealed: kinewright_core::TITLE_MAX_WORDS,
                 alignment: kinewright_core::TitleAlignment::Center,
                 words_revealed_curve: None,
+                lettering: None,
             }),
         ));
         final_document.duration = TimeCode(122);
@@ -12089,6 +12093,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         });
         let mut context = FixtureContext::default();

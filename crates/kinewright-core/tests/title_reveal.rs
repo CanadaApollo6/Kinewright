@@ -97,7 +97,7 @@ fn words_by_frame(document: &Document, frames: i64) -> Vec<Option<usize>> {
                 (0..clip.source_range.end.0 - clip.source_range.start.0)
                     .contains(&local)
                     .then(|| {
-                        let shown = title.evaluated_at(TimeCode(local));
+                        let shown = title.evaluated_at(TimeCode(local), TimeCode(40));
                         assert_eq!(shown.words_revealed_curve, None);
                         usize::from(shown.words_revealed).min(title.word_count())
                     })
@@ -118,7 +118,11 @@ fn words_appear_whole_and_in_order() {
     );
 
     let title = title(&document, TITLE);
-    let characters = |at| title.evaluated_at(TimeCode(at)).revealed_characters();
+    let characters = |at| {
+        title
+            .evaluated_at(TimeCode(at), TimeCode(40))
+            .revealed_characters()
+    };
     assert_eq!(characters(0), Some(0));
     assert_eq!(characters(1), Some(3));
     assert_eq!(characters(3), Some(6));
@@ -129,11 +133,11 @@ fn words_appear_whole_and_in_order() {
         "a finished reveal is an ordinary title"
     );
     assert_eq!(
-        title.evaluated_at(TimeCode(1)),
-        title.evaluated_at(TimeCode(2)),
+        title.evaluated_at(TimeCode(1), TimeCode(40)),
+        title.evaluated_at(TimeCode(2), TimeCode(40)),
         "equal counts share one raster"
     );
-    let finished = title.evaluated_at(TimeCode(39));
+    let finished = title.evaluated_at(TimeCode(39), TimeCode(40));
     assert_eq!(
         (finished.words_revealed, &finished.text),
         (TITLE_MAX_WORDS, &title.text)
@@ -176,7 +180,7 @@ fn an_old_title_loads_draws_and_saves_unchanged() {
     let reopened: Document = serde_json::from_str(&saved).unwrap();
     assert_eq!(serde_json::to_string(&reopened).unwrap(), saved);
     let title = title(&reopened, TITLE);
-    assert_eq!(&title.evaluated_at(TimeCode(5)), title);
+    assert_eq!(&title.evaluated_at(TimeCode(5), TimeCode(40)), title);
     assert_eq!(title.revealed_characters(), None);
     assert_eq!(
         title_parameter_value(title, "words_revealed"),

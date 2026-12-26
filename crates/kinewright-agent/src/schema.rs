@@ -3,17 +3,18 @@ use std::{borrow::Cow, fmt::Write, sync::Arc};
 use kinewright_core::{
     COLOR_CURVE_COORDINATE_MAX, COLOR_CURVE_COORDINATE_MIN, COLOR_CURVE_MAX_POINTS,
     COLOR_CURVE_MIN_POINTS, COLOR_CURVE_WHITE_BASIS_POINTS, ColorCurveChannel, EFFECT_DESCRIPTORS,
-    EffectParameterDescriptor, LUT_ASSET_ID_PARAMETER, LUT_INPUT_ENCODING_PARAMETER,
+    EffectParameterDescriptor, EffectUniform, LUT_ASSET_ID_PARAMETER, LUT_INPUT_ENCODING_PARAMETER,
     MATTE_HUE_WIDTH_DISABLE_CENTIDEGREES, MATTE_MIX_BASIS_POINTS_MAX, MATTE_PARAMETER_COUNT,
-    MATTE_WINDOW_LIMIT, Operation, TITLE_PARAMETER_DESCRIPTORS, TRACK_AUTOMATION_PARAMETERS,
-    TRANSITION_DESCRIPTORS, TimelineRevision, is_lut_color_node, is_matte_capable_color_node,
-    is_matte_parameter, is_noise_profile_parameter, matte_parameters, matte_window_parameters,
+    MATTE_WINDOW_LIMIT, Operation, Rational, TEXT_MOVE_LIMITS, TITLE_PARAMETER_DESCRIPTORS,
+    TRACK_AUTOMATION_PARAMETERS, TRANSITION_DESCRIPTORS, TextMovePreset, TimelineRevision,
+    is_lut_color_node, is_matte_capable_color_node, is_matte_parameter, is_noise_profile_parameter,
+    matte_parameters, matte_window_parameters,
 };
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-pub const INSPECTOR_TOOL_NAMES: [&str; 101] = [
+pub const INSPECTOR_TOOL_NAMES: [&str; 102] = [
     "get_timeline_state",
     // IN1 §6.1 rule 1: two internal capabilities, reached only through
     // `invoke_capability` and never added to `COMPACT_TOOL_NAMES`.
@@ -125,6 +126,7 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 101] = [
     "apply_edit_plan",
     "import_media",
     "plan_angle_cuts",
+    "queue_transparent_export",
 ];
 
 /// Operation variants deliberately absent from the generated mutator tools.
@@ -346,6 +348,7 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::RemoveLutAsset { .. } => "remove_lut_asset",
         Operation::SetTitleParam { .. } => "set_title_param",
         Operation::SetTitleRevealCurve { .. } => "set_title_reveal_curve",
+        Operation::SetTitleAnimation { .. } => "set_title_animation",
         Operation::SetClipAudio { .. } => "set_clip_audio",
         Operation::SetClipGainEnvelope { .. } => "set_clip_gain_envelope",
         Operation::AddTransition { .. } => "add_transition",
@@ -368,6 +371,7 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::SetClipTrackMatte { .. } => "set_clip_track_matte",
         Operation::PasteClips { .. } => "paste_clips",
         Operation::SetProjectFormat { .. } => "set_project_format",
+        Operation::SetClipParent { .. } => "set_clip_parent",
         Operation::AddShapeClip { .. } => "add_shape_clip",
         Operation::SetShapeKind { .. } => "set_shape_kind",
     }
@@ -614,6 +618,7 @@ fn operation_tool(
         "InComposite" => ", editing inside a composite shot with one ordinary operation".to_owned(),
         "SetClipTrackMatte" => ", giving a clip the shape of another video track: a track matte, such as footage showing through title letters. A null matte is the only clear, and an omitted one is an error".to_owned(),
         "SetProjectFormat" => ", setting the project's picture size and frame rate".to_owned(),
+        "SetClipParent" => ", making a clip follow another one, so that it moves, turns and scales with it: layer parenting. A null parent is the only clear".to_owned(),
         "AddShapeClip" => ", drawing a rectangle, rounded rectangle, ellipse, line, arrow or polygon on a video track".to_owned(),
         "SetShapeKind" => ", changing what a shape clip draws while its size and look stay".to_owned(),
         _ => String::new(),
@@ -640,7 +645,7 @@ fn operation_tool(
             }
             description.push_str(parameter.name);
         }
-        description.push_str(". Use alignment (left, center or right) for each line's horizontal anchor and position for vertical placement. words_revealed counts whole words (256 shows all). Reveal keys override the count.");
+        description.push_str(". Use alignment (left, center or right) for each line's horizontal anchor and position for vertical placement. words_revealed counts whole words (256 shows all). Reveal keys override the count. letter_spacing is thousandths of the font size, -200..=1000; its keys override it.");
     }
     if matches!(variant.as_str(), "AddTransition" | "RemoveTransition") {
         write!(description, " {}", transition_documentation())
@@ -747,6 +752,7 @@ fn operation_tool(
         "SetTitleRevealCurve" => description.push_str(
             " Titles only. Key values count words shown from the first, 0..=256; a value past the last word shows the whole title. Frames are clip-local, strictly ordered, and may lie outside the clip. null clears the curve. plan_motion preset typewriter writes this for you.",
         ),
+        "SetTitleAnimation" => description.push_str(&title_animation_documentation()),
         "ClearEffectKeyframes" => description.push_str(
             " Removes automation from one registered parameter and restores its static parameter value.",
         ),
@@ -797,6 +803,9 @@ fn operation_tool(
         "SetProjectFormat" => description.push_str(
             " get_timeline_state shows the current size and fps. Send both, repeating the one that stays. Sides are even, from 16 to 8192. Composite shots that had the old size follow; others keep theirs. Positions and scales stay the same share of the frame. Footage is stretched over a frame of another shape unless keep_shapes is true, which crops it. preview.size_change of the prepared plan lists the clips this stretches or crops, the layers that move, and what to check afterwards. The rate changes only while the project has no clips, markers, motion tracks or synced cameras. The person is asked before the format of a project with clips changes.",
         ),
+        "SetClipParent" => description.push_str(
+            " parent is a clip on a video track of the same timeline. Only its transform is inherited, not its opacity, switch or transition, and it is read at the frame shown, also outside the parent's own range. keep_at is a timeline frame at which the clip stays where it is on screen; a fixed offset is stored and the clip's own values and keys stay as they are. With a null keep_at any offset is dropped, and the clip may jump. Send both fields every time. A clip cannot follow itself, directly or through others, and at most 16 parents follow one another. A clip that others follow cannot be deleted: first clear their parents. preview.out_of_step of a prepared plan names layers that it moves in time against a parent with keys. For a parent without a picture, use a solid clip with an opacity effect at 0.",
+        ),
         "AddShapeClip" => {
             description.push_str(
                 " duration is in project frames. shape is \"rectangle\", \"ellipse\", {\"line\":{\"start\":\"flat\",\"end\":\"arrow\"}} or {\"polygon\":{\"sides\":6}}. Line ends are flat, round or arrow; polygons have 3 to 12 sides. The look is the clip's one shape effect, which takes keys like any other and is added when effects leaves it out. Its parameters: ",
@@ -819,6 +828,20 @@ fn operation_tool(
     })
 }
 
+/// What the names and ranges of a picture effect leave out.
+fn picture_effect_note(name: &str) -> Option<&'static str> {
+    match name {
+        kinewright_core::GAUSSIAN_BLUR_EFFECT_NAME => Some(
+            "lengths are basis points of picture height; edge_token 0 repeats the edge, 1 fades it out",
+        ),
+        kinewright_core::GLOW_EFFECT_NAME => Some("threshold is display brightness"),
+        kinewright_core::DROP_SHADOW_EFFECT_NAME => {
+            Some("angle is clockwise from up; falls from what crop, mask and matte leave")
+        }
+        _ => None,
+    }
+}
+
 fn effect_documentation() -> String {
     let mut documentation = String::from("Supported effects: ");
     for (effect_index, effect) in EFFECT_DESCRIPTORS.iter().enumerate() {
@@ -838,6 +861,7 @@ fn effect_documentation() -> String {
                 .iter()
                 .filter(|parameter| {
                     let summarised = is_matte_parameter(parameter.name)
+                        || is_mask_window_parameter(parameter)
                         || (parametric_eq && is_parametric_eq_band_parameter(parameter.name))
                         || is_noise_profile_parameter(parameter.name);
                     !summarised
@@ -860,6 +884,12 @@ fn effect_documentation() -> String {
             documentation.push_str("; ");
             documentation.push_str(&matte_pattern_documentation());
         }
+        if effect.name == "mask" {
+            documentation.push_str(MASK_WINDOW_DOCUMENTATION);
+        }
+        if effect.name == "chroma_key" {
+            documentation.push_str(SCREEN_KEY_DOCUMENTATION);
+        }
         if effect.name == PARAMETRIC_EQ_EFFECT_NAME {
             documentation.push_str("; ");
             documentation.push_str(&audio_parametric_eq_pattern_documentation(
@@ -869,6 +899,10 @@ fn effect_documentation() -> String {
         if effect.name == DENOISE_EFFECT_NAME {
             documentation.push_str("; ");
             documentation.push_str(&noise_profile_pattern_documentation(effect.parameters));
+        }
+        if let Some(note) = picture_effect_note(effect.name) {
+            documentation.push_str("; ");
+            documentation.push_str(note);
         }
         documentation.push(')');
         if kinewright_core::effect_compatibility_stage(effect.name).is_some() {
@@ -895,6 +929,24 @@ fn shape_documentation() -> String {
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// How a mask holds windows, once rather than for each of its 34 parameters.
+const MASK_WINDOW_DOCUMENTATION: &str = "; window_count=0..=4, neutral 0. 0 draws the one shape above. \
+1 to 4 draws window{j}_* for j=0..=3 instead, with the suffixes, ranges and neutrals of matte_window{j}_*, \
+joined by combine_token=0..=1, 0 union 1 intersection. They are refused while a mask has no windows, so set \
+window_count first. invert turns the whole mask round. \
+Only a clip's last enabled mask is drawn";
+
+/// Which of a key's parameters belong to which way of keying.
+const SCREEN_KEY_DOCUMENTATION: &str = "; key_* is an 8-bit BT.709 colour. method_token 0 keys by distance \
+from it with threshold, softness and spill. 1 takes a lit green, blue or red screen out with the screen_* \
+parameters and suits every new key: set key_* to the screen's own colour in the picture. removal is how much \
+screen light a pixel may hold before it is gone, softness the width of the edge, spill how much screen light \
+is taken off the subject, balance the tint left there. Neither set touches the other's";
+
+fn is_mask_window_parameter(parameter: &EffectParameterDescriptor) -> bool {
+    parameter.uniform == EffectUniform::MaskWindow
 }
 
 /// The canonical CC3 curves effect name, kept local so the compact-description
@@ -1129,6 +1181,38 @@ bypass=0..=1, neutral 0. Prefer plan_color_curves, which accepts [[x, y], ...] l
     )
 }
 
+/// The rules of a text move and the ready-made ones, as Core has them.
+fn title_animation_documentation() -> String {
+    let mut out = String::from(
+        " Titles only. Sets one of entrance, exit and letter_spacing; null removes it. A move plays the text one unit (letter, word or line) after another. An entrance starts with the clip and an exit ends with it, through trims and new words, and both play faster when they do not fit. offsets say where a unit comes from or goes to: x and y in hundredths of the font size, down is positive. An exit plays easing backwards. Limits:",
+    );
+    for (name, range) in TEXT_MOVE_LIMITS {
+        let _ = write!(out, " {name}={}..={},", range.start(), range.end());
+    }
+    out.pop();
+    out.push_str(
+        ". Offsets left out are 100 for scale_percent and opacity_percent and 0 for the rest. Ready-made entrances at 30 fps, as unit, delay_hundredths, length_frames, offsets, easing (scale the two times for other rates; for an exit negate x, y and rotation):",
+    );
+    let fps = Rational::new(30, 1).unwrap_or_default();
+    for preset in TextMovePreset::ALL {
+        let ready = preset.entrance(fps);
+        let json = |value: Result<String, _>| value.unwrap_or_default();
+        let _ = write!(
+            out,
+            " {} {} {} {} {} {};",
+            preset.name(),
+            json(serde_json::to_string(&ready.unit)),
+            ready.delay_hundredths,
+            ready.length_frames,
+            json(serde_json::to_string(&ready.offsets)),
+            json(serde_json::to_string(&ready.easing)),
+        );
+    }
+    out.pop();
+    out.push('.');
+    out
+}
+
 fn transition_documentation() -> String {
     let mut documentation = String::from("Supported transitions: ");
     for (index, transition) in TRANSITION_DESCRIPTORS.iter().enumerate() {
@@ -1163,6 +1247,29 @@ fn camel_to_snake(value: &str) -> String {
 mod tests {
     use super::*;
     use kinewright_core::{AssetId, ClipId, TimeCode, TrackId};
+
+    #[test]
+    fn the_text_move_tool_states_every_limit_and_default() {
+        let tools = operation_tools().unwrap();
+        let definition = tools
+            .iter()
+            .find(|definition| definition.tool.name == "set_title_animation")
+            .unwrap();
+        let description = definition.tool.description.as_deref().unwrap();
+        for limit in [
+            "delay_hundredths=0..=10000",
+            "length_frames=1..=10000",
+            "x_hundredths=-2000..=2000",
+            "y_hundredths=-2000..=2000",
+            "scale_percent=0..=1000",
+            "rotation_centidegrees=-72000..=72000",
+            "opacity_percent=0..=100",
+            "spread_percent=-100..=400",
+            "100 for scale_percent and opacity_percent",
+        ] {
+            assert!(description.contains(limit), "{limit}: {description}");
+        }
+    }
 
     #[test]
     fn every_operation_variant_produces_a_valid_object_tool_schema() {
@@ -1228,6 +1335,7 @@ mod tests {
                 "remove_lut_asset",
                 "set_title_param",
                 "set_title_reveal_curve",
+                "set_title_animation",
                 "set_clip_audio",
                 // AU4 §4.3: declared immediately after `SetClipAudio`.
                 "set_clip_gain_envelope",
@@ -1253,6 +1361,7 @@ mod tests {
                 // MO5, track mattes.
                 "set_clip_track_matte",
                 "set_project_format",
+                "set_clip_parent",
                 // Shapes.
                 "add_shape_clip",
                 "set_shape_kind",
@@ -2712,6 +2821,37 @@ audio_true_peak_limiter.",
             matte(serde_json::json!({"track": 2, "clip": 5})),
         ] {
             assert!(decode_operation("set_clip_track_matte", object(arguments)).is_err());
+        }
+    }
+
+    /// Layer parenting: both fields have to be said, and null is the only way
+    /// to clear either.
+    #[test]
+    fn a_parent_decodes_and_only_null_clears_it() {
+        let object = |value: serde_json::Value| value.as_object().unwrap().clone();
+        for (parent, keep_at) in [(Some(4), Some(30)), (Some(4), None), (None, Some(-2))] {
+            let arguments = serde_json::json!({
+                "expected_revision": 3, "clip": 9, "parent": parent, "keep_at": keep_at
+            });
+            assert_eq!(
+                decode_operation("set_clip_parent", object(arguments))
+                    .unwrap()
+                    .operation,
+                Operation::SetClipParent {
+                    clip: ClipId(9),
+                    parent: parent.map(ClipId),
+                    keep_at: keep_at.map(kinewright_core::TimeCode),
+                    offset: None,
+                }
+            );
+        }
+        for arguments in [
+            serde_json::json!({"expected_revision": 3, "clip": 9, "parent": 4}),
+            serde_json::json!({"expected_revision": 3, "clip": 9, "keep_at": 4}),
+            serde_json::json!({"expected_revision": 3, "parent": 9, "keep_at": 4}),
+            serde_json::json!({"expected_revision": 3, "clip": 9, "parent": 4, "keep_at": 1, "x": 1}),
+        ] {
+            assert!(decode_operation("set_clip_parent", object(arguments)).is_err());
         }
     }
 }

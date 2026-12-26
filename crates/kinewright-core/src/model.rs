@@ -286,6 +286,16 @@ impl Effect {
                 .is_some_and(|count| i64::from(window) < count)
     }
 
+    /// Whether a mask stores this window, independent of animated visibility.
+    #[must_use]
+    pub fn has_stored_mask_window(&self, window: u8) -> bool {
+        self.name == "mask"
+            && usize::from(window) < crate::MATTE_WINDOW_LIMIT
+            && self
+                .static_integer_parameter(crate::MASK_WINDOW_COUNT_PARAMETER)
+                .is_some_and(|count| i64::from(window) < count)
+    }
+
     /// Produce an ephemeral static effect for one rendered frame.
     #[must_use]
     pub fn evaluated_at(&self, at: TimeCode) -> Self {
@@ -417,6 +427,14 @@ pub struct FreezeFrame {
 }
 
 impl ClipContent {
+    /// Whether the two could be what two parts of one clip that was cut show.
+    pub(crate) fn is_alike_but_for_a_cut(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Title(one), Self::Title(two)) => one.is_alike_but_for_a_cut(two),
+            (one, two) => one == two,
+        }
+    }
+
     #[must_use]
     pub const fn is_media(&self) -> bool {
         matches!(self, Self::Media)
@@ -550,6 +568,11 @@ pub struct Clip {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(default)]
     pub track_matte: Option<crate::TrackMatte>,
+    /// Another clip whose transform moves, turns and scales this one with it.
+    /// Default none, skipped when none; refused on an audio track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(default)]
+    pub parent: Option<Box<crate::ParentLink>>,
 }
 
 const fn default_clip_speed() -> u32 {
@@ -584,6 +607,7 @@ impl Clip {
             enabled_curve: None,
             blend_mode: BlendMode::Normal,
             track_matte: None,
+            parent: None,
         }
     }
 
@@ -2266,6 +2290,7 @@ mod tests {
             speed_percent: 100,
             blend_mode: crate::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         }
     }
 

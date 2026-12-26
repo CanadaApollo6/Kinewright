@@ -131,6 +131,52 @@ fn a_graphic_with_a_track_matte_is_left_off_and_says_why() {
     }
 }
 
+/// A name with a shadow and a glow is checked as far as they reach, and is not
+/// drawn on the reference as if it had none, wherever on its way they are.
+#[test]
+fn a_graphic_with_a_halo_is_checked_whole_and_left_off_the_reference() {
+    let place = |document: &Document| {
+        let runs = shot_picture_runs(document, Some((320, 180)), |_| Ok::<_, MediaError>(()));
+        let run = runs.unwrap().into_iter().next().expect("the title's run");
+        run.placed[0].bounds.expect("known bounds")
+    };
+    let plain = place(&document());
+    for on_the_name in [false, true] {
+        let mut document = document();
+        let clip = if on_the_name {
+            &mut document.composites[0].tracks[0].clips[0]
+        } else {
+            &mut document.tracks[1].clips[0]
+        };
+        clip.effects.push(crate::mo2_fixtures::effect(
+            7,
+            "drop_shadow",
+            &[
+                ("distance_basis_points", 1_000),
+                ("shadow_red", 255),
+                ("shadow_green", 255),
+                ("shadow_blue", 255),
+                ("opacity_percent", 100),
+            ],
+        ));
+        clip.effects
+            .push(crate::mo2_fixtures::effect(8, "glow", &[]));
+        document.validate().expect("a valid fixture");
+        let bounds = place(&document);
+        assert!(bounds.contains(plain) && bounds != plain, "{bounds:?}");
+        let stills = stills(&document, Ok(bounds));
+        let still = |kind| stills.iter().find(|still| still.kind == kind).unwrap();
+        let exported = lit(&still(ReviewStillKind::DecodedOutput).rgba8);
+        assert!(bounds.contains(exported), "{exported:?} outside {bounds:?}");
+        assert!(exported.bottom > plain.bottom + 3, "the shadow shows");
+        let omitted = &still(ReviewStillKind::OverlayReference).omitted_overlays;
+        let omitted: Vec<_> = (omitted.iter())
+            .map(|it| (it.element, it.reason.as_str()))
+            .collect();
+        assert_eq!(omitted, [(ClipId(2), PICTURE_EFFECT_REASON)]);
+    }
+}
+
 /// The export and the reference still of a sample with the name on it.
 fn stills(
     document: &Document,

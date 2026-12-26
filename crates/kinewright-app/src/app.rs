@@ -1564,6 +1564,7 @@ impl KinewrightApp {
         self.visual_cache = crate::visual_cache::VisualCache::new(crossbeam_channel::never());
         self.focused_mut().studio.feedback.cancel_recovery_retry();
         self.focused_project = index;
+        self.show_project_tool();
         if let Some(context) = self.focused().studio.selection.clone() {
             let position = self.focused().studio.position;
             if let Err(error) = self.install_studio_context(context) {
@@ -3059,6 +3060,17 @@ impl KinewrightApp {
             ));
             return;
         }
+        let session = self.focused();
+        let mut planned =
+            crate::parent_ui::letting_go(session.view(), session.position, vec![operation]);
+        let Some(operation) = planned.pop() else {
+            return;
+        };
+        if !planned.is_empty() {
+            planned.push(operation);
+            self.send_planned_values(planned, false);
+            return;
+        }
         // The operation names the narrowest subject the refusal is about, but
         // a stopped actor is not that operation's problem — it is the whole
         // document's, and a second stopped send must not open a second
@@ -3703,6 +3715,19 @@ impl KinewrightApp {
         if self.refuse_ja1_manual_edit() {
             return;
         }
+        let session = self.focused();
+        let planned = crate::parent_ui::letting_go(session.view(), session.position, operations);
+        self.send_planned_values(planned, matches_document);
+    }
+
+    /// Send edits that already let go of the layers of what they take away.
+    pub(crate) fn send_planned_operations(&mut self, operations: Vec<Operation>) {
+        if !self.refuse_ja1_manual_edit() {
+            self.send_planned_values(operations, false);
+        }
+    }
+
+    fn send_planned_values(&mut self, operations: Vec<Operation>, matches_document: bool) {
         let count = operations.len();
         if count == 0 {
             return;
@@ -3778,7 +3803,7 @@ impl KinewrightApp {
                 IncidentSubject::Project,
                 "Core actor stopped while applying the live edit",
             );
-        } else {
+        } else if !matches_document || !self.focused().history_pending() {
             self.status = format!("Applying {count} live edits\u{2026}");
         }
     }
@@ -3940,12 +3965,11 @@ impl KinewrightApp {
 
         let core_events = self
             .projects
-            .iter()
+            .iter_mut()
             .enumerate()
             .flat_map(|(project_index, project)| {
                 project
-                    .core_events
-                    .try_iter()
+                    .pending_core_events()
                     .map(move |event| (project_index, event))
             })
             .collect::<Vec<_>>();
@@ -3982,6 +4006,7 @@ impl KinewrightApp {
                     revision,
                     last_op,
                     journal_command,
+                    replayed,
                     token: _,
                 } => {
                     let previous_document = Arc::clone(&self.projects[project_index].document);
@@ -4080,6 +4105,12 @@ impl KinewrightApp {
                     self.projects[project_index].reconcile_source_state();
                     self.projects[project_index].keep_position_inside();
                     self.settle_made_shot(project_index);
+                    self.settle_viewer_tool(
+                        project_index,
+                        &previous_document,
+                        journal_command.as_ref(),
+                        replayed.as_deref(),
+                    );
                     self.settle_paste(project_index, &previous_document, journal_command.as_ref());
                     if stepped_out && project_index == self.focused_project {
                         "The shot that was open is no longer in the project"
@@ -4137,6 +4168,9 @@ impl KinewrightApp {
                     }
                     self.queue_media_status_checks_for_project(project_index);
                     if project_index == self.focused_project {
+                        let edited = !stepped_out
+                            && (last_op.is_some()
+                                || matches!(journal_command, Some(JournalCommand::DoBatch(_))));
                         if stepped_out {
                             // Said above, and it matters more than the edit.
                         } else if let Some(operation) = last_op {
@@ -4161,6 +4195,11 @@ impl KinewrightApp {
                                 }
                                 _ => {}
                             }
+                        }
+                        if edited
+                            && let Some(notice) = crate::parent_ui::notice(&previous_document, &doc)
+                        {
+                            self.status = notice;
                         }
                     }
                 }
@@ -4521,6 +4560,8 @@ impl KinewrightApp {
                 ui.close();
                 self.open_export_dialog();
             }
+            let clip = self.focused().selected_clip;
+            self.transparent_export_menu_item(ui, clip);
         });
     }
 
@@ -4744,6 +4785,7 @@ impl eframe::App for KinewrightApp {
         self.show_sound_cue_dialog(ui.ctx());
         self.show_template_dialogs(ui.ctx());
         self.show_project_settings(ui.ctx());
+        self.show_transparent_export(ui.ctx());
         self.show_solo_dialog(ui.ctx());
         self.show_sync_dialog(ui.ctx());
         self.finish_edit_loop_frame(ui.ctx());
@@ -5167,7 +5209,7 @@ fn track_automation_label(parameter: &str) -> &str {
 ///
 /// AU4 §2.5 only: the effect count next door is long-standing wording and is
 /// pinned as it stands.
-fn plural_s(count: usize) -> &'static str {
+pub(crate) fn plural_s(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 
@@ -5449,6 +5491,9 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
                 )
             },
         ),
+        Operation::SetTitleAnimation { clip, animation } => {
+            crate::title_moves_ui::status(*clip, animation)
+        }
         Operation::SetClipAudio { clip, .. } => format!("Set audio on clip {clip}"),
         Operation::SetClipGainEnvelope { clip, curve } => curve.as_ref().map_or_else(
             || format!("Cleared the gain envelope on clip {clip}"),
@@ -5490,6 +5535,10 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
         Operation::SetClipTrackMatte { clip, matte } => match matte {
             Some(matte) => format!("Shaped clip {clip} by track {}", matte.track),
             None => format!("Removed the track matte from clip {clip}"),
+        },
+        Operation::SetClipParent { clip, parent, .. } => match parent {
+            Some(parent) => format!("Clip {clip} follows clip {parent}"),
+            None => format!("Clip {clip} follows no other"),
         },
     }
 }
@@ -6921,6 +6970,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             }],
             fps: Rational::new(30, 1).unwrap(),
@@ -8048,16 +8098,29 @@ pub(crate) mod in1_tests {
     /// mirror, so the production tick is pinned as well as the decision.
     pub(crate) fn in1_drain_core(app: &mut KinewrightApp, project_index: usize) {
         let events: Vec<Event> = app.projects[project_index]
-            .core_events
-            .try_iter()
+            .pending_core_events()
             .map(Result::unwrap)
             .collect();
         for event in events {
             app.note_core_event_for_router(project_index, &event);
-            if let Event::DocumentChanged { doc, revision, .. } = event {
+            if let Event::DocumentChanged {
+                doc,
+                revision,
+                journal_command,
+                replayed,
+                ..
+            } = event
+            {
+                let before = Arc::clone(&app.projects[project_index].document);
                 app.projects[project_index].adopt_document(doc);
                 app.projects[project_index].revision = revision;
                 app.settle_made_shot(project_index);
+                app.settle_viewer_tool(
+                    project_index,
+                    &before,
+                    journal_command.as_ref(),
+                    replayed.as_deref(),
+                );
             }
         }
     }
@@ -12508,21 +12571,16 @@ pub(crate) mod in1_tests {
             vec!["commit".to_owned()],
             Vec::new(),
         );
-        let branch_operations_before = app
-            .investigator_branch_applied_operation_count(0)
-            .expect("S11 has a live branch before its confirmation");
-        let mut s11_requests = Vec::new();
-        let request_deadline = Instant::now() + IN1_APP_DEADLINE;
-        while s11_requests.is_empty() && Instant::now() < request_deadline {
-            s11_requests = app.investigator_take_and_reject_confirmation_requests(0);
-            if s11_requests.is_empty() {
-                assert!(
-                    app.investigator_running_count() > 0,
-                    "S11 remains alive until its confirmation is observed"
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
+        // The session's own pump takes and refuses the request, so the test
+        // reads the broker's record of it and never the queue: whoever polls
+        // the queue first gets the request, and the other sees none.
+        let (broker, branch) = app
+            .investigator_broker_and_branch_core(0)
+            .expect("S11 has a live session");
+        let branch_operations = || branch.operations(false).expect("the branch answers").len();
+        let branch_operations_before = branch_operations();
+        in2_pump_until_finished(&mut app);
+        let s11_requests = broker.raised_requests();
         assert_eq!(
             s11_requests.len(),
             1,
@@ -12533,12 +12591,13 @@ pub(crate) mod in1_tests {
             Some(id),
             "the confirmation request carries S11's incident id"
         );
-        in2_pump_until_finished(&mut app);
-        let branch_operations_after = app
-            .investigator_branch_applied_operation_count(0)
-            .unwrap_or(branch_operations_before);
+        assert!(
+            !broker.is_pending(s11_requests[0].id),
+            "the session answered S11's confirmation request"
+        );
         assert_eq!(
-            branch_operations_after, branch_operations_before,
+            branch_operations(),
+            branch_operations_before,
             "the rejected S11 confirmation leaves branch operations unchanged"
         );
         let s11 = in2_incident(&app, id);

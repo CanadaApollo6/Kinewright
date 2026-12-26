@@ -40,6 +40,7 @@ mod enabled_runs;
 mod import_record;
 mod incident;
 mod journal;
+mod mask_windows;
 mod media;
 mod model;
 mod motion_timing;
@@ -47,18 +48,24 @@ mod motion_track;
 mod multicam;
 mod operation;
 pub mod output_review;
+mod parenting;
+mod picture_effects;
 mod project_format;
 mod qa;
 mod replay_budget;
 mod scopes;
+mod screen_key;
 pub mod script_takes;
 mod shape;
 mod sound_match;
+mod text_move;
 mod time;
 mod title;
+mod title_drawing;
 mod track_matte;
 mod transcript_edit;
 mod transition;
+mod transparent_export;
 pub mod undo;
 
 pub use agent::{
@@ -237,6 +244,11 @@ pub use incident::{
     rec709_compatible, recovery_description, should_flush, truncate_to_serialized_bytes,
 };
 pub use journal::JournalCommand;
+pub use mask_windows::{
+    MASK_COMBINE_PARAMETER, MASK_INVERT_PARAMETER, MASK_WINDOW_COUNT_PARAMETER,
+    drop_unused_mask_windows, mask_window_conversion, mask_window_parameter_names,
+    mask_window_reach, mask_windows, window_count_parameter,
+};
 pub use motion_track::{
     MotionCorrection, MotionFollower, MotionSample, MotionTarget, MotionTrack, TrackMotion,
 };
@@ -305,6 +317,14 @@ pub use operation::{
     ApplyOp, BatchError, ClipMove, IncidentFamily, OpError, Operation, PastedClip, apply_batch,
     is_hold_only_parameter,
 };
+pub use parenting::{
+    CarriedLayers, PARENT_DEPTH_MAX, ParentLink, ParentOffset, Parents, Placement,
+    parents_taken_away, slipped_layers,
+};
+pub use picture_effects::{
+    Blur, DROP_SHADOW_EFFECT_NAME, GAUSSIAN_BLUR_EFFECT_NAME, GLOW_EFFECT_NAME, Glow,
+    PictureEffect, Shadow, is_picture_effect,
+};
 pub use project_format::{
     FormatCheck, PROJECT_MAX_FPS, PROJECT_SIDE_RANGE, PlacedLayer, SizeChange, check_format,
     frame_rate_use, layer_places, size_change,
@@ -323,6 +343,9 @@ pub use scopes::{
     ScopeStatisticsDelta, SignedDelta, VectorscopeDensity, compare_scope_evidence, compare_scopes,
     matte_scoped_frame, measure_scope, measure_scopes,
 };
+pub use screen_key::{
+    KEY_METHOD_PARAMETER, KEY_METHOD_SCREEN, is_screen_color, over_white, unkeyed_picture,
+};
 pub use shape::{
     ARROW_HEAD_LENGTH, ARROW_HEAD_WIDTH, LineEnd, POLYGON_SIDES, SHAPE_CORNER_RADIUS, SHAPE_DRAWN,
     SHAPE_EFFECT, SHAPE_FILL, SHAPE_FILL_OPACITY, SHAPE_HEIGHT, SHAPE_OUTLINE, SHAPE_OUTLINE_WIDTH,
@@ -330,6 +353,10 @@ pub use shape::{
 };
 pub use sound_match::{
     LONGEST_SOUND_MATCH_HOURS, SoundMatch, SoundOffset, sound_match_reference, sound_match_too_long,
+};
+pub use text_move::{
+    LETTER_SPACING_MAX, LETTER_SPACING_MIN, Lettering, TEXT_MOVE_LIMITS, TextMove, TextMovePreset,
+    TextOffsets, TextOrder, TextPiece, TextPose, TextUnit, TitleAnimation,
 };
 pub use time::{
     FrameRounding, Rational, TimeCode, TimeMappingError,
@@ -340,9 +367,13 @@ pub use time::{
 pub use title::{
     CaptionPreset, TITLE_COLORS, TITLE_FONT_SIZES, TITLE_MAX_WORDS, TITLE_PARAMETER_DESCRIPTORS,
     Title, TitleAlignment, TitleColorDescriptor, TitleFontSizeDescriptor, TitleLayout,
-    TitleParameterDescriptor, TitleParameterKind, TitlePixelBounds, TitlePosition, title_color,
-    title_font, title_font_bytes, title_font_size, title_layout, title_parameter_descriptor,
+    TitleParameterDescriptor, TitleParameterKind, TitlePixelBounds, TitlePosition,
+    letter_spacing_pixels, letter_starts, title_color, title_font, title_font_bytes,
+    title_font_size, title_layout, title_line_width, title_parameter_descriptor,
     title_parameter_value,
+};
+pub use title_drawing::{
+    TitleDrawing, TitleGlyph, TitlePiece, title_drawing, title_edge_pixels, title_pieces,
 };
 pub use track_matte::{MatteChannel, TRACK_MATTE_DEPTH_MAX, TrackMatte};
 pub use transcript_edit::{
@@ -352,4 +383,8 @@ pub use transcript_edit::{
 pub use transition::{
     TRANSITION_DESCRIPTORS, TransitionAxis, TransitionDescriptor, TransitionShading,
     transition_descriptor,
+};
+pub use transparent_export::{
+    IsolatedClip, IsolationError, IsolationNote, TRANSPARENT_EXPORT_BIT_DEPTH,
+    TransparentExportReport, isolate_clip,
 };

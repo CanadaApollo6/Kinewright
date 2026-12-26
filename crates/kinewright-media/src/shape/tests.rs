@@ -528,3 +528,143 @@ fn the_twin_never_decodes_a_shape() {
     }
     assert_eq!(drawn::<false>(), drawn::<true>());
 }
+
+#[test]
+fn a_carried_shape_draws_where_its_handles_are() {
+    use kinewright_core::{ClipId, ParentLink, Parents};
+    let mut child = shape(3, ShapeKind::Rectangle, rich(10_000), vec![turned()]);
+    child.parent = Some(Box::new(ParentLink {
+        clip: Some(ClipId(2)),
+        ..ParentLink::default()
+    }));
+    let parent = solid(2, BLUE, BlendMode::Normal, vec![turned(), opacity(3, 0)]);
+    let project = document(vec![plate(), parent, child]);
+    let clip = project.clip(ClipId(3)).unwrap();
+    let parents = Parents::of(project.timeline(), [clip]);
+    let at = TimeCode(4);
+    let params = crate::compositor::params_for_at(
+        &clip.effects,
+        crate::timeline::placed_render_params(&parents, clip, at),
+        Some(at),
+    );
+    let coordinates =
+        crate::review_geometry::layer_coordinates_at(&project, clip, at, (W, H)).unwrap();
+    let rows = super::Inverse::of(&params, [W, H].map(f64::from)).0;
+    for point in [[0.5, 0.5], [0.3, 0.7], [0.7, 0.6]] {
+        let expected = coordinates(point);
+        for (i, [a, b, shift]) in rows.into_iter().enumerate() {
+            let measured = a * point[0] * f64::from(W) + b * point[1] * f64::from(H) + shift;
+            let local = (expected[i] - 0.5) * f64::from([W, H][i]);
+            assert!((measured - local).abs() < 1e-7, "axis {i} at {point:?}");
+        }
+    }
+    if let Some(mut r) = renderer() {
+        matched(&mut r, &project, at.0, "carried shape");
+    }
+}
+
+/// Thin padding and wide padding describe exactly the same shape. Only the
+/// treatment of the distant canvas edge changes between these two blurs.
+#[test]
+fn room_for_faded_edges_preserves_the_shape_inside_the_picture() {
+    let Some(mut r) = renderer() else {
+        return;
+    };
+    let card = |edge| {
+        let blur = effect(
+            2,
+            "gaussian_blur",
+            &[("edge_token", edge), ("radius_basis_points", 600)],
+        );
+        let ellipse = shape(
+            2,
+            ShapeKind::Ellipse,
+            look(&[(SHAPE_WIDTH, 4400), (SHAPE_HEIGHT, 2600)]),
+            vec![blur],
+        );
+        document(vec![plate(), ellipse])
+    };
+    let repeated = working(&mut r, &card(0), 4);
+    let faded = working(&mut r, &card(1), 4);
+    assert_r27(
+        &px(&repeated, W / 2, H / 2),
+        &linear(ORANGE),
+        "ellipse centre",
+    );
+    let error = difference(&repeated, &faded);
+    assert!(
+        error <= 0.003,
+        "the padded blur changed the ellipse by {error}"
+    );
+}
+
+#[test]
+fn horizontal_blur_softens_only_the_vertical_sides_of_a_square() {
+    let Some(mut r) = renderer() else {
+        return;
+    };
+    let square = look(&[
+        (SHAPE_WIDTH, 5_000),
+        (SHAPE_HEIGHT, 5_000),
+        (SHAPE_OUTLINE_WIDTH, 0),
+    ]);
+    let blur = effect(
+        2,
+        "gaussian_blur",
+        &[
+            ("radius_basis_points", 1_000),
+            ("horizontal_percent", 100),
+            ("vertical_percent", 0),
+        ],
+    );
+    let frame = document(vec![
+        plate(),
+        shape(2, ShapeKind::Rectangle, square, vec![blur]),
+    ]);
+    let image = working(&mut r, &frame, 4);
+    let grey = linear(GREY);
+    let orange = linear(ORANGE);
+    assert_r27(&px(&image, 80, 44), &orange, "square centre");
+    // At sigma 4.4 the first pixel outside the right side gets about 45% fill.
+    let fill = (px(&image, 102, 44)[0] - grey[0]) / (orange[0] - grey[0]);
+    assert!((0.35..0.55).contains(&fill), "right edge fill {fill}");
+    assert_r27(&px(&image, 80, 66), &grey, "below the square");
+}
+
+#[test]
+fn a_rectangle_above_the_picture_casts_its_shadow_into_view() {
+    let Some(mut r) = renderer() else {
+        return;
+    };
+    for (height, scale) in [(20_000, 100), (10_000, 200)] {
+        let rectangle = look(&[
+            (SHAPE_WIDTH, 5_000),
+            (SHAPE_HEIGHT, height),
+            (SHAPE_OUTLINE_WIDTH, 0),
+        ]);
+        let mut effects = Vec::new();
+        if scale != 100 {
+            effects.push(effect(2, "transform", &[("scale_y_percent", scale)]));
+        }
+        effects.push(effect(
+            3,
+            "drop_shadow",
+            &[
+                ("distance_basis_points", 1_768),
+                ("angle_centidegrees", 13_500),
+                ("softness_basis_points", 0),
+                ("opacity_percent", 100),
+            ],
+        ));
+        let frame = document(vec![
+            plate(),
+            shape(2, ShapeKind::Rectangle, rectangle, effects),
+        ]);
+        let image = working(&mut r, &frame, 4);
+        let label = format!("height {height}, Y scale {scale}%");
+        assert_r27(&px(&image, 97, 5), &linear(ORANGE), &label);
+        // Both rectangles reach y = -44. The shadow here comes from (97, -6).
+        assert_r27(&px(&image, 108, 5), &[0.0; 3], &label);
+        assert_r27(&px(&image, 115, 5), &linear(GREY), &label);
+    }
+}

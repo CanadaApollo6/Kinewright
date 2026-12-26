@@ -10,7 +10,10 @@ use std::ops::Range;
 use kinewright_core::{Clip, ClipId, Document, Operation, TimeCode, TrackId};
 
 use crate::project::ProjectSession;
-use crate::timeline_ui::{linked_delete_operations, linked_members};
+use crate::{
+    parent_ui::letting_go,
+    timeline_ui::{linked_delete_operations, linked_members},
+};
 
 /// The clips selected along with the main one.
 ///
@@ -184,11 +187,13 @@ impl ProjectSession {
 /// Delete the selection as one edit.
 ///
 /// Rippling closes the time the selection covered, once, however many clips
-/// covered it.
+/// covered it. Layers that follow a deleted clip are let go, and stay where they
+/// are on screen at `at`.
 pub(crate) fn delete_operations(
     document: &Document,
     selection: &Selection,
     ripple: bool,
+    at: TimeCode,
 ) -> Result<Vec<Operation>, String> {
     let mut groups: Vec<ClipId> = Vec::new();
     let mut covered = BTreeSet::new();
@@ -202,15 +207,15 @@ pub(crate) fn delete_operations(
             groups.push(clip);
         }
     }
-    match groups.as_slice() {
-        [] => Ok(Vec::new()),
-        [only] => Ok(linked_delete_operations(document, *only, ripple)),
-        _ if ripple => ripple_operations(document, &groups, &covered),
-        _ => Ok(covered
-            .into_iter()
+    let operations = match groups.as_slice() {
+        [] => return Ok(Vec::new()),
+        [only] => linked_delete_operations(document, *only, ripple),
+        _ if ripple => return ripple_operations(document, &groups, &covered, at),
+        _ => (covered.into_iter())
             .map(|clip| Operation::DeleteClip { clip })
-            .collect()),
-    }
+            .collect(),
+    };
+    Ok(letting_go(document, at, operations))
 }
 
 /// A piece of the time to close, and the clip that closes it.
@@ -224,6 +229,7 @@ fn ripple_operations(
     document: &Document,
     groups: &[ClipId],
     selected: &BTreeSet<ClipId>,
+    at: TimeCode,
 ) -> Result<Vec<Operation>, String> {
     let mut spans = groups
         .iter()
@@ -246,23 +252,28 @@ fn ripple_operations(
     let closers: BTreeSet<ClipId> = closings.iter().map(|closing| closing.clip).collect();
     // The rest go first, so that closing the time cannot push a clip that is
     // leaving into one that stays.
-    let mut operations: Vec<Operation> = selected
+    let rest = selected
         .iter()
         .filter(|clip| !closers.contains(clip))
         .map(|clip| Operation::DeleteClip { clip: *clip })
         .collect();
+    let mut operations = letting_go(document, at, rest);
     let mut working = document.clone();
-    kinewright_core::apply_batch(&mut working, &operations).map_err(|error| error.to_string())?;
+    // Often every selected clip closes some of the time, and none is left over.
+    if !operations.is_empty() {
+        kinewright_core::apply_batch(&mut working, &operations)
+            .map_err(|error| error.to_string())?;
+    }
     let mut send = |operation: Operation, working: &mut Document| {
-        operation
-            .apply(working)
-            .map_err(|error| error.to_string())
-            .map(|()| operations.push(operation))
+        let planned = letting_go(working, at, vec![operation]);
+        kinewright_core::apply_batch(working, &planned).map_err(|error| error.to_string())?;
+        operations.extend(planned);
+        Ok::<_, String>(())
     };
     // A clip that overlaps an earlier piece keeps only the part after it.
     let mut last_first = Vec::new();
     for closing in closings {
-        let Some(at) = closing.from else {
+        let Some(from) = closing.from else {
             last_first.push(closing.clip);
             continue;
         };
@@ -271,7 +282,7 @@ fn ripple_operations(
         send(
             Operation::SplitClip {
                 clip: closing.clip,
-                at,
+                at: from,
             },
             &mut working,
         )?;
@@ -279,7 +290,7 @@ fn ripple_operations(
             .tracks
             .iter()
             .find(|candidate| candidate.id == track)
-            .and_then(|track| track.clips.iter().find(|clip| clip.timeline_start == at))
+            .and_then(|track| track.clips.iter().find(|clip| clip.timeline_start == from))
             .map(|clip| clip.id)
             .ok_or("The selection could not be cut where two clips overlap")?;
         send(Operation::DeleteClip { clip: closing.clip }, &mut working)?;
@@ -472,12 +483,12 @@ mod tests {
                 .collect()
         };
         let mut left = document.clone();
-        let delete = delete_operations(&document, &selection, false).unwrap();
+        let delete = delete_operations(&document, &selection, false, TimeCode(0)).unwrap();
         kinewright_core::apply_batch(&mut left, &delete).unwrap();
         assert_eq!(starts(&left), [(2, 20), (4, 60), (12, 20), (5, 25)]);
 
         let mut closed = document.clone();
-        let ripple = delete_operations(&document, &selection, true).unwrap();
+        let ripple = delete_operations(&document, &selection, true, TimeCode(0)).unwrap();
         kinewright_core::apply_batch(&mut closed, &ripple).unwrap();
         // Ten frames go before clip 2 and ten more before clip 4.
         assert_eq!(starts(&closed), [(2, 10), (4, 40), (12, 10), (5, 15)]);
@@ -489,7 +500,7 @@ mod tests {
         // Clip 2 covers 20..30 and clip 5, a track above, 25..35.
         let selection = Selection::one(ClipId(2)).clicked(&document, ClipId(5), Pick::Toggle);
         let mut closed = document.clone();
-        let ripple = delete_operations(&document, &selection, true).unwrap();
+        let ripple = delete_operations(&document, &selection, true, TimeCode(0)).unwrap();
         kinewright_core::apply_batch(&mut closed, &ripple).unwrap();
         let starts: Vec<(u64, i64)> = closed
             .tracks

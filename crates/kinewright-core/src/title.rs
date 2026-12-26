@@ -3,6 +3,10 @@ use std::sync::OnceLock;
 use ab_glyph::{Font, FontArc, FontRef, PxScale, PxScaleFont, ScaleFont, VariableFont};
 use serde::{Deserialize, Serialize};
 
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::text_move::{LETTER_SPACING_MAX, LETTER_SPACING_MIN, Lettering};
+use crate::title_drawing::place_line;
 use crate::{AutomationCurve, ParamValue, TimeCode};
 
 const INTER_BYTES: &[u8] = include_bytes!("../../kinewright-app/assets/fonts/Inter-Variable.ttf");
@@ -33,6 +37,40 @@ impl TitlePixelBounds {
             && other.top >= self.top
             && other.right <= self.right
             && other.bottom <= self.bottom
+    }
+
+    /// The rectangle with this many pixels more on every side.
+    #[must_use]
+    pub const fn grown(self, by: i32) -> Self {
+        Self {
+            left: self.left.saturating_sub(by),
+            top: self.top.saturating_sub(by),
+            right: self.right.saturating_add(by),
+            bottom: self.bottom.saturating_add(by),
+        }
+    }
+
+    /// What two rectangles share, if they share a pixel.
+    #[must_use]
+    pub fn shared(self, other: Self) -> Option<Self> {
+        let part = Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        };
+        (part.left < part.right && part.top < part.bottom).then_some(part)
+    }
+
+    /// The smallest rectangle around both.
+    #[must_use]
+    pub fn joined(self, other: Self) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
     }
 }
 
@@ -197,6 +235,13 @@ pub const TITLE_PARAMETER_DESCRIPTORS: &[TitleParameterDescriptor] = &[
             max: TITLE_MAX_WORDS as i64,
         },
     },
+    TitleParameterDescriptor {
+        name: "letter_spacing",
+        kind: TitleParameterKind::Integer {
+            min: LETTER_SPACING_MIN,
+            max: LETTER_SPACING_MAX,
+        },
+    },
 ];
 
 #[derive(
@@ -320,6 +365,7 @@ impl CaptionPreset {
             caption_preset: Some(self),
             words_revealed: TITLE_MAX_WORDS,
             words_revealed_curve: None,
+            lettering: None,
         }
     }
 }
@@ -377,6 +423,11 @@ pub struct Title {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(default)]
     pub words_revealed_curve: Option<Box<AutomationCurve>>,
+    /// Letter spacing, and how the text arrives and leaves one letter, word or
+    /// line at a time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(default)]
+    pub lettering: Option<Box<Lettering>>,
 }
 
 const fn all_words() -> u16 {
@@ -388,19 +439,70 @@ const fn is_all_words(words: &u16) -> bool {
     *words == TITLE_MAX_WORDS
 }
 
+/// What a cut divides between the two parts of a title. All the rest is the
+/// same in both, and none of this moves the picture.
+pub(crate) struct DividedByACut<'a> {
+    pub(crate) lettering: &'a mut Option<Box<Lettering>>,
+    pub(crate) fade_in_frames: &'a mut TimeCode,
+    pub(crate) fade_out_frames: &'a mut TimeCode,
+    pub(crate) words_revealed_curve: &'a mut Option<Box<AutomationCurve>>,
+}
+
 impl Title {
+    /// The only fields of a title that a cut may change.
+    pub(crate) fn divided_by_a_cut(&mut self) -> DividedByACut<'_> {
+        DividedByACut {
+            lettering: &mut self.lettering,
+            fade_in_frames: &mut self.fade_in_frames,
+            fade_out_frames: &mut self.fade_out_frames,
+            words_revealed_curve: &mut self.words_revealed_curve,
+        }
+    }
+
+    /// Whether the two could be parts of one title that was cut.
+    pub(crate) fn is_alike_but_for_a_cut(&self, other: &Self) -> bool {
+        self == other
+            || self.text == other.text && {
+                let [mut one, mut two] = [self, other].map(Self::clone);
+                let (own, others) = (one.divided_by_a_cut(), two.divided_by_a_cut());
+                let DividedByACut {
+                    lettering,
+                    fade_in_frames,
+                    fade_out_frames,
+                    words_revealed_curve,
+                } = own;
+                // A split can drop a move and rebase the spacing curve.
+                // Any move present in both halves must still match.
+                let [a, b] = [lettering.as_deref(), others.lettering.as_deref()];
+                if a.map_or(0, |v| v.spacing) != b.map_or(0, |v| v.spacing) {
+                    return false;
+                }
+                if let (Some(a), Some(b)) = (a, b)
+                    && [a.entrance.zip(b.entrance), a.exit.zip(b.exit)]
+                        .into_iter()
+                        .flatten()
+                        .any(|(left, right)| left != right)
+                {
+                    return false;
+                }
+                lettering.clone_from(others.lettering);
+                *fade_in_frames = *others.fade_in_frames;
+                *fade_out_frames = *others.fade_out_frames;
+                words_revealed_curve.clone_from(others.words_revealed_curve);
+                one == two
+            }
+    }
+
     /// How many words the text has. Words are separated by whitespace.
     #[must_use]
     pub fn word_count(&self) -> usize {
         self.text.split_whitespace().count()
     }
 
-    /// The title as it shows at one clip-local frame.
-    ///
-    /// The curve becomes a fixed count, or [`TITLE_MAX_WORDS`] once every word
-    /// shows, so frames that look the same compare equal.
+    /// How many words show at one clip-local frame, or [`TITLE_MAX_WORDS`]
+    /// once every word does.
     #[must_use]
-    pub fn evaluated_at(&self, at: TimeCode) -> Self {
+    pub fn words_shown_at(&self, at: TimeCode) -> u16 {
         let words = self
             .words_revealed_curve
             .as_deref()
@@ -408,15 +510,25 @@ impl Title {
             .map_or(self.words_revealed, |value| {
                 u16::try_from(value.max(0)).unwrap_or(TITLE_MAX_WORDS)
             });
-        let words_revealed = if words < TITLE_MAX_WORDS && usize::from(words) < self.word_count() {
+        if words < TITLE_MAX_WORDS && usize::from(words) < self.word_count() {
             words
         } else {
             TITLE_MAX_WORDS
-        };
+        }
+    }
+
+    /// The title as it shows at one frame of a clip `duration` frames long.
+    ///
+    /// The result is a title for a clip of that one frame. Frames that look
+    /// the same compare equal, and a frame where nothing is animated any more
+    /// is the plain title.
+    #[must_use]
+    pub fn evaluated_at(&self, at: TimeCode, duration: TimeCode) -> Self {
         Self {
             text: self.text.clone(),
-            words_revealed,
+            words_revealed: self.words_shown_at(at),
             words_revealed_curve: None,
+            lettering: self.lettering_at(at, duration),
             ..*self
         }
     }
@@ -474,6 +586,7 @@ impl Default for Title {
             caption_preset: None,
             words_revealed: TITLE_MAX_WORDS,
             words_revealed_curve: None,
+            lettering: None,
         }
     }
 }
@@ -564,10 +677,13 @@ pub fn title_layout(title: &Title, resolution: (u32, u32)) -> Option<TitleLayout
         safe_bounds
     };
     let font = title_font(descriptor.bold);
+    let (tightest, widest) = title.letter_spacing_range();
 
     for font_pixels in (MINIMUM_FONT_PIXELS..=base_font_pixels).rev() {
         let scale = PxScale::from(font_pixels as f32);
         let scaled = font.as_scaled(scale);
+        let spacing = letter_spacing_pixels(widest, font_pixels);
+        let tight = letter_spacing_pixels(tightest, font_pixels);
         let line_height = title_line_height(&scaled);
         let horizontal_padding = if title.background_scrim {
             (font_pixels as f32 * 0.55).ceil() as i32
@@ -585,13 +701,13 @@ pub fn title_layout(title: &Title, resolution: (u32, u32)) -> Option<TitleLayout
             .saturating_sub(horizontal_padding.saturating_mul(2))
             .max(1) as f32;
         let lines = if title.caption_preset.is_some() {
-            wrap_title_text(&scaled, &title.text, maximum_line_width)
+            wrap_title_text(&scaled, spacing, title, maximum_line_width)
         } else {
             explicit_title_lines(&title.text)
         };
         let line_widths = lines
             .iter()
-            .map(|line| title_line_width(&scaled, line))
+            .map(|line| widest_line(&scaled, line, spacing, tight))
             .collect::<Vec<_>>();
         let block_width = line_widths.iter().copied().fold(0.0_f32, f32::max);
         let line_count = u32::try_from(lines.len().max(1)).unwrap_or(u32::MAX);
@@ -716,9 +832,14 @@ fn explicit_title_lines(text: &str) -> Vec<String> {
     }
 }
 
-fn wrap_title_text(font: &PxScaleFont<&FontArc>, text: &str, maximum_width: f32) -> Vec<String> {
+fn wrap_title_text(
+    font: &PxScaleFont<&FontArc>,
+    spacing: f32,
+    title: &Title,
+    maximum_width: f32,
+) -> Vec<String> {
     let mut lines = Vec::new();
-    for paragraph in text.split('\n') {
+    for paragraph in title.text.split('\n') {
         if paragraph.is_empty() {
             lines.push(String::new());
             continue;
@@ -730,14 +851,21 @@ fn wrap_title_text(font: &PxScaleFont<&FontArc>, text: &str, maximum_width: f32)
             } else {
                 format!("{current} {word}")
             };
-            if title_line_width(font, &candidate) <= maximum_width {
+            if title_line_width(font, &candidate, spacing) <= maximum_width {
                 current = candidate;
                 continue;
             }
             if !current.is_empty() {
                 lines.push(std::mem::take(&mut current));
             }
-            let mut pieces = wrap_long_word(font, word, maximum_width);
+            // Existing captions wrapped oversized words one Unicode scalar at a
+            // time. Lettering opts into a layout that moves whole graphemes.
+            let mut pieces = if title.lettering.is_some() {
+                wrap_long_word(font, spacing, word.graphemes(true), maximum_width)
+            } else {
+                let characters = word.char_indices().map(|(i, c)| &word[i..i + c.len_utf8()]);
+                wrap_long_word(font, spacing, characters, maximum_width)
+            };
             current = pieces.pop().unwrap_or_default();
             lines.extend(pieces);
         }
@@ -751,16 +879,21 @@ fn wrap_title_text(font: &PxScaleFont<&FontArc>, text: &str, maximum_width: f32)
     lines
 }
 
-fn wrap_long_word(font: &PxScaleFont<&FontArc>, word: &str, maximum_width: f32) -> Vec<String> {
+fn wrap_long_word<'a>(
+    font: &PxScaleFont<&FontArc>,
+    spacing: f32,
+    letters: impl Iterator<Item = &'a str>,
+    maximum_width: f32,
+) -> Vec<String> {
     let mut pieces = Vec::new();
     let mut piece = String::new();
-    for character in word.chars() {
+    for letter in letters {
         let mut candidate = piece.clone();
-        candidate.push(character);
-        if !piece.is_empty() && title_line_width(font, &candidate) > maximum_width {
+        candidate.push_str(letter);
+        if !piece.is_empty() && title_line_width(font, &candidate, spacing) > maximum_width {
             pieces.push(std::mem::take(&mut piece));
         }
-        piece.push(character);
+        piece.push_str(letter);
     }
     pieces.push(piece);
     pieces
@@ -774,7 +907,38 @@ pub(crate) fn title_line_height(font: &PxScaleFont<&FontArc>) -> u32 {
         .max(1.0) as u32
 }
 
-pub(crate) fn title_line_width(font: &PxScaleFont<&FontArc>, text: &str) -> f32 {
+/// Letter spacing in pixels at a font size.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn letter_spacing_pixels(letter_spacing: i16, font_pixels: u32) -> f32 {
+    f32::from(letter_spacing) * font_pixels as f32 / 1_000.0
+}
+
+/// How wide a line is, with `spacing` pixels between its letters.
+#[must_use]
+pub fn title_line_width(font: &PxScaleFont<&FontArc>, text: &str, spacing: f32) -> f32 {
+    let (left, right) = title_line_span(font, text, spacing);
+    right - left
+}
+
+/// How wide a line gets while its letters open from `tight` to `spacing`.
+fn widest_line(font: &PxScaleFont<&FontArc>, text: &str, spacing: f32, tight: f32) -> f32 {
+    let width = title_line_width(font, text, spacing);
+    if tight < spacing.min(0.0) {
+        width.max(title_line_width(font, text, tight))
+    } else {
+        width
+    }
+}
+
+/// How far a line reaches to the left and right of where its first letter
+/// starts. Tight spacing sets a narrow letter back before the one it follows,
+/// so the first and last letters are not always the outermost.
+pub(crate) fn title_line_span(
+    font: &PxScaleFont<&FontArc>,
+    text: &str,
+    spacing: f32,
+) -> (f32, f32) {
     let mut width = 0.0;
     let mut previous = None;
     for character in text.chars() {
@@ -785,7 +949,31 @@ pub(crate) fn title_line_width(font: &PxScaleFont<&FontArc>, text: &str) -> f32 
         width += font.h_advance(id);
         previous = Some(id);
     }
-    width
+    if spacing != 0.0 {
+        for _ in letter_starts(text).skip(1) {
+            width += spacing;
+        }
+    }
+    if spacing < 0.0 {
+        let placed = place_line(font, text, 0.0, spacing);
+        let left = placed.iter().map(|glyph| glyph.x).fold(0.0, f32::min);
+        let end = placed.last().map_or(0.0, |glyph| glyph.end);
+        let right = placed.iter().map(|glyph| glyph.end).fold(end, f32::max);
+        if left < 0.0 || right > end {
+            return (left, right);
+        }
+    }
+    (0.0, width)
+}
+
+/// Where each letter with its marks begins, counted in characters. Extra
+/// room goes before each one but the first.
+pub fn letter_starts(text: &str) -> impl Iterator<Item = usize> {
+    text.graphemes(true).scan(0, |next, letter| {
+        let start = *next;
+        *next += letter.chars().count();
+        Some(start)
+    })
 }
 
 #[must_use]
@@ -806,6 +994,9 @@ pub fn title_parameter_value(title: &Title, name: &str) -> Option<ParamValue> {
         "fade_in_frames" => Some(ParamValue::Integer(title.fade_in_frames.0)),
         "fade_out_frames" => Some(ParamValue::Integer(title.fade_out_frames.0)),
         "words_revealed" => Some(ParamValue::Integer(i64::from(title.words_revealed))),
+        "letter_spacing" => Some(ParamValue::Integer(
+            (title.lettering.as_ref()).map_or(0, |lettering| i64::from(lettering.spacing)),
+        )),
         _ => None,
     }
 }

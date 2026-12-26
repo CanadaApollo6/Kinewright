@@ -2372,6 +2372,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.19",
  "unicode-general-category",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -2421,6 +2422,7 @@ dependencies = [
  "ffmpeg-next",
  "getrandom 0.3.4",
  "half",
+ "image",
  "kinewright-core",
  "kinewright-hash",
  "kinewright-media",

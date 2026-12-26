@@ -1565,6 +1565,9 @@ passed: 36 test binaries, 3,395 passed, 0 failed, 41 ignored.
 - **V-3** `pf1_harness::pf1_the_fill_runs_while_the_preview_renders`: a
   5 s preview render delay, 150 paced callbacks, 0 underruns and the clock
   ≥ 95 frames. The worker no longer renders.
+  *Changed 2026-12-25:* the test now holds the render until it ends and lets
+  each callback wait for its audio, so a busy machine cannot fail it. The
+  counts are the same.
 - **I8** `engine::tests::i8_media_0`…`_7` (1,000 seeded interleavings of
   seeks, frame requests, play/pause, stamped failures and a scripted play
   segment):

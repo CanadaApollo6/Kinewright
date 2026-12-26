@@ -131,6 +131,57 @@ fn a_graphic_in_a_shot_of_another_size_stays_inside_its_bounds() {
     }
 }
 
+/// A shot of another shape is stretched with its blur, further across than its
+/// height says.
+#[test]
+fn a_blurred_shot_of_another_shape_stays_inside_its_bounds() {
+    for (name, inside) in [("portrait", (100, 260)), ("wide", (900, 100))] {
+        let mut document = boxed((960, 270), inside);
+        let effects = &mut document.tracks[1].clips[0].effects;
+        effects.push(effect(
+            5,
+            "gaussian_blur",
+            &[("radius_basis_points", 1_000), ("edge_token", 1)],
+        ));
+        effects.push(effect(6, "transform", &[("scale_percent", 40)]));
+        let graphic = path(&[10, 22]);
+        let drawn = drawn(&mut renderer(&document), &document, TimeCode(1), &graphic).unwrap();
+        let runs =
+            shot_picture_runs(&document, Some((960, 270)), |_| Ok::<_, MediaError>(())).unwrap();
+        let bounds = runs[0].placed[0].bounds.unwrap();
+        assert!(bounds.contains(drawn), "{name}: {drawn:?} in {bounds:?}");
+    }
+}
+
+/// An adjustment above the shot that blurs or lights what is below it changes
+/// the graphic, so the review cannot say where it is or how it looks.
+#[test]
+fn a_blur_above_a_shot_is_named() {
+    let bounds = |effects: Vec<Effect>| {
+        let mut document = boxed(RESOLUTION, RESOLUTION);
+        let mut above = solid_clip(40, 4, SolidColor { r: 0, g: 0, b: 0 });
+        above.content = kinewright_core::ClipContent::Adjustment;
+        above.effects = effects;
+        let mut track = document.tracks[1].clone();
+        track.id = kinewright_core::TrackId(90);
+        track.clips = vec![above];
+        document.tracks.push(track);
+        document.validate().expect("a valid fixture");
+        let runs =
+            shot_picture_runs(&document, Some(RESOLUTION), |_| Ok::<_, MediaError>(())).unwrap();
+        runs[0].placed[0].bounds
+    };
+    let unknown = Err(kinewright_core::output_review::OverlayUnknown::UpperLayerGeometry);
+    let blur = || effect(5, "gaussian_blur", &[("radius_basis_points", 800)]);
+    let hidden = effect(6, "opacity", &[("percent", 0)]);
+    assert!(bounds(vec![]).is_ok());
+    assert_eq!(bounds(vec![blur()]), unknown);
+    assert_eq!(bounds(vec![effect(5, "glow", &[])]), unknown);
+    assert!(bounds(vec![blur(), hidden]).is_ok());
+    // There is a picture everywhere below, so nothing shows a shadow.
+    assert!(bounds(vec![effect(5, "drop_shadow", &[])]).is_ok());
+}
+
 /// The first two frames show the left part and the others the right. They
 /// share the middle tenth of the picture, where the title has only spaces.
 fn moving_crop() -> Effect {

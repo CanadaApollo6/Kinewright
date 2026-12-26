@@ -1,7 +1,7 @@
 //! The person's latest desired value survives a temporarily full manual door.
 use crate::joined_thread::JoinedThread;
 use kinewright_core::{Command, CoreDisconnected, CoreMutationRefusal, Event, TimelineRevision};
-use kinewright_project::operation_actor::{ManualPermit, Notification, Refusal};
+use kinewright_project::operation_actor::{Core, ManualPermit, Notification, Refusal};
 use std::collections::VecDeque;
 
 pub(crate) const PENDING_ACTIONS: usize = 16;
@@ -31,6 +31,60 @@ impl From<CoreDisconnected> for ManualSendError {
 impl From<kinewright_project::operation_actor::Error> for ManualSendError {
     fn from(_: kinewright_project::operation_actor::Error) -> Self {
         Self::Disconnected
+    }
+}
+
+/// A local edit can replace an open handle's target before the next repaint.
+/// Keep the last Undo or Redo receipt. In the actor's queue it follows every
+/// earlier shortcut, whether the edits succeeded or were refused.
+#[derive(Default)]
+pub(crate) struct LocalHistory {
+    receipt: Option<crossbeam_channel::Receiver<Notification>>,
+    gesture: Option<String>,
+}
+
+impl LocalHistory {
+    pub(crate) fn send(
+        &mut self,
+        core: &Core,
+        command: Command,
+        matches_document: bool,
+    ) -> Result<(), ManualSendError> {
+        if matches!(command, Command::Undo | Command::Redo) {
+            self.receipt = Some(core.send_with_reply(command)?);
+            self.gesture = None;
+        } else if self.pending()
+            && let Command::DoBatchCoalesced { coalesce_key, .. } = &command
+        {
+            // A release can repeat the pre-Undo value. Only a gesture that
+            // sent a change after the shortcut can still have a final value.
+            if matches_document && self.gesture.as_ref() != Some(coalesce_key) {
+                return Ok(());
+            }
+            let key = coalesce_key.clone();
+            core.send(command)?;
+            self.gesture = Some(key);
+        } else {
+            core.send(command)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) const fn pending(&self) -> bool {
+        self.receipt.is_some()
+    }
+
+    /// Check before draining the viewer's events. The actor broadcasts the
+    /// result before the receipt, so that drain will include the replacement.
+    pub(crate) fn poll(&mut self) {
+        if let Some(reply) = &self.receipt
+            && !matches!(
+                reply.try_recv(),
+                Err(crossbeam_channel::TryRecvError::Empty)
+            )
+        {
+            *self = Self::default();
+        }
     }
 }
 
@@ -130,16 +184,24 @@ impl ManualEdits {
             && let Some(action) = self
                 .actions
                 .iter_mut()
-                .find(|a| a.gesture.as_ref() == Some(coalesce_key))
+                .find(|a| !a.ended && a.gesture.as_ref() == Some(coalesce_key))
         {
             action.latest = Some(command);
             self.notice = None;
             self.start_next(permit);
             return Ok(());
         }
+        // After a shortcut only a movement that already owns an open
+        // action can return to the value still shown by the inspector.
+        if gesture.is_some() && unchanged_at.is_some() && self.history_pending() {
+            return Ok(());
+        }
         if self.actions.len() >= PENDING_ACTIONS {
             self.notice = Some(Notice::Full);
             return Err(ManualSendError::PendingCapacity);
+        }
+        if matches!(command.command, Command::Undo | Command::Redo) {
+            self.end_gestures();
         }
         self.actions.push_back(PendingAction {
             ended: gesture.is_none(),
@@ -225,6 +287,16 @@ impl ManualEdits {
     }
     pub(crate) fn acknowledged(&mut self) {
         self.acknowledgement = self.acknowledgement.wrapping_add(1);
+    }
+    pub(crate) fn history_pending(&self) -> bool {
+        let history = |value: &PendingValue| matches!(value.command, Command::Undo | Command::Redo);
+        self.in_flight
+            .as_ref()
+            .is_some_and(|flight| history(&flight.command))
+            || self
+                .actions
+                .iter()
+                .any(|action| action.latest.as_ref().is_some_and(history))
     }
     pub(crate) fn pending(&self) -> bool {
         self.attempt_running() || self.actions.iter().any(|a| !a.ended || a.latest.is_some())

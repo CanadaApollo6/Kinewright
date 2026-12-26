@@ -38,6 +38,21 @@ pub(crate) struct ShapeParams {
 }
 
 impl ShapeParams {
+    /// The shape was laid out at the original raster size. The vertex
+    /// transform includes the padding for blur or halos, so the inverse
+    /// expects pixel positions in that raster, scaled to the same canvas.
+    pub(crate) fn on_canvas(mut self, frame: (u32, u32), target: (u32, u32)) -> Self {
+        if frame != target {
+            let x = single(f64::from(frame.0) / f64::from(target.0));
+            let y = single(f64::from(frame.1) / f64::from(target.1));
+            for row in [&mut self.row_x, &mut self.row_y] {
+                row[0] *= x;
+                row[1] *= y;
+            }
+        }
+        self
+    }
+
     pub(crate) const BYTES: usize = (7 + 2 * MAX_CORNERS) * size_of::<Vec4>();
 
     /// A shape in a raster of this size, looking as `effects` say and placed as
@@ -147,9 +162,34 @@ impl Inverse {
             anchor[0] + (f64::from(layer.offset_x) + 1.0) * width / 2.0,
             anchor[1] + (f64::from(layer.offset_y) + 1.0) * height / 2.0,
         ];
-        Self([0, 1].map(|axis| {
+        let own = Self([0, 1].map(|axis| {
             let [x, y] = linear[axis];
             [x, y, anchor[axis] - x * landed[0] - y * landed[1]]
+        }));
+        if layer.carrier_on == 0.0 {
+            return own;
+        }
+        // Undo the parents in clip space before applying the shape's own
+        // inverse. Three corners determine the affine map in pixel units.
+        let corner = |point| {
+            let [x, y] = crate::carrier::uncarried(layer.carrier, point)?;
+            let pixel = [(x + 1.0) * width * 0.5, (1.0 - y) * height * 0.5];
+            Some(
+                own.0
+                    .map(|[a, b, shift]| a * pixel[0] + b * pixel[1] + shift),
+            )
+        };
+        let [Some(zero), Some(right), Some(bottom)] =
+            [[-1.0, 1.0], [1.0, 1.0], [-1.0, -1.0]].map(corner)
+        else {
+            return Self([[0.0; 3]; 2]);
+        };
+        Self([0, 1].map(|axis| {
+            [
+                (right[axis] - zero[axis]) / width,
+                (bottom[axis] - zero[axis]) / height,
+                zero[axis],
+            ]
         }))
     }
 

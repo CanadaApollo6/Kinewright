@@ -16,9 +16,10 @@ use kinewright_core::{
     LinkId, LutAsset, LutAssetId, LutAssetKind, LutAssetSource, Marker, MarkerId, MediaAsset,
     MediaBin, MediaKind, MediaSourceFingerprint, OpError, Operation, POST_PRIMARY_LUT_EFFECT_NAMES,
     PanLaw, ParamValue, Query, QueryResult, Rational, RelinkCandidate, SourceSelect, StringOut,
-    StringOutId, SyncGroup, SyncGroupId, SyncGroupMember, TRANSITION_DESCRIPTORS, ThreePointMode,
-    TimeCode, Title, TitlePosition, Track, TrackId, TrackKind, Transition,
-    effect_compatibility_stage, effect_descriptor, is_legacy_display_effect, transition_descriptor,
+    StringOutId, SyncGroup, SyncGroupId, SyncGroupMember, TRANSITION_DESCRIPTORS, TextMove,
+    TextOffsets, TextOrder, TextUnit, ThreePointMode, TimeCode, Title, TitleAnimation,
+    TitlePosition, Track, TrackId, TrackKind, Transition, effect_compatibility_stage,
+    effect_descriptor, is_legacy_display_effect, transition_descriptor,
 };
 use proptest::prelude::*;
 use schemars::schema_for;
@@ -583,6 +584,20 @@ fn document_and_every_operation_variant_round_trip_through_json() {
         Operation::SetTitleRevealCurve {
             clip: ClipId(1),
             curve: None,
+        },
+        Operation::SetTitleAnimation {
+            clip: ClipId(1),
+            animation: TitleAnimation::Exit(Some(TextMove {
+                unit: TextUnit::Word,
+                order: TextOrder::Backwards,
+                delay_hundredths: 150,
+                length_frames: 12,
+                offsets: TextOffsets {
+                    opacity_percent: 0,
+                    ..TextOffsets::REST
+                },
+                easing: KeyframeInterpolation::EaseOut,
+            })),
         },
         Operation::SetClipAudio {
             clip: ClipId(1),
@@ -4087,6 +4102,7 @@ fn add_and_remove_track_are_validated_and_atomic() {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         }],
     };
     assert_eq!(
@@ -4373,6 +4389,7 @@ fn unsorted_input_document_is_rejected() {
         audio_gain_curve: None,
         blend_mode: kinewright_core::BlendMode::Normal,
         track_matte: None,
+        parent: None,
     };
     let earlier = Clip {
         enabled: true,

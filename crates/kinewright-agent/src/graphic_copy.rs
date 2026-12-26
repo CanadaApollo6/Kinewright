@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use kinewright_core::{
     COMPOSITE_NAME_MAX_BYTES, Clip, ClipContent, ClipId, CompositeId, CompositeShot, Document,
     MAIN_TIMELINE, OpError, Operation, ParamValue, SolidColor, TemplateField, TemplateFields,
-    TimeCode, TitleParameterKind, Track, TrackId, TrackKind, title_parameter_descriptor,
+    TimeCode, TitleParameterKind, Track, TrackId, TrackKind, drop_unused_mask_windows,
+    title_parameter_descriptor,
 };
 
 mod built_in;
@@ -270,6 +271,7 @@ fn plan_shot(
         };
         Some(set.inside(composite))
     }));
+    operations.extend(links(shot, &copied).map(|link| link.inside(composite)));
     operations.extend(shot.markers.iter().map(|marker| {
         Operation::AddMarker {
             marker: marker.clone(),
@@ -405,6 +407,26 @@ fn template(document: &Document, source: CompositeId) -> Result<&CompositeShot, 
     Ok(shot)
 }
 
+/// Links between the copies of layers, with the offsets of the originals.
+fn links<'a>(
+    shot: &'a CompositeShot,
+    copied: &'a BTreeMap<ClipId, ClipId>,
+) -> impl Iterator<Item = Operation> + 'a {
+    layers(shot).filter_map(|layer| {
+        let link = layer.parent.as_deref()?;
+        let parent = match link.clip {
+            Some(parent) => Some(*copied.get(&parent)?),
+            None => None,
+        };
+        Some(Operation::SetClipParent {
+            clip: *copied.get(&layer.id)?,
+            parent,
+            keep_at: None,
+            offset: Some(link.offset),
+        })
+    })
+}
+
 fn check_layer(clip: &Clip) -> Result<(), String> {
     match clip.content {
         ClipContent::Title(_)
@@ -440,6 +462,7 @@ fn check_layer(clip: &Clip) -> Result<(), String> {
         enabled_curve: clip.enabled_curve.clone(),
         blend_mode: clip.blend_mode,
         track_matte: clip.track_matte,
+        parent: clip.parent.clone(),
         ..Clip::showing(
             clip.id,
             clip.content.clone(),
@@ -474,6 +497,11 @@ fn copy_layer(
         .end
         .checked_sub(clip.source_range.start)
         .ok_or_else(|| format!("Layer {} has no valid length.", clip.id))?;
+    let mut effects = match clip.content {
+        ClipContent::Shape(kind) => shape::recolored(clip, kind, changes),
+        _ => clip.effects.clone(),
+    };
+    effects.iter_mut().for_each(drop_unused_mask_windows);
     match &clip.content {
         ClipContent::Title(title) => {
             operations.push(Operation::AddTitle {
@@ -506,26 +534,21 @@ fn copy_layer(
             track,
             timeline_start: at,
             duration,
-            effects: clip.effects.clone(),
+            effects: std::mem::take(&mut effects),
         }),
         ClipContent::Shape(shape) => operations.push(Operation::AddShapeClip {
             track,
             timeline_start: at,
             duration,
             shape: *shape,
-            effects: shape::recolored(clip, *shape, changes),
+            effects: std::mem::take(&mut effects),
         }),
         ClipContent::Media | ClipContent::Freeze(_) | ClipContent::Composite(_) => {
             return check_layer(clip);
         }
     }
-    // The other two are added with their effects.
-    if matches!(clip.content, ClipContent::Title(_) | ClipContent::Solid(_)) {
-        operations.extend(clip.effects.iter().map(|effect| Operation::AddEffect {
-            clip: id,
-            effect: effect.clone(),
-        }));
-    }
+    operations
+        .extend((effects.into_iter()).map(|effect| Operation::AddEffect { clip: id, effect }));
     if let Some(transition) = &clip.transition_in {
         operations.push(Operation::AddTransition {
             clip: id,

@@ -719,7 +719,11 @@ const MEASURE: f32 = 100.0;
 
 /// The width of a line, as a share of its text size.
 fn em_width(text: &str, bold: bool) -> f64 {
-    f64::from(title_line_width(&title_font(bold).as_scaled(MEASURE), text)) / f64::from(MEASURE)
+    f64::from(title_line_width(
+        &title_font(bold).as_scaled(MEASURE),
+        text,
+        0.0,
+    )) / f64::from(MEASURE)
 }
 
 fn line_height(bold: bool) -> f64 {

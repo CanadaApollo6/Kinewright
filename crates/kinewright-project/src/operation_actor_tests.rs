@@ -1893,3 +1893,38 @@ fn prepared_shadow_follows_gui_folds_at_each_command_boundary() {
         }
     }
 }
+
+/// An undo or a redo says which edit it went through, whole gestures included,
+/// and one that finds nothing to do names none.
+#[test]
+fn an_undo_and_a_redo_name_the_edit_they_went_through() {
+    let core = Core::for_test(document()).unwrap();
+    let send = |command| match core.request(command).unwrap() {
+        Event::DocumentChanged { replayed, .. } => replayed.map(|edit| edit.to_vec()),
+        other => panic!("{other:?}"),
+    };
+    let gesture = |value| Command::DoBatchCoalesced {
+        operations: vec![lock(value)],
+        coalesce_key: "drag".into(),
+    };
+    let batch = vec![lock(true), lock(false), lock(true)];
+    assert_eq!(send(Command::Undo), None);
+    assert_eq!(send(Command::DoBatch(batch.clone())), None);
+    assert_eq!(send(gesture(true)), None);
+    assert_eq!(send(gesture(false)), None);
+    let dragged = Some(vec![lock(true), lock(false)]);
+    assert_eq!(send(Command::Undo), dragged);
+    assert_eq!(send(Command::Undo), Some(batch.clone()));
+    assert_eq!(send(Command::Undo), None, "nothing is left to undo");
+    assert_eq!(send(Command::Redo), Some(batch));
+    assert_eq!(send(Command::Redo), dragged);
+    assert_eq!(send(Command::Redo), None, "nothing is left to redo");
+    send(Command::Undo);
+    send(Command::Do(lock(true)));
+    assert_eq!(
+        send(Command::Redo),
+        None,
+        "a new edit drops what was undone"
+    );
+    assert_eq!(send(Command::Undo), Some(vec![lock(true)]));
+}

@@ -11,6 +11,29 @@ use super::{
 };
 use base64::Engine as _;
 
+/// How a window that does not show where the tracking starts gets to be
+/// tracked, in the words of the tool that was called.
+fn hidden_window_recovery(effect: &Effect, shown: usize, for_mask: bool) -> &'static str {
+    let count = kinewright_core::window_count_parameter(&effect.name);
+    match (effect.name == "mask", effect.keyframes.contains_key(count)) {
+        (true, true) => {
+            "window_count has keys: start the range at a frame where they show the window, or key a higher count there with upsert_effect_keyframe."
+        }
+        (true, false) if shown == 0 && for_mask => {
+            "This mask is a single shape: leave window_index out to track it, or set window_count with set_effect_param and place the window first."
+        }
+        (true, false) => {
+            "Raise window_count with set_effect_param so the window renders, then track it."
+        }
+        (false, true) => {
+            "matte_window_count has keys: start the range at a frame where they show the window, or key a higher count there with upsert_effect_keyframe."
+        }
+        (false, false) => {
+            "Raise matte_window_count with plan_secondary_correction so the window renders, then track it."
+        }
+    }
+}
+
 impl KinewrightMcp {
     #[allow(clippy::too_many_lines)]
     pub(super) fn track_mask_region(
@@ -40,6 +63,21 @@ impl KinewrightMcp {
                 args.effect_id, effect.name
             )));
         }
+        if let Some(window_index) = args.window_index {
+            let args = TrackMatteWindowArgs {
+                expected_revision: None,
+                clip_id: args.clip_id,
+                effect_id: args.effect_id,
+                window_index,
+                start_local_frame: args.start_local_frame,
+                end_local_frame: args.end_local_frame,
+                step_frames: args.step_frames,
+                search_radius_percent: args.search_radius_percent,
+                max_width: args.max_width,
+                minimum_confidence_basis_points: None,
+            };
+            return self.track_window(&args, true);
+        }
         let duration = match document.clip_duration(clip) {
             Ok(duration) => duration,
             Err(error) => return Ok(error_text(error.to_string())),
@@ -49,6 +87,14 @@ impl KinewrightMcp {
         if start < TimeCode::ZERO || end > duration || end <= start {
             return Ok(error_text(format!(
                 "tracking range {start}..{end} is outside clip-local range 0..{duration}"
+            )));
+        }
+        // What the clip shows where the tracking starts, whether the count is
+        // stored or has keys.
+        if kinewright_core::mask_windows(&effect.evaluated_at(start)).is_some() {
+            return Ok(error_text(format!(
+                "mask effect {} shows windows at clip-local frame {start}; name the one to track with window_index",
+                args.effect_id
             )));
         }
         let step = args.step_frames.unwrap_or(DEFAULT_TRACKING_STEP_FRAMES);
@@ -64,6 +110,9 @@ impl KinewrightMcp {
         }
         let parameter =
             |name: &str, neutral: i64| effect.integer_parameter_at(name, start).unwrap_or(neutral);
+        if let Some(refused) = follows_another(clip) {
+            return Ok(refused);
+        }
         let seed_transform = resolve_layer_transform_at(effect_chain(clip), start);
         let stored_center_percent = [
             parameter("center_x_percent", 50).clamp(0, 100),
@@ -321,19 +370,25 @@ impl KinewrightMcp {
                 }),
             ));
         };
-        let Some(kind) = kinewright_core::classify_color_node(effect) else {
+        // A key and a mask shape the clip's alpha rather than a correction, and
+        // are measured the same way.
+        let shapes_alpha = matches!(effect.name.as_str(), "mask" | "chroma_key");
+        let kind = kinewright_core::classify_color_node(effect);
+        if kind.is_none() && !shapes_alpha {
             return Ok(matte_error_result(
                 "matte_effect_not_a_color_node",
                 &format!("effect {} is {}", args.effect_id, effect.name),
                 &serde_json::json!({
                     "field": "effect_id",
                     "observed": {"effect_id": args.effect_id.0, "name": effect.name},
-                    "allowed": crate::color_status::MATTE_CAPABLE_NODE_NAMES,
-                    "recovery_action": "A matte belongs to a managed correction node. The layer `mask` effect is a compositing alpha operation, not a matte; inspect it with get_clip_info.",
+                    "allowed": (crate::color_status::MATTE_CAPABLE_NODE_NAMES.into_iter())
+                        .chain(["mask", "chroma_key"])
+                        .collect::<Vec<_>>(),
+                    "recovery_action": "Name a managed correction node with a matte, or a `mask` or `chroma_key` effect.",
                 }),
             ));
-        };
-        if !kind.supports_matte() {
+        }
+        if let Some(kind) = kind.filter(|kind| !kind.supports_matte()) {
             return Ok(matte_error_result(
                 "matte_unsupported_node_kind",
                 &format!("{} cannot carry a matte", kind.effect_name()),
@@ -364,14 +419,19 @@ impl KinewrightMcp {
                     "field": "effect_id",
                     "observed": {"effect_id": args.effect_id.0, "clip_id": args.clip_id.0, "clip_local_frame": clip_local.0, "enabled": false},
                     "allowed": "a node enabled at the inspected frame",
-                    "recovery_action": "Re-enable the effect with SetEffectEnabled (or clear its disabling enabled_curve key), then inspect again.",
+                    "recovery_action": "Re-enable the effect with set_effect_enabled (or clear its disabling enabled_curve key), then inspect again.",
                 }),
             ));
         }
         let evaluated = effect.evaluated_at(clip_local);
-        let matte = kinewright_core::MatteParams::from_effect(&evaluated);
+        let matte = kinewright_core::mask_windows(&evaluated)
+            .unwrap_or_else(|| kinewright_core::MatteParams::from_effect(&evaluated));
         let inactive_reason = kinewright_core::color_node_inactive_reason(&evaluated);
-        let resolved = matte_parameter_object(&matte);
+        let resolved = if shapes_alpha {
+            alpha_parameter_object(&evaluated)
+        } else {
+            matte_parameter_object(&matte)
+        };
 
         let image = match self.analysis.matte_proof_for_document(
             Arc::clone(&document),
@@ -394,13 +454,22 @@ impl KinewrightMcp {
                             "clip_id": args.clip_id.0,
                             "project_frame": args.timecode.0,
                             "message": error.to_string(),
-                            "node_kind": kind.effect_name(),
+                            "node_kind": effect.name,
                             "active": inactive_reason.is_none(),
                             "inactive_reason": inactive_reason.map(kinewright_core::ColorNodeInactiveReason::as_str),
-                            "has_matte": matte.has_matte(),
+                            // A mask and a key always say what they keep.
+                            "has_matte": shapes_alpha || matte.has_matte(),
                         },
-                        "allowed": "an active matte-carrying colour node rendered by a backend that implements matte proofs",
-                        "recovery_action": "Enable the node's matte with plan_secondary_correction, clear its bypass, or retry once this build's renderer supports matte proofs; no coverage is invented here.",
+                        "allowed": if shapes_alpha {
+                            "the clip's last enabled effect of this kind, rendered by a backend that implements matte proofs"
+                        } else {
+                            "an active matte-carrying colour node rendered by a backend that implements matte proofs"
+                        },
+                        "recovery_action": if shapes_alpha {
+                            "A clip draws only its last enabled mask and its last enabled key: inspect that one, disable the later one with set_effect_enabled, or retry once this build's renderer supports matte proofs; no coverage is invented here."
+                        } else {
+                            "Enable the node's matte with plan_secondary_correction, clear its bypass, or retry once this build's renderer supports matte proofs; no coverage is invented here."
+                        },
                         "resolved_matte": resolved,
                     }),
                 ));
@@ -435,14 +504,22 @@ impl KinewrightMcp {
             "effect_id": args.effect_id.0,
             "project_frame": args.timecode.0,
             "clip_local_frame": clip_local.0,
-            "kind": kind.effect_name(),
-            "role": kind.role(),
-            "color_stage": kind.stage().as_str(),
-            "surface": "Matte (this correction)",
-            "distinct_from": "Mask (layer alpha), which is a compositing operation and is never a CC1 secondary",
+            "kind": effect.name,
+            "role": kind.map(kinewright_core::ColorNodeKind::role),
+            "color_stage": kind.map(|kind| kind.stage().as_str()),
+            "surface": match effect.name.as_str() {
+                "mask" => "Mask (layer alpha)",
+                "chroma_key" => "Key (layer alpha)",
+                _ => "Matte (this correction)",
+            },
+            "distinct_from": if shapes_alpha {
+                "Matte (one correction), which says where a colour node applies and never touches alpha"
+            } else {
+                "Mask (layer alpha), which is a compositing operation and is never a CC1 secondary"
+            },
             "active": inactive_reason.is_none(),
             "inactive_reason": inactive_reason.map_or(serde_json::Value::Null, |reason| serde_json::json!(reason.as_str())),
-            "matte": crate::color_status::matte_manifest_value(&evaluated),
+            "matte": (!shapes_alpha).then(|| crate::color_status::matte_manifest_value(&evaluated)),
             "resolved_matte_parameters": resolved,
             "statistics": statistics,
             // CC5 §4.3's threshold, restated at the level a caller reads it.
@@ -473,7 +550,7 @@ impl KinewrightMcp {
             "matte coverage clip={} effect={} kind={} project_frame={} covered={}/{} pixels ({} bp)",
             args.clip_id,
             args.effect_id,
-            kind.effect_name(),
+            effect.name,
             args.timecode,
             statistics.covered_pixel_count,
             statistics.total_pixel_count,
@@ -491,10 +568,20 @@ impl KinewrightMcp {
     ///
     /// Commits nothing: the two `SetEffectKeyframes` operations are returned
     /// as a prepared edit plan, exactly like `track_mask_region`.
-    #[allow(clippy::too_many_lines)]
     pub(super) fn track_matte_window(
         &self,
         args: &TrackMatteWindowArgs,
+    ) -> Result<CallToolResult, McpError> {
+        self.track_window(args, false)
+    }
+
+    /// Track one window for either tool. `for_mask` is `track_mask_region`,
+    /// whose caller cannot set a minimum confidence.
+    #[allow(clippy::too_many_lines)]
+    fn track_window(
+        &self,
+        args: &TrackMatteWindowArgs,
+        for_mask: bool,
     ) -> Result<CallToolResult, McpError> {
         let (revision, document) = self.snapshot()?;
         if let Some(expected) = args.expected_revision
@@ -518,13 +605,15 @@ impl KinewrightMcp {
                 args.effect_id, args.clip_id
             )));
         };
-        let Some(kind) = kinewright_core::classify_color_node(effect) else {
+        let mask = effect.name == "mask";
+        let kind = kinewright_core::classify_color_node(effect);
+        if kind.is_none() && !mask {
             return Ok(error_text(format!(
-                "effect {} is {}; matte window tracking requires a matte-capable colour node",
+                "effect {} is {}; matte window tracking requires a matte-capable colour node or a mask",
                 args.effect_id, effect.name
             )));
-        };
-        if !kind.supports_matte() {
+        }
+        if let Some(kind) = kind.filter(|kind| !kind.supports_matte()) {
             return Ok(matte_error_result(
                 "matte_unsupported_node_kind",
                 &format!("{} cannot carry a matte", kind.effect_name()),
@@ -594,20 +683,23 @@ impl KinewrightMcp {
         let Some(first_local) = sample_frames.first().copied() else {
             return Ok(error_text("tracking requires at least one sample"));
         };
+        if let Some(refused) = follows_another(clip) {
+            return Ok(refused);
+        }
         let transform = match resolve_static_layer_transform(effect_chain(clip), &sample_frames) {
             Ok(transform) => transform,
             Err(unsupported) => {
                 return Ok(matte_error_result(
                     "matte_track_layer_transform_unsupported",
                     &format!(
-                        "clip {} keyframes its layer {} over the tracked range",
-                        args.clip_id, unsupported.field
+                        "window tracking on clip {} requires {}",
+                        args.clip_id, unsupported.allowed
                     ),
                     &serde_json::json!({
                         "field": unsupported.field,
                         "observed": unsupported.observed,
-                        "allowed": "a layer scale and offset that resolve to one value across the whole tracked range",
-                        "recovery_action": "Clear the transform automation over the tracked range, or track a range across which the layer transform is static; the matte window is matched with one template of one fixed size, and CC5 §5.2 requires a static layer transform over the tracked range so that template — and the window it produces — is reproducible.",
+                        "allowed": unsupported.allowed,
+                        "recovery_action": unsupported.recovery,
                         "clip_id": args.clip_id.0,
                         "range": {"start": start.0, "end": end.0},
                     }),
@@ -633,30 +725,39 @@ impl KinewrightMcp {
                     "field": "effect_id",
                     "observed": {"effect_id": args.effect_id.0, "clip_id": args.clip_id.0, "first_disabled_frame": dark.0, "enabled": false},
                     "allowed": "a node enabled across the tracked range",
-                    "recovery_action": "Re-enable the effect with SetEffectEnabled (or clear its disabling enabled_curve keys), then track again.",
+                    "recovery_action": "Re-enable the effect with set_effect_enabled (or clear its disabling enabled_curve keys), then track again.",
                 }),
             ));
         }
         let evaluated = effect.evaluated_at(first_local);
-        let matte = kinewright_core::MatteParams::from_effect(&evaluated);
+        let matte = kinewright_core::mask_windows(&evaluated)
+            .unwrap_or_else(|| kinewright_core::MatteParams::from_effect(&evaluated));
+        let count_name = kinewright_core::window_count_parameter(&effect.name);
         if window_index >= matte.window_count {
             return Ok(matte_error_result(
                 "matte_window_not_active",
                 &format!(
-                    "effect {} resolves matte_window_count {} at clip-local frame {first_local}, so window {} renders nothing",
+                    "effect {} resolves {count_name} {} at clip-local frame {first_local}, so window {} renders nothing",
                     args.effect_id, matte.window_count, args.window_index
                 ),
                 &serde_json::json!({
                     "field": "window_index",
                     "observed": args.window_index,
-                    "allowed": {"max_active_index": matte.window_count.saturating_sub(1), "window_count": matte.window_count},
-                    "recovery_action": "Raise matte_window_count with plan_secondary_correction so the window renders, then track it.",
+                    "allowed": {"max_active_index": matte.window_count.checked_sub(1), "window_count": matte.window_count},
+                    "recovery_action": hidden_window_recovery(effect, matte.window_count, for_mask),
                 }),
             ));
         }
-        let Some(window) = matte.window(window_index).copied() else {
+        let names = if mask {
+            kinewright_core::mask_window_parameter_names(window_index)
+        } else {
+            kinewright_core::matte_window_parameter_names(window_index)
+        };
+        let (Some(window), Some(names)) = (matte.window(window_index).copied(), names) else {
             return Ok(error_text("matte window index is outside 0..=3"));
         };
+        // Both tables list the centre second and third.
+        let [_, x_name, y_name, ..] = *names;
 
         let box_percent = [
             matte_track_box_percent(window.half_width_bp, transform.scale),
@@ -693,10 +794,7 @@ impl KinewrightMcp {
             Err(seed) => {
                 let index = args.window_index;
                 return Ok(tracking_seed_outside_composite_result(
-                    [
-                        &format!("matte_window{index}_center_x_basis_points"),
-                        &format!("matte_window{index}_center_y_basis_points"),
-                    ],
+                    [x_name, y_name],
                     args.clip_id,
                     first_local,
                     transform,
@@ -755,15 +853,18 @@ impl KinewrightMcp {
                     tracked.observations.len()
                 ),
                 &serde_json::json!({
-                    "field": "minimum_confidence_basis_points",
+                    "field": if for_mask { "samples" } else { "minimum_confidence_basis_points" },
                     "observed": {
                         "surviving_samples": observations.len(),
                         "total_samples": tracked.observations.len(),
-                        "minimum_confidence_basis_points": minimum_confidence,
+                        (if for_mask { "needed_confidence_basis_points" } else { "minimum_confidence_basis_points" }): minimum_confidence,
                         "low_confidence_samples": low_confidence_samples,
                     },
                     "allowed": {"minimum_surviving_samples": MATTE_TRACK_MINIMUM_SAMPLES},
-                    "recovery_action": "Lower minimum_confidence_basis_points, shorten the tracked range, raise max_width, or set the window keyframes by hand; the tracker has no occlusion handling and will not invent a position it did not measure.",
+                    "recovery_action": format!(
+                        "{} the tracked range, raise max_width, or set the window keyframes by hand; the tracker has no occlusion handling and will not invent a position it did not measure.",
+                        if for_mask { "Shorten" } else { "Lower minimum_confidence_basis_points, shorten" }
+                    ),
                 }),
             ));
         }
@@ -781,17 +882,6 @@ impl KinewrightMcp {
             )
         });
 
-        let Some(names) = kinewright_core::matte_window_parameter_names(window_index) else {
-            return Ok(error_text("matte window index is outside 0..=3"));
-        };
-        let parameter = |suffix: &str| {
-            names
-                .iter()
-                .find(|name| name.ends_with(suffix))
-                .copied()
-                .unwrap_or_default()
-                .to_owned()
-        };
         let curve_for = |axis: usize| AutomationCurve {
             motion: None,
             keyframes: observations
@@ -806,21 +896,19 @@ impl KinewrightMcp {
                 })
                 .collect(),
         };
-        let x_name = parameter("_center_x_basis_points");
-        let y_name = parameter("_center_y_basis_points");
         let x_curve = curve_for(0);
         let y_curve = curve_for(1);
         let operations = vec![
             Operation::SetEffectKeyframes {
                 clip: args.clip_id,
                 effect: args.effect_id,
-                name: x_name.clone(),
+                name: x_name.to_owned(),
                 curve: x_curve.clone(),
             },
             Operation::SetEffectKeyframes {
                 clip: args.clip_id,
                 effect: args.effect_id,
-                name: y_name.clone(),
+                name: y_name.to_owned(),
                 curve: y_curve.clone(),
             },
         ];
@@ -837,7 +925,7 @@ impl KinewrightMcp {
             "timeline_revision": revision.0,
             "clip_id": args.clip_id.0,
             "effect_id": args.effect_id.0,
-            "kind": kind.effect_name(),
+            "kind": effect.name,
             "window_index": args.window_index,
             "range": {"start": start.0, "end": end.0, "step_frames": step},
             "observations": observations
@@ -847,8 +935,8 @@ impl KinewrightMcp {
             "low_confidence_samples": low_confidence_samples,
             "minimum_confidence_basis_points": minimum_confidence,
             "curves": {
-                x_name.clone(): x_curve,
-                y_name.clone(): y_curve,
+                x_name: x_curve,
+                y_name: y_curve,
             },
             "parameters": [x_name, y_name],
             "window_stabilization": {
@@ -1020,6 +1108,9 @@ impl KinewrightMcp {
         let max_width = args.max_width.unwrap_or(DEFAULT_TRACKING_WIDTH);
         if !(64..=512).contains(&max_width) {
             return Ok(error_text("max_width must be in 64..=512"));
+        }
+        if let Some(refused) = follows_another(clip) {
+            return Ok(refused);
         }
         let seed_transform = resolve_layer_transform_at(effect_chain(clip), start);
         let seed_center_percent = match composite_seed_percent(
@@ -1655,11 +1746,11 @@ pub(super) const MATTE_TRACKING_BOUNDARY: &str = "tracks the explicitly supplied
 /// One layer's resolved geometric transform over a tracked range (CC5 §5.2).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct LayerTransform {
-    /// Product of every `scale_percent / 100` on the layer.
+    /// Product of the enabled coarse and fine uniform scales.
     pub(super) scale: f64,
-    /// Sum of every `x_percent / 50`, in the compositor's own units.
+    /// Horizontal shift in compositor units (two per frame width).
     pub(super) offset_x: f64,
-    /// Sum of every `y_percent / 50`, in the compositor's own units.
+    /// Vertical shift in compositor units (two per frame height).
     pub(super) offset_y: f64,
 }
 
@@ -1681,9 +1772,7 @@ impl LayerTransform {
     ///
     /// `u_composite = scale·(u_layer − 0.5) + (offset_x, offset_y)/2 + 0.5`
     ///
-    /// `offset_x`/`offset_y` are the compositor's own accumulated units, i.e.
-    /// `sum(percent) / 50`, exactly as `EffectUniform::OffsetX`/`OffsetY` are
-    /// accumulated by the compositor.
+    /// Each offset includes both the coarse and fine shifts.
     pub(super) fn layer_to_composite(self, layer: [f64; 2]) -> [f64; 2] {
         [
             (layer[0] - 0.5).mul_add(self.scale, self.offset_x / 2.0) + 0.5,
@@ -1735,24 +1824,34 @@ impl LayerTransform {
     }
 }
 
-/// A layer-transform parameter that moves across the tracked range.
+/// Tracking reads a layer's own transform to place what it finds, which is not
+/// where a layer is that follows another clip.
+fn follows_another(clip: &Clip) -> Option<CallToolResult> {
+    clip.parent.as_ref()?;
+    Some(error_text(format!(
+        "clip {} follows another clip or has a parent offset, so a tracked place cannot be stored on it; clear them first with set_clip_parent",
+        clip.id
+    )))
+}
+
+/// A placement that the fixed window template cannot represent.
 pub(super) struct LayerTransformUnsupported {
     pub(super) field: &'static str,
     pub(super) observed: serde_json::Value,
+    allowed: &'static str,
+    recovery: &'static str,
 }
 
 /// Resolve one layer's scale and offset at exactly one frame.
 ///
-/// The accumulation is the compositor's own, restated: `params_for` multiplies
-/// every `EffectUniform::Scale` by `value / 100` and adds every
-/// `EffectUniform::OffsetX` / `OffsetY` as `value / 50`, over the whole effect
-/// chain in order, with a missing parameter taking the descriptor's neutral
-/// value. Resolving per frame is what lets CC5 §5.2's composite → layer
-/// conversion follow a *keyframed* transform: the map is affine at each
-/// instant even when it moves between instants.
+/// As in the compositor, enabled transforms add their coarse and fine
+/// offsets and multiply their uniform scales. Resolve them at each sample
+/// so a keyframed transform also maps back into the layer at that frame.
 pub(super) fn resolve_layer_transform_at(effects: &[Effect], frame: TimeCode) -> LayerTransform {
+    use kinewright_core::EffectUniform as U;
+
     let mut transform = LayerTransform::IDENTITY;
-    for effect in effects {
+    for effect in effects.iter().filter(|effect| effect.is_enabled_at(frame)) {
         let Some(descriptor) = kinewright_core::effect_descriptor(&effect.name) else {
             continue;
         };
@@ -1763,14 +1862,80 @@ pub(super) fn resolve_layer_transform_at(effects: &[Effect], frame: TimeCode) ->
             #[allow(clippy::cast_precision_loss)]
             let value = value as f64;
             match parameter.uniform {
-                kinewright_core::EffectUniform::Scale => transform.scale *= value / 100.0,
-                kinewright_core::EffectUniform::OffsetX => transform.offset_x += value / 50.0,
-                kinewright_core::EffectUniform::OffsetY => transform.offset_y += value / 50.0,
+                U::Scale => transform.scale *= value / 100.0,
+                U::OffsetX => transform.offset_x += value / 50.0,
+                U::OffsetY => transform.offset_y += value / 50.0,
+                U::ScaleFine => transform.scale *= value / 10_000.0,
+                U::OffsetXBasisPoints => transform.offset_x += value / 5_000.0,
+                U::OffsetYBasisPoints => transform.offset_y += value / 5_000.0,
                 _ => {}
             }
         }
     }
     transform
+}
+
+/// Equal products of stacked percentages can round differently.
+fn same_placement_value(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 8.0 * f64::EPSILON * a.abs().max(b.abs()).max(1.0)
+}
+
+/// Reduce the compositor's placement to CC5's single scale and centre offset.
+/// As in `Placement::of`, axis scales multiply, turns add and the last anchor wins.
+fn window_transform_at(
+    effects: &[Effect],
+    frame: TimeCode,
+) -> Result<LayerTransform, LayerTransformUnsupported> {
+    let mut axis = [1.0_f64; 2];
+    let mut rotation = 0_i64;
+    let mut anchor = [0.5; 2];
+    for effect in effects
+        .iter()
+        .filter(|effect| effect.name == "transform" && effect.is_enabled_at(frame))
+    {
+        for (scale, name) in axis.iter_mut().zip(["scale_x_percent", "scale_y_percent"]) {
+            #[allow(clippy::cast_precision_loss)]
+            let percent = effect.integer_parameter_at(name, frame).unwrap_or(100) as f64;
+            *scale *= percent / 100.0;
+        }
+        rotation += effect
+            .integer_parameter_at("rotation_centidegrees", frame)
+            .unwrap_or(0);
+        anchor = ["anchor_x_basis_points", "anchor_y_basis_points"].map(|name| {
+            basis_points_to_unit(effect.integer_parameter_at(name, frame).unwrap_or(5_000))
+        });
+    }
+    if rotation % 36_000 != 0 {
+        return Err(LayerTransformUnsupported {
+            field: "rotation_centidegrees",
+            observed: serde_json::json!({"at_frame": frame.0, "rotation_centidegrees": rotation}),
+            allowed: "an unrotated layer",
+            recovery: "Set the layer rotation to zero over the tracked range.",
+        });
+    }
+    if !same_placement_value(axis[0], axis[1]) {
+        return Err(LayerTransformUnsupported {
+            field: if !same_placement_value(axis[0], 1.0) {
+                "scale_x_percent"
+            } else {
+                "scale_y_percent"
+            },
+            observed: serde_json::json!({
+                "at_frame": frame.0,
+                "scale_x_percent": axis[0] * 100.0,
+                "scale_y_percent": axis[1] * 100.0,
+            }),
+            allowed: "equal horizontal and vertical layer scales",
+            recovery: "Set scale_x_percent and scale_y_percent to the same value over the tracked range.",
+        });
+    }
+    let mut transform = resolve_layer_transform_at(effects, frame);
+    transform.scale *= axis[0];
+    // Scaling about a instead of 0.5 shifts the result by (a - 0.5)(1 - s)
+    // in frame shares. CC5 offsets count two units per frame.
+    transform.offset_x += (2.0 * anchor[0] - 1.0) * (1.0 - transform.scale);
+    transform.offset_y += (2.0 * anchor[1] - 1.0) * (1.0 - transform.scale);
+    Ok(transform)
 }
 
 /// Resolve one layer's static scale and offset across every sampled frame.
@@ -1786,7 +1951,7 @@ pub(super) fn resolve_static_layer_transform(
 ) -> Result<LayerTransform, LayerTransformUnsupported> {
     let mut resolved: Option<LayerTransform> = None;
     for frame in sample_frames {
-        let transform = resolve_layer_transform_at(effects, *frame);
+        let transform = window_transform_at(effects, *frame)?;
         match resolved {
             None => resolved = Some(transform),
             Some(first) => {
@@ -1795,7 +1960,7 @@ pub(super) fn resolve_static_layer_transform(
                     ("offset_x", first.offset_x, transform.offset_x),
                     ("offset_y", first.offset_y, transform.offset_y),
                 ] {
-                    if (first_value - value).abs() > f64::EPSILON {
+                    if !same_placement_value(first_value, value) {
                         return Err(LayerTransformUnsupported {
                             field,
                             observed: serde_json::json!({
@@ -1804,6 +1969,8 @@ pub(super) fn resolve_static_layer_transform(
                                 "at_frame": frame.0,
                                 "value_at_frame": value,
                             }),
+                            allowed: "a layer scale and offset that resolve to one value across the whole tracked range",
+                            recovery: "Clear the transform automation or track a range with a static layer transform. CC5 §5.2 requires one template of one fixed size so the window is reproducible.",
                         });
                     }
                 }
@@ -2117,6 +2284,22 @@ pub(super) fn matte_parameter_object(matte: &kinewright_core::MatteParams) -> se
             }))
             .collect::<Vec<_>>(),
     })
+}
+
+/// Every value a mask or a key resolves at one frame, stored or not.
+fn alpha_parameter_object(effect: &Effect) -> serde_json::Value {
+    let parameters = kinewright_core::effect_descriptor(&effect.name)
+        .map_or(&[][..], |descriptor| descriptor.parameters);
+    parameters
+        .iter()
+        .map(|parameter| {
+            let value = effect
+                .static_integer_parameter(parameter.name)
+                .unwrap_or(parameter.neutral);
+            (parameter.name.to_owned(), serde_json::json!(value))
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 /// One typed CC5 refusal in the CC1/CC2 `field`/`observed`/`allowed` shape.

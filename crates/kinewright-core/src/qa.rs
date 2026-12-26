@@ -2,7 +2,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AssetId, CaptionPreset, ClipContent, ClipId, ColorBitDepth, ColorMatrix, ColorPrimaries,
+    AssetId, CaptionPreset, Clip, ClipContent, ClipId, ColorBitDepth, ColorMatrix, ColorPrimaries,
     ColorProvenance, ColorRange, ColorTransfer, Document, Effect, EffectCompatibilityStage,
     LutAssetId, MediaKind, ParamValue, TimeCode, TitlePixelBounds, TrackId,
     effect_compatibility_stage, title_layout,
@@ -134,6 +134,7 @@ pub fn qa_document(document: &Document) -> QaReport {
     let mut has_audible_media = false;
     // AU3 §2.6: a clip that would have qualified had its track been audible.
     let mut has_audio_bearing_clip = false;
+    let parents = crate::Parents::of(document.timeline(), document.timeline().video_clips());
     for track in &document.tracks {
         let track_audible = document.track_audible(track.id);
         let mut gaps = document
@@ -282,11 +283,14 @@ pub fn qa_document(document: &Document) -> QaReport {
                     continue;
                 };
                 if let Some(layout) = layout {
-                    let animated = transformed_title_bounds(
-                        layout.visual_bounds,
-                        &clip.effects,
-                        document.resolution,
-                    );
+                    let animated = carried_title_bounds(&parents, clip, layout.visual_bounds)
+                        .unwrap_or_else(|| {
+                            transformed_title_bounds(
+                                layout.visual_bounds,
+                                &clip.effects,
+                                document.resolution,
+                            )
+                        });
                     if !layout.safe_bounds.contains(animated) {
                         issues.push(issue(
                             QaSeverity::Error,
@@ -434,6 +438,67 @@ fn effect_ever_enabled(effect: &Effect) -> bool {
         None => effect.enabled,
         Some(curve) => curve.keyframes.iter().any(|key| key.value >= 1),
     }
+}
+
+/// Where a title that follows another clip gets to, or `None` when it follows
+/// none. Its parents and it can turn at once, so its frames are looked at one
+/// by one, or as many of them as a check can afford.
+fn carried_title_bounds(
+    parents: &crate::Parents<'_>,
+    clip: &Clip,
+    bounds: TitlePixelBounds,
+) -> Option<TitlePixelBounds> {
+    const FRAMES: i64 = 240;
+    clip.parent.as_ref()?;
+    let timeline = parents.timeline();
+    let length = timeline.clip_duration(clip).ok()?.0.max(1);
+    let keyed = std::iter::once(clip)
+        .chain(parents.above(clip))
+        .flat_map(|clip| &clip.effects)
+        .any(|effect| !effect.keyframes.is_empty() || effect.enabled_curve.is_some());
+    let last = if keyed { (length - 1).min(FRAMES) } else { 0 };
+    let size = [timeline.resolution.0, timeline.resolution.1].map(f64::from);
+    let sides = [
+        [bounds.left, bounds.right].map(f64::from),
+        [bounds.top, bounds.bottom].map(f64::from),
+    ];
+    let (mut low, mut high) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for step in 0..=last {
+        let local = if last == 0 {
+            0
+        } else {
+            i64::try_from(i128::from(length - 1) * i128::from(step) / i128::from(last)).ok()?
+        };
+        let at = TimeCode(clip.timeline_start.0.checked_add(local)?);
+        let own = crate::Placement::of(&clip.effects, TimeCode(local), timeline.resolution);
+        let rows = (parents.carrier(clip, at)?.after(&own)).shares(timeline.resolution);
+        for x in sides[0] {
+            for y in sides[1] {
+                let point = [x / size[0] - 0.5, y / size[1] - 0.5];
+                for axis in 0..2 {
+                    let row = &rows[axis * 3..];
+                    let place = row[0] * point[0] + row[1] * point[1] + row[2] + 0.5;
+                    low[axis] = low[axis].min(place * size[axis]);
+                    high[axis] = high[axis].max(place * size[axis]);
+                }
+            }
+        }
+    }
+    // A twentieth of a pixel covers rounding, as for a turned title.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "a cast saturates, which is outside any safe area"
+    )]
+    let [low, high] = [
+        low.map(|side| (side - 0.05).floor() as i32),
+        high.map(|side| (side + 0.05).ceil() as i32),
+    ];
+    Some(TitlePixelBounds {
+        left: low[0],
+        top: low[1],
+        right: high[0],
+        bottom: high[1],
+    })
 }
 
 /// The conservative axis-aligned bound of title bounds under every
@@ -973,8 +1038,8 @@ fn issue(
 #[cfg(test)]
 mod tests {
     use crate::{
-        CaptionCue, CaptionMotion, Clip, MediaAsset, MediaKind, Rational, Title, Track, TrackKind,
-        animated_caption_operations, apply_batch,
+        CaptionCue, CaptionMotion, Clip, MediaAsset, MediaKind, Operation, Rational, Title, Track,
+        TrackKind, animated_caption_operations, apply_batch,
     };
 
     use super::*;
@@ -1020,6 +1085,7 @@ mod tests {
                         audio_gain_curve: None,
                         blend_mode: crate::BlendMode::Normal,
                         track_matte: None,
+                        parent: None,
                     },
                     Clip {
                         enabled: true,
@@ -1044,6 +1110,7 @@ mod tests {
                         audio_gain_curve: None,
                         blend_mode: crate::BlendMode::Normal,
                         track_matte: None,
+                        parent: None,
                     },
                 ],
             }],
@@ -1098,6 +1165,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: crate::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
         let document = Document {
             tracks: vec![
@@ -1289,6 +1357,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: crate::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             }],
             duration: TimeCode(30),
@@ -1391,6 +1460,71 @@ mod tests {
                 .any(|issue| issue.code == "caption_outside_safe_area")
         );
         assert!(!report.export_ready());
+    }
+
+    /// A caption that follows another layer is judged where that carries it.
+    #[test]
+    fn qa_blocks_a_caption_that_its_parent_carries_out_of_the_safe_area() {
+        let mut document = Document {
+            resolution: (1_080, 1_920),
+            ..Document::default()
+        };
+        let mut operations = animated_caption_operations(
+            &document,
+            &[CaptionCue {
+                start: TimeCode::ZERO,
+                end: TimeCode(30),
+                text: "Carried off".to_owned(),
+            }],
+            CaptionPreset::Social,
+            CaptionMotion::None,
+        )
+        .unwrap();
+        let caption = ClipId(1);
+        let (track, parent) = (TrackId(50), ClipId(2));
+        let transform = mo1_transform(1, true, &[], &[("y_percent", &[(0, 0), (29, 0)])], None);
+        operations.extend([
+            Operation::AddTrack {
+                track: crate::Track {
+                    id: track,
+                    kind: crate::TrackKind::Video,
+                    name: None,
+                    sync_lock: true,
+                    clips: Vec::new(),
+                },
+            },
+            Operation::AddSolidClip {
+                track,
+                timeline_start: TimeCode::ZERO,
+                duration: TimeCode(30),
+                color: crate::SolidColor { r: 9, g: 9, b: 9 },
+            },
+            Operation::AddEffect {
+                clip: parent,
+                effect: transform,
+            },
+            Operation::SetClipParent {
+                clip: caption,
+                parent: Some(parent),
+                keep_at: None,
+                offset: None,
+            },
+        ]);
+        apply_batch(&mut document, &operations).unwrap();
+        let outside = |document: &Document| {
+            (qa_document(document).issues.iter())
+                .any(|issue| issue.code == "caption_outside_safe_area")
+        };
+        assert!(!outside(&document));
+        let keys = document
+            .tracks
+            .iter_mut()
+            .flat_map(|track| &mut track.clips)
+            .find(|clip| clip.id == parent)
+            .and_then(|clip| clip.effects[0].keyframes.get_mut("y_percent"))
+            .unwrap();
+        keys.keyframes[1].value = 60;
+        assert!(outside(&document), "only the last frames leave it");
     }
 
     fn mo1_transform(
@@ -1691,6 +1825,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: crate::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             }],
             duration: TimeCode(30),
