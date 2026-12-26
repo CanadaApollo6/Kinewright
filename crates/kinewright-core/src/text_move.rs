@@ -636,7 +636,11 @@ impl Title {
         resolution: (u32, u32),
     ) -> Option<RangeInclusive<i64>> {
         let last = duration.0.saturating_sub(1);
-        let Some(moves) = self.lettering.as_deref().filter(|held| held.moves()) else {
+        let Some(moves) = self
+            .lettering
+            .as_deref()
+            .filter(|held| held.moves() && !self.text.trim().is_empty())
+        else {
             return Some(0..=last);
         };
         let layout = title_layout(self, resolution);
@@ -703,16 +707,23 @@ impl Title {
         let Some(mut moves) = self.lettering.take() else {
             return;
         };
-        if start {
+        if start || (end && moves.entrance.is_none()) {
             moves.hidden_before = TimeCode::ZERO;
         }
-        if end {
+        if end || (start && moves.exit.is_none()) {
             moves.hidden_after = TimeCode::ZERO;
         }
-        let spans = moves.spans(|text_move| self.rank_bound(text_move));
-        if (start || end) && moves.pace(duration, spans) != Some((1, 1)) {
-            moves.hidden_before = TimeCode::ZERO;
-            moves.hidden_after = TimeCode::ZERO;
+        if (start || end) && (moves.hidden_before.0 > 0 || moves.hidden_after.0 > 0) {
+            // A cut can hide more than the remaining move at that end.
+            // Those extra frames are not available to a new move.
+            let (entrance, exit) = moves.spans(|text_move| self.rank_bound(text_move));
+            let visible = |ticks, hidden: TimeCode| (whole_frames(ticks) - hidden.0).max(0);
+            if visible(entrance, moves.hidden_before) + visible(exit, moves.hidden_after)
+                >= duration.0
+            {
+                moves.hidden_before = TimeCode::ZERO;
+                moves.hidden_after = TimeCode::ZERO;
+            }
         }
         self.lettering = kept(*moves);
     }
@@ -740,16 +751,15 @@ impl Title {
 
     /// Replace one move. It plays whole from its own end of the clip, whatever
     /// an earlier cut had left of the one before it.
-    pub(crate) fn set_move(&mut self, exit: bool, text_move: Option<TextMove>) {
+    pub(crate) fn set_move(&mut self, exit: bool, text_move: Option<TextMove>, duration: TimeCode) {
         self.set_lettering(|lettering| {
             if exit {
                 lettering.exit = text_move;
-                lettering.hidden_after = TimeCode::ZERO;
             } else {
                 lettering.entrance = text_move;
-                lettering.hidden_before = TimeCode::ZERO;
             }
         });
+        self.renew_moves(!exit, exit, duration);
     }
 }
 

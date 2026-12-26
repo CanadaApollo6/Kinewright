@@ -277,3 +277,12 @@ fn tight_narrow_letters_stay_in_their_block() {
         }
     }
 }
+
+#[test]
+fn an_empty_field_has_no_letters_to_wait_for() {
+    let document = fixture("  ", 30);
+    let mut title = title(&document).clone();
+    assert_eq!(title.text_at_rest(TimeCode(30), WIDE), Some(0..=29));
+    title.set_text("A".to_owned());
+    assert_eq!(title.text_at_rest(TimeCode(30), WIDE), Some(6..=23));
+}

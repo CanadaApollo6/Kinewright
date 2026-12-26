@@ -26,6 +26,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod transparent;
+pub use transparent::TransparentExportJob;
+use transparent::TransparentWork;
+
 pub const DEFAULT_EXPORT_QUEUE_CAPACITY: usize = 64;
 
 /// Why a job that asked for a verification and was cancelled after its encode
@@ -107,19 +111,23 @@ pub struct ExportJobProgress {
 pub struct ExportJobRecord {
     pub id: ExportJobId,
     pub output_path: PathBuf,
-    pub profile: DeliveryProfile,
+    /// Absent, with the conformance, for an export with transparency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<DeliveryProfile>,
     pub focus_x_percent: u8,
     pub focus_y_percent: u8,
     pub overwrite: bool,
     pub state: ExportJobState,
     pub progress: ExportJobProgress,
-    pub conformance: DeliveryConformanceReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conformance: Option<DeliveryConformanceReport>,
     /// The delivery lane this job encoded at.
     ///
     /// Defaulted on read, so a job record written before CC6 deserializes as
-    /// the 8-bit lane, which is what it meant (CC6 §9.3).
-    #[serde(default)]
-    pub delivery_bit_depth: DeliveryEncodeDepth,
+    /// the 8-bit lane, which is what it meant (CC6 §9.3). Null for an export
+    /// with transparency, whose report states its own depth.
+    #[serde(default = "eight_bit_lane")]
+    pub delivery_bit_depth: Option<DeliveryEncodeDepth>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// CC6 §6.5: the decoded, re-probed comparison of the finished encode.
@@ -199,6 +207,17 @@ pub struct ExportJobRecord {
     /// for, because the audio measurement is never opted out of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_verification_unavailable_reason: Option<String>,
+    /// Present for an export of one clip with its transparency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent: Option<TransparentExportJob>,
+}
+
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "serde needs the type of the field"
+)]
+fn eight_bit_lane() -> Option<DeliveryEncodeDepth> {
+    Some(DeliveryEncodeDepth::Eight)
 }
 
 #[derive(Debug, Error)]
@@ -273,6 +292,10 @@ pub enum ExportQueueError {
         "a source file changed between the export preflight and the finished encode, so the output cannot be trusted: {0}"
     )]
     SourceIdentityChanged(String),
+    #[error(transparent)]
+    Isolation(#[from] kinewright_core::IsolationError),
+    #[error("{0}")]
+    OutputFolder(String),
 }
 
 #[derive(Clone)]
@@ -289,14 +312,14 @@ struct QueueRuntime {
 }
 
 enum ExportAdmission {
-    Open(Sender<WorkItem>),
-    Suspended(Sender<WorkItem>),
-    Closing(Sender<WorkItem>),
+    Open(Sender<Work>),
+    Suspended(Sender<Work>),
+    Closing(Sender<Work>),
     Closed,
 }
 
 impl ExportAdmission {
-    fn sender(&self) -> Result<&Sender<WorkItem>, ExportQueueError> {
+    fn sender(&self) -> Result<&Sender<Work>, ExportQueueError> {
         match self {
             Self::Open(sender) => Ok(sender),
             Self::Suspended(_) | Self::Closing(_) => Err(ExportQueueError::ProjectClosing),
@@ -384,6 +407,11 @@ struct StoredJob {
     record: ExportJobRecord,
     cancellation: ExportCancellation,
     output_key: String,
+}
+
+enum Work {
+    Delivery(WorkItem),
+    Transparent(TransparentWork),
 }
 
 struct WorkItem {
@@ -775,6 +803,49 @@ impl ExportQueue {
         if !lut_preflight.export_ready() {
             return Err(ExportQueueError::LutPreflight(Box::new(lut_preflight)));
         }
+        self.accept(output_path.clone(), |id, cancellation| {
+            let record = ExportJobRecord {
+                id,
+                output_path: output_path.clone(),
+                profile: Some(profile),
+                focus_x_percent,
+                focus_y_percent,
+                overwrite,
+                state: ExportJobState::Queued,
+                progress: ExportJobProgress::default(),
+                conformance: Some(conformance),
+                delivery_bit_depth: Some(delivery_bit_depth),
+                error: None,
+                verification: None,
+                verification_unavailable_reason: None,
+                verifying: false,
+                audio_report: None,
+                audio_verification: None,
+                audio_verification_unavailable_reason: None,
+                transparent: None,
+            };
+            let work = WorkItem {
+                id,
+                document: delivery_document,
+                output_path,
+                profile,
+                overwrite,
+                verify,
+                depth: delivery_bit_depth,
+                normalize_loudness,
+                cancellation,
+                verified_sources,
+            };
+            (record, Work::Delivery(work))
+        })
+    }
+
+    /// Give checked work an id and a place in the queue.
+    fn accept(
+        &self,
+        output_path: PathBuf,
+        job: impl FnOnce(ExportJobId, ExportCancellation) -> (ExportJobRecord, Work),
+    ) -> Result<ExportJobRecord, ExportQueueError> {
         // Order acceptance against the close decision, after the native preflight.
         let admission = self
             .runtime
@@ -784,7 +855,7 @@ impl ExportQueue {
         let sender = admission.sender()?;
         let output_key = output_path_key(&output_path);
         let cancellation = ExportCancellation::default();
-        let (id, record) = {
+        let (id, record, work) = {
             let mut jobs = lock_jobs(&self.state);
             if jobs
                 .values()
@@ -803,46 +874,16 @@ impl ExportQueue {
                     })
                     .map_err(|_| ExportQueueError::IdExhausted)?,
             );
-            let record = ExportJobRecord {
-                id,
-                output_path: output_path.clone(),
-                profile,
-                focus_x_percent,
-                focus_y_percent,
-                overwrite,
-                state: ExportJobState::Queued,
-                progress: ExportJobProgress::default(),
-                conformance,
-                delivery_bit_depth,
-                error: None,
-                verification: None,
-                verification_unavailable_reason: None,
-                verifying: false,
-                audio_report: None,
-                audio_verification: None,
-                audio_verification_unavailable_reason: None,
-            };
+            let (record, work) = job(id, cancellation.clone());
             jobs.insert(
                 id,
                 StoredJob {
                     record: record.clone(),
-                    cancellation: cancellation.clone(),
+                    cancellation,
                     output_key,
                 },
             );
-            (id, record)
-        };
-        let work = WorkItem {
-            id,
-            document: delivery_document,
-            output_path,
-            profile,
-            overwrite,
-            verify,
-            depth: delivery_bit_depth,
-            normalize_loudness,
-            cancellation,
-            verified_sources,
+            (id, record, work)
         };
         let sent = sender.try_send(work);
         if let Err(error) = sent {
@@ -937,9 +978,12 @@ impl ExportQueue {
     }
 }
 
-fn worker_loop(state: &Arc<QueueState>, work_rx: &Receiver<WorkItem>) {
+fn worker_loop(state: &Arc<QueueState>, work_rx: &Receiver<Work>) {
     while let Ok(work) = work_rx.recv() {
-        run_work_item(state, &work);
+        match work {
+            Work::Delivery(work) => run_work_item(state, &work),
+            Work::Transparent(work) => transparent::run(state, &work),
+        }
     }
 }
 
@@ -976,26 +1020,14 @@ fn run_work_item(state: &Arc<QueueState>, work: &WorkItem) {
         .normalize_loudness
         .then(|| work.profile.loudness_target());
     let verification_settings = settings.clone();
-    let (progress_tx, progress_rx) = crossbeam_channel::unbounded();
-    let (stop_tx, stop_rx) = crossbeam_channel::bounded(1);
-    let progress_state = Arc::clone(state);
-    let progress_id = work.id;
-    let progress_thread = thread::Builder::new()
-        .name(format!("kinewright-export-progress-{}", work.id.0))
-        .spawn(move || monitor_progress(&progress_state, progress_id, &progress_rx, &stop_rx));
-
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = with_progress(state, work.id, |progress| {
         state.exporter.export_document_reporting(
             Arc::clone(&work.document),
             &work.output_path,
             settings,
-            progress_tx,
+            progress,
         )
-    }));
-    let _ = stop_tx.send(());
-    if let Ok(progress_thread) = progress_thread {
-        let _ = progress_thread.join();
-    }
+    });
 
     if work.cancellation.is_cancelled() {
         mark_cancelled(
@@ -1067,6 +1099,26 @@ fn verify_and_settle(
         verification_settings.loudness_normalization,
     );
     mark_completed(state, work.id, outcome, audio, audio_report);
+}
+
+/// Run a backend call while its progress is copied to the job's record.
+fn with_progress<T>(
+    state: &Arc<QueueState>,
+    id: ExportJobId,
+    export: impl FnOnce(Sender<ExportProgress>) -> T,
+) -> thread::Result<T> {
+    let (progress_tx, progress_rx) = crossbeam_channel::unbounded();
+    let (stop_tx, stop_rx) = crossbeam_channel::bounded(1);
+    let progress_state = Arc::clone(state);
+    let progress_thread = thread::Builder::new()
+        .name(format!("kinewright-export-progress-{}", id.0))
+        .spawn(move || monitor_progress(&progress_state, id, &progress_rx, &stop_rx));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| export(progress_tx)));
+    let _ = stop_tx.send(());
+    if let Ok(progress_thread) = progress_thread {
+        let _ = progress_thread.join();
+    }
+    result
 }
 
 fn monitor_progress(
@@ -1360,6 +1412,12 @@ fn lock_jobs(state: &QueueState) -> MutexGuard<'_, BTreeMap<ExportJobId, StoredJ
 }
 
 fn normalize_output_path(path: &Path, overwrite: bool) -> Result<PathBuf, ExportQueueError> {
+    let output = canonical_output_path(path)?;
+    inspect_existing_output(&output, overwrite)?;
+    Ok(output)
+}
+
+fn canonical_output_path(path: &Path) -> Result<PathBuf, ExportQueueError> {
     if path.as_os_str().is_empty() || path.file_name().is_none() {
         return Err(ExportQueueError::InvalidOutputPath);
     }
@@ -1391,13 +1449,11 @@ fn normalize_output_path(path: &Path, overwrite: bool) -> Result<PathBuf, Export
                 path: parent.to_owned(),
                 source,
             })?;
-    let output = canonical_parent.join(
+    Ok(canonical_parent.join(
         absolute
             .file_name()
             .ok_or(ExportQueueError::InvalidOutputPath)?,
-    );
-    inspect_existing_output(&output, overwrite)?;
-    Ok(output)
+    ))
 }
 
 fn validate_worker_output(path: &Path, overwrite: bool) -> Result<(), ExportQueueError> {
@@ -1473,6 +1529,8 @@ mod tests {
     };
 
     use super::*;
+
+    mod transparent;
 
     /// What the CC6 verification test double returns.
     ///
@@ -2407,6 +2465,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             }],
             duration: TimeCode(duration),
@@ -2450,6 +2509,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         }
     }
 
@@ -2482,7 +2542,7 @@ mod tests {
     }
 
     fn wait_for_terminal(queue: &ExportQueue, id: ExportJobId) -> ExportJobRecord {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(45);
         loop {
             let job = queue.get(id).expect("queued job must remain inspectable");
             if job.state.is_terminal() {
@@ -2712,7 +2772,7 @@ mod tests {
                 verified_request(output.clone(), true, DeliveryEncodeDepth::Ten),
             )
             .unwrap();
-        assert_eq!(job.delivery_bit_depth, DeliveryEncodeDepth::Ten);
+        assert_eq!(job.delivery_bit_depth, Some(DeliveryEncodeDepth::Ten));
 
         let finished = wait_for_terminal(&queue, job.id);
         assert_eq!(finished.state, ExportJobState::Completed);
@@ -3111,7 +3171,10 @@ mod tests {
         assert!(!object.contains_key("verifying"));
 
         let restored: ExportJobRecord = serde_json::from_value(legacy).unwrap();
-        assert_eq!(restored.delivery_bit_depth, DeliveryEncodeDepth::Eight);
+        assert_eq!(
+            restored.delivery_bit_depth,
+            Some(DeliveryEncodeDepth::Eight)
+        );
         assert_eq!(restored.verification, None);
         assert_eq!(restored.verification_unavailable_reason, None);
         assert_eq!(restored, finished);

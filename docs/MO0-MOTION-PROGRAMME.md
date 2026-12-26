@@ -483,12 +483,11 @@ only, and no recovery question is ever asked — typed incidents with
 policy-class recoveries cover the new failure modes (compound reference
 breaks, remap range policy, tracker low-confidence).
 
-**Transparent export: specified, not built.** The programme adds no
-export lane. MO6's design specifies the isolated-layer transparent
-export shape (one layer over its active window, placement preserved,
-alpha preserved, no audio, verified by alpha-extract plus
-dual-background composite) as the contract the bounded codec lane
-implements later.
+**Transparent export: built as PNG files, not as a movie.** One layer over
+its active window, placement and alpha preserved, no audio, verified by a
+dual-background composite. See
+[MO6: export with transparency](MO6-TRANSPARENT-EXPORT.md), which also
+says what a ProRes 4444 lane would need.
 
 **Rejected alternative.** Serving motion tools on MCP directly (IN1
 measured +35.5% served bytes for just two tools — the split surface

@@ -38,6 +38,7 @@ mod media_bin;
 mod media_workflow;
 mod mixer_pane_ui;
 mod mixer_ui;
+mod parent_ui;
 mod performance;
 mod presenter;
 mod preview_ui;
@@ -68,6 +69,7 @@ mod title_moves_ui;
 mod track_matte_ui;
 mod transcript_edit;
 mod transcript_ui;
+mod transparent_export_ui;
 mod transport;
 mod visual_cache;
 

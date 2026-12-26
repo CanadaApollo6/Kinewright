@@ -78,9 +78,16 @@ pub(super) fn curves(
     let last = local_frame(clip, samples[samples.len() - 1].frame)?;
     check_target(clip, effect, window, first, last)?;
     check_geometry(clip, first, last)?;
-    let mapping =
-        kinewright_media::layer_coordinates_at(clip, samples[0].frame, document.resolution)
-            .ok_or("The layer transform needs a nonzero picture size and positive scale.")?;
+    if clip.parent_clip().is_some() {
+        return Err("This layer follows another clip. Clear its parent before tracking.".into());
+    }
+    let mapping = kinewright_media::layer_coordinates_at(
+        document,
+        clip,
+        samples[0].frame,
+        document.resolution,
+    )
+    .ok_or("The layer transform needs a nonzero picture size and positive scale.")?;
     let descriptor = effect_descriptor(&effect.name).ok_or("Unknown follower effect.")?;
     let mut curves: Vec<_> = names
         .into_iter()

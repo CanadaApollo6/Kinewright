@@ -797,7 +797,7 @@ fn render_clip_speed(clip: &kinewright_core::Clip) -> String {
 /// MO2 R1: a non-`Normal` blend joins the clip line; `Normal` renders the
 /// pre-MO2 bytes. MO5: a track matte follows it the same way.
 fn render_clip_blend(clip: &kinewright_core::Clip) -> String {
-    let matte = render_clip_matte(clip);
+    let matte = render_clip_matte(clip) + &render_clip_parent(clip);
     if clip.blend_mode.is_normal() {
         matte
     } else {
@@ -813,6 +813,19 @@ fn render_clip_matte(clip: &kinewright_core::Clip) -> String {
         };
         let invert = if matte.invert { ",inverted" } else { "" };
         format!(" matte=track:{},{channel}{invert}", matte.track)
+    })
+}
+
+/// What the clip follows, and whether a fixed offset places it there.
+fn render_clip_parent(clip: &kinewright_core::Clip) -> String {
+    clip.parent.as_deref().map_or_else(String::new, |link| {
+        let parent = (link.clip).map_or_else(|| "none".to_owned(), |clip| format!("clip:{clip}"));
+        let offset = if link.offset == kinewright_core::ParentOffset::NONE {
+            ""
+        } else {
+            ",offset"
+        };
+        format!(" parent={parent}{offset}")
     })
 }
 
@@ -1774,6 +1787,7 @@ mod tests {
                         audio_gain_curve: None,
                         blend_mode: kinewright_core::BlendMode::Normal,
                         track_matte: None,
+                        parent: None,
                     },
                     Clip {
                         enabled: true,
@@ -1794,6 +1808,7 @@ mod tests {
                         audio_gain_curve: None,
                         blend_mode: kinewright_core::BlendMode::Normal,
                         track_matte: None,
+                        parent: None,
                     },
                 ],
             }],
@@ -2483,6 +2498,7 @@ assets:
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         });
         document.tracks.push(Track {
@@ -2511,6 +2527,7 @@ assets:
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         });
         let non_neutral = |track| kinewright_core::TrackMix {
@@ -2637,6 +2654,35 @@ assets:
         );
     }
 
+    /// Layer parenting: ` parent=clip:<id>` ends the clip's attributes, and
+    /// `,offset` says that a fixed offset places the clip under it.
+    #[test]
+    fn a_parent_is_shown_after_the_matte() {
+        use kinewright_core::{ParentLink, ParentOffset};
+
+        let mut document = fixture();
+        let link = |clip, offset| Some(Box::new(ParentLink { clip, offset }));
+        let moved = ParentOffset {
+            shift: [250_000_000, 0],
+            ..ParentOffset::NONE
+        };
+        for (parent, shown) in [
+            (
+                link(Some(ClipId(7)), ParentOffset::NONE),
+                " parent=clip:7\n",
+            ),
+            (link(Some(ClipId(7)), moved), " parent=clip:7,offset\n"),
+            (link(None, moved), " parent=none,offset\n"),
+        ] {
+            document.tracks[0].clips[0].parent = parent;
+            let state = render_timeline_state(&document);
+            assert!(state.contains(shown), "{state}");
+            assert_eq!(state.matches("parent=").count(), 1);
+            let info = render_clip_info(&document, ClipId(10)).unwrap();
+            assert!(info.contains(shown.trim_end()), "{info}");
+        }
+    }
+
     #[test]
     fn timeline_state_and_clip_info_include_declarative_title_parameters() {
         let mut document = fixture();
@@ -2673,6 +2719,7 @@ assets:
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         });
         let timeline = render_timeline_state(&document);
@@ -2865,6 +2912,7 @@ assets:
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         });
 

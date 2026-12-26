@@ -2,16 +2,22 @@
 //!
 //! A frame with letters on their way has a place of its own, and may show very
 //! little. It is compared with the frame the title should draw, like any other,
-//! but it is no extreme of where the overlay stands, and no picture to look
-//! for outside the cue unless enough of it shows.
+//! but it is no extreme of where the overlay stands. Faint letters can
+//! expose an early or late cue when the picture gives enough contrast.
 use std::collections::{BTreeMap, BTreeSet};
 
-use kinewright_core::{Clip, ClipContent, Title, title_drawing};
+use kinewright_core::{
+    Clip, ClipContent, ClipId, Document, Title, output_review::ReviewExpectations, title_drawing,
+};
 
-use super::{BoundaryProbe, FrameBoundsRun, TitlePixelBounds, bounds_area};
+use super::{
+    BoundaryProbe, FrameBoundsRun, TitlePixelBounds, Unscheduled, bounds_area,
+    output_frame_to_project_at,
+};
+use crate::{render::boundary_layer, review_shot_bounds::ShotOverlayPlacer};
 
 /// The least of an overlay a frame must show to be sure to measure it.
-const ENOUGH: f32 = 0.5;
+pub(super) const ENOUGH: f32 = 0.5;
 
 /// How much of an overlay one frame shows, from 0 to 1.
 #[derive(Clone, Copy)]
@@ -98,6 +104,39 @@ pub(super) fn extreme_buckets(
     buckets
 }
 
+/// The letters may be missing on the first or last frame but the whole
+/// title can move too. Look for readable letters at that position.
+pub(super) fn placed_at_edge(
+    document: &Document,
+    expectations: &ReviewExpectations,
+    (clip, through): (&Clip, &[ClipId]),
+    best: u64,
+    edge: u64,
+) -> Result<Option<TitlePixelBounds>, Unscheduled> {
+    if through.is_empty()
+        && clip.parent.is_none()
+        && clip.transition_in.is_none()
+        && clip
+            .effects
+            .iter()
+            .all(|effect| effect.keyframes.is_empty() && effect.enabled_curve.is_none())
+    {
+        return Ok(None);
+    }
+    let path = [through, &[clip.id]].concat();
+    let at = |frame| output_frame_to_project_at(frame, expectations, document);
+    let placement_at = at(edge)?;
+    let Some(layer) = boundary_layer(document, &path, (at(best)?, placement_at))
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    ShotOverlayPlacer::new(document, expectations.raster)
+        .place(&[layer], &path, placement_at)
+        .transpose()
+        .map_err(|why| why.words().into())
+}
+
 /// Where to look outside a cue for a title whose letters are on their way on
 /// its first or last frame: for that frame, when enough of it shows, and for
 /// the frame that shows the most.
@@ -106,19 +145,19 @@ pub(super) fn push_probes(
     outside_frame: u64,
     (best, best_bounds): (u64, TitlePixelBounds),
     (edge, edge_bounds): (u64, TitlePixelBounds),
-    edge_score: f32,
     min_support_pixels: usize,
 ) {
     let mut push = |frame, bounds| {
         probes.push(BoundaryProbe {
             schedule_index: 0,
+            faint_edge: false,
             outside_frame,
             visibility_in_cue_frame: frame,
             placement_in_cue_frame: frame,
             bounds,
         });
     };
-    if edge != best && edge_score >= ENOUGH && bounds_area(edge_bounds) >= min_support_pixels {
+    if edge != best && bounds_area(edge_bounds) >= min_support_pixels {
         push(edge, edge_bounds);
     }
     push(best, best_bounds);

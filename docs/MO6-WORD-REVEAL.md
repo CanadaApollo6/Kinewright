@@ -59,15 +59,18 @@ description. `set_title_param` with `letter_spacing` sets a fixed spacing.
 - **Too little time.** When both moves do not fit with a frame of still text between them, they play
   faster by the same amount until they do. A clip too short even for that shows plain text.
 - **Splits.** Both halves show what they showed before, even when the cut is in the middle of a move.
+  Removing words or pauses also splits titles on tracks that follow the cut.
   `hidden_before` and `hidden_after` hold the frames of the moves that the cut took away. Setting a move
-  again plays it whole from the clip's own end. When a cut leaves none of a move in one half, that half
-  loses the move. An agent sees the hidden frames as `frames_cut_before` and `frames_cut_after`.
+  again plays it whole from the clip's own end. A half loses a move only if the cut
+  removes all of it at normal speed in every layout the editor allows for. Both halves keep
+  accelerated moves to preserve their pace. An agent sees the hidden frames as `frames_cut_before` and `frames_cut_after`.
 - **Edits after a split.** A trim, roll or slide that moves the start of a half plays its entrance from
   the new start, and one that moves the end plays its exit up to the new end. An insert or an overwrite
   that cuts a title does the same at the ends it makes. The other end keeps what the split hid, unless the
   moves no longer fit. Then both play as they do in an uncut title of that length.
-  For a caption animated by line, this decision allows for a change in picture size. It counts up
-  to one line per letter, so a trim can restart both moves even if the current layout has room.
+  A split can keep a hidden move or a trim can restart both moves even if the current layout has room. For a caption animated by line,
+  the editor allows for a change in picture size by counting up to one line per letter. For a title
+  animated from the centre, it counts across lines even when each line starts at its own centre.
 - **Copies of a graphic.** The still part starts after the last unit arrives and ends before the first one
   leaves, worked out with the copy's own words and the lines they make at the size of the shot. A longer
   name takes longer to arrive.
@@ -90,8 +93,10 @@ description. `set_title_param` with `letter_spacing` sets a fixed spacing.
   frame. A moving title is drawn again for each frame, and only the latest frame is kept. Frames between
   the moves all use one picture.
 - The version review follows the letters as they move. It includes the scrim in the area to check,
-  but a frame showing only the scrim gives no evidence that the letters appeared. The safe area check
-  uses the text at rest.
+  but a frame showing only the scrim gives no evidence that the letters appeared. Just outside a cue,
+  review looks for the most visible title, preferring settled letters on a tie. It also checks the
+  moving letters when there is enough contrast, even if they stay inside a fixed scrim.
+  The safe area check uses the text at rest.
 
 ### Saved files
 

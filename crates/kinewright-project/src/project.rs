@@ -334,6 +334,7 @@ pub fn required_format_version(
             ) || (clip.content.title()).is_some_and(|title| title.lettering.is_some())
                 || clip.blend_mode != BlendMode::Normal
                 || clip.track_matte.is_some()
+                || clip.parent.is_some()
                 || clip.transition_in.as_ref().is_some_and(|transition| {
                     !matches!(
                         transition.name.as_str(),

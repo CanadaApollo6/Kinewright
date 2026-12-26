@@ -304,3 +304,49 @@ fn covering_a_whole_move_restarts_it_at_the_new_edge() {
         whole_moves_reach_their_ends(&after);
     }
 }
+
+#[test]
+fn setting_a_move_on_a_short_piece_plays_it_whole() {
+    let mut cut = cut_on_both_sides();
+    for (clip, animation) in [
+        (TITLE, TitleAnimation::Entrance(Some(rise()))),
+        (RIGHT, TitleAnimation::Exit(Some(rise()))),
+    ] {
+        let mut fresh = plain("abcdef", 4);
+        apply(&mut fresh, [animate(animation.clone())]);
+        apply(&mut cut, [Operation::SetTitleAnimation { clip, animation }]);
+        let part = cut.clip(clip).unwrap().content.title().unwrap();
+        for at in 0..4 {
+            assert_eq!(
+                pieces(part, at, 4),
+                pieces(title(&fresh), at, 4),
+                "{clip:?} at {at}"
+            );
+        }
+    }
+    assert_eq!(hidden(&cut), [(4, 0, 0), (32, 4, 4), (4, 0, 0)]);
+}
+
+#[test]
+fn replacing_a_move_leaves_the_other_cut_only_if_both_moves_fit() {
+    let mut longer = rise();
+    longer.length_frames = 32;
+    for (animation, expected) in [
+        (TitleAnimation::Entrance(Some(rise())), (32, 0, 4)),
+        (TitleAnimation::Exit(Some(rise())), (32, 4, 0)),
+        (TitleAnimation::Entrance(Some(longer)), (32, 0, 0)),
+        (TitleAnimation::Exit(Some(longer)), (32, 0, 0)),
+    ] {
+        let mut cut = cut_on_both_sides();
+        apply(
+            &mut cut,
+            [Operation::SetTitleAnimation {
+                clip: MIDDLE,
+                animation,
+            }],
+        );
+        assert_eq!(hidden(&cut)[1], expected);
+        let middle = cut.clip(MIDDLE).unwrap().content.title().unwrap();
+        assert!((0..32).any(|at| pieces(middle, at, 32).is_none()));
+    }
+}

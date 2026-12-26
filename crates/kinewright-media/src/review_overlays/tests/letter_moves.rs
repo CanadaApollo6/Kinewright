@@ -123,7 +123,13 @@ fn probes_use_frames_that_show_the_letters() {
                 &ExportCancellation::default(),
             )
             .unwrap_or_else(|_| panic!("{preset:?} can be checked"));
-            assert!(schedule.boundary_probes.len() >= 2, "{preset:?}");
+            let required: std::collections::BTreeSet<_> = schedule
+                .boundary_probes
+                .iter()
+                .filter(|probe| !probe.faint_edge)
+                .map(|probe| probe.outside_frame)
+                .collect();
+            assert_eq!(required.len(), 2, "{preset:?}");
             let clip = reviewed.clip(overlay.element).unwrap();
             let ClipContent::Title(title) = &clip.content else {
                 unreachable!()
@@ -132,7 +138,11 @@ fn probes_use_frames_that_show_the_letters() {
                 let at = i64::try_from(probe.visibility_in_cue_frame).unwrap() - START;
                 let shown = title.evaluated_at(TimeCode(at), TimeCode(LENGTH));
                 let drawn = title_drawing(&shown, reviewed.resolution).unwrap();
-                assert!(drawn.shown >= 0.5, "{preset:?} at {at}: {drawn:?}");
+                if probe.faint_edge {
+                    assert!(drawn.moving && drawn.shown > 0.0);
+                } else {
+                    assert!(drawn.shown >= 0.5, "{preset:?} at {at}: {drawn:?}");
+                }
             }
         }
     }
@@ -218,5 +228,170 @@ fn the_scrim_alone_is_not_a_measure_of_the_letters_over_black() {
         };
         title.text = text.into();
         passes(preset.name(), &reviewed);
+    }
+}
+
+#[test]
+fn a_title_one_frame_early_is_caught_where_its_parent_starts_it() {
+    for blend in [
+        kinewright_core::BlendMode::Normal,
+        kinewright_core::BlendMode::Screen,
+    ] {
+        early_on_a_parent(blend);
+    }
+}
+
+fn early_on_a_parent(blend: kinewright_core::BlendMode) {
+    let mut reviewed = document(24, Some(&preset_moves(TextMovePreset::Type)));
+    // The scrim gives the lower title bounds even before the first letter.
+    // Over black, only the letters can give away an early title.
+    let plate = &mut reviewed.tracks[0].clips[0];
+    plate.content = ClipContent::Solid(SolidColor { r: 0, g: 0, b: 0 });
+    let mut shift = crate::mo2_fixtures::effect(1, "transform", &[]);
+    let key = |at, value| Keyframe {
+        at: TimeCode(at),
+        value,
+        interpolation: KeyframeInterpolation::Hold,
+        tangent_in: 0,
+        tangent_out: 0,
+    };
+    // The name starts 120 pixels to the right, clear of its settled bounds.
+    shift.keyframes.insert(
+        "x_percent".into(),
+        AutomationCurve {
+            keyframes: vec![key(0, 25), key(START + 1, 0)],
+            motion: None,
+        },
+    );
+    plate.effects.push(shift);
+    reviewed.tracks[2].clips[0].parent = Some(Box::new(kinewright_core::ParentLink {
+        clip: Some(plate.id),
+        ..Default::default()
+    }));
+    reviewed.tracks[2].clips[0].blend_mode = blend;
+    passes(&format!("parented type {blend:?}"), &reviewed);
+
+    let mut early = reviewed.clone();
+    let lower = &reviewed.tracks[2].clips[0];
+    let mut leak = lower.clone();
+    leak.id = ClipId(4);
+    leak.timeline_start = TimeCode(START - 1);
+    leak.source_range.end = TimeCode(1);
+    let ClipContent::Title(title) = &mut leak.content else {
+        unreachable!()
+    };
+    title.lettering = None;
+    early.tracks[2].clips.insert(0, leak);
+
+    let report = check(&reviewed, &early);
+    assert_eq!(report.row_result, ReviewRowResult::Failed, "{report:#?}");
+    assert!(
+        report.findings.iter().any(|finding| {
+            finding.element == Some(lower.id)
+                && finding.frame_index == Some(u64::try_from(START - 1).unwrap())
+                && matches!(
+                    finding.detail,
+                    OverlayFindingKind::UnexpectedOverlayOutsideCue { .. }
+                )
+        }),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn a_displaced_title_is_caught_early_in_motion_and_late_at_rest() {
+    displaced_edges(false);
+}
+
+#[test]
+fn a_displaced_letter_is_caught_inside_a_fixed_scrim_on_the_timeline_and_in_a_shot() {
+    displaced_edges(true);
+}
+
+fn displaced_edges(scrim: bool) {
+    const LEN: i64 = 12;
+    let mut reviewed = document(LEN, None);
+    reviewed.tracks[0].clips[0].content = ClipContent::Solid(if scrim {
+        // The scrim blends into the plate. Only the displaced ink gives the leak away.
+        SolidColor { r: 5, g: 7, b: 10 }
+    } else {
+        SolidColor { r: 0, g: 0, b: 0 }
+    });
+    for (track, opacity_percent) in
+        reviewed.tracks[1..]
+            .iter_mut()
+            .zip(if scrim { [40, 40] } else { [40, 100] })
+    {
+        let ClipContent::Title(title) = &mut track.clips[0].content else {
+            unreachable!()
+        };
+        title.text = if scrim { "I" } else { "HI" }.into();
+        title.background_scrim = scrim;
+        if scrim {
+            title.font_size_token = 5;
+        }
+        let slide = TextMove {
+            unit: TextUnit::Letter,
+            order: TextOrder::Forwards,
+            delay_hundredths: 0,
+            length_frames: 4,
+            offsets: TextOffsets {
+                x_hundredths: if scrim { 45 } else { 600 },
+                opacity_percent,
+                ..TextOffsets::REST
+            },
+            easing: KeyframeInterpolation::Linear,
+        };
+        title.lettering = Some(Box::new(Lettering {
+            entrance: Some(slide),
+            exit: Some(slide),
+            ..Lettering::default()
+        }));
+    }
+
+    // Keep the original cues intact. Each extra frame is a slice of the
+    // original animation, which would stop playing on a one-frame clip alone.
+    let mut leaked = reviewed.clone();
+    for (track, id) in leaked.tracks[1..].iter_mut().zip([4, 6]) {
+        let ClipContent::Title(title) = &track.clips[0].content else {
+            unreachable!()
+        };
+        let slice = |id, start, at| {
+            let mut title = title.clone();
+            let moves = title.lettering.as_mut().unwrap();
+            moves.hidden_before = TimeCode(at);
+            moves.hidden_after = TimeCode(LEN - 1 - at);
+            title_clip(id, start, 1, title)
+        };
+        let early = slice(id, START - 1, 0);
+        let late = slice(id + 1, START + LEN, LEN / 2);
+        track.clips.insert(0, early);
+        track.clips.push(late);
+    }
+
+    if scrim {
+        for document in [&mut reviewed, &mut leaked] {
+            shot_tests::place_lower_title_in_shot(document);
+        }
+    }
+    let clean = shot_tests::check(&reviewed, &reviewed);
+    assert_eq!(clean.row_result, ReviewRowResult::Pass, "{clean:#?}");
+    assert_eq!(clean.checked_overlays, 2);
+    let report = shot_tests::check(&reviewed, &leaked);
+    assert_eq!(report.row_result, ReviewRowResult::Failed, "{report:#?}");
+    for element in [ClipId(2), ClipId(3)] {
+        for frame in [START - 1, START + LEN] {
+            assert!(
+                report.findings.iter().any(|finding| {
+                    finding.element == Some(element)
+                        && finding.frame_index == Some(u64::try_from(frame).unwrap())
+                        && matches!(
+                            finding.detail,
+                            OverlayFindingKind::UnexpectedOverlayOutsideCue { .. }
+                        )
+                }),
+                "{element:?} at {frame}: {report:#?}"
+            );
+        }
     }
 }

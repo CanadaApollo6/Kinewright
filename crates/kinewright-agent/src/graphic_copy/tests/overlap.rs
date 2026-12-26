@@ -253,3 +253,52 @@ fn titles_that_cannot_be_seen_or_followed_are_not_reported() {
         assert_eq!(found.len(), expected, "{case}");
     }
 }
+
+/// A name that keeps its place while it follows a plate far to the right.
+#[test]
+fn a_name_carried_by_another_layer_is_checked_where_it_is_seen() {
+    const PLATE: ClipId = ClipId(4);
+    let follow = |clip, parent, keep_at: Option<i64>| Operation::SetClipParent {
+        clip,
+        parent: Some(parent),
+        keep_at: keep_at.map(TimeCode),
+        offset: None,
+    };
+    let moved = |plate: &[(&str, i64)]| {
+        let mut document = result();
+        for step in [
+            solid(UNDER, 0, 60, TEAL),
+            add_effect(PLATE, still(1, "transform", plate)),
+        ] {
+            step.inside(CARD).apply(&mut document).unwrap();
+        }
+        document
+    };
+    let long = [title_text(NAME, TOO_LONG)];
+    let mut kept = moved(&[("x_percent", 40), ("scale_percent", 50)]);
+    let link = follow(NAME, PLATE, Some(7)).inside(CARD);
+    link.apply(&mut kept).unwrap();
+    assert!(pairs(&kept, &[title_text(NAME, FITS)]).is_empty());
+    assert_eq!(pairs(&kept, &long), [(NAME, SCORE)]);
+    for duration in [40, 60, 100].map(TimeCode) {
+        let at = TimeCode(100);
+        let plan = plan(&kept, CARD, "Copy", at, None, &long, Some(duration)).unwrap();
+        assert_eq!(plan.text_overlaps.len(), 1, "{duration}");
+    }
+    // Carried off the picture, it runs into nothing.
+    let mut away = moved(&[("x_percent", 100)]);
+    let link = follow(NAME, PLATE, None).inside(CARD);
+    link.apply(&mut away).unwrap();
+    assert!(pairs(&away, &long).is_empty());
+    // An adjustment that follows a moved plate moves what is under it.
+    let mut above = moved(&[("x_percent", 10)]);
+    let grade = still(1, "brightness", &[("percent", 10)]);
+    adjustment(OVER, grade)
+        .inside(CARD)
+        .apply(&mut above)
+        .unwrap();
+    assert_eq!(pairs(&above, &long), [(NAME, SCORE)]);
+    let link = follow(ClipId(5), PLATE, None).inside(CARD);
+    link.apply(&mut above).unwrap();
+    assert!(pairs(&above, &long).is_empty());
+}

@@ -212,6 +212,7 @@ fn class_name(name: &str) -> Option<&'static str> {
         | "set_clip_speed"
         | "set_clip_blend_mode"
         | "set_clip_track_matte"
+        | "set_clip_parent"
         | "add_adjustment_clip"
         | "add_solid_clip"
         | "set_solid_color"

@@ -1624,6 +1624,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: crate::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             }],
             media_pool: vec![asset],
@@ -2213,6 +2214,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: crate::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         });
 

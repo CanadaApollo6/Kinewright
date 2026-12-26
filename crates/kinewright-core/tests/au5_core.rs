@@ -264,7 +264,7 @@ fn au5_descriptor_tables_match_the_contract_exactly() {
     assert!(!is_audio_effect("audio_hum"));
     assert!(!is_audio_effect("audio_click"));
 
-    assert_eq!(EFFECT_DESCRIPTORS.len(), 27);
+    assert_eq!(EFFECT_DESCRIPTORS.len(), 30);
     let tail: Vec<&str> = EFFECT_DESCRIPTORS
         .iter()
         .rev()
@@ -1322,6 +1322,7 @@ fn gap_corpus_tracks() -> Vec<Track> {
         speed_percent: 100,
         blend_mode: kinewright_core::BlendMode::Normal,
         track_matte: None,
+        parent: None,
     };
     vec![
         Track {
@@ -1375,6 +1376,7 @@ fn gap_corpus_tracks() -> Vec<Track> {
                     speed_percent: 100,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 },
                 media_clip(7, AssetId(2), 20, 0..10),
             ],

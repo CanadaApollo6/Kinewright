@@ -176,8 +176,21 @@ fn expected(document: &Document, pins: &BTreeMap<AssetId, ([u8; 32], u64)>) -> R
     expectations
 }
 
+pub(super) fn place_lower_title_in_shot(document: &mut Document) {
+    let length = document.duration.0;
+    let lower = document.tracks.last_mut().unwrap();
+    let mut plate = solid_clip(11, length, PLATE);
+    plate.enabled = false;
+    let mut inner = shot(1, "Lower third", length, vec![plate]);
+    let mut track = lower.clone();
+    track.id = TrackId(101);
+    inner.tracks.push(track);
+    lower.clips = vec![showing(10, 1, 0, length)];
+    document.composites = vec![inner];
+}
+
 /// Export `encoded` and check it against what `reviewed` should look like.
-fn check(reviewed: &Document, encoded: &Document) -> OverlayVerificationReport {
+pub(super) fn check(reviewed: &Document, encoded: &Document) -> OverlayVerificationReport {
     encoded.validate().expect("a valid export");
     let dir = TempDirectory::new("review-shots");
     let (file, timing) = encode_doc(encoded, BTreeMap::new(), &dir.path("cut.mp4"));
@@ -266,7 +279,9 @@ fn a_moving_name_in_a_shot_is_looked_for_where_it_is() {
     let reviewed = swing(200);
     let report = check(&reviewed, &reviewed);
     assert_eq!(report.row_result, ReviewRowResult::Pass, "{report:#?}");
-    assert_eq!(report.overlays[0].boundary_checked_frames, 2);
+    // Before the cue review checks both the faint moving name and its settled
+    // position. At the end the letters are already at rest.
+    assert_eq!(report.overlays[0].boundary_checked_frames, 3);
     let report = check(&reviewed, &swing(-200));
     assert_eq!(report.row_result, ReviewRowResult::Failed, "{report:#?}");
 }

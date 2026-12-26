@@ -133,7 +133,17 @@ pub(crate) fn blend(mode: u32, s: f32, d: f32) -> f32 {
 
 /// The quad uv the rasterizer interpolates at an NDC pixel centre (MO1 R3,
 /// inverted).
-fn quad_uv(p: &LayerParams, ndc: [f32; 2]) -> [f32; 2] {
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "the twin keeps to the shader's single precision"
+)]
+fn quad_uv(p: &LayerParams, mut ndc: [f32; 2]) -> [f32; 2] {
+    if p.carrier_on != 0.0 {
+        let [a, b, x, c, d, y] = p.carrier.map(f64::from);
+        let [dx, dy] = [f64::from(ndc[0]) - x, f64::from(ndc[1]) - y];
+        let area = a * d - b * c;
+        ndc = [(d * dx - b * dy) / area, (a * dy - c * dx) / area].map(|v| v as f32);
+    }
     let anchor = [p.anchor_x * 2.0 - 1.0, 1.0 - p.anchor_y * 2.0];
     let mut q = [
         ndc[0] - anchor[0] - p.offset_x,
@@ -163,6 +173,12 @@ pub(crate) fn rasterized(p: &LayerParams, size: [f32; 2], pixel: [usize; 2]) -> 
             [c[0] * cos + c[1] * a * s, (-c[0] * s + c[1] * a * cos) / a]
         };
         let t = [r[0] + anchor[0] + p.offset_x, r[1] + anchor[1] - p.offset_y];
+        let t = if p.carrier_on == 0.0 {
+            t
+        } else {
+            let [a, b, x, c, d, y] = p.carrier;
+            [a * t[0] + b * t[1] + x, c * t[0] + d * t[1] + y]
+        };
         let snap = |v: f32| (f64::from(v) * 256.0).round() / 256.0;
         [
             snap((t[0] + 1.0) * 0.5 * size[0]),
@@ -315,8 +331,8 @@ fn shade(
     }
     if p.mask_shape > 0.5 {
         let half = [
-            (p.mask_width * 0.5).max(0.005),
-            (p.mask_height * 0.5).max(0.005),
+            (p.mask_width * 0.5).max(0.000_01),
+            (p.mask_height * 0.5).max(0.000_01),
         ];
         let n = [
             (uv[0] - p.mask_center_x).abs() / half[0],

@@ -47,6 +47,8 @@ mod motion_track;
 mod multicam;
 mod operation;
 pub mod output_review;
+mod parenting;
+mod picture_effects;
 mod project_format;
 mod qa;
 mod replay_budget;
@@ -60,6 +62,7 @@ mod title_drawing;
 mod track_matte;
 mod transcript_edit;
 mod transition;
+mod transparent_export;
 pub mod undo;
 
 pub use agent::{
@@ -306,6 +309,14 @@ pub use operation::{
     ApplyOp, BatchError, ClipMove, IncidentFamily, OpError, Operation, PastedClip, apply_batch,
     is_hold_only_parameter,
 };
+pub use parenting::{
+    CarriedLayers, PARENT_DEPTH_MAX, ParentLink, ParentOffset, Parents, Placement,
+    parents_taken_away, slipped_layers,
+};
+pub use picture_effects::{
+    Blur, DROP_SHADOW_EFFECT_NAME, GAUSSIAN_BLUR_EFFECT_NAME, GLOW_EFFECT_NAME, Glow,
+    PictureEffect, Shadow, is_picture_effect,
+};
 pub use project_format::{
     FormatCheck, PROJECT_MAX_FPS, PROJECT_SIDE_RANGE, PlacedLayer, SizeChange, check_format,
     frame_rate_use, layer_places, size_change,
@@ -356,4 +367,8 @@ pub use transcript_edit::{
 pub use transition::{
     TRANSITION_DESCRIPTORS, TransitionAxis, TransitionDescriptor, TransitionShading,
     transition_descriptor,
+};
+pub use transparent_export::{
+    IsolatedClip, IsolationError, IsolationNote, TRANSPARENT_EXPORT_BIT_DEPTH,
+    TransparentExportReport, isolate_clip,
 };

@@ -84,6 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             },
             Track {
@@ -110,6 +111,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             },
         ],

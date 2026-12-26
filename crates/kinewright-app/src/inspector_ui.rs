@@ -1504,7 +1504,11 @@ impl KinewrightApp {
             ClipContent::Solid(color) => Some(color),
             _ => None,
         };
-        let kind = solid.map_or("Adjustment", |_| "Solid");
+        let kind = match solid {
+            Some(_) if crate::parent_ui::is_controller(clip) => "Controller",
+            Some(_) => "Solid",
+            None => "Adjustment",
+        };
         ui.label(egui::RichText::new(kind).font(theme::semibold(type_size::BODY)));
         let duration = document.clip_duration(clip).unwrap_or(TimeCode::ZERO);
         data_row(ui, "Duration", &frame_readout(duration, document.fps));
@@ -5578,6 +5582,8 @@ fn clip_enable_header(
         Some(TrackKind::Video) => {
             blend_and_solo_row(ui, clip, pending);
             crate::track_matte_ui::section(ui, document, clip, pending);
+            let playhead = TimeCode(clip.timeline_start.0.saturating_add(playhead_local));
+            crate::parent_ui::section(ui, document, clip, playhead, pending);
         }
         Some(TrackKind::Audio) => hidden_motion_controls(ui, clip, pending),
         None => {}
@@ -5862,6 +5868,9 @@ pub(crate) fn effect_display_name(name: &str) -> &str {
         "audio_denoise" => "Denoise",
         "audio_hum_removal" => "Hum removal",
         "audio_declick" => "De-click",
+        "gaussian_blur" => "Gaussian blur",
+        "glow" => "Glow",
+        "drop_shadow" => "Drop shadow",
         _ => name,
     }
 }
@@ -6684,6 +6693,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         });
         assert_eq!(
@@ -6740,6 +6750,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
         assert_eq!(
             add_effect_operation(&clip, &descriptor),
@@ -6782,6 +6793,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
 
         let Operation::InsertEffect { effect, index, .. } = add_effect_operation(&clip, descriptor)
@@ -7104,6 +7116,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
         let Operation::AddEffect { effect, .. } = add_effect_operation(&clip, descriptor) else {
             panic!("expected add effect operation");
@@ -7137,6 +7150,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
         let mut freeze = media.clone();
         freeze.content = ClipContent::Freeze(kinewright_core::FreezeFrame {
@@ -8642,6 +8656,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         }
     }
 
@@ -10762,6 +10777,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             });
         }
         Document {
@@ -11994,12 +12010,21 @@ mod tests {
         }
     }
 
-    /// MO1 R22: the six motion names are cards; colour, audio and unknown
+    /// MO1 R22: the motion names are cards; colour, audio and unknown
     /// names stay where they are.
     #[test]
-    fn motion_effects_table_names_the_six() {
+    fn motion_effects_table_names_the_motion_cards() {
         for name in MOTION_EFFECT_NAMES {
             assert!(is_motion_effect(name), "{name}");
+            assert!(is_effect_insertable(name), "{name}");
+        }
+        for (name, shown) in [
+            ("gaussian_blur", "Gaussian blur"),
+            ("glow", "Glow"),
+            ("drop_shadow", "Drop shadow"),
+        ] {
+            assert!(is_motion_effect(name), "{name}");
+            assert_eq!(effect_display_name(name), shown);
         }
         for name in [
             "saturation",
@@ -13495,6 +13520,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             }],
             fps: Rational::new(30, 1).expect("valid fps"),

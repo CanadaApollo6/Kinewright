@@ -96,6 +96,7 @@ inline!(
     ColorContext,
     BlendMode,
     crate::TrackMatte,
+    crate::ParentLink,
     PanLaw,
     LutAssetKind,
     SolidColor,
@@ -324,7 +325,8 @@ fields!(Clip {
     enabled,
     enabled_curve,
     blend_mode,
-    track_matte
+    track_matte,
+    parent
 });
 fields!(Track {
     id,
@@ -978,6 +980,17 @@ impl Heap for Operation {
             Self::SetClipTrackMatte { clip, matte } => {
                 sum([clip.measured(layout), matte.measured(layout)])
             }
+            Self::SetClipParent {
+                clip,
+                parent,
+                keep_at,
+                // Held in place.
+                offset: _,
+            } => sum([
+                clip.measured(layout),
+                parent.measured(layout),
+                keep_at.measured(layout),
+            ]),
             Self::SetSolidColor { clip, color } => {
                 sum([clip.measured(layout), color.measured(layout)])
             }
