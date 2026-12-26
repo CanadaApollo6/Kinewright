@@ -1263,28 +1263,66 @@ pub(crate) fn color_context_value_with_options(
         value["color_context"]["resolved_targets"] = json!(resolved);
         value["color_context"]["gamma"] = json!(management.working_reference.gamma().ok());
     }
+    let mut needs_lut_transform = false;
     if hdr
         || document
             .lut_assets
             .iter()
             .any(|lut| lut.authored_space == kinewright_core::WorkingSpace::Hdr2020)
     {
+        let active = active_video_luts(document);
         value["color_context"]["lut_spaces"] = json!(
             document
                 .lut_assets
                 .iter()
-                .map(|lut| json!({
-                    "lut_asset_id":lut.id,"authored_space":lut.authored_space,
-                    "requires_wrap":lut.authored_space!=management.working_reference.space,
-                }))
+                .map(|lut| {
+                    let blocking = lut.authored_space == kinewright_core::WorkingSpace::Hdr2020
+                        && active.contains(&lut.id);
+                    needs_lut_transform |= blocking;
+                    json!({
+                        "lut_asset_id": lut.id, "authored_space": lut.authored_space,
+                        "requires_wrap": lut.authored_space != management.working_reference.space,
+                        "managed_blocking": blocking,
+                    })
+                })
                 .collect::<Vec<_>>()
         );
     }
-    if !document.color_context.is_managed_sdr_compatible() || needs_source_transform {
+    if !document.color_context.is_managed_sdr_compatible()
+        || needs_source_transform
+        || needs_lut_transform
+    {
         value["proof"] =
             json!({"status":"unavailable","available":false,"reason":"unsupported_color_pipeline"});
     }
     value
+}
+
+fn active_video_luts(document: &Document) -> BTreeSet<LutAssetId> {
+    let mut active = BTreeSet::new();
+    let mut pending = vec![document.timeline()];
+    let mut seen = BTreeSet::new();
+    while let Some(timeline) = pending.pop() {
+        for clip in timeline
+            .tracks
+            .iter()
+            .filter(|track| track.kind == TrackKind::Video)
+            .flat_map(|track| &track.clips)
+        {
+            let Ok(duration) = timeline.clip_duration(clip) else {
+                continue;
+            };
+            active.extend(clip.active_lut_assets(duration));
+            if let ClipContent::Composite(id) = clip.content
+                && !clip.enabled_runs(TimeCode::ZERO, duration).is_empty()
+                && seen.insert(id)
+                && let Some(shot) = document.composite_timeline(id)
+            {
+                pending.push(shot);
+            }
+        }
+    }
+    active
 }
 
 fn referenced_visual_assets(document: &Document) -> BTreeSet<AssetId> {
@@ -5667,7 +5705,12 @@ mod tests {
                 value["color_context"]["lut_spaces"][0]["requires_wrap"],
                 true
             );
-            value["proof"]["available"].as_bool().unwrap()
+            let available = value["proof"]["available"].as_bool().unwrap();
+            assert_eq!(
+                value["color_context"]["lut_spaces"][0]["managed_blocking"],
+                !available
+            );
+            available
         };
         doc.validate().unwrap();
         assert!(!available(&doc));
@@ -5678,6 +5721,14 @@ mod tests {
                 .insert(name.into(), ParamValue::Integer(value));
             assert!(available(&inactive), "{name}");
         }
+        let mut masked = doc.clone();
+        for (name, value) in [("matte_enabled", 1), ("matte_mix_basis_points", 0)] {
+            masked.tracks[0].clips[0].effects[0]
+                .parameters
+                .insert(name.into(), ParamValue::Integer(value));
+        }
+        masked.validate().unwrap();
+        assert!(available(&masked));
         doc.tracks[0].clips[0].effects[0].enabled = false;
         assert!(available(&doc));
         doc.tracks[0].clips[0].effects[0] = node;

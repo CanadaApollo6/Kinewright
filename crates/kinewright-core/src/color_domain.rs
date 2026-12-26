@@ -2,7 +2,7 @@
 //! Count coincident intervals, including automation outside a trimmed clip.
 
 use crate::{Clip, Effect, OpError, TimeCode, WorkingSpace, enabled_runs::positive_runs};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn validate_qualifier(
     clip: &Clip,
@@ -65,4 +65,79 @@ pub(crate) fn validate_qualifier(
         }
     }
     Ok(())
+}
+
+impl Clip {
+    /// LUTs that participate on any frame of this clip. Between changes
+    /// of the Hold-only asset id, only crossings of zero affect activity.
+    #[must_use]
+    pub fn active_lut_assets(&self, duration: TimeCode) -> BTreeSet<crate::LutAssetId> {
+        #[derive(Clone, Copy)]
+        enum Switch {
+            ClipEnabled,
+            EffectEnabled,
+            Parameter(&'static str),
+        }
+        use Switch::{ClipEnabled, EffectEnabled, Parameter};
+        let mut assets = BTreeSet::new();
+        for node in self
+            .effects
+            .iter()
+            .filter(|e| crate::is_lut_color_node(&e.name))
+        {
+            let mut frame = node.evaluated_at(TimeCode::ZERO);
+            let mut enabled = self.is_enabled_at(TimeCode::ZERO);
+            let mut changes = BTreeMap::from([(TimeCode::ZERO, Vec::new())]);
+            let controls = [
+                crate::LUT_MIX_PARAMETER,
+                crate::COLOR_NODE_BYPASS_PARAMETER,
+                "matte_enabled",
+                "matte_window_count",
+                "matte_invert",
+                "matte_qualifier_enabled",
+                "matte_mix_basis_points",
+            ];
+            for (switch, curve) in [
+                (ClipEnabled, self.enabled_curve.as_deref()),
+                (EffectEnabled, node.enabled_curve.as_ref()),
+            ]
+            .into_iter()
+            .chain(controls.map(|name| (Parameter(name), node.keyframes.get(name))))
+            {
+                if let Some(curve) = curve {
+                    for (start, end) in positive_runs(curve, TimeCode::ZERO, duration) {
+                        changes.entry(start).or_default().push((switch, 1));
+                        changes.entry(end).or_default().push((switch, 0));
+                    }
+                }
+            }
+            if let Some(curve) = node.keyframes.get(crate::LUT_ASSET_ID_PARAMETER) {
+                for key in &curve.keyframes {
+                    if key.at > TimeCode::ZERO && key.at < duration {
+                        changes
+                            .entry(key.at)
+                            .or_default()
+                            .push((Parameter(crate::LUT_ASSET_ID_PARAMETER), key.value));
+                    }
+                }
+            }
+            for (_, updates) in changes.range(..duration) {
+                for &(switch, value) in updates {
+                    match switch {
+                        ClipEnabled => enabled = value > 0,
+                        EffectEnabled => frame.enabled = value > 0,
+                        Parameter(name) => {
+                            frame
+                                .parameters
+                                .insert(name.into(), crate::ParamValue::Integer(value));
+                        }
+                    }
+                }
+                if enabled && frame.enabled && crate::color_node_inactive_reason(&frame).is_none() {
+                    assets.insert(crate::LutNodeParams::from_effect(&frame).lut_asset_id);
+                }
+            }
+        }
+        assets
+    }
 }
