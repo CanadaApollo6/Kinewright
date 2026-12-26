@@ -597,7 +597,7 @@ fn a_cold_stream_checks_the_next_stamp_before_releasing_a_late_pair() {
     let pcm = [0.25, -0.25].repeat(5 * 48_000);
     check_pcm(&play(&clean, 5 * 48_000, false).unwrap(), &pcm);
     let mut gapped = pcm.clone();
-    gapped.extend([0.; 2 * 4320]);
+    gapped.resize(gapped.len() + 2 * 4320, 0.);
     gapped.extend([0.25, -0.25]);
     check_pcm(&play(&gap, 5090 * 48 + 1, false).unwrap(), &gapped);
     check_pcm(
