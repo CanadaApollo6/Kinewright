@@ -1,6 +1,6 @@
 //! Only the engine's successful encodes publish measurements. Keep neither
 //! the project nor its access leases alive for subsequent QC requests.
-use super::SessionMedia;
+use super::{MediaAuthority, SessionMedia};
 use crate::{
     OwnedExport, legacy_programme_light_matches, owned_io::PlaybackInputs, sha256::FileStamp,
 };
@@ -47,8 +47,7 @@ fn certified_files(inputs: &PlaybackInputs) -> Result<Source, MediaError> {
 #[derive(PartialEq, Eq)]
 struct Key {
     source: Source,
-    // Exclude the external file binding from the first comparison for
-    // legacy projects. A different job must never trigger a locator read.
+    // Compare the in-memory job before checking external file identities.
     job: [u8; 32],
 }
 
@@ -95,6 +94,14 @@ impl Cache {
         entries.retain(|(existing, _)| *existing != key);
         entries.truncate(CAPACITY - 1);
         entries.push_front((key, light.clone()));
+    }
+
+    fn has_certified_job(&self, job: &[u8; 32]) -> bool {
+        self.0.lock().is_ok_and(|entries| {
+            entries
+                .iter()
+                .any(|(key, _)| matches!(key.source, Source::Certified(_)) && &key.job == job)
+        })
     }
 
     fn candidate(&self, key: &Key) -> Option<ProgrammeLight> {
@@ -175,31 +182,13 @@ impl SessionMedia {
         if self.programme_light.is_empty() {
             return Ok(None);
         }
-        let inputs = self.inputs_for(Arc::clone(document))?;
-        let pinned = inputs
-            .as_ref()
-            .map(|inputs| inputs.programme_light_source_digest());
-        let Some(job) = job(document, settings, pinned) else {
-            return Ok(None);
-        };
-        let matched = if let Some(inputs) = inputs {
-            inputs.fonts.check_export(document)?;
-            for source in inputs.sources.values() {
-                source.check_read_authority()?;
-            }
-            let source = certified_files(&inputs)?;
-            let candidate = self.programme_light.candidate(&Key { source, job });
-            let matched =
-                candidate.filter(|light| light.is_complete_for(document, settings, pinned));
-            if matched.is_some() {
-                for source in inputs.sources.values() {
-                    source.check_read_authority()?;
-                }
-                inputs.check_read_authority()?;
-            }
-            matched
+        let matched = if let MediaAuthority::Certified(inputs) = &self.authority {
+            self.certified_programme_light(document, settings, inputs)?
         } else {
             let grant = self.legacy_grant()?;
+            let Some(job) = job(document, settings, None) else {
+                return Ok(None);
+            };
             let key = Key {
                 source: Source::Legacy(grant.identity()),
                 job,
@@ -214,6 +203,38 @@ impl SessionMedia {
         };
         if settings.cancellation.is_cancelled() {
             return Err(MediaError::Cancelled);
+        }
+        Ok(matched)
+    }
+
+    fn certified_programme_light(
+        &self,
+        document: &Arc<Document>,
+        settings: &ExportSettings,
+        admitted: &PlaybackInputs,
+    ) -> Result<Option<ProgrammeLight>, MediaError> {
+        let pinned = Some(admitted.programme_light_source_digest());
+        let Some(job) = job(document, settings, pinned) else {
+            return Ok(None);
+        };
+        if !self.programme_light.has_certified_job(&job) {
+            return Ok(None);
+        }
+        let inputs = self
+            .inputs_for(Arc::clone(document))?
+            .ok_or(MediaError::MediaAdmissionRequired)?;
+        inputs.fonts.check_export(document)?;
+        for source in inputs.sources.values() {
+            source.check_read_authority()?;
+        }
+        let source = certified_files(&inputs)?;
+        let candidate = self.programme_light.candidate(&Key { source, job });
+        let matched = candidate.filter(|light| light.is_complete_for(document, settings, pinned));
+        if matched.is_some() {
+            for source in inputs.sources.values() {
+                source.check_read_authority()?;
+            }
+            inputs.check_read_authority()?;
         }
         Ok(matched)
     }
