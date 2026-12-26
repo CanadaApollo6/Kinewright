@@ -579,6 +579,10 @@ impl Run {
         }
     }
 
+    pub(super) const fn next_sample(&self) -> i64 {
+        self.next
+    }
+
     /// Native end of the packet. The first decoded frame places the
     /// packets that precede it, so their timestamps are ignored.
     pub(super) fn advance(&mut self, stamp: Option<i64>, size: i64) -> Result<i64, MediaError> {

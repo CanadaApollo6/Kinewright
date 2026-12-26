@@ -83,6 +83,8 @@ pub(super) struct IndexedStream {
     /// Whether its timestamps cannot place a sample, so its packets have to be
     /// counted.
     pub(super) needs_index: bool,
+    /// A complete count can verify the stamps of uncompressed NUT packets.
+    pub(super) nut_pcm: bool,
 }
 
 /// Whether a seek needs packet counts to recover the sample position.

@@ -798,7 +798,8 @@ fn oversized_nut_keeps_numbered_stereo_through_seeks_and_export() {
 
     let file = tiny_nut("setts=ts=TS");
     let path = file.path();
-    packet_index::tests::count_with_limit(path, 1_024);
+    let index = packet_index::tests::count_with_limit(path, 1_024);
+    assert!(index.all_packets_read(32_000));
     let cancel = ExportCancellation::default();
     let end = decoded_audio_frames(path, &cancel).unwrap();
     assert_eq!(end, 32 * 48_000);
