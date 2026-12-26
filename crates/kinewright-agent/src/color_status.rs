@@ -5694,32 +5694,30 @@ mod tests {
     }
 
     #[test]
-    fn cc8_status_blocks_proof_only_for_active_hdr_luts_on_video() {
+    fn cc8_status_reports_active_wrapping_and_allows_proof_on_video() {
         let mut lut = cc4_lut_asset(1, "HDR look", 'a');
         lut.authored_space = kinewright_core::WorkingSpace::Hdr2020;
         let node = cc4_effect(1, "creative_look", &[(LUT_ASSET_ID_PARAMETER, 1)]);
         let mut doc = cc4_document(vec![node.clone()], vec![lut]);
-        let available = |doc: &Document| {
+        let active = |doc: &Document| {
             let value = color_context_value(TimelineRevision(0), doc);
             assert_eq!(
                 value["color_context"]["lut_spaces"][0]["requires_wrap"],
                 true
             );
-            let available = value["proof"]["available"].as_bool().unwrap();
-            assert_eq!(
-                value["color_context"]["lut_spaces"][0]["managed_blocking"],
-                !available
-            );
-            available
+            assert_eq!(value["proof"]["available"], true);
+            value["color_context"]["lut_spaces"][0]["active_in_enabled_timeline"]
+                .as_bool()
+                .unwrap()
         };
         doc.validate().unwrap();
-        assert!(!available(&doc));
+        assert!(active(&doc));
         for (name, value) in [(COLOR_NODE_BYPASS_PARAMETER, 1), (LUT_MIX_PARAMETER, 0)] {
             let mut inactive = doc.clone();
             inactive.tracks[0].clips[0].effects[0]
                 .parameters
                 .insert(name.into(), ParamValue::Integer(value));
-            assert!(available(&inactive), "{name}");
+            assert!(!active(&inactive), "{name}");
         }
         let mut masked = doc.clone();
         for (name, value) in [("matte_enabled", 1), ("matte_mix_basis_points", 0)] {
@@ -5728,22 +5726,22 @@ mod tests {
                 .insert(name.into(), ParamValue::Integer(value));
         }
         masked.validate().unwrap();
-        assert!(available(&masked));
+        assert!(!active(&masked));
         doc.tracks[0].clips[0].effects[0].enabled = false;
-        assert!(available(&doc));
+        assert!(!active(&doc));
         doc.tracks[0].clips[0].effects[0] = node;
         doc.tracks[0].clips[0].enabled = false;
-        assert!(available(&doc));
+        assert!(!active(&doc));
         doc.tracks[0].clips[0].enabled = true;
         doc.tracks[0].kind = TrackKind::Audio;
-        assert!(available(&doc));
+        assert!(!active(&doc));
         doc.tracks[0].kind = TrackKind::Video;
         doc.tracks[0].clips[0].effects.clear();
-        assert!(available(&doc));
+        assert!(!active(&doc));
     }
 
     #[test]
-    fn cc8_status_blocks_proof_when_the_hdr_lut_and_effect_are_active_together() {
+    fn cc8_status_proves_active_luts_across_keyframes_and_shots() {
         let mut hdr = cc4_lut_asset(1, "HDR look", 'a');
         hdr.authored_space = kinewright_core::WorkingSpace::Hdr2020;
         let sdr = cc4_lut_asset(2, "SDR look", 'b');
@@ -5759,13 +5757,15 @@ mod tests {
             .insert(LUT_ASSET_ID_PARAMETER.into(), step(50, 2, 1));
         node.enabled_curve = Some(step(50, 1, 0));
         let mut doc = cc4_document(vec![node], vec![hdr, sdr]);
-        let available = |doc: &Document| {
+        let active = |doc: &Document| {
             doc.validate().unwrap();
-            color_context_value(TimelineRevision(0), doc)["proof"]["available"].clone()
+            let value = color_context_value(TimelineRevision(0), doc);
+            assert_eq!(value["proof"]["available"], true);
+            value["color_context"]["lut_spaces"][0]["active_in_enabled_timeline"].clone()
         };
-        assert_eq!(available(&doc), true);
+        assert_eq!(active(&doc), false);
         doc.tracks[0].clips[0].effects[0].enabled_curve = Some(step(51, 1, 0));
-        assert_eq!(available(&doc), false);
+        assert_eq!(active(&doc), true);
         apply_batch(
             &mut doc,
             &[Operation::MakeComposite {
@@ -5775,9 +5775,9 @@ mod tests {
             }],
         )
         .unwrap();
-        assert_eq!(available(&doc), false);
+        assert_eq!(active(&doc), true);
         doc.tracks[0].clips[0].enabled = false;
-        assert_eq!(available(&doc), true);
+        assert_eq!(active(&doc), false);
     }
 
     #[test]
@@ -5815,7 +5815,19 @@ mod tests {
             value["color_context"]["resolved_targets"][2]["target_peak_nits"],
             1000
         );
-        assert_eq!(value["proof"]["available"], false);
+        assert_eq!(source["transform_available"], true);
+        assert_eq!(value["assets"][0]["managed_blocking"], false);
+        assert_eq!(value["proof"]["available"], true);
+        let raw = color_context_value_with_options(
+            TimelineRevision(1),
+            &document,
+            None,
+            &[],
+            true,
+            &LookAssetContext::default(),
+        );
+        assert_eq!(raw["assets"][0]["managed_blocking"], true);
+        assert!(raw["assets"][0]["source"].get("interpretation").is_none());
     }
 
     #[test]

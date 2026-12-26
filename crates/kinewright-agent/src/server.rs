@@ -15794,6 +15794,7 @@ mod tests {
 
         let mut incompatible_document = proof_document.clone();
         incompatible_document.color_context = kinewright_core::ColorContext::hdr_rec2020();
+        incompatible_document.color_context.monitoring.transfer = ColorTransfer::Smpte2084;
         let incompatible = KinewrightMcp::new(
             Core::for_test(incompatible_document).unwrap(),
             Arc::new(NoopMedia::default()),

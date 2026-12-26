@@ -128,6 +128,133 @@ async fn compact_runtime_applies_a_plan_and_rejects_direct_internal_tools() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn cc8_proof_follows_the_locked_input_and_labels_the_preview() {
+    use kinewright_core::{
+        ColorContext, ColorPrimaries, ColorTransfer, ColorWhitePoint, Insertion, IntentId,
+        SourceInterpretation, VersionedIntent,
+    };
+    let file = GeneratedMedia::ffmpeg(
+        "proof-hlg",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=128x72:rate=24",
+            "-frames:v",
+            "8",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-profile:v",
+            "high10",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "arib-std-b67",
+            "-colorspace",
+            "bt2020nc",
+            "-color_range",
+            "tv",
+        ],
+        "mp4",
+    );
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let asset = media.probe(file.path()).unwrap();
+    assert_eq!(asset.color_description.transfer, ColorTransfer::AribStdB67);
+    let mut doc = single_clip_document(asset);
+    doc.color_context = ColorContext::hdr_rec2020();
+    doc.color_context.management.preview.target_peak_nits = Some(120);
+    let mut hashes = Vec::new();
+    for locked in [false, true, false] {
+        if locked {
+            doc.color_context.management.sources.insert(
+                doc.media_pool[0].id,
+                SourceInterpretation::Explicit {
+                    transfer: ColorTransfer::Smpte2084,
+                    primaries: ColorPrimaries::Bt2020,
+                    white: ColorWhitePoint::D65,
+                    ref_white_nits: 203,
+                    ref_peak_nits: 2000,
+                    gamma_rule_version: 1,
+                    insertion: Insertion::default(),
+                    input_intent: VersionedIntent::new(IntentId::DisplayToScene),
+                },
+            );
+        } else {
+            doc.color_context.management.sources.clear();
+        }
+        doc.validate().unwrap();
+        let server = McpServer::start(
+            Core::for_test(doc.clone()).unwrap(),
+            media.clone(),
+            media.clone(),
+        )
+        .unwrap();
+        let client =
+            ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+                .await
+                .unwrap();
+        let proof = invoke_capability(
+            &client,
+            "render_color_proof",
+            json!({
+                "expected_revision":0,"timecode":3,"clip_id":1,
+                "parameters":{"exposure_milli_stops":1000}
+            }),
+        )
+        .await;
+        let manifest = proof.structured_content.as_ref().unwrap();
+        assert_eq!(proof.is_error, Some(false), "{manifest}");
+        let profile = if locked { "pq_rec2020" } else { "hlg_rec2020" };
+        assert_eq!(manifest["source_profile"], profile);
+        assert_eq!(
+            manifest["source"]["raw_description"]["transfer"],
+            "arib_std_b67"
+        );
+        assert_eq!(manifest["source"]["interpretation"]["locked"], locked);
+        assert_eq!(
+            manifest["source"]["interpretation"]["reference_mismatch"],
+            locked
+        );
+        assert_eq!(
+            manifest["active_rendered_layers"][0]["source"]["status"]["supported_profile"],
+            profile
+        );
+        assert_eq!(
+            manifest["active_rendered_sources"][0]["source"]["interpretation"],
+            manifest["source"]["interpretation"]
+        );
+        assert_eq!(
+            manifest["color_context"]["working_reference"]["space"],
+            "hdr2020"
+        );
+        assert_eq!(manifest["color_context"]["preview"]["lane"], "preview_sdr");
+        assert_eq!(
+            manifest["color_context"]["preview"]["target_peak_nits"],
+            120
+        );
+        assert_eq!(manifest["decoded_delivery"], false);
+        assert_eq!(manifest["formats"]["output"]["raster"], json!([128, 72]));
+        let fingerprint = &manifest["hashes"];
+        assert_ne!(
+            fingerprint["before_rgba8_pixels_sha256"],
+            fingerprint["after_rgba8_pixels_sha256"]
+        );
+        hashes.push(
+            fingerprint["before_rgba8_pixels_sha256"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+        client.cancel().await.unwrap();
+        server.shutdown();
+    }
+    assert_ne!(hashes[0], hashes[1]);
+    assert_eq!(hashes[0], hashes[2]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn cc8_invalid_colour_plan_returns_typed_recovery_over_mcp() {
     let original = Document {
         color_context: kinewright_core::ColorContext::hdr_rec2020(),
