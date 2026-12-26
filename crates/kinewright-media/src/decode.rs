@@ -2484,6 +2484,76 @@ impl DecoderFrame for WorkingFrame {
     }
 }
 
+/// Cache the conversion counts with the exact picture they describe.
+/// A decode window can fill multiple grid positions from one picture, or
+/// convert more pictures after the one a layer requested.
+#[derive(Clone)]
+pub(crate) struct SourceFrame {
+    pub(crate) frame: WorkingFrame,
+    pub(crate) counts: InputCounts,
+}
+
+impl CachedFrame for SourceFrame {
+    fn byte_len(&self) -> usize {
+        self.frame.byte_len()
+    }
+
+    fn shared_buffer_id(&self) -> usize {
+        self.frame.shared_buffer_id()
+    }
+
+    fn recycle(self) {
+        self.frame.recycle();
+    }
+}
+
+impl DecoderFrame for SourceFrame {
+    fn from_direct_yuv420(
+        decoded: &ffmpeg::frame::Video,
+        scaled: (u32, u32),
+        rotation: VideoRotation,
+        flip_horizontal: bool,
+        source: Option<&ManagedSource>,
+    ) -> Option<Result<Self, MediaError>> {
+        // Only the separable SDR path can bypass the filter graph.
+        let converted =
+            WorkingFrame::from_direct_yuv420(decoded, scaled, rotation, flip_horizontal, source)?;
+        Some(converted.map(|frame| Self {
+            frame,
+            counts: InputCounts::default(),
+        }))
+    }
+
+    fn from_filtered_frame(
+        rgba: &ffmpeg::frame::Video,
+        width: u32,
+        height: u32,
+        rotation: VideoRotation,
+        flip_horizontal: bool,
+        source: Option<&ManagedSource>,
+        counts: &mut InputCounts,
+    ) -> Result<Self, MediaError> {
+        let frame = WorkingFrame::from_filtered_frame(
+            rgba,
+            width,
+            height,
+            rotation,
+            flip_horizontal,
+            source,
+            counts,
+        )?;
+        Ok(Self {
+            frame,
+            counts: *counts,
+        })
+    }
+
+    #[cfg(test)]
+    fn poison_sample(&mut self) {
+        self.frame.poison_sample();
+    }
+}
+
 /// H-5: a synchronous decoder's frame threads, min(P, 16).
 pub(crate) fn default_threads() -> usize {
     // Replace only the CPU-count input in tests; share the cap below.
@@ -2518,8 +2588,6 @@ pub(crate) struct VideoDecoder {
     converter: VideoConverter,
     input: crate::owned_io::DecodeInput,
     managed_source: Option<ManagedSource>,
-    /// Source-side clipping and fit for the most recent converted frame.
-    pub(crate) last_input_counts: InputCounts,
     stream_index: usize,
     stream_time_base: ffmpeg::Rational,
     stream_start: i64,
@@ -2876,7 +2944,6 @@ impl VideoDecoder {
             decoder,
             converter,
             managed_source,
-            last_input_counts: InputCounts::default(),
             stream_index,
             stream_time_base,
             stream_start,
@@ -3923,7 +3990,6 @@ impl VideoDecoder {
             }
             error
         })?;
-        self.last_input_counts = counts;
         #[cfg(test)]
         crate::pf1_clock::converted(
             self.probe.window_conversion,

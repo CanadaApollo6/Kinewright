@@ -99,7 +99,14 @@ fn certify(path: &Path) -> CertifiedSource {
 }
 
 fn decoded(decoder: &mut VideoDecoder, count: usize) -> Vec<WorkingFrame> {
-    let mut frames = FrameCache::<WorkingFrame>::new(count);
+    decoded_with_counts(decoder, count)
+        .into_iter()
+        .map(|picture| picture.frame)
+        .collect()
+}
+
+fn decoded_with_counts(decoder: &mut VideoDecoder, count: usize) -> Vec<super::SourceFrame> {
+    let mut frames = FrameCache::<super::SourceFrame>::new(count);
     decoder
         .decode_window(
             TimeCode::ZERO,
@@ -225,13 +232,13 @@ fn high10_probes_feed_both_opens_and_preserve_native_ncl_excursions() {
         let sdr = ResolvedInput::new(&ColorManagement::default(), &asset).unwrap();
         let mut decoder =
             VideoDecoder::open_resolved_threads(&path, asset.fps, None, &sdr, 1, None).unwrap();
-        let mapped = decoded(&mut decoder, patches.len());
+        let mapped = decoded_with_counts(&mut decoder, patches.len());
         if pq {
             // 10,000 nits exceeds the default 1,000-nit source ceiling.
-            assert_eq!(decoder.last_input_counts.clipped_channels, 3 * 4096);
+            assert_eq!(mapped.last().unwrap().counts.clipped_channels, 3 * 4096);
         }
         for (frame, patch) in mapped.iter().zip(patches) {
-            assert_patch(frame, expected_adapter(patch, pq));
+            assert_patch(&frame.frame, expected_adapter(patch, pq));
         }
     }
 }
@@ -325,12 +332,12 @@ fn bt709_video_insertion_bypasses_the_direct_sdr_lut() {
         hdr.converter,
         super::VideoConverter::Managed(Some(_))
     ));
-    let frames = decoded(&mut hdr, 5);
+    let frames = decoded_with_counts(&mut hdr, 5);
     for (frame, code) in frames.iter().zip([16., 126., 235., 250., 8.]) {
         let v = ((code - 16.) / 219.0_f64).max(0.);
-        assert_patch(frame, [v.powi(2); 3]);
+        assert_patch(&frame.frame, [v.powi(2); 3]);
     }
-    assert_eq!(hdr.last_input_counts.below_black_channels, 3 * 4096);
+    assert_eq!(frames[4].counts.below_black_channels, 3 * 4096);
 }
 
 #[test]

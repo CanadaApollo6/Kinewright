@@ -133,6 +133,11 @@ impl Reference {
 }
 
 impl ResolvedInput {
+    pub(crate) fn converts_hdr_to_sdr(&self) -> bool {
+        self.transform
+            .is_some_and(|transform| matches!(transform.light, Light::ToSdr { .. }))
+    }
+
     #[cfg(test)]
     pub(super) fn legacy(
         description: &ColorDescription,

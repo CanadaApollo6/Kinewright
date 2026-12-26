@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::Path,
     slice,
     sync::{
@@ -12,9 +12,10 @@ use kinewright_core::{
     AssetId, BlendMode, ClipId, ColorBitDepth, ColorDescription, ColorManagement, ColorMatrix,
     ColorPrimaries, ColorProvenance, ColorRange, ColorSourceProfileAssumption, ColorTransfer,
     ColorWhitePoint, DeliveryLane, Document, Effect, EffectId, EffectUniform, FrameTexture,
-    LinearRgbaImage, MatteChannel, MatteProofError, MediaError, MediaSourceFingerprint, Rational,
-    ShapeKind, SourceColorRefusal, SourceInterpretation, TimeCode, Title, TrackId,
-    WorkingReference, WorkingSpace, classify_source_with_assumption, effect_descriptor,
+    InputTransformReport, LinearRgbaImage, MatteChannel, MatteProofError, MediaError,
+    MediaSourceFingerprint, Rational, ShapeKind, SourceColorRefusal, SourceInterpretation,
+    TimeCode, Title, TrackId, WorkingReference, WorkingSpace, classify_source_with_assumption,
+    effect_descriptor,
 };
 
 use crate::{
@@ -25,7 +26,7 @@ use crate::{
         LayerMode, LayerRole, MatteRenderTarget, MatteSource, MonitorPurpose, ResidencyKey,
         ResidentContent,
     },
-    decode::{ResolvedInput, VideoDecoder},
+    decode::{ResolvedInput, SourceFrame, VideoDecoder},
     derived_cache::CacheStats,
     frame::WorkingFrame,
     lut_store::LutLibrary,
@@ -831,9 +832,13 @@ fn source_times(source: &TimelineSource) -> impl Iterator<Item = i64> + use<> {
     std::iter::once(source.source_at.0).chain(next)
 }
 
+/// One proof's actual reads, in stable source order. A frame requested by
+/// several layers counts once. A layer mixing two frames requests both.
+pub(crate) type InputReports = BTreeMap<(AssetId, TimeCode), InputTransformReport>;
+
 struct VideoSource {
     decoder: VideoDecoder,
-    cache: FrameCache<WorkingFrame>,
+    cache: FrameCache<SourceFrame>,
     travel: backwards::Travel,
     /// Counts this open decoder in its engine's gauge while it lives.
     _counted: Option<DecoderHold>,
@@ -1570,6 +1575,7 @@ impl FrameRenderer {
             Video::Decode(strategy),
             &mut std::iter::repeat(0),
             1,
+            None,
         )?;
         Ok(Some(StagedClipLayer {
             track_order: clip_track_order(document, clip_id),
@@ -1722,7 +1728,7 @@ impl FrameRenderer {
         scale: RenderScale,
         strategy: DecodeStrategy,
     ) -> Result<LinearRgbaImage, MediaError> {
-        self.render_working_report(document, project_at, resolution, scale, strategy)
+        self.render_working_report(document, project_at, resolution, scale, strategy, None)
             .map(|(image, _)| image)
     }
 
@@ -1746,13 +1752,15 @@ impl FrameRenderer {
         resolution: (u32, u32),
         scale: RenderScale,
         strategy: DecodeStrategy,
+        inputs: Option<&mut InputReports>,
     ) -> Result<(LinearRgbaImage, Vec<kinewright_core::NodeDomainReport>), MediaError> {
-        let decoded_layers = self.decoded_layers(
+        let decoded_layers = self.decoded_layers_with_inputs(
             document,
             project_at,
             resolution,
             scale,
             Video::Decode(strategy),
+            inputs,
         )?;
         let layers = compositor_layers(&decoded_layers);
         self.compositor
@@ -1831,10 +1839,6 @@ impl FrameRenderer {
 
     /// Decode and stage every visual layer for one project frame, in
     /// production z-order, before any output transform is selected.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one render boundary checks authority before staging every visual layer"
-    )]
     fn decoded_layers(
         &mut self,
         document: &Document,
@@ -1842,6 +1846,18 @@ impl FrameRenderer {
         resolution: (u32, u32),
         scale: RenderScale,
         video: Video<'_>,
+    ) -> Result<Vec<DecodedLayer>, MediaError> {
+        self.decoded_layers_with_inputs(document, project_at, resolution, scale, video, None)
+    }
+
+    fn decoded_layers_with_inputs(
+        &mut self,
+        document: &Document,
+        project_at: TimeCode,
+        resolution: (u32, u32),
+        scale: RenderScale,
+        video: Video<'_>,
+        mut reports: Option<&mut InputReports>,
     ) -> Result<Vec<DecodedLayer>, MediaError> {
         if let Some(inputs) = &self.inputs {
             inputs.check_read_authority()?;
@@ -1871,6 +1887,7 @@ impl FrameRenderer {
                 video,
                 &mut slots,
                 active_streams,
+                reports.as_deref_mut(),
             )?);
         }
         Ok(decoded_layers)
@@ -1963,6 +1980,7 @@ impl FrameRenderer {
         video: Video<'_>,
         slots: &mut impl Iterator<Item = u32>,
         active_streams: usize,
+        mut reports: Option<&mut InputReports>,
     ) -> Result<DecodedLayer, MediaError> {
         if let TimelineVisualLayer::Matted(TimelineMattedLayer { layer, matte }) = layer {
             let rasters = (authored, resolution);
@@ -1975,6 +1993,7 @@ impl FrameRenderer {
                     video,
                     slots,
                     active_streams,
+                    reports.as_deref_mut(),
                 )
             };
             let mut staged = stage(*layer)?;
@@ -2006,6 +2025,7 @@ impl FrameRenderer {
                     video,
                     slots,
                     active_streams,
+                    reports.as_deref_mut(),
                 )?);
             }
             return Ok(DecodedLayer {
@@ -2062,6 +2082,7 @@ impl FrameRenderer {
                         &input,
                         slot,
                         active_streams,
+                        reports.as_deref_mut(),
                     ),
                     Video::Supplied(frames) => (frames.get(&(key.clone(), at.0)))
                         .cloned()
@@ -2229,6 +2250,7 @@ impl FrameRenderer {
         input: &ResolvedInput,
         slot: u32,
         active_streams: usize,
+        reports: Option<&mut InputReports>,
     ) -> Result<WorkingFrame, MediaError> {
         let _access = if self.inputs.is_none() {
             Some(crate::locator::LocatorAccess::enter(
@@ -2398,7 +2420,7 @@ impl FrameRenderer {
             }
         }
 
-        let frame = self
+        let SourceFrame { frame, counts } = self
             .video_sources
             .get_mut(&slot_key)
             .and_then(|source| {
@@ -2407,6 +2429,21 @@ impl FrameRenderer {
                     .frame_at_or_before_bounded(source_at, self.cache_budget)
             })
             .ok_or_else(|| no_frame(asset, source_at))?;
+        if let Some(reports) = reports
+            && input.converts_hdr_to_sdr()
+        {
+            reports
+                .entry((asset, source_at))
+                .or_insert(InputTransformReport {
+                    asset,
+                    source_frame: source_at,
+                    decoded_pixels: u64::from(frame.width) * u64::from(frame.height),
+                    below_black_channels: counts.below_black_channels,
+                    clipped_channels: counts.clipped_channels,
+                    compressed_pixels: counts.compressed_pixels,
+                    clamped_luma_pixels: counts.clamped_luma_pixels,
+                });
+        }
         self.touch_source(slot_key);
         self.reserve_for(0, None);
         Ok(frame)

@@ -199,6 +199,7 @@ impl FrameRenderer {
             Video::Decode(DecodeStrategy::Seek),
             &mut std::iter::repeat(0),
             1,
+            None,
         )?;
         Ok(Some(StagedClipLayer {
             track_order: clip_track_order(document, layer.clip),

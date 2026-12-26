@@ -17,15 +17,15 @@ use kinewright_core::{
     AudioRepairReport, AudioRepairRequest, BeatStatus, ClipContent, ClipId, CompositeShot,
     DeliveryAudioVerification, DeliveryVerification, DeliveryVerificationRequest, Document,
     EffectId, Export, ExportCancellation, ExportReport, ExportSettings, FrameStamp,
-    LiveAudioChange, LoudnessSnapshot, LoudnessTarget, LutAvailabilityKind, LutAvailabilityStatus,
-    MATTE_COVERAGE_ENCODING, MATTE_COVERAGE_SCALE, MatteParams, MatteProof, MatteProofError,
-    MatteProofMetadata, MediaAsset, MediaAvailabilityKind, MediaAvailabilityStatus,
-    MediaCacheClearResult, MediaCacheFamily, MediaCacheFamilyStatus, MediaCacheInventory,
-    MediaError, MediaEvent, MediaKind, MixLevelReport, MixLevelRequest, MixNoiseProfileRequest,
-    MixPeaks, MixSpectrumReport, MixSpectrumRequest, MixWindowLevelReport, MixWindowRequest,
-    MonitorProof, NoiseProfileReport, Playback, PlaybackState, PlaybackStats, PreviewFrame,
-    ProbeObserver, ProgressSink, Rational, RgbaImage, SceneStatus, SilenceStatus, TimeCode,
-    TimelineBeat, TimelineSceneChange, TimelineSilenceSpan, TimelineTranscriptWord,
+    InputTransformReport, LiveAudioChange, LoudnessSnapshot, LoudnessTarget, LutAvailabilityKind,
+    LutAvailabilityStatus, MATTE_COVERAGE_ENCODING, MATTE_COVERAGE_SCALE, MatteParams, MatteProof,
+    MatteProofError, MatteProofMetadata, MediaAsset, MediaAvailabilityKind,
+    MediaAvailabilityStatus, MediaCacheClearResult, MediaCacheFamily, MediaCacheFamilyStatus,
+    MediaCacheInventory, MediaError, MediaEvent, MediaKind, MixLevelReport, MixLevelRequest,
+    MixNoiseProfileRequest, MixPeaks, MixSpectrumReport, MixSpectrumRequest, MixWindowLevelReport,
+    MixWindowRequest, MonitorProof, NoiseProfileReport, Playback, PlaybackState, PlaybackStats,
+    PreviewFrame, ProbeObserver, ProgressSink, Rational, RgbaImage, SceneStatus, SilenceStatus,
+    TimeCode, TimelineBeat, TimelineSceneChange, TimelineSilenceSpan, TimelineTranscriptWord,
     TranscriptStatus, VisualAssetResult, WORKING_PROOF_ENCODING, WORKING_PROOF_STAGE, WorkingProof,
     WorkingProofMetadata, audio_qc_technical_pass, delivery_audio_exceptions,
     export_lut_preflight_with,
@@ -50,7 +50,7 @@ use crate::{
         AgentJob, AgentWork, CancelOnDrop, JobKind, Lane, Preview, Scene, TransportJob, Wakeup,
         worker_stopped,
     },
-    render::{DecodeStrategy, FrameRenderer, PREVIEW_MAX_WIDTH, RenderScale},
+    render::{DecodeStrategy, FrameRenderer, InputReports, PREVIEW_MAX_WIDTH, RenderScale},
     sha256::source_fingerprint,
     stats::Ack,
     transcript::TranscriptService,
@@ -739,11 +739,12 @@ impl SessionMedia {
         &self,
         document: &Arc<Document>,
         at: TimeCode,
-        measure: bool,
+        measure_domains: bool,
+        inputs: Option<&mut InputReports>,
     ) -> Result<(WorkingProof, Vec<kinewright_core::NodeDomainReport>), MediaError> {
         use kinewright_core::{HDR_WORKING_PROOF_ENCODING, WorkingSpace};
 
-        let frame = (measure
+        let frame = (measure_domains
             && document.color_context.management.working_reference.space == WorkingSpace::Hdr2020)
             .then_some(at.0);
         let mut renderer = self.proof_renderer(document, frame)?;
@@ -755,6 +756,7 @@ impl SessionMedia {
             resolution,
             scale,
             DecodeStrategy::Seek,
+            inputs,
         )?;
         let raster_aspect_millionths = raster_aspect_millionths(image.width, image.height);
         let proof = WorkingProof {
@@ -2533,8 +2535,18 @@ impl Analysis for SessionMedia {
         document: Arc<Document>,
         at: TimeCode,
     ) -> Result<WorkingProof, MediaError> {
-        self.working_proof(&document, at, false)
+        self.working_proof(&document, at, false, None)
             .map(|(proof, _)| proof)
+    }
+
+    fn working_proof_with_inputs_for_document(
+        &self,
+        document: Arc<Document>,
+        at: TimeCode,
+    ) -> Result<(WorkingProof, Option<Vec<InputTransformReport>>), MediaError> {
+        let mut inputs = InputReports::new();
+        let (proof, _) = self.working_proof(&document, at, false, Some(&mut inputs))?;
+        Ok((proof, Some(inputs.into_values().collect())))
     }
 
     fn working_proof_with_domains_for_document(
@@ -2542,7 +2554,7 @@ impl Analysis for SessionMedia {
         document: Arc<Document>,
         at: TimeCode,
     ) -> Result<(WorkingProof, Option<Vec<kinewright_core::NodeDomainReport>>), MediaError> {
-        self.working_proof(&document, at, true)
+        self.working_proof(&document, at, true, None)
             .map(|(proof, rows)| (proof, Some(rows)))
     }
 
