@@ -83,14 +83,17 @@ fn mix_cut(sources: &Sources, doc: &Document) -> Vec<f32> {
         .unwrap()
 }
 
+fn encode_mix(sources: &Sources, doc: &Document, pcm: &[f32]) -> Encoded {
+    let picture = raw_frames((0..doc.duration.0).map(|_| vec![16; WIDTH * HEIGHT]), false);
+    encode_raw(sources, "mix", &picture, pcm, PLAIN)
+}
+
 fn review(
     sources: &Sources,
     doc: &Document,
     expected: &ReviewExpectations,
-    pcm: &[f32],
+    encoded: &Encoded,
 ) -> ReviewCheckReport {
-    let picture = raw_frames((0..doc.duration.0).map(|_| vec![16; WIDTH * HEIGHT]), false);
-    let encoded = encode_raw(sources, "mix", &picture, pcm, PLAIN);
     let _deny = crate::locator::DenyLocatorOpens::enter();
     check_review_artifact(
         &File::open(&encoded.path).unwrap(),
@@ -135,7 +138,8 @@ fn untranscribed_sample_cuts_keep_both_edges_without_borrowing_stream_words() {
     let pcm = mix_cut(&sources, &doc);
     let burst = &pcm[2 * sample_of_frame(60)..2 * sample_of_frame(63)];
     assert!(burst.iter().any(|v| v.abs() > 0.05));
-    let row = review(&sources, &doc, &expected, &pcm).speech;
+    let encoded = encode_mix(&sources, &doc, &pcm);
+    let row = review(&sources, &doc, &expected, &encoded).speech;
     let joins = |row: &ReviewRowReport| {
         let coverage = row
             .coverage
@@ -156,7 +160,7 @@ fn untranscribed_sample_cuts_keep_both_edges_without_borrowing_stream_words() {
 
     expected.speech_windows = inventory(Vec::new(), absent);
     expected.kept_words = inventory(Vec::new(), absent);
-    let row = review(&sources, &doc, &expected, &pcm).speech;
+    let row = review(&sources, &doc, &expected, &encoded).speech;
     assert_eq!(joins(&row), (0, 0));
     assert_pass("no retained words", &row);
 }
@@ -182,12 +186,14 @@ fn sample_gain_keys_over_one_word_are_heard_on_main_and_inside_a_shot() {
     }
     into_shot(&mut doc, &mut expected, |_| {});
     let mut pcm = mix_cut(&sources, &doc);
-    let report = review(&sources, &doc, &expected, &pcm);
+    let encoded = encode_mix(&sources, &doc, &pcm);
+    let report = review(&sources, &doc, &expected, &encoded);
     assert_pass("sample gain", &report.speech);
     assert!(!report.defects.has(gain_changed), "{:?}", report.defects);
 
     pcm[2 * sample_of_us(2_900_000)..2 * sample_of_us(3_300_000)].fill(0.0);
-    let missing = review(&sources, &doc, &expected, &pcm).speech;
+    let encoded = encode_mix(&sources, &doc, &pcm);
+    let missing = review(&sources, &doc, &expected, &encoded).speech;
     assert!(
         missing.has(|k| matches!(k, FindingKind::WordMissing { word_index: 5, .. })),
         "{missing:?}"
@@ -200,7 +206,74 @@ fn static_sample_clip_gains_remain_comparable_on_main_and_inside_a_shot() {
     let (mut doc, mut expected) = sample_cut(&sources, &standard_cut(), &[ClipId(1), ClipId(2)]);
     doc.tracks[0].clips[0].audio_gain_tenth_db = -90;
     into_shot(&mut doc, &mut expected, |_| {});
-    let report = review(&sources, &doc, &expected, &mix_cut(&sources, &doc));
+    let encoded = encode_mix(&sources, &doc, &mix_cut(&sources, &doc));
+    let report = review(&sources, &doc, &expected, &encoded);
     assert_pass("static gain", &report.speech);
     assert!(!report.defects.has(gain_changed), "{:?}", report.defects);
+}
+
+#[test]
+fn a_shot_starts_one_second_into_the_recordings_fade() {
+    let sources = recording("0");
+    let mut longer = standard_cut();
+    longer.parts[1].source.start = 60;
+    longer.frames = 150;
+    let (mut doc, _) = sample_cut(&sources, &longer, &[ClipId(2)]);
+    Operation::EditSampleAudio {
+        clip: ClipId(2),
+        edit: AudioEdit::Shape {
+            fade_in: 0,
+            fade_out: 144_000,
+            gain: Vec::new(),
+        },
+    }
+    .apply(&mut doc)
+    .unwrap();
+    // Showing the last two seconds of the shot restores the standard cut.
+    let (_, mut expected) = frozen(&sources, &standard_cut());
+    expected.segments.retain(|s| s.id.lane == ReviewLane::Audio);
+    into_shot(&mut doc, &mut expected, |_| {});
+    doc.tracks[0].clips[1].source_range.start = TimeCode(30);
+    doc.duration = expected.output_frames;
+    let encoded = encode_mix(&sources, &doc, &mix_cut(&sources, &doc));
+    let report = review(&sources, &doc, &expected, &encoded);
+    assert_pass("cropped fade", &report.speech);
+    assert!(!report.defects.has(gain_changed), "{:?}", report.defects);
+
+    let path = sources.directory.path("resampled.mp4");
+    run_ffmpeg(
+        &[
+            "-i",
+            encoded.path.to_str().unwrap(),
+            "-c:v",
+            "copy",
+            "-ar",
+            "44100",
+            "-c:a",
+            "aac",
+        ],
+        &path,
+    );
+    let timing =
+        crate::inspect_review_output(File::open(&path).unwrap(), &ExportCancellation::default())
+            .unwrap();
+    let report = review(&sources, &doc, &expected, &Encoded { path, timing });
+    assert_eq!(report.speech.result, ReviewRowResult::Unknown);
+    assert!(
+        report.defects.findings.iter().any(|finding| {
+            matches!(finding.kind, FindingKind::SoundNotCompared { .. })
+                && finding.output_us == [2_000_000, 4_000_000]
+        }),
+        "{:?}",
+        report.defects
+    );
+    assert!(
+        report
+            .speech
+            .coverage
+            .iter()
+            .any(|c| c.unit == CoverageUnit::Words && (c.checked, c.expected) == (3, 6)),
+        "{:?}",
+        report.speech
+    );
 }
