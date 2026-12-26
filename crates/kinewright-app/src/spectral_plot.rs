@@ -118,18 +118,23 @@ fn interact(
         return selection.clone();
     }
     ctx.set_cursor_icon(active.cursor());
-    let release = ctx.input(|i| {
+    let finish = ctx.input(|i| {
         i.events.iter().find_map(|event| match event {
+            egui::Event::PointerGone => Some(None),
             egui::Event::PointerButton {
                 button: PointerButton::Primary,
                 pressed: false,
                 pos,
                 ..
-            } => Some(*pos),
+            } => Some(Some(*pos)),
             _ => None,
         })
     });
-    if let Some(pos) = release {
+    if let Some(release) = finish {
+        let Some(pos) = release else {
+            *drag = None;
+            return selection.clone();
+        };
         let next = active.update(axes.point(to_local(pos)), axes.view);
         *drag = None;
         if *selection != next {

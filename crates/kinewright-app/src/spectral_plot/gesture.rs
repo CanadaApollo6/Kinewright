@@ -79,6 +79,14 @@ impl Drag {
         if now == anchor {
             return self.original.clone();
         }
+        let shifted = |edge: u64| {
+            if now.frame >= anchor.frame {
+                edge.saturating_add(now.frame - anchor.frame)
+            } else {
+                edge.saturating_sub(anchor.frame - now.frame)
+            }
+        };
+        let shifted_hz = |edge: u32| (edge + now.hz).saturating_sub(anchor.hz);
         match self.action {
             Action::Draw => {
                 let frames = anchor.frame.min(now.frame)..anchor.frame.max(now.frame);
@@ -91,37 +99,41 @@ impl Drag {
             Action::Move => {
                 let mut next = self.original.clone()?;
                 let length = next.frames.end - next.frames.start;
-                if view.start <= next.frames.start && next.frames.end <= view.end {
-                    let start = if now.frame >= anchor.frame {
-                        next.frames
-                            .start
-                            .saturating_add(now.frame - anchor.frame)
-                            .min(view.end - length)
-                    } else {
-                        next.frames
-                            .start
-                            .saturating_sub(anchor.frame - now.frame)
-                            .max(view.start)
-                    };
-                    next.frames = start..start + length;
-                }
+                // A zoom may have put one edge outside the view. Allow
+                // motion back into view without exposing new source samples
+                // beyond either end of the known range.
+                let start = shifted(next.frames.start).clamp(
+                    view.start.min(next.frames.start),
+                    view.end.max(next.frames.end) - length,
+                );
+                next.frames = start..start + length;
                 let width = next.band_hz.end - next.band_hz.start;
-                let low = (next.band_hz.start + now.hz)
-                    .saturating_sub(anchor.hz)
-                    .min(NYQUIST - width);
+                let low = shifted_hz(next.band_hz.start).min(NYQUIST - width);
                 next.band_hz = low..low + width;
                 Some(next)
             }
             Action::Resize(x, y) => {
                 let mut next = self.original.clone()?;
                 match x {
-                    Some(Edge::Start) => next.frames.start = now.frame.min(next.frames.end - 1),
-                    Some(Edge::End) => next.frames.end = now.frame.max(next.frames.start + 1),
+                    Some(Edge::Start) => {
+                        next.frames.start = shifted(next.frames.start)
+                            .clamp(view.start, next.frames.end.min(view.end) - 1);
+                    }
+                    Some(Edge::End) => {
+                        next.frames.end = shifted(next.frames.end)
+                            .clamp(next.frames.start.max(view.start) + 1, view.end);
+                    }
                     None => {}
                 }
                 match y {
-                    Some(Edge::Start) => next.band_hz.start = now.hz.min(next.band_hz.end - 1),
-                    Some(Edge::End) => next.band_hz.end = now.hz.max(next.band_hz.start + 1),
+                    Some(Edge::Start) => {
+                        next.band_hz.start =
+                            shifted_hz(next.band_hz.start).min(next.band_hz.end - 1);
+                    }
+                    Some(Edge::End) => {
+                        next.band_hz.end =
+                            shifted_hz(next.band_hz.end).clamp(next.band_hz.start + 1, NYQUIST);
+                    }
                     None => {}
                 }
                 Some(next)
