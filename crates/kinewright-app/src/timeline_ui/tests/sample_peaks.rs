@@ -577,75 +577,6 @@ fn invalidating_a_slow_legacy_read_does_not_stack_workers() {
 }
 
 #[test]
-fn studio_renewal_waits_for_the_owner_off_paint_and_discards_a_refusal() {
-    use kinewright_core::{MediaError, MediaSourceOrigin};
-    use kinewright_media::owned_io::ReadAuthority;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let fixtures = crate::studio::tests::fixtures();
-    let context = &fixtures.contexts[0];
-    let asset = &context.document.media_pool[0];
-    let root = TempDirectory::new("timeline-studio-check");
-    let mut retire = Retire::default();
-    let mut app = offscreen(context.document.clone(), &root, &mut retire);
-    let ctx = egui::Context::default();
-    let admitted = context.playback_inputs().unwrap();
-    let weak = Arc::downgrade(&admitted);
-    app.focused_mut().studio.manual_inputs = Some(admitted);
-    let request = |app: &mut KinewrightApp| {
-        full_peaks(app, &ctx, app.focused().analysis().as_ref(), asset, 24_000)
-    };
-    assert!(request(&mut app).is_none());
-    drop(std::mem::take(&mut app.media_workers));
-    let analysis = app.focused().analysis();
-    app.visual_cache.poll_scoped(&ctx, analysis.as_ref());
-    let peaks = request(&mut app).unwrap();
-    drop(analysis);
-
-    let origin = MediaSourceOrigin::new_project();
-    let (started, waiting) = crossbeam_channel::bounded(1);
-    let (release, resume) = crossbeam_channel::bounded(1);
-    let calls = Arc::new(AtomicUsize::new(0));
-    let checked = Arc::clone(&calls);
-    let paint = std::thread::current().id();
-    let authority = ReadAuthority::new(
-        origin.legacy_media().unwrap(),
-        "timeline-renewal".into(),
-        Arc::new(move || {
-            if std::thread::current().id() == paint {
-                checked.fetch_add(1, Ordering::Relaxed);
-                return Ok(());
-            }
-            started.send(()).unwrap();
-            resume.recv_timeout(Duration::from_secs(30)).unwrap();
-            Err(MediaError::MediaAdmissionRequired)
-        }),
-    );
-    let replacement = context
-        .playback_inputs()
-        .unwrap()
-        .with_document(Arc::clone(&app.focused().document))
-        .unwrap()
-        .with_read_authority(authority)
-        .unwrap();
-    app.focused_mut().studio.manual_inputs = Some(Arc::new(replacement));
-    assert!(weak.upgrade().is_none());
-    calls.store(0, Ordering::Relaxed);
-    assert!(request(&mut app).is_none());
-    waiting.recv_timeout(Duration::from_secs(30)).unwrap();
-    assert!(request(&mut app).is_none());
-    release.send(()).unwrap();
-    drop(std::mem::take(&mut app.media_workers));
-    let analysis = app.focused().analysis();
-    app.visual_cache.poll_scoped(&ctx, analysis.as_ref());
-    assert!(request(&mut app).is_none());
-    assert!(!app.visual_cache.has_pending());
-    assert_eq!(Arc::strong_count(&peaks), 1);
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
-    in1_shutdown(&mut app);
-}
-
-#[test]
 fn coarsened_recording_paints_only_the_clicks_inside_the_cut() {
     use kinewright_media::test_support::wav_f32;
     const FRAMES: usize = 12_582_912;
@@ -817,4 +748,78 @@ fn a_trim_reads_its_opening_once_even_if_the_edge_reservation_merges_overview_pe
     assert_eq!((inside.minimum, inside.maximum), (-16_384, 24_576));
     assert!(view.peak(audio, 0..1).is_none());
     in1_shutdown(&mut app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn studio_renewal_waits_for_the_owner_off_paint_and_discards_a_refusal() {
+        use kinewright_core::{MediaError, MediaSourceOrigin};
+        use kinewright_media::owned_io::ReadAuthority;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fixtures = crate::studio::tests::fixtures();
+        let context = &fixtures.contexts[0];
+        let asset = &context.document.media_pool[0];
+        let root = TempDirectory::new("timeline-studio-check");
+        let mut retire = Retire::default();
+        let mut app = offscreen(context.document.clone(), &root, &mut retire);
+        let ctx = egui::Context::default();
+        let admitted = context.playback_inputs().unwrap();
+        let weak = Arc::downgrade(&admitted);
+        app.focused_mut().studio.manual_inputs = Some(admitted);
+        let request = |app: &mut KinewrightApp| {
+            full_peaks(app, &ctx, app.focused().analysis().as_ref(), asset, 24_000)
+        };
+        assert!(request(&mut app).is_none());
+        drop(std::mem::take(&mut app.media_workers));
+        let analysis = app.focused().analysis();
+        app.visual_cache.poll_scoped(&ctx, analysis.as_ref());
+        let peaks = request(&mut app).unwrap();
+        drop(analysis);
+
+        let origin = MediaSourceOrigin::new_project();
+        let (started, waiting) = crossbeam_channel::bounded(1);
+        let (release, resume) = crossbeam_channel::bounded(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let checked = Arc::clone(&calls);
+        let paint = std::thread::current().id();
+        let authority = ReadAuthority::new(
+            origin.legacy_media().unwrap(),
+            "timeline-renewal".into(),
+            Arc::new(move || {
+                if std::thread::current().id() == paint {
+                    checked.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
+                started.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(30)).unwrap();
+                Err(MediaError::MediaAdmissionRequired)
+            }),
+        );
+        let replacement = context
+            .playback_inputs()
+            .unwrap()
+            .with_document(Arc::clone(&app.focused().document))
+            .unwrap()
+            .with_read_authority(authority)
+            .unwrap();
+        app.focused_mut().studio.manual_inputs = Some(Arc::new(replacement));
+        assert!(weak.upgrade().is_none());
+        calls.store(0, Ordering::Relaxed);
+        assert!(request(&mut app).is_none());
+        waiting.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(request(&mut app).is_none());
+        release.send(()).unwrap();
+        drop(std::mem::take(&mut app.media_workers));
+        let analysis = app.focused().analysis();
+        app.visual_cache.poll_scoped(&ctx, analysis.as_ref());
+        assert!(request(&mut app).is_none());
+        assert!(!app.visual_cache.has_pending());
+        assert_eq!(Arc::strong_count(&peaks), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        in1_shutdown(&mut app);
+    }
 }
