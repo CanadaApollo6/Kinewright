@@ -79,6 +79,8 @@ fn hdr_project_can_select_high10_hlg_and_switch_back_to_sdr() {
     assert!(app.export_job.is_none());
     assert_eq!(app.export_dialog.delivery(), MovieDelivery::YoutubeHlg);
     deliver(&mut app, &ctx, &root.path("hlg.mp4"), &hlg);
+    refused_retry(&mut app, source.path());
+    deliver(&mut app, &ctx, &root.path("hlg.mp4"), &hlg);
     for (label, depth) in [
         ("SDR · 10-bit", DeliveryEncodeDepth::Ten),
         ("SDR · 8-bit", DeliveryEncodeDepth::Eight),
@@ -151,6 +153,25 @@ fn review_text(dialog: &mut ExportDialog, project: u64, revision: u64) -> Vec<St
         }
     }
     text
+}
+
+fn refused_retry(app: &mut KinewrightApp, path: &std::path::Path) {
+    let bytes = std::fs::read(path).unwrap();
+    let mut replacement = bytes.clone();
+    replacement[0] ^= 1;
+    std::fs::write(path, replacement).unwrap();
+    app.start_export();
+    assert!(app.export_job.is_none(), "{}", app.status);
+    assert_eq!(app.export_dialog.delivery(), MovieDelivery::YoutubeHlg);
+    assert!(
+        app.export_dialog
+            .current_review(app.focused().id, app.focused().revision.0)
+            .is_none(),
+        "a refused retry must retire the previous movie review"
+    );
+    assert!(app.export_dialog.audio_verification.is_none());
+    assert!(app.export_dialog.audio_report.is_none());
+    std::fs::write(path, bytes).unwrap();
 }
 
 fn deliver(
