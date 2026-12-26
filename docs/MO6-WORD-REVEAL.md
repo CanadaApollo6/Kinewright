@@ -49,8 +49,8 @@ A picked move has four more settings:
 
 An agent uses `set_title_animation` with one of `entrance`, `exit` or `letter_spacing`, and `null`
 to remove it. A move also takes its own offsets for position, scale, rotation, opacity and spread, so
-an agent can make moves that are not in the list. `set_title_param` with `letter_spacing` sets a fixed
-spacing.
+an agent can make moves that are not in the list. The limits of every setting are in the tool's
+description. `set_title_param` with `letter_spacing` sets a fixed spacing.
 
 ### Timing
 
@@ -60,27 +60,40 @@ spacing.
   faster by the same amount until they do. A clip too short even for that shows plain text.
 - **Splits.** Both halves show what they showed before, even when the cut is in the middle of a move.
   `hidden_before` and `hidden_after` hold the frames of the moves that the cut took away. Setting a move
-  again plays it whole from the clip's own end.
+  again plays it whole from the clip's own end. When a cut leaves none of a move in one half, that half
+  loses the move. An agent sees the hidden frames as `frames_cut_before` and `frames_cut_after`.
+- **Edits after a split.** A trim, roll or slide that moves the start of a half plays its entrance from
+  the new start, and one that moves the end plays its exit up to the new end. An insert or an overwrite
+  that cuts a title does the same at the ends it makes. The other end keeps what the split hid, unless the
+  moves no longer fit. Then both play as they do in an uncut title of that length.
 - **Copies of a graphic.** The still part starts after the last unit arrives and ends before the first one
-  leaves, worked out with the copy's own words. A longer name takes longer to arrive.
+  leaves, worked out with the copy's own words and the lines they make at the size of the shot. A longer
+  name takes longer to arrive.
 
 ### Drawing
 
-- A unit moves around its own middle, from where the layout puts it. A title without a move is drawn by
-  the same code as before. A letter that has arrived is drawn exactly as in the plain title.
-- A letter is a grapheme cluster, so a letter and its accents, or the parts of one emoji, move as one.
+- A unit moves around its own middle, from where the layout puts it. A title without a move is drawn as
+  it was before moves were added. A letter that has arrived is drawn exactly as in the plain title.
+- A unit fades as one picture, so letters that overlap do not show through each other.
+- A letter is a grapheme cluster, so a letter and its accents, or the parts of one emoji, move as one. A
+  word too long for its line never breaks inside a cluster.
+- Only the part of a letter inside the picture is drawn, so a very large or far away letter takes no more
+  memory than the picture.
 - The title font is Inter, laid out one character after another from left to right. It does not join or
   reorder letters, so Arabic, Hebrew and Indic text is not set correctly, and characters that Inter lacks
   show as empty boxes. Moves keep each cluster together but do not change that.
-- With letter spacing keys, the font size and the scrim leave room for the widest key, so the block stays
-  still while the letters move. The scrim does not move with the text.
+- With letter spacing keys, the font size and the scrim leave room for the widest and the tightest key, so
+  the block stays still while the letters move. The scrim does not move with the text.
 - Preview, export and the agent's pictures all draw the title that `Title::evaluated_at` returns for the
-  frame. A moving title is drawn again for each frame, and only the latest frame is kept.
+  frame. A moving title is drawn again for each frame, and only the latest frame is kept. Frames between
+  the moves all use one picture.
+- The version review looks for the letters where they are drawn on each frame, and does not look on a
+  frame that draws none. The safe area check reads the text in its place.
 
 ### Saved files
 
 `Title.lettering` holds the spacing, the two moves and the frames a cut hid. A title without them saves as
-it did before. Older versions cannot read a project that uses them.
+it did before. A project that uses them needs project format 2. Older versions cannot read it.
 
 ## Contract
 
@@ -115,4 +128,6 @@ it did before. Older versions cannot read a project that uses them.
 - Media tests compare a revealed raster with the full one, resolve layers for each frame, and compare an
   exported frame with its preview.
 - Agent tests cover the planned keys, refusals, the timeline text and the operation schema.
+- Media tests export titles with each of the seven moves, with and without a scrim, and run the version
+  review on them. Exports with the letters still, missing or in another place on the way fail it.
 - App tests cover the timeline diamonds, deleting a key and the dialog's list of moves.
