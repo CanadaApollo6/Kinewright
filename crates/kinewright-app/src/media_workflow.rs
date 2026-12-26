@@ -14,12 +14,12 @@ use std::{
 
 use eframe::egui;
 use kinewright_core::{
-    Analysis, AssetId, ClipContent, ClipId, ColorStage, Command, CompositeId, Document, EffectId,
-    IncidentCode, IncidentEvidence, IncidentObservation, IncidentSubject, LabelIncident, LutAsset,
-    LutAssetId, MediaAsset, MediaAvailabilityKind, MediaAvailabilityStatus, MediaCacheClearResult,
-    MediaCacheFamily, MediaCacheFamilyStatus, MediaError, MediaKind, MediaSourceFingerprint,
-    Operation, RejectionIncident, RelinkCandidate, ThreePointMode, TimeCode, TimelineRevision,
-    TrackId,
+    Analysis, AssetId, ClipContent, ClipId, ColorStage, Command, CompositeId, Document, Effect,
+    EffectId, IncidentCode, IncidentEvidence, IncidentObservation, IncidentSubject, Keyframe,
+    LUT_ASSET_ID_PARAMETER, LabelIncident, LutAsset, LutAssetId, LutNodeParams, MediaAsset,
+    MediaAvailabilityKind, MediaAvailabilityStatus, MediaCacheClearResult, MediaCacheFamily,
+    MediaCacheFamilyStatus, MediaError, MediaKind, MediaSourceFingerprint, Operation,
+    RejectionIncident, RelinkCandidate, ThreePointMode, TimeCode, TimelineRevision, TrackId,
 };
 use kinewright_media::{LutAssetImport, LutStore};
 
@@ -1845,6 +1845,55 @@ pub(crate) struct LutRestoreResponse {
     pub(crate) result: Result<PathBuf, MediaError>,
 }
 
+/// The binding on the card when the person chose Replace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LutReplacement {
+    clip: ClipId,
+    effect: EffectId,
+    at: TimeCode,
+    pub(crate) asset: LutAssetId,
+    key: Option<Keyframe>,
+}
+
+impl LutReplacement {
+    pub(crate) fn sample(clip: ClipId, effect: &Effect, at: TimeCode) -> Self {
+        // Hold curves extend the first key backwards and the last key forwards.
+        let key = effect
+            .keyframes
+            .get(LUT_ASSET_ID_PARAMETER)
+            .and_then(|curve| {
+                let right = curve.keyframes.partition_point(|key| key.at <= at);
+                curve.keyframes.get(right.saturating_sub(1)).copied()
+            });
+        let asset = key.map_or_else(
+            || LutNodeParams::from_effect(effect).lut_asset_id,
+            |key| LutAssetId(u64::try_from(key.value).unwrap_or_default()),
+        );
+        Self {
+            clip,
+            effect: effect.id,
+            at,
+            asset,
+            key,
+        }
+    }
+
+    fn operation(self, id: LutAssetId) -> Operation {
+        match self.key {
+            Some(key) => Operation::UpsertEffectKeyframe {
+                clip: self.clip,
+                effect: self.effect,
+                name: LUT_ASSET_ID_PARAMETER.into(),
+                key: Keyframe {
+                    value: crate::inspector_ui::lut_asset_parameter_value(id),
+                    ..key
+                },
+            },
+            None => crate::inspector_ui::lut_asset_param_operation(self.clip, self.effect, id),
+        }
+    }
+}
+
 /// Why an import was started, which decides the batch its success submits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LutImportIntent {
@@ -1855,17 +1904,31 @@ pub(crate) enum LutImportIntent {
         stage: ColorStage,
     },
     /// Retarget one existing LUT node onto the imported asset (`Replace…`).
-    Retarget { clip: ClipId, effect: EffectId },
+    Retarget {
+        target: LutReplacement,
+        expected: TimelineRevision,
+    },
     /// Import the external `.cube` a legacy `cube_lut` names, then convert
     /// that node in the same undoable batch (CC4 §9).
     ConvertLegacy { clip: ClipId, effect: EffectId },
 }
 
 impl LutImportIntent {
+    pub(crate) fn command(&self, operations: Vec<Operation>) -> Command {
+        match self {
+            Self::Retarget { expected, .. } => Command::DoBatchIfRevision {
+                expected: *expected,
+                operations,
+            },
+            _ => Command::DoBatch(operations),
+        }
+    }
+
     const fn clip(&self) -> Option<ClipId> {
         match self {
             Self::Apply { clip, .. } => *clip,
-            Self::Retarget { clip, .. } | Self::ConvertLegacy { clip, .. } => Some(*clip),
+            Self::Retarget { target, .. } => Some(target.clip),
+            Self::ConvertLegacy { clip, .. } => Some(*clip),
         }
     }
 }
@@ -1903,7 +1966,12 @@ pub(crate) fn lut_import_operations(
     let id = document
         .next_lut_asset_id()
         .map_err(|error| error.to_string())?;
-    let asset = import.into_lut_asset(id);
+    let mut asset = import.into_lut_asset(id);
+    if let LutImportIntent::Retarget { target, .. } = intent
+        && let Some(previous) = document.lut_asset(target.asset)
+    {
+        asset.authored_space = previous.authored_space;
+    }
     let mut batch = LutImportBatch {
         operations: vec![Operation::AddLutAsset {
             asset: asset.clone(),
@@ -1924,16 +1992,24 @@ pub(crate) fn lut_import_operations(
                 )),
             None => batch.target_lost = Some(format!("clip {clip} no longer exists")),
         },
-        LutImportIntent::Retarget { clip, effect } => {
-            if lut_node_exists(document, *clip, *effect) {
-                batch
-                    .operations
-                    .push(crate::inspector_ui::lut_asset_param_operation(
-                        *clip, *effect, id,
-                    ));
-            } else {
-                batch.target_lost =
-                    Some(format!("effect {effect} on clip {clip} no longer exists"));
+        LutImportIntent::Retarget { target, .. } => {
+            let node = document
+                .clip(target.clip)
+                .and_then(|clip| clip.effects.iter().find(|node| node.id == target.effect));
+            match node {
+                Some(node)
+                    if kinewright_core::is_lut_color_node(&node.name)
+                        && LutReplacement::sample(target.clip, node, target.at) == *target =>
+                {
+                    batch.operations.push(target.operation(id));
+                }
+                Some(_) => return Err("The look changed. Choose Replace again.".into()),
+                None => {
+                    batch.target_lost = Some(format!(
+                        "effect {} on clip {} no longer exists",
+                        target.effect, target.clip
+                    ))
+                }
             }
         }
         LutImportIntent::ConvertLegacy { clip, effect } => {
@@ -2071,13 +2147,6 @@ pub(crate) fn import_realignment_failure(
         })
 }
 
-/// Whether one effect is still on one clip.
-fn lut_node_exists(document: &Document, clip: ClipId, effect: EffectId) -> bool {
-    document
-        .clip(clip)
-        .is_some_and(|clip| clip.effects.iter().any(|node| node.id == effect))
-}
-
 /// The typed human message for one import or restore failure (CC4 §2.5, §7).
 ///
 /// The store and parser errors already carry `code`, the offending 1-based
@@ -2090,11 +2159,12 @@ pub(crate) fn lut_failure_message(path: &Path, error: &MediaError) -> String {
 impl KinewrightApp {
     /// `Replace…` on a missing or changed asset: import a different LUT and
     /// retarget the node that referenced the old one (CC4 §2.3).
-    pub(crate) fn choose_lut_replacement(&mut self, clip: ClipId, effect: EffectId) {
+    pub(crate) fn choose_lut_replacement(&mut self, target: LutReplacement) {
+        let expected = self.focused().revision;
         let Some(path) = choose_lut_file() else {
             return;
         };
-        self.start_lut_import(path, LutImportIntent::Retarget { clip, effect });
+        self.start_lut_import(path, LutImportIntent::Retarget { target, expected });
     }
 
     /// Import the external `.cube` a legacy `cube_lut` names so the conversion
@@ -2274,6 +2344,16 @@ impl KinewrightApp {
         let title = import.title.clone();
         // The clip's own timeline: the person may have stepped out of it.
         let project = &self.projects[project_index];
+        if let LutImportIntent::Retarget { target, expected } = response.intent
+            && project.revision != expected
+        {
+            self.note_observation(IncidentObservation::revision_conflict(
+                IncidentSubject::LutAsset(target.asset),
+                expected,
+                project.revision,
+            ));
+            return;
+        }
         let timeline = response
             .intent
             .clip()
@@ -2311,11 +2391,8 @@ impl KinewrightApp {
             );
             return;
         }
-        if let Err(error) = self.projects[project_index].send_manual_to(
-            timeline,
-            Command::DoBatch(batch.operations),
-            None,
-        ) {
+        let command = response.intent.command(batch.operations);
+        if let Err(error) = self.projects[project_index].send_manual_to(timeline, command, None) {
             // Appendix B row 102.
             self.note_manual_send_error(
                 error,
@@ -3484,13 +3561,25 @@ mod tests {
 
     #[test]
     fn a_replace_registers_the_new_asset_and_retargets_the_node() {
-        let document = import_document(vec![effect(4, "creative_look")]);
+        let mut node = effect(4, "creative_look");
+        node.parameters.insert(
+            LUT_ASSET_ID_PARAMETER.into(),
+            kinewright_core::ParamValue::Integer(1),
+        );
+        let mut document = import_document(vec![node]);
+        document
+            .lut_assets
+            .push(sample_import().into_lut_asset(LutAssetId(1)));
         let batch = lut_import_operations(
             &document,
             sample_import(),
             &LutImportIntent::Retarget {
-                clip: ClipId(10),
-                effect: EffectId(4),
+                target: LutReplacement::sample(
+                    ClipId(10),
+                    &document.tracks[0].clips[0].effects[0],
+                    TimeCode::ZERO,
+                ),
+                expected: TimelineRevision(0),
             },
         )
         .expect("the batch builds");
@@ -3502,7 +3591,7 @@ mod tests {
                 clip: ClipId(10),
                 effect: EffectId(4),
                 name: kinewright_core::LUT_ASSET_ID_PARAMETER.to_owned(),
-                value: kinewright_core::ParamValue::Integer(1),
+                value: kinewright_core::ParamValue::Integer(2),
             }
         );
     }
@@ -3612,8 +3701,12 @@ mod tests {
                 stage: ColorStage::Look,
             },
             LutImportIntent::Retarget {
-                clip: ClipId(10),
-                effect: EffectId(99),
+                target: LutReplacement::sample(
+                    ClipId(10),
+                    &effect(99, "creative_look"),
+                    TimeCode::ZERO,
+                ),
+                expected: TimelineRevision(0),
             },
             LutImportIntent::ConvertLegacy {
                 clip: ClipId(10),

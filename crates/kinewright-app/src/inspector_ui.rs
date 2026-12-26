@@ -26,7 +26,7 @@ use crate::{
     curve_editor_widget::{self, curve_editor},
     display_text::{DETAIL_CHARS, ROW_CHARS, copyable_label, display_text},
     matte_overlay_ui::{MatteHit, MatteTarget},
-    media_workflow::{paint_source_status, source_display_state},
+    media_workflow::{LutReplacement, paint_source_status, source_display_state},
     theme::{self, color, size, space, type_size},
     timeline_ui::{is_internal_marker, linked_members, linked_transition_operations},
     viewer_tool::{ToolChoice, ViewerTool},
@@ -150,7 +150,7 @@ pub(crate) enum LookRequest {
     /// `Locate file…`: hash-checked restore of an asset's store bytes.
     Locate { lut_asset: LutAssetId },
     /// `Replace…`: import a different LUT and retarget this node.
-    Replace { clip: ClipId, effect: EffectId },
+    Replace(LutReplacement),
     /// Open the look browser for one clip, optionally targeting a node.
     Browse {
         clip: ClipId,
@@ -510,7 +510,7 @@ pub(crate) fn lut_asset_param_operation(
 ///
 /// Ids are bounded by `2^53 - 1`, so the saturation is unreachable; it exists
 /// so a hand-built id can never wrap into a different asset.
-fn lut_asset_parameter_value(asset: LutAssetId) -> i64 {
+pub(crate) fn lut_asset_parameter_value(asset: LutAssetId) -> i64 {
     i64::try_from(asset.0).unwrap_or(i64::MAX)
 }
 
@@ -1192,7 +1192,7 @@ impl KinewrightApp {
                 );
             }
             LookRequest::Locate { lut_asset } => self.choose_lut_restore(lut_asset),
-            LookRequest::Replace { clip, effect } => self.choose_lut_replacement(clip, effect),
+            LookRequest::Replace(target) => self.choose_lut_replacement(target),
             LookRequest::Browse { clip, effect } => self.look_browser.open_for(clip, effect),
             LookRequest::ConvertLegacyCube { clip, effect, path } => {
                 self.start_legacy_cube_conversion(clip, effect, path);
@@ -2278,7 +2278,8 @@ fn lut_node_section(
     };
     let params = LutNodeParams::from_effect(effect);
     let hdr = HdrLut::for_node(looks.document, clip, effect, looks.at);
-    let asset_id = hdr.as_ref().map_or(params.lut_asset_id, |lut| lut.asset);
+    let binding = LutReplacement::sample(clip.id, effect, looks.at);
+    let asset_id = binding.asset;
     let asset = looks.document.lut_asset(asset_id);
     let availability = asset.map(|asset| looks.availability.get(&asset.id));
     ui.group(|ui| {
@@ -2357,8 +2358,7 @@ fn lut_node_section(
                 );
                 lut_recovery_banner(
                     ui,
-                    clip,
-                    effect,
+                    binding,
                     asset,
                     availability.flatten(),
                     looks,
@@ -2581,8 +2581,7 @@ const fn input_encoding_label(token: i64) -> &'static str {
 /// references it, with its two typed recovery actions (CC4 §2.3, §7).
 fn lut_recovery_banner(
     ui: &mut egui::Ui,
-    clip: &Clip,
-    effect: &Effect,
+    binding: LutReplacement,
     asset: &LutAsset,
     availability: Option<&LutAvailabilityStatus>,
     looks: &LookInspectorContext<'_>,
@@ -2638,10 +2637,7 @@ fn lut_recovery_banner(
             )
             .clicked()
         {
-            pending.push_look(LookRequest::Replace {
-                clip: clip.id,
-                effect: effect.id,
-            });
+            pending.push_look(LookRequest::Replace(binding));
         }
         if let Some(reason) = &looks.store_unavailable {
             ui.colored_label(color::TEXT_MUTED, reason);

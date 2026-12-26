@@ -4243,7 +4243,10 @@ impl KinewrightApp {
                             |attachment| attachment.manual_refusal_reason().into(),
                         );
                 }
-                Event::RevisionConflict { .. } | Event::QueryResult(_) => {}
+                Event::RevisionConflict { token: None, .. } => {
+                    self.release_lut_import_reservation(project_index);
+                }
+                Event::RevisionConflict { token: Some(_), .. } | Event::QueryResult(_) => {}
             }
         }
         self.forget_dropped_pastes();

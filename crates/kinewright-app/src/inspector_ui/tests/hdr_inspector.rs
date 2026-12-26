@@ -33,6 +33,34 @@ fn frame(
 ) -> (egui::FullOutput, InspectorEdits) {
     let clip = &document.tracks[0].clips[0];
     let kind = ColorNodeKind::from_effect_name(&clip.effects[0].name).unwrap();
+    stage_frame(ctx, document, width, kind.stage(), 0, events)
+}
+
+fn stage_frame(
+    ctx: &egui::Context,
+    document: &Document,
+    width: f32,
+    stage: ColorStage,
+    at: i64,
+    events: Vec<egui::Event>,
+) -> (egui::FullOutput, InspectorEdits) {
+    let clip = &document.tracks[0].clips[0];
+    let availability = document
+        .lut_assets
+        .iter()
+        .filter(|asset| asset.title == "Lost look")
+        .map(|asset| {
+            (
+                asset.id,
+                LutAvailabilityStatus {
+                    kind: LutAvailabilityKind::Missing,
+                    observed_sha256: None,
+                    reason: None,
+                    path: None,
+                },
+            )
+        })
+        .collect();
     let mut edits = InspectorEdits::default();
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
@@ -44,13 +72,13 @@ fn frame(
     };
     let output = ctx.run_ui(input, |ui| {
         let looks = LookInspectorContext {
-            at: TimeCode::ZERO,
+            at: TimeCode(at),
             document,
-            availability: &BTreeMap::new(),
+            availability: &availability,
             qc_clipping: &crate::color_qc_ui::ColorQcNodeClipping::default(),
             store_unavailable: None,
         };
-        color_stage_section(ui, clip, kind.stage(), &looks, &mut edits);
+        color_stage_section(ui, clip, stage, &looks, &mut edits);
     });
     (output, edits)
 }
@@ -447,4 +475,195 @@ fn pre_cc8_document_keeps_sdr_controls_and_integer_edits() {
     let edited = route(&core, type_number(&doc, "Luma low (bp)", "203"));
     assert_eq!(stored_matte(&edited).qualifier.luma_low_bp, 203);
     assert_eq!(undo(&core), doc);
+}
+
+fn look_action(doc: &Document, at: i64, labels: &[&str]) -> LookRequest {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let draw = |events| stage_frame(&ctx, doc, 360.0, ColorStage::Look, at, events);
+    let mut requests = Vec::new();
+    for label in labels {
+        draw(vec![]);
+        let output = draw(vec![]).0;
+        let rows = texts(&output);
+        let pos = rows
+            .iter()
+            .find(|(s, _)| s == label)
+            .unwrap_or_else(|| panic!("{label} missing in {rows:?}"))
+            .1
+            .center();
+        let edits = drag_frames(|events, _| draw(events).1, pos, &[]);
+        requests.extend(edits.into_iter().flat_map(|e| e.look_requests));
+    }
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    requests.pop().unwrap()
+}
+
+fn look_text(doc: &Document, at: i64) -> String {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let output = stage_frame(&ctx, doc, 360.0, ColorStage::Look, at, vec![]).0;
+    theme::painted_text(&output).join("\n")
+}
+
+fn cube() -> kinewright_media::LutAssetImport {
+    let dir = kinewright_media::test_support::TempDirectory::new("hdr-inspector-look");
+    let store = kinewright_media::LutStore::for_project(&dir.path("edit.kinewright")).unwrap();
+    let path = dir.path("identity.cube");
+    std::fs::write(
+        &path,
+        "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n",
+    )
+    .unwrap();
+    store.import_lut_asset(&path).unwrap()
+}
+
+fn submit_look(
+    core: &Core,
+    intent: &crate::media_workflow::LutImportIntent,
+    batch: crate::media_workflow::LutImportBatch,
+) -> Document {
+    assert!(batch.target_lost.is_none());
+    match core.request(intent.command(batch.operations)).unwrap() {
+        kinewright_core::Event::DocumentChanged { doc, .. } => doc.as_ref().clone(),
+        other => panic!("import failed: {other:?}"),
+    }
+}
+
+fn keyed_look() -> Document {
+    let mut first = BuiltinLook::Warm.to_lut_asset(LutAssetId(1));
+    first.title = "First look".into();
+    let mut second = BuiltinLook::Warm.to_lut_asset(LutAssetId(2));
+    second.source = LutAssetSource::Imported {
+        source_path: "missing.cube".into(),
+    };
+    second.title = "Lost look".into();
+    second.authored_space = WorkingSpace::Hdr2020;
+    let mut effect = lut_effect(1, "creative_look", 1, None);
+    let mut keys = step(1, 10, 2);
+    keys.keyframes[1].tangent_in = 17;
+    keys.keyframes[1].tangent_out = -23;
+    keys.keyframes.push(Keyframe {
+        at: TimeCode(20),
+        ..keys.keyframes[0]
+    });
+    effect.keyframes.insert(LUT_ASSET_ID_PARAMETER.into(), keys);
+    let mut doc = look_document(vec![effect], vec![first, second]);
+    doc.color_context = ColorContext::hdr_rec2020();
+    doc.validate().unwrap();
+    doc
+}
+
+#[test]
+fn replace_changes_only_the_displayed_hold_and_undo_restores_the_banner() {
+    let doc = keyed_look();
+    let core = Core::for_test(doc.clone()).unwrap();
+    let before = look_text(&doc, 9);
+    assert!(
+        before.contains("First look") && !before.contains("Replace…"),
+        "{before}"
+    );
+    let missing = look_text(&doc, 15);
+    assert!(
+        missing.contains("Lost look") && missing.contains("Replace…"),
+        "{missing}"
+    );
+    let LookRequest::Replace(target) = look_action(&doc, 15, &["Replace…"]) else {
+        panic!("expected replacement")
+    };
+    let intent = crate::media_workflow::LutImportIntent::Retarget {
+        target,
+        expected: kinewright_core::TimelineRevision(0),
+    };
+    let batch = crate::media_workflow::lut_import_operations(&doc, cube(), &intent).unwrap();
+    let changed = submit_look(&core, &intent, batch);
+    let replaced = look_text(&changed, 15);
+    assert!(
+        replaced.contains("identity") && !replaced.contains("Replace…"),
+        "{replaced}"
+    );
+    assert!(replaced.contains("HDR Rec.2020"));
+    let mut expected = doc.tracks[0].clips[0].effects[0].clone();
+    expected
+        .keyframes
+        .get_mut(LUT_ASSET_ID_PARAMETER)
+        .unwrap()
+        .keyframes[1]
+        .value = 3;
+    assert_eq!(changed.tracks[0].clips[0].effects[0], expected);
+    for at in [9, 20] {
+        assert!(look_text(&changed, at).contains("First look"));
+    }
+    let undone = undo(&core);
+    assert_eq!(undone, doc);
+    assert!(look_text(&undone, 15).contains("Replace…"));
+    assert_eq!(redo(&core), changed);
+    let saved = serde_json::to_vec(&changed).unwrap();
+    assert_eq!(serde_json::from_slice::<Document>(&saved).unwrap(), changed);
+}
+
+#[test]
+fn replace_will_not_change_a_different_binding_or_a_changed_revision() {
+    use crate::media_workflow::{LutImportIntent, lut_import_operations};
+    use kinewright_core::{Command, Event, TimelineRevision};
+    let doc = keyed_look();
+    let LookRequest::Replace(target) = look_action(&doc, 15, &["Replace…"]) else {
+        panic!("expected replacement")
+    };
+    let intent = LutImportIntent::Retarget {
+        target,
+        expected: TimelineRevision(0),
+    };
+    let import = cube();
+    let batch = lut_import_operations(&doc, import.clone(), &intent).unwrap();
+    let mut edited = doc.clone();
+    edited.tracks[0].clips[0].effects[0]
+        .keyframes
+        .insert(LUT_ASSET_ID_PARAMETER.into(), step(1, 11, 2));
+    assert!(lut_import_operations(&edited, import.clone(), &intent).is_err());
+    edited.tracks[0].clips[0].effects[0].keyframes.clear();
+    assert!(lut_import_operations(&edited, import, &intent).is_err());
+
+    let core = Core::for_test(doc.clone()).unwrap();
+    let event = core
+        .request(Command::Do(Operation::ClearEffectKeyframes {
+            clip: ClipId(10),
+            effect: EffectId(1),
+            name: LUT_ASSET_ID_PARAMETER.into(),
+        }))
+        .unwrap();
+    assert!(matches!(event, Event::DocumentChanged { .. }));
+    let event = core.request(intent.command(batch.operations)).unwrap();
+    assert!(matches!(event, Event::RevisionConflict { .. }));
+    assert_eq!(undo(&core), doc);
+}
+
+#[test]
+fn replace_uses_the_held_key_before_the_first_key_and_after_the_last() {
+    use crate::media_workflow::{LutImportIntent, lut_import_operations};
+    let mut doc = keyed_look();
+    let mut keys = step(2, 20, 2);
+    keys.keyframes[0].at = TimeCode(5);
+    doc.tracks[0].clips[0].effects[0]
+        .keyframes
+        .insert(LUT_ASSET_ID_PARAMETER.into(), keys.clone());
+    for (at, index) in [(0, 0), (5, 0), (19, 0), (20, 1), (24, 1)] {
+        let LookRequest::Replace(target) = look_action(&doc, at, &["Replace…"]) else {
+            panic!("expected replacement")
+        };
+        let intent = LutImportIntent::Retarget {
+            target,
+            expected: kinewright_core::TimelineRevision(0),
+        };
+        let batch = lut_import_operations(&doc, cube(), &intent).unwrap();
+        let core = Core::for_test(doc.clone()).unwrap();
+        let changed = submit_look(&core, &intent, batch);
+        let mut expected = keys.clone();
+        expected.keyframes[index].value = 3;
+        assert_eq!(
+            changed.tracks[0].clips[0].effects[0].keyframes[LUT_ASSET_ID_PARAMETER],
+            expected
+        );
+        assert_eq!(undo(&core), doc);
+    }
 }
