@@ -49,8 +49,8 @@ const MAX_PACKETS: usize = 1 << 22;
 const MAX_STORED_BYTES: u64 = 8 * MAX_PACKETS as u64;
 /// What the indexes kept in memory may hold together.
 const MAX_KEPT_BYTES: u64 = 64 * 1024 * 1024;
-/// Packets that may pass before one of them decodes.
-const MAX_SILENT_PACKETS: usize = 1 << 12;
+/// Limit packets without a decoded frame or a timestamp past a filled window.
+pub(super) const MAX_SILENT_PACKETS: usize = 1 << 12;
 /// Entries are allocated, and charged to a certified source, this many at a time.
 const GROWTH: usize = 1 << 16;
 /// How long live playback waits for a count it has just started. Most files

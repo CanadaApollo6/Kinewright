@@ -5805,6 +5805,8 @@ pub(crate) fn selected_audio_stream(
 /// Where a read began, which decides how its first frame is placed.
 enum Begun {
     AtStart,
+    /// An edit from the start without a complete packet clock.
+    Uncounted,
     /// Playback needs the cursor until its first frame. Edits use the
     /// indexed position of each packet for the duration of the block.
     Sought(Option<PacketCursor>),
@@ -5957,14 +5959,12 @@ impl OpenedStream {
         if let Some(run) = options.live {
             // Only frame clips choose between exact and approximate seeks
             // for a whole play. An edit cursor owns its index while charged.
-            let index = if !options.positioned {
-                run.index(path, recording, options.source)
-            } else if self.seek == 0 {
-                INDEXES
+            let index = match (options.positioned, self.seek) {
+                (false, _) => run.index(path, recording, options.source),
+                (true, 0) => INDEXES
                     .start_live(path, recording, options.source)
-                    .unwrap_or_default()
-            } else {
-                INDEXES.live(path, recording, options.source)
+                    .unwrap_or_default(),
+                (true, _) => INDEXES.live(path, recording, options.source),
             };
             packet_index::check_wanted(options.cancel.as_ref())?;
             return Ok((self, index));
@@ -6098,15 +6098,21 @@ impl AudioDecoder {
         }
         // A zero seek can discard codec preroll (including AAC's first
         // overlap frame). Opening at the beginning must decode those packets.
-        let mut begun = Begun::AtStart;
-        if opened.seek != 0 {
-            if options.positioned && index.as_ref().is_some_and(|i| i.is_empty()) {
+        let uncounted = options.positioned && index.as_ref().is_some_and(|i| i.is_empty());
+        let begun = if opened.seek != 0 {
+            if uncounted {
                 return Err(positioned::uncertain());
             }
-            let packets = index.map(|index| PacketCursor::new(index, options.source));
-            begun = Begun::Sought(packets.transpose()?);
+            let packets = index
+                .map(|index| PacketCursor::new(index, options.source))
+                .transpose()?;
             opened.seek(path, output_rate)?;
-        }
+            Begun::Sought(packets)
+        } else if uncounted {
+            Begun::Uncounted
+        } else {
+            Begun::AtStart
+        };
         let OpenedStream {
             input,
             decoder,
@@ -6467,7 +6473,7 @@ impl AudioDecoder {
     ) -> Result<(), MediaError> {
         self.start_resampler(decoded)?;
         let first = match &mut self.begun {
-            Begun::AtStart => None,
+            Begun::AtStart | Begun::Uncounted => None,
             Begun::Sought(packets) => packets
                 .take()
                 .and_then(|packets| packets.end())
