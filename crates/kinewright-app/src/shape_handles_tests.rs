@@ -92,7 +92,6 @@ fn key(at: i64, value: i64) -> Keyframe {
 // The plate moves a quarter of the picture right and turns clockwise at
 // frame 30 (frame 10 of the shape), stretching across and squeezing down.
 fn carried(kind: ShapeKind) -> Bench {
-    let mut bench = bench(kind, &BOX, &[]);
     let mut parent = effect(
         EffectId(1),
         "transform",
@@ -109,6 +108,10 @@ fn carried(kind: ShapeKind) -> Bench {
             motion: None,
         },
     );
+    parented(bench(kind, &BOX, &[]), parent)
+}
+
+fn parented(mut bench: Bench, parent: Effect) -> Bench {
     for operation in [
         Operation::AddEffect {
             clip: PLATE,
@@ -201,6 +204,78 @@ fn a_parented_shape_moves_by_its_body_on_screen() {
     let place = stored(&drawn_shape(&bench), "transform");
     assert_eq!(place.get(X), Some(&250));
     assert_eq!(place.get(Y), Some(&500));
+}
+
+#[test]
+fn a_body_drag_can_cross_more_than_one_frame_in_the_parents_space() {
+    let shape = bench(ShapeKind::Ellipse, &BOX, &[(X, -7_500)]);
+    let parent = effect(EffectId(1), "transform", &[("scale_percent", 50)]);
+    let mut bench = parented(shape, parent);
+    let from = image().center() - egui::vec2(240.0, 0.0);
+    let to = image().center() + egui::vec2(240.0, 0.0);
+    near(layout(&bench).seen(egui::Vec2::ZERO), from);
+    bench.drag(from, to, PICTURE);
+    bench.settle();
+    near(layout(&bench).seen(egui::Vec2::ZERO), to);
+    assert_eq!(stored(&drawn_shape(&bench), "transform")[X], 7_500);
+}
+
+#[test]
+fn a_body_drag_stops_at_the_stored_position_limits() {
+    let shape = bench(ShapeKind::Ellipse, &BOX, &[(X, 7_500), (Y, -7_500)]);
+    let parent = effect(EffectId(1), "transform", &[("scale_percent", 25)]);
+    let mut bench = parented(shape, parent);
+    let from = image().center() + egui::vec2(120.0, -67.5);
+    bench.drag(from, image().center() + egui::vec2(-280.0, 150.0), PICTURE);
+    bench.settle();
+    let place = stored(&drawn_shape(&bench), "transform");
+    assert_eq!([place[X], place[Y]], [-10_000, 10_000]);
+    near(
+        layout(&bench).seen(egui::Vec2::ZERO),
+        image().center() + egui::vec2(-160.0, 90.0),
+    );
+}
+
+fn shift_drag_arrow(bench: &mut Bench, end: f32, by: egui::Vec2, expected: egui::Vec2) {
+    let fixed = spot(bench, Grip::End(-end));
+    let from = spot(bench, Grip::End(end));
+    bench.drag(from, fixed + by, |app, ui| {
+        ui.input_mut(|input| input.modifiers.shift = true);
+        PICTURE(app, ui);
+    });
+    bench.settle();
+    near(spot(bench, Grip::End(-end)), fixed);
+    near(spot(bench, Grip::End(end)), fixed + expected);
+}
+
+#[test]
+fn shift_keeps_a_diagonal_on_screen_under_a_wide_parent() {
+    let shape = bench(ShapeKind::ARROW, &BOX, &[]);
+    let parent = effect(EffectId(1), "transform", &[("scale_x_percent", 200)]);
+    let mut bench = parented(shape, parent);
+    let diagonal = egui::Vec2::splat(120.0);
+    shift_drag_arrow(&mut bench, 1.0, diagonal, diagonal);
+}
+
+#[test]
+fn shift_snaps_a_reframed_arrow_on_screen_under_a_rotated_parent() {
+    let shape = reframed(
+        ShapeKind::ARROW,
+        2_000,
+        &[(TURN, -3_000), ("scale_x_percent", 110)],
+    );
+    let parent = effect(
+        EffectId(1),
+        "transform",
+        &[
+            (TURN, 3_000),
+            ("scale_x_percent", 150),
+            ("scale_y_percent", 75),
+        ],
+    );
+    let mut bench = parented(shape, parent);
+    let diagonal = egui::Vec2::splat(-150.0 / std::f32::consts::SQRT_2);
+    shift_drag_arrow(&mut bench, -1.0, egui::vec2(-120.0, -90.0), diagonal);
 }
 
 #[test]
