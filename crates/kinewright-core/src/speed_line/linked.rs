@@ -16,10 +16,10 @@ struct Leader<'a> {
     duration: i64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Timing {
     Primary,
-    Follower,
+    Follower { first: i64 },
 }
 
 impl Leader<'_> {
@@ -42,11 +42,12 @@ impl Leader<'_> {
         if forward == 0 || forward != direction(&new, lasts) {
             return (at + self.grown()).clamp(1, lasts);
         }
-        let place = source_position_up(&old, at) * forward;
+        let position = |keys: &[Keyframe], at| self.was.anchor(keys, at) * forward;
+        let place = position(&old, at);
         // A held frame is reached once and left later: keep the same distance
         // into it.
         let reached = |keys: &[Keyframe], lasts: i64, place: i64| {
-            first(lasts, |at| source_position_up(keys, at) * forward >= place)
+            first(lasts, |at| position(keys, at) >= place)
         };
         let into = at - reached(&old, self.was.duration, place - NEAR);
         let start = reached(&new, lasts, place - NEAR);
@@ -177,7 +178,18 @@ impl SpeedLine {
                     line.plays_at(0..later, speed)
                         && line.plays_at(later + was.duration..line.duration, speed)
                 });
-                line.change(document, span.clip, remap, speed, Timing::Follower)?
+                // Two plain clips starting together keep their exact first
+                // frames. Drawing the line can round one up a thousandth.
+                let first = if later == 0
+                    && primary.clip.time_remap.is_none()
+                    && span.clip.time_remap.is_none()
+                {
+                    span.clip.source_range.start.0.saturating_mul(MILLI_FRAMES)
+                } else {
+                    remap.position(TimeCode::ZERO)
+                };
+                let timing = Timing::Follower { first };
+                line.change(document, span.clip, remap, speed, timing)?
             };
             let end = to.checked_add(edit.duration).ok_or(OpError::TimeOverflow)?;
             room.place(span, to..end)?;
@@ -206,14 +218,18 @@ impl SpeedLine {
         };
         // A cut between fast frames can change both the first source
         // position and the length of a piece at a constant speed.
-        let fits = |level: &Clip, duration| {
-            remap.position(TimeCode::ZERO)
-                == level.source_range.start.0.saturating_mul(MILLI_FRAMES)
-                && duration == remap.duration
+        let fits = |level: &Clip, duration| match timing {
+            Timing::Primary => true,
+            Timing::Follower { first } => {
+                first == level.source_range.start.0.saturating_mul(MILLI_FRAMES)
+                    && duration == remap.duration
+            }
         };
         let mut duration = document.clip_duration_at_speed(member, speed_percent)?;
         let range = match timing {
-            Timing::Follower if !fits(member, duration) => Some(self.plain_range(member, &remap)?),
+            Timing::Follower { .. } if !fits(member, duration) => {
+                Some(self.plain_range(member, &remap)?)
+            }
             Timing::Primary if member.time_remap.is_some() => self.moved_range(member, &remap)?,
             _ => None,
         };
@@ -223,7 +239,7 @@ impl SpeedLine {
             level.source_range = range;
             level.time_remap = None;
             duration = document.clip_duration_at_speed(&level, speed_percent)?;
-            if timing == Timing::Follower && !fits(&level, duration) {
+            if !fits(&level, duration) {
                 return Ok(Change::remapped(clip, remap));
             }
             operations.push(Operation::SetClipTimeRemap { clip, remap });
@@ -288,6 +304,13 @@ impl SpeedLine {
         Ok((!same).then_some(range))
     }
 
+    /// A cut and the piece starting there share the position playback reaches,
+    /// even when the last point runs past the end of the source.
+    fn anchor(&self, keys: &[Keyframe], at: i64) -> i64 {
+        let place = source_position_up(keys, at);
+        self.end.map_or(place, |end| place.min(end - 1))
+    }
+
     /// The clip used to start `later` frames before its leader. Its new span
     /// is relative to the leader's start. Only their overlap shares a speed.
     fn following(&self, leader: &Leader<'_>, later: i64, now: Range<i64>) -> TimeRemap {
@@ -295,8 +318,8 @@ impl SpeedLine {
         let (starts_early, ends_late) = (later > 0, self.duration + -later > lasted);
         // The first moment both play, where they are in step.
         let meets = (-later).max(0);
-        let from = source_position_up(&leader.was.keys(), meets);
-        let here = source_position_up(&self.keys(), meets + later);
+        let from = leader.was.anchor(&leader.was.keys(), meets);
+        let here = self.anchor(&self.keys(), meets + later);
         let mapped = |place: i64| {
             let (ours, theirs) = (self.source_rate, leader.now.source_rate);
             let moved = i128::from(place - from)
