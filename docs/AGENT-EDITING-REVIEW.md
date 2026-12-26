@@ -587,9 +587,10 @@ For masks and colour windows, changes to clip or effect activation, spatial
 transitions, bypass or matte settings can also block corrections. Check
 whether another mask on the clip has taken over, or whether the matte's
 enable switch, window count or mix changed. Animating the count can hide
-a window without deleting its keys. Detach all linked windows on a colour
-node before resetting the node or removing a window. Removing one
-renumbers the windows that follow it.
+a window without deleting its keys. Before removing a window, detach all
+linked windows on that mask or colour node. Removing a window renumbers
+the ones that follow it. Detach linked windows before resetting a colour
+node, too.
 
 Moving, trimming or removing the source stops reuse, even if the trim falls
 outside the tracked range. Changing the source's speed, framing, enabled

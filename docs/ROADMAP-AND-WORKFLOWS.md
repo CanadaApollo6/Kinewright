@@ -873,8 +873,8 @@ Depth and cameras are still planned.
 | MO1 — Keyframes, transform, stills, enable | Single-key upsert/remove; full `transform`; keep-outside video survival; per-effect `enabled` + clip enable; copy/paste attributes; keyframe editor with lanes and opacity rubber band; scale-to-frame; stills; motion planner; pure kernels with a stage-0 Kani probe | A push-in survives trim-in-then-out; split copies keys; Ken Burns renders (lavapipe); probe verdict recorded; served quad unchanged |
 | MO2 — Blend, adjustment, transitions, solids, solo | Per-clip blend modes through the sub-composite pass; adjustment clips; push/slide/wipe transitions; solids; `preview_solo` as an image-returning registry capability; CPU-reference twins; fps/VRAM budget | Normal bit-identical on both lanes; other modes match CPU twins; adjustment equals the hand-computed stack; transitions resolve midpoints; adjustment solo is a before/after pair; served quad unchanged |
 | **MO3 — Composite shots (built)**, designed as “compound clips” | `CompositeShot` table with unique IDs and cycle validation; opening a shot swaps its timeline into the document; nested frame mapping; audio mixdown; make/break with step in/out; multi-select on the timeline | No golden byte changes; a nest renders as its flat equivalent (both lanes); mixdown nulls; plays on the main timeline as smoothly as the flat equivalent, without a proxy; served quad unchanged |
-| MO4 — Speed ramps and time remap | `ClipTimeMap`; `Clip.time_remap` with keep-outside survival; Nearest/Blend sampling; rubber-band retime editor; budgeted `plan_speed_ramp` | Ramps hold endpoints across trims; reverse mirrors the source walk; Hold-vs-Hide differ at the boundary; pinned blend-vs-nearest diff; served quad unchanged |
-| MO5 — Mattes and keys | [Track mattes, multi-window masks and screen keying](MO5-MATTES-AND-KEYS.md). `track_mask_region` plans centre keys for one window, one key per trusted sample. | Matte containment on both lanes; track mattes match references; tracked mask holds with pinned occlusion behaviour; served quad unchanged |
+| MO4 — Speed ramps and time remap | [Speed curves](MO4-SPEED-RAMPS.md) on the timeline, freezes, reverse playback, nearest-frame and blended sampling, and `plan_speed_ramp` | Trims retain keys outside the cut. Reverse plays the source pictures in reverse order. Curves stay within the source. Compare blended and nearest-frame output against reference frames. The served tool list stays unchanged. |
+| MO5 — Mattes and keys | [Track mattes, multi-window masks and screen keying](MO5-MATTES-AND-KEYS.md). `track_mask_region` plans centre keys for one window, one key per trusted sample. | Check matte boundaries on both render paths and compare track mattes against references. A window on a saved track holds its last trusted centre when the subject disappears. The mask planner refuses an unreliable track. The served tool list stays unchanged. |
 | MO6 — Behaviors, titles and templates | Ready-made graphics, behaviours, motion and effect presets, entrances and exits that survive trims, Bézier handles, a whole-word typewriter move, title alignment and independent copies of title shots with named fields. Animate by letter, word or line. Export a clip or composite shot as a transparent PNG sequence. | Animated lower thirds render on both lanes. Templates preserve field bindings. Presets keep key values and fit timing on trims. Behaviours match their keyframed versions. Built-ins match pinned renders. The served tool list stays unchanged. |
 | MO7 — Workflow evaluation | Scenario authority with synthetic sources, technical gates as ordinary tests on both CI operating systems, scripted agent and person paths, a motion-workflow eval suite with blinded review, the IN3 post-render cut-boundary self-check over every scenario output, and an adversarial critic pass with timecoded evidence | All gates green on both OSes with lanes named; every workflow completable by agent and by hand; budgets green; human reviewer left only creative questions |
 | MO8 — Attach to a track | Editable position, scale, rotation and path corrections. Named tracks link graphics, masks and colour windows. | A rendered callout follows its subject through a zoom and turn. A correction updates all linked targets after reopening. Detached targets keep their keys. One undo restores the shot. |
@@ -902,12 +902,14 @@ out not to be enough).
 - `preview_solo`: one clip, compound, or adjustment rendered over its
   active window, returned as an image plus sampling-report JSON; an
   adjustment solo is a before/after pair (shipped in MO2).
-- `plan_motion`, `plan_speed_ramp`, `plan_track_mask`,
-  `plan_title_animation`: revision-gated, evidence-only proposals
-  returning exact operations within a pinned byte budget, never applying
-  them; key emitters decimate within tolerance and summarize curves.
-- Single-key upsert/remove and the retime/matte/template mutators arrive
-  as generated operations through the unchanged compact runtime.
+- `plan_motion`, `plan_speed_ramp` and `track_mask_region` propose edits
+  against a project revision. Each returns the operations for review within
+  a byte budget. Applying them is a separate step.
+- `track_mask_region` keeps one centre key per trusted sample. Reducing
+  that count within a tracking tolerance remains future work.
+- `set_title_animation` edits an entrance, exit or letter spacing. Like edits
+  to individual keys, speed curves and masks, it goes through the existing
+  operation interface.
 
 Analysis tools do not mutate. Plan tools return the exact operations they
 intend to apply and require the project revision they analyzed. Proof
