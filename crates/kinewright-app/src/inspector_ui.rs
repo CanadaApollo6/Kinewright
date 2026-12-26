@@ -14,9 +14,9 @@ use kinewright_core::{
     Marker, MarkerId, MatteParams, MatteQualifierParams, MatteWindowParams, MediaKind, Operation,
     ParamValue, ResolvedCurves, TITLE_COLORS, TITLE_FONT_SIZES, TITLE_MAX_WORDS,
     TRANSITION_DESCRIPTORS, TimeCode, Title, TitleAlignment, TitlePosition, TrackKind, Transition,
-    color_node_inactive_reason, effect_compatibility_stage, envelope_coalesce_key, is_audio_effect,
-    is_hold_only_parameter, is_legacy_display_effect, is_lut_color_node,
-    is_matte_capable_color_node, is_matte_parameter,
+    WorkingReference, WorkingSpace, color_node_inactive_reason, effect_compatibility_stage,
+    envelope_coalesce_key, is_audio_effect, is_hold_only_parameter, is_legacy_display_effect,
+    is_lut_color_node, is_matte_capable_color_node, is_matte_parameter,
 };
 use kinewright_media::BuiltinLook;
 
@@ -33,6 +33,7 @@ use crate::{
 };
 
 mod color_keys;
+mod hdr;
 pub(crate) mod key_card;
 pub(crate) mod mask_card;
 mod motion_graph;
@@ -3285,14 +3286,7 @@ fn matte_section(
             ui.colored_label(color::TEXT_MUTED, "Secondary");
         })
         .body(|ui| {
-            matte_section_body(
-                ui,
-                clip,
-                effect,
-                &params,
-                document.has_linked_windows(clip.id, effect.id),
-                pending,
-            );
+            matte_section_body(ui, clip, effect, &params, document, pending);
         });
     if matte_section_is_open(ui, id) {
         let node = MatteTarget::new(clip.id, effect.id);
@@ -3328,9 +3322,11 @@ fn matte_section_body(
     clip: &Clip,
     effect: &Effect,
     params: &MatteParams,
-    linked_windows: bool,
+    document: &Document,
     pending: &mut InspectorEdits,
 ) {
+    let linked_windows = document.has_linked_windows(clip.id, effect.id);
+    let reference = document.color_context.management.working_reference;
     ui.colored_label(
         color::TEXT_MUTED,
         "Gates this correction only. The layer Mask (layer alpha) is a compositing operation and \
@@ -3338,7 +3334,12 @@ fn matte_section_body(
     );
     let mut enabled = params.is_enabled();
     if ui
-        .checkbox(&mut enabled, "Enable matte")
+        .add_enabled(
+            enabled
+                || !params.qualifier.is_enabled()
+                || !hdr::skin_unavailable(reference.space, effect, params),
+            egui::Checkbox::new(&mut enabled, "Enable matte"),
+        )
         .on_hover_text(MATTE_HOLD_ONLY_NOTE)
         .changed()
     {
@@ -3405,7 +3406,7 @@ fn matte_section_body(
         );
     }
 
-    matte_qualifier_rows(ui, clip, effect, params, pending);
+    matte_qualifier_rows(ui, clip, effect, params, reference, pending);
 
     let mut invert = params.is_inverted();
     if ui
@@ -3642,12 +3643,32 @@ fn matte_integer_control(
         &mut edited,
         |field| field.range(matte_parameter_range(effect, name, value)),
     ));
+    record_matte_edit(
+        &response,
+        clip,
+        effect.id,
+        name,
+        (value, edited),
+        coalesce_key,
+        pending,
+    );
+}
+
+fn record_matte_edit(
+    response: &egui::Response,
+    clip: ClipId,
+    effect: EffectId,
+    name: &str,
+    (value, edited): (i64, i64),
+    coalesce_key: &str,
+    pending: &mut InspectorEdits,
+) {
     if response.drag_started() {
         pending.begin_gesture();
     }
-    if relative_value_changed(&response) {
-        let operation = effect_param_operation(clip, effect.id, name, edited);
-        if is_live_drag(&response) {
+    if relative_value_changed(response) {
+        let operation = effect_param_operation(clip, effect, name, edited);
+        if is_live_drag(response) {
             pending.push_live_value(operation, coalesce_key.to_owned(), edited == value);
         } else {
             pending.push_value(operation, edited == value);
@@ -3661,13 +3682,17 @@ fn matte_qualifier_rows(
     clip: &Clip,
     effect: &Effect,
     params: &MatteParams,
+    reference: WorkingReference,
     pending: &mut InspectorEdits,
 ) {
     let qualifier = params.qualifier;
     ui.horizontal_wrapped(|ui| {
         let mut enabled = qualifier.is_enabled();
         if ui
-            .checkbox(&mut enabled, "Qualifier (HSL)")
+            .add_enabled(
+                enabled || !hdr::skin_unavailable(reference.space, effect, params),
+                egui::Checkbox::new(&mut enabled, "Qualifier (HSL)"),
+            )
             .on_hover_text(
                 "Judged on the value entering this node, in the grade709 encoding (CC5 §2.4).",
             )
@@ -3680,17 +3705,6 @@ fn matte_qualifier_rows(
                 i64::from(enabled),
             ));
         }
-        if ui
-            .small_button("Reset qualifier")
-            .on_hover_text("Return every qualifier control to its neutral.")
-            .clicked()
-        {
-            pending.extend(matte_qualifier_operations(
-                clip.id,
-                effect.id,
-                &MatteQualifierParams::NEUTRAL,
-            ));
-        }
         if qualifier.hue_leg_disabled() {
             ui.colored_label(
                 color::TEXT_MUTED,
@@ -3698,6 +3712,34 @@ fn matte_qualifier_rows(
             );
         }
     });
+    ui.horizontal_wrapped(|ui| {
+        hdr::preset(ui, reference.space, clip.id, effect, params, pending);
+        if ui
+            .small_button("Reset qualifier")
+            .on_hover_text("Return every qualifier control to its neutral.")
+            .clicked()
+        {
+            if params.domain_token != 0 {
+                pending.push(effect_param_operation(
+                    clip.id,
+                    effect.id,
+                    "matte_domain_token",
+                    0,
+                ));
+            }
+            pending.extend(matte_qualifier_operations(
+                clip.id,
+                effect.id,
+                &MatteQualifierParams::NEUTRAL,
+            ));
+        }
+    });
+    let mut labels = MATTE_QUALIFIER_LABELS;
+    let mut groups = ["Hue", "Saturation", "Luma"];
+    if reference.space == WorkingSpace::Hdr2020 {
+        groups[2] = "Luma · neutral reference";
+        labels[6..].copy_from_slice(&["Low (nits)", "High (nits)", "Softness (selector bp)"]);
+    }
     let values = [
         qualifier.hue_center_cd,
         qualifier.hue_width_cd,
@@ -3712,18 +3754,23 @@ fn matte_qualifier_rows(
     for (index, ((name, label), value)) in MATTE_QUALIFIER_PARAMETERS
         .iter()
         .skip(1)
-        .zip(MATTE_QUALIFIER_LABELS)
+        .zip(labels)
         .zip(values)
         .enumerate()
     {
         if index % 3 == 0 {
             ui.label(
-                egui::RichText::new(["Hue", "Saturation", "Luma"][index / 3])
+                egui::RichText::new(groups[index / 3])
                     .size(type_size::CAPTION)
                     .strong(),
             );
         }
         ui.horizontal(|ui| {
+            if reference.space == WorkingSpace::Hdr2020 && matches!(index, 6 | 7) {
+                ui.label(label);
+                hdr::endpoint(ui, reference, clip.id, effect, name, value, pending);
+                return;
+            }
             matte_integer_control(
                 ui,
                 clip.id,
@@ -11254,7 +11301,7 @@ mod tests {
         let params = MatteParams::from_effect(effect);
         let mut edits = InspectorEdits::default();
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            matte_section_body(ui, clip, effect, &params, false, &mut edits);
+            matte_section_body(ui, clip, effect, &params, &Document::default(), &mut edits);
         });
         assert!(
             edits.operations().is_empty(),

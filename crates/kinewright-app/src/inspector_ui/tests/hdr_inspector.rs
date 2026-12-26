@@ -1,5 +1,7 @@
+use super::super::review_c2_inspector::{drag_frames, route, texts, undo};
 use super::*;
 use kinewright_core::{ColorContext, WorkingSpace};
+use kinewright_project::operation_actor::Core;
 
 fn hdr(name: &str) -> Document {
     let mut document = matte_document(name);
@@ -103,9 +105,6 @@ fn hdr_lut_card_distinguishes_wrap_and_placement() {
     assert!(text.contains("HDR Rec.2020 · display709"), "{text}");
     assert!(!text.contains("2020 → 709 → 2020"));
 }
-
-use super::super::review_c2_inspector::{drag_frames, route, texts, undo};
-use kinewright_project::operation_actor::Core;
 
 fn control(ctx: &egui::Context, doc: &Document, label: &str, value: bool) -> egui::Pos2 {
     let (output, edits) = frame(ctx, doc, 300.0, vec![]);
@@ -311,5 +310,56 @@ fn imported_luts_identify_placement_and_skip_conversions_when_inactive() {
                 "{text}"
             );
         }
+    }
+}
+
+#[test]
+fn a_parked_skin_qualifier_cannot_be_switched_on_in_hdr() {
+    let mut doc = hdr("primary_correction");
+    apply(
+        &mut doc,
+        &[
+            effect_param_operation(ClipId(10), EffectId(1), "matte_domain_token", 1),
+            effect_param_operation(ClipId(10), EffectId(1), MATTE_ENABLED_PARAMETER, 1),
+        ],
+        "inactive SDR preset",
+    );
+    assert!(labels(&doc).contains("Skin preset · SDR only"));
+    assert!(
+        press(&doc, "Qualifier (HSL)")
+            .iter()
+            .all(|edit| edit.operations.is_empty())
+    );
+    let core = Core::for_test(doc.clone()).unwrap();
+    let reset = route(&core, press(&doc, "Reset qualifier"));
+    assert_eq!(stored_matte(&reset).domain_token, 0);
+    let enabled = route(&core, press(&reset, "Qualifier (HSL)"));
+    assert!(stored_matte(&enabled).qualifier.is_enabled());
+    assert_eq!(undo(&core), reset);
+    assert_eq!(undo(&core), doc);
+}
+
+#[test]
+fn reference_changes_relabel_the_same_codes_without_writing_them() {
+    let mut doc = hdr("primary_correction");
+    apply(
+        &mut doc,
+        &[effect_param_operation(
+            ClipId(10),
+            EffectId(1),
+            "matte_luma_low_basis_points",
+            5264,
+        )],
+        "stored reference white",
+    );
+    let ctx = inspector(&doc, 300.0);
+    for (peak, expected) in [(1000, 203.0), (4000, 538.24), (1000, 203.0)] {
+        doc.color_context.management.working_reference.peak_nits = peak;
+        let (output, edits) = frame(&ctx, &doc, 300.0, vec![]);
+        assert!(edits.operations.is_empty());
+        let text = theme::painted_text(&output);
+        let i = text.iter().position(|s| s == "Low (nits)").unwrap();
+        let value: f32 = text[i + 1].parse().unwrap();
+        assert!((value - expected).abs() < 0.05, "{peak} {value}");
     }
 }
