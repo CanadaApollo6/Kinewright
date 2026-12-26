@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use kinewright_core::{
     AutomationCurve, BlendMode, ClipId, Document, Effect, EffectId, Keyframe,
     KeyframeInterpolation, OpError, Operation, ParamValue, SolidColor, TimeCode, Track, TrackId,
-    TrackKind, effect_descriptor, is_hold_only_parameter, unkeyed_picture,
+    TrackKind, effect_descriptor, is_hold_only_parameter, over_white, unkeyed_picture,
 };
 
 const CLIP: ClipId = ClipId(1);
@@ -147,15 +147,65 @@ fn a_colour_is_picked_from_the_clip_with_nothing_hiding_it() {
     }
     .apply(&mut document)
     .unwrap();
+    let off = AutomationCurve {
+        keyframes: vec![Keyframe {
+            at: TimeCode(0),
+            value: 0,
+            interpolation: KeyframeInterpolation::Hold,
+            tangent_in: 0,
+            tangent_out: 0,
+        }],
+        motion: None,
+    };
+    let clip = document.clip(CLIP).unwrap().id;
+    for operation in [
+        Operation::SetClipEnabled {
+            clip,
+            enabled: false,
+        },
+        Operation::SetClipEnabledCurve {
+            clip,
+            curve: Some(off),
+        },
+    ] {
+        operation.apply(&mut document).unwrap();
+    }
     let before = document.clone();
     let shown = unkeyed_picture(&document, CLIP).unwrap();
     assert_eq!(document, before);
     shown.validate().unwrap();
     let clip = shown.clip(CLIP).unwrap();
     assert!(clip.enabled && clip.blend_mode == BlendMode::Normal);
+    // A clip that is switched off is shown to pick from all the same.
+    assert_eq!(clip.enabled_curve, None);
     let on: Vec<_> = clip.effects.iter().map(|effect| effect.enabled).collect();
     assert_eq!(on, [false, false, false, true, true]);
     assert!(!shown.clip(ClipId(2)).unwrap().enabled);
     assert_eq!(shown.duration, document.duration);
     assert!(unkeyed_picture(&document, ClipId(9)).is_none());
+}
+
+/// White goes under everything for as long as the project lasts, and what was
+/// there keeps its place.
+#[test]
+fn white_goes_under_the_whole_project() {
+    let document = document(Vec::new());
+    let lit = over_white(&document).unwrap();
+    lit.validate().unwrap();
+    assert_eq!(lit.tracks[1..], document.tracks[..]);
+    assert_eq!(lit.duration, document.duration);
+    let [white] = &lit.tracks[0].clips[..] else {
+        panic!("one clip: {:?}", lit.tracks[0]);
+    };
+    let colour = SolidColor {
+        r: 255,
+        g: 255,
+        b: 255,
+    };
+    assert_eq!(white.content, kinewright_core::ClipContent::Solid(colour));
+    assert_eq!(white.timeline_start, TimeCode(0));
+    assert_eq!(lit.clip_duration(white).unwrap(), document.duration);
+    // Nothing on the timeline is nothing to put white under.
+    let empty = Document::default();
+    assert_eq!(over_white(&empty).unwrap(), empty);
 }

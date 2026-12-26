@@ -3,7 +3,10 @@
 //! `method_token` 0 is the original key, by distance from a colour. 1 measures
 //! how much of the screen's light each pixel holds and takes that light out.
 
-use crate::{BlendMode, ClipId, Document, Effect, EffectParameterDescriptor, EffectUniform};
+use crate::{
+    BlendMode, ClipId, Document, Effect, EffectParameterDescriptor, EffectUniform, OpError,
+    Operation, SolidColor, TimeCode, Track, TrackId, TrackKind,
+};
 
 /// 0 keys by distance from a colour, 1 takes a lit screen out.
 pub const KEY_METHOD_PARAMETER: &str = "method_token";
@@ -86,7 +89,8 @@ pub fn is_screen_color(rgb: [u8; 3]) -> bool {
 
 /// A copy of the project that shows one clip's own picture where it stands,
 /// with nothing hiding any of it: what a key on that clip looks at, to pick a
-/// colour from. `None` when the project has no such clip.
+/// colour from. A clip that is switched off is shown too. `None` when the
+/// project has no such clip.
 #[must_use]
 pub fn unkeyed_picture(document: &Document, clip: ClipId) -> Option<Document> {
     document.clip(clip)?;
@@ -97,6 +101,8 @@ pub fn unkeyed_picture(document: &Document, clip: ClipId) -> Option<Document> {
             candidate.enabled_curve = None;
             continue;
         }
+        candidate.enabled = true;
+        candidate.enabled_curve = None;
         candidate.blend_mode = BlendMode::Normal;
         candidate.track_matte = None;
         candidate.transition_in = None;
@@ -108,6 +114,46 @@ pub fn unkeyed_picture(document: &Document, clip: ClipId) -> Option<Document> {
         }
     }
     Some(shown)
+}
+
+/// The same project with white behind everything, where an empty timeline is
+/// black. What shines through tells how much of a picture is there.
+///
+/// # Errors
+/// Returns an error when the project has no number left for a track or a clip.
+pub fn over_white(document: &Document) -> Result<Document, OpError> {
+    let mut lit = document.clone();
+    if lit.duration <= TimeCode::ZERO {
+        return Ok(lit);
+    }
+    let last = lit.every_track().map(|track| track.id.0).max();
+    let id = TrackId(
+        last.unwrap_or(0)
+            .checked_add(1)
+            .ok_or(OpError::TimeOverflow)?,
+    );
+    let track = Track {
+        id,
+        kind: TrackKind::Video,
+        name: None,
+        sync_lock: true,
+        clips: Vec::new(),
+    };
+    Operation::AddTrack { track }.apply(&mut lit)?;
+    Operation::AddSolidClip {
+        track: id,
+        timeline_start: TimeCode::ZERO,
+        duration: lit.duration,
+        color: SolidColor {
+            r: 255,
+            g: 255,
+            b: 255,
+        },
+    }
+    .apply(&mut lit)?;
+    let track = lit.tracks.pop().ok_or(OpError::MissingTrack(id))?;
+    lit.tracks.insert(0, track);
+    Ok(lit)
 }
 
 fn hides_picture(effect: &Effect) -> bool {
