@@ -4926,6 +4926,29 @@ mod tests {
     }
 
     #[test]
+    fn cc8_input_proof_skips_ordinary_sdr_sources() {
+        initialize_ffmpeg().unwrap();
+        let media = matte_source("cc8-sdr-input");
+        let document = matte_document(&media, vec![]);
+        let engine = FfmpegMediaEngine::new_with_test_data_dir(
+            fallback_gpu().context(),
+            TempDirectory::new("cc8-sdr-input-engine"),
+        )
+        .unwrap()
+        .into_legacy_fixture();
+        let (proof, rows) = engine
+            .working_proof_with_inputs_for_document(Arc::clone(&document), TimeCode::ZERO)
+            .unwrap();
+        assert_eq!(rows, Some(vec![]));
+        assert_eq!(
+            proof,
+            engine
+                .working_proof_for_document(document, TimeCode::ZERO)
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn cc8_working_proof_identifies_the_composited_signal_before_monitor_conversion() {
         use kinewright_core::{ColorContext, HDR_WORKING_PROOF_ENCODING};
 

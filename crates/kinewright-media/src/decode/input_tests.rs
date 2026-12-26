@@ -685,3 +685,5 @@ fn pq_overflow_never_enters_the_cache_and_carries_source_frame_identity() {
     } if location.asset == Some(asset.id) && location.frame == Some(TimeCode(1))));
     assert!(!cache.contains(TimeCode(1)));
 }
+
+mod proofs;
