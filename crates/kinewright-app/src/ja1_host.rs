@@ -1058,6 +1058,36 @@ impl HostAttachment {
         Ok(reply)
     }
 
+    /// Only the foreground action worker confirms the grant. Reusing the exact
+    /// operation asks the writer to read the take without issuing another lease.
+    pub(super) fn confirm_voice_take(&self, reply: &mut HostReply) -> Result<(), BundleError> {
+        let Some((operation, command @ HostCommand::PrepareVoiceTake { .. })) =
+            &self.pending_operation
+        else {
+            return Ok(());
+        };
+        if !reply.status.retention_proven || reply.error.is_some() {
+            return Ok(());
+        }
+        let current = self.send_operation(command.clone(), *operation)?;
+        if !current.status.retention_proven {
+            *reply = current;
+            return Ok(());
+        }
+        if current.error.is_some()
+            || current.manual_lease != reply.manual_lease
+            || current.manual_inputs != reply.manual_inputs
+            || current.owned_media != reply.owned_media
+            || current.owned_voice_take != reply.owned_voice_take
+            || current.status.playback_scope != reply.status.playback_scope
+            || current.status.project_id != reply.status.project_id
+            || current.status.association != reply.status.association
+        {
+            return Err(BundleError::HistoryChanged);
+        }
+        Ok(())
+    }
+
     pub(super) fn voice_take_batch(
         &self,
         reply: &HostReply,

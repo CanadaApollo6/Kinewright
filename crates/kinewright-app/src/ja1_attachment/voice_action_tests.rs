@@ -187,7 +187,7 @@ fn change_staged_take(project: &std::path::Path) {
 fn check_changed_take(lost_reply: bool) {
     let (_temp, mut app, target) = fixture(true);
     let before = document(&app);
-    let history = app.owner.core().export_history().unwrap();
+    let history = serde_json::to_value(app.owner.core().export_history().unwrap()).unwrap();
     let project = app.project_path().unwrap();
     let proxy = lost_reply.then(|| {
         app.host
@@ -208,7 +208,10 @@ fn check_changed_take(lost_reply: bool) {
     }
     app.poll_host();
     assert!(app.read_only());
-    assert_eq!(app.owner.core().export_history().unwrap(), history);
+    assert_eq!(
+        serde_json::to_value(app.owner.core().export_history().unwrap()).unwrap(),
+        history
+    );
     assert!(app.imported_media.is_none());
     assert_eq!(app.host.as_ref().unwrap().pending_count(), 0);
     std::fs::write(staged_take(&project), take_wav()).unwrap();

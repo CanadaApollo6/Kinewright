@@ -1375,7 +1375,15 @@ impl Ja1Attachment {
             .expect("attached host")
             .request(action, &mut self.owner);
         let known_refusal = result.as_ref().is_ok_and(|reply| reply.error.is_some());
-        let result = result.and_then(|reply| {
+        let result = result.and_then(|mut reply| {
+            #[cfg(all(test, target_os = "linux"))]
+            if let Some(hook) = self.before_host_reply.take() {
+                hook(&mut reply);
+            }
+            self.host
+                .as_ref()
+                .expect("attached host")
+                .confirm_voice_take(&mut reply)?;
             self.accept_host_reply(reply)?;
             self.start_host_manual()
         });
@@ -1451,10 +1459,6 @@ impl Ja1Attachment {
         &mut self,
         mut reply: kinewright_agent::writer_host::HostReply,
     ) -> Result<(), BundleError> {
-        #[cfg(all(test, target_os = "linux"))]
-        if let Some(hook) = self.before_host_reply.take() {
-            hook(&mut reply);
-        }
         self.host_reply_failed = reply.error.is_some();
         if !reply.status.retention_proven
             || reply
