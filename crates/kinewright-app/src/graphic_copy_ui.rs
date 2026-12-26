@@ -638,7 +638,7 @@ impl GraphicCopyDialog {
         record_strip_rect("graphic_copy_name", name.rect);
         let mut changed = name.changed();
         ui.add_space(space::TWO);
-        // Editing the words can remove the pause. Keep Reset available
+        // Editing a field can remove the pause. Keep Reset available
         // until the draft is back at the original length.
         if let Err(HoldError::FixedLength(reason)) = &self.hold
             && self.length == self.template.duration.to_string()
@@ -661,13 +661,13 @@ impl GraphicCopyDialog {
                  To let them change, choose Template fields… on the shot.",
             );
         }
-        let mut text_changed = false;
+        let mut fields_changed = false;
         for field in &mut *fields {
             ui.add_space(space::TWO);
             let part = field.part();
             let label = field_label(&self.template, part);
             let label = ui.add(egui::Label::new(label).truncate());
-            changed |= match field {
+            fields_changed |= match field {
                 Field::Text { clip, value } => {
                     let text = ui
                         .add(
@@ -682,7 +682,6 @@ impl GraphicCopyDialog {
                     if reveal_edit && text.has_focus() {
                         text.scroll_to_me(None);
                     }
-                    text_changed |= text.changed();
                     text.changed()
                 }
                 Field::Color { value, .. } | Field::Outline { value, .. } => {
@@ -690,10 +689,10 @@ impl GraphicCopyDialog {
                 }
             };
         }
-        if text_changed {
+        if fields_changed {
             self.hold = draft_hold(self.built_in, &self.template, fields);
         }
-        changed
+        changed || fields_changed
     }
 }
 

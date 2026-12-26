@@ -175,8 +175,8 @@ fn layer_fields(layer: &Clip) -> impl Iterator<Item = Field> + use<> {
 ///
 /// With no `duration`, or the length `source` already has, the copy keeps every
 /// frame. Any other length adds or removes frames at the end of the still part
-/// that [`hold_with_fields`] finds with the new words, and all movement keeps
-/// its speed.
+/// that [`hold_with_fields`] finds with the new words and colours. All movement
+/// keeps its speed.
 ///
 /// # Errors
 ///
@@ -208,14 +208,12 @@ fn plan_shot(
     duration: Option<TimeCode>,
 ) -> Result<Plan, String> {
     let name = new_name(document, name)?;
-    let retimed = duration
+    let mut draft = shape::recolored(source_shot, by_layer);
+    let still_start = duration
         .filter(|duration| *duration != source_shot.duration)
-        .map(|duration| timing::retimed(source_shot, duration, by_layer))
+        .map(|duration| timing::retime(draft.to_mut(), duration, by_layer))
         .transpose()?;
-    let (shot, still_start) = match &retimed {
-        Some((shot, start)) => (shot, Some(*start)),
-        None => (source_shot, None),
-    };
+    let shot = draft.as_ref();
     let existing = destination(document, track, at, shot.duration)?;
 
     let composite = document
@@ -497,10 +495,7 @@ fn copy_layer(
         .end
         .checked_sub(clip.source_range.start)
         .ok_or_else(|| format!("Layer {} has no valid length.", clip.id))?;
-    let mut effects = match clip.content {
-        ClipContent::Shape(kind) => shape::recolored(clip, kind, changes),
-        _ => clip.effects.clone(),
-    };
+    let mut effects = clip.effects.clone();
     effects.iter_mut().for_each(drop_unused_mask_windows);
     match &clip.content {
         ClipContent::Title(title) => {

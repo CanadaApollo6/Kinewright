@@ -1,8 +1,10 @@
 //! The colours of a shape, as fields of a template.
 
+use std::borrow::Cow;
+
 use kinewright_core::{
-    Clip, Effect, ParamValue, SHAPE_EFFECT, SHAPE_FILL, SHAPE_OUTLINE, ShapeKind, ShapeLook,
-    SolidColor, TimeCode,
+    Clip, ClipContent, CompositeShot, Effect, ParamValue, SHAPE_EFFECT, SHAPE_FILL, SHAPE_OUTLINE,
+    ShapeKind, ShapeLook, SolidColor, TimeCode,
 };
 
 use super::{Changes, Field};
@@ -25,31 +27,48 @@ pub(super) fn fields(layer: &Clip, kind: ShapeKind) -> [Option<Field>; 2] {
     ]
 }
 
-/// The effects of a shape's copy. A new colour takes the place of the old one
-/// and of its keys, and a colour that stays the same keeps them.
-pub(super) fn recolored(clip: &Clip, kind: ShapeKind, changes: &Changes<'_>) -> Vec<Effect> {
-    let mut effects = clip.effects.clone();
-    let Some(look) = (effects.iter_mut()).find(|effect| effect.name == SHAPE_EFFECT) else {
-        return effects;
-    };
-    for field in fields(clip, kind).into_iter().flatten() {
-        let part = field.part();
-        if let Some(changed) = changes.get(&part)
-            && **changed != field
-            && let Field::Color { value, .. } | Field::Outline { value, .. } = changed
-        {
-            let names = if part.outline || kind.is_line() {
-                SHAPE_OUTLINE
-            } else {
-                SHAPE_FILL
+/// Replace colours before measuring the hold. A colour that stays the same
+/// keeps its keys, even when the draft includes every field.
+pub(super) fn recolored<'a>(
+    shot: &'a CompositeShot,
+    changes: &Changes<'_>,
+) -> Cow<'a, CompositeShot> {
+    let mut draft = Cow::Borrowed(shot);
+    if changes.is_empty() {
+        return draft;
+    }
+    for (track_index, track) in shot.tracks.iter().enumerate() {
+        for (clip_index, clip) in track.clips.iter().enumerate() {
+            let ClipContent::Shape(kind) = clip.content else {
+                continue;
             };
-            recolor(look, names, *value);
+            for field in fields(clip, kind).into_iter().flatten() {
+                let part = field.part();
+                if let Some(changed) = changes.get(&part)
+                    && **changed != field
+                    && let Field::Color { value, .. } | Field::Outline { value, .. } = changed
+                {
+                    let names = if part.outline || kind.is_line() {
+                        SHAPE_OUTLINE
+                    } else {
+                        SHAPE_FILL
+                    };
+                    let copy = &mut draft.to_mut().tracks[track_index].clips[clip_index];
+                    recolor(&mut copy.effects, names, *value);
+                }
+            }
         }
     }
-    effects
+    draft
 }
 
-fn recolor(look: &mut Effect, names: [&str; 3], SolidColor { r, g, b }: SolidColor) {
+fn recolor(effects: &mut [Effect], names: [&str; 3], SolidColor { r, g, b }: SolidColor) {
+    let Some(look) = effects
+        .iter_mut()
+        .find(|effect| effect.name == SHAPE_EFFECT)
+    else {
+        return;
+    };
     for (name, channel) in names.into_iter().zip([r, g, b]) {
         look.keyframes.remove(name);
         let value = ParamValue::Integer(i64::from(channel));

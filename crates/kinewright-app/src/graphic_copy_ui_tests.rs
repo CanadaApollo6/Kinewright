@@ -1522,3 +1522,42 @@ fn clearing_the_last_row_to_arrive_shortens_the_least_length() {
     bench.fill("graphic_copy_length", &shorter.to_string());
     assert!(bench.dialog().planned.as_ref().unwrap().plan.is_ok());
 }
+
+#[test]
+fn replacing_an_animated_fill_unlocks_the_length_control() {
+    use kinewright_core::{ShapeKind, ShapeLook};
+
+    let mut document = project();
+    let bar = &mut document.composites[0].tracks[0].clips[0];
+    bar.content = ClipContent::Shape(ShapeKind::Rectangle);
+    bar.effects.push(
+        serde_json::from_value(serde_json::json!({
+            "id": 1, "name": "shape", "parameters": {"fill_red": 10},
+            "keyframes": {"fill_red": {"keyframes": [
+                {"at": 0, "value": 10, "interpolation": "linear"},
+                {"at": 59, "value": 200, "interpolation": "linear"}
+            ]}}
+        }))
+        .unwrap(),
+    );
+    document.validate().unwrap();
+    let mut bench = Bench::open_on(document);
+    let before = bench.document();
+    bench.frame(Vec::new(), DIALOG);
+    assert!(bench.rect("graphic_copy_length").is_none());
+    bench.write("graphic_copy_red:10", "250");
+    assert!(bench.rect("graphic_copy_length").is_some());
+    bench.write("graphic_copy_red:10", "10");
+    assert!(bench.rect("graphic_copy_length").is_none());
+    bench.write("graphic_copy_red:10", "250");
+    bench.write("graphic_copy_length", "80");
+    bench.place();
+    let after = bench.document();
+    assert_eq!(after.composites[0], before.composites[0]);
+    let copy = &after.composites[3];
+    assert_eq!(copy.duration, TimeCode(80));
+    assert_eq!(
+        ShapeLook::at(&copy.tracks[0].clips[0], TimeCode(79)).fill.r,
+        250
+    );
+}
