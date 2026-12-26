@@ -384,4 +384,52 @@ mod visibility {
         expect(&doc, 7, 8, &[1, 2, 3]);
         expect(&doc, 8, 9, &[1]);
     }
+
+    #[test]
+    fn cc8_s4_sparse_matte_on_a_shot_skips_an_unsampled_insert() {
+        use kinewright_core::{CompositeId, CompositeShot};
+        let mut doc = scene();
+        doc.duration = TimeCode(1_000_000_000);
+        let mut insert = doc.tracks.remove(1);
+        insert.clips[0].timeline_start = TimeCode(doc.duration.0 - 1);
+        insert.clips[0].source_range.end = TimeCode(1);
+        let matte_track = insert.clips[0].track_matte.take();
+        let mut source = doc.tracks.pop().unwrap();
+        source.clips[0].timeline_start = TimeCode(doc.duration.0 - 2);
+        source.clips[0].source_range.end = TimeCode(1);
+        let shot = CompositeShot {
+            id: CompositeId(1),
+            name: "late insert".into(),
+            tracks: vec![insert],
+            markers: Vec::new(),
+            audio_mix: kinewright_core::AudioMix::default(),
+            fps: doc.fps,
+            resolution: doc.resolution,
+            duration: doc.duration,
+            template_fields: kinewright_core::TemplateFields::default(),
+        };
+        let mut clip = Clip::showing(
+            ClipId(4),
+            ClipContent::Composite(shot.id),
+            TimeCode::ZERO..doc.duration,
+            TimeCode::ZERO,
+        );
+        clip.track_matte = matte_track;
+        doc.composites.push(shot);
+        doc.tracks.push(Track {
+            id: TrackId(4),
+            clips: vec![clip],
+            ..source.clone()
+        });
+        doc.tracks.push(source);
+        expect(&doc, 0, doc.duration.0, &[1, 3]);
+        doc.tracks[2].clips[0].timeline_start = TimeCode(doc.duration.0 - 1);
+        expect(&doc, 0, doc.duration.0, &[1, 2, 3]);
+        let job = job(&doc);
+        job.cancellation.cancel();
+        assert!(matches!(
+            job.delivery_visual_assets(&doc, TimeCode::ZERO..doc.duration),
+            Err(kinewright_core::MediaError::Cancelled)
+        ));
+    }
 }

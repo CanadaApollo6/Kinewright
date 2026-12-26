@@ -522,6 +522,6 @@ fn cc8_s4_matte_hides_untagged_picture_until_first_exposure() {
         matches!(err, MediaError::SourceColorForAsset(ref refusal) if refusal.asset == AssetId(2)),
         "{err}"
     );
-    assert!(original == fs::read(&out).unwrap());
+    assert_eq!(original, fs::read(&out).unwrap());
     assert!(!temporary_output(&out).exists());
 }
