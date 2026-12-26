@@ -52,8 +52,8 @@ impl Hit {
         worker.store.save(&entry, &job.cancellation).unwrap();
         Self {
             data,
-            input,
             job,
+            input,
             worker,
             path,
         }
