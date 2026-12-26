@@ -24,6 +24,7 @@ mod locator;
 mod loudness;
 mod lut;
 mod lut_store;
+mod managed_output;
 pub mod nemo;
 pub mod owned_io;
 pub mod recognizer;
