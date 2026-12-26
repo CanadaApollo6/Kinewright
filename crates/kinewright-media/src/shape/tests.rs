@@ -781,3 +781,78 @@ fn a_blur_reads_past_the_top_of_the_frame_before_the_shape_moves() {
     assert!((0.80..0.86).contains(&fill), "top row fill {fill}");
     assert!((still - moved).abs() <= ONE_STEP, "{still} vs {moved}");
 }
+
+fn crossing_frames(r: &mut FrameRenderer, effects: Vec<Effect>) -> [LinearRgbaImage; 3] {
+    let rectangle = look(&[(SHAPE_OUTLINE_WIDTH, 0)]);
+    let rectangle = keyed(rectangle, SHAPE_HEIGHT, [(3, 9_999), (5, 10_001)]);
+    // Widths also use the short side. The frame is 18,181.82 bp wide.
+    let rectangle = keyed(rectangle, SHAPE_WIDTH, [(3, 18_180), (5, 18_182)]);
+    let card = shape(1, ShapeKind::Rectangle, rectangle, effects);
+    let id = card.id;
+    let frame = document(vec![card]);
+    [3, 4, 5].map(|at| {
+        r.render_isolated(&frame, id, TimeCode(at))
+            .unwrap()
+            .unwrap()
+            .image
+    })
+}
+
+fn alpha(image: &LinearRgbaImage, x: u32, y: u32) -> f32 {
+    image.pixels[((y * image.width + x) * 4 + 3) as usize]
+}
+
+fn repeated_blur() -> Effect {
+    effect(
+        4,
+        "gaussian_blur",
+        &[("radius_basis_points", 600), ("edge_token", 0)],
+    )
+}
+
+#[test]
+fn a_blurred_shape_crosses_the_frame_edges_smoothly() {
+    let Some(mut r) = renderer() else {
+        return;
+    };
+    let edges = crossing_frames(&mut r, vec![repeated_blur()]).map(|image| {
+        [(W / 2, 0), (W / 2, H - 1), (0, H / 2), (W - 1, H / 2)].map(|(x, y)| alpha(&image, x, y))
+    });
+    println!("SHAPE_BLUR top, bottom, left and right alpha {edges:?}");
+    // A pixel half a texel inside a straight edge at sigma 2.64 gets
+    // about 57.6% coverage. Each step moves the edge just 0.0044 texels.
+    for pair in edges.windows(2) {
+        for (a, b) in pair[0].into_iter().zip(pair[1]) {
+            assert!((a - b).abs() <= 2.0 * ONE_STEP, "{a} to {b}");
+        }
+    }
+    assert!(edges.iter().flatten().all(|a| (0.57..0.58).contains(a)));
+}
+
+#[test]
+fn a_moved_blurred_shape_keeps_its_soft_edge_and_hard_crop() {
+    let Some(mut r) = renderer() else {
+        return;
+    };
+    let moved = effect(2, "transform", &[("y_basis_points", 1_250)]);
+    let crop = effect(3, "crop", &[("bottom_percent", 25)]);
+    for image in crossing_frames(&mut r, vec![moved, crop, repeated_blur()]) {
+        // After the 11-pixel move the shape starts at 11 and the crop ends at 77.
+        let at = |y| alpha(&image, W / 2, y);
+        assert!((0.42..0.43).contains(&at(10)), "outside {}", at(10));
+        assert!((0.57..0.58).contains(&at(11)), "inside {}", at(11));
+        assert_r27(&[at(76), at(77)], &[1.0, 0.0], "crop");
+    }
+}
+
+#[test]
+fn a_blurred_shape_moves_smoothly_across_its_unblurred_axis() {
+    let Some(mut r) = renderer() else {
+        return;
+    };
+    // A 5.5-pixel move puts the top edge through the centre of row five.
+    let moved = effect(2, "transform", &[("y_basis_points", 625)]);
+    let frames = crossing_frames(&mut r, vec![moved, horizontal_blur(0)]);
+    let top = frames.map(|image| alpha(&image, W / 2, 5));
+    assert!(top.iter().all(|a| (0.49..0.51).contains(a)), "{top:?}");
+}
