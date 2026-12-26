@@ -114,10 +114,13 @@ fn nested_gates_bound_mixed_clock_work() {
 
 fn check_excluded_recording(rate: u32, frame: usize) {
     let (_media, mut doc) = gated_shot(rate, true);
-    let mut full = AudioMixer::open(&doc, TimeCode::ZERO, rate, 2, None).unwrap();
-    assert!(
-        matches!(full.render_remaining(), Err(MediaError::Backend(error)) if error.contains("missing.wav"))
-    );
+    let needs_recording = |project: &Document| {
+        let mut mixer = AudioMixer::open(project, TimeCode::ZERO, rate, 2, None).unwrap();
+        assert!(
+            matches!(mixer.render_remaining(), Err(MediaError::Backend(error)) if error.contains("missing.wav"))
+        );
+    };
+    needs_recording(&doc);
     for depth in 1..=2 {
         if depth == 2 {
             wrap_audio(&mut doc, 2);
@@ -126,6 +129,8 @@ fn check_excluded_recording(rate: u32, frame: usize) {
         let mut cut = doc.clone();
         trim(&mut cut, 0, 1);
         check_pcm(&playback(&cut, 0, rate), &[0.25, -0.125].repeat(frame));
+        cut.composites.last_mut().unwrap().audio_mix.master.effects = limiter();
+        needs_recording(&cut);
     }
 }
 

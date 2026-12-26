@@ -366,12 +366,10 @@ fn a_shared_click_uses_the_recordings_own_interpolation_neighbours() {
             .enumerate()
         {
             let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
-            *signal = if i == edge {
-                [0.5, -0.25]
-            } else if i < edge {
-                [0.0625, -0.125]
-            } else {
-                [0.1875, 0.125]
+            *signal = match i.cmp(&edge) {
+                std::cmp::Ordering::Less => [0.0625, -0.125],
+                std::cmp::Ordering::Equal => [0.5, -0.25],
+                std::cmp::Ordering::Greater => [0.1875, 0.125],
             };
             if i + 2 < edge {
                 signal[0] += sign / 32.0;
