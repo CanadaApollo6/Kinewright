@@ -862,9 +862,9 @@ Depth and cameras are still planned.
   A speed curve mutes the clip, as does a constant speed other than 100%.
 - **Templates are nested sequences** with typed editable fields —
   vector and code-generated only, no raster, no model-generated pixels.
-- **Registry-only agent growth.** New operations and capabilities arrive
-  through `invoke_capability`; the served quad does not move by a byte,
-  and every planner answers inside a pinned byte budget.
+- **Registry-only agent growth.** Add operations and capabilities through
+  `invoke_capability`. Keep the served tool list stable and set a response
+  budget for each planner.
 
 ### Staged implementation
 
@@ -903,18 +903,17 @@ out not to be enough).
   active window, returned as an image plus sampling-report JSON; an
   adjustment solo is a before/after pair (shipped in MO2).
 - `plan_motion`, `plan_speed_ramp` and `track_mask_region` propose edits
-  against a project revision. Each returns the operations for review within
-  a byte budget. Applying them is a separate step.
-- `track_mask_region` keeps one centre key per trusted sample. Reducing
-  that count within a tracking tolerance remains future work.
+  against a project revision. Review the proposal before applying it.
+- `track_mask_region` returns the centre curves and a `prepared_edit_plan`.
+  Each curve keeps one key per trusted sample. Reducing that count within
+  a tracking tolerance remains future work.
 - `set_title_animation` edits an entrance, exit or letter spacing. Like edits
   to individual keys, speed curves and masks, it goes through the existing
   operation interface.
 
-Analysis tools do not mutate. Plan tools return the exact operations they
-intend to apply and require the project revision they analyzed. Proof
-tools identify the render stage and cannot substitute a proxy-only result
-for delivery verification.
+Analysis leaves the project unchanged. Apply a plan only at the revision
+it analyzed. Check which render stage a proof covers. Verify delivery
+against the exported file.
 
 ### Motion evaluation matrix
 
