@@ -416,13 +416,13 @@ fn sample_gain_bytes(
         if bytes == 0 {
             continue;
         }
+        let Ok(duration) = timeline.clip_duration(clip) else {
+            return u64::MAX;
+        };
+        let runs = clip.enabled_runs(TimeCode::ZERO, duration).len() as u64;
         if nested {
-            let Ok(duration) = timeline.clip_duration(clip) else {
-                return u64::MAX;
-            };
-            let runs = clip.enabled_runs(TimeCode::ZERO, duration).len() as u64;
             total = total.saturating_add(bytes.saturating_mul(runs));
-        } else {
+        } else if runs != 0 {
             total = total.max(bytes);
         }
     }
