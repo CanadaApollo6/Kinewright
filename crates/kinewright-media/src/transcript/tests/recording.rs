@@ -340,3 +340,29 @@ fn a_replaced_fingerprint_does_not_reuse_the_same_paths_live_words() {
     assert_eq!(seek(&doc), None);
     assert!(service.timeline_words(&doc, None).is_err());
 }
+
+#[test]
+fn an_authored_word_still_belongs_to_the_imported_recording() {
+    let file = movie(false);
+    let mut doc = mixed(&file, 9_600..26_880);
+    let (_data, service) = cached_service(&doc, &[spoken(200_000, 360_000)]);
+    let TranscriptStatus::Ready(transcript) = service.status(file.path()) else {
+        panic!("missing fixture transcript");
+    };
+    service.register(file.path(), transcript.as_ref().clone());
+    let TranscriptStatus::Ready(words) = service.status(file.path()) else {
+        panic!("missing registered transcript");
+    };
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    let seek = |doc: &Document| {
+        service
+            .selected_word(doc, &words, 0, Some(ClipId(10)))
+            .unwrap()
+    };
+    doc.media_pool[0].source_fingerprint.content_sha256 = Some(words.content_sha256.clone());
+    assert_eq!(seek(&doc), Some(TimeCode(30)));
+    assert_eq!(service.timeline_words(&doc, None).unwrap().len(), 2);
+    doc.media_pool[0].source_fingerprint.content_sha256 = Some("f".repeat(64));
+    assert_eq!(seek(&doc), None);
+    assert!(service.timeline_words(&doc, None).is_err());
+}
