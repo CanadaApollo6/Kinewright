@@ -1193,3 +1193,6 @@ fn fitted(mut remap: TimeRemap, end: Option<i64>) -> TimeRemap {
 #[cfg(test)]
 #[path = "speed_line_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod freeze_tests;
