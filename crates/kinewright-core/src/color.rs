@@ -191,6 +191,8 @@ pub enum ColorSourceProfileAssumption {
 pub enum ColorSourceError {
     #[error("source colour primaries are unknown")]
     UnknownPrimaries,
+    #[error("source colour primaries are unknown")]
+    UnknownHdrPrimaries,
     #[error("unsupported source colour primaries: {0:?}")]
     UnsupportedPrimaries(ColorPrimaries),
     #[error("source colour transfer is unknown")]
@@ -228,7 +230,7 @@ impl ColorSourceError {
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
-            Self::UnknownPrimaries => "unknown_source_primaries",
+            Self::UnknownPrimaries | Self::UnknownHdrPrimaries => "unknown_source_primaries",
             Self::UnsupportedPrimaries(_) => "unsupported_source_primaries",
             Self::UnknownTransfer => "unknown_source_transfer",
             Self::UnsupportedTransfer(_) => "unsupported_source_transfer",
@@ -248,7 +250,9 @@ impl ColorSourceError {
     #[must_use]
     pub const fn field(&self) -> &'static str {
         match self {
-            Self::UnknownPrimaries | Self::UnsupportedPrimaries(_) => "primaries",
+            Self::UnknownPrimaries | Self::UnknownHdrPrimaries | Self::UnsupportedPrimaries(_) => {
+                "primaries"
+            }
             Self::UnknownTransfer | Self::UnsupportedTransfer(_) => "transfer",
             Self::UnknownMatrix | Self::UnsupportedMatrix(_) => "matrix",
             Self::UnknownRange => "range",
@@ -263,6 +267,7 @@ impl ColorSourceError {
     pub fn observed(&self) -> String {
         match self {
             Self::UnknownPrimaries
+            | Self::UnknownHdrPrimaries
             | Self::UnknownTransfer
             | Self::UnknownMatrix
             | Self::UnknownRange
@@ -290,6 +295,7 @@ impl ColorSourceError {
     pub const fn allowed_values(&self) -> &'static str {
         match self {
             Self::UnknownPrimaries => "bt709 or srgb in a supported CC1 profile",
+            Self::UnknownHdrPrimaries => "bt2020 with PQ or HLG",
             Self::UnsupportedPrimaries(_) => "bt709, srgb or bt2020 in a supported profile",
             Self::UnknownTransfer | Self::UnsupportedTransfer(_) => {
                 "bt709, bt1886, srgb, smpte2084 or arib_std_b67 in a matching profile"
@@ -677,13 +683,16 @@ fn validate_source_fields(
     description: &ColorDescription,
     assumption: Option<ColorSourceProfileAssumption>,
 ) -> Result<(), ColorSourceError> {
-    let hdr = description.primaries == ColorPrimaries::Bt2020
-        && matches!(
-            description.transfer,
-            ColorTransfer::Smpte2084 | ColorTransfer::AribStdB67
-        );
+    let hdr_transfer = matches!(
+        description.transfer,
+        ColorTransfer::Smpte2084 | ColorTransfer::AribStdB67
+    );
+    let hdr = description.primaries == ColorPrimaries::Bt2020 && hdr_transfer;
     match &description.primaries {
         ColorPrimaries::Bt2020 if hdr => {}
+        ColorPrimaries::Unknown if hdr_transfer => {
+            return Err(ColorSourceError::UnknownHdrPrimaries);
+        }
         ColorPrimaries::Unknown => return Err(ColorSourceError::UnknownPrimaries),
         ColorPrimaries::Srgb | ColorPrimaries::Bt709 => {}
         value => return Err(ColorSourceError::UnsupportedPrimaries(value.clone())),

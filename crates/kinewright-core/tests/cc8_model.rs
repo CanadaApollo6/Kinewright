@@ -23,6 +23,35 @@ fn hdr_profiles_accept_explicit_d65_assumption_without_changing_the_probe() {
 }
 
 #[test]
+fn missing_pq_and_hlg_primaries_identify_the_supported_recovery() {
+    for transfer in [ColorTransfer::Smpte2084, ColorTransfer::AribStdB67] {
+        let source = ColorDescription {
+            primaries: ColorPrimaries::Unknown,
+            transfer,
+            matrix: ColorMatrix::Bt2020Ncl,
+            bit_depth: ColorBitDepth::Ten,
+            ..ColorContext::default().delivery
+        };
+        let error = classify_source(&source).unwrap_err();
+        assert_eq!(error.code(), "unknown_source_primaries");
+        assert_eq!(error.field(), "primaries");
+        assert_eq!(error.observed(), "unknown");
+        assert!(error.allowed_values().contains("bt2020"));
+        assert!(!error.allowed_values().contains("bt709"));
+        let recovered = ColorDescription {
+            primaries: ColorPrimaries::Bt2020,
+            ..source
+        };
+        classify_source(&recovered).unwrap();
+    }
+    let absent = classify_source(&ColorDescription::unknown()).unwrap_err();
+    assert_eq!(
+        absent.allowed_values(),
+        "bt709 or srgb in a supported CC1 profile"
+    );
+}
+
+#[test]
 fn context_refuses_contradictory_working_description() {
     let mut doc = Document::default();
     doc.color_context.working.primaries = ColorPrimaries::Bt2020;

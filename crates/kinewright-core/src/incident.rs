@@ -104,7 +104,9 @@ impl SourceColorIncident {
     #[must_use]
     pub const fn from_source_error(error: &ColorSourceError) -> Self {
         match error {
-            ColorSourceError::UnknownPrimaries => Self::UnknownPrimaries,
+            ColorSourceError::UnknownPrimaries | ColorSourceError::UnknownHdrPrimaries => {
+                Self::UnknownPrimaries
+            }
             ColorSourceError::UnknownTransfer => Self::UnknownTransfer,
             ColorSourceError::UnknownMatrix => Self::UnknownMatrix,
             ColorSourceError::UnknownRange => Self::UnknownRange,
