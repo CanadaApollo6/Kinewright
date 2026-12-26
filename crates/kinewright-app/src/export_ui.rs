@@ -162,6 +162,7 @@ pub(crate) struct ExportOutcome {
 pub(crate) const ANOTHER_EXPORT: &str = "Another export is running.";
 
 pub(crate) struct ExportJob {
+    pub(crate) destination: PathBuf,
     pub(crate) project: u64,
     pub(crate) cancellation: ExportCancellation,
     pub(crate) progress_rx: crossbeam_channel::Receiver<ExportProgress>,
@@ -182,6 +183,7 @@ impl ExportJob {
         let (_, result_rx) = mpsc::channel();
         Self {
             project,
+            destination: PathBuf::new(),
             cancellation,
             worker: crate::joined_thread::JoinedThread::new(worker),
             transparent: false,
@@ -1913,6 +1915,7 @@ impl KinewrightApp {
         self.export_dialog.audio_verification = None;
         self.export_dialog.audio_report = None;
         self.export_job = Some(ExportJob {
+            destination: output,
             project: self.focused().id,
             worker,
             cancellation,
@@ -1984,7 +1987,7 @@ impl KinewrightApp {
                 Ok(result) => completed = Some(result),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     completed = Some(ExportOutcome {
-                        path: PathBuf::from(&self.export_dialog.output),
+                        path: job.destination.clone(),
                         result: Err(MediaError::Backend("export worker stopped".to_owned())),
                         verification: None,
                         audio_verification: None,

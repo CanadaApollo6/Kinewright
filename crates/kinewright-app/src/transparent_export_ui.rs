@@ -189,6 +189,7 @@ impl KinewrightApp {
                 };
                 self.status = format!("Exporting {}\u{2026}", folder.display());
                 self.export_job = Some(ExportJob {
+                    destination: folder,
                     project,
                     cancellation,
                     progress_rx,

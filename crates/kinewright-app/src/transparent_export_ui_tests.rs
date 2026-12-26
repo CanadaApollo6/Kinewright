@@ -149,6 +149,7 @@ fn a_free_folder_name_is_proposed() {
 fn hold(bench: &mut Bench, transparent: bool) -> mpsc::Sender<ExportOutcome> {
     let (result_tx, result_rx) = mpsc::channel();
     bench.app.export_job = Some(ExportJob {
+        destination: PathBuf::from("/exports/card"),
         project: bench.app.projects[0].id,
         cancellation: ExportCancellation::default(),
         progress_rx: crossbeam_channel::never(),
@@ -241,6 +242,22 @@ fn an_export_that_ends_behind_another_project_is_told_in_its_own() {
     bench.app.focus_project(0);
     settle(&mut bench, DIALOG);
     assert!(bench.shows("the disk is almost full"));
+}
+
+#[test]
+fn a_disconnected_worker_reports_the_folder_of_the_running_export() {
+    let mut bench = open(project(5), 2);
+    let worker = hold(&mut bench, true);
+    bench.app.new_project();
+    "/exports/other.mp4".clone_into(&mut bench.app.export_dialog.output);
+    drop(worker);
+    bench.app.poll_export(&egui::Context::default());
+    assert!(
+        bench.app.status.contains("/exports/card"),
+        "{}",
+        bench.app.status
+    );
+    assert!(bench.app.status.contains("export worker stopped"));
 }
 
 #[test]

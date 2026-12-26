@@ -8,14 +8,17 @@ use std::{
     os::fd::OwnedFd,
     path::{Path, PathBuf},
     process,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use kinewright_core::{
     Document, ExportCancellation, IsolatedClip, LinearRgbaImage, MediaAsset, MediaError,
     ProgressSink, TRANSPARENT_EXPORT_BIT_DEPTH, TimeCode, TransparentExportReport,
 };
-use rustix::fs::{AtFlags, Dir, Mode, OFlags};
+use rustix::fs::{AtFlags, Mode, OFlags};
 
 use super::{LegacyRenderContext, send_progress};
 use crate::{compositor::GpuContext, decode::backend, render::FrameRenderer};
@@ -121,6 +124,8 @@ struct Staging {
     path: PathBuf,
     /// The folder that was made, whatever its path leads to later.
     directory: OwnedFd,
+    /// Frame number and inode recorded after an exclusive create.
+    created: Mutex<Vec<(u64, u64)>>,
     name: String,
     frames: u64,
     published: bool,
@@ -140,6 +145,7 @@ impl Staging {
                         directory: rustix::fs::open(&path, only_this, Mode::empty())
                             .map_err(backend)?,
                         path,
+                        created: Mutex::default(),
                         name: name.unwrap_or("frame").to_owned(),
                         frames,
                         published: false,
@@ -166,18 +172,28 @@ impl Staging {
         let mode = Mode::from_raw_mode(0o666);
         let file = rustix::fs::openat(&self.directory, self.file_name(index), new, mode)
             .map_err(backend)?;
+        let inode = rustix::fs::fstat(&file).map_err(backend)?.st_ino;
+        self.created
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((index, inode));
         fs::File::from(file).write_all(bytes).map_err(backend)
     }
 
-    /// Whether a file has a name this export gives.
-    fn is_ours(&self, file: &str) -> bool {
-        (file.strip_prefix(&self.name))
-            .and_then(|rest| rest.strip_prefix('_')?.strip_suffix(".png"))
-            .is_some_and(|number| number.bytes().all(|byte| byte.is_ascii_digit()))
+    fn still_at_path(&self) -> bool {
+        matches!(
+            (rustix::fs::fstat(&self.directory), rustix::fs::lstat(&self.path)),
+            (Ok(held), Ok(here)) if held.st_dev == here.st_dev && held.st_ino == here.st_ino
+        )
     }
 
     /// Give the folder its name. A folder that has files in it stays as it is.
     fn publish(mut self, folder: &Path, project: &Document) -> Result<(), MediaError> {
+        if !self.still_at_path() {
+            return Err(MediaError::Backend(
+                "The temporary export folder moved.".to_owned(),
+            ));
+        }
         match fs::rename(&self.path, folder) {
             Ok(()) => {
                 self.published = true;
@@ -197,18 +213,22 @@ impl Drop for Staging {
         if self.published {
             return;
         }
-        if let Ok(entries) = Dir::read_from(&self.directory) {
-            let names: Vec<_> = (entries.map_while(Result::ok))
-                .map(|entry| entry.file_name().to_owned())
-                .collect();
-            for name in names {
-                if name.to_str().is_ok_and(|name| self.is_ours(name)) {
-                    let _ = rustix::fs::unlinkat(&self.directory, &name, AtFlags::empty());
-                }
+        let created = std::mem::take(
+            self.created
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (index, inode) in created {
+            let name = self.file_name(index);
+            if rustix::fs::statat(&self.directory, &name, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|found| found.st_ino == inode)
+            {
+                let _ = rustix::fs::unlinkat(&self.directory, &name, AtFlags::empty());
             }
         }
-        // This leaves a folder that has anything else in it.
-        let _ = fs::remove_dir(&self.path);
+        if self.still_at_path() {
+            let _ = fs::remove_dir(&self.path);
+        }
     }
 }
 
@@ -409,8 +429,9 @@ fn write_frames(
                 break;
             }
             outcome = render(TimeCode(at)).and_then(|frame| {
-                // This fails once the encoders have stopped. Their reason follows.
-                let _ = frame_tx.send((index, frame));
+                if frame_tx.send((index, frame)).is_err() {
+                    job.failed.store(true, Ordering::Release);
+                }
                 done_rx.try_iter().try_for_each(&mut take)
             });
             if outcome.is_err() {

@@ -81,8 +81,8 @@ them back:
 - every sample of the first, middle and last file, compared with what was drawn.
 
 Only then does the folder get its name, in one step. If the export is cancelled or fails,
-the hidden folder is removed. After a crash or power cut it can stay behind, under its hidden
-name.
+Kinewright removes the frames it created and tries to remove the empty folder. A crash,
+a power cut or other files in the folder can leave it behind.
 
 The chosen folder has to be new or empty. A folder with files in it is refused before the
 export starts and again at the end, because the system itself will not rename a folder onto
@@ -94,8 +94,10 @@ folder. The media may be missing: footage on a disk that is not connected, or pi
 earlier export that were moved. New files there would take its place. All of this is checked
 when the export is asked for, again when its turn comes in the queue, and at the end.
 
-When an export stops, only files it wrote itself are removed, from the folder it made and
-not from whatever has that name by then.
+Kinewright records the frame number and file identity after creating each file. During
+cleanup it checks each identity in the folder it opened. It also checks the folder's
+identity before publishing or removing it. Leave the hidden folder alone during export.
+These checks and the filesystem changes are separate steps.
 
 Before the first frame and before each file, the disk needs room for the frames being
 written and 256 MB more. The export stops while there is still room.

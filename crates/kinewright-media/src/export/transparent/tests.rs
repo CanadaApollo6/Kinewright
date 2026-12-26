@@ -724,8 +724,16 @@ fn only_the_exports_own_files_are_removed() {
     assert!(entries(&moved).is_empty());
     fs::remove_file(hidden()).unwrap();
 
-    // A link in the folder goes, what it points to stays, and so does a file
-    // the export did not write.
+    let moved_again = directory.path("moved-again");
+    run(&|| {
+        let path = hidden();
+        fs::rename(&path, &moved_again).unwrap();
+        fs::create_dir(&path).unwrap();
+    });
+    assert!(entries(&moved_again).is_empty());
+    fs::remove_dir(hidden()).expect("the replacement folder is still there");
+
+    // A name matching the frame pattern is not proof that the export made it.
     run(&|| {
         std::os::unix::fs::symlink(mine.join("card_00001.png"), hidden().join("card_7.png"))
             .unwrap();
@@ -733,7 +741,30 @@ fn only_the_exports_own_files_are_removed() {
     });
     assert_eq!(fs::read(mine.join("card_00001.png")).unwrap(), b"mine");
     let left = hidden();
-    assert_eq!(entries(&left), BTreeSet::from([left.join("notes.txt")]));
+    assert_eq!(
+        entries(&left),
+        BTreeSet::from([left.join("notes.txt"), left.join("card_7.png")])
+    );
+}
+
+#[test]
+fn frame_cleanup_preserves_files_it_did_not_create() {
+    let directory = TempDirectory::new("transparent-collision");
+    let folder = directory.path("card");
+    let staging = Staging::create(&folder, 3).unwrap();
+    let first = staging.file(0);
+    let second = staging.file(1);
+    let third = staging.file(2);
+    staging.write(0, b"exported").unwrap();
+    fs::rename(&first, directory.path("moved.png")).unwrap();
+    fs::write(&first, b"replacement").unwrap();
+    fs::write(&second, b"occupied").unwrap();
+    assert!(staging.write(1, b"more").is_err());
+    staging.write(2, b"exported").unwrap();
+    drop(staging);
+    assert!(!third.exists());
+    assert_eq!(fs::read(first).unwrap(), b"replacement");
+    assert_eq!(fs::read(second).unwrap(), b"occupied");
 }
 
 /// The frames held at a time fit in the memory set aside for them, and the
