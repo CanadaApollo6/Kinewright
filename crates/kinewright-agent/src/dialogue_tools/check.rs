@@ -78,6 +78,29 @@ pub(crate) fn spans(doc: &Document) -> Result<Vec<PlayedSpan>, Refusal> {
         .filter(|s| doc.track_audible(s.track))
         .map(|s| {
             let asset = doc.asset(s.asset).ok_or(Refusal::Identity)?;
+            if let Some(exact) = s.exact_samples {
+                // A dialogue frame grid cannot prove a subframe cut. Keep the
+                // actual source interval for retention checks.
+                let time = |sample: u64| {
+                    ExactMicros::new(
+                        u128::from(sample) * 1_000_000,
+                        u64::from(kinewright_core::AUDIO_EDIT_RATE),
+                    )
+                    .map_err(|e| request(e.to_string()))
+                };
+                return Ok(PlayedSpan {
+                    clip: s.clip,
+                    track: s.track,
+                    asset: s.asset,
+                    project: s.project,
+                    source: AudibleSpan {
+                        start: time(exact.source_start)?,
+                        end: time(exact.source_end)?,
+                        padding: ExactMicros::ZERO,
+                    },
+                    proven: false,
+                });
+            }
             let source = audible_span(
                 s.source,
                 asset.fps,

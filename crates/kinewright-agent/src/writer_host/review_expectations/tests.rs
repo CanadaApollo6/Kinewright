@@ -1961,3 +1961,29 @@ fn mo3_a_recording_used_only_in_a_shot_has_its_transcript_loaded() {
     assert_eq!(missing.uncovered_speech_segments.len(), 2);
     assert!(!missing.kept_words.is_determined());
 }
+
+#[test]
+fn sample_edits_review_evidence_keeps_neighboring_sources_separate() {
+    let mut audio = track(1, vec![]);
+    audio.kind = TrackKind::Audio;
+    let mut document = doc(vec![asset(1, MediaKind::Audio)], vec![audio]);
+    for (at, start) in [(3203, 199), (3204, 16)] {
+        kinewright_core::Operation::AddSampleAudio {
+            track: TrackId(1),
+            asset: AssetId(1),
+            at,
+            source: start..start + 1,
+            decoded_frames: 48000,
+        }
+        .apply(&mut document)
+        .unwrap();
+    }
+    let record = derive(&document, &manifest(&document), &[], &annotations()).unwrap();
+    let segments = &record.segments;
+    assert_eq!(segments.len(), 2);
+    let exact = |n: u64| ExactMicros::new(u128::from(n) * 1_000_000, 48_000).unwrap();
+    assert_eq!(segments[0].output, exact(3203)..exact(3204));
+    assert_eq!(segments[1].output, exact(3204)..exact(3205));
+    assert_eq!(segments[0].source, exact(199)..exact(200));
+    assert_eq!(segments[1].source, exact(16)..exact(17));
+}

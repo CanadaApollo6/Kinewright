@@ -190,6 +190,9 @@ impl TimelineVisualLayer {
 /// requested project segment without crossing the clip's trim boundaries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelineAudioSegment {
+    /// Authoritative 48 kHz clocks for a sample edit. Its frame ranges
+    /// cover the requested audio and may overlap a neighbor's frame ranges.
+    pub exact_samples: Option<kinewright_core::AudioSampleSpan>,
     pub track: TrackId,
     pub clip: ClipId,
     pub asset: AssetId,
@@ -458,12 +461,24 @@ pub fn timeline_audio_segments(
             let SoundSource::Media(asset) = segment.source else {
                 return None;
             };
+            let exact_samples = segment
+                .clip
+                .sample_audio()
+                .map(|_| segment.samples(document.fps, kinewright_core::AUDIO_EDIT_RATE));
+            let source = exact_samples.map_or(segment.source_range, |span| {
+                kinewright_core::frames_covering_samples(
+                    &(span.source_start..span.source_end),
+                    kinewright_core::AUDIO_EDIT_RATE,
+                    segment.source_fps,
+                )
+            });
             Some(TimelineAudioSegment {
+                exact_samples,
                 track: segment.track.id,
                 clip: segment.clip.id,
                 asset,
                 project: segment.project,
-                source: segment.source_range,
+                source,
             })
         })
         .collect())
@@ -1442,6 +1457,7 @@ mod tests {
             segments,
             vec![
                 TimelineAudioSegment {
+                    exact_samples: None,
                     track: TrackId(7),
                     clip: ClipId(1),
                     asset: AssetId(1),
@@ -1449,6 +1465,7 @@ mod tests {
                     source: TimeCode(15)..TimeCode(20),
                 },
                 TimelineAudioSegment {
+                    exact_samples: None,
                     track: TrackId(7),
                     clip: ClipId(2),
                     asset: AssetId(2),
@@ -1456,6 +1473,7 @@ mod tests {
                     source: TimeCode(30)..TimeCode(33),
                 },
                 TimelineAudioSegment {
+                    exact_samples: None,
                     track: TrackId(8),
                     clip: ClipId(3),
                     asset: AssetId(3),
