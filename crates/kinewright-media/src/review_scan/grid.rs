@@ -201,7 +201,7 @@ pub(super) fn from_hdr_working(
             "review source has an invalid raster".into(),
         ));
     }
-    try_boxed(width, height, |x, y| luma.at(&pixels[y * width + x]))
+    try_boxed(width, height, |x, y| luma.at(pixels[y * width + x]))
 }
 
 /// Converts frames without a luma plane to small RGBA pictures.

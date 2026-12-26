@@ -300,7 +300,7 @@ impl ReviewLuma {
         })
     }
 
-    pub(crate) fn at(&self, pixel: &[half::f16; 4]) -> Result<f32, MediaError> {
+    pub(crate) fn at(&self, pixel: [half::f16; 4]) -> Result<f32, MediaError> {
         let [r, g, b] = self
             .transform
             .pixel(&pixel.map(half::f16::to_f32))
