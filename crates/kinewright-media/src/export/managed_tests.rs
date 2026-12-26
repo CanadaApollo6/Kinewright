@@ -525,3 +525,49 @@ fn cc8_s4_matte_hides_untagged_picture_until_first_exposure() {
     assert_eq!(original, fs::read(&out).unwrap());
     assert!(!temporary_output(&out).exists());
 }
+
+#[test]
+fn cc8_s4_late_legacy_grade_preserves_the_previous_hlg_movie_before_encoding() {
+    use kinewright_core::{ClipId, Effect, EffectId, ParamValue};
+    let dir = TempDirectory::new("cc8-s4-legacy-grade");
+    let mut doc = document(&dir, "arib-std-b67", &[[721, 512, 512]; 4]);
+    let out = dir.path("prior.mp4");
+    let job = settings(&doc, DeliveryEncodeDepth::Ten, true);
+    write(&doc, &out, &job).unwrap();
+    let old = fs::read(&out).unwrap();
+
+    let mut last = doc.tracks[0].clips[0].clone();
+    doc.tracks[0].clips[0].source_range.end = TimeCode(3);
+    last.id = ClipId(2);
+    last.timeline_start = TimeCode(3);
+    last.source_range = TimeCode(3)..TimeCode(4);
+    last.effects.push(Effect {
+        id: EffectId(7),
+        name: "brightness".into(),
+        parameters: [("percent".into(), ParamValue::Integer(10))].into(),
+        keyframes: std::collections::BTreeMap::new(),
+        enabled: true,
+        enabled_curve: None,
+    });
+    doc.tracks[0].clips.push(last);
+    doc.validate().unwrap();
+    let (progress, events) = crossbeam_channel::unbounded();
+    let result = export_document_with_luts(
+        &doc,
+        &out,
+        &job,
+        &progress,
+        fallback_gpu().context(),
+        LegacyRenderContext::fixture(Arc::new(LutLibrary::default())),
+    );
+    assert!(
+        matches!(
+            &result, Err(MediaError::ColorContextInvalid { field: "compatibility_effect", observed, .. })
+                if observed.contains("brightness") && observed.contains(&format!("clip {}", ClipId(2)))
+        ),
+        "{result:?}"
+    );
+    assert!(!events.try_iter().any(|event| event.completed_frames > 0));
+    assert_eq!(fs::read(&out).unwrap(), old);
+    assert!(!temporary_output(&out).exists());
+}
