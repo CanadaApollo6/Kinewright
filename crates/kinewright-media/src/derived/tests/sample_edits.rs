@@ -11,6 +11,17 @@ fn edit(document: &mut Document, edit: AudioEdit) {
     .unwrap();
 }
 
+fn zero_offset() -> Arc<RecordingClock> {
+    Arc::new(RecordingClock {
+        audio: (0, (1, 48_000), 0),
+        video: None,
+        runs: vec![crate::audio::analysis_clock::Run {
+            stream: 0..200_000,
+            start: 0,
+        }],
+    })
+}
+
 fn recording() -> Document {
     let mut document = fixture_document();
     document.tracks[0].kind = TrackKind::Audio;
@@ -116,7 +127,7 @@ fn silence_uses_only_samples_remaining_on_each_side_of_the_split() {
     });
     let mapped = |range, minimum| {
         map_timeline_silences(&document, range, TimeCode(minimum), |_| {
-            Some(Arc::clone(&silences))
+            Some((Arc::clone(&silences), Some(zero_offset())))
         })
         .unwrap()
     };
@@ -159,7 +170,10 @@ fn beat_belongs_only_to_the_piece_containing_its_onset() {
             .collect(),
     });
     let mapped = |doc: &Document, range| {
-        map_timeline_beats(doc, range, 9_000, |_| Some(Arc::clone(&beats))).unwrap()
+        map_timeline_beats(doc, range, 9_000, |_| {
+            Some((Arc::clone(&beats), Some(zero_offset())))
+        })
+        .unwrap()
     };
     let before = mapped(&document, None);
     assert_eq!(before.len(), 1);
@@ -172,4 +186,85 @@ fn beat_belongs_only_to_the_piece_containing_its_onset() {
     assert_eq!(after[0].clip, document.tracks[0].clips[1].id);
     assert_eq!(after[0].project_frame, TimeCode(3));
     assert!(mapped(&document, Some(TimeCode(2)..TimeCode(3))).is_empty());
+}
+
+#[test]
+fn recording_clock_places_detected_silence_and_beats_and_reloads_the_same_results() {
+    use crate::test_support::GeneratedMedia;
+    crate::initialize_ffmpeg().unwrap();
+    let file = GeneratedMedia::ffmpeg(
+        "analysis-clock",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=32x32:r=25:d=1",
+            "-itsoffset",
+            "0.2",
+            "-f",
+            "lavfi",
+            "-i",
+            r"aevalsrc=if(between(t\,0.2\,0.39999)\,0.25\,0):s=48000:n=960:d=0.8",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    let directory = TempDirectory::new("energy-clock");
+    let mut doc = fixture_document();
+    doc.fps = Rational::new(25, 1).unwrap();
+    doc.media_pool[0].fps = doc.fps;
+    doc.media_pool[0].path = file.path().into();
+    doc.media_pool[0].duration = TimeCode(25);
+    doc.duration = TimeCode(50);
+    doc.tracks[0].kind = TrackKind::Audio;
+    let clip = &mut doc.tracks[0].clips[0];
+    clip.timeline_start = TimeCode::ZERO;
+    clip.source_range = TimeCode::ZERO..TimeCode(25);
+    let mut copy = clip.clone();
+    copy.id = ClipId(2);
+    copy.timeline_start = TimeCode(25);
+    doc.tracks[0].clips.push(copy);
+    edit(
+        &mut doc,
+        AudioEdit::Convert {
+            decoded_frames: 48_000,
+        },
+    );
+
+    let grant = crate::locator::fixture_grant();
+    let _scope = crate::locator::LocatorAuthority::enter(&grant);
+    for _ in 0..2 {
+        let mut service =
+            DerivedAnalysisService::new(directory.root(), DerivedAnalysisConfig::default())
+                .unwrap();
+        let (tx, queue) = unbounded();
+        service.jobs = crate::worker::OwnedWorker::inline(tx);
+        service.request_silences(doc.media_pool[0].clone(), grant.clone());
+        service.request_beats(doc.media_pool[0].clone(), grant.clone());
+        let mut worker = service.worker_for_test();
+        for job in queue.try_iter() {
+            assert!(worker.handle_scoped(job));
+        }
+
+        let _deny = crate::locator::DenyLocatorOpens::enter();
+        let spans = service.timeline_silences(&doc, None, TimeCode(1)).unwrap();
+        assert_eq!(
+            spans
+                .iter()
+                .map(|s| s.project_start.0..s.project_end.0)
+                .collect::<Vec<_>>(),
+            [0..10, 15..25, 25..30, 35..50]
+        );
+        let beats = service.timeline_beats(&doc, None, 9_000).unwrap();
+        assert_eq!(
+            beats
+                .iter()
+                .map(|b| (b.source_frame.0, b.project_frame.0))
+                .collect::<Vec<_>>(),
+            [(10, 10), (5, 30)]
+        );
+    }
 }
