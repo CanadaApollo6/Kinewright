@@ -1217,14 +1217,9 @@ pub struct ExportSettings {
     /// Colour metadata declared for the encoded delivery, and the authority
     /// for the delivery encode itself.
     ///
-    /// This is **not** a tag-only contract. Since CC1 the export path performs
-    /// the managed delivery transform — the compositor's delivery readback
-    /// encodes through `encode_delivery_for_description` and quantizes through
-    /// `quantize_delivery16`, and the export filter graph performs the
-    /// full-to-limited range and RGB-to-`Y'CbCr` conversion. `bit_depth` is the
-    /// single authority for the delivery encode depth (CC6 §4.1/§4.4): the
-    /// codec pixel format and the filter graph's `format` node are both driven
-    /// from it, so they cannot diverge.
+    /// [`Self::managed_lane`] selects the transform. On an HDR timeline use
+    /// [`ColorDescription::youtube_hlg`] for HLG or a Rec.709 description
+    /// for SDR. The graph and encoder share the requested bit depth.
     pub delivery_color: ColorDescription,
     pub video_codec: String,
     pub audio_codec: String,
@@ -1321,6 +1316,10 @@ pub struct ExportReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(default)]
     pub audio: Option<ExportAudioReport>,
+    /// Full-frame display light on managed deliveries. Absent for legacy SDR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(default)]
+    pub programme_light: Option<Box<crate::ProgrammeLight>>,
 }
 
 /// A measurement of the written file's audio (AU3 §5.3).

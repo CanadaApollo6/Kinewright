@@ -2644,6 +2644,7 @@ mod tests {
             fs::write(out, self.bytes).unwrap();
             settings.cancellation.cancel();
             Ok(ExportReport {
+                programme_light: None,
                 audio: Some(au3_audio_report(
                     DeliveryProfile::SourceMaster.loudness_target(),
                 )),
@@ -3339,6 +3340,7 @@ mod tests {
         let target = DeliveryProfile::SourceMaster.loudness_target();
         let report = au3_audio_report(target);
         let exporter = Arc::new(ReportingExporter::new(ExportReport {
+            programme_light: None,
             audio: Some(report.clone()),
         }));
         let analysis = Arc::new(AvailabilityAnalysis::with_audio_verification(
@@ -3511,6 +3513,7 @@ mod tests {
         ));
         let queue = au3_queue(
             Arc::new(ReportingExporter::new(ExportReport {
+                programme_light: None,
                 audio: Some(ExportAudioReport {
                     on_target: false,
                     limiter_passes: 2,

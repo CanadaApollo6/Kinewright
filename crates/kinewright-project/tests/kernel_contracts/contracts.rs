@@ -5801,7 +5801,10 @@ fn au3_export_settings_and_delivery_audio_round_trip_current_omissions() {
     };
     let encoded = serde_json::to_string(&audio).unwrap();
     assert!(!encoded.contains("skipped_reason"), "{encoded}");
-    let report = kinewright_core::ExportReport { audio: Some(audio) };
+    let report = kinewright_core::ExportReport {
+        audio: Some(audio),
+        programme_light: None,
+    };
     let encoded = serde_json::to_value(&report).unwrap();
     assert_eq!(
         serde_json::from_value::<kinewright_core::ExportReport>(encoded.clone()).unwrap(),
