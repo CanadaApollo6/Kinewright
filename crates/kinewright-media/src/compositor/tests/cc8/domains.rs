@@ -214,3 +214,52 @@ fn cc8_domains_fit_sixteen_qualified_nodes_in_one_proof_readback() {
         }
     }
 }
+
+#[test]
+fn cc8_domains_use_the_project_qualifier_ceiling_and_keep_sdr_unmeasured() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let proof = Compositor::for_proof(gpu.clone(), Some(42));
+    let plain = Compositor::new(gpu);
+    let frame = linear_frame([0.0, 2.0, 0.5]);
+    let picture = Picture::new(&frame);
+    let effects = [with_matte(
+        wheels(1, &[("gain_master_thousandths", 500)]),
+        &[("matte_qualifier_enabled", 1)],
+    )];
+    let layers = [layer(&picture, &effects)];
+    let measure = |reference| {
+        let (image, rows) = proof
+            .render_working_report((4, 4), &layers, None, reference)
+            .unwrap();
+        assert_eq!(
+            image,
+            plain
+                .render_working_with_reference((4, 4), &layers, None, reference)
+                .unwrap()
+        );
+        rows
+    };
+    let above_white = row(1, NodeDomainStage::Wheels, [16, 0, 16, 16]);
+    assert_eq!(
+        measure(hdr()),
+        [
+            row(1, NodeDomainStage::Qualifier, [16, 0, 0, 0]),
+            above_white
+        ]
+    );
+    let ceiling_at_white = WorkingReference {
+        peak_nits: 400,
+        reference_white_nits: 400,
+        ..hdr()
+    };
+    assert_eq!(
+        measure(ceiling_at_white),
+        [
+            row(1, NodeDomainStage::Qualifier, [16, 0, 16, 16]),
+            above_white
+        ]
+    );
+    assert!(measure(WorkingReference::default()).is_empty());
+}
