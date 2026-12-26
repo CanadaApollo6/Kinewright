@@ -439,6 +439,7 @@ impl Control {
 
 mod comparison;
 mod sample_inspector;
+mod shot_proof;
 mod spectral_read;
 pub use comparison::{ComparisonPlayer, ComparisonSide, ComparisonSource, PreparedComparison};
 pub use spectral_read::SpectralAudio;

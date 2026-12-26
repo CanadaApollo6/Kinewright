@@ -678,8 +678,7 @@
         "matte_window0_center_y_basis_points"
       ],
       "person_path": {
-        "kind": "not_applicable",
-        "reason": "Tracking is agent-driven in CC5: ask the agent to run track_matte_window. The app has no agent-tool call path, so this button would pretend to work."
+        "kind": "expressible"
       },
       "resolution": [
         320,

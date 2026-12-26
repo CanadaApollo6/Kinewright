@@ -1,9 +1,8 @@
 //! CC2 colour scopes and shot-matching evidence.
 //!
-//! The media backend owns decoding and the managed monitor proof.  This module
-//! deliberately owns only the bounded, read-only agent workflow: it validates
-//! a request, obtains an immutable raster, computes deterministic scope data,
-//! and returns evidence that can be inspected before any edit is committed.
+//! The media backend supplies immutable monitor proofs. The editor and
+//! agent share a read-only planner that turns scope statistics into explicit
+//! primary correction operations. The caller decides whether to submit them.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,7 +22,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::color_status::{
-    ExistingPrimaryNode, PrimaryCorrectionPlanArgs, existing_primary_node, plan_primary_correction,
+    ExistingPrimaryNode, PrimaryCorrectionPlan, PrimaryCorrectionPlanArgs, existing_primary_node,
+    plan_primary_correction,
 };
 
 /// Hard upper bounds are part of the agent contract.  Scope tools must fail
@@ -710,6 +710,100 @@ pub(crate) fn analyze_color_shot(
     }))
 }
 
+fn match_plan(
+    document: &Document,
+    revision: TimelineRevision,
+    clip_id: ClipId,
+    reference: ShotStats,
+    candidate: ShotStats,
+) -> Result<(MatchProposal, PrimaryCorrectionPlan), ScopeError> {
+    let existing = existing_primary_node(document, clip_id);
+    let proposal = match_parameters(reference, candidate, existing.as_ref());
+    let args = PrimaryCorrectionPlanArgs {
+        expected_revision: revision,
+        clip_id,
+        profile_assumption: None,
+        parameters: proposal.parameters.clone(),
+    };
+    let plan = plan_primary_correction(document, revision, &args)
+        .map_err(|error| ScopeError::new("shot_match_plan_rejected", error.to_string()))?;
+    Ok((proposal, plan))
+}
+
+/// Plan one editor match from two full-resolution monitor proofs of the same revision.
+/// The caller resolves the visible clips and submits the returned batch at that revision.
+/// Media verification can read the source files. Call this on the proof worker.
+///
+/// # Errors
+///
+/// Rejects unavailable sources, incompatible evidence and primary edits that need review.
+pub fn plan_measured_shot_match(
+    document: &Document,
+    revision: TimelineRevision,
+    analysis: &dyn Analysis,
+    reference: (ClipId, &ScopeEvidence),
+    candidate: (ClipId, &ScopeEvidence),
+) -> Result<Vec<kinewright_core::Operation>, String> {
+    if reference.0 == candidate.0 {
+        return Err("Choose a different shot.".into());
+    }
+    for (id, evidence) in [reference, candidate] {
+        let meta = &evidence.metadata;
+        let [frame] = meta.project_frames.as_slice() else {
+            return Err("Match requires one frame per shot.".into());
+        };
+        if !meta.full_resolution
+            || (meta.source_resolution.width, meta.source_resolution.height) != document.resolution
+            || meta.stage != ScopeStage::MonitoringPostComposite
+            || meta.matte_region.is_some()
+        {
+            return Err("Match requires full-resolution monitor frames without a matte.".into());
+        }
+        let clip = visual_clip(document, id).map_err(|error| error.to_string())?;
+        let duration = document
+            .clip_duration(clip)
+            .map_err(|error| error.to_string())?;
+        let at = TimeCode(*frame);
+        ensure_frames_in_clip(&[at], clip, duration).map_err(|error| error.to_string())?;
+        let local = TimeCode(at.0 - clip.timeline_start.0);
+        if !clip.is_enabled_at(local) {
+            return Err(format!("Clip {id} is disabled."));
+        }
+        if id == candidate.0 {
+            for effect in clip.effects.iter().filter(|effect| {
+                kinewright_core::classify_color_node(effect)
+                    == Some(kinewright_core::ColorNodeKind::Primary)
+            }) {
+                if !effect.is_enabled_at(local)
+                    || effect.enabled_curve.is_some()
+                    || effect
+                        .keyframes
+                        .keys()
+                        .any(|name| kinewright_core::is_matte_parameter(name))
+                    || kinewright_core::MatteParams::from_effect(&effect.evaluated_at(local))
+                        .has_matte()
+                {
+                    return Err("The primary correction is disabled, masked or has animated enable or matte controls.".into());
+                }
+            }
+        }
+        ensure_clip_available(document, analysis, clip).map_err(|error| error.to_string())?;
+    }
+    compare_scope_evidence(reference.1, candidate.1).map_err(|error| error.to_string())?;
+    let (_, plan) = match_plan(
+        document,
+        revision,
+        candidate.0,
+        shot_stats(reference.1),
+        shot_stats(candidate.1),
+    )
+    .map_err(|error| error.to_string())?;
+    if !plan.warnings.is_empty() {
+        return Err("Multiple or animated primary corrections need manual adjustment.".into());
+    }
+    Ok(plan.operations)
+}
+
 /// Compare one explicit reference shot to one or more explicit candidates and
 /// return separate, revision-gated primary-correction proposals.
 #[allow(clippy::too_many_lines)]
@@ -806,17 +900,14 @@ pub(crate) fn plan_shot_match(
         let scope_comparison =
             compare_scope_evidence(&reference_scope_evidence, &candidate_scope_evidence)
                 .map_err(|error| ScopeError::new("scope_comparison_failed", error.to_string()))?;
-        let existing = existing_primary_node(&operation_document, candidate.clip_id);
-        let proposal = match_parameters(reference_stats, stats, existing.as_ref());
-        let proposed_parameters = proposal.parameters.clone();
-        let plan_args = PrimaryCorrectionPlanArgs {
-            expected_revision: revision,
-            clip_id: candidate.clip_id,
-            profile_assumption: None,
-            parameters: proposed_parameters.clone(),
-        };
-        let plan = plan_primary_correction(&operation_document, revision, &plan_args)
-            .map_err(|error| ScopeError::new("shot_match_plan_rejected", error.to_string()))?;
+        let (proposal, plan) = match_plan(
+            &operation_document,
+            revision,
+            candidate.clip_id,
+            reference_stats,
+            stats,
+        )?;
+        let proposed_parameters = &proposal.parameters;
         let operations = serde_json::to_value(&plan.operations).map_err(|error| {
             ScopeError::new(
                 "shot_match_serialization_failed",
@@ -2567,6 +2658,57 @@ mod tests {
         assert_eq!(proposal.parameters["temperature_percent"], 100);
     }
 
+    fn editor_plan(
+        document: &Document,
+        analysis: &StubAnalysis,
+    ) -> Result<Vec<kinewright_core::Operation>, String> {
+        let proof = |at| {
+            kinewright_core::measure_scope(
+                &analysis.frame(TimeCode(at)),
+                at,
+                &CoreScopeRequest::default(),
+            )
+            .unwrap()
+        };
+        plan_measured_shot_match(
+            document,
+            TimelineRevision(7),
+            analysis,
+            (ClipId(1), &proof(0)),
+            (ClipId(2), &proof(30)),
+        )
+    }
+
+    #[test]
+    fn measured_match_rejects_proxy_matte_and_wrong_frame() {
+        let document = two_shot_document();
+        let proof = |at| {
+            kinewright_core::measure_scope(&image(), at, &CoreScopeRequest::default()).unwrap()
+        };
+        let reference = proof(0);
+        let plan = |candidate: &ScopeEvidence| {
+            plan_measured_shot_match(
+                &document,
+                TimelineRevision(7),
+                &StubAnalysis::default(),
+                (ClipId(1), &reference),
+                (ClipId(2), candidate),
+            )
+        };
+        let mut candidate = proof(30);
+        assert!(plan(&candidate).unwrap().is_empty());
+        assert!(plan(&proof(29)).is_err());
+        candidate.metadata.full_resolution = false;
+        assert!(plan(&candidate).is_err());
+        candidate.metadata.full_resolution = true;
+        candidate.metadata.matte_region = Some(kinewright_core::MatteRegionDescription::new(
+            ClipId(2),
+            kinewright_core::EffectId(1),
+            2,
+        ));
+        assert!(plan(&candidate).is_err());
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn shot_match_is_read_only_full_resolution_and_revision_gated() {
@@ -2627,6 +2769,12 @@ mod tests {
             result["candidates"][0]["signed_deltas"]["luma_code_values"]
                 .as_i64()
                 .is_some_and(|delta| delta > 0)
+        );
+
+        let measured = editor_plan(&document, &analysis).unwrap();
+        assert_eq!(
+            json!(measured),
+            result["editable_operations"][0]["operations"]
         );
 
         let parameters = &result["candidates"][0]["proposed_parameters"];
@@ -2932,6 +3080,62 @@ mod tests {
             }),
             "a keyframed target parameter must be reported: {warnings:?}"
         );
+
+        assert!(
+            editor_plan(&document, &analysis).is_err(),
+            "the editor must not write through automation"
+        );
+        let mut editable = (*document).clone();
+        editable.tracks[0].clips[1].effects[0].keyframes.clear();
+        assert_eq!(
+            json!(editor_plan(&editable, &analysis).unwrap()),
+            entry["operations"]
+        );
+        let mut animated = editable.clone();
+        let primary = &mut animated.tracks[0].clips[1].effects[0];
+        primary.parameters.insert(
+            "matte_window_count".into(),
+            kinewright_core::ParamValue::Integer(1),
+        );
+        primary.keyframes.insert(
+            "matte_enabled".into(),
+            kinewright_core::AutomationCurve {
+                motion: None,
+                keyframes: [(0, 0), (5, 1)]
+                    .into_iter()
+                    .map(|(at, value)| kinewright_core::Keyframe {
+                        at: TimeCode(at),
+                        value,
+                        interpolation: kinewright_core::KeyframeInterpolation::Hold,
+                        tangent_in: 0,
+                        tangent_out: 0,
+                    })
+                    .collect(),
+            },
+        );
+        assert!(
+            !kinewright_core::MatteParams::from_effect(&primary.evaluated_at(TimeCode(0)))
+                .has_matte()
+        );
+        assert!(
+            kinewright_core::MatteParams::from_effect(&primary.evaluated_at(TimeCode(5)))
+                .has_matte()
+        );
+        animated.validate().unwrap();
+        assert!(editor_plan(&animated, &analysis).is_err());
+        editable.tracks[0].clips[1].effects[0].enabled = false;
+        assert!(editor_plan(&editable, &analysis).is_err());
+        let primary = &mut editable.tracks[0].clips[1].effects[0];
+        primary.enabled = true;
+        primary.parameters.insert(
+            "matte_enabled".into(),
+            kinewright_core::ParamValue::Integer(1),
+        );
+        primary.parameters.insert(
+            "matte_mix_basis_points".into(),
+            kinewright_core::ParamValue::Integer(0),
+        );
+        assert!(editor_plan(&editable, &analysis).is_err());
     }
 
     /// A proposal that changes nothing and would have had to create the node
