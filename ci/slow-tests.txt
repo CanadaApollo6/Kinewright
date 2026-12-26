@@ -68,6 +68,7 @@ kinewright_app preview_ui::mo2_tests::new_mo2_combined_transform_real_program_dr
 kinewright_app solo_ui::tests::new_mo2_solo_control_argument_matrix crates/kinewright-app/src/solo_ui.rs any  # 26/12
 
 # kinewright_media
+kinewright_media audio::tests::sample_edits::history::nesting::preroll::long_nested_filtered_limiters crates/kinewright-media/src/audio/tests/sample_edits/history/nesting/preroll.rs any  # Eight nested EQ and limiter stages over 601 pictures at 96 kHz
 kinewright_media au6_fixtures::au6_a_the_duck_depth_is_invisible_at_the_track_point crates/kinewright-media/src/au6_fixtures.rs any  # 13/24
 kinewright_media au6_fixtures::au6_a_the_interview_clears_the_bed_and_matches_the_voices crates/kinewright-media/src/au6_fixtures.rs any  # 41/39
 kinewright_media au6_fixtures::au6_a_the_nominal_dbfs_trim_is_worse_than_none crates/kinewright-media/src/au6_fixtures.rs any  # 45/35

@@ -67,6 +67,14 @@ struct Work {
     edges: usize,
 }
 
+fn feed_opened(source: &crate::audio::AudioMixSource) -> bool {
+    source.opened
+        || source
+            .recording
+            .as_ref()
+            .is_some_and(|input| input.read_positioned)
+}
+
 impl Work {
     fn count(&mut self, mixer: &AudioMixer) {
         self.mixers += 1;
@@ -77,7 +85,7 @@ impl Work {
                 SoundFeed::Shot { mixer, .. } => self.count(mixer),
                 SoundFeed::Media { .. } => {
                     leaf = true;
-                    self.opened_feeds += usize::from(source.opened);
+                    self.opened_feeds += usize::from(feed_opened(source));
                 }
             }
         }
