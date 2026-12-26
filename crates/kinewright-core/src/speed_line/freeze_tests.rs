@@ -11,6 +11,7 @@ const PICTURE: ClipId = ClipId(1);
 fn film(keys: &[(i64, i64, Shape)], last: i64, sampling: FrameSampling) -> Document {
     let fps = Rational::new(25, 1).unwrap();
     let remap = TimeRemap {
+        fractions: None,
         curve: AutomationCurve {
             keyframes: keys
                 .iter()

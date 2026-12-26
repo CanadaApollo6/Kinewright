@@ -15,6 +15,7 @@ fn remap(keys: &[(i64, i64, KeyframeInterpolation)], lasts: i64) -> TimeRemap {
         tangent_out: 0,
     });
     TimeRemap {
+        fractions: None,
         curve: AutomationCurve {
             keyframes: keyframes.collect(),
             motion: None,

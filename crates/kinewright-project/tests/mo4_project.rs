@@ -55,6 +55,7 @@ fn ramp() -> Operation {
     Operation::SetClipTimeRemap {
         clip: ClipId(1),
         remap: TimeRemap {
+            fractions: None,
             curve: AutomationCurve {
                 keyframes: vec![key(-5, 1_000), key(90, 70_500)],
                 motion: None,

@@ -49,6 +49,7 @@ impl Random {
     fn remap(&mut self) -> TimeRemap {
         let points = usize::try_from(self.range(1..9)).unwrap();
         TimeRemap {
+            fractions: None,
             curve: self.curve(points),
             duration: TimeCode(self.range(1..200)),
             sampling: FrameSampling::Nearest,
@@ -250,6 +251,7 @@ fn a_straight_line_shows_what_a_constant_speed_does() {
         whole += 1;
         let start = range.start.0 * MILLI_FRAMES;
         let line = TimeRemap {
+            fractions: None,
             curve: AutomationCurve {
                 keyframes: vec![
                     key(0, start, KeyframeInterpolation::Linear),
@@ -364,6 +366,7 @@ fn a_mirrored_curve_shows_every_frame_in_the_opposite_order() {
 #[test]
 fn a_curve_too_large_to_turn_round_is_refused() {
     let curve = |keyframes| TimeRemap {
+        fractions: None,
         curve: AutomationCurve {
             keyframes,
             motion: None,
@@ -392,6 +395,7 @@ fn a_curve_too_large_to_turn_round_is_refused() {
 fn a_curve_may_not_stay_past_the_end_of_its_source() {
     let straight = KeyframeInterpolation::Linear;
     let mut remap = TimeRemap {
+        fractions: None,
         curve: AutomationCurve {
             keyframes: vec![
                 key(0, 0, straight),
@@ -412,6 +416,7 @@ fn a_curve_may_not_stay_past_the_end_of_its_source() {
 #[test]
 fn blending_mixes_the_next_frame_except_at_the_last() {
     let mut remap = TimeRemap {
+        fractions: None,
         curve: AutomationCurve {
             keyframes: vec![
                 key(0, 0, KeyframeInterpolation::Linear),
@@ -479,6 +484,7 @@ fn the_largest_curve_allowed_does_not_overflow() {
     ] {
         for (from, to) in [(0, far), (far, 0), (-far, far), (far, -far), (-far, -far)] {
             let remap = TimeRemap {
+                fractions: None,
                 curve: AutomationCurve {
                     keyframes: vec![
                         key(-TIME_REMAP_FRAMES_MAX, from, interpolation),
@@ -513,5 +519,85 @@ fn the_largest_curve_allowed_does_not_overflow() {
             let wanted = TimeCode(5)..TimeCode(9);
             map.showing(&source, &wanted, Rational::default()).unwrap();
         }
+    }
+}
+
+fn fractional_line() -> TimeRemap {
+    let straight = KeyframeInterpolation::Linear;
+    TimeRemap {
+        duration: TimeCode(7),
+        sampling: FrameSampling::Nearest,
+        curve: AutomationCurve {
+            keyframes: vec![key(0, 999, straight), key(6, 1000, straight)],
+            motion: None,
+        },
+        fractions: Some(Box::new(TimeRemapFractions {
+            divisor: 3,
+            remainders: vec![2, 2],
+        })),
+    }
+}
+
+#[test]
+fn a_fractional_line_reaches_the_next_picture_on_the_exact_frame() {
+    let line = fractional_line();
+    let source = TimeCode(0)..TimeCode(2);
+    assert_eq!(line.source_range(None).unwrap(), source);
+    let wanted = TimeCode(1)..TimeCode(2);
+    assert_eq!(
+        line.showing(&source, &wanted),
+        vec![TimeCode(2)..TimeCode(7)]
+    );
+    let reverse = line.mirrored().unwrap();
+    assert_eq!(
+        reverse.showing(&source, &wanted),
+        vec![TimeCode(0)..TimeCode(5)]
+    );
+    assert_eq!(reverse.mirrored().unwrap(), line);
+    let mut plain = line;
+    plain.fractions = None;
+    let file = serde_json::to_value(&plain).unwrap();
+    assert!(file.get("fractions").is_none());
+    assert_eq!(serde_json::from_value::<TimeRemap>(file).unwrap(), plain);
+}
+
+#[test]
+fn each_fraction_belongs_to_one_straight_speed_point() {
+    for (divisor, remainders) in [
+        (0, vec![0, 0]),
+        (3, vec![1]),
+        (3, vec![1, 2, 0]),
+        (3, vec![3, 0]),
+    ] {
+        let mut line = fractional_line();
+        line.fractions = Some(Box::new(TimeRemapFractions {
+            divisor,
+            remainders,
+        }));
+        assert!(line.source_range(None).is_err());
+    }
+    let mut line = fractional_line();
+    line.curve.keyframes[0].interpolation = KeyframeInterpolation::EaseIn;
+    assert!(line.check().is_err());
+}
+
+#[test]
+fn a_fractional_line_at_both_limits_stays_within_its_endpoints() {
+    let mut line = fractional_line();
+    let span = TIME_REMAP_FRAMES_MAX;
+    let far = TIME_REMAP_POSITION_MAX;
+    let straight = KeyframeInterpolation::Linear;
+    line.curve.keyframes = vec![key(-span, -far, straight), key(span, far, straight)];
+    let parts = line.fractions.as_mut().unwrap();
+    parts.divisor = u64::MAX;
+    parts.remainders = vec![u64::MAX - 1, 1];
+    let reversed = line.mirrored();
+    assert!(
+        reversed.is_err(),
+        "the reflected point would be outside the time limit"
+    );
+    line.check().unwrap();
+    for at in [-span, -1, 0, 1, span] {
+        assert_eq!(line.position(TimeCode(at)), at * (far / span));
     }
 }

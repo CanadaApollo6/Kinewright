@@ -337,7 +337,8 @@ pub use time::{
 };
 pub use time_remap::{
     ClipTimeMap, FrameSampling, MILLI_FRAMES, SourceMoment, TIME_REMAP_FRAMES_MAX,
-    TIME_REMAP_KEYS_MAX, TIME_REMAP_POSITION_MAX, TimeRemap, clip_time_map, source_position,
+    TIME_REMAP_KEYS_MAX, TIME_REMAP_POSITION_MAX, TimeRemap, TimeRemapFractions, clip_time_map,
+    source_position,
 };
 pub use title::{
     CaptionPreset, TITLE_COLORS, TITLE_FONT_SIZES, TITLE_MAX_WORDS, TITLE_PARAMETER_DESCRIPTORS,

@@ -379,6 +379,7 @@ fn curved(points: &[(i64, i64, KeyframeInterpolation)], duration: i64) -> Docume
     let edit = Operation::SetClipTimeRemap {
         clip: PICTURE,
         remap: TimeRemap {
+            fractions: None,
             curve: AutomationCurve {
                 keyframes,
                 motion: None,
@@ -662,6 +663,7 @@ fn no_curve_a_file_may_hold_overflows_the_line() {
                     tangent_out: 0,
                 });
                 let remap = TimeRemap {
+                    fractions: None,
                     curve: AutomationCurve {
                         keyframes: keyframes.into(),
                         motion: None,

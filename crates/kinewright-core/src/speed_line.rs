@@ -10,8 +10,8 @@ use crate::{
     AutomationCurve, Clip, Document, FrameSampling, Keyframe, KeyframeInterpolation, MILLI_FRAMES,
     OpError, Rational, TIME_REMAP_FRAMES_MAX, TIME_REMAP_KEYS_MAX, TimeCode, TimeRemap,
     time_remap::{
-        EVEN_TIME, TIME_REMAP_POSITION_MAX, refused, source_position, source_position_up,
-        straight_clock,
+        EVEN_TIME, SourceClock, TIME_REMAP_POSITION_MAX, refused, source_position,
+        source_position_up,
     },
 };
 
@@ -58,6 +58,7 @@ struct Knot {
     at: i64,
     /// The place in the source, in thousandths of a frame.
     place: i64,
+    remainder: u64,
     before: i64,
     after: i64,
 }
@@ -79,6 +80,8 @@ pub struct SpeedLine {
     /// Thousandths of a source frame for each frame at real time, a fraction.
     rate: (i128, i128),
     source_rate: Rational,
+    clock: Option<SourceClock>,
+    divisor: u64,
     /// Where the source ends, if it does, in thousandths of a frame.
     end: Option<i64>,
     knots: Vec<Knot>,
@@ -136,6 +139,8 @@ impl SpeedLine {
         let mut line = Self {
             rate: (numerator * i128::from(MILLI_FRAMES), denominator),
             source_rate: from,
+            clock: SourceClock::new(clip, from, to),
+            divisor: 1,
             end: source.end.map(place),
             knots: Vec::new(),
             stretches: Vec::new(),
@@ -152,7 +157,7 @@ impl SpeedLine {
             // A short stretch between rounded positions can suggest another
             // speed even though every point lies on the clip's original line.
             let constant = clip.has_constant_clock(from, to).then_some(speed);
-            line.read(&remap.curve.keyframes, constant);
+            line.read(remap, constant);
             line.opened = Some(Box::new(Opened {
                 knots: line.knots.clone(),
                 stretches: line.stretches.clone(),
@@ -162,6 +167,7 @@ impl SpeedLine {
         } else {
             let start = place(clip.source_range.start);
             let knot = |at| Knot {
+                remainder: 0,
                 at,
                 place: start.saturating_add(line.moved(speed, at)),
                 before: speed,
@@ -174,6 +180,13 @@ impl SpeedLine {
             line.knots = vec![knot(-1), knot(line.duration)];
             line.stretches = vec![Stretch::SamePictures];
             line.redraw(&[(0, speed, speed, Stretch::SamePictures)], shown);
+            if let Some(clock) = line.clock {
+                for knot in &mut line.knots {
+                    (knot.place, knot.remainder) =
+                        clock.position(knot.at).ok_or(OpError::TimeOverflow)?;
+                }
+                line.divisor = clock.divisor;
+            }
         }
         Ok(line)
     }
@@ -207,7 +220,9 @@ impl SpeedLine {
     /// average speed is not, so one good neighbour makes a ramp exact.
     /// Where the curve starts after the clip does or stops before it, the line
     /// goes on: it holds the frame there, as the clip does.
-    fn read(&mut self, keys: &[Keyframe], constant: Option<i64>) {
+    fn read(&mut self, remap: &TimeRemap, constant: Option<i64>) {
+        let keys = &remap.curve.keyframes;
+        self.divisor = remap.fractions.as_ref().map_or(1, |parts| parts.divisor);
         let mut speeds = Vec::new();
         for pair in keys.windows(2) {
             let frames = i128::from(pair[1].at.0 - pair[0].at.0);
@@ -249,6 +264,7 @@ impl SpeedLine {
                 let right = speeds.get(index);
                 let after = right.or(left).map_or(0, |ends| ends.from);
                 Knot {
+                    remainder: remap.remainder(index),
                     at: key.at.0,
                     place: key.value,
                     before: left.map_or(after, |ends| ends.to),
@@ -262,9 +278,10 @@ impl SpeedLine {
     /// Run the line on to both ends of the clip. One frame is not held, so a
     /// curve from the clip's first frame to its last has its own speed there.
     fn cover(&mut self) {
-        let held = |at, place, speed| Knot {
+        let held = |at, source: Knot, speed| Knot {
+            remainder: source.remainder,
             at,
-            place,
+            place: source.place,
             before: speed,
             after: speed,
         };
@@ -273,7 +290,7 @@ impl SpeedLine {
             if first.at > 0 {
                 first.before = 0;
             }
-            let ahead = held(-1, first.place, first.before);
+            let ahead = held(-1, *first, first.before);
             self.knots.insert(0, ahead);
             self.stretches.insert(0, level);
         }
@@ -282,7 +299,7 @@ impl SpeedLine {
             if last.at < duration - 1 {
                 last.after = 0;
             }
-            let beyond = held(duration, last.place, last.after);
+            let beyond = held(duration, *last, last.after);
             self.knots.push(beyond);
             self.stretches.push(level);
         }
@@ -339,7 +356,7 @@ impl SpeedLine {
     /// The source frame the clip is at on its frame `at`.
     #[must_use]
     pub fn frame_at(&self, at: TimeCode) -> TimeCode {
-        TimeCode(source_position(&self.keys(), at.0).div_euclid(MILLI_FRAMES))
+        TimeCode(self.whole().position(at).div_euclid(MILLI_FRAMES))
     }
 
     /// Put a point on the line at frame `at` without changing what plays.
@@ -351,9 +368,16 @@ impl SpeedLine {
         }
         let stretch = self.stretch_at(at)?;
         let speed = self.speed_at(TimeCode(at));
-        let keys = self.keys();
-        let clock = straight_clock(&keys, self.duration());
-        let place = source_position_up(clock.as_ref().map_or(&keys[..], |ends| ends), at);
+        let line = self.whole();
+        let (place, remainder) =
+            if let Some(clock) = self.clock.filter(|clock| clock.matches(&line)) {
+                self.divisor = clock.divisor;
+                clock.position(at)?
+            } else if line.fractions.is_some() {
+                line.split_position(TimeCode(at))
+            } else {
+                (source_position_up(&self.keys(), at), 0)
+            };
         let (from, to) = (self.knots[stretch], self.knots[stretch + 1]);
         let (left, right) = match self.stretches[stretch] {
             Stretch::Kept(shape) => {
@@ -367,6 +391,7 @@ impl SpeedLine {
         self.knots.insert(
             stretch + 1,
             Knot {
+                remainder,
                 at,
                 place,
                 before: speed,
@@ -500,7 +525,7 @@ impl SpeedLine {
             return false;
         }
         // Solving again from a rounded point can move the two outer keys.
-        if straight_clock(&self.keys(), self.duration()).is_some() {
+        if self.clock.is_some_and(|clock| clock.matches(&self.whole())) {
             self.knots.remove(index);
             self.stretches.remove(index);
             return true;
@@ -617,6 +642,7 @@ impl SpeedLine {
             .map(|key| {
                 let speed = self.speed_at(key.at);
                 Knot {
+                    remainder: 0,
                     at: key.at.0,
                     place: key.value,
                     before: speed,
@@ -637,7 +663,7 @@ impl SpeedLine {
     pub fn reverse(&mut self) -> Result<(), &'static str> {
         let mirrored = self.whole().mirrored()?;
         self.stretches.clear();
-        self.read(&mirrored.curve.keyframes, None);
+        self.read(&mirrored, None);
         Ok(())
     }
 
@@ -720,6 +746,7 @@ impl SpeedLine {
             return Err(RampRefusal::TooLate(short(tail)));
         }
         let knot = |place: i128, before, after| Knot {
+            remainder: 0,
             at: moment.0,
             place: rounded_up(place, unit),
             before,
@@ -832,6 +859,7 @@ impl SpeedLine {
         self.knots.insert(
             stretch + 1,
             Knot {
+                remainder: 0,
                 at,
                 place,
                 before: speed,
@@ -847,6 +875,11 @@ impl SpeedLine {
 
     /// Work out where every knot lands, outwards from the clip's first frame.
     fn solve(&mut self) {
+        // A speed change draws new segments in whole thousandths.
+        self.divisor = 1;
+        for knot in &mut self.knots {
+            knot.remainder = 0;
+        }
         let old = self.knots.clone();
         let anchor = (old.partition_point(|knot| knot.at <= 0)).saturating_sub(1);
         let duration = self.duration;
@@ -960,6 +993,7 @@ impl SpeedLine {
                 self.knots.insert(
                     index + 1,
                     Knot {
+                        remainder: 0,
                         at: from.at + head,
                         place: from.place + moved,
                         before: 0,
@@ -1004,7 +1038,15 @@ impl SpeedLine {
             || without_held_ends(self.keys()),
             |opened| opened.curve.clone(),
         );
+        let first = self
+            .knots
+            .partition_point(|knot| knot.at < curve.keyframes[0].at.0);
+        let parts = self.knots[first..]
+            .iter()
+            .take(curve.keyframes.len())
+            .map(|knot| knot.remainder);
         TimeRemap {
+            fractions: crate::TimeRemapFractions::for_points(self.divisor, parts),
             curve,
             duration: TimeCode(self.duration),
             sampling: self.sampling,

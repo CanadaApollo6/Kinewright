@@ -79,6 +79,7 @@ fn key(at: i64, value: i64, interpolation: KeyframeInterpolation) -> Keyframe {
 
 fn remap(keyframes: Vec<Keyframe>, duration: i64) -> TimeRemap {
     TimeRemap {
+        fractions: None,
         curve: AutomationCurve {
             keyframes,
             motion: None,

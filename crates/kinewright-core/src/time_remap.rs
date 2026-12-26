@@ -50,6 +50,33 @@ impl FrameSampling {
     }
 }
 
+/// Fractions of a thousandth left over at the points on a straight speed
+/// line. Each remainder belongs to the point at the same index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TimeRemapFractions {
+    pub divisor: u64,
+    pub remainders: Vec<u64>,
+}
+
+impl TimeRemapFractions {
+    pub(super) fn for_points(
+        divisor: u64,
+        remainders: impl Iterator<Item = u64>,
+    ) -> Option<Box<Self>> {
+        if divisor <= 1 {
+            return None;
+        }
+        let remainders = remainders.collect::<Vec<_>>();
+        remainders.iter().any(|&part| part != 0).then(|| {
+            Box::new(Self {
+                divisor,
+                remainders,
+            })
+        })
+    }
+}
+
 /// A clip's changing speed.
 ///
 /// `curve` gives a position in the source, in thousandths of a source frame,
@@ -63,6 +90,8 @@ pub struct TimeRemap {
     /// Points in frames from the clip's start (negative before it), valued in
     /// thousandths of a source frame from the start of the source.
     pub curve: AutomationCurve,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fractions: Option<Box<TimeRemapFractions>>,
     /// How long the clip lasts, in frames of its timeline.
     pub duration: TimeCode,
     #[serde(default, skip_serializing_if = "FrameSampling::is_nearest")]
@@ -160,23 +189,56 @@ impl ClipTimeMap<'_> {
     }
 }
 
-/// A straight line with its original ends. Each inserted point rounds up
-/// once, even when other points already divide the line.
-pub(crate) fn straight_clock(keys: &[Keyframe], duration: TimeCode) -> Option<[Keyframe; 2]> {
-    let [first, points @ .., last] = keys else {
-        return None;
-    };
-    let ends = [*first, *last];
-    (first.at < TimeCode::ZERO
-        && last.at >= duration
-        && first.value < last.value
-        && keys
-            .iter()
-            .all(|key| key.interpolation == KeyframeInterpolation::Linear)
-        && points
-            .iter()
-            .all(|key| key.value == source_position_up(&ends, key.at.0)))
-    .then_some(ends)
+/// The source clock before the first change of speed. The two rates
+/// each have 32-bit parts. Their product fits in 64 bits, and moving a
+/// legal point by that many thousandths fits in 128 bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SourceClock {
+    start: i64,
+    step: i128,
+    pub(super) divisor: u64,
+}
+
+impl SourceClock {
+    pub(super) fn new(clip: &Clip, source: Rational, fps: Rational) -> Option<Self> {
+        let rate = speed_scaled_fps(source, clip.speed_percent).ok()?;
+        let divisor = u64::from(rate.denominator()) * u64::from(fps.numerator());
+        (divisor != 0).then_some(Self {
+            start: clip.source_range.start.0.checked_mul(MILLI_FRAMES)?,
+            step: i128::from(rate.numerator())
+                * i128::from(fps.denominator())
+                * i128::from(MILLI_FRAMES),
+            divisor,
+        })
+    }
+
+    pub(super) fn position(self, at: i64) -> Option<(i64, u64)> {
+        let distance = self.step.checked_mul(i128::from(at))?;
+        let unit = i128::from(self.divisor);
+        Some((
+            self.start
+                .checked_add(i64::try_from(distance.div_euclid(unit)).ok()?)?,
+            u64::try_from(distance.rem_euclid(unit)).ok()?,
+        ))
+    }
+
+    pub(super) fn matches(self, remap: &TimeRemap) -> bool {
+        let keys = &remap.curve.keyframes;
+        let [first, .., last] = keys.as_slice() else {
+            return false;
+        };
+        first.at < TimeCode::ZERO
+            && last.at >= remap.duration
+            && first.value < last.value
+            && remap
+                .fractions
+                .as_ref()
+                .is_none_or(|parts| parts.divisor == self.divisor)
+            && keys.iter().enumerate().all(|(index, key)| {
+                key.interpolation == KeyframeInterpolation::Linear
+                    && self.position(key.at.0) == Some((key.value, remap.remainder(index)))
+            })
+    }
 }
 
 impl Clip {
@@ -189,29 +251,11 @@ impl Clip {
         if remap.sampling != FrameSampling::Nearest || remap.curve.keyframes.len() < 3 {
             return false;
         }
-        let Some([first, last]) = straight_clock(&remap.curve.keyframes, remap.duration) else {
-            return false;
-        };
         let Ok(rate) = speed_scaled_fps(source, self.speed_percent) else {
             return false;
         };
-        if map_source_range_to_project(self.source_range.clone(), rate, fps) != Ok(remap.duration) {
-            return false;
-        }
-        // SpeedLine rounds its outer positions up from the source clock.
-        let position = |at: TimeCode, rounding| {
-            at.0.checked_abs()?
-                .checked_mul(MILLI_FRAMES)
-                .and_then(|at| map_frames_with_rounding(TimeCode(at), fps, rate, rounding).ok())
-                .map(|offset| offset.0)
-        };
-        let Some(start) = self.source_range.start.0.checked_mul(MILLI_FRAMES) else {
-            return false;
-        };
-        position(first.at, FrameRounding::Floor)
-            .is_some_and(|offset| start.checked_sub(offset) == Some(first.value))
-            && position(last.at, FrameRounding::Ceil)
-                .is_some_and(|offset| start.checked_add(offset) == Some(last.value))
+        map_source_range_to_project(self.source_range.clone(), rate, fps) == Ok(remap.duration)
+            && SourceClock::new(self, source, fps).is_some_and(|clock| clock.matches(remap))
     }
 
     /// Whether the clip plays its source at its natural speed throughout. One
@@ -317,7 +361,40 @@ impl TimeRemap {
     /// The position at clip frame `local`, in thousandths of a source frame.
     #[must_use]
     pub fn position(&self, local: TimeCode) -> i64 {
-        source_position(&self.curve.keyframes, local.0)
+        self.split_position(local).0
+    }
+
+    pub(super) fn split_position(&self, local: TimeCode) -> (i64, u64) {
+        let keys = &self.curve.keyframes;
+        let Some(parts) = self.fractions.as_deref() else {
+            return (source_position(keys, local.0), 0);
+        };
+        let next = keys.partition_point(|key| key.at <= local);
+        if next == 0 || next == keys.len() {
+            let i = next.saturating_sub(1);
+            return (keys[i].value, parts.remainders[i]);
+        }
+        let (left, right) = (keys[next - 1], keys[next]);
+        let span = i128::from(right.at.0 - left.at.0);
+        let at = i128::from(local.0 - left.at.0);
+        // Divide the whole thousandths first. Only the remainder (at
+        // most one span) is then multiplied by the recording's divisor.
+        let travel = i128::from(right.value - left.value) * at;
+        let unit = i128::from(parts.divisor);
+        let rest = travel.rem_euclid(span) * unit
+            + (span - at) * i128::from(parts.remainders[next - 1])
+            + at * i128::from(parts.remainders[next]);
+        let moved = travel.div_euclid(span) + rest / (span * unit);
+        (
+            left.value + i64::try_from(moved).expect("between the two source positions"),
+            u64::try_from(rest / span % unit).expect("less than one unit"),
+        )
+    }
+
+    pub(super) fn remainder(&self, index: usize) -> u64 {
+        self.fractions
+            .as_ref()
+            .map_or(0, |parts| parts.remainders[index])
     }
 
     fn moment(&self, source: &Range<TimeCode>, local: TimeCode) -> SourceMoment {
@@ -343,6 +420,20 @@ impl TimeRemap {
         }
         if keys.len() > TIME_REMAP_KEYS_MAX {
             return Err("a speed curve can have at most 4096 points");
+        }
+        if let Some(parts) = &self.fractions {
+            if parts.divisor == 0
+                || parts.remainders.len() != keys.len()
+                || parts.remainders.iter().any(|&value| value >= parts.divisor)
+            {
+                return Err("each speed point needs a fraction between zero and one");
+            }
+            if keys
+                .iter()
+                .any(|key| key.interpolation != KeyframeInterpolation::Linear)
+            {
+                return Err("fractional source positions require straight speed segments");
+            }
         }
         if self.curve.motion.is_some() {
             return Err("a speed curve cannot refit itself to a new length");
@@ -389,7 +480,7 @@ impl TimeRemap {
         [0, last]
             .into_iter()
             .chain(inside)
-            .map(|at| source_position(&self.curve.keyframes, at))
+            .map(|at| self.position(TimeCode(at)))
             .fold((i64::MAX, i64::MIN), |(low, high), place| {
                 (low.min(place), high.max(place))
             })
@@ -511,7 +602,12 @@ impl TimeRemap {
         if keyframes.len() > TIME_REMAP_KEYS_MAX {
             return Err("reversed, the speed curve would need more than 4096 points");
         }
+        let mut fractions = self.fractions.clone();
+        if let Some(parts) = &mut fractions {
+            parts.remainders.reverse();
+        }
         let mirrored = Self {
+            fractions,
             curve: AutomationCurve {
                 keyframes,
                 motion: None,
@@ -549,6 +645,7 @@ impl TimeRemap {
     #[must_use]
     pub fn trimmed(&self, delta: TimeCode, duration: TimeCode) -> Self {
         Self {
+            fractions: self.fractions.clone(),
             curve: crate::rebase_clip_curve_keep_outside(&self.curve, delta),
             duration,
             sampling: self.sampling,

@@ -16,6 +16,7 @@ fn doubled(duration: i64) -> Clip {
         tangent_out: 0,
     };
     let remap = TimeRemap {
+        fractions: None,
         curve: AutomationCurve {
             keyframes: vec![key(0), key(100)],
             motion: None,

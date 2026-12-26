@@ -614,6 +614,7 @@ fn a_shot_cannot_be_pasted_inside_itself_at_any_depth() {
 fn a_pasted_clip_keeps_its_speed_curve() {
     let mut original = project(vec![sound(1, 0, 60)], Vec::new(), Vec::new());
     let mut remap = crate::TimeRemap {
+        fractions: None,
         curve: keys(&[(0, 200_000), (30, 215_000), (70, 215_000), (90, 205_000)]),
         duration: TimeCode(90),
         sampling: crate::FrameSampling::Blend,

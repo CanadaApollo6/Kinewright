@@ -2,10 +2,12 @@
 //! step, and room made for every one that gets longer.
 
 use super::{SpeedLine, fitted, rounded_up, without_held_ends};
+
+mod fractions;
 use crate::{
-    AutomationCurve, Clip, ClipContent, ClipId, Document, FrameSampling, Keyframe, MILLI_FRAMES,
-    OpError, Operation, REAL_TIME, TIME_REMAP_KEYS_MAX, TimeCode, TimeRemap, Track, TrackId,
-    time_remap::{range_at_one_speed, refused, source_position_up, straight_clock},
+    Clip, ClipContent, ClipId, Document, FrameSampling, Keyframe, MILLI_FRAMES, OpError, Operation,
+    REAL_TIME, TIME_REMAP_KEYS_MAX, TimeCode, TimeRemap, Track, TrackId,
+    time_remap::{range_at_one_speed, refused, source_position_up},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -130,11 +132,7 @@ impl SpeedLine {
         let plain_start = primary
             .clip
             .has_constant_clock(self.source_rate, document.fps);
-        let points_only = plain_start
-            && remap.duration == was.duration()
-            && remap.sampling == was.sampling
-            && straight_clock(&remap.curve.keyframes, remap.duration)
-                .is_some_and(|ends| Some(ends) == straight_clock(&was.keys(), was.duration()));
+        let points_only = plain_start && self.only_points(&was, &remap);
         let change = self.change(document, primary.clip, remap, constant, Timing::Primary)?;
         let leader = Leader {
             was: &was,
@@ -190,9 +188,9 @@ impl SpeedLine {
                     && primary.clip.speed_percent == span.clip.speed_percent
                     && now == (-later..line.duration - later);
                 let following = if same_clock {
-                    line.with_point_edits(span.clip, &leader, later)
+                    line.with_point_edits(&leader, later)?
                 } else {
-                    line.following(&leader, later, now)
+                    line.following(&leader, later, now)?
                 };
                 let remap = line.playable(span.clip, following)?;
                 let speed = if same_clock {
@@ -337,13 +335,19 @@ impl SpeedLine {
         self.end.map_or(place, |end| place.min(end - 1))
     }
 
+    fn only_points(&self, was: &Self, remap: &TimeRemap) -> bool {
+        remap.duration == was.duration()
+            && remap.sampling == was.sampling
+            && self.clock.is_some_and(|clock| clock.matches(remap))
+    }
+
     /// Copy the times of unchanged points. Scaling their rounded source
     /// positions would round twice when the recordings have different rates.
-    fn with_point_edits(&self, clip: &Clip, leader: &Leader<'_>, later: i64) -> TimeRemap {
+    fn with_point_edits(&self, leader: &Leader<'_>, later: i64) -> Result<TimeRemap, OpError> {
         let mut remap = self.whole();
         let keys = &mut remap.curve.keyframes;
         let [first, saved @ .., last] = keys.as_slice() else {
-            return remap;
+            return Ok(remap);
         };
         // The recordings can have independent points, including ones hidden
         // by a shorter trim. Only apply the changes made to the leader.
@@ -359,34 +363,38 @@ impl SpeedLine {
         }
 
         // The leader can have points beyond either end of this recording.
-        let speed = i64::from(clip.speed_percent) * (REAL_TIME / 100);
-        let start = clip.source_range.start.0.saturating_mul(MILLI_FRAMES);
-        let end = |at| Keyframe {
-            at: TimeCode(at),
-            value: start.saturating_add(self.moved(speed, at)),
-            ..*first
-        };
-        let ends = [
-            end(times
-                .first()
-                .map_or(first.at.0, |at| first.at.0.min(at - 1))),
-            end(times.last().map_or(last.at.0, |at| last.at.0.max(at + 1))),
-        ];
-        let points = times.into_iter().map(|at| Keyframe {
-            at: TimeCode(at),
-            value: source_position_up(&ends, at),
-            ..*first
-        });
-        *keys = std::iter::once(ends[0])
-            .chain(points)
-            .chain([ends[1]])
-            .collect();
-        remap
+        let left = times
+            .first()
+            .map_or(first.at.0, |at| first.at.0.min(at - 1));
+        let right = times.last().map_or(last.at.0, |at| last.at.0.max(at + 1));
+        let clock = self.clock.expect("a constant clock for unchanged points");
+        let mut remainders = Vec::with_capacity(times.len() + 2);
+        *keys = std::iter::once(left)
+            .chain(times)
+            .chain([right])
+            .map(|at| {
+                let (value, part) = clock.position(at).ok_or(OpError::TimeOverflow)?;
+                remainders.push(part);
+                Ok(Keyframe {
+                    at: TimeCode(at),
+                    value,
+                    ..*first
+                })
+            })
+            .collect::<Result<_, OpError>>()?;
+        remap.fractions =
+            crate::TimeRemapFractions::for_points(clock.divisor, remainders.into_iter());
+        Ok(remap)
     }
 
     /// The clip used to start `later` frames before its leader. Its new span
     /// is relative to the leader's start. Only their overlap shares a speed.
-    fn following(&self, leader: &Leader<'_>, later: i64, now: Range<i64>) -> TimeRemap {
+    fn following(
+        &self,
+        leader: &Leader<'_>,
+        later: i64,
+        now: Range<i64>,
+    ) -> Result<TimeRemap, OpError> {
         let start = now.start;
         let clamped = leader.now.clamped_end(start, leader.duration);
         let join = |mut theirs: Self| {
@@ -395,30 +403,27 @@ impl SpeedLine {
             {
                 theirs.pin_last_picture(cut, limit);
             }
-            self.joined_curve(leader, later, start, theirs)
+            self.joined_curve(leader, later, now.clone(), theirs)
         };
         // The right piece can keep the pictures before the cut only if
         // its own tail still fits after the held endpoints drop out.
-        let curve = clamped
-            .and_then(|_| leader.now.with_hidden_prefix(start, start))
-            .map(join)
-            .filter(|curve| curve.keyframes.len() <= TIME_REMAP_KEYS_MAX)
-            .unwrap_or_else(|| join(leader.now.clone()));
-        let remap = TimeRemap {
-            curve,
-            duration: TimeCode(now.end - start),
-            sampling: self.sampling,
-        };
-        fitted(remap, self.end)
+        if let Some(prefix) = clamped.and_then(|_| leader.now.with_hidden_prefix(start, start)) {
+            let remap = join(prefix)?;
+            if remap.curve.keyframes.len() <= TIME_REMAP_KEYS_MAX {
+                return Ok(fitted(remap, self.end));
+            }
+        }
+        Ok(fitted(join(leader.now.clone())?, self.end))
     }
 
     fn joined_curve(
         &self,
         leader: &Leader<'_>,
         later: i64,
-        start: i64,
+        now: Range<i64>,
         mut theirs: Self,
-    ) -> AutomationCurve {
+    ) -> Result<TimeRemap, OpError> {
+        let start = now.start;
         let lasted = leader.was.duration;
         let (starts_early, ends_late) = (later > 0, self.duration + -later > lasted);
         // The first moment both play, where they are in step.
@@ -466,9 +471,9 @@ impl SpeedLine {
                     }),
             );
         }
-        let theirs = theirs.keys().into_iter();
+        let moved = theirs.keys().into_iter();
         keys.extend(
-            theirs
+            moved
                 .filter(|key| (!starts_early || key.at.0 >= 0) && key.at.0 < until)
                 .map(|key| Keyframe {
                     at: TimeCode(key.at.0.saturating_sub(start)),
@@ -477,7 +482,17 @@ impl SpeedLine {
                 }),
         );
         keys.append(&mut tail);
-        without_held_ends(keys)
+        let mut remap = TimeRemap {
+            fractions: None,
+            curve: without_held_ends(keys),
+            duration: TimeCode(now.end - start),
+            sampling: self.sampling,
+        };
+        // The shared part changes recording rate. The two outside pieces
+        // play the follower's own recording at their original positions.
+        let shared = if starts_early { 0 } else { i64::MIN }..until;
+        fractions::carry(&mut remap, leader, &theirs, &ours, later, start, shared)?;
+        Ok(remap)
     }
 }
 

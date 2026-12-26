@@ -287,6 +287,7 @@ fn a_follower_that_cannot_play_is_refused_by_name() {
     let edit = Operation::SetClipTimeRemap {
         clip: PICTURE,
         remap: TimeRemap {
+            fractions: None,
             curve: crate::AutomationCurve {
                 keyframes: vec![falls(0, 500_000), falls(60, 200_000)],
                 motion: None,

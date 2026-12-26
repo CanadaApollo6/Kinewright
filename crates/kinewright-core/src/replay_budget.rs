@@ -118,6 +118,22 @@ fn content_payload(content: &ClipContent) -> Result<u64, BudgetError> {
         | ClipContent::Composite(_) => 0,
     })
 }
+// Match the typed heap charge for each allocation even when the decoded
+// vector grows beyond the original capacity. The divisor lives in the box.
+fn remap_vector_bytes<T>(values: &Vec<T>) -> Result<u64, BudgetError> {
+    sum([
+        transport_vector_bytes(values)?,
+        u64::from(values.capacity() > 0) * 16,
+    ])
+}
+fn fraction_bytes(remap: &crate::TimeRemap) -> Result<u64, BudgetError> {
+    remap.fractions.as_deref().map_or(Ok(0), |fractions| {
+        sum([
+            size_of::<crate::TimeRemapFractions>() as u64 + 16,
+            remap_vector_bytes(&fractions.remainders)?,
+        ])
+    })
+}
 fn clip_payload(clip: &Clip) -> Result<u64, BudgetError> {
     sum([
         content_payload(&clip.content)?,
@@ -143,6 +159,7 @@ fn clip_payload(clip: &Clip) -> Result<u64, BudgetError> {
             sum([
                 size_of::<crate::TimeRemap>() as u64 + 16,
                 allocation::<crate::Keyframe>(remap.curve.keyframes.capacity())?,
+                fraction_bytes(remap)?,
             ])
         })?,
     ])
@@ -188,7 +205,8 @@ pub(crate) fn operation_owned_bytes(operation: &crate::Operation) -> Result<u64,
         } => inline_command_bytes((*from_clip, *to_clip, *include_keyframes)),
         Operation::SetClipTimeRemap { clip, remap } => sum([
             inline_command_bytes((*clip, remap.duration, remap.sampling)),
-            transport_vector_bytes(&remap.curve.keyframes)?,
+            remap_vector_bytes(&remap.curve.keyframes)?,
+            fraction_bytes(remap)?,
             remap.curve.motion.as_ref().map_or(Ok(0), payload)?,
         ])?,
         Operation::InComposite { operation, .. }

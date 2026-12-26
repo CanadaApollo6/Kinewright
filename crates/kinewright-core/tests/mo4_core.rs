@@ -51,6 +51,7 @@ impl Random {
     }
     fn remap(&mut self) -> TimeRemap {
         TimeRemap {
+            fractions: None,
             curve: self.curve(),
             duration: TimeCode(self.range(2, 120)),
             sampling: if self.range(0, 2) == 0 {
@@ -74,6 +75,7 @@ fn key(at: i64, value: i64, interpolation: KeyframeInterpolation) -> Keyframe {
 
 fn line(points: &[(i64, i64)], duration: i64) -> TimeRemap {
     TimeRemap {
+        fractions: None,
         curve: AutomationCurve {
             keyframes: (points.iter())
                 .map(|(at, value)| key(*at, *value, KeyframeInterpolation::Linear))
@@ -216,6 +218,7 @@ fn a_trim_shows_the_same_frames_and_reveals_what_the_curve_holds() {
             &mut whole,
             clip,
             &TimeRemap {
+                fractions: None,
                 duration: TimeCode(400),
                 curve: AutomationCurve {
                     keyframes: (remap.curve.keyframes.iter())
@@ -720,6 +723,7 @@ fn the_largest_curves_fit_on_a_linked_pair_in_one_step() {
         })
         .collect();
     let remap = TimeRemap {
+        fractions: None,
         curve: AutomationCurve {
             keyframes,
             motion: None,
@@ -764,8 +768,12 @@ fn many_points_and_many_cuts_stay_quick() {
 }
 
 fn mixed_rate_cut(source_fps: Rational, end: i64, linked: bool) -> Document {
+    cut_at_rates(source_fps, Rational::new(24, 1).unwrap(), end, linked)
+}
+
+fn cut_at_rates(source_fps: Rational, project_fps: Rational, end: i64, linked: bool) -> Document {
     let mut document = project();
-    document.fps = Rational::new(24, 1).unwrap();
+    document.fps = project_fps;
     document.media_pool[0].fps = source_fps;
     let place = |track| Operation::AddClip {
         track,
@@ -970,6 +978,88 @@ fn unchanged_points_keep_the_fractional_clock_in_either_removal_order() {
             assert_eq!(document, original);
         }
     }
+}
+
+#[test]
+fn unchanged_points_on_low_rate_footage_keep_the_picture_between_them() {
+    let original = cut_at_rates(
+        Rational::new(5, 1).unwrap(),
+        Rational::new(24_000, 1_001).unwrap(),
+        220,
+        true,
+    );
+    assert_eq!(original.duration, TimeCode(959));
+    let plain = shown(&original);
+    for at in 0..959 {
+        let expected = TimeCode(20 + at * 1_001 / 4_800);
+        for track in [V1, A1] {
+            assert_eq!(plain[&(track, at)].1.frame, expected, "{track:?} at {at}");
+        }
+    }
+    // At 398 the source is 102 + 2399/2400. Rounding the two neighbouring
+    // points to thousandths can put their midpoint on picture 103.
+    assert_eq!(plain[&(V1, 398)].1.frame, TimeCode(102));
+    let check = |document: &Document, length: i64, original_at: fn(i64) -> i64| {
+        assert_eq!(document.duration, TimeCode(length));
+        let actual = shown(document);
+        assert_eq!(actual.len(), usize::try_from(2 * length).unwrap());
+        for track in [V1, A1] {
+            for at in 0..length {
+                assert_eq!(
+                    actual[&(track, at)],
+                    plain[&(track, original_at(at))],
+                    "{track:?} at {at}"
+                );
+            }
+        }
+    };
+    let unchanged = |document: &Document| check(document, 959, |at| at);
+    let mut document = original.clone();
+    for at in [397, 399] {
+        edit_speed_line(&mut document, |line| {
+            line.add_point(TimeCode(at)).unwrap();
+        });
+        unchanged(&document);
+    }
+    let bytes = serde_json::to_vec(&document).unwrap();
+    let mut reopened: Document = serde_json::from_slice(&bytes).unwrap();
+    reopened.validate().unwrap();
+    unchanged(&reopened);
+    for id in [ClipId(1), ClipId(2)] {
+        let clip = reopened.clip(id).unwrap();
+        let line = SpeedLine::of(&reopened, clip).unwrap();
+        assert_eq!(line.frame_at(TimeCode(398)), TimeCode(102));
+        let remap = clip.time_remap.as_ref().unwrap();
+        assert_eq!(remap.position(TimeCode(398)) / MILLI_FRAMES, 102);
+    }
+
+    // Check 398 as both the first and the last frame of a split clip.
+    for at in [TimeCode(398), TimeCode(399)] {
+        let mut split = reopened.clone();
+        for clip in [ClipId(1), ClipId(2)] {
+            apply(&mut split, &Operation::SplitClip { clip, at });
+        }
+        unchanged(&split);
+    }
+
+    let mut frozen = reopened.clone();
+    edit_speed_line(&mut frozen, |line| assert!(line.freeze(TimeCode(398), 12)));
+    check(&frozen, 959 + 12, |at| match at {
+        ..398 => at,
+        398..410 => 398,
+        _ => at - 12,
+    });
+
+    let mut reversed = reopened.clone();
+    edit_speed_line(&mut reversed, |line| line.reverse().unwrap());
+    check(&reversed, 959, |at| 958 - at);
+
+    for at in [399, 397] {
+        remove_speed_point(&mut reopened, at);
+        unchanged(&reopened);
+    }
+    assert!(reopened.clip(ClipId(2)).unwrap().plays_in_real_time());
+    assert_eq!(reopened, original);
 }
 
 fn separate_recordings(picture_end: i64, sound_start: i64, sound_end: i64) -> Document {
@@ -1276,4 +1366,44 @@ fn a_point_one_thousandth_before_the_next_frame_stays_on_the_previous_picture() 
         assert_eq!(shown(&document), frames);
     }
     assert_eq!(document, original);
+}
+
+#[test]
+fn a_point_and_a_hold_preserve_both_recording_rates() {
+    let mut project = cut_at_rates(
+        Rational::new(5, 1).unwrap(),
+        Rational::new(24_000, 1_001).unwrap(),
+        220,
+        true,
+    );
+    project.media_pool[1].fps = Rational::new(10, 1).unwrap();
+    let sound = &mut project.tracks[1].clips[0];
+    sound.asset = AssetId(2);
+    sound.source_range = TimeCode(3)..TimeCode(403);
+    project.validate().unwrap();
+    let before = shown(&project);
+    for add in [false, true] {
+        let mut copy = project.clone();
+        if add {
+            edit_speed_line(&mut copy, |line| {
+                line.add_point(TimeCode(397)).unwrap();
+            });
+        }
+        edit_speed_line(&mut copy, |line| assert!(line.freeze(TimeCode(398), 12)));
+        let after = shown(&copy);
+        for frame in 0..971 {
+            let from = if frame < 398 {
+                frame
+            } else {
+                (frame - 12).max(398)
+            };
+            for track in [V1, A1] {
+                assert_eq!(
+                    after[&(track, frame)],
+                    before[&(track, from)],
+                    "point {add}, {track:?}, frame {frame}"
+                );
+            }
+        }
+    }
 }

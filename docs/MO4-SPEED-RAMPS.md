@@ -11,6 +11,10 @@ speed up again. A clip that keeps one speed still uses `speed_percent`
 - `curve`: an `AutomationCurve`. A key's `at` is one of the clip's own frames, in
   project frames. Its `value` is a source position in thousandths of a source
   frame. Every value is an integer.
+- A straight line can also carry `fractions`. At point `i`, the exact
+  position in thousandths is `value + remainders[i] / divisor`. The
+  divisor is positive and each remainder is smaller than the divisor.
+  The editor omits the table when every remainder is zero.
 - `duration`: how many project frames the clip lasts.
 - `sampling`: `nearest` shows one source frame. `blend` mixes the two frames
   around the position.
@@ -52,9 +56,12 @@ points, the editor refuses the edit.
 (the curve). It took the place of `clip_effective_fps`, so the compiler listed
 every caller, and each one had to say what it does with a ramp.
 
-One integer function, `source_position`, evaluates a curve for the preview, the
-export and the agent. It always rounds down. A straight curve at a constant
-speed therefore gives the same frame as `speed_percent` does.
+Preview, export and agent review use `TimeRemap::position`. It interpolates
+the whole position and any fraction before rounding down to thousandths.
+For example, at 5 fps on a 24000/1001 fps timeline, project frame 398 is
+still on source frame 82 when both start at zero. Rounding the positions
+at 397 and 399 first could advance it to frame 83. A hold repeats the same
+fraction, and a reversal turns the fractions round with the points.
 
 A steady change of speed is a parabola, and a cubic with its handles at one and
 two thirds in time is exactly that parabola. Ramps are stored that way.
