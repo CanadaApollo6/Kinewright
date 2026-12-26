@@ -14786,3 +14786,7 @@ mod tests {
         assert_eq!(pending.tasks_reviewed, 0);
     }
 }
+
+#[cfg(test)]
+#[path = "eval/hdr/tests.rs"]
+mod hdr_tests;

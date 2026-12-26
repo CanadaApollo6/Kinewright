@@ -8982,3 +8982,22 @@ mod current_format_tests {
         }
     }
 }
+
+#[test]
+fn cc8_hdr_registration_keeps_the_published_suites_separate() {
+    for name in ["v6", "color-workflow-v6"] {
+        let (benchmark, definitions) = eval_suite(name).unwrap();
+        assert_eq!(benchmark, COLOR_WORKFLOW_BENCHMARK_ID);
+        assert_eq!(definitions.len(), CC7_SCENARIOS.len());
+    }
+    assert_eq!(eval_suite("v7").unwrap().0, AUDIO_WORKFLOW_BENCHMARK_ID);
+    let (benchmark, definitions) = eval_suite("color-workflow-hdr").unwrap();
+    assert_eq!(benchmark, "kinewright-color-workflow-hdr");
+    assert!(usage_text().contains("color-workflow-hdr"));
+    let [definition] = definitions.as_slice() else {
+        panic!("expected one offline two-frame workflow");
+    };
+    assert!(definition.color.is_some() && definition.audio.is_none());
+    assert_eq!(definition.assertions.len(), 5);
+    assert!(definition.prompts.is_empty());
+}
