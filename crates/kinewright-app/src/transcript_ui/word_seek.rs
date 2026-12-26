@@ -147,7 +147,7 @@ fn selected_asset_seeks_each_repeated_word_after_trimming_a_picture_offset() {
     assert_eq!(positions.len(), 2);
     for (index, expected) in [(1, 10), (0, 5)] {
         crate::ix1_tests::click_text(&ctx, positions[index], egui::PointerButton::Primary, |ui| {
-            app.asset_transcript_ui(ui)
+            app.asset_transcript_ui(ui);
         });
         assert_eq!(app.program_position(), TimeCode(expected));
     }
