@@ -13,13 +13,13 @@ use std::{collections::BTreeMap, ops::Range};
 struct Leader<'a> {
     was: &'a SpeedLine,
     now: &'a SpeedLine,
-    remap: &'a TimeRemap,
+    duration: i64,
 }
 
 impl Leader<'_> {
     /// How many frames it got longer.
     const fn grown(&self) -> i64 {
-        self.remap.duration.0 - self.was.duration
+        self.duration - self.was.duration
     }
 
     /// Where a linked clip that ended at its frame `at` ends now: after the
@@ -31,7 +31,7 @@ impl Leader<'_> {
             return at + self.grown();
         }
         let (old, new) = (self.was.keys(), self.now.keys());
-        let lasts = self.remap.duration.0;
+        let lasts = self.duration;
         let forward = direction(&old, self.was.duration);
         if forward == 0 || forward != direction(&new, lasts) {
             return (at + self.grown()).clamp(1, lasts);
@@ -110,82 +110,125 @@ impl SpeedLine {
         clip: ClipId,
         members: &[ClipId],
     ) -> Result<Vec<Operation>, OpError> {
-        let find = |id: ClipId| document.clip(id).ok_or(OpError::MissingClip(id));
-        let primary = find(clip)?;
-        let was = Self::of(document, primary)?;
+        let primary = Span::of(document, clip)?;
+        let was = Self::of(document, primary.clip)?;
         if *self == was {
             return Ok(Vec::new());
         }
-        let remap = self.playable(primary, self.remap())?;
+        let constant = self.constant();
+        let remap = self.playable(primary.clip, self.remap())?;
+        let change = self.change(document, primary.clip, remap, constant)?;
         let leader = Leader {
             was: &was,
             now: self,
-            remap: &remap,
+            duration: change.duration.0,
         };
-        let constant = self.constant();
-        let mut changes = Vec::new();
-        let mut lasting = Vec::new();
-        let mut change = |member: &Clip, line: &Self, remap: TimeRemap, speed: Option<u32>| {
-            let mut level = member.clone();
-            // One speed plays the clip's range, so a curve that left it wider
-            // first gives way to a level one.
-            let moved = match (speed, &member.time_remap) {
-                (Some(_), Some(_)) => line.moved_range(member, &remap)?,
-                _ => None,
-            };
-            let lasts = match speed {
-                Some(speed) => {
-                    if let Some(range) = &moved {
-                        level.source_range = range.clone();
-                    }
-                    document.clip_duration_at_speed(&level, speed)?
-                }
-                None => remap.duration,
-            };
-            lasting.push((member.id, lasts));
-            if speed.is_none() || moved.is_some() {
-                changes.push(Operation::SetClipTimeRemap {
-                    clip: member.id,
-                    remap,
-                });
-            }
-            changes.extend(speed.map(|speed_percent| Operation::SetClipSpeed {
-                clip: member.id,
-                speed_percent,
-            }));
-            Ok::<_, OpError>(())
-        };
-        change(primary, self, remap.clone(), constant)?;
         // How frames mix is each clip's own.
         let mixes_only = constant.is_none()
             && (&self.knots, &self.stretches, self.duration)
                 == (&was.knots, &was.stretches, was.duration);
+        let mut spans = vec![(primary, Some(change))];
         for id in members.iter().copied().filter(|id| *id != clip) {
-            let member = find(id)?;
+            let span = Span::of(document, id)?;
             let plays = matches!(
-                member.content,
+                span.clip.content,
                 ClipContent::Media | ClipContent::Composite(_)
             );
-            if !plays || mixes_only {
-                continue;
+            if plays && !mixes_only && span.start() < primary.end && span.end > primary.start() {
+                spans.push((span, None));
             }
-            let line = Self::of(document, member)?;
-            let later = primary.timeline_start.0 - member.timeline_start.0;
-            if later >= line.duration || -later >= was.duration {
-                // The two never play at the same time.
-                continue;
-            }
-            let remap = line.playable(member, line.following(&leader, later))?;
-            let speed = constant.filter(|speed| {
-                let speed = i64::from(*speed) * (REAL_TIME / 100);
-                line.plays_at(0..later, speed)
-                    && line.plays_at(later + was.duration..line.duration, speed)
-            });
-            change(member, &line, remap, speed)?;
         }
-        let mut operations = make_room(document, &lasting)?;
-        operations.append(&mut changes);
+        spans.sort_by_key(|(span, _)| span.end);
+        let mut room = Room::default();
+        let mut shorten = Vec::new();
+        let mut lengthen = Vec::new();
+        let mut cuts = BTreeMap::new();
+        for (span, change) in spans {
+            let mut to = room.position(span)?;
+            let edit = if let Some(change) = change {
+                change
+            } else {
+                // Two halves of a split share a single cut, even when the
+                // first half shrinks or a different track has already rippled.
+                if let Some(&cut) = cuts.get(&span.start()) {
+                    let target = primary
+                        .start()
+                        .checked_add(TimeCode(cut))
+                        .ok_or(OpError::TimeOverflow)?;
+                    to = room.at_cut(document, span, target)?;
+                }
+                let line = Self::of(document, span.clip)?;
+                let later = primary.start().0 - span.start().0;
+                let end = leader.end_from(span.end.0 - primary.start().0);
+                cuts.insert(span.end, end);
+                let now = (to.0 - primary.start().0)..end;
+                let remap = line.playable(span.clip, line.following(&leader, later, now))?;
+                let mut speed = constant.filter(|speed| {
+                    let speed = i64::from(*speed) * (REAL_TIME / 100);
+                    line.plays_at(0..later, speed)
+                        && line.plays_at(later + was.duration..line.duration, speed)
+                });
+                // A cut can fall between two frames of a fast clip. Starting
+                // the same speed afresh there would play a different frame.
+                if let Some(percent) = speed
+                    && span.clip.time_remap.is_none()
+                    && (remap.position(TimeCode::ZERO)
+                        != span.clip.source_range.start.0.saturating_mul(MILLI_FRAMES)
+                        || document.clip_duration_at_speed(span.clip, percent)? != remap.duration)
+                {
+                    speed = None;
+                }
+                line.change(document, span.clip, remap, speed)?
+            };
+            let end = to.checked_add(edit.duration).ok_or(OpError::TimeOverflow)?;
+            room.place(span, to..end)?;
+            if edit.duration.0 < span.end.0 - span.start().0 {
+                shorten.extend(edit.operations);
+            } else {
+                lengthen.extend(edit.operations);
+            }
+        }
+        let mut operations = room.operations(shorten);
+        operations.extend(lengthen);
         Ok(operations)
+    }
+
+    fn change(
+        &self,
+        document: &Document,
+        member: &Clip,
+        remap: TimeRemap,
+        speed: Option<u32>,
+    ) -> Result<Change, OpError> {
+        let clip = member.id;
+        let mut operations = Vec::new();
+        let duration = if let Some(speed_percent) = speed {
+            // A curve that left a wider range first gives way to a level one.
+            let mut level = member.clone();
+            if member.time_remap.is_some()
+                && let Some(range) = self.moved_range(member, &remap)?
+            {
+                level.source_range = range;
+                level.time_remap = None;
+                operations.push(Operation::SetClipTimeRemap { clip, remap });
+            }
+            operations.push(Operation::SetClipSpeed {
+                clip,
+                speed_percent,
+            });
+            document.clip_duration_at_speed(&level, speed_percent)?
+        } else {
+            let lasts = remap.duration;
+            operations.push(Operation::SetClipTimeRemap { clip, remap });
+            lasts
+        };
+        if duration <= TimeCode::ZERO {
+            return Err(OpError::ZeroProjectDuration(clip));
+        }
+        Ok(Change {
+            duration,
+            operations,
+        })
     }
 
     /// `remap`, when clip `clip` can play it.
@@ -231,10 +274,9 @@ impl SpeedLine {
         Ok((!same).then_some(range))
     }
 
-    /// The curve of a linked clip whose line is `self` and which starts
-    /// `later` frames before its leader. It plays the leader's speeds while
-    /// both play, and its own before and after.
-    fn following(&self, leader: &Leader<'_>, later: i64) -> TimeRemap {
+    /// The clip used to start `later` frames before its leader. Its new span
+    /// is relative to the leader's start. Only their overlap shares a speed.
+    fn following(&self, leader: &Leader<'_>, later: i64, now: Range<i64>) -> TimeRemap {
         let lasted = leader.was.duration;
         let (starts_early, ends_late) = (later > 0, self.duration + -later > lasted);
         // The first moment both play, where they are in step.
@@ -249,7 +291,7 @@ impl SpeedLine {
             let by = i128::from(ours.denominator()) * i128::from(theirs.numerator());
             here.saturating_add(rounded_up(moved, by))
         };
-        let end = leader.remap.duration.0;
+        let end = leader.duration;
         let mut theirs = leader.now.clone();
         let mut ours = self.clone();
         let mut keys = Vec::new();
@@ -278,7 +320,7 @@ impl SpeedLine {
             tail.extend(
                 own.filter(|key| key.at.0 >= later + lasted)
                     .map(|key| Keyframe {
-                        at: TimeCode(key.at.0 + leader.grown()),
+                        at: TimeCode(key.at.0 + leader.grown() - now.start - later),
                         ..key
                     }),
             );
@@ -288,13 +330,13 @@ impl SpeedLine {
             theirs
                 .filter(|key| (!starts_early || key.at.0 >= 0) && key.at.0 < until)
                 .map(|key| Keyframe {
-                    at: TimeCode(key.at.0.saturating_add(later)),
+                    at: TimeCode(key.at.0.saturating_sub(now.start)),
                     value: mapped(key.value),
                     ..key
                 }),
         );
         keys.append(&mut tail);
-        let duration = leader.end_from(self.duration - later) + later;
+        let duration = now.end - now.start;
         let remap = TimeRemap {
             curve: without_held_ends(keys),
             duration: TimeCode(duration.max(1)),
@@ -315,81 +357,177 @@ pub fn make_room(
     document: &Document,
     lasting: &[(ClipId, TimeCode)],
 ) -> Result<Vec<Operation>, OpError> {
-    let mut grown = Vec::new();
-    for (id, lasts) in lasting {
-        let holds = |track: &&Track| track.clips.iter().any(|clip| clip.id == *id);
-        let track = (document.tracks.iter().find(holds)).ok_or(OpError::MissingClip(*id))?;
-        let clip = document.clip(*id).ok_or(OpError::MissingClip(*id))?;
-        let lasted = document.clip_duration(clip)?;
-        let start = clip.timeline_start;
-        let end = start.checked_add(lasted).ok_or(OpError::TimeOverflow)?;
-        let more = lasts.checked_sub(lasted).ok_or(OpError::TimeOverflow)?;
-        start.checked_add(*lasts).ok_or(OpError::TimeOverflow)?;
-        if more > TimeCode::ZERO {
-            grown.push((start..end, more, track));
-        }
+    let mut spans = Vec::new();
+    for &(id, duration) in lasting {
+        spans.push((Span::of(document, id)?, duration));
     }
-    grown.sort_by_key(|(span, ..)| span.end);
-    let next = |track: &Track, end: TimeCode| {
-        let starts = track.clips.iter().map(|clip| clip.timeline_start);
-        starts.filter(|start| *start >= end).min()
-    };
-    let mut operations = Vec::new();
-    // What the gaps opened so far moved, from which frame on.
-    let mut gaps: Vec<(TimeCode, TimeCode)> = Vec::new();
-    // Where each clip of the tracks that stay goes, from the first to the last.
-    let mut moves: BTreeMap<(TrackId, TimeCode), (ClipId, TimeCode)> = BTreeMap::new();
-    for (span, more, track) in grown {
-        let Some(next) = next(track, span.end) else {
-            continue;
-        };
-        if !track.sync_lock {
-            if next.0 - span.end.0 < more.0 {
-                let after = track.clips.iter();
-                for clip in after.filter(|clip| clip.timeline_start >= span.end) {
-                    let from = clip.timeline_start;
-                    let (_, to) = moves.entry((track.id, from)).or_insert((clip.id, from));
-                    *to = to.checked_add(more).ok_or(OpError::TimeOverflow)?;
-                }
+    spans.sort_by_key(|(span, _)| span.end);
+    let mut room = Room::default();
+    for (span, duration) in spans {
+        let start = room.position(span)?;
+        let end = start.checked_add(duration).ok_or(OpError::TimeOverflow)?;
+        room.place(span, start..end)?;
+    }
+    Ok(room.operations(Vec::new()))
+}
+
+struct Change {
+    duration: TimeCode,
+    operations: Vec<Operation>,
+}
+
+#[derive(Clone, Copy)]
+struct Span<'a> {
+    clip: &'a Clip,
+    track: &'a Track,
+    index: usize,
+    end: TimeCode,
+}
+
+impl<'a> Span<'a> {
+    fn of(document: &'a Document, id: ClipId) -> Result<Self, OpError> {
+        let (track, index) = crate::operation::find_clip(document, id)?;
+        let track = &document.tracks[track];
+        let clip = &track.clips[index];
+        let end = document.clip_end(clip)?;
+        Ok(Self {
+            clip,
+            track,
+            index,
+            end,
+        })
+    }
+
+    const fn start(self) -> TimeCode {
+        self.clip.timeline_start
+    }
+}
+
+#[derive(Default)]
+struct Room {
+    gaps: Vec<(TrackId, TimeCode, TimeCode)>,
+    moves: BTreeMap<(TrackId, TimeCode), (ClipId, TimeCode)>,
+    ends: BTreeMap<ClipId, TimeCode>,
+}
+
+impl Room {
+    fn shifted(&self, frame: TimeCode) -> Result<TimeCode, OpError> {
+        self.gaps.iter().try_fold(frame, |frame, (_, at, by)| {
+            if frame >= *at {
+                frame.checked_add(*by).ok_or(OpError::TimeOverflow)
+            } else {
+                Ok(frame)
             }
-            continue;
-        }
-        let shifted = |frame: TimeCode| {
-            gaps.iter().try_fold(frame, |frame, (at, by)| {
-                if frame >= *at {
-                    frame.checked_add(*by).ok_or(OpError::TimeOverflow)
-                } else {
-                    Ok(frame)
-                }
-            })
-        };
-        // A clip moves with its first frame.
-        let at = shifted(span.start)?
-            .checked_add(TimeCode(span.end.0 - span.start.0))
-            .ok_or(OpError::TimeOverflow)?;
-        let end = at.checked_add(more).ok_or(OpError::TimeOverflow)?;
-        let short = end.0 - shifted(next)?.0;
-        if short <= 0 {
-            continue;
-        }
-        let duration = if gaps.is_empty() {
-            more
-        } else {
-            TimeCode(short)
-        };
-        gaps.push((at, duration));
-        operations.push(Operation::RippleInsertGap {
-            track: track.id,
-            at,
-            duration,
-        });
+        })
     }
-    // The last goes first, so none lands on one that has yet to move.
-    operations.extend(
-        moves
+
+    fn position(&self, span: Span<'_>) -> Result<TimeCode, OpError> {
+        let start = span.start();
+        if span.track.sync_lock {
+            self.shifted(start)
+        } else {
+            Ok(self
+                .moves
+                .get(&(span.track.id, start))
+                .map_or(start, |&(_, to)| to))
+        }
+    }
+
+    /// The other half of a split can be on another track. A cut that
+    /// moves left must stop at the preceding clip on this track.
+    fn at_cut(
+        &self,
+        document: &Document,
+        span: Span<'_>,
+        cut: TimeCode,
+    ) -> Result<TimeCode, OpError> {
+        let Some(previous) = span.track.clips[..span.index].last() else {
+            return Ok(cut);
+        };
+        let end = match self.ends.get(&previous.id) {
+            Some(&end) => end,
+            None => self
+                .position(Span::of(document, previous.id)?)?
+                .checked_add(document.clip_duration(previous)?)
+                .ok_or(OpError::TimeOverflow)?,
+        };
+        Ok(cut.max(end))
+    }
+
+    /// Visit the old ends in order. Only open room that earlier gaps have
+    /// not already provided, including those opened on other tracks.
+    fn place(&mut self, span: Span<'_>, to: Range<TimeCode>) -> Result<(), OpError> {
+        self.ends.insert(span.clip.id, to.end);
+        let track = span.track;
+        let start = span.start();
+        let here = self.position(span)?;
+        let at = if track.sync_lock {
+            self.shifted(span.end)?
+        } else {
+            here.checked_add(TimeCode(span.end.0 - start.0))
+                .ok_or(OpError::TimeOverflow)?
+        };
+        if here != to.start {
+            let from = if track.sync_lock { here } else { start };
+            self.moves
+                .insert((track.id, from), (span.clip.id, to.start));
+        }
+        let Some(next) = track.clips.get(span.index + 1) else {
+            return Ok(());
+        };
+        if to.end <= at {
+            return Ok(());
+        }
+        let more = to.end.0 - at.0;
+        let short = more - (next.timeline_start.0 - span.end.0);
+        if short <= 0 {
+            return Ok(());
+        }
+        if track.sync_lock {
+            let duration = if self.gaps.is_empty() {
+                TimeCode(more)
+            } else {
+                TimeCode(short)
+            };
+            self.gaps.push((track.id, at, duration));
+        } else {
+            for clip in &track.clips[span.index + 1..] {
+                let from = clip.timeline_start;
+                let (_, to) = self
+                    .moves
+                    .entry((track.id, from))
+                    .or_insert((clip.id, from));
+                *to = to
+                    .checked_add(TimeCode(more))
+                    .ok_or(OpError::TimeOverflow)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn operations(self, shorten: Vec<Operation>) -> Vec<Operation> {
+        let mut operations: Vec<_> = self
+            .gaps
             .into_iter()
-            .rev()
-            .map(|((to_track, _), (clip, to))| Operation::MoveClip { clip, to_track, to }),
-    );
-    Ok(operations)
+            .map(|(track, at, duration)| Operation::RippleInsertGap {
+                track,
+                at,
+                duration,
+            })
+            .collect();
+        operations.extend(shorten);
+        // Move left from the first clip and right from the last so each
+        // intermediate edit still leaves the clips in order.
+        let mut right = Vec::new();
+        for ((to_track, from), (clip, to)) in self.moves {
+            let edit = Operation::MoveClip { clip, to_track, to };
+            if to < from {
+                operations.push(edit);
+            } else if to > from {
+                right.push(edit);
+            }
+        }
+        operations.extend(right.into_iter().rev());
+        operations
+    }
 }

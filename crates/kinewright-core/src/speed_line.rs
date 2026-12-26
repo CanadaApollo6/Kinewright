@@ -522,14 +522,17 @@ impl SpeedLine {
         let clamped = self.end.filter(|&end| {
             at.0 == self.duration - 1 && source_position_up(&self.keys(), at.0) >= end
         });
-        if clamped.is_some() && at.0 > 0 {
-            self.add_point(TimeCode(at.0 - 1));
+        if let Some(end) = clamped
+            && at.0 > 0
+            && let Some(previous) = self.add_point(TimeCode(at.0 - 1))
+        {
+            self.knots[previous].place = self.knots[previous].place.min(end - 1);
         }
         let Some(index) = self.add_point(at) else {
             return false;
         };
         if let Some(end) = clamped {
-            self.knots[index].place = end - MILLI_FRAMES;
+            self.knots[index].place = end - 1;
         }
         let knot = self.knots[index];
         self.knots[index].after = 0;

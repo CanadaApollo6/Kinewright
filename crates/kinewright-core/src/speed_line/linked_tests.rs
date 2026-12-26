@@ -426,22 +426,108 @@ fn a_linked_reversal_fits_at_the_key_limit() {
 
 #[test]
 fn freezing_the_clamped_last_picture_keeps_every_earlier_picture() {
-    let mut document = curved(&[(0, 0, LINEAR), (99, 100_999, LINEAR)], 100);
-    document.media_pool[0].duration = TimeCode(100);
-    let mut audio = document.clip(PICTURE).unwrap().clone();
-    audio.id = SOUND;
-    audio.source_range.end = TimeCode(100);
-    document.tracks[0].clips[0].source_range.end = TimeCode(100);
-    document.tracks[1].clips[0] = audio;
-    document.recompute_duration().unwrap();
-    document.validate().unwrap();
-    let mut expected = shown(&document, PICTURE);
-    assert_eq!(expected.last(), Some(&99));
-    expected.extend([99; 30]);
-    let mut freeze = line(&document);
-    assert!(freeze.freeze(TimeCode(99), 30));
-    let edited = drawn(&document, &freeze);
-    for id in [PICTURE, SOUND] {
-        assert_eq!(shown(&edited, id), expected);
+    for (first, last) in [(0, 99), (1_098, 100)] {
+        let mut document = curved(&[(0, first, LINEAR), (last, 100_999, LINEAR)], last + 1);
+        document.media_pool[0].duration = TimeCode(100);
+        document.tracks[0].clips[0].source_range.end = TimeCode(100);
+        let mut audio = document.clip(PICTURE).unwrap().clone();
+        audio.id = SOUND;
+        document.tracks[1].clips[0] = audio;
+        document.recompute_duration().unwrap();
+        document.validate().unwrap();
+        let mut expected = shown(&document, PICTURE);
+        assert_eq!(expected.last(), Some(&99));
+        expected.extend([99; 30]);
+        let mut freeze = line(&document);
+        assert!(freeze.freeze(TimeCode(last), 30));
+        let edited = drawn(&document, &freeze);
+        for id in [PICTURE, SOUND] {
+            assert_eq!(shown(&edited, id), expected);
+        }
     }
+}
+
+#[test]
+fn split_sound_can_shorten_and_lengthen_on_either_side_of_a_cut() {
+    for sync_lock in [true, false] {
+        let mut document = cut(0..100, 0..120);
+        document.tracks[1].sync_lock = sync_lock;
+        let mut pieces = vec![SOUND];
+        for at in [10, 45, 75, 90] {
+            pieces.push(split_sound(&mut document, *pieces.last().unwrap(), at));
+        }
+        followed(&mut document, 0, 7, 100);
+        followed(&mut document, 1, 8, 120);
+        let mut speeds = line(&document);
+        speeds.add_point(TimeCode(40)).unwrap();
+        assert!(speeds.set_speed(TimeCode(10), 20_000));
+        assert!(speeds.set_speed(TimeCode(30), 5_000));
+        let edited = edit_linked(&document, &speeds, &pieces);
+        let mut expected = shown(&edited, PICTURE);
+        expected.extend(300..320);
+        for (piece, range) in pieces.iter().zip([0..5, 5..30, 30..90, 90..120, 120..160]) {
+            assert_eq!(start(&edited, piece.0), i64::try_from(range.start).unwrap());
+            assert_eq!(shown(&edited, *piece), expected[range]);
+        }
+        assert_eq!([7, 8].map(|id| start(&edited, id)), [140, 160]);
+    }
+}
+
+#[test]
+fn a_cut_between_fast_frames_stays_on_the_picture() {
+    let mut document = cut(0..100, 0..100);
+    let right = split_sound(&mut document, SOUND, 50);
+    let mut fast = line(&document);
+    assert!(fast.set_speed(TimeCode(10), 40_000));
+    let edited = edit_linked(&document, &fast, &[right, SOUND]);
+    assert_eq!(start(&edited, right.0), 13);
+    assert_eq!(shown(&edited, SOUND), during(&edited, PICTURE, 0..13));
+    assert_eq!(shown(&edited, right), during(&edited, PICTURE, 13..25));
+}
+
+#[test]
+fn a_late_start_without_a_cut_stays_in_step() {
+    let document = cut(0..100, 50..100);
+    let mut slow = line(&document);
+    assert!(slow.set_speed(TimeCode(10), 5_000));
+    let edited = drawn(&document, &slow);
+    assert_eq!(start(&edited, SOUND.0), 50);
+    assert_eq!(shown(&edited, SOUND), during(&edited, PICTURE, 50..200));
+}
+
+#[test]
+fn a_split_across_tracks_keeps_the_shared_cut() {
+    let mut document = cut(0..100, 0..100);
+    let right = split_sound(&mut document, SOUND, 50);
+    let mut track = document.tracks[1].clone();
+    track.clips.clear();
+    track.id = TrackId(3);
+    track.sync_lock = false;
+    document.tracks.push(track);
+    Operation::MoveClip {
+        clip: right,
+        to_track: TrackId(3),
+        to: TimeCode(50),
+    }
+    .apply(&mut document)
+    .unwrap();
+    followed(&mut document, 2, 4, 100);
+    let mut freeze = line(&document);
+    assert!(freeze.freeze(TimeCode(20), 30));
+    let edited = edit_linked(&document, &freeze, &[SOUND, right]);
+    assert_eq!(start(&edited, right.0), 80);
+    assert_eq!(shown(&edited, right), during(&edited, PICTURE, 80..130));
+    assert_eq!(start(&edited, 4), 130);
+
+    let mut before = document.clip(ClipId(4)).unwrap().clone();
+    before.id = ClipId(5);
+    before.timeline_start = TimeCode(20);
+    document.tracks[2].clips.insert(0, before);
+    document.validate().unwrap();
+    let mut fast = line(&document);
+    assert!(fast.set_speed(TimeCode(10), 20_000));
+    let edited = edit_linked(&document, &fast, &[right, SOUND]);
+    assert_eq!(start(&edited, right.0), 40);
+    assert_eq!(shown(&edited, right), during(&edited, PICTURE, 40..50));
+    assert_eq!(edited.clip(ClipId(5)), document.clip(ClipId(5)));
 }

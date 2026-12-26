@@ -94,6 +94,9 @@ picture stay together. They need not start or end together:
 - One that starts before the changed clip, or ends after it, plays its own frames
   there at its own speed, as it did.
 - One that ends earlier still ends on the same picture.
+- When two linked pieces meet at a cut, the cut moves with the picture.
+  The second piece starts there even when the first gets shorter. A clip that
+  starts later without sharing a cut keeps its start unless a ripple moves it.
 - One whose own source runs out sooner is cut short there. If it cannot play at
   all, the edit is refused with that clip's name.
 - One that never plays at the same time as the changed clip is left alone.
