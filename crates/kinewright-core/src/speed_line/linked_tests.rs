@@ -340,6 +340,25 @@ fn split_sound_keeps_its_cut_when_a_freeze_moves_it() {
 }
 
 #[test]
+fn split_sound_holds_the_clamped_picture_on_the_right_of_the_cut() {
+    let mut document = curved(&[(0, 0, LINEAR), (99, 100_005, LINEAR)], 100);
+    document.media_pool[0].duration = TimeCode(100);
+    for track in &mut document.tracks {
+        track.clips[0].timeline_start = TimeCode::ZERO;
+        track.clips[0].source_range = TimeCode(0)..TimeCode(100);
+    }
+    document.recompute_duration().unwrap();
+    document.validate().unwrap();
+    let right = split_sound(&mut document, SOUND, 99);
+    let mut freeze = line(&document);
+    assert!(freeze.freeze(TimeCode(99), 30));
+    let edited = edit_linked(&document, &freeze, &[SOUND, right]);
+    assert_eq!(start(&edited, right.0), 99);
+    assert_eq!(shown(&edited, SOUND), during(&edited, PICTURE, 0..99));
+    assert_eq!(shown(&edited, right), [99; 31]);
+}
+
+#[test]
 fn split_sound_moves_each_cut_once_and_keeps_the_tail() {
     for locks in [[true, true], [false, true], [true, false], [false, false]] {
         let mut document = cut(0..100, 0..120);
@@ -383,6 +402,21 @@ fn split_sound_closes_up_after_a_faster_stretch() {
     assert_eq!(shown(&edited, SOUND), during(&edited, PICTURE, 0..25));
     assert_eq!(shown(&edited, right), during(&edited, PICTURE, 25..50));
     assert_eq!(edited.duration, TimeCode(50));
+}
+
+#[test]
+fn linked_sound_returns_to_real_time_across_different_frame_rates() {
+    let document = film(fps(25, 1), fps(30, 1));
+    let mut slow = line(&document);
+    assert!(slow.set_speed(TimeCode::ZERO, 6_000));
+    let edited = drawn(&document, &slow);
+    let mut back = line(&edited);
+    assert!(back.set_speed(TimeCode::ZERO, REAL_TIME));
+    let restored = drawn(&edited, &back);
+    let sound = restored.clip(SOUND).unwrap();
+    assert!(sound.plays_in_real_time(), "{:?}", sound.time_remap);
+    assert_eq!(shown(&restored, SOUND), shown(&document, PICTURE));
+    assert_eq!(restored.tracks, document.tracks);
 }
 
 #[test]
