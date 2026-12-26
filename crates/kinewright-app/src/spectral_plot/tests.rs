@@ -447,3 +447,61 @@ fn compressed_texture_places_a_short_tone_at_its_actual_time_and_pitch() {
         assert!((0..image.height()).all(|i| image[(col, i)] == crate::theme::color::LETTERBOX));
     }
 }
+
+#[test]
+fn an_offset_grab_can_extend_a_corner_to_each_limit() {
+    let mut ui = panel(&whistle());
+    let original = SpectralSelection {
+        frames: 24_007..48_007,
+        band_hz: 2930..3070,
+    };
+    for upper in [true, false] {
+        ui.selection = Some(original.clone());
+        let (grab, release, expected) = if upper {
+            (
+                ui.at(0.75, 3156.) + vec2(3., 0.),
+                ui.rect.right_top() + vec2(12., -12.),
+                SpectralSelection {
+                    frames: 24_007..60_007,
+                    band_hz: 2930..24_000,
+                },
+            )
+        } else {
+            (
+                ui.at(0.25, 2850.) + vec2(-3., 0.),
+                ui.rect.left_bottom() + vec2(-12., 12.),
+                SpectralSelection {
+                    frames: 12_007..48_007,
+                    band_hz: 0..3070,
+                },
+            )
+        };
+        ui.button(grab, true);
+        assert!(ui.button(release, false));
+        assert_eq!(ui.selection.as_ref(), Some(&expected));
+    }
+}
+
+#[test]
+fn pointer_loss_before_a_fresh_press_does_not_cancel_the_new_drag() {
+    let mut ui = panel(&whistle());
+    let start = ui.at(0.25, 2500.);
+    ui.frame(vec![
+        Event::PointerGone,
+        Event::PointerMoved(start),
+        Event::PointerButton {
+            pos: start,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    assert!(ui.button(ui.at(0.75, 3500.), false));
+    assert_eq!(
+        ui.selection,
+        Some(SpectralSelection {
+            frames: 24_007..48_007,
+            band_hz: 2500..3500
+        })
+    );
+}
