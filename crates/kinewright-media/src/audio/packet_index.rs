@@ -38,11 +38,12 @@ const VERSION: u32 = 1;
 const MAGIC: &[u8; 8] = b"KWPKTS01";
 const DISPUTED_MAGIC: &[u8; 8] = b"KWPKTE02";
 // The edit index uses a separate clock and can record a backward timestamp.
-const EDIT_PREFIX: &str = "spectral-v2-";
+const EDIT_PREFIX: &str = "spectral-v3-";
+const STAMPED_MAGIC: &[u8; 8] = b"KWPKTS03";
 const MAX_FILES: usize = 512;
 const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
-/// A day of 20 ms packets, or 64 MiB. A file with more is placed by its
-/// timestamps.
+/// A day of 20 ms packets, or 64 MiB. Beyond this, an edit seek needs
+/// proof that timestamps alone place the sound.
 const MAX_PACKETS: usize = 1 << 22;
 /// The largest file kept for one recording. The most packets, at more bytes
 /// each than a recording of gigabytes needs.
@@ -60,21 +61,29 @@ const LIVE_WAIT: Duration = Duration::from_millis(100);
 const MAX_WORKERS: usize = 2;
 
 /// The sample number at the end of every audio packet, by its byte position.
-/// Empty when the packets cannot be counted, so timestamps have to do.
+/// A long PCM NUT file may instead have verified sample stamps.
 #[derive(Default)]
 pub(super) struct PacketIndex {
     ends: Vec<(u64, i64)>,
+    /// Nonzero only in place of a table, after every stamp matched the edit clock.
+    stamped_packets: usize,
     /// First native sample for which two packets can claim the same time.
     pub(super) disputed_from: Option<i64>,
 }
 
 impl PacketIndex {
     pub(super) fn is_empty(&self) -> bool {
-        self.ends.is_empty()
+        self.ends.is_empty() && !self.exact_stamps()
+    }
+
+    pub(super) const fn exact_stamps(&self) -> bool {
+        self.stamped_packets != 0
     }
 
     pub(super) fn all_packets_read(&self, sent: usize) -> bool {
-        self.disputed_from.is_none() && !self.is_empty() && self.ends.len() == sent
+        self.disputed_from.is_none()
+            && sent > 0
+            && (self.ends.len() == sent || self.stamped_packets == sent)
     }
 
     pub(super) fn bytes(&self) -> u64 {
@@ -84,6 +93,11 @@ impl PacketIndex {
     /// Steady packets repeat their length, so most entries take three bytes.
     /// `None` for timestamps so absurd that they cannot be told apart.
     fn encode(&self) -> Option<Vec<u8>> {
+        if self.exact_stamps() {
+            let mut bytes = STAMPED_MAGIC.to_vec();
+            push_number(&mut bytes, self.stamped_packets as u64);
+            return Some(bytes);
+        }
         let mut bytes = if let Some(first) = self.disputed_from {
             let mut header = DISPUTED_MAGIC.to_vec();
             push_number(&mut header, zigzag(first));
@@ -103,6 +117,13 @@ impl PacketIndex {
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
+        if let Some(mut rest) = bytes.strip_prefix(STAMPED_MAGIC) {
+            let stamped_packets = usize::try_from(take_number(&mut rest)?).ok()?;
+            return (stamped_packets != 0 && rest.is_empty()).then_some(Self {
+                stamped_packets,
+                ..Self::default()
+            });
+        }
         let (mut rest, disputed_from) = if let Some(mut rest) = bytes.strip_prefix(DISPUTED_MAGIC) {
             let first = unzigzag(take_number(&mut rest)?);
             (rest, Some(first))
@@ -123,6 +144,7 @@ impl PacketIndex {
         }
         rest.is_empty().then_some(Self {
             ends: entries,
+            stamped_packets: 0,
             disputed_from,
         })
     }
@@ -760,8 +782,12 @@ pub(super) struct PacketCount {
     clock: Option<(PacketClock, i64)>,
     /// The decoder turned down a packet before the first frame.
     undecodable: bool,
-    /// `None` once the packets turn out not to be countable.
+    /// A mismatch anywhere in the file rules out seeking by timestamp.
+    stamped_packets: Option<usize>,
+    /// None when the packet table is full or unreliable.
     ends: Option<Vec<(u64, i64)>>,
+    #[cfg(test)]
+    packet_limit: usize,
 }
 
 impl PacketCount {
@@ -782,7 +808,10 @@ impl PacketCount {
             silent: Vec::new(),
             clock: None,
             undecodable: false,
+            stamped_packets: None,
             ends: Some(Vec::new()),
+            #[cfg(test)]
+            packet_limit: MAX_PACKETS,
         })
     }
 
@@ -861,19 +890,30 @@ impl PacketCount {
         } else {
             PacketClock::Playback(SampleClock::starting_at(begin, self.stream.rate))
         };
+        // Only a single, untrimmed PCM packet can verify its own first stamp.
+        let first_matches = self.stream.nut_pcm
+            && matches!(clock, PacketClock::Edit(_))
+            && matches!(silent.as_slice(), [first] if first.stamp == Some(start)
+                && first.samples.map(i64::from) == Some(decoded));
         self.clock = Some((clock, decoded));
         for mut packet in silent {
             // The frame has placed these, whatever their own stamps say.
             packet.stamp = None;
             self.number(&packet)?;
         }
+        if first_matches && self.ends.is_some() {
+            self.stamped_packets = Some(1);
+        }
         Ok(())
     }
 
     fn number(&mut self, packet: &Packet) -> Result<(), MediaError> {
-        let (Some((clock, decoded)), Some(ends)) = (&mut self.clock, &mut self.ends) else {
+        let Some((clock, decoded)) = &mut self.clock else {
             return Ok(());
         };
+        if self.ends.is_none() && !self.stream.nut_pcm {
+            return Ok(());
+        }
         // Packets that cannot say how long they are all match the first frame.
         let samples = packet.samples.map_or(*decoded, i64::from);
         let end = match clock {
@@ -884,11 +924,16 @@ impl PacketCount {
             PacketClock::Edit(run) => {
                 // A packet can move back into the preceding packet. A read
                 // ending there may never decode this conflicting packet.
+                let next = run.next_sample();
                 let Ok(end) = run.advance(packet.stamp, samples) else {
-                    let next = ends.last().map_or(i64::MIN, |&(_, end)| end);
                     *clock = PacketClock::Ambiguous(packet.stamp.unwrap_or(next).min(next));
                     return Ok(());
                 };
+                if let Some(count) = self.stamped_packets {
+                    self.stamped_packets = (packet.samples.is_some()
+                        && packet.stamp == Some(end - samples))
+                    .then_some(count + 1);
+                }
                 end
             }
             PacketClock::Ambiguous(first) => {
@@ -898,8 +943,19 @@ impl PacketCount {
                 return Ok(());
             }
         };
+        let Some(ends) = &mut self.ends else {
+            return Ok(());
+        };
         let ordered = ends.last().is_none_or(|(last, _)| *last <= packet.position);
-        if packet.position == u64::MAX || !ordered || ends.len() == MAX_PACKETS {
+        #[cfg(test)]
+        let full = ends.len() == self.packet_limit;
+        #[cfg(not(test))]
+        let full = ends.len() == MAX_PACKETS;
+        let invalid = packet.position == u64::MAX || !ordered;
+        if invalid || full {
+            if invalid {
+                self.stamped_packets = None;
+            }
             self.ends = None;
             self.charges.clear();
             return Ok(());
@@ -924,8 +980,14 @@ impl PacketCount {
             Some((PacketClock::Ambiguous(first), _)) => Some(first),
             _ => None,
         };
+        let stamped_packets = if ends.is_empty() && disputed_from.is_none() {
+            self.stamped_packets.unwrap_or(0)
+        } else {
+            0
+        };
         self.counting.finish(PacketIndex {
             ends,
+            stamped_packets,
             disputed_from,
         })
     }

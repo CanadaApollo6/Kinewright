@@ -563,6 +563,7 @@ fn the_disk_is_never_used_under_the_lock() {
         session.claim(&name).unwrap().finish(PacketIndex {
             ends: index.ends.clone(),
             disputed_from: index.disputed_from,
+            ..PacketIndex::default()
         });
         let mut renamed = name.clone();
         renamed.names.push("1ock".to_owned());
@@ -1171,14 +1172,14 @@ fn a_count_with_absurd_timestamps_is_not_stored() {
     for ends in [[i64::MIN, i64::MAX], [i64::MAX, i64::MIN], [1, i64::MIN]] {
         let index = PacketIndex {
             ends: vec![(10, ends[0]), (20, ends[1])],
-            disputed_from: None,
+            ..PacketIndex::default()
         };
         save(Some(data.root()), &["ab50".to_owned()], 0, &index);
         assert_eq!(stored_counts(data.root()), 0);
     }
     let index = PacketIndex {
         ends: vec![(10, 1_024), (20, 2_048)],
-        disputed_from: None,
+        ..PacketIndex::default()
     };
     save(Some(data.root()), &["ab50".to_owned()], 0, &index);
     assert_eq!(stored_counts(data.root()), 1);
@@ -1190,6 +1191,7 @@ fn a_saved_packet_index_keeps_the_first_disputed_sample() {
         let index = PacketIndex {
             ends: vec![(77, 1_680_000)],
             disputed_from,
+            ..PacketIndex::default()
         };
         let bytes = index.encode().unwrap();
         assert_eq!(bytes.starts_with(MAGIC), disputed_from.is_none());
@@ -1198,4 +1200,82 @@ fn a_saved_packet_index_keeps_the_first_disputed_sample() {
         assert_eq!(loaded.disputed_from, disputed_from);
         assert!(PacketIndex::decode(&bytes[..bytes.len() - 1]).is_none());
     }
+}
+
+/// Lower the table limit for just this count. Other readers use the usual cache.
+pub(in crate::audio) fn count_with_limit(path: &Path, limit: usize) -> Arc<PacketIndex> {
+    let recording = named(path, None).for_edits();
+    let mut reader = AudioDecoder::open(path, 48_000, 1, 0, u64::MAX).unwrap();
+    reader
+        .count_with(missing(&recording).unwrap(), None)
+        .unwrap();
+    reader.count.as_mut().unwrap().packet_limit = limit;
+    let index = reader.finish_count(|| Ok(())).unwrap().unwrap();
+    assert_eq!(index.bytes(), 0);
+    index
+}
+
+#[test]
+fn only_a_complete_stamp_record_allows_seeking_without_a_packet_table() {
+    let data = TempDirectory::new("packet-stamps");
+    let index = PacketIndex {
+        stamped_packets: 4_200_000,
+        ..PacketIndex::default()
+    };
+    let name = "ab50".to_owned();
+    save(Some(data.root()), std::slice::from_ref(&name), 0, &index);
+    let root = directory(Some(data.root())).unwrap();
+    let path = file(&root, &name, 0);
+    let loaded = read_index(&path).unwrap();
+    assert!(loaded.exact_stamps());
+    assert!(loaded.all_packets_read(4_200_000));
+    assert!(!loaded.all_packets_read(4_199_999));
+    assert_eq!(loaded.bytes(), 0);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 12);
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.pop();
+    assert!(PacketIndex::decode(&bytes).is_none());
+    assert!(PacketIndex::decode(b"KWPKTS03\0").is_none());
+    let old = PacketIndex::decode(b"KWPKTS01\0").unwrap();
+    assert!(old.is_empty());
+    assert!(!old.exact_stamps());
+    assert!(!old.all_packets_read(0));
+}
+
+#[test]
+fn oversized_nut_releases_the_table_before_cancellation_and_keeps_no_proof() {
+    crate::initialize_ffmpeg().unwrap();
+    let file = GeneratedMedia::ffmpeg(
+        "nut-cancel",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.25:s=48000:n=48:d=1",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "nut",
+    );
+    let room = Room::default();
+    let source = certify(file.path(), room.reserve());
+    let name = named(file.path(), Some(&source)).for_edits();
+    let mut reader =
+        AudioDecoder::open_with_source(file.path(), 48_000, 1, 0, u64::MAX, Some(&source)).unwrap();
+    reader
+        .count_with(missing(&name).unwrap(), Some(&source))
+        .unwrap();
+    reader.count.as_mut().unwrap().packet_limit = 8;
+    reader.next_chunk().unwrap().unwrap();
+    let held = room.now.load(Ordering::Acquire);
+    for _ in 0..8 {
+        reader.next_chunk().unwrap().unwrap();
+    }
+    let released = held - room.now.load(Ordering::Acquire);
+    assert_eq!(released, (GROWTH * size_of::<(u64, i64)>()) as u64);
+    let result = reader.finish_count(|| Err(MediaError::Cancelled));
+    assert_eq!(result.err(), Some(MediaError::Cancelled));
+    drop(reader);
+    assert!(matches!(INDEXES.find(&name), Found::Missing));
 }
