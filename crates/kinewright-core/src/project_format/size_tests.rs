@@ -849,14 +849,18 @@ fn a_shape_can_move_one_pixel_only_between_samples() {
 
 #[test]
 fn a_wider_frame_only_moves_the_shape_if_its_parent_moves_horizontally() {
-    let child_placement = |axis| {
-        let parent = solid(1, vec![keyed(effect("transform", &[]), axis, [0, 10])]);
+    let child_placement = |axis: &str, last| {
+        let centred = keyed(effect("transform", &[]), "x_basis_points", [0, 0]);
+        let mut slide = keyed(centred, axis, [0, 10]);
+        slide.keyframes.get_mut(axis).unwrap().keyframes[1].at = TimeCode(last);
+        let parent = solid(1, vec![slide]);
         let mut child = at_start(
             2,
             ClipContent::Shape(ShapeKind::Rectangle),
             0,
             vec![effect("shape", &[])],
         );
+        child.source_range.end = TimeCode(last + 1);
         child.parent = Some(Box::new(crate::ParentLink {
             clip: Some(ClipId(1)),
             ..crate::ParentLink::default()
@@ -867,8 +871,45 @@ fn a_wider_frame_only_moves_the_shape_if_its_parent_moves_horizontally() {
             .into_iter()
             .find(|placed| placed.clip == ClipId(2))
     };
-    let horizontal = child_placement("x_percent").unwrap();
-    assert_eq!(horizontal.position, [[0, 0]; 2]);
-    assert!(horizontal.moves);
-    assert_eq!(child_placement("y_percent"), None);
+    for last in [40, 1_000_000] {
+        let horizontal = child_placement("x_percent", last).unwrap();
+        assert_eq!(horizontal.position, [[0, 0]; 2]);
+        assert!(horizontal.moves);
+        assert_eq!(child_placement("y_percent", last), None);
+    }
+}
+
+#[test]
+fn a_shape_only_follows_the_part_of_its_grandparents_slide_that_it_shows() {
+    let link = |id| {
+        Some(Box::new(crate::ParentLink {
+            clip: Some(ClipId(id)),
+            ..crate::ParentLink::default()
+        }))
+    };
+    let listed = |duration| {
+        let mut slide = keyed(effect("transform", &[]), "x_basis_points", [0, 8]);
+        slide.keyframes.get_mut("x_basis_points").unwrap().keyframes[1].at = TimeCode(8);
+        let mut grandparent = solid(1, vec![slide]);
+        grandparent.timeline_start = TimeCode(100);
+        let mut parent = solid(2, vec![]);
+        parent.parent = link(1);
+        let mut child = at_start(
+            3,
+            ClipContent::Shape(ShapeKind::Rectangle),
+            0,
+            vec![effect("shape", &[])],
+        );
+        child.parent = link(2);
+        child.timeline_start = TimeCode(96);
+        child.source_range.end = TimeCode(duration);
+        let document = stack(vec![grandparent, parent, child]);
+        size_change(&document, (2400, 1080), false)
+            .placed
+            .into_iter()
+            .any(|placed| placed.clip == ClipId(3))
+    };
+    // Only timeline frame 107 moves by a pixel.
+    assert!(!listed(11));
+    assert!(listed(12));
 }
