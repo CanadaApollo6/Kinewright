@@ -6,28 +6,40 @@ use kinewright_core::{
 };
 use kinewright_media::{SessionMedia, voice_take};
 use kinewright_project::{
-    LockfileHandle, bundle::BundleWriteAdmission, operation_actor::Notification,
+    LockfileHandle, bundle::BundleWriteAdmission, editing_session::VoiceTakeTarget,
+    operation_actor::Notification,
 };
 
 use super::super::{Dispatch, Job, KinewrightApp, ProjectSession, Target, View, egui};
 
 #[derive(PartialEq, Eq)]
-pub(super) struct Destination {
-    path: PathBuf,
-    writer: String,
+pub(super) enum Destination {
+    Linked { path: PathBuf, writer: String },
+    Studio(PathBuf),
+}
+
+pub(super) enum Prepared {
+    Linked(Box<MediaAsset>),
+    Studio(Arc<Vec<u8>>),
 }
 
 pub(super) fn destination(project: &ProjectSession) -> Result<Destination, &'static str> {
-    if project.is_owned() {
-        return Err("Voice isolation unavailable in Studio.");
-    }
     let path = project
         .project_path
         .as_ref()
         .filter(|path| path.is_absolute())
         .ok_or("Save the project first.")?;
+    if project.is_owned() {
+        if project.ja1_read_only()
+            || project.ja1.is_none()
+            || project.studio.manual_inputs.is_none()
+        {
+            return Err("Recording unavailable.");
+        }
+        return Ok(Destination::Studio(path.clone()));
+    }
     let writer = project.recovery.writer().ok_or("Project unavailable.")?;
-    Ok(Destination {
+    Ok(Destination::Linked {
         path: path.clone(),
         writer: writer.claim.claim_id,
     })
@@ -55,18 +67,18 @@ fn store(
             .map_err(|e| e.to_string())
     };
     check()?;
-    let mut take = voice_take::store(path, samples, cancel).map_err(|e| e.to_string())?;
+    let take = voice_take::store(path, samples, cancel).map_err(|e| e.to_string())?;
     if cancel.is_cancelled() {
         return Err("Cancelled".into());
     }
     // Reserve an id through the same allocator as concurrent imports.
-    let probed = media.probe(&take.path).map_err(|e| e.to_string())?;
+    let mut probed = media.probe(&take.path).map_err(|e| e.to_string())?;
     if probed.source_fingerprint != take.source_fingerprint {
         return Err("Voice take changed.".into());
     }
-    take.id = probed.id;
+    probed.name = take.name;
     check()?;
-    Ok(take)
+    Ok(probed)
 }
 
 pub(super) fn save(
@@ -74,20 +86,34 @@ pub(super) fn save(
     ctx: &egui::Context,
     asset: &MediaAsset,
     samples: Arc<Vec<f32>>,
-) -> Result<Job<MediaAsset>, String> {
+) -> Result<Job<Prepared>, String> {
     let project = app.focused();
     if project.document.asset(AssetId(u64::MAX)).is_some() {
         return Err("Voice take ID unavailable.".into());
     }
-    let writer = project.recovery.writer().ok_or("Project unavailable.")?;
-    let path = destination(project)?.path;
-    let admission = project.source_admission.clone();
     let asset = asset.clone();
+    let Destination::Linked { path, .. } = destination(project)? else {
+        return Job::start(app, ctx, move |media, cancel| {
+            let check = || {
+                media
+                    .verify_sample_source(&asset, cancel)
+                    .map_err(|e| e.to_string())
+            };
+            check()?;
+            let wav = voice_take::wav(&samples).map_err(|e| e.to_string())?;
+            check()?;
+            Ok(Prepared::Studio(Arc::new(wav)))
+        });
+    };
+    let writer = project.recovery.writer().ok_or("Project unavailable.")?;
+    let admission = project.source_admission.clone();
     Job::start(app, ctx, move |media, cancel| {
         if !writer.names_project(&path) {
             return Err("Project path changed.".into());
         }
         store(media, &asset, &samples, &writer, &admission, cancel)
+            .map(Box::new)
+            .map(Prepared::Linked)
     })
 }
 
@@ -128,9 +154,41 @@ fn operations(
 }
 
 impl View {
-    pub(super) fn submit_take(&mut self, app: &mut KinewrightApp, take: MediaAsset, frames: u64) {
+    pub(super) fn submit_take(
+        &mut self,
+        app: &mut KinewrightApp,
+        prepared: Prepared,
+        asset: &MediaAsset,
+        frames: std::ops::Range<u64>,
+    ) {
         self.error = None;
-        let operations = match operations(&app.focused().document, self.target, take, frames) {
+        if !self.current(app.focused()) {
+            return;
+        }
+        let take = match prepared {
+            Prepared::Studio(wav) => {
+                let target = VoiceTakeTarget {
+                    revision: self.revision,
+                    timeline: self.target.timeline,
+                    clip: self.target.recording,
+                    source: asset.id,
+                    frames,
+                    fingerprint: asset.source_fingerprint.clone(),
+                };
+                app.start_ja1(crate::ja1_attachment::Action::ApplyVoiceTake { target, wav });
+                if app.focused().ja1_job.is_some() {
+                    self.voice.discard();
+                }
+                return;
+            }
+            Prepared::Linked(take) => *take,
+        };
+        let operations = match operations(
+            &app.focused().document,
+            self.target,
+            take,
+            frames.end - frames.start,
+        ) {
             Ok(operations) => operations,
             Err(error) => {
                 self.error = Some(error);

@@ -107,7 +107,7 @@ enum Stage {
     Idle,
     Rendering(Job<Vec<f32>>),
     Ready(Arc<Vec<f32>>),
-    Saving(Arc<Vec<f32>>, Job<MediaAsset>),
+    Saving(Arc<Vec<f32>>, Job<take::Prepared>),
 }
 
 impl Editor {
@@ -117,7 +117,7 @@ impl Editor {
         ui: &mut egui::Ui,
         asset: &MediaAsset,
         refreshing: bool,
-    ) -> Option<MediaAsset> {
+    ) -> Option<take::Prepared> {
         match &self.stage {
             Stage::Idle => {
                 let label = if self.error.is_some() {
@@ -202,7 +202,7 @@ impl Section {
         asset: &MediaAsset,
         audio: &SampleAudio,
         refreshing: bool,
-    ) -> Option<MediaAsset> {
+    ) -> Option<take::Prepared> {
         ui.horizontal_wrapped(|ui| {
             ui.toggle_value(&mut self.open, "Voice isolation");
             if self.open {
@@ -272,7 +272,7 @@ impl View {
             })
             .inner;
         if enabled && let Some(take) = take {
-            self.submit_take(app, take, audio.source.end - audio.source.start);
+            self.submit_take(app, take, asset, audio.source.clone());
         }
     }
 }
