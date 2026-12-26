@@ -522,10 +522,12 @@ fn decode_part(
     let first = hops.index;
     let mut written = 0_u64;
     let wanted = output_end.saturating_sub(output_start);
-    plan.audio[index].clock.read(
-        asset,
-        &certified,
+    let part = &plan.audio[index];
+    let leaf = part.levels.last().map_or(clip, |level| level.clip);
+    part.clock.read(
+        (asset, &certified),
         (rate, output.channels),
+        leaf.sample_audio().and_then(SampleAudio::spectral_repair),
         source_start..source_end,
         cancellation,
         |mut chunk| {

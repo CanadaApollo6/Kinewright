@@ -322,10 +322,11 @@ fn profile(
         let start = samples_at(ExactMicros::integer(window.start), rate);
         let end = samples_at(ExactMicros::integer(window.end), rate);
         let mut taken = 0_u64;
+        // Calibrate joins from the original words, independent of clip effects.
         clock.read(
-            media,
-            &certified,
+            (media, &certified),
             (rate, 1),
+            None,
             start..end,
             cancellation,
             |chunk| {
