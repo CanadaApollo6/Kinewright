@@ -696,9 +696,15 @@ fn suspended_measurement(compared: bool) {
         assert!(signal.is_cancelled());
         assert!(sounds(bench.app.focused().view()).is_empty());
         assert!(bench.app.sound_cue_dialog.is_some());
+        bench.await_plan();
+        assert!(bench.planned().plan.is_err());
         std::fs::write(file.path(), original).unwrap();
-        bench.app.open_sound_cue_dialog(SOUND);
-        ready_sample(&mut bench);
+        bench.click("sound_cue_retry", |app, ui| {
+            app.show_sound_cue_dialog(ui.ctx())
+        });
+        bench.await_plan();
+        assert!(bench.planned().plan.is_ok());
+        assert!(sounds(bench.app.focused().view()).is_empty());
         bench.place();
     }
     assert_eq!(sounds(bench.app.focused().view()).len(), 1);

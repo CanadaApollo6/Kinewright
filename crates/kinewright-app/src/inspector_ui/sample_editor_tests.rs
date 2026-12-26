@@ -509,6 +509,8 @@ fn sample_editor_loop_targets_the_containing_frame_and_leaves_the_transport_in_p
         converted(doc);
     });
     ui.enter("sample_cursor", "6406");
+    ui.click("+");
+    ui.assert_cursor("6406");
     ui.click("Loop");
     assert!(ui.app.edit_loop.is_some(), "{}", ui.app.status);
     assert!(!ui.app.playing);
@@ -528,6 +530,9 @@ fn sample_editor_loop_targets_the_containing_frame_and_leaves_the_transport_in_p
     assert_eq!(ui.audio(0).at, 3203);
     ui.click("Stop loop");
     assert!(ui.app.edit_loop.is_none());
+    ui.assert_cursor("6406");
+    ui.click("Split");
+    assert_eq!(ui.audio(1).at, 6406);
     assert_eq!(ui.app.focused().position, TimeCode(2));
 }
 
@@ -885,4 +890,26 @@ fn sample_editor_paint_never_contacts_the_snapshot_owner_but_conversion_does() {
     ui.finish_worker();
     ui.finish_worker();
     assert!(ui.doc().clip(AUDIO).unwrap().sample_audio().is_none());
+}
+
+#[test]
+fn sample_editor_split_finishes_when_every_check_crosses_a_refresh() {
+    let mut ui = Inspector::new(converted);
+    ui.click("+1");
+    ui.start_click("Split");
+    let asset = ui.doc().media_pool[0].clone();
+    // A full source scan may take longer than the status cache lifetime.
+    // Expire the status on every scan and let each refresh finish.
+    for _ in 0..3 {
+        drop(std::mem::take(&mut ui.app.media_workers));
+        ui.app.force_source_edit_media_revalidation(&asset).unwrap();
+        ui.frame(vec![]);
+        ui.finish_worker();
+        ui.finish_worker();
+        if ui.doc().tracks[1].clips.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(ui.doc().tracks[1].clips.len(), 2);
+    assert_eq!(ui.audio(1).at, 3204);
 }
