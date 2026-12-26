@@ -768,7 +768,14 @@ fn sample_editor_rechecks_split_even_with_a_cached_verified_waveform() {
 
 #[test]
 fn sample_editor_drops_a_checked_split_when_its_target_or_access_changes() {
-    for change in ["selection", "revision", "session", "playing", "cancel"] {
+    for change in [
+        "selection",
+        "revision",
+        "session",
+        "authority",
+        "playing",
+        "cancel",
+    ] {
         let mut ui = Inspector::new(converted);
         ui.click("+1");
         let hold =
@@ -789,6 +796,7 @@ fn sample_editor_drops_a_checked_split_when_its_target_or_access_changes() {
                 assert_eq!(ui.doc().clip(AUDIO).unwrap().audio_gain_tenth_db, -40);
             }
             "session" => ui.app.focused_mut().id += 1,
+            "authority" => ui.app.focused().source_admission.revoke_legacy_media(),
             "playing" => ui.app.playing = true,
             "cancel" => ui.start_click("Cancel"),
             _ => unreachable!(),

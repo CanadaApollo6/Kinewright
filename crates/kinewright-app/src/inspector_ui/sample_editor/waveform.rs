@@ -2,7 +2,7 @@ use std::{ops::Range, sync::Arc};
 
 use eframe::egui::{self, emath::Numeric};
 use kinewright_core::{
-    AUDIO_EDIT_RATE, Analysis, AssetId, Clip, Document, ExportCancellation, Operation,
+    AUDIO_EDIT_RATE, Analysis, AssetId, Document, ExportCancellation, MediaAsset, Operation,
     ReviewFormat, SampleAudio, TimeCode, Track, TrackId, TrackKind,
 };
 use kinewright_media::SessionMedia;
@@ -31,9 +31,11 @@ impl Read {
     }
 }
 
+type Samples = Vec<[i16; 2]>;
+
 enum State {
-    Loading(Job<Vec<[i16; 2]>>),
-    Ready(Vec<[i16; 2]>),
+    Loading(Job<Result<Samples, String>>),
+    Ready(Samples),
     Failed(String),
 }
 
@@ -46,7 +48,7 @@ fn read(
     source: Range<u64>,
     decoded_frames: u64,
     cancel: &ExportCancellation,
-) -> Result<Vec<[i16; 2]>, String> {
+) -> Result<Samples, String> {
     let count = source.end - source.start;
     if count == 0 || count > WINDOW || cancel.is_cancelled() {
         return Err("Invalid waveform window.".into());
@@ -114,7 +116,7 @@ impl Waveform {
         &mut self,
         app: &mut KinewrightApp,
         ctx: &egui::Context,
-        asset: AssetId,
+        asset: &MediaAsset,
         audio: &SampleAudio,
     ) {
         if self
@@ -133,11 +135,22 @@ impl Waveform {
             let source = range.clone();
             let frames = audio.decoded_frames;
             let document = Arc::clone(&app.focused().document);
+            let asset = asset.clone();
             let job = Job::start(app, ctx, move |media, cancel| {
-                let _guard = gate
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                read(media, &document, asset, source, frames, cancel)
+                let verify = || {
+                    media
+                        .verify_sample_source(&asset, cancel)
+                        .map_err(|e| e.to_string())
+                };
+                verify()?;
+                let result = {
+                    let _guard = gate
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    read(media, &document, asset.id, source, frames, cancel)
+                };
+                verify()?;
+                Ok(result)
             });
             self.data = Some(Read {
                 range,
@@ -146,9 +159,9 @@ impl Waveform {
         }
         if let Some(read) = &mut self.data
             && let State::Loading(job) = &read.state
-            && let Some(result) = job.poll()
+            && let Some(result) = job.poll(app, asset)
         {
-            read.state = result.map_or_else(State::Failed, State::Ready);
+            read.state = result.flatten().map_or_else(State::Failed, State::Ready);
         }
     }
 
@@ -196,14 +209,14 @@ impl Waveform {
         &mut self,
         app: &mut KinewrightApp,
         ui: &mut egui::Ui,
-        clip: &Clip,
+        asset: &MediaAsset,
         audio: &SampleAudio,
         panel: &mut Panel,
         unavailable: bool,
     ) {
         self.navigate(ui, audio, panel);
         if ui.is_enabled() {
-            self.load(app, ui.ctx(), clip.asset, audio);
+            self.load(app, ui.ctx(), asset, audio);
         } else {
             self.data.take_if(|read| {
                 unavailable || !read.covers(&self.visible) || !matches!(read.state, State::Ready(_))

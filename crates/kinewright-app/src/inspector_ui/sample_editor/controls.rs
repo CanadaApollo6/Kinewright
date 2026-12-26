@@ -4,6 +4,7 @@ use kinewright_core::{AudioEdit, Clip, ClipId, SampleAudio, SampleGain, Track};
 use crate::{mixer_ui::record_strip_rect, theme::color};
 
 pub(super) enum Action {
+    Convert(super::Measurement),
     Edit(AudioEdit),
     Gain(i32),
     Select(ClipId),

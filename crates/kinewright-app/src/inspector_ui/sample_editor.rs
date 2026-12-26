@@ -15,7 +15,7 @@ use kinewright_media::{SessionMedia, owned_io::PlaybackInputs};
 
 use crate::{
     app::KinewrightApp,
-    media_workflow::source_display_state,
+    media_workflow::{SourceDisplayState, source_display_state},
     project::ProjectSession,
     recording::Recorder,
     selection::Selection,
@@ -55,7 +55,13 @@ struct View {
     drawn: u64,
     state: State,
     error: Option<String>,
-    sent: Option<CommandToken>,
+    dispatch: Dispatch,
+}
+
+enum Dispatch {
+    Idle,
+    Checking(Job<Action>),
+    Sent(CommandToken),
 }
 
 enum State {
@@ -99,13 +105,26 @@ impl<T: Send + 'static> Job<T> {
         Ok(Self { cancel, reply })
     }
 
-    fn poll(&self) -> Option<Result<T, String>> {
-        match self.reply.try_recv() {
-            Ok(result) => Some(result),
-            Err(TryRecvError::Disconnected) => Some(Err("Recording reader stopped.".into())),
-            Err(TryRecvError::Empty) => None,
+    fn poll(&self, app: &mut KinewrightApp, asset: &MediaAsset) -> Option<Result<T, String>> {
+        let result = match self.reply.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err("Recording reader stopped.".into()),
+            Err(TryRecvError::Empty) => return None,
+        };
+        if result.is_err() && app.focused().legacy_media().is_some() {
+            let _ = app.force_source_edit_media_revalidation(asset);
         }
+        Some(result)
     }
+}
+
+fn cancel_requested(ui: &mut egui::Ui, label: &str) -> bool {
+    ui.horizontal(|ui| {
+        ui.spinner();
+        ui.label(label);
+        ui.button("Cancel").clicked()
+    })
+    .inner
 }
 
 impl View {
@@ -156,7 +175,7 @@ impl View {
             drawn: 0,
             state,
             error: None,
-            sent: None,
+            dispatch: Dispatch::Idle,
         }
     }
 }
@@ -170,7 +189,9 @@ impl SampleEditor {
         let Some(view) = self.view.as_mut().filter(|v| v.target.session == session) else {
             return;
         };
-        let Some(sent) = view.sent else { return };
+        let Dispatch::Sent(sent) = view.dispatch else {
+            return;
+        };
         let (token, error) = match reply {
             Ok(Event::OpRejected { token, error, .. }) => {
                 let message = match error {
@@ -191,7 +212,7 @@ impl SampleEditor {
             _ => return,
         };
         if token == Some(sent) {
-            view.sent = None;
+            view.dispatch = Dispatch::Idle;
             view.error = error;
         }
     }
@@ -220,16 +241,17 @@ fn measure(
     if !asset.source_fingerprint.is_verified() {
         return Err("Relink this recording to verify its source.".into());
     }
-    if let Some(known) = cached.filter(|m| m.identity == asset.source_fingerprint)
-        && media
+    if let Some(known) = cached.filter(|m| m.identity == asset.source_fingerprint) {
+        media
+            .verify_sample_source(asset, cancel)
+            .map_err(|e| e.to_string())?;
+        if media
             .dialogue_audio_stream(asset)
             .map_err(|e| e.to_string())?
             == known.stream
-        && source_display_state(Some(&media.media_availability(asset)))
-            .allows_verified_source_access()
-        && !cancel.is_cancelled()
-    {
-        return Ok(known);
+        {
+            return Ok(known);
+        }
     }
     let (stream, frames) = media
         .measure_recording(asset, cancel)
@@ -271,7 +293,7 @@ impl KinewrightApp {
         } else {
             Some("Recording unavailable.".into())
         };
-        if access.is_some() || matches!(view.state, State::Frames(_)) {
+        if access.is_some() {
             return access;
         }
         let observation = self.source_media_status_for_asset(asset);
@@ -279,7 +301,11 @@ impl KinewrightApp {
             ctx.request_repaint_after(delay);
         }
         let state = source_display_state(observation.status.as_ref());
-        (!state.allows_verified_source_access()).then(|| state.label().into())
+        match state {
+            SourceDisplayState::OnlineVerified => None,
+            SourceDisplayState::Changed => Some("The recording has changed.".into()),
+            _ => Some(state.label().into()),
+        }
     }
 
     fn conversion(
@@ -289,21 +315,11 @@ impl KinewrightApp {
         asset: &MediaAsset,
     ) -> Result<Option<Action>, String> {
         if let Some(job) = measurement {
-            let cancel = ui
-                .horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Measuring…");
-                    ui.button("Cancel").clicked()
-                })
-                .inner;
-            if cancel {
+            if cancel_requested(ui, "Measuring…") {
                 *measurement = None;
-            } else if let Some(reply) = job.poll() {
+            } else if let Some(reply) = job.poll(self, asset) {
                 *measurement = None;
-                let measured = reply?;
-                let decoded_frames = measured.frames;
-                self.sample_editor.measured = Some(measured);
-                return Ok(Some(Action::Edit(AudioEdit::Convert { decoded_frames })));
+                return reply.map(Action::Convert).map(Some);
             }
         } else if ui.button("Edit in samples").clicked() {
             let asset = asset.clone();
@@ -315,9 +331,60 @@ impl KinewrightApp {
         Ok(None)
     }
 
+    fn check_sample_edit(
+        &mut self,
+        ctx: &egui::Context,
+        view: &mut View,
+        asset: &MediaAsset,
+        action: Action,
+    ) {
+        view.error = None;
+        let asset = asset.clone();
+        match Job::start(self, ctx, move |media, cancel| {
+            media
+                .verify_sample_source(&asset, cancel)
+                .map_err(|e| e.to_string())?;
+            Ok(action)
+        }) {
+            Ok(job) => view.dispatch = Dispatch::Checking(job),
+            Err(error) => view.error = Some(error),
+        }
+    }
+
+    fn poll_sample_edit(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &mut View,
+        asset: &MediaAsset,
+        blocked: bool,
+    ) {
+        let Dispatch::Checking(job) = &view.dispatch else {
+            return;
+        };
+        if blocked || cancel_requested(ui, "Checking source…") {
+            view.dispatch = Dispatch::Idle;
+            return;
+        }
+        if let Some(result) = job.poll(self, asset) {
+            view.dispatch = Dispatch::Idle;
+            match result {
+                Ok(action) => self.submit_sample_edit(view, action),
+                Err(error) => view.error = Some(error),
+            }
+        }
+    }
+
     fn submit_sample_edit(&mut self, view: &mut View, action: Action) {
         let clip = view.target.recording;
         let operation = match action {
+            Action::Convert(measured) => {
+                let decoded_frames = measured.frames;
+                self.sample_editor.measured = Some(measured);
+                Operation::EditSampleAudio {
+                    clip,
+                    edit: AudioEdit::Convert { decoded_frames },
+                }
+            }
             Action::Edit(edit) => Operation::EditSampleAudio { clip, edit },
             Action::Gain(db) => super::clip_audio_operation(clip, db, 0, 0),
             _ => unreachable!(),
@@ -332,7 +399,7 @@ impl KinewrightApp {
             .focused_mut()
             .send_manual_to(view.target.timeline, command, None)
         {
-            Ok(()) => view.sent = Some(token),
+            Ok(()) => view.dispatch = Dispatch::Sent(token),
             Err(e) => self.note_manual_send_error(
                 e,
                 IncidentSubject::Clip(clip),
@@ -377,11 +444,15 @@ impl KinewrightApp {
         view.drawn = ui.ctx().cumulative_pass_nr();
         let reason = self.sample_block(ui.ctx(), asset, &view);
         let looping = self.edit_loop.is_some();
-        let blocked = reason.is_some() || looping || view.sent.is_some();
+        let unavailable = reason.is_some() || looping;
+        let blocked = unavailable || !matches!(view.dispatch, Dispatch::Idle);
         let action = ui
             .push_id(("sample", target, view.revision), |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(space::ONE, space::HALF);
                 match (&mut view.state, clip.sample_audio()) {
+                    (State::Frames(_), None) if matches!(view.dispatch, Dispatch::Checking(_)) => {
+                        Ok(None)
+                    }
                     (State::Frames(job), None) => {
                         if blocked {
                             *job = None;
@@ -393,7 +464,7 @@ impl KinewrightApp {
                         let header = panel.header(ui, track, index, audio, looping, blocked);
                         let edit = ui
                             .add_enabled_ui(!blocked, |ui| {
-                                wave.show(self, ui, clip, audio, panel, reason.is_some());
+                                wave.show(self, ui, asset, audio, panel, reason.is_some());
                                 let cut = panel.cuts(ui, track, index, audio);
                                 let shape = panel.shape(ui, audio);
                                 cut.or(shape)
@@ -415,11 +486,10 @@ impl KinewrightApp {
             }
             Ok(Some(Action::Loop(at))) => self.toggle_sample_loop(clip.id, at),
             Ok(Some(action)) if !blocked => {
-                view.error = None;
-                self.submit_sample_edit(&mut view, action);
+                self.check_sample_edit(ui.ctx(), &mut view, asset, action);
             }
             Err(e) => view.error = Some(e),
-            _ => {}
+            _ => self.poll_sample_edit(ui, &mut view, asset, unavailable),
         }
         if let Some(reason) = reason.as_ref().or(view.error.as_ref()) {
             ui.colored_label(color::STATUS_DANGER, reason);
