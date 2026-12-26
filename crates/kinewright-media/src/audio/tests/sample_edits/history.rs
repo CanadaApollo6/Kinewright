@@ -1,5 +1,18 @@
 use super::*;
 
+fn limiter() -> Vec<Effect> {
+    vec![audio_effect(
+        1,
+        "audio_true_peak_limiter",
+        &[
+            ("ceiling_tenth_db", -60),
+            ("lookahead_milliseconds", 5),
+            ("release_milliseconds", 50),
+            ("true_peak", 0),
+        ],
+    )]
+}
+
 fn limited_recording(rate: u32, loud: std::ops::Range<usize>) -> (GeneratedMedia, Document) {
     crate::initialize_ffmpeg().unwrap();
     let mut pcm = vec![0.25; usize::try_from(rate).unwrap() * 2];
@@ -9,16 +22,7 @@ fn limited_recording(rate: u32, loud: std::ops::Range<usize>) -> (GeneratedMedia
     doc.media_pool[0].duration = TimeCode(25);
     put_recording(&mut doc, 0, 0..16016, 48000);
     wrap_audio(&mut doc, 1);
-    doc.composites[0].audio_mix.master.effects = vec![audio_effect(
-        1,
-        "audio_true_peak_limiter",
-        &[
-            ("ceiling_tenth_db", -60),
-            ("lookahead_milliseconds", 5),
-            ("release_milliseconds", 50),
-            ("true_peak", 0),
-        ],
-    )];
+    doc.composites[0].audio_mix.master.effects = limiter();
     doc.validate().unwrap();
     (media, doc)
 }
@@ -193,23 +197,185 @@ fn a_split_keeps_one_limiter_for_two_signals_on_the_same_sample() {
     }
     .apply(&mut doc)
     .unwrap();
-    doc.composites[0].audio_mix.master.effects = vec![audio_effect(
-        1,
-        "audio_true_peak_limiter",
-        &[
-            ("ceiling_tenth_db", -60),
-            ("lookahead_milliseconds", 5),
-            ("true_peak", 0),
-        ],
-    )];
+    let dry = playback(&doc, 0, 96_000);
+    check_pcm(&dry[3202 * 2..3203 * 2], &[0.875, -0.75]);
+    doc.composites[0].audio_mix.master.effects = limiter();
     let whole = playback(&doc, 0, 96_000);
-    assert!((0.49..0.51).contains(&whole[3202 * 2]));
-    for nested in [false, true] {
-        let mut cut = doc.clone();
-        if nested {
-            wrap_audio(&mut cut, 2);
+    let ceiling = 10.0_f32.powf(-6.0 / 20.0);
+    assert!((whole[3202 * 2] - ceiling).abs() < 1e-6);
+    assert!((whole[3202 * 2 + 1] + 0.75 * ceiling / 0.875).abs() < 1e-6);
+    for gain in [0, -60] {
+        doc.tracks[0].clips[0].audio_gain_tenth_db = gain;
+        let expected = playback(&doc, 0, 96_000);
+        for nested in [false, true] {
+            let mut cut = doc.clone();
+            if nested {
+                wrap_audio(&mut cut, 2);
+            }
+            split_shot(&mut cut, 1);
+            check_seeks(&cut, 96_000, &expected, &[0, 1]);
         }
-        split_shot(&mut cut, 1);
-        check_seeks(&cut, 96_000, &whole, &[0, 1]);
+    }
+}
+
+// At 30000/1001 fps the recording starts at floor(1601 * rate / 48000).
+// The frame clip starts at floor(1001 * rate / 30000), one sample later.
+const CUT_44100: (u32, usize, usize) = (44_100, 1470, 1471);
+const CUT_96000: (u32, usize, usize) = (96_000, 3202, 3203);
+
+fn mixed_bed(
+    rate: u32,
+    frame_bed: bool,
+    burst: std::ops::Range<usize>,
+) -> (GeneratedMedia, Document) {
+    crate::initialize_ffmpeg().unwrap();
+    let half = usize::try_from(rate).unwrap() / 2;
+    let mut pcm = vec![0.0; half * 4];
+    let (frames, recording) = pcm.split_at_mut(half * 2);
+    let (bed, loud) = if frame_bed {
+        (frames, recording)
+    } else {
+        (recording, frames)
+    };
+    for pair in bed.chunks_exact_mut(2) {
+        pair.copy_from_slice(&[0.25, -0.125]);
+    }
+    for pair in loud[2 * burst.start..2 * burst.end].chunks_exact_mut(2) {
+        pair.copy_from_slice(&[0.75, -0.375]);
+    }
+    let media = GeneratedMedia::from_bytes("mixed-release", "wav", &wav_f32(&pcm, rate, 2));
+    let mut doc = fixture(media.path(), false);
+    doc.media_pool[0].fps = doc.fps;
+    doc.media_pool[0].duration = TimeCode(30);
+    Operation::AddClip {
+        track: TrackId(1),
+        asset: AssetId(1),
+        at: TimeCode::ZERO,
+        source: TimeCode(0)..TimeCode(2),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    doc.tracks.push(Track {
+        id: TrackId(2),
+        kind: TrackKind::Audio,
+        name: None,
+        sync_lock: true,
+        clips: vec![],
+    });
+    let duration = if frame_bed { 1599 } else { 3203 };
+    Operation::AddSampleAudio {
+        track: TrackId(2),
+        asset: AssetId(1),
+        at: 0,
+        source: 24000..24000 + duration,
+        decoded_frames: 48000,
+    }
+    .apply(&mut doc)
+    .unwrap();
+    Operation::MakeComposite {
+        composite: CompositeId(1),
+        name: "Mixed release".into(),
+        clips: vec![ClipId(1), ClipId(2)],
+    }
+    .apply(&mut doc)
+    .unwrap();
+    doc.validate().unwrap();
+    (media, doc)
+}
+
+fn trim(doc: &mut Document, start: i64, end: i64) {
+    Operation::TrimClip {
+        clip: doc.tracks[0].clips[0].id,
+        new_source: TimeCode(start)..TimeCode(end),
+    }
+    .apply(doc)
+    .unwrap();
+}
+
+fn check_mixed_release((rate, edge, frame): (u32, usize, usize), frame_bed: bool) {
+    let loud_end = usize::try_from(1599 * rate / 48_000).unwrap();
+    let (_media, mut doc) = mixed_bed(rate, frame_bed, 0..loud_end);
+    let dry = playback(&doc, 0, rate);
+    check_pcm(&dry[..2], &[1.0, -0.5]);
+    check_pcm(&dry[2 * edge..2 * frame], &[0.25, -0.125]);
+    let mut right = doc.clone();
+    trim(&mut right, 1, 2);
+    let dry_right = playback(&right, 0, rate);
+    let first = if frame_bed { frame } else { edge };
+    check_pcm(&dry_right[..2 * first], &vec![0.0; 2 * first]);
+    check_pcm(&dry_right[2 * first..], &dry[2 * first..]);
+
+    doc.composites[0].audio_mix.master.effects = limiter();
+    let whole = playback(&doc, 0, rate);
+    assert!((0.12..0.13).contains(&whole[2 * edge]));
+    assert_eq!(whole[2 * edge + 1], -0.5 * whole[2 * edge]);
+    for nested in [false, true] {
+        if nested {
+            wrap_audio(&mut doc, 2);
+        }
+        let mut right = doc.clone();
+        trim(&mut right, 1, 2);
+        let mut expected = whole.clone();
+        expected[..2 * first].fill(0.0);
+        check_seeks(&right, rate, &expected, &[0, 1]);
+        if frame_bed {
+            let mut left = doc.clone();
+            trim(&mut left, 0, 1);
+            check_seeks(&left, rate, &whole[..2 * frame], &[0]);
+        }
+    }
+}
+
+#[test]
+fn frame_bed_keeps_release_at_the_end_of_the_crop_at_44100() {
+    check_mixed_release(CUT_44100, true);
+}
+
+#[test]
+fn frame_bed_keeps_release_at_the_end_of_the_crop_at_96000() {
+    check_mixed_release(CUT_96000, true);
+}
+
+#[test]
+fn recording_keeps_release_at_the_start_of_the_crop_at_44100() {
+    check_mixed_release(CUT_44100, false);
+}
+
+#[test]
+fn recording_keeps_release_at_the_start_of_the_crop_at_96000() {
+    check_mixed_release(CUT_96000, false);
+}
+
+#[test]
+fn the_first_recording_sample_uses_frame_lookahead_but_excludes_the_previous_frame() {
+    for (rate, edge, frame) in [CUT_44100, CUT_96000] {
+        let (_reference, mut reference) = mixed_bed(rate, false, frame..frame + 128);
+        let (_media, mut doc) = mixed_bed(rate, false, edge..frame + 128);
+        reference.composites[0].audio_mix.master.effects = limiter();
+        doc.composites[0].audio_mix.master.effects = limiter();
+        let mut expected = playback(&doc, 0, rate);
+        assert!(expected[2 * edge] > 0.49);
+        let quiet = playback(&reference, 0, rate);
+        assert!((0.12..0.13).contains(&quiet[2 * edge]));
+        expected[..2 * edge].fill(0.0);
+        expected[2 * edge..2 * frame].copy_from_slice(&quiet[2 * edge..2 * frame]);
+        trim(&mut doc, 1, 2);
+        check_seeks(&doc, rate, &expected, &[0, 1]);
+    }
+}
+
+#[test]
+fn a_disabled_recording_cannot_advance_the_frame_eq_tail() {
+    for (rate, edge, frame) in [CUT_44100, CUT_96000] {
+        let (_media, mut doc) = mixed_bed(rate, false, edge - 1..edge);
+        doc.composites[0].tracks[1].clips[0].enabled = false;
+        doc.composites[0].audio_mix.master.effects =
+            vec![audio_effect(1, "audio_eq", &[("low_gain_tenth_db", -240)])];
+        let mut expected = playback(&doc, 0, rate);
+        assert!(expected[2 * edge].abs() > 0.001);
+        assert!(expected[2 * frame].abs() > 0.001);
+        expected[..2 * frame].fill(0.0);
+        trim(&mut doc, 1, 2);
+        check_seeks(&doc, rate, &expected, &[0, 1]);
     }
 }
