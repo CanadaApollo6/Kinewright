@@ -4593,6 +4593,13 @@ impl KinewrightApp {
         });
     }
 
+    pub(crate) fn handle_look_drop_input(&mut self, ctx: &egui::Context) {
+        if self.lut_import_choice.is_none() {
+            self.keyboard_shortcuts(ctx);
+            self.import_dropped_files(ctx);
+        }
+    }
+
     /// The CC4 §7 `Look` menu: import a `.cube` and browse the catalogue.
     ///
     /// Import needs a saved project for the LUT store. Without a selected
@@ -4730,10 +4737,8 @@ impl eframe::App for KinewrightApp {
         if self.interchange_dialog.is_none()
             && !self.import_report_open
             && self.project_settings.is_none()
-            && self.lut_import_choice.is_none()
         {
-            self.keyboard_shortcuts(ui.ctx());
-            self.import_dropped_files(ui.ctx());
+            self.handle_look_drop_input(ui.ctx());
         }
         self.show_recovery_dialogs(ui.ctx());
 
