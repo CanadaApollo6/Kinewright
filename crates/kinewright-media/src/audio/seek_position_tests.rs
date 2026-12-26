@@ -466,6 +466,29 @@ fn positive_drift_does_not_move_an_earlier_gap_at_restart() {
     assert_drifting_restart(r"setts=ts=TS+gte(TS\,1000)*30+floor(TS/1250)", 1_440);
 }
 
+// A second short edit only needs preroll and its own packets.
+fn cached_edit(path: &Path, start: u64) -> Vec<f32> {
+    let mut packets = 0;
+    packet_index::tests::hooked(
+        move |point| {
+            if point == packet_index::tests::Point::Packet {
+                packets += 1;
+                assert!(packets < 500, "decoded the prefix for a cached seek");
+            }
+        },
+        || {
+            read_positioned_stereo(
+                path,
+                None,
+                start..start + 960,
+                &ExportCancellation::default(),
+            )
+            .unwrap()
+            .samples
+        },
+    )
+}
+
 #[test]
 fn gradual_timestamp_drift_does_not_break_a_continuous_run() {
     crate::initialize_ffmpeg().unwrap();
@@ -491,33 +514,52 @@ fn gradual_timestamp_drift_does_not_break_a_continuous_run() {
         .unwrap()
     };
     let expected = read(steady.path());
-    // A second short edit only needs preroll and its own packets.
-    let mut packets = 0;
-    let late = packet_index::tests::hooked(
-        move |point| {
-            if point == packet_index::tests::Point::Packet {
-                packets += 1;
-                assert!(packets < 500, "read over ten seconds for a cached seek");
-            }
-        },
-        || {
-            read_positioned_stereo(
-                steady.path(),
-                None,
-                124 * 48_000..124 * 48_000 + 960,
-                &ExportCancellation::default(),
-            )
-            .unwrap()
-        },
-    );
-    assert!(late.samples == expected.samples[..1_920]);
+    let check_cached_seek = |path: &Path| {
+        let late = cached_edit(path, 124 * 48_000);
+        assert!(late == expected.samples[..1_920]);
+    };
+    check_cached_seek(steady.path());
     for drift in ["1.0008", "0.9992"] {
         let filter = format!("setts=ts=TS*{drift}");
         let drifting = copied(steady.path(), &[], &["-bsf:a", &filter], "mkv");
         let actual = read(drifting.path());
         assert_eq!(actual.source_frames, Some(135 * 48_000));
         assert!(actual.samples == expected.samples, "{drift}");
+        check_cached_seek(drifting.path());
     }
+}
+
+#[test]
+fn negative_drift_longer_than_preroll_does_not_create_silence() {
+    crate::initialize_ffmpeg().unwrap();
+    let file = GeneratedMedia::ffmpeg(
+        "spectral-long-drift",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.25:s=8000:n=160:d=1352",
+            "-c:a",
+            "pcm_s16le",
+            "-bsf:a",
+            "setts=ts=TS-floor(TS/1250)",
+            "-cluster_time_limit",
+            "1",
+        ],
+        "mkv",
+    );
+    // The packet timestamp is now 1.08 seconds behind the sound.
+    let start = 1_350 * 48_000;
+    let late = read_positioned_stereo(
+        file.path(),
+        None,
+        start..start + 960,
+        &ExportCancellation::default(),
+    )
+    .unwrap();
+    assert_eq!(late.samples.len(), 1_920);
+    assert!(late.samples.iter().all(|sample| *sample > 0.1));
+    assert_eq!(late.samples, cached_edit(file.path(), start));
 }
 
 #[test]
