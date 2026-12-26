@@ -1407,3 +1407,108 @@ fn a_point_and_a_hold_preserve_both_recording_rates() {
         }
     }
 }
+
+fn check_speed_prefix(at: i64, speed: i64, advanced: i64) {
+    let mut document = project();
+    document.fps = Rational::new(24, 1).unwrap();
+    document.media_pool[0].fps = Rational::new(25, 1).unwrap();
+    place(&mut document, V1, 1, 0, 50);
+    let before = shown(&document);
+    edit_speed_line(&mut document, |line| {
+        line.add_point(TimeCode(at)).unwrap();
+    });
+    assert_eq!(shown(&document), before);
+
+    edit_speed_line(&mut document, |line| {
+        assert!(line.set_speed(TimeCode(at + 1), speed));
+    });
+    let after = shown(&document);
+    for frame in 0..=at {
+        assert_eq!(after[&(V1, frame)], before[&(V1, frame)], "frame {frame}");
+    }
+    assert_eq!(after[&(V1, at + 24)], before[&(V1, at + advanced)]);
+}
+
+#[test]
+fn speed_prefix_survives_halving_after_a_whole_source_frame() {
+    check_speed_prefix(48, REAL_TIME / 2, 12);
+}
+
+#[test]
+fn speed_prefix_survives_doubling_after_a_fractional_source_frame() {
+    check_speed_prefix(31, 2 * REAL_TIME, 48);
+}
+
+#[test]
+fn speed_prefix_of_early_linked_sound_survives_a_picture_ramp() {
+    let mut document = project();
+    document.fps = Rational::new(24, 1).unwrap();
+    document.media_pool[0].fps = document.fps;
+    document.media_pool[1].fps = Rational::new(25, 1).unwrap();
+    let picture = place(&mut document, V1, 1, 24, 96);
+    let sound = place(&mut document, A1, 2, 0, 125);
+    apply(
+        &mut document,
+        &Operation::LinkClips {
+            clips: vec![picture, sound],
+        },
+    );
+    let before = shown(&document);
+    edit_speed_line(&mut document, |line| {
+        line.ramp(TimeCode(48), REAL_TIME / 2, [8, 8, 8]).unwrap();
+    });
+    let after = shown(&document);
+    // Slowing begins at picture frame 40, timeline frame 64.
+    for frame in 0..=64 {
+        assert_eq!(after[&(A1, frame)], before[&(A1, frame)], "frame {frame}");
+    }
+    // The eight frames at half speed cover four original frames.
+    for track in [V1, A1] {
+        assert_eq!(after[&(track, 72)], before[&(track, 70)]);
+        assert_eq!(after[&(track, 80)], before[&(track, 74)]);
+    }
+}
+
+#[test]
+fn speed_prefix_stays_exact_when_a_point_divides_a_fractional_stretch() {
+    let mut document = project();
+    let picture = place(&mut document, V1, 1, 0, 50);
+    let mut curve = line(&[(0, 999), (6, 1000)], 7);
+    curve.fractions = Some(Box::new(TimeRemapFractions {
+        divisor: 3,
+        remainders: vec![2, 2],
+    }));
+    ramp(&mut document, picture, &curve);
+    let before = shown(&document);
+    assert_ne!(before[&(V1, 1)], before[&(V1, 2)]);
+    edit_speed_line(&mut document, |line| {
+        line.add_point(TimeCode(1)).unwrap();
+    });
+    let after = shown(&document);
+    assert_eq!(after[&(V1, 2)], before[&(V1, 2)]);
+    assert_eq!(after, before);
+}
+
+#[test]
+fn speed_prefix_opens_a_rounded_line_with_its_original_source_cut() {
+    let mut document = mixed_rate_cut(Rational::new(30_000, 1001).unwrap(), 220, false);
+    let before = document.clone();
+    // Rounded positions saved at 30000/1001 fps on a 24 fps timeline.
+    document.tracks[0].clips[0].time_remap = Some(Box::new(line(
+        &[(-17, -1228), (79, 118652), (177, 241029)],
+        160,
+    )));
+    let mut reopened: Document =
+        serde_json::from_slice(&serde_json::to_vec(&document).unwrap()).unwrap();
+    reopened.validate().unwrap();
+    remove_speed_point(&mut reopened, 79);
+    assert_eq!(reopened, before);
+    document.tracks[0].clips[0]
+        .time_remap
+        .as_mut()
+        .unwrap()
+        .curve
+        .keyframes[1]
+        .value += 1;
+    assert!(document.validate().is_err());
+}
