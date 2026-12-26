@@ -25,6 +25,8 @@ mod tests {
                 "2",
                 "-c:v",
                 "libx264",
+                "-x264-params",
+                "colorprim=bt709:transfer=bt709:colormatrix=bt709",
                 "-pix_fmt",
                 "yuv420p",
                 "-color_primaries",
