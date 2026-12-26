@@ -56,7 +56,7 @@ fn check_release(rate: u32, cut: usize) {
 }
 
 #[test]
-fn a_fade_before_project_zero_still_limits_the_input_to_the_shot_detector() {
+fn a_fade_before_project_zero_reaches_the_shot_detector() {
     let (_file, mut reference) = limited_recording(48_000, 0..3000);
     let dry = reference.clone();
     Operation::EditSampleAudio {
@@ -84,6 +84,7 @@ fn a_fade_before_project_zero_still_limits_the_input_to_the_shot_detector() {
     }
     .apply(&mut cut)
     .unwrap();
+    cut.validate().unwrap();
     for rate in [48_000, 96_000, 44_100] {
         let from = usize::try_from(frame_to_samples(TimeCode(5), rate, dry.fps)).unwrap() * 2;
         let whole = playback(&reference, 0, rate);

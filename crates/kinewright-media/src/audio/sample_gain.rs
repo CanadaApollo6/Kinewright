@@ -35,14 +35,15 @@ impl SampleGain {
     }
 
     pub(super) fn at(&self, sample: u64, rate: u32) -> f32 {
-        let delta = u64::try_from((i128::from(sample) - self.origin).max(0)).unwrap_or(u64::MAX);
+        // A shot detector can read before project zero. Walk the envelope back
+        // from its anchor with the same floor rule as the recording clock.
+        let delta = i128::from(sample) - self.origin;
         let elapsed = if rate == AUDIO_EDIT_RATE {
             delta
         } else {
-            u64::try_from(u128::from(delta) * u128::from(AUDIO_EDIT_RATE) / u128::from(rate.max(1)))
-                .unwrap_or(u64::MAX)
+            (delta * i128::from(AUDIO_EDIT_RATE)).div_euclid(i128::from(rate.max(1)))
         };
-        let at = self.offset.saturating_add(elapsed);
+        let at = u64::try_from((i128::from(self.offset) + elapsed).max(0)).unwrap_or(u64::MAX);
         let gain = match self
             .anchors
             .split_at(self.anchors.partition_point(|(x, _)| *x <= at))
