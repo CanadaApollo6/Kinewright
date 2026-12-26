@@ -8,7 +8,8 @@ use super::*;
 use crate::{
     AutomationCurve, Clip, ClipContent, ClipId, CompositeId, CompositeShot, Effect, EffectId,
     Keyframe, KeyframeInterpolation, MatteChannel, MotionFollower, MotionSample, MotionTarget,
-    MotionTrack, SolidColor, TimeCode, Title, TrackId, TrackKind, TrackMatte, TrackMotion,
+    MotionTrack, ShapeKind, SolidColor, TimeCode, Title, TrackId, TrackKind, TrackMatte,
+    TrackMotion,
 };
 
 pub(super) const WIDE: (u32, u32) = (1920, 1080);
@@ -222,9 +223,13 @@ fn a_matte_that_cannot_follow_is_listed() {
         );
     }
     let title = at_start(2, ClipContent::Title(Title::default()), 0, Vec::new());
-    let document = shaped(media(1, 1, vec![]), title);
-    for keep in [false, true] {
-        assert_eq!(checks_when(&document, PORTRAIT, keep), shapes);
+    let look = vec![effect("shape", &[("width_basis_points", 4_000)])];
+    let ellipse = at_start(2, ClipContent::Shape(ShapeKind::Ellipse), 0, look);
+    for matte in [title, ellipse] {
+        let document = shaped(media(1, 1, vec![]), matte);
+        for keep in [false, true] {
+            assert_eq!(checks_when(&document, PORTRAIT, keep), shapes);
+        }
     }
     // They are not on screen together, so nothing is shaped.
     let mut later = media(2, 3, vec![fit((1200, 900), WIDE)]);

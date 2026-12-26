@@ -365,12 +365,13 @@ impl Layer<'_> {
         self.picture[0] != self.picture[1]
     }
 
-    /// Whether what it shows moves inside it: text, or the layers of a shot.
+    /// Whether what it shows moves inside it: text, a shape, or the layers of
+    /// a shot.
     fn redrawn_inside(&self) -> bool {
         self.redrawn()
             && matches!(
                 self.clip.content,
-                ClipContent::Title(_) | ClipContent::Composite(_)
+                ClipContent::Title(_) | ClipContent::Shape(_) | ClipContent::Composite(_)
             )
     }
 

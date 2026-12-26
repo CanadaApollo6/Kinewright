@@ -7453,7 +7453,7 @@ mod tests {
             196,
             "Appendix A names 196 distinct variants"
         );
-        assert_eq!(implemented.len(), 196, "the accessor names 192 variants");
+        assert_eq!(implemented.len(), 196, "the accessor names 196 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),
