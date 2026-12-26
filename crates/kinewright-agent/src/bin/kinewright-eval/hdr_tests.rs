@@ -79,40 +79,40 @@ type Mutation = (
 
 const MUTATIONS: &[Mutation] = &[
     ("hdr_import", |h| {
-        h.hdr_import.as_mut().unwrap().profile = ColorSourceProfile::PqRec2020
+        h.hdr_import.as_mut().unwrap().profile = ColorSourceProfile::PqRec2020;
     }),
     ("hdr_import", |h| {
-        h.hdr_import.as_mut().unwrap().raw_white = ColorWhitePoint::D65
+        h.hdr_import.as_mut().unwrap().raw_white = ColorWhitePoint::D65;
     }),
     ("insertion", |h| {
-        h.insertion.as_mut().unwrap().white_bit_equal_working_1 = false
+        h.insertion.as_mut().unwrap().white_bit_equal_working_1 = false;
     }),
     ("insertion", |h| {
-        h.insertion.as_mut().unwrap().hlg_signal = 0.75
+        h.insertion.as_mut().unwrap().hlg_signal = 0.75;
     }),
     ("programme_light", |h| {
-        h.programme_light.as_mut().unwrap().max_fall_nits = 67.8
+        h.programme_light.as_mut().unwrap().max_fall_nits = 67.8;
     }),
     ("lane_tags", |h| {
-        h.lane_tags.as_mut().unwrap().primaries = "bt709".into()
+        h.lane_tags.as_mut().unwrap().primaries = "bt709".into();
     }),
     ("lane_tags", |h| {
-        h.lane_tags.as_mut().unwrap().transfer = "smpte2084".into()
+        h.lane_tags.as_mut().unwrap().transfer = "smpte2084".into();
     }),
     ("lane_tags", |h| {
-        h.lane_tags.as_mut().unwrap().matrix = "bt709".into()
+        h.lane_tags.as_mut().unwrap().matrix = "bt709".into();
     }),
     ("lane_tags", |h| {
-        h.lane_tags.as_mut().unwrap().range = "pc".into()
+        h.lane_tags.as_mut().unwrap().range = "pc".into();
     }),
     ("lane_tags", |h| {
-        h.lane_tags.as_mut().unwrap().pix_fmt = "yuv420p".into()
+        h.lane_tags.as_mut().unwrap().pix_fmt = "yuv420p".into();
     }),
     ("lane_tags", |h| {
-        h.lane_tags.as_mut().unwrap().profile = "High".into()
+        h.lane_tags.as_mut().unwrap().profile = "High".into();
     }),
     ("sdr_regression", |h| {
-        h.sdr_regression.as_mut().unwrap().byte_equal = false
+        h.sdr_regression.as_mut().unwrap().byte_equal = false;
     }),
     ("hdr_import", |h| h.hdr_import = None),
     ("insertion", |h| h.insertion = None),
