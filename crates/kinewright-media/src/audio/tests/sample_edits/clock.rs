@@ -805,7 +805,7 @@ fn interleaved_picture_keeps_every_pair_through_the_final_edit() {
     check_pcm(&delivered(&doc), &dry);
 }
 
-fn large_pictures(audio: &str, timestamps: &str, order: [&str; 2]) -> GeneratedMedia {
+fn large_pictures(size: &str, audio: &str, timestamps: &str, order: [&str; 2]) -> GeneratedMedia {
     crate::initialize_ffmpeg().unwrap();
     GeneratedMedia::ffmpeg(
         "large-interleaved-picture",
@@ -813,7 +813,7 @@ fn large_pictures(audio: &str, timestamps: &str, order: [&str; 2]) -> GeneratedM
             "-f",
             "lavfi",
             "-i",
-            "color=black:s=1152x640:r=120:d=0.2",
+            &format!("color=black:s={size}:r=120:d=0.2"),
             "-f",
             "lavfi",
             "-i",
@@ -835,9 +835,19 @@ fn large_pictures(audio: &str, timestamps: &str, order: [&str; 2]) -> GeneratedM
 
 #[test]
 fn large_interleaved_pictures_keep_the_cold_cut_playing() {
+    check_interleaved("1152x640");
+}
+
+#[test]
+fn full_hd_pictures_keep_the_cold_cut_playing() {
+    check_interleaved("1920x1080");
+}
+
+fn check_interleaved(size: &str) {
     use packet_index::tests::{Point, hooked, named};
     for order in [["0:v", "1:a"], ["1:a", "0:v"]] {
         let file = large_pictures(
+            size,
             "aevalsrc=(n+1)/32768|-(9600-n)/32768:s=48000:n=4800:d=0.2",
             "setts=ts=TS",
             order,
@@ -902,7 +912,7 @@ fn stalled_picture_and_video_tails_bound_the_cold_read() {
             18,
         ),
     ] {
-        let file = large_pictures(audio, timestamps, ["0:v", "1:a"]);
+        let file = large_pictures("1152x640", audio, timestamps, ["0:v", "1:a"]);
         let name = named(file.path(), None).for_edits();
         let _counting = INDEXES.claim(&name).unwrap();
         let mut doc = fixture(file.path(), false);
