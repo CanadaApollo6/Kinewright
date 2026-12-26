@@ -1620,16 +1620,8 @@ impl IncidentObservation {
                     message.clone_from(&observation.observed);
                 }
                 IncidentEvidence::ColorManagement {
-                    op_number: number,
-                    disable_in,
-                    ..
-                } => {
-                    *number = Some(*op_number);
-                    // Earlier steps may have created, moved or keyed this effect.
-                    if *op_number > 1 {
-                        *disable_in = None;
-                    }
-                }
+                    op_number: number, ..
+                } => *number = Some(*op_number),
                 _ => unreachable!("operation producer always carries edit evidence"),
             }
             return observation;

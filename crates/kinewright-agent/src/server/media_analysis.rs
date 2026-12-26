@@ -1085,10 +1085,10 @@ impl KinewrightMcp {
                                 | OpError::UnsupportedColorNodeDomain { .. }
                         ) =>
                         {
-                            return PreparePlanError::InvalidPlan(BatchError::OperationFailed {
-                                op_number: number,
+                            return PreparePlanError::InvalidPlan(BatchError::from_step_error(
+                                &operations[..number - 1],
                                 error,
-                            });
+                            ));
                         }
                         other => other.to_string(),
                     };

@@ -872,10 +872,7 @@ fn apply_batch_unpublished(
     };
     for (index, operation) in operations.iter().enumerate() {
         if let Some(effect) = apply_validated_step(candidate, operation, capture_identities)
-            .map_err(|error| BatchError::OperationFailed {
-                op_number: index + 1,
-                error,
-            })?
+            .map_err(|error| BatchError::from_step_error(&operations[..index], error))?
         {
             effects.push(effect);
         }
@@ -1031,7 +1028,7 @@ pub enum OpError {
         effect: EffectId,
         node: &'static str,
         qualifier_animated: bool,
-        /// Timeline where a static disable still targets this effect after the step rolls back.
+        /// Timeline where a static disable still targets this effect after rollback.
         disable_in: Option<CompositeId>,
         space: crate::WorkingSpace,
         supported: crate::WorkingSpace,
@@ -1739,6 +1736,54 @@ pub enum BatchError {
         #[source]
         error: OpError,
     },
+}
+
+impl BatchError {
+    /// Report a failed step against the document before `previous` was applied.
+    /// A matching effect ID alone cannot rule out removal and replacement.
+    #[must_use]
+    pub fn from_step_error(previous: &[Operation], mut error: OpError) -> Self {
+        if let OpError::UnsupportedColorNodeDomain {
+            clip,
+            effect,
+            disable_in,
+            ..
+        } = &mut error
+            && disable_in.is_some()
+            && !previous
+                .iter()
+                .all(|op| preserves_qualifier(op.edit(), *clip, *effect))
+        {
+            *disable_in = None;
+        }
+        Self::OperationFailed {
+            op_number: previous.len() + 1,
+            error,
+        }
+    }
+}
+
+fn preserves_qualifier(edit: &Operation, target_clip: ClipId, target_effect: EffectId) -> bool {
+    match edit {
+        Operation::SetEffectParam { clip, effect, .. }
+        | Operation::SetEffectEnabled { clip, effect, .. }
+        | Operation::SetEffectKeyframes { clip, effect, .. }
+        | Operation::ClearEffectKeyframes { clip, effect, .. }
+        | Operation::UpsertEffectKeyframe { clip, effect, .. }
+        | Operation::RemoveEffectKeyframe { clip, effect, .. }
+        | Operation::RemoveEffect { clip, effect } => {
+            *clip != target_clip || *effect != target_effect
+        }
+        Operation::AddEffect { clip, effect } | Operation::InsertEffect { clip, effect, .. } => {
+            *clip != target_clip || effect.id != target_effect
+        }
+        Operation::SetColorContext { .. }
+        | Operation::AddMarker { .. }
+        | Operation::RemoveMarker { .. }
+        | Operation::MoveMarker { .. }
+        | Operation::SetMarkerParam { .. } => true,
+        _ => false,
+    }
 }
 
 fn apply_unchecked(operation: &Operation, doc: &mut Document) -> Result<(), OpError> {
