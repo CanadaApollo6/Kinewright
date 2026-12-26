@@ -72,32 +72,20 @@ pub(crate) fn read_positioned_stereo(
     let mut samples = Vec::new();
     samples.try_reserve_exact(len).map_err(backend)?;
     samples.resize(len, 0.0);
-    let mut start = frames.start;
-    let mut source_frames = None;
-    while start < frames.end {
-        let origin = start / BLOCK * BLOCK;
-        let end = frames.end.min(origin + BLOCK);
-        let options = ReadOptions {
-            source,
-            cancel: Some(signal.clone()),
-            run_origin: Some(origin),
-            positioned: true,
-            ..ReadOptions::default()
-        };
-
-        let offset = |at| usize::try_from(2 * (at - frames.start)).expect("bounded read");
-        let output = &mut samples[offset(start)..offset(end)];
-        if let Some(eof) = read_block(path, start..end, output, options)? {
-            if eof <= frames.start || eof < start {
-                return Err(MediaError::Backend(
-                    "No audio in the requested range".into(),
-                ));
-            }
-            samples.truncate(offset(eof));
-            source_frames = Some(eof);
-            break;
+    let options = ReadOptions {
+        source,
+        cancel: Some(signal.clone()),
+        ..ReadOptions::default()
+    };
+    let source_frames =
+        Stream::default().read(path, &options, frames.clone(), frames.end, &mut samples)?;
+    if let Some(eof) = source_frames {
+        if eof <= frames.start {
+            return Err(MediaError::Backend(
+                "No audio in the requested range".into(),
+            ));
         }
-        start = end;
+        samples.truncate(usize::try_from(2 * (eof - frames.start)).map_err(backend)?);
     }
     packet_index::check_wanted(Some(&signal))?;
     Ok(PositionedStereo {
@@ -106,33 +94,120 @@ pub(crate) fn read_positioned_stereo(
     })
 }
 
+/// Continue within one fixed codec block. Only a converted packet straddling
+/// the last read needs to survive alongside the decoder and its clocks.
+#[derive(Default)]
+pub(super) struct Stream {
+    block: Option<Block>,
+}
+
+struct Block {
+    decoder: AudioDecoder,
+    next: u64,
+    state: Position,
+}
+
+#[derive(Default)]
+struct Position {
+    run: Option<Run>,
+    previous_end: Option<i64>,
+    run_start: i64,
+    tail: Option<(i64, ffmpeg::frame::Audio)>,
+}
+
 enum BlockEnd {
     Filled,
+    Gap,
     Eof(u64),
     RetryAt(u64),
 }
 
-fn read_block(
-    path: &Path,
-    range: Range<u64>,
-    output: &mut [f32],
-    mut options: ReadOptions<'_>,
-) -> Result<Option<u64>, MediaError> {
-    let mut from = range.start;
-    let mut origin = None;
-    loop {
-        let mut decoder = AudioDecoder::open_with(path, AUDIO_RATE, 2, from..range.end, &options)?;
-        kinewright_media_input::packet_samples::read_only(&mut decoder.input, decoder.stream.index);
-        let target = *origin.get_or_insert(decoder.target_sample);
-        match decoder.read_positioned(range.clone(), output, target)? {
-            BlockEnd::Filled => return Ok(None),
-            BlockEnd::Eof(end) => return Ok(Some(end)),
-            BlockEnd::RetryAt(earlier) if earlier < from => {
-                output.fill(0.0);
-                from = earlier;
-                options.run_origin = Some(earlier);
+impl Stream {
+    /// Fill a zeroed range from one source. Validate the index through the
+    /// final guard up front, even when the mixer reads it in pieces.
+    pub(super) fn read(
+        &mut self,
+        path: &Path,
+        input: &ReadOptions<'_>,
+        frames: Range<u64>,
+        until: u64,
+        output: &mut [f32],
+    ) -> Result<Option<u64>, MediaError> {
+        if frames.end > until || until > MAX_SEEK_FRAME {
+            return Err(uncertain());
+        }
+        let mut start = frames.start;
+        while start < frames.end {
+            let origin = start / BLOCK * BLOCK;
+            let limit = until.min(origin + BLOCK);
+            let end = frames.end.min(limit);
+            let options = ReadOptions {
+                source: input.source,
+                cancel: input.cancel.clone(),
+                run_origin: Some(origin),
+                positioned: true,
+                live: None,
+            };
+            let offset = |at| usize::try_from(2 * (at - frames.start)).expect("bounded read");
+            let part = &mut output[offset(start)..offset(end)];
+            if let Some(eof) = self.read_block(path, start..end, limit, part, options)? {
+                if eof < start {
+                    return Err(uncertain());
+                }
+                return Ok(Some(eof));
             }
-            BlockEnd::RetryAt(_) => return Err(uncertain()),
+            start = end;
+        }
+        Ok(None)
+    }
+
+    fn read_block(
+        &mut self,
+        path: &Path,
+        range: Range<u64>,
+        limit: u64,
+        output: &mut [f32],
+        mut options: ReadOptions<'_>,
+    ) -> Result<Option<u64>, MediaError> {
+        let mut from = range.start;
+        let mut origin = None;
+        loop {
+            let mut block = if let Some(block) = self.block.take().filter(|b| b.next == from) {
+                block
+            } else {
+                let mut decoder =
+                    AudioDecoder::open_with(path, AUDIO_RATE, 2, from..limit, &options)?;
+                kinewright_media_input::packet_samples::read_only(
+                    &mut decoder.input,
+                    decoder.stream.index,
+                );
+                Block {
+                    decoder,
+                    next: from,
+                    state: Position::default(),
+                }
+            };
+            let target = *origin.get_or_insert(block.decoder.target_sample);
+            match block
+                .decoder
+                .read_positioned(range.clone(), output, target, &mut block.state)?
+            {
+                BlockEnd::Filled => {
+                    if range.end < limit {
+                        block.next = range.end;
+                        self.block = Some(block);
+                    }
+                    return Ok(None);
+                }
+                BlockEnd::Gap => return Ok(None),
+                BlockEnd::Eof(end) => return Ok(Some(end)),
+                BlockEnd::RetryAt(earlier) if earlier < from => {
+                    output.fill(0.0);
+                    from = earlier;
+                    options.run_origin = Some(earlier);
+                }
+                BlockEnd::RetryAt(_) => return Err(uncertain()),
+            }
         }
     }
 }
@@ -143,6 +218,7 @@ impl AudioDecoder {
         range: Range<u64>,
         output: &mut [f32],
         target: u64,
+        state: &mut Position,
     ) -> Result<BlockEnd, MediaError> {
         let offset = self.edit_offset.expect("positioned read");
         let range = i64::try_from(range.start).map_err(backend)?
@@ -150,15 +226,21 @@ impl AudioDecoder {
         let mut window = Window {
             range,
             output: output.as_chunks_mut::<2>().0,
-            run_start: 0,
+            run_start: state.run_start,
             through: 0,
             offset,
         };
         // A backward seek can land on picture in the gap. The packet index
         // can still place the first sound beyond the requested start.
         let unindexed_seek = matches!(self.begun, Begun::Sought(None));
-        let mut run = None;
-        let mut previous_end = None;
+        if let Some((start, tail)) = state.tail.take() {
+            self.input.check_reads(&self.path)?;
+            window.copy(&tail, start)?;
+            if window.through >= window.range.end {
+                state.tail = Some((start, tail));
+                return Ok(BlockEnd::Filled);
+            }
+        }
         loop {
             packet_index::check_wanted(self.cancel.as_ref())?;
             self.input.check_reads(&self.path)?;
@@ -181,15 +263,18 @@ impl AudioDecoder {
             let end = if let Begun::Sought(Some(cursor)) = &self.begun {
                 cursor.end().ok_or_else(uncertain)?
             } else {
-                let clock = run.get_or_insert_with(|| {
+                let clock = state.run.get_or_insert_with(|| {
                     let start = if unindexed_seek { stamp } else { stamp.max(0) };
                     Run::starting_at(start, self.stream)
                 });
-                clock.advance(previous_end.map(|_| stamp), size)?
+                clock.advance(state.previous_end.map(|_| stamp), size)?
             };
             let first = end.checked_sub(size).ok_or_else(uncertain)?;
-            if previous_end != Some(first) {
-                if previous_end.is_some_and(|previous| first < previous || first != stamp) {
+            if state.previous_end != Some(first) {
+                if state
+                    .previous_end
+                    .is_some_and(|previous| first < previous || first != stamp)
+                {
                     // The packet lengths disagree with the decoded frames.
                     return Ok(BlockEnd::RetryAt(0));
                 }
@@ -198,7 +283,7 @@ impl AudioDecoder {
                 window.run_start = nearest_sample(first, base, AUDIO_RATE)
                     .checked_add(offset)
                     .ok_or_else(uncertain)?;
-                if previous_end.is_none()
+                if state.previous_end.is_none()
                     && first > stamp
                     && matches!(self.begun, Begun::Sought(Some(_)))
                 {
@@ -220,16 +305,27 @@ impl AudioDecoder {
                 {
                     return Err(uncertain());
                 }
-                if window.run_start >= window.range.end {
-                    return Ok(BlockEnd::Filled);
+                if window.run_start >= window.range.end || window.through > window.range.end {
+                    return Ok(BlockEnd::Gap);
                 }
                 self.start_resampler(&decoded)?;
                 self.clock = Some(self.aligned_clock(&decoded, first)?);
             }
-            previous_end = Some(end);
+            state.previous_end = Some(end);
             let converted = self.resample(&decoded)?;
-            window.write(&converted, self.clock.as_mut().expect("started run"))?;
+            let start = window.write(&converted, self.clock.as_mut().expect("started run"))?;
             if window.through >= window.range.end {
+                state.run_start = window.run_start;
+                if window.through > window.range.end
+                    && window.range.end < self.end_sample.cast_signed()
+                {
+                    // A rare oversized packet can be decoded again instead
+                    // of retaining an unbounded buffer between mix chunks.
+                    if converted.samples() > 32_768 {
+                        return Ok(BlockEnd::Gap);
+                    }
+                    state.tail = Some((start, converted));
+                }
                 return Ok(BlockEnd::Filled);
             }
         }
@@ -337,11 +433,16 @@ impl Window<'_> {
         &mut self,
         frame: &ffmpeg::frame::Audio,
         clock: &mut SampleClock,
-    ) -> Result<(), MediaError> {
+    ) -> Result<i64, MediaError> {
         let start = clock
             .place(None, frame.samples())
             .checked_add(self.offset)
             .ok_or_else(uncertain)?;
+        self.copy(frame, start)?;
+        Ok(start)
+    }
+
+    fn copy(&mut self, frame: &ffmpeg::frame::Audio, start: i64) -> Result<(), MediaError> {
         let end = start
             .checked_add(i64::try_from(frame.samples()).map_err(backend)?)
             .ok_or_else(uncertain)?;
