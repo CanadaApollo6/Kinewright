@@ -673,6 +673,55 @@ pub struct WorkingProof {
     pub metadata: WorkingProofMetadata,
 }
 
+/// The input and reference interval measured by an HDR working proof.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeDomainStage {
+    /// Incoming grade709 RGB against the allowed curve point range [-0.2, 1.2].
+    Curves,
+    /// Incoming grade709 RGB against nominal black and white [0, 1].
+    /// The sign-preserving CDL itself has no input limit.
+    Wheels,
+    /// Grade709 RGB before the selector clamps to [0, Gmax].
+    Qualifier,
+    /// Working RGB after exposure and white balance, before the tonal
+    /// weights saturate at nominal black and reference white [0, 1].
+    PrimaryTonal,
+}
+
+/// Full-proof evaluations of one HDR stage, summed across all placements
+/// of the clip at this project frame. Each evaluated pixel counts once per
+/// placement, before later compositing, independent of the final visibility.
+/// Qualifiers count even where their coverage prevents the transform.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct NodeDomainReport {
+    pub clip: ClipId,
+    pub effect: EffectId,
+    pub project_frame: i64,
+    pub stage: NodeDomainStage,
+    pub evaluated_pixels: u64,
+    /// At least one channel strictly below the interval.
+    pub below_pixels: u64,
+    /// At least one channel strictly above the interval.
+    pub above_pixels: u64,
+    /// Union of the two counts. A pixel may cross both boundaries.
+    pub outside_pixels: u64,
+}
+
 /// Stable coverage encoding recorded in every [`MatteProofMetadata`].
 ///
 /// The coverage raster carries `round(255 · clamp(m, 0, 1))` in all three
@@ -2586,6 +2635,21 @@ pub trait Analysis: Send + Sync {
         _at: TimeCode,
     ) -> Result<WorkingProof, MediaError> {
         Err(MediaError::NotImplemented)
+    }
+    /// Render a working proof and measure the HDR stages evaluated in that
+    /// same render. An empty list means no stages ran, including on SDR.
+    /// Backends without measurement return the ordinary proof and `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a media error if the proof or its requested measurement fails.
+    fn working_proof_with_domains_for_document(
+        &self,
+        document: Arc<Document>,
+        at: TimeCode,
+    ) -> Result<(WorkingProof, Option<Vec<NodeDomainReport>>), MediaError> {
+        self.working_proof_for_document(document, at)
+            .map(|proof| (proof, None))
     }
     /// Decode a finished delivery encode and compare it against a freshly
     /// rendered delivery reference (CC6 §6.1).
