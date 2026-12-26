@@ -898,3 +898,49 @@ fn interleaved_picture_keeps_every_pair_through_the_final_edit() {
     drop(counting);
     check_pcm(&delivered(&doc), &wet);
 }
+
+#[test]
+fn large_interleaved_pictures_keep_the_cold_cut_playing() {
+    use packet_index::tests::{Point, hooked, named};
+    crate::initialize_ffmpeg().unwrap();
+    let file = GeneratedMedia::ffmpeg(
+        "large-interleaved-picture",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=1152x640:r=120:d=0.2",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=(n+1)/32768|-(9600-n)/32768:s=48000:n=4800:d=0.2",
+            "-c:v",
+            "rawvideo",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    let name = named(file.path(), None).for_edits();
+    assert!(matches!(INDEXES.find(&name), Found::Missing));
+    let counting = INDEXES.claim(&name).unwrap();
+    let mut doc = fixture(file.path(), false);
+    put_recording(&mut doc, 0, 0..9600, 9600);
+    let dry = (0_i16..9600)
+        .flat_map(|n| [f32::from(n + 1) / 32768., f32::from(n - 9600) / 32768.])
+        .collect::<Vec<_>>();
+    let first = live_chunk(&doc, 0).unwrap();
+    check_pcm(&first, &dry[..2 * MIX_CHUNK_SAMPLE_FRAMES]);
+    let repair = correction(7600..9600);
+    let wet = reference(&dry, &repair);
+    hooked(
+        |point| assert_ne!(point, Point::Wait),
+        || {
+            check_pcm(&playback(&doc, 0, 48_000), &dry);
+            set(&mut doc, 1, repair);
+            check_pcm(&playback(&doc, 0, 48_000), &wet);
+        },
+    );
+    drop(counting);
+    check_pcm(&delivered(&doc), &wet);
+}
