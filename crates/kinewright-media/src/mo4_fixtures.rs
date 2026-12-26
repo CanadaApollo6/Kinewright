@@ -430,16 +430,10 @@ fn mo4_a_backward_run_stays_within_the_cache_budget() {
     }
 }
 
-#[test]
-fn mo4_alternating_reverse_sources_share_the_cache_budget() {
-    let Some(gpu) = fixture_gpu_or_skip() else {
-        return;
-    };
-    // One tenth of each 4K dimension, with the same budget per pixel.
+pub(crate) fn alternating_cuts() -> ([GeneratedMedia; 2], Document) {
     let size = (384, 216);
-    let budget = 224 * 1024 * 1024 / 100;
-    let (_first, a) = counting(size, 240, 240);
-    let (_second, mut b) = counting(size, 240, 240);
+    let (first, a) = counting(size, 240, 240);
+    let (second, mut b) = counting(size, 240, 240);
     b.id = AssetId(2);
     let mut cuts = document(&a, 100, None);
     cuts.media_pool.push(b);
@@ -448,7 +442,7 @@ fn mo4_alternating_reverse_sources_share_the_cache_budget() {
         .map(|at| {
             let frame = 239 - at / 2;
             Clip {
-                asset: cuts.media_pool[(at % 2) as usize].id,
+                asset: cuts.media_pool[usize::from(at % 2 != 0)].id,
                 timeline_start: TimeCode(at),
                 source_range: TimeCode(frame)..TimeCode(frame + 1),
                 ..clip(
@@ -461,6 +455,17 @@ fn mo4_alternating_reverse_sources_share_the_cache_budget() {
         })
         .collect();
     cuts.validate().expect("valid cuts");
+    ([first, second], cuts)
+}
+
+#[test]
+fn mo4_alternating_reverse_sources_share_the_cache_budget() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let (_media, cuts) = alternating_cuts();
+    // One tenth of each 4K dimension, with the same budget per pixel.
+    let budget = crate::render::FRAME_CACHE_BYTE_BUDGET / 100;
     let mut renderer = FrameRenderer::legacy_export_fixture(gpu);
     renderer.set_cache_budget(budget);
     for at in 0..cuts.duration.0 {
@@ -469,6 +474,7 @@ fn mo4_alternating_reverse_sources_share_the_cache_budget() {
         assert!(held <= budget, "frame {at} holds {held} of {budget} bytes");
     }
     let seeks = renderer.video_seek_count();
+    println!("MO4_EXPORT_ALTERNATING_SEEKS {seeks}");
     assert!(seeks <= 24, "{seeks} seeks for 48 frames");
 }
 

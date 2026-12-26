@@ -1,7 +1,7 @@
 //! MO4: how often the preview's readers go back while a clip plays backwards.
 
 use super::*;
-use crate::mo4_fixtures::{BACKWARDS, SIZE, counting, running_back};
+use crate::mo4_fixtures::{BACKWARDS, SIZE, alternating_cuts, counting, running_back};
 
 /// Play every frame of `document`, letting the readers finish what they were
 /// asked for before the clock goes on. Returns how often they went back.
@@ -54,6 +54,11 @@ fn played(document: &Arc<Document>) -> u64 {
             !decoding(state) && state.readers.slots.iter().all(have)
         });
     }
+    let (_, peak) = lane.lock().readers.live();
+    assert!(
+        (1..=FRAME_CACHE_BYTE_BUDGET).contains(&peak),
+        "{peak} bytes"
+    );
     lane.counters().stats.reader_seeks
 }
 
@@ -70,4 +75,12 @@ fn mo4_the_preview_seeks_once_for_a_run_of_frames_at_any_speed() {
         let most = shown.unsigned_abs() / if blend { 3 } else { 6 } + 4;
         assert!(seeks <= most, "-{speed}% {blend}: {seeks} for {shown}");
     }
+}
+
+#[test]
+fn mo4_the_preview_plays_alternating_reverse_sources() {
+    let _ = crate::initialize_ffmpeg();
+    let (_media, cuts) = alternating_cuts();
+    let seeks = played(&Arc::new(cuts));
+    println!("MO4_PREVIEW_ALTERNATING_SEEKS {seeks}");
 }

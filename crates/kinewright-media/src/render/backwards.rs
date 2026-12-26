@@ -109,22 +109,24 @@ impl FrameRenderer {
         let shown = working * if source.travel.mixes { 2 } else { 1 };
         let each = source.decoder.decoded_frame_bytes().max(1);
         let window = (share.saturating_sub(shown) / each).clamp(1, KEPT_MOST);
-        let first = (at.0).saturating_sub(i64::try_from(window).unwrap_or(1));
+        let first = |count: usize| at.0.saturating_sub_unsigned(count as u64).max(0);
         // Passed frames go, and so does what no longer fits.
-        source.decoder.discard_kept_outside((first, at.0));
+        source.decoder.discard_kept_outside((first(window), at.0));
         let kept = source.decoder.keeps(at);
         if !kept {
             source.decoder.drop_retained();
         }
         let incoming = working.saturating_add(if kept { 0 } else { window * each });
-        self.reserve_for(incoming, Some(slot_key));
+        let room = self.reserve_for(incoming, Some(slot_key));
         let Some(source) = self.video_sources.get_mut(slot_key) else {
             return Ok(false);
         };
         if let Some(frame) = source.decoder.convert_retained(at.0) {
             source.cache.insert(at, frame?);
         } else {
-            let run = (TimeCode(first.max(0)), at);
+            // Another layer can still need the previous frame's run.
+            let count = room.saturating_sub(working) / each;
+            let run = (TimeCode(first(count)), at);
             source.decoder.decode_backward(run, &mut source.cache)?;
         }
         Ok(true)

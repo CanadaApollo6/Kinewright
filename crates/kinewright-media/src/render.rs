@@ -2329,7 +2329,8 @@ impl FrameRenderer {
     }
 
     /// Make room for `incoming` bytes that `requesting` is about to decode.
-    fn reserve_for(&mut self, incoming: usize, requesting: Option<&DecoderSlotKey>) {
+    /// Return how much fits while other layers still hold frames.
+    fn reserve_for(&mut self, incoming: usize, requesting: Option<&DecoderSlotKey>) -> usize {
         while self.total_cache_bytes().saturating_add(incoming) > self.cache_budget {
             if self.drop_idle_runs()
                 || self.evict_video_frame(incoming, requesting)
@@ -2337,8 +2338,9 @@ impl FrameRenderer {
             {
                 continue;
             }
-            break;
+            return self.cache_budget.saturating_sub(self.total_cache_bytes());
         }
+        incoming
     }
 
     /// Today's round-robin eviction, or (K-6, preview) inactive sources
