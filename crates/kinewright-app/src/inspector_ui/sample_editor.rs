@@ -10,7 +10,8 @@ use eframe::egui;
 use kinewright_core::{
     AUDIO_EDIT_RATE, AgentCancel, Analysis, AudioEdit, Clip, ClipId, Command, CommandToken,
     CompositeId, Document, Event, ExportCancellation, IncidentSubject, LegacyMediaGrant,
-    MediaAsset, MediaSourceFingerprint, Operation, TimelineRevision, TrackKind, frame_to_samples,
+    MediaAsset, MediaSourceFingerprint, Operation, TimelineRevision, Track, TrackKind,
+    frame_to_samples,
 };
 use kinewright_media::{SessionMedia, owned_io::PlaybackInputs};
 
@@ -285,6 +286,21 @@ fn measure(
     })
 }
 
+fn recording<'a>(
+    document: &'a Document,
+    clip: &Clip,
+) -> Option<(&'a Track, usize, &'a MediaAsset)> {
+    if !document.clip_plays_media(clip) {
+        return None;
+    }
+    let (track, index) = document
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Audio)
+        .find_map(|t| t.clips.iter().position(|c| c.id == clip.id).map(|i| (t, i)))?;
+    Some((track, index, document.asset(clip.asset)?))
+}
+
 impl KinewrightApp {
     fn sample_access(
         &mut self,
@@ -480,18 +496,7 @@ impl KinewrightApp {
     pub(super) fn sample_controls(&mut self, ui: &mut egui::Ui, selected: ClipId, clip: &Clip) {
         let project = self.focused();
         let document = Arc::clone(project.view());
-        let Some((track, index)) = document
-            .tracks
-            .iter()
-            .filter(|t| t.kind == TrackKind::Audio)
-            .find_map(|t| t.clips.iter().position(|c| c.id == clip.id).map(|i| (t, i)))
-        else {
-            return;
-        };
-        if !document.clip_plays_media(clip) {
-            return;
-        }
-        let Some(asset) = document.asset(clip.asset) else {
+        let Some((track, index, asset)) = recording(&document, clip) else {
             return;
         };
         let mut view = self.sample_view(selected, clip);
