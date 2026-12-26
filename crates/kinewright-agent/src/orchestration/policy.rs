@@ -801,11 +801,13 @@ impl TaskPolicy {
                     }
                 }
                 let mut selected = false;
+                // Copying everything leaves a shape's look out for other clips.
+                let shaped = matches!(target.content, kinewright_core::ClipContent::Shape(_));
                 for effect in &source.effects {
-                    if names
-                        .as_ref()
-                        .is_none_or(|names| names.contains(&effect.name))
-                    {
+                    if names.as_ref().map_or(
+                        shaped || effect.name != kinewright_core::SHAPE_EFFECT,
+                        |names| names.contains(&effect.name),
+                    ) {
                         selected = true;
                         self.effect(document, *from_clip, effect.id, tracks)?;
                         self.effect_value(effect)?;
@@ -3167,6 +3169,45 @@ mod tests {
                 .validate_batch(&document, &[copy(None)])
                 .is_err()
         );
+    }
+
+    /// A shape's look stays behind when everything is copied to another clip,
+    /// so a colour editor may copy the grade.
+    #[test]
+    fn a_grade_is_copied_off_a_shape_without_its_look() {
+        let mut document = fixture();
+        let shape = document.next_clip_id().unwrap();
+        for operation in [
+            Operation::AddShapeClip {
+                track: TrackId(1),
+                timeline_start: TimeCode(1_000),
+                duration: TimeCode(30),
+                shape: kinewright_core::ShapeKind::Ellipse,
+                effects: Vec::new(),
+            },
+            Operation::AddEffect {
+                clip: shape,
+                effect: effect("primary_correction", 40),
+            },
+        ] {
+            operation.apply(&mut document).unwrap();
+        }
+        let copy = |names| Operation::CopyClipAttributes {
+            from_clip: shape,
+            to_clip: ClipId(1),
+            names,
+            include_keyframes: false,
+        };
+        let colour = policy(&document, Role::Colour);
+        colour.validate_batch(&document, &[copy(None)]).unwrap();
+        let mut after = document.clone();
+        copy(None).apply(&mut after).unwrap();
+        let names: Vec<_> = (after.clip(ClipId(1)).unwrap().effects.iter())
+            .map(|effect| effect.name.as_str())
+            .collect();
+        assert_eq!(names, ["primary_correction"]);
+        let look = Some(vec![kinewright_core::SHAPE_EFFECT.to_owned()]);
+        assert!(colour.validate_batch(&document, &[copy(look)]).is_err());
     }
 
     #[test]
