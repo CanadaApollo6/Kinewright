@@ -625,3 +625,91 @@ fn breaking_a_shorter_shot_cannot_expose_an_extra_sample() {
     ));
     assert_eq!(doc, before);
 }
+
+#[test]
+fn device_selection_uses_its_source_origin_even_when_cropped() {
+    let mut doc = project();
+    add(159, 160..3360).apply(&mut doc).unwrap();
+    let clip = &doc.tracks[0].clips[0];
+    let span = |start, end| {
+        AudioSampleSpan::for_run(
+            clip,
+            &(TimeCode(start)..TimeCode(end)),
+            doc.fps,
+            &clip.source_range,
+            doc.media_pool[0].fps,
+            44_100,
+        )
+    };
+    let whole = span(0, 3);
+    assert_eq!((whole.project_start, whole.project_end), (146, 3086));
+    assert_eq!((whole.source_start, whole.source_end), (147, 3087));
+    let middle = span(1, 2);
+    assert_eq!((middle.project_start, middle.project_end), (1471, 2942));
+    assert_eq!((middle.source_start, middle.source_end), (1472, 2943));
+}
+
+#[test]
+fn nested_long_frame_keeps_linked_picture_and_sound_in_the_same_window() {
+    let mut doc = project();
+    doc.media_pool[0].fps = doc.fps;
+    doc.tracks.push(Track {
+        id: TrackId(2),
+        kind: TrackKind::Video,
+        name: None,
+        sync_lock: true,
+        clips: vec![],
+    });
+    for track in [1, 2] {
+        Operation::AddClip {
+            track: TrackId(track),
+            asset: AssetId(1),
+            at: TimeCode(6),
+            source: TimeCode(1)..TimeCode(2),
+        }
+        .apply(&mut doc)
+        .unwrap();
+    }
+    Operation::LinkClips {
+        clips: vec![ClipId(1), ClipId(2)],
+    }
+    .apply(&mut doc)
+    .unwrap();
+    edit(1, AudioEdit::Convert { decoded_frames: 8008 })
+        .apply(&mut doc)
+        .unwrap();
+    let original = doc.tracks[0].clips[0].sample_audio().unwrap().clone();
+    assert_eq!(original.project().unwrap(), 9609..11211);
+    let pair = |doc: &Document| doc.tracks.iter().map(|track| track.clips[0].id).collect();
+    for id in 1..=2 {
+        let clips = pair(&doc);
+        round_trip(
+            &mut doc,
+            Operation::MakeComposite {
+                composite: CompositeId(id),
+                name: format!("Long frame {id}"),
+                clips,
+            },
+        );
+        let sound = &doc.tracks[0].clips[0];
+        let picture = &doc.tracks[1].clips[0];
+        assert!(sound.link.is_some());
+        assert_eq!(picture.link, sound.link);
+        assert_eq!(picture.timeline_start, TimeCode(6));
+        assert_eq!(doc.timeline().clip_duration(picture).unwrap(), TimeCode(1));
+        assert_eq!(doc.duration, TimeCode(7));
+        assert_eq!(picture.source_range, sound.source_range);
+        let window = sound.source_range.clone();
+        let sample = |frame| frame_to_samples(frame, AUDIO_EDIT_RATE, doc.fps);
+        assert_eq!(sample(window.end) - sample(window.start), 1602);
+    }
+    for _ in 0..2 {
+        let clips = pair(&doc);
+        round_trip(&mut doc, Operation::BreakComposite { clips });
+    }
+    assert_eq!(doc.tracks[0].clips[0].sample_audio(), Some(&original));
+    let picture = &doc.tracks[1].clips[0];
+    assert!(picture.picture_only);
+    assert_eq!(picture.timeline_start, TimeCode(6));
+    assert_eq!(picture.source_range, TimeCode(1)..TimeCode(2));
+}

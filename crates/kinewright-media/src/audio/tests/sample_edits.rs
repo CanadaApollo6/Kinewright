@@ -419,3 +419,223 @@ fn device_interval_rounding_to_zero_does_not_add_a_picture_of_silence() {
     assert_eq!(playback(&doc, 0, 48_000).len(), 2);
     assert_eq!(playback(&doc, 0, 96_000).len(), 4);
 }
+
+fn wrap_audio(doc: &mut Document, id: u64) {
+    Operation::MakeComposite {
+        composite: CompositeId(id),
+        name: format!("Sound {id}"),
+        clips: doc.tracks[0].clips.iter().map(|clip| clip.id).collect(),
+    }
+    .apply(doc)
+    .unwrap();
+}
+
+fn unwrap_audio(doc: &mut Document) {
+    Operation::BreakComposite {
+        clips: vec![doc.tracks[0].clips[0].id],
+    }
+    .apply(doc)
+    .unwrap();
+}
+
+fn native_recording() -> (GeneratedMedia, Vec<f32>) {
+    crate::initialize_ffmpeg().unwrap();
+    let mut pcm = vec![0.0; 7350 * 2];
+    for (at, value) in [
+        (0, 0.25),
+        (146, -0.75),
+        (147, 0.125),
+        (293, 0.375),
+        (294, -0.625),
+        (1763, -0.5),
+        (1764, 0.25),
+        (3527, 0.625),
+        (3528, -0.25),
+    ] {
+        pcm[2 * at..2 * at + 2].copy_from_slice(&[value, -value]);
+    }
+    let media = GeneratedMedia::from_bytes("native-clock", "wav", &wav_f32(&pcm, 44_100, 2));
+    (media, pcm)
+}
+
+fn check_pcm(played: &[f32], expected: &[f32]) {
+    assert_eq!(played.len(), expected.len());
+    for (i, (actual, wanted)) in played.iter().zip(expected).enumerate() {
+        assert_eq!(
+            actual.to_bits(),
+            wanted.to_bits(),
+            "sample {}, channel {} got {actual}, expected {wanted}",
+            i / 2,
+            i % 2
+        );
+    }
+}
+
+#[test]
+fn device_source_trim_excludes_the_previous_impulse_and_keeps_the_tail() {
+    let (media, pcm) = native_recording();
+    let mut doc = fixture(media.path(), false);
+    put_recording(&mut doc, 0, 1..321, 8000);
+    edit(&mut doc, 1, AudioEdit::Trim { source: 160..320 });
+    let mut expected = vec![0.0; 146 * 2];
+    expected.extend_from_slice(&pcm[147 * 2..294 * 2]);
+    check_pcm(&playback(&doc, 0, 44_100), &expected);
+    edit(&mut doc, 1, AudioEdit::Split { at: 160 });
+    check_pcm(&playback(&doc, 0, 44_100), &expected);
+    edit(&mut doc, 1, AudioEdit::Join { right: ClipId(2) });
+    check_pcm(&playback(&doc, 0, 44_100), &expected);
+}
+
+#[test]
+fn device_source_move_keeps_both_native_boundaries_through_a_seek() {
+    let (media, pcm) = native_recording();
+    let mut doc = fixture(media.path(), true);
+    put_recording(&mut doc, 0, 1920..3840, 8000);
+    let expected = &pcm[1764 * 2..3528 * 2];
+    check_pcm(&playback(&doc, 0, 44_100), expected);
+    edit(
+        &mut doc,
+        1,
+        AudioEdit::Move {
+            track: TrackId(1),
+            at: 1,
+        },
+    );
+    check_pcm(&playback(&doc, 0, 44_100), expected);
+    edit(&mut doc, 1, AudioEdit::Split { at: 1601 });
+    check_pcm(&playback(&doc, 1, 44_100), &expected[1471 * 2..]);
+    check_pcm(&playback(&doc, 0, 44_100), expected);
+}
+
+#[test]
+fn device_nested_first_sample_survives_a_fractional_picture_start() {
+    let (media, pcm) = native_recording();
+    let mut doc = fixture(media.path(), false);
+    put_recording(&mut doc, 1601, 0..1, 8000);
+    let mut expected = vec![0.0; 1470 * 2];
+    expected.extend_from_slice(&pcm[..2]);
+    check_pcm(&playback(&doc, 0, 44_100), &expected);
+    expected.resize(2942 * 2, 0.0);
+    for id in 1..=2 {
+        wrap_audio(&mut doc, id);
+        check_pcm(&playback(&doc, 0, 44_100), &expected);
+        check_pcm(&playback(&doc, 1, 44_100), &expected[1471 * 2..]);
+    }
+    unwrap_audio(&mut doc);
+    check_pcm(&playback(&doc, 0, 44_100), &expected);
+    unwrap_audio(&mut doc);
+    check_pcm(&playback(&doc, 0, 44_100), &expected[..1471 * 2]);
+}
+
+#[test]
+fn device_nested_long_picture_keeps_the_last_sample_on_both_mixes() {
+    crate::initialize_ffmpeg().unwrap();
+    let mut pcm = vec![0.0; 8009 * 2];
+    pcm[..2].copy_from_slice(&[0.25, -0.125]);
+    pcm[3202..3204].copy_from_slice(&[0.5, -0.25]);
+    pcm[3204..3206].copy_from_slice(&[-0.5, 0.25]);
+    let media = GeneratedMedia::from_bytes("nested-tail", "wav", &wav_f32(&pcm, 48_000, 2));
+    let mut doc = fixture(media.path(), true);
+    put(&mut doc, 9609, 0..1602);
+    let mut expected = vec![0.0; 9609 * 2];
+    expected.extend_from_slice(&pcm[..3204]);
+    let check = |doc: &Document| {
+        assert_eq!(doc.duration, TimeCode(7));
+        assert_eq!(doc.tracks[0].clips[0].timeline_start, TimeCode(6));
+        check_pcm(&playback(doc, 0, 48_000), &expected);
+        check_pcm(&playback(doc, 6, 48_000), &pcm[..3204]);
+        check_pcm(
+            &crate::export::mix_audio(doc, &parity_settings(doc.fps)).unwrap(),
+            &expected,
+        );
+        let spans = crate::review_audio_spans(doc, TimeCode(6)..TimeCode(7)).unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].project_samples, 9609..11211);
+        assert_eq!(spans[0].source_samples, 0..1602);
+    };
+    check(&doc);
+    for id in 1..=2 {
+        wrap_audio(&mut doc, id);
+        check(&doc);
+    }
+    for _ in 0..2 {
+        unwrap_audio(&mut doc);
+        check(&doc);
+    }
+}
+
+#[test]
+fn device_nested_trim_keeps_a_fade_that_started_in_the_previous_picture() {
+    crate::initialize_ffmpeg().unwrap();
+    let media = GeneratedMedia::from_bytes(
+        "nested-fade",
+        "wav",
+        &wav_f32(&vec![0.5; 7350 * 2], 44_100, 2),
+    );
+    let mut doc = fixture(media.path(), true);
+    put_recording(&mut doc, 1600, 0..8, 8000);
+    edit(
+        &mut doc,
+        1,
+        AudioEdit::Shape {
+            fade_in: 5,
+            fade_out: 0,
+            gain: vec![],
+        },
+    );
+    edit(&mut doc, 1, AudioEdit::Trim { source: 1..8 });
+    edit(&mut doc, 1, AudioEdit::Split { at: 1603 });
+    let mut expected = vec![0.0; 1470 * 2];
+    for sample in [0.0, 0.125, 0.25, 0.375, 0.5, 0.5, 0.5] {
+        expected.extend([sample, sample]);
+    }
+    check_pcm(&playback(&doc, 0, 44_100), &expected);
+    expected.resize(2942 * 2, 0.0);
+    for id in 1..=2 {
+        wrap_audio(&mut doc, id);
+        check_pcm(&playback(&doc, 0, 44_100), &expected);
+        check_pcm(&playback(&doc, 1, 44_100), &expected[1471 * 2..]);
+    }
+}
+
+#[test]
+fn device_nested_cropped_window_at_zero_excludes_both_outside_impulses() {
+    let (media, pcm) = native_recording();
+    let mut doc = fixture(media.path(), false);
+    put_recording(&mut doc, 0, 0..160, 8000);
+    put_recording(&mut doc, 1601, 160..320, 8000);
+    put_recording(&mut doc, 3203, 320..480, 8000);
+    wrap_audio(&mut doc, 1);
+    Operation::DeleteClip {
+        clip: doc.tracks[0].clips[0].id,
+    }
+    .apply(&mut doc)
+    .unwrap();
+    Operation::AddCompositeClip {
+        track: TrackId(1),
+        composite: CompositeId(1),
+        at: TimeCode::ZERO,
+        source: TimeCode(1)..TimeCode(2),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    let mut expected = pcm[147 * 2..294 * 2].to_vec();
+    expected.resize(1471 * 2, 0.0);
+    check_pcm(&playback(&doc, 0, 44_100), &expected);
+    unwrap_audio(&mut doc);
+    check_pcm(&playback(&doc, 0, 44_100), &expected[..147 * 2]);
+}
+
+#[test]
+fn device_source_fractional_edge_uses_only_samples_touching_the_selection() {
+    let (media, pcm) = native_recording();
+    // Both projects select 159 edit samples. Only the first fits 147 device samples.
+    for (at, source, native) in [(1, 0..159, 0..147), (0, 1..160, 1..147)] {
+        let mut doc = fixture(media.path(), false);
+        put_recording(&mut doc, at, source, 8000);
+        let expected = &pcm[2 * native.start..2 * native.end];
+        check_pcm(&playback(&doc, 0, 44_100), expected);
+        edit(&mut doc, 1, AudioEdit::Split { at: 80 });
+        check_pcm(&playback(&doc, 0, 44_100), expected);
+    }
+}
