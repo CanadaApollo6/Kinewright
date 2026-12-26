@@ -8,8 +8,8 @@ use kinewright_core::output_review::{
     ReviewAnnotations, ReviewOverlay,
 };
 use kinewright_core::{
-    Clip, ClipContent, ClipId, Document, FrameRounding, MediaKind, TimeCode, TitlePixelBounds,
-    TrackKind, map_frames_with_rounding, title_layout,
+    Clip, ClipContent, ClipId, Document, FrameRounding, MediaKind, TimeCode, Title, TitleDrawing,
+    TitlePixelBounds, TrackKind, map_frames_with_rounding, title_drawing, title_layout,
 };
 use kinewright_media::{
     OverlayGeometry, ShotPictureRun, review_layer_can_reshape_below,
@@ -383,6 +383,30 @@ fn base(
     )
 }
 
+/// What a title draws while its letters are on their way. `None` when they are
+/// not, and it draws where the layout has them.
+fn drawn_on_its_way(
+    document: &Document,
+    clip: &Clip,
+    local: TimeCode,
+    raster: (u32, u32),
+) -> Result<Option<TitleDrawing>, ReviewExpectationError> {
+    let ClipContent::Title(title) = &clip.content else {
+        return Ok(None);
+    };
+    let still = |title: &Title| {
+        (title.lettering.as_ref()).is_none_or(|it| it.entrance.is_none() && it.exit.is_none())
+    };
+    if still(title) {
+        return Ok(None);
+    }
+    let shown = title.evaluated_at(local, document.clip_duration(clip)?);
+    if still(&shown) {
+        return Ok(None);
+    }
+    Ok(title_drawing(&shown, raster).filter(|drawing| drawing.moving))
+}
+
 fn overlay(
     input: &ReviewExpectationInput<'_>,
     plan: &OverlayPlan<'_>,
@@ -409,7 +433,14 @@ fn overlay(
             continue;
         }
         enabled_on_output = true;
-        let bounds = match base {
+        let place = match drawn_on_its_way(document, clip, local, input.settings.resolution)? {
+            Some(drawing) => match drawing.bounds {
+                Some(bounds) => Ok(bounds),
+                None => continue,
+            },
+            None => base,
+        };
+        let bounds = match place {
             Ok(bounds) => match review_overlay_geometry(
                 document,
                 clip,

@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use kinewright_core::{
-    AssetId, BlendMode, Clip, ClipId, Document, MediaKind, TimeCode, Title, TitlePixelBounds,
-    TrackKind, output_review::OverlayUnknown, title_layout,
+    AssetId, BlendMode, Clip, ClipId, Document, MediaKind, TimeCode, Title, TitleDrawing,
+    TitlePixelBounds, TrackKind, output_review::OverlayUnknown, title_drawing,
 };
 
 use crate::compositor::{LayerParams, params_for};
@@ -28,12 +28,13 @@ pub(crate) struct ShotOverlayPlacer<'a> {
     raster: (u32, u32),
     main: BTreeMap<ClipId, &'a Clip>,
     /// The last layout of each title and the raster it was made for. A title
-    /// keeps its layout for most of the frames it is on.
+    /// keeps its layout for most of the frames it is on, but not while its
+    /// letters move.
     layouts: BTreeMap<ClipId, Layout>,
 }
 
-/// A title, the raster it was laid out for and where it drew.
-type Layout = (Title, (u32, u32), Option<TitlePixelBounds>);
+/// A title, the raster it was laid out for and what it drew there.
+type Layout = (Title, (u32, u32), Option<TitleDrawing>);
 
 impl<'a> ShotOverlayPlacer<'a> {
     pub(crate) fn new(document: &'a Document, raster: (u32, u32)) -> Self {
@@ -127,14 +128,17 @@ impl<'a> ShotOverlayPlacer<'a> {
             TimelineVisualLayer::Title(title) => {
                 let known = (self.layouts.get(&title.clip))
                     .filter(|(text, size, _)| *text == title.title && *size == raster)
-                    .map(|(_, _, bounds)| *bounds);
-                let bounds = known.unwrap_or_else(|| {
-                    let bounds = title_layout(&title.title, raster).map(|it| it.visual_bounds);
-                    let entry = (title.title.clone(), raster, bounds);
+                    .map(|(_, _, drawing)| *drawing);
+                let drawing = known.unwrap_or_else(|| {
+                    let drawing = title_drawing(&title.title, raster);
+                    let entry = (title.title.clone(), raster, drawing);
                     self.layouts.insert(title.clip, entry);
-                    bounds
+                    drawing
                 });
-                Some(bounds.ok_or(OverlayUnknown::TextLayoutUnavailable))
+                match drawing {
+                    Some(drawing) => drawing.bounds.map(Ok),
+                    None => Some(Err(OverlayUnknown::TextLayoutUnavailable)),
+                }
             }
             TimelineVisualLayer::Video(video) => {
                 self.is_image(video.source.asset).then(|| Ok(whole(raster)))

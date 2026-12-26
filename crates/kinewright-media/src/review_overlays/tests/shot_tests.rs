@@ -230,6 +230,47 @@ fn a_right_lower_third_passes_at_each_place_it_is_used() {
     }
 }
 
+/// A name that arrives letter by letter inside a shot is found on its way.
+#[test]
+fn a_moving_name_in_a_shot_is_looked_for_where_it_is() {
+    let swing = |x_hundredths| {
+        let mut document = document_with(
+            tracks(1, vec![solid_clip(1, 40, PLATE), showing(10, 1, 4, 30)]),
+            Vec::new(),
+            40,
+        );
+        let mut name = name_title(22, "Jane Doe");
+        name.source_range.end = TimeCode(30);
+        let ClipContent::Title(title) = &mut name.content else {
+            unreachable!()
+        };
+        title.lettering = Some(Box::new(kinewright_core::Lettering {
+            entrance: Some(kinewright_core::TextMove {
+                unit: kinewright_core::TextUnit::Letter,
+                order: kinewright_core::TextOrder::Forwards,
+                delay_hundredths: 100,
+                length_frames: 12,
+                offsets: kinewright_core::TextOffsets {
+                    x_hundredths,
+                    opacity_percent: 0,
+                    ..kinewright_core::TextOffsets::REST
+                },
+                easing: KeyframeInterpolation::Linear,
+            }),
+            ..kinewright_core::Lettering::default()
+        }));
+        document.composites = vec![shot(1, "Lower third", 30, vec![name])];
+        document.validate().expect("a valid fixture");
+        document
+    };
+    let reviewed = swing(200);
+    let report = check(&reviewed, &reviewed);
+    assert_eq!(report.row_result, ReviewRowResult::Pass, "{report:#?}");
+    assert_eq!(report.overlays[0].boundary_checked_frames, 2);
+    let report = check(&reviewed, &swing(-200));
+    assert_eq!(report.row_result, ReviewRowResult::Failed, "{report:#?}");
+}
+
 /// Each defect is made in the export only: the reviewed version is right.
 #[test]
 fn every_defect_in_the_export_is_caught_and_names_the_layer() {

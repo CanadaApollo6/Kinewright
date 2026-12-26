@@ -13,7 +13,7 @@ use kinewright_core::{
         OverlayText, OverlayUnknown, ReviewCutIdentity, ReviewExpectations, ReviewInventory,
         ReviewOverlay, ReviewRowResult, ReviewSnapshotId,
     },
-    title_layout,
+    title_drawing, title_layout,
 };
 
 use super::*;
@@ -28,6 +28,7 @@ use crate::{
     test_support::{TempDirectory, run_ffmpeg},
 };
 
+mod letter_moves;
 mod shot_tests;
 
 const RESOLUTION: (u32, u32) = (480, 270);
@@ -241,9 +242,19 @@ fn derive_overlay_expectations_at_raster(
                     FrameRounding::Floor,
                 )
                 .unwrap();
+                let drawn = match &clip.content {
+                    ClipContent::Title(title) => {
+                        let local = TimeCode(at.0 - clip.timeline_start.0);
+                        let shown = title.evaluated_at(local, dur);
+                        title_drawing(&shown, output_raster).unwrap().bounds
+                    }
+                    _ => Some(base_bounds),
+                };
+                let Some(drawn) = drawn else {
+                    continue;
+                };
                 let OverlayGeometry::Visible(bounds) =
-                    review_overlay_geometry(document, clip, at, base_bounds, output_raster)
-                        .unwrap()
+                    review_overlay_geometry(document, clip, at, drawn, output_raster).unwrap()
                 else {
                     continue;
                 };

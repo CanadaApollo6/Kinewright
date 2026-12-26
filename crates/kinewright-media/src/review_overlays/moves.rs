@@ -1,0 +1,125 @@
+//! What a title shows while its letters are on their way.
+//!
+//! A frame with letters on their way has a place of its own, and may show very
+//! little. It is compared with the frame the title should draw, like any other,
+//! but it is no extreme of where the overlay stands, and no picture to look
+//! for outside the cue unless enough of it shows.
+use std::collections::{BTreeMap, BTreeSet};
+
+use kinewright_core::{Clip, ClipContent, Title, title_drawing};
+
+use super::{BoundaryProbe, FrameBoundsRun, TitlePixelBounds, bounds_area};
+
+/// The least of an overlay a frame must show to be sure to measure it.
+const ENOUGH: f32 = 0.5;
+
+/// How much of an overlay one frame shows, from 0 to 1.
+#[derive(Clone, Copy)]
+pub(super) struct Shown {
+    pub score: f32,
+    /// Whether letters are on their way.
+    pub moving: bool,
+}
+
+impl Shown {
+    /// What a title shows by itself, evaluated at a frame.
+    pub(super) fn of(title: &Title, raster: (u32, u32)) -> Self {
+        let drawing = has_moves(title)
+            .then(|| title_drawing(title, raster))
+            .flatten();
+        drawing.map_or(
+            Self {
+                score: 1.0,
+                moving: false,
+            },
+            |drawing| Self {
+                score: drawing.shown,
+                moving: drawing.moving,
+            },
+        )
+    }
+}
+
+fn has_moves(title: &Title) -> bool {
+    (title.lettering.as_ref()).is_some_and(|held| held.entrance.is_some() || held.exit.is_some())
+}
+
+/// The frames with letters on their way and how much each shows.
+pub(super) fn moving_frames<E>(
+    clip: &Clip,
+    frames: &BTreeSet<u64>,
+    shown: impl Fn(u64) -> Result<Shown, E>,
+) -> Result<BTreeMap<u64, f32>, E> {
+    let mut moving = BTreeMap::new();
+    if matches!(&clip.content, ClipContent::Title(title) if has_moves(title)) {
+        for &frame in frames {
+            let shown = shown(frame)?;
+            if shown.moving {
+                moving.insert(frame, shown.score);
+            }
+        }
+    }
+    Ok(moving)
+}
+
+/// The groups of frames of which one each must be measured: the extremes of
+/// where the overlay stands, and every stretch with letters on their way.
+pub(super) fn extreme_buckets(
+    runs: &[FrameBoundsRun],
+    moving: &BTreeMap<u64, f32>,
+) -> Vec<BTreeSet<u64>> {
+    if moving.is_empty() {
+        return super::compute_extreme_buckets(runs);
+    }
+    let still: Vec<_> = runs
+        .iter()
+        .flat_map(|run| {
+            let frames = run.frames.clone().filter(|it| !moving.contains_key(it));
+            frames.map(|frame| FrameBoundsRun {
+                frames: frame..frame + 1,
+                bounds: run.bounds,
+            })
+        })
+        .collect();
+    let mut buckets = super::compute_extreme_buckets(&still);
+    let mut stretch = BTreeSet::new();
+    let mut last = None;
+    for (&frame, &score) in moving {
+        if last.is_some_and(|last| last + 1 != frame) {
+            buckets.push(std::mem::take(&mut stretch));
+        }
+        last = Some(frame);
+        if score >= ENOUGH {
+            stretch.insert(frame);
+        }
+    }
+    buckets.push(stretch);
+    buckets.retain(|bucket| !bucket.is_empty());
+    buckets
+}
+
+/// Where to look outside a cue for a title whose letters are on their way on
+/// its first or last frame: for that frame, when enough of it shows, and for
+/// the frame that shows the most.
+pub(super) fn push_probes(
+    probes: &mut Vec<BoundaryProbe>,
+    outside_frame: u64,
+    (best, best_bounds): (u64, TitlePixelBounds),
+    (edge, edge_bounds): (u64, TitlePixelBounds),
+    edge_score: f32,
+    min_support_pixels: usize,
+) {
+    let mut push = |frame, bounds| {
+        probes.push(BoundaryProbe {
+            schedule_index: 0,
+            outside_frame,
+            visibility_in_cue_frame: frame,
+            placement_in_cue_frame: frame,
+            bounds,
+        });
+    };
+    if edge != best && edge_score >= ENOUGH && bounds_area(edge_bounds) >= min_support_pixels {
+        push(edge, edge_bounds);
+    }
+    push(best, best_bounds);
+}

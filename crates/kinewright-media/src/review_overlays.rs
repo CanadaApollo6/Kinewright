@@ -36,10 +36,12 @@ use crate::{
     timeline::{title_alpha, transition_render_params},
 };
 
+mod moves;
 mod probe_frames;
 mod ranges;
 mod shots;
 
+use moves::Shown;
 use probe_frames::most_visible;
 
 /// Cap on findings retained in one [`OverlayVerificationReport`].
@@ -1771,15 +1773,15 @@ fn build_overlay_schedule(
     }
 
     let expected_frames = visible_frame_set.len() as u64;
-    let extreme_buckets = compute_extreme_buckets(&runs);
+    let path = (clip, overlay.through.as_slice());
+    let shown = |at| shown_on_output(at, path, expectations, frozen_document, cancellation);
+    let moving = moves::moving_frames(clip, &visible_frame_set, shown)?;
+    let extreme_buckets = moves::extreme_buckets(&runs, &moving);
     let boundary_probes = compute_boundary_probes(
-        (clip, &overlay.through),
-        expectations,
-        frozen_document,
         (&runs, &visible_frame_set),
+        shown,
         total_output_frames,
         min_support_pixels,
-        cancellation,
     )?;
 
     Ok(OverlaySchedule {
@@ -1793,22 +1795,48 @@ fn build_overlay_schedule(
     })
 }
 
-fn overlay_visibility_score(
+/// What an overlay shows on an output frame, in a shot or on the timeline.
+fn shown_on_output(
+    frame: u64,
+    (clip, through): (&Clip, &[ClipId]),
+    expectations: &ReviewExpectations,
+    document: &Document,
+    cancellation: &ExportCancellation,
+) -> Result<Shown, Unscheduled> {
+    // A graphic in a shot takes the whole document to look at.
+    if cancellation.is_cancelled() {
+        return Err(Unscheduled::Cancelled);
+    }
+    let project_at = output_frame_to_project_at(frame, expectations, document)?;
+    let raster = expectations.raster;
+    Ok(if through.is_empty() {
+        overlay_shown(document, clip, project_at, raster)?
+    } else {
+        shots::shown(document, through, clip.id, project_at, raster)?
+    })
+}
+
+fn overlay_shown(
     document: &Document,
     clip: &Clip,
     project_at: TimeCode,
-) -> Result<f32, String> {
+    raster: (u32, u32),
+) -> Result<Shown, String> {
     let mut transition = transition_render_params(clip, project_at);
+    let local = TimeCode(project_at.0.saturating_sub(clip.timeline_start.0));
+    let mut shown = Shown {
+        score: 1.0,
+        moving: false,
+    };
     if let ClipContent::Title(title) = &clip.content {
         transition.alpha *= title_alpha(document, clip, title, project_at)
             .map_err(|error| format!("overlay title alpha evaluation failed: {error}"))?;
+        let duration = (document.clip_duration(clip))
+            .map_err(|error| format!("overlay title length evaluation failed: {error}"))?;
+        shown = Shown::of(&title.evaluated_at(local, duration), raster);
     }
-    let local = TimeCode(project_at.0.saturating_sub(clip.timeline_start.0));
-    Ok(params_visibility(&params_for_at(
-        &clip.effects,
-        transition,
-        Some(local),
-    )))
+    shown.score *= params_visibility(&params_for_at(&clip.effects, transition, Some(local)));
+    Ok(shown)
 }
 
 fn params_visibility(params: &LayerParams) -> f32 {
@@ -1915,13 +1943,10 @@ fn push_boundary_edge_probes(
 }
 
 fn compute_boundary_probes(
-    (clip, through): (&Clip, &[ClipId]),
-    expectations: &ReviewExpectations,
-    frozen_document: &Document,
     (runs, visible_frames): (&[FrameBoundsRun], &BTreeSet<u64>),
+    shown: impl Fn(u64) -> Result<Shown, Unscheduled>,
     total_output_frames: u64,
     min_support_pixels: usize,
-    cancellation: &ExportCancellation,
 ) -> Result<Vec<BoundaryProbe>, Unscheduled> {
     // Merge contiguous visible runs into cue spans so we probe just before each cue's start
     // and just after each cue's end.
@@ -1953,44 +1978,38 @@ fn compute_boundary_probes(
     for (start, end, start_bounds, end_bounds) in spans {
         // Select the overlay's maximum-opacity (most visible) in-cue frame so fading or sliding
         // cues are still fully measurable at their boundaries.
-        let (best_start_vis, best_end_vis) = most_visible(start..end, |frame| {
-            // A graphic in a shot takes the whole document to look at.
-            if cancellation.is_cancelled() {
-                return Err(Unscheduled::Cancelled);
-            }
-            let project_at = output_frame_to_project_at(frame, expectations, frozen_document)?;
-            Ok(if through.is_empty() {
-                overlay_visibility_score(frozen_document, clip, project_at)?
-            } else {
-                shots::visibility_score(frozen_document, through, clip.id, project_at)?
-            })
-        })?;
+        let (best_start_vis, best_end_vis) =
+            most_visible(start..end, |frame| shown(frame).map(|it| it.score))?;
         let best_start_bounds = bounds_at(best_start_vis).unwrap_or(start_bounds);
         let best_end_bounds = bounds_at(best_end_vis).unwrap_or(end_bounds);
 
+        let mut probe = |outside, best: (u64, _), edge: (u64, _)| {
+            let at_edge = shown(edge.0)?;
+            if at_edge.moving || shown(best.0)?.moving {
+                let score = at_edge.score;
+                moves::push_probes(&mut probes, outside, best, edge, score, min_support_pixels);
+            } else {
+                push_boundary_edge_probes(
+                    &mut probes,
+                    outside,
+                    best.0,
+                    edge.0,
+                    best.1,
+                    edge.1,
+                    min_support_pixels,
+                );
+            }
+            Ok::<_, Unscheduled>(())
+        };
         if let Some(before) = start.checked_sub(1)
             && !visible_frames.contains(&before)
         {
-            push_boundary_edge_probes(
-                &mut probes,
-                before,
-                best_start_vis,
-                start,
-                best_start_bounds,
-                start_bounds,
-                min_support_pixels,
-            );
+            let best = (best_start_vis, best_start_bounds);
+            probe(before, best, (start, start_bounds))?;
         }
         if end < total_output_frames && !visible_frames.contains(&end) {
-            push_boundary_edge_probes(
-                &mut probes,
-                end,
-                best_end_vis,
-                end.saturating_sub(1),
-                best_end_bounds,
-                end_bounds,
-                min_support_pixels,
-            );
+            let best = (best_end_vis, best_end_bounds);
+            probe(end, best, (end.saturating_sub(1), end_bounds))?;
         }
     }
     Ok(probes)
