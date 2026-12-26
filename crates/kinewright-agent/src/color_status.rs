@@ -5656,6 +5656,80 @@ mod tests {
     }
 
     #[test]
+    fn cc8_status_blocks_proof_only_for_active_hdr_luts_on_video() {
+        let mut lut = cc4_lut_asset(1, "HDR look", 'a');
+        lut.authored_space = kinewright_core::WorkingSpace::Hdr2020;
+        let node = cc4_effect(1, "creative_look", &[(LUT_ASSET_ID_PARAMETER, 1)]);
+        let mut doc = cc4_document(vec![node.clone()], vec![lut]);
+        let available = |doc: &Document| {
+            let value = color_context_value(TimelineRevision(0), doc);
+            assert_eq!(
+                value["color_context"]["lut_spaces"][0]["requires_wrap"],
+                true
+            );
+            value["proof"]["available"].as_bool().unwrap()
+        };
+        doc.validate().unwrap();
+        assert!(!available(&doc));
+        for (name, value) in [(COLOR_NODE_BYPASS_PARAMETER, 1), (LUT_MIX_PARAMETER, 0)] {
+            let mut inactive = doc.clone();
+            inactive.tracks[0].clips[0].effects[0]
+                .parameters
+                .insert(name.into(), ParamValue::Integer(value));
+            assert!(available(&inactive), "{name}");
+        }
+        doc.tracks[0].clips[0].effects[0].enabled = false;
+        assert!(available(&doc));
+        doc.tracks[0].clips[0].effects[0] = node;
+        doc.tracks[0].clips[0].enabled = false;
+        assert!(available(&doc));
+        doc.tracks[0].clips[0].enabled = true;
+        doc.tracks[0].kind = TrackKind::Audio;
+        assert!(available(&doc));
+        doc.tracks[0].kind = TrackKind::Video;
+        doc.tracks[0].clips[0].effects.clear();
+        assert!(available(&doc));
+    }
+
+    #[test]
+    fn cc8_status_blocks_proof_when_the_hdr_lut_and_effect_are_active_together() {
+        let mut hdr = cc4_lut_asset(1, "HDR look", 'a');
+        hdr.authored_space = kinewright_core::WorkingSpace::Hdr2020;
+        let sdr = cc4_lut_asset(2, "SDR look", 'b');
+        let step = |at, from, to| {
+            serde_json::from_value(json!({"keyframes":[
+                {"at":0,"value":from,"interpolation":"hold"},
+                {"at":at,"value":to,"interpolation":"hold"}
+            ]}))
+            .unwrap()
+        };
+        let mut node = cc4_effect(1, "creative_look", &[(LUT_ASSET_ID_PARAMETER, 2)]);
+        node.keyframes
+            .insert(LUT_ASSET_ID_PARAMETER.into(), step(50, 2, 1));
+        node.enabled_curve = Some(step(50, 1, 0));
+        let mut doc = cc4_document(vec![node], vec![hdr, sdr]);
+        let available = |doc: &Document| {
+            doc.validate().unwrap();
+            color_context_value(TimelineRevision(0), doc)["proof"]["available"].clone()
+        };
+        assert_eq!(available(&doc), true);
+        doc.tracks[0].clips[0].effects[0].enabled_curve = Some(step(51, 1, 0));
+        assert_eq!(available(&doc), false);
+        apply_batch(
+            &mut doc,
+            &[Operation::MakeComposite {
+                composite: kinewright_core::CompositeId(1),
+                name: "look".into(),
+                clips: vec![ClipId(1)],
+            }],
+        )
+        .unwrap();
+        assert_eq!(available(&doc), false);
+        doc.tracks[0].clips[0].enabled = false;
+        assert_eq!(available(&doc), true);
+    }
+
+    #[test]
     fn cc8_status_distinguishes_the_probe_from_a_locked_reference() {
         use kinewright_core::{Insertion, IntentId, SourceInterpretation, VersionedIntent};
         let mut document = document();
