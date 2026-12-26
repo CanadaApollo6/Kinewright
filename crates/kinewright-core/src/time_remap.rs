@@ -225,52 +225,57 @@ impl SourceClock {
     // Early speed lines rounded the outside positions up, then sampled
     // their straight chord for each added point. Recognise only that exact
     // construction, so the original unplayed cut can still be reopened.
-    pub(super) fn matches_rounded(self, remap: &TimeRemap) -> bool {
-        let [first, points @ .., last] = remap.curve.keyframes.as_slice() else {
-            return false;
+    pub(super) fn rounded_bounds(self, remap: &TimeRemap) -> Option<(usize, usize)> {
+        let keys = &remap.curve.keyframes;
+        let [first, .., last] = keys.as_slice() else {
+            return None;
         };
-        let rounds_to = |key: &Keyframe| {
+        let rounds_to = |&i: &usize| {
+            let key = keys[i];
             self.position(key.at.0).is_some_and(|(value, part)| {
                 value.checked_add(i64::from(part != 0)) == Some(key.value)
             })
         };
-        if first.at >= TimeCode::ZERO
-            || last.at < remap.duration
-            || first.value >= last.value
-            || !rounds_to(first)
-            || !rounds_to(last)
-            || remap.remainder(0) != 0
-            || remap.remainder(points.len() + 1) != 0
-            || remap
-                .curve
-                .keyframes
+        // Beyond either saved end, playback holds that exact position.
+        // Linked points can divide only this hold outside the saved chord.
+        let holds = |place| move |&i: &usize| remap.remainder(i) == 0 && keys[i].value == place;
+        let left = (0..keys.len())
+            .take_while(holds(first.value))
+            .find(rounds_to)?;
+        let right = (0..keys.len())
+            .rev()
+            .take_while(holds(last.value))
+            .find(rounds_to)?;
+        if first.value >= last.value
+            || keys[left].at >= TimeCode::ZERO
+            || keys[right].at < remap.duration
+            || keys
                 .iter()
                 .any(|key| key.interpolation != KeyframeInterpolation::Linear)
         {
-            return false;
+            return None;
         }
         // Later insertions can divide the chord between two saved points
         // exactly, including below one thousandth. Check every such split
         // against those two points before accepting the saved cut.
-        let keys = &remap.curve.keyframes;
         let divisor = remap
             .fractions
             .as_ref()
             .map_or(1, |parts| i128::from(parts.divisor));
-        let mut start = 0;
-        for i in remap.rounded_anchors().skip(1) {
+        let mut start = left;
+        for i in remap.rounded_anchors((left, right)).skip(1) {
             let key = &keys[i];
             for j in start + 1..i {
                 let (base, travel, span) = position_parts(&[keys[start], *key], keys[j].at.0);
                 if i128::from(keys[j].value - base) != travel.div_euclid(span)
                     || i128::from(remap.remainder(j)) * span != travel.rem_euclid(span) * divisor
                 {
-                    return false;
+                    return None;
                 }
             }
             start = i;
         }
-        start == keys.len() - 1
+        (start == right).then_some((left, right))
     }
 
     pub(super) fn matches(self, remap: &TimeRemap) -> bool {
@@ -310,7 +315,7 @@ impl Clip {
         };
         map_source_range_to_project(self.source_range.clone(), rate, fps) == Ok(remap.duration)
             && SourceClock::new(self, source, fps)
-                .is_some_and(|clock| clock.matches(remap) || clock.matches_rounded(remap))
+                .is_some_and(|clock| clock.matches(remap) || clock.rounded_bounds(remap).is_some())
     }
 
     /// Whether the clip plays its source at its natural speed throughout. One
@@ -438,10 +443,13 @@ impl TimeRemap {
     }
 
     // The unrounded points were added later between the saved anchors.
-    pub(super) fn rounded_anchors(&self) -> impl Iterator<Item = usize> + '_ {
+    pub(super) fn rounded_anchors(
+        &self,
+        (left, right): (usize, usize),
+    ) -> impl Iterator<Item = usize> + '_ {
         let keys = &self.curve.keyframes;
-        let ends = [keys[0], keys[keys.len() - 1]];
-        (0..keys.len()).filter(move |&i| {
+        let ends = [keys[left], keys[right]];
+        (left..=right).filter(move |&i| {
             self.remainder(i) == 0 && keys[i].value == source_position_up(&ends, keys[i].at.0)
         })
     }

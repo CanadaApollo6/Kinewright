@@ -540,9 +540,12 @@ impl SpeedLine {
         // Solving again from a rounded point can move the two outer keys.
         if let Some(clock) = self.clock {
             let line = self.whole();
-            let rounded = clock.matches_rounded(&line);
-            if rounded || clock.matches(&line) {
-                if rounded && line.fractions.is_some() && !self.rejoin_rounded(&line, index) {
+            let rounded = clock.rounded_bounds(&line);
+            if rounded.is_some() || clock.matches(&line) {
+                if let Some(bounds) = rounded
+                    && line.fractions.is_some()
+                    && !self.rejoin_rounded(&line, bounds, index)
+                {
                     return false;
                 }
                 self.knots.remove(index);
@@ -577,9 +580,9 @@ impl SpeedLine {
     // Removing a saved anchor changes the chord on which more recent
     // points lie. Move only those points onto the new chord, keeping the
     // cut and every unrelated stretch intact.
-    fn rejoin_rounded(&mut self, line: &TimeRemap, index: usize) -> bool {
+    fn rejoin_rounded(&mut self, line: &TimeRemap, bounds: (usize, usize), index: usize) -> bool {
         use crate::audible::gcd;
-        let anchors = line.rounded_anchors().collect::<Vec<_>>();
+        let anchors = line.rounded_anchors(bounds).collect::<Vec<_>>();
         let Some(&[left, _, right]) = anchors.windows(3).find(|window| window[1] == index) else {
             return true;
         };
@@ -1130,7 +1133,7 @@ impl SpeedLine {
             sampling: self.sampling,
         };
         if opened.is_none() {
-            trim_held_ends(&mut remap);
+            trim_held_ends(&mut remap, self.clock);
         }
         remap
     }
@@ -1255,21 +1258,26 @@ fn linear_corners(rise: i128, span: i128, bias: i128, last: i128) -> Vec<i128> {
 }
 
 // Strip a repeated endpoint only when the whole source position matches.
-fn trim_held_ends(line: &mut TimeRemap) {
-    if let [first, next, ..] = line.curve.keyframes.as_slice()
-        && first.value == next.value
-        && line.remainder(0) == line.remainder(1)
-    {
+fn trim_held_ends(line: &mut TimeRemap, clock: Option<SourceClock>) {
+    let keys = &line.curve.keyframes;
+    let n = keys.len();
+    if n < 2 {
+        return;
+    }
+    let repeats =
+        |i: usize| keys[i].value == keys[i + 1].value && line.remainder(i) == line.remainder(i + 1);
+    let (left, right) = (repeats(0), repeats(n - 2));
+    // A linked point outside the saved chord holds its endpoint.
+    if !(left || right) || clock.is_some_and(|clock| clock.rounded_bounds(line).is_some()) {
+        return;
+    }
+    if left {
         line.curve.keyframes.remove(0);
         if let Some(parts) = &mut line.fractions {
             parts.remainders.remove(0);
         }
     }
-    let n = line.curve.keyframes.len();
-    if let [.., before, last] = line.curve.keyframes.as_slice()
-        && before.value == last.value
-        && line.remainder(n - 2) == line.remainder(n - 1)
-    {
+    if right && line.curve.keyframes.len() > 1 {
         line.curve.keyframes.pop();
         if let Some(parts) = &mut line.fractions {
             parts.remainders.pop();

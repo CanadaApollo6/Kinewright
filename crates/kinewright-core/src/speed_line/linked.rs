@@ -1,7 +1,7 @@
 //! The edits that make a clip play a line: with the clips linked to it kept in
 //! step, and room made for every one that gets longer.
 
-use super::{SpeedLine, fitted, rounded_up, trim_held_ends};
+use super::{Knot, SpeedLine, fitted, rounded_up, trim_held_ends};
 
 mod fractions;
 use crate::{
@@ -340,7 +340,7 @@ impl SpeedLine {
             && remap.sampling == was.sampling
             && self
                 .clock
-                .is_some_and(|clock| clock.matches(remap) || clock.matches_rounded(remap))
+                .is_some_and(|clock| clock.matches(remap) || clock.rounded_bounds(remap).is_some())
     }
 
     /// Copy the times of unchanged points. Scaling their rounded source
@@ -348,14 +348,21 @@ impl SpeedLine {
     fn with_point_edits(&self, leader: &Leader<'_>, later: i64) -> Result<TimeRemap, OpError> {
         let mut remap = self.whole();
         let clock = self.clock.expect("a constant clock for unchanged points");
-        let rounded = !clock.matches(&remap) && clock.matches_rounded(&remap);
+        let rounded = if clock.matches(&remap) {
+            None
+        } else {
+            clock.rounded_bounds(&remap)
+        };
         let keys = &mut remap.curve.keyframes;
-        let [first, saved @ .., last] = keys.as_slice() else {
+        let [first, .., last] = keys.as_slice() else {
             return Ok(remap);
         };
         // The recordings can have independent points, including ones hidden
         // by a shorter trim. Only apply the changes made to the leader.
-        let mut times: BTreeSet<_> = saved.iter().map(|key| key.at.0).collect();
+        let (left, right) = rounded.unwrap_or((0, keys.len() - 1));
+        let mut times: BTreeSet<_> = keys.iter().map(|key| key.at.0).collect();
+        times.remove(&keys[left].at.0);
+        times.remove(&keys[right].at.0);
         let mut removed: BTreeSet<_> = leader.was.points().map(|point| point.at.0).collect();
         for point in leader.now.points() {
             if !removed.remove(&point.at.0) {
@@ -366,22 +373,8 @@ impl SpeedLine {
             times.remove(&(at + later));
         }
 
-        if rounded {
-            // These saved points are rounded up. A new point must divide
-            // their chord, exactly as if this recording were edited directly.
-            // The outer keys bound the part of that chord on file.
-            let mut line = self.clone();
-            for (index, key) in saved.iter().enumerate().rev() {
-                if !times.remove(&key.at.0) && !line.remove_point(index + 1) {
-                    return Err(OpError::TimeOverflow);
-                }
-            }
-            for at in times {
-                if first.at.0 < at && at < last.at.0 {
-                    line.add_point(TimeCode(at)).ok_or(OpError::TimeOverflow)?;
-                }
-            }
-            return Ok(line.whole());
+        if let Some(bounds) = rounded {
+            return self.with_rounded_points(bounds, times);
         }
 
         // The leader can have points beyond either end of this recording.
@@ -406,6 +399,39 @@ impl SpeedLine {
         remap.fractions =
             crate::TimeRemapFractions::for_points(clock.divisor, remainders.into_iter());
         Ok(remap)
+    }
+
+    fn with_rounded_points(
+        &self,
+        (left, right): (usize, usize),
+        mut times: BTreeSet<i64>,
+    ) -> Result<TimeRemap, OpError> {
+        // Inside the saved chord, divide and rejoin the rounded positions
+        // exactly as if this recording were edited directly.
+        let mut line = self.clone();
+        line.knots.truncate(right + 1);
+        line.knots.drain(..left);
+        line.stretches.truncate(right - left);
+        for index in (left + 1..right).rev() {
+            if !times.remove(&self.knots[index].at) && !line.remove_point(index - left) {
+                return Err(OpError::TimeOverflow);
+            }
+        }
+        let (start, end) = (self.knots[left], self.knots[right]);
+        for &at in times.range(start.at + 1..end.at) {
+            line.add_point(TimeCode(at)).ok_or(OpError::TimeOverflow)?;
+        }
+        // The curve holds its endpoint outside each bound. Split that
+        // hold at the shared times so the original chord stays intact.
+        line.knots.splice(
+            0..0,
+            times.range(..start.at).map(|&at| Knot { at, ..start }),
+        );
+        line.knots
+            .extend(times.range(end.at + 1..).map(|&at| Knot { at, ..end }));
+        line.stretches
+            .resize(line.knots.len() - 1, self.stretches[left]);
+        Ok(line.whole())
     }
 
     /// The clip used to start `later` frames before its leader. Its new span
@@ -516,7 +542,7 @@ impl SpeedLine {
         // play the follower's own recording at their original positions.
         let shared = if starts_early { 0 } else { i64::MIN }..until;
         fractions::carry(&mut remap, leader, &theirs, &ours, later, start, shared)?;
-        trim_held_ends(&mut remap);
+        trim_held_ends(&mut remap, None);
         Ok(remap)
     }
 }

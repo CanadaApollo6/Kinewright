@@ -44,6 +44,65 @@ fn during(document: &Document, id: ClipId, frames: Range<i64>) -> Vec<i64> {
 }
 
 #[test]
+fn a_rounded_recording_keeps_shared_points_on_both_sides_and_its_own_hidden_point() {
+    let mut original = film(fps(24, 1), fps(24, 1));
+    let mut recording = original.media_pool[0].clone();
+    recording.id = AssetId(2);
+    recording.fps = fps(30_000, 1001);
+    original.media_pool.push(recording);
+    let sound = &mut original.tracks[1].clips[0];
+    sound.asset = AssetId(2);
+    sound.timeline_start = TimeCode(150);
+    sound.source_range = TimeCode(20)..TimeCode(220);
+    // A cut at 220 includes one source frame that never plays. The point
+    // at 170 was on the sound before the picture was linked to it.
+    let saved = curved(
+        &[
+            (-17, -1228, LINEAR),
+            (170, 232_288, LINEAR),
+            (177, 241_029, LINEAR),
+        ],
+        160,
+    );
+    sound.time_remap = saved.clip(PICTURE).unwrap().time_remap.clone();
+    original.validate().unwrap();
+    let before = shown(&original, SOUND);
+    let mut edited = original.clone();
+    for at in [20, 240, 10, 70, 235] {
+        let mut picture = line(&edited);
+        picture.add_point(TimeCode(at)).unwrap();
+        edited = drawn(&edited, &picture);
+        assert_eq!(shown(&edited, SOUND), before);
+    }
+    let mut changed = edited.clone();
+    let remap = changed.tracks[1].clips[0].time_remap.as_mut().unwrap();
+    remap.curve.keyframes[0].value += 1;
+    assert!(changed.validate().is_err());
+    for at in [70, 20, 240, 235, 10] {
+        edited = serde_json::from_slice(&serde_json::to_vec(&edited).unwrap()).unwrap();
+        let sound = edited.clip(SOUND).unwrap();
+        assert_eq!(sound.source_range, TimeCode(20)..TimeCode(220));
+        let remap = sound.time_remap.as_ref().unwrap();
+        assert!(
+            remap
+                .curve
+                .keyframes
+                .iter()
+                .any(|key| key.at == TimeCode(at - 50))
+        );
+        let mut picture = line(&edited);
+        let point = picture
+            .points()
+            .find(|point| point.at == TimeCode(at))
+            .unwrap();
+        assert!(picture.remove_point(point.index));
+        edited = drawn(&edited, &picture);
+        assert_eq!(shown(&edited, SOUND), before);
+    }
+    assert_eq!(edited, original);
+}
+
+#[test]
 fn a_linked_clip_that_starts_earlier_plays_its_own_frames_there() {
     let document = cut(10..100, 0..100);
     let own = shown(&document, SOUND);
