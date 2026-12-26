@@ -468,8 +468,7 @@ fn at_asset(error: OpError, id: AssetId) -> OpError {
 }
 
 impl ColorManagement {
-    /// The legacy decoder consumes probe values directly. Until the input
-    /// adapter is available it cannot honour a lock or decode HDR light.
+    /// Whether the source needs a locked interpretation or an HDR input transform.
     #[must_use]
     pub fn requires_source_transform(&self, asset: &MediaAsset) -> bool {
         matches!(

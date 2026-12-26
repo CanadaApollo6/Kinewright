@@ -1099,7 +1099,6 @@ pub(crate) fn color_context_value_with_options(
     let referenced_visual_assets = referenced_visual_assets(document);
     let management = &document.color_context.management;
     let hdr = management.working_reference.space == kinewright_core::WorkingSpace::Hdr2020;
-    let mut needs_source_transform = false;
     let assets = document
         .media_pool
         .iter()
@@ -1128,9 +1127,7 @@ pub(crate) fn color_context_value_with_options(
             };
             let source_status = source_status(description, assumption, assumption_source);
             let transform = management.requires_source_transform(asset);
-            needs_source_transform |= referenced && transform;
-            let blocking =
-                (source_status["status"] == "needs_color_override" || transform) && referenced;
+            let blocking = source_status["status"] == "needs_color_override" && referenced;
             let mut value = json!({
                 "id": asset.id.0,
                 "name": asset.name,
@@ -1150,7 +1147,7 @@ pub(crate) fn color_context_value_with_options(
             });
             if !raw_only && (hdr || transform || management.sources.contains_key(&asset.id)) {
                 value["source"]["interpretation"] = json!(interpretation);
-                value["source"]["transform_available"] = json!(!transform && !hdr);
+                value["source"]["transform_available"] = json!(interpretation.is_some());
             }
             if hdr || transform || !asset.hdr_source_metadata.is_empty() {
                 use kinewright_core::HdrMetadataKind::{ContentLight, MasteringDisplay};
@@ -1263,7 +1260,6 @@ pub(crate) fn color_context_value_with_options(
         value["color_context"]["resolved_targets"] = json!(resolved);
         value["color_context"]["gamma"] = json!(management.working_reference.gamma().ok());
     }
-    let mut needs_lut_transform = false;
     if hdr
         || document
             .lut_assets
@@ -1275,23 +1271,15 @@ pub(crate) fn color_context_value_with_options(
             document
                 .lut_assets
                 .iter()
-                .map(|lut| {
-                    let blocking = lut.authored_space == kinewright_core::WorkingSpace::Hdr2020
-                        && active.contains(&lut.id);
-                    needs_lut_transform |= blocking;
-                    json!({
-                        "lut_asset_id": lut.id, "authored_space": lut.authored_space,
-                        "requires_wrap": lut.authored_space != management.working_reference.space,
-                        "managed_blocking": blocking,
-                    })
-                })
+                .map(|lut| json!({
+                    "lut_asset_id": lut.id, "authored_space": lut.authored_space,
+                    "requires_wrap": lut.authored_space != management.working_reference.space,
+                    "active_in_enabled_timeline": active.contains(&lut.id),
+                }))
                 .collect::<Vec<_>>()
         );
     }
-    if !document.color_context.is_managed_sdr_compatible()
-        || needs_source_transform
-        || needs_lut_transform
-    {
+    if kinewright_media::validate_managed_context(document).is_err() {
         value["proof"] =
             json!({"status":"unavailable","available":false,"reason":"unsupported_color_pipeline"});
     }
@@ -1417,10 +1405,16 @@ fn source_status(
 /// claim and must be reported rather than silently assumed supported.
 #[must_use]
 pub(crate) fn active_layer_source_classification(
-    description: &ColorDescription,
+    raw: &ColorDescription,
+    resolved: Option<&kinewright_core::ResolvedSource>,
 ) -> (Value, Option<ColorSourceError>) {
+    let description = resolved.map_or(raw, |source| &source.description);
     let assumption = normative_d65_assumption(description);
-    let assumption_source = assumption.map(|_| "application_profile_assumption");
+    let assumption_source = if resolved.is_some_and(|source| source.locked) {
+        Some("explicit_interpretation")
+    } else {
+        assumption.map(|_| "application_profile_assumption")
+    };
     let status = source_status(description, assumption, assumption_source);
     let error = classify_source_with_assumption(description, assumption).err();
     (status, error)
@@ -1805,6 +1799,11 @@ fn managed_color_clip(
             asset: asset.id,
             kind: asset.kind,
         });
+    }
+    if let Ok(source) = document.color_context.management.resolve_source(asset)
+        && source.locked
+    {
+        return Ok((clip, source.profile, source.profile_assumption));
     }
     let (source_profile, applied_assumption) =
         managed_source_profile(&asset.color_description, profile_assumption).map_err(|error| {

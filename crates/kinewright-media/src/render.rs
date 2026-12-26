@@ -2658,7 +2658,11 @@ pub(crate) fn contextual_managed_decode_error(
     }
 }
 
-fn validate_managed_context(document: &Document) -> Result<(), MediaError> {
+/// Check whether the renderer can use this project's working and output settings.
+///
+/// # Errors
+/// Returns the same colour refusal as a frame render for unsupported settings.
+pub fn validate_managed_context(document: &Document) -> Result<(), MediaError> {
     let context = &document.color_context;
     if context.is_managed_sdr_compatible() {
         return Ok(());

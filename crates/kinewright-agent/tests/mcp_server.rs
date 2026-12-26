@@ -210,41 +210,7 @@ async fn cc8_proof_follows_the_locked_input_and_labels_the_preview() {
         .await;
         let manifest = proof.structured_content.as_ref().unwrap();
         assert_eq!(proof.is_error, Some(false), "{manifest}");
-        let profile = if locked { "pq_rec2020" } else { "hlg_rec2020" };
-        assert_eq!(manifest["source_profile"], profile);
-        assert_eq!(
-            manifest["source"]["raw_description"]["transfer"],
-            "arib_std_b67"
-        );
-        assert_eq!(manifest["source"]["interpretation"]["locked"], locked);
-        assert_eq!(
-            manifest["source"]["interpretation"]["reference_mismatch"],
-            locked
-        );
-        assert_eq!(
-            manifest["active_rendered_layers"][0]["source"]["status"]["supported_profile"],
-            profile
-        );
-        assert_eq!(
-            manifest["active_rendered_sources"][0]["source"]["interpretation"],
-            manifest["source"]["interpretation"]
-        );
-        assert_eq!(
-            manifest["color_context"]["working_reference"]["space"],
-            "hdr2020"
-        );
-        assert_eq!(manifest["color_context"]["preview"]["lane"], "preview_sdr");
-        assert_eq!(
-            manifest["color_context"]["preview"]["target_peak_nits"],
-            120
-        );
-        assert_eq!(manifest["decoded_delivery"], false);
-        assert_eq!(manifest["formats"]["output"]["raster"], json!([128, 72]));
-        let fingerprint = &manifest["hashes"];
-        assert_ne!(
-            fingerprint["before_rgba8_pixels_sha256"],
-            fingerprint["after_rgba8_pixels_sha256"]
-        );
+        let fingerprint = hdr_proof_hashes(manifest, locked);
         hashes.push(
             fingerprint["before_rgba8_pixels_sha256"]
                 .as_str()
@@ -256,6 +222,49 @@ async fn cc8_proof_follows_the_locked_input_and_labels_the_preview() {
     }
     assert_ne!(hashes[0], hashes[1]);
     assert_eq!(hashes[0], hashes[2]);
+}
+
+fn hdr_proof_hashes(manifest: &serde_json::Value, locked: bool) -> &serde_json::Value {
+    let profile = if locked { "pq_rec2020" } else { "hlg_rec2020" };
+    assert_eq!(manifest["source_profile"], profile);
+    assert_eq!(
+        manifest["source"]["raw_description"]["transfer"],
+        "arib_std_b67"
+    );
+    assert_eq!(manifest["source"]["interpretation"]["locked"], locked);
+    assert_eq!(
+        manifest["source"]["interpretation"]["reference_mismatch"],
+        locked
+    );
+    assert_eq!(
+        manifest["active_rendered_layers"][0]["source"]["status"]["supported_profile"],
+        profile
+    );
+    assert_eq!(
+        manifest["active_rendered_sources"][0]["source"]["interpretation"],
+        manifest["source"]["interpretation"]
+    );
+    assert_eq!(
+        manifest["color_context"]["working_reference"]["space"],
+        "hdr2020"
+    );
+    assert_eq!(manifest["color_context"]["preview"]["lane"], "preview_sdr");
+    assert_eq!(
+        manifest["color_context"]["preview"]["target_peak_nits"],
+        120
+    );
+    assert_eq!(manifest["decoded_delivery"], false);
+    assert_eq!(manifest["formats"]["output"]["raster"], json!([128, 72]));
+    let fingerprint = &manifest["hashes"];
+    assert_ne!(
+        fingerprint["before_rgba8_pixels_sha256"],
+        fingerprint["after_rgba8_pixels_sha256"]
+    );
+    assert_eq!(
+        manifest["active_rendered_layers"][0]["source"]["interpretation"],
+        manifest["source"]["interpretation"]
+    );
+    fingerprint
 }
 
 #[tokio::test(flavor = "multi_thread")]

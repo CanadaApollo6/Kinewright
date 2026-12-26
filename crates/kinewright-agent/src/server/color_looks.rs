@@ -833,18 +833,14 @@ impl KinewrightMcp {
             }
         };
         let look_comparison = args.look_comparison.unwrap_or(LookComparison::After);
-        if !document.color_context.is_managed_sdr_compatible() {
+        if let Err(error) = kinewright_media::validate_managed_context(&document) {
             return Ok(color_proof_error_result(
                 ColorProofError::PipelineIncompatible {
-                    reason: format!(
-                        "pipeline_state={:?}, working={:?}, monitoring={:?}",
-                        document.color_context.pipeline_state,
-                        document.color_context.working,
-                        document.color_context.monitoring,
-                    ),
+                    reason: error.to_string(),
                 },
             ));
         }
+        let management = &document.color_context.management;
         if args.timecode < TimeCode::ZERO || args.timecode >= document.duration {
             return Ok(color_proof_error_result(
                 ColorProofError::ProjectFrameOutOfRange {
@@ -1077,8 +1073,11 @@ impl KinewrightMcp {
                     }));
                 }
             };
-            let (layer_source_status, layer_source_error) =
-                active_layer_source_classification(&timeline_asset.color_description);
+            let interpretation = management.resolve_source(timeline_asset).ok();
+            let (layer_source_status, layer_source_error) = active_layer_source_classification(
+                &timeline_asset.color_description,
+                interpretation.as_ref(),
+            );
             if let Some(error) = layer_source_error
                 && blocking_layer_source.is_none()
             {
@@ -1099,6 +1098,7 @@ impl KinewrightMcp {
                 "timeline_end": video_layer.source.timeline_end.0,
                 "source": {
                     "raw_description": timeline_asset.color_description,
+                    "interpretation": interpretation,
                     "provenance": timeline_asset.color_description.provenance,
                     "confidence_basis_points": timeline_asset.color_description.confidence_basis_points,
                     "status": layer_source_status,
@@ -1474,6 +1474,7 @@ impl KinewrightMcp {
                     "asset_id": active_asset.id.0,
                     "source": {
                         "raw_description": active_asset.color_description,
+                        "interpretation": management.resolve_source(active_asset).ok(),
                         "provenance": active_asset.color_description.provenance,
                         "confidence_basis_points": active_asset.color_description.confidence_basis_points,
                     },
@@ -1487,6 +1488,7 @@ impl KinewrightMcp {
             "source_profile": plan.source_profile.id(),
             "source": {
                 "raw_description": asset.color_description,
+                "interpretation": management.resolve_source(asset).ok(),
                 "provenance": asset.color_description.provenance,
                 "confidence_basis_points": asset.color_description.confidence_basis_points,
                 "profile_assumption": profile_assumption,
@@ -1587,6 +1589,21 @@ impl KinewrightMcp {
             "next": "Review the mapped BEFORE/AFTER cells and exact unapplied operations; submit through prepare_edit_plan at the same revision only if the edit is requested.",
         });
         let mut manifest = manifest;
+        let title = if management.working_reference.space == kinewright_core::WorkingSpace::Hdr2020
+        {
+            let preview = management
+                .resolve_output(kinewright_core::DeliveryLane::PreviewSdr)
+                .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            manifest["color_context"]["working_reference"] =
+                serde_json::json!(management.working_reference);
+            manifest["color_context"]["preview"] = serde_json::json!(preview);
+            format!(
+                "HDR colour proof · SDR preview · {} nits",
+                preview.target_peak_nits.unwrap_or(100)
+            )
+        } else {
+            "CC1 colour proof".to_owned()
+        };
         if let Some(matte_comparison) = matte_comparison_manifest
             && let Some(object) = manifest.as_object_mut()
         {
@@ -1594,7 +1611,7 @@ impl KinewrightMcp {
         }
         let mut result = CallToolResult::success(vec![
             ContentBlock::text(format!(
-                "CC1 colour proof clip={} asset={} project_frame={} revision={} BEFORE|AFTER",
+                "{title} clip={} asset={} project_frame={} revision={} BEFORE|AFTER",
                 args.clip_id, asset.id, args.timecode, actual_revision
             )),
             ContentBlock::image(BASE64.encode(png), "image/png"),
