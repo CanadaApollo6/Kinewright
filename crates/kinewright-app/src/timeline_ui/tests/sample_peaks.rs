@@ -1,12 +1,26 @@
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::app::in1_tests::{in1_harness_with_engine, in1_shutdown};
+use crate::{
+    app::in1_tests::{in1_harness_with_engine, in1_shutdown},
+    studio::tests::Retire,
+};
 use kinewright_core::AudioEdit;
 use kinewright_media::{
     FfmpegMediaEngine,
     test_support::{GeneratedMedia, TempDirectory},
 };
+
+fn offscreen(doc: Document, root: &TempDirectory, retire: &mut Retire) -> KinewrightApp {
+    let engine = FfmpegMediaEngine::new_with_paced_test_audio(
+        FfmpegMediaEngine::test_gpu_context().unwrap(),
+        root.path("engine"),
+    )
+    .unwrap();
+    let (app, engine) = in1_harness_with_engine(doc, Arc::new(engine));
+    retire.arm(&engine);
+    app
+}
 
 fn recording(delay: &str) -> GeneratedMedia {
     GeneratedMedia::ffmpeg(
@@ -56,14 +70,8 @@ fn painted_onsets(delay: &str, frames: u64, edits: &[AudioEdit]) -> (f32, f32) {
         clip = doc.tracks[1].clips.last().unwrap().id;
     }
     doc.validate().unwrap();
-    let mut retire = crate::studio::tests::Retire::default();
-    let engine = FfmpegMediaEngine::new_with_paced_test_audio(
-        FfmpegMediaEngine::test_gpu_context().unwrap(),
-        root.path("engine"),
-    )
-    .unwrap();
-    let (mut app, engine) = in1_harness_with_engine(doc, Arc::new(engine));
-    retire.arm(&engine);
+    let mut retire = Retire::default();
+    let mut app = offscreen(doc, &root, &mut retire);
     app.focused_mut().timeline_zoom_target = 20.0;
     let ctx = egui::Context::default();
     crate::theme::install(&ctx);
@@ -161,4 +169,104 @@ fn split_trim_and_slip_keep_subframe_source_and_timeline_positions() {
     );
     // Sound starts at timeline sample 3600 + (9600 - 5600) = 7600.
     assert!((samples - 95.).abs() <= 2., "first peak at {samples}");
+}
+
+#[test]
+fn studio_peaks_require_the_current_grant_and_never_consult_the_owner_on_paint() {
+    use kinewright_core::MediaSourceOrigin;
+    use kinewright_media::owned_io::ReadAuthority;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fixtures = crate::studio::tests::fixtures();
+    let context = &fixtures.contexts[0];
+    let root = TempDirectory::new("timeline-certified-peaks");
+    let mut retire = Retire::default();
+    let mut app = offscreen(context.document.clone(), &root, &mut retire);
+    let asset = &context.document.media_pool[0];
+    assert_ne!(
+        asset.source_fingerprint,
+        kinewright_media::source_fingerprint(&asset.path).unwrap()
+    );
+    let origin = MediaSourceOrigin::new_project();
+    let checks = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let checked = Arc::clone(&checks);
+    let paint = std::thread::current().id();
+    let authority = ReadAuthority::new(
+        origin.legacy_media().unwrap(),
+        "Timeline".into(),
+        Arc::new(move || {
+            let thread = usize::from(std::thread::current().id() != paint);
+            checked[thread].fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }),
+    );
+    let inputs = context
+        .playback_inputs()
+        .unwrap()
+        .with_document(Arc::clone(&app.focused().document))
+        .unwrap()
+        .with_read_authority(authority)
+        .unwrap();
+    app.focused_mut().studio.manual_inputs = Some(Arc::new(inputs));
+    checks[0].store(0, Ordering::Relaxed);
+    let ctx = egui::Context::default();
+    let analysis = app.focused().analysis();
+    let request =
+        |app: &mut KinewrightApp| app.sample_peaks(&ctx, analysis.as_ref(), asset, 24_000);
+    assert!(request(&mut app).is_none());
+    drop(std::mem::take(&mut app.media_workers));
+    app.visual_cache.poll_scoped(&ctx, analysis.as_ref());
+    let peaks = request(&mut app).expect("read the certified source despite the replaced locator");
+    assert!(checks[1].load(Ordering::Relaxed) > 0);
+    assert!(Arc::ptr_eq(&peaks, &request(&mut app).unwrap()));
+    assert_eq!(checks[0].load(Ordering::Relaxed), 0);
+    origin.revoke_legacy_media();
+    assert!(request(&mut app).is_none());
+    in1_shutdown(&mut app);
+}
+
+#[test]
+fn invalidation_discards_a_late_read_and_a_new_read_keeps_the_partial_last_frame() {
+    use kinewright_core::SampleAudio;
+    use kinewright_media::test_support::wav_f32;
+    let mut pcm = vec![0.0; 2 * 288_003];
+    pcm[2 * 288_002 + 1] = -0.75;
+    let file = GeneratedMedia::from_bytes("timeline-tail", "wav", &wav_f32(&pcm, 48_000, 2));
+    let mut doc = linked_fixture();
+    doc.tracks.remove(0);
+    doc.tracks[0].clips[0].link = None;
+    let asset = &mut doc.media_pool[0];
+    asset.kind = MediaKind::Audio;
+    asset.resolution = None;
+    asset.path = file.path().to_owned();
+    asset.source_fingerprint = kinewright_media::source_fingerprint(file.path()).unwrap();
+    asset.duration = TimeCode(181);
+    let asset = asset.clone();
+    let root = TempDirectory::new("timeline-tail-peaks");
+    let mut retire = Retire::default();
+    let mut app = offscreen(doc, &root, &mut retire);
+    let ctx = egui::Context::default();
+    let analysis = app.focused().analysis();
+    let request =
+        |app: &mut KinewrightApp| app.sample_peaks(&ctx, analysis.as_ref(), &asset, 288_003);
+    assert!(request(&mut app).is_none());
+    drop(std::mem::take(&mut app.media_workers));
+    app.visual_cache.block_path(&asset.path);
+    app.visual_cache.poll_scoped(&ctx, analysis.as_ref());
+    assert!(request(&mut app).is_none());
+    assert!(!app.visual_cache.has_pending());
+    app.visual_cache.invalidate_and_unblock_path(&asset.path);
+    assert!(request(&mut app).is_none());
+    drop(std::mem::take(&mut app.media_workers));
+    app.visual_cache.poll_scoped(&ctx, analysis.as_ref());
+    let peaks = request(&mut app).unwrap();
+    let audio = SampleAudio {
+        at: 0,
+        source: 288_000..288_003,
+        decoded_frames: 288_003,
+        settings: None,
+    };
+    assert_eq!(peaks.peak(&audio, 288_000..288_002).unwrap().minimum, 0);
+    assert!(peaks.peak(&audio, 288_002..288_003).unwrap().minimum < -24000);
+    in1_shutdown(&mut app);
 }
