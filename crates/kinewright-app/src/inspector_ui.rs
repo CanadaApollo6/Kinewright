@@ -2369,8 +2369,7 @@ fn lut_node_section(
                 ui.colored_label(
                     color::STATUS_DANGER,
                     format!(
-                        "This node references LUT asset {}, which this project does not record.",
-                        asset_id
+                        "This node references LUT asset {asset_id}, which this project does not record."
                     ),
                 );
             }

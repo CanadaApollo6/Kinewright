@@ -189,7 +189,7 @@ fn typed_nits_write_selector_codes_under_the_project_reference() {
         assert_eq!(
             edits
                 .iter()
-                .flat_map(|e| e.operations())
+                .flat_map(InspectorEdits::operations)
                 .collect::<Vec<_>>(),
             [&effect_param_operation(
                 ClipId(10),
