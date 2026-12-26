@@ -3,8 +3,9 @@
 use std::fs;
 
 use kinewright_core::{
-    ClipId, CompositeId, Document, Effect, EffectId, MatteChannel, Operation, ParamValue,
-    SolidColor, TimeCode, Track, TrackId, TrackKind, TrackMatte, apply_batch,
+    AutomationCurve, ClipId, CompositeId, Document, Effect, EffectId, Keyframe,
+    KeyframeInterpolation, MatteChannel, Operation, ParamValue, SolidColor, TimeCode, Track,
+    TrackId, TrackKind, TrackMatte, apply_batch,
 };
 use kinewright_media::test_support::TempDirectory;
 use kinewright_project::project::required_format_version;
@@ -96,6 +97,81 @@ fn mo5_a_matte_needs_the_second_file_format() {
     assert_eq!(required_format_version(&document, None), 1);
     matte(1, 2).apply(&mut document).unwrap();
     assert_eq!(required_format_version(&document, None), 2);
+}
+
+/// Footage with an old mask and an old key is format 1. A window or a screen
+/// key on it is not something a reader of format 1 knows, whether it is stored
+/// as a value or as a key. The file says so, comes back as it was, and is
+/// refused when the format it names is newer than this reader.
+#[test]
+fn mo5_windows_and_screen_keys_need_the_second_file_format() {
+    let effect = |name: &str, parameters: &[(&str, i64)]| Effect {
+        enabled: true,
+        enabled_curve: None,
+        id: EffectId(1),
+        name: name.into(),
+        parameters: (parameters.iter())
+            .map(|(name, value)| ((*name).into(), ParamValue::Integer(*value)))
+            .collect(),
+        keyframes: std::collections::BTreeMap::new(),
+    };
+    let keyed = |name: &str, parameter: &str| {
+        let mut effect = effect(name, &[]);
+        effect.keyframes.insert(
+            parameter.into(),
+            AutomationCurve {
+                keyframes: vec![Keyframe {
+                    at: TimeCode(4),
+                    value: 1,
+                    interpolation: KeyframeInterpolation::Hold,
+                    tangent_in: 0,
+                    tangent_out: 0,
+                }],
+                motion: None,
+            },
+        );
+        effect
+    };
+    let directory = TempDirectory::new("mo5-format");
+    for (index, (effect, version)) in [
+        (effect("mask", &[("width_percent", 60), ("invert", 1)]), 1),
+        (effect("chroma_key", &[("threshold_percent", 17)]), 1),
+        (effect("mask", &[("window_count", 1)]), 2),
+        (keyed("mask", "window_count"), 2),
+        (effect("chroma_key", &[("method_token", 1)]), 2),
+        (effect("chroma_key", &[("screen_spill_percent", 40)]), 2),
+        (keyed("chroma_key", "method_token"), 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = directory.path(&format!("edit-{index}.kinewright"));
+        let mut document = project();
+        for clip in document
+            .tracks
+            .iter_mut()
+            .flat_map(|track| &mut track.clips)
+        {
+            clip.content = kinewright_core::ClipContent::Title(kinewright_core::Title::default());
+        }
+        let label = format!("{effect:?}");
+        Operation::AddEffect {
+            clip: ClipId(1),
+            effect,
+        }
+        .apply(&mut document)
+        .unwrap();
+        assert_eq!(required_format_version(&document, None), version, "{label}");
+        write_project_document(&document, &path, None).unwrap();
+        assert_eq!(load_document(&path).unwrap().0, document, "{label}");
+        let mut wire: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        wire["format_version"] = 99.into();
+        let bytes = wire.to_string();
+        fs::write(&path, &bytes).unwrap();
+        assert!(load_document(&path).is_err(), "{label}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+    }
 }
 
 /// A file that names a missing track is refused and left as it was.
