@@ -216,3 +216,33 @@ fn resampled_recording_uses_the_same_decoded_clock_as_the_legacy_clip() {
         "resampled split differs by {difference}"
     );
 }
+
+#[test]
+fn certified_recording_count_and_late_seek_do_not_need_a_locator() {
+    crate::initialize_ffmpeg().unwrap();
+    let mut pcm = vec![0.0; 240_003 * 2];
+    for at in [150_001, 180_000, 240_002] {
+        pcm[at * 2..at * 2 + 2].copy_from_slice(&[0.5, -0.25]);
+    }
+    let media = GeneratedMedia::from_bytes("sample-certified", "wav", &wav_f32(&pcm, 48_000, 2));
+    let lease = interruption_tests::Lease::default();
+    let source = lease.source(media.path());
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    let cancel = ExportCancellation::default();
+    let frames = count_audio_frames(media.path(), Some(&source), &cancel).unwrap();
+    assert_eq!(frames, 240_003);
+    let late = decode_audio_samples_with_source(
+        media.path(),
+        150_001..frames,
+        true,
+        48000,
+        2,
+        &cancel,
+        Some(&source),
+    )
+    .unwrap();
+    assert_eq!(late, pcm[150_001 * 2..]);
+    lease.go_away(0, 1);
+    assert!(count_audio_frames(media.path(), Some(&source), &cancel).is_err());
+    assert!(lease.was_missed());
+}

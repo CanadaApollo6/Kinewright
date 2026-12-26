@@ -595,6 +595,27 @@ impl SessionMedia {
         self.engine.register_transcript(asset, transcript)
     }
 
+    /// Count decoded stereo frames at 48 kHz for a sample edit. Run on a
+    /// worker because measuring the complete recording can take time.
+    ///
+    /// # Errors
+    /// Refuses an unadmitted source, a decoder failure or a cancelled read.
+    pub fn decoded_audio_frames(
+        &self,
+        asset: &MediaAsset,
+        cancellation: &ExportCancellation,
+    ) -> Result<u64, MediaError> {
+        if matches!(self.authority, MediaAuthority::Certified(_)) {
+            return crate::audio::count_audio_frames(
+                &asset.path,
+                Some(&self.dialogue_source(asset)?),
+                cancellation,
+            );
+        }
+        let _access = self.locator_access()?;
+        crate::decoded_audio_frames(&asset.path, cancellation)
+    }
+
     /// Select audio through the same definition as playback and export.
     /// # Errors
     /// Refuses unadmitted media or a source without audio.

@@ -160,12 +160,23 @@ pub fn decoded_audio_frames(
     path: &Path,
     cancellation: &ExportCancellation,
 ) -> Result<u64, MediaError> {
+    count_audio_frames(path, None, cancellation)
+}
+
+pub(crate) fn count_audio_frames(
+    path: &Path,
+    source: Option<&crate::owned_io::CertifiedSource>,
+    cancellation: &ExportCancellation,
+) -> Result<u64, MediaError> {
+    if cancellation.is_cancelled() {
+        return Err(MediaError::Cancelled);
+    }
     let mut decoder = AudioDecoder::open_cancellable(
         path,
         kinewright_core::AUDIO_EDIT_RATE,
         2,
         0..i64::MAX as u64,
-        None,
+        source,
         cancellation,
     )?;
     let mut frames = 0_u64;
