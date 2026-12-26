@@ -173,23 +173,36 @@ pub(super) fn carry(
     let unit_in = common(unit(&old), unit(&new))?;
     let mut from = Join::at(leader.was, &old, meets, unit_in);
     let mut here = Join::at(ours, &own, meets + later, unit(&own));
-    from.cancel_origins(&mut here, top / factor, bottom / factor);
-    let (origin, original) = here.displacement(0, 1, 1)?;
-    let mut divisor = common(unit(&own), original)?;
-    let mut places = Vec::with_capacity(joined.curve.keyframes.len());
-    for key in &joined.curve.keyframes {
-        let time = key.at.0 + start;
-        let value = if shared.contains(&time) {
-            let moved =
-                from.displacement(at(&new, time, unit_in), top / factor, bottom / factor)?;
-            divisor = common(divisor, moved.1)?;
-            Some(moved)
-        } else {
-            None
-        };
-        places.push(value);
-    }
-    let here = -origin * i128::from(divisor / original);
+    // Keep a fitting common unit. Combining the two fractional origins
+    // first can remove a factor needed to cancel the next displacement.
+    // When either origin is too fine on its own, subtract them and retry
+    // before writing any of the converted keys.
+    let convert = |from: &Join, here: &Join| {
+        let (origin, original) = here.displacement(0, 1, 1)?;
+        let mut divisor = common(unit(&own), original)?;
+        let mut places = Vec::with_capacity(joined.curve.keyframes.len());
+        for key in &joined.curve.keyframes {
+            let time = key.at.0 + start;
+            let value = if shared.contains(&time) {
+                let moved =
+                    from.displacement(at(&new, time, unit_in), top / factor, bottom / factor)?;
+                divisor = common(divisor, moved.1)?;
+                Some(moved)
+            } else {
+                None
+            };
+            places.push(value);
+        }
+        let here = -origin * i128::from(divisor / original);
+        Ok::<_, OpError>((here, divisor, places))
+    };
+    let (here, divisor, places) = match convert(&from, &here) {
+        Err(OpError::TimeOverflow) if from.residue != 0 && here.residue != 0 => {
+            from.cancel_origins(&mut here, top / factor, bottom / factor);
+            convert(&from, &here)?
+        }
+        result => result?,
+    };
     let mut parts = Vec::with_capacity(joined.curve.keyframes.len());
     for (key, moved) in joined.curve.keyframes.iter_mut().zip(places) {
         let exact = if let Some((distance, by)) = moved {
