@@ -1407,9 +1407,10 @@ pub(crate) fn mix_audio_stems(
     )
 }
 
-/// What one clip plays, before its own gain and fades.
+/// Audio for one segment. A mixer source applies its own clip shaping.
 enum ClipSound {
     Decoded(Vec<f32>),
+    Recording(Box<crate::audio::AudioMixSource>),
     /// MO3: the live mixer's own code, so a shot sounds the same exported.
     Shot(Box<AudioMixer>),
 }
@@ -1422,6 +1423,14 @@ fn open_segment(
 ) -> Result<ClipSound, MediaError> {
     match segment.source {
         SoundSource::Media(id) => {
+            if let Some(source) = crate::audio::AudioMixSource::recording_export(
+                timeline,
+                segment,
+                checks.inputs,
+                &checks.settings.cancellation,
+            )? {
+                return Ok(ClipSound::Recording(source));
+            }
             let asset = timeline
                 .project
                 .asset(id)
@@ -1431,7 +1440,7 @@ fn open_segment(
             decode_audio_samples_with_source(
                 &asset.path,
                 samples.source_start..samples.source_end,
-                segment.clip.sample_audio().is_some(),
+                false,
                 AUDIO_RATE,
                 AUDIO_CHANNELS,
                 &checks.settings.cancellation,
@@ -1492,12 +1501,16 @@ fn add_segment(
     };
     let start = interleaved(start_frame)?.min(track_mix.len());
     let end = interleaved(end_frame)?.min(track_mix.len());
-    let mut wanted = track_mix[start..end.max(start)].iter_mut().enumerate();
+    let output = &mut track_mix[start..end.max(start)];
+    let mut wanted = output.iter_mut().enumerate();
     let clip_duration = timeline
         .clip_duration(segment.clip)
         .map_err(|error| MediaError::Backend(error.to_string()))?;
-    let shaping = ClipAudioShaping::new(segment.clip, clip_duration, AUDIO_RATE, timeline.fps);
+    let mut shaping = None;
     let mut add = |samples: &[f32]| {
+        let shaping = shaping.get_or_insert_with(|| {
+            ClipAudioShaping::new(segment.clip, clip_duration, AUDIO_RATE, timeline.fps)
+        });
         for (sample, (index, destination)) in samples.iter().zip(wanted.by_ref()) {
             if checks.inputs.is_some() && index % 2_048 == 0 {
                 checks.check()?;
@@ -1509,6 +1522,13 @@ fn add_segment(
     };
     match sound {
         ClipSound::Decoded(samples) => add(&samples),
+        ClipSound::Recording(mut source) => {
+            for chunk in output.chunks_mut(channels * MIX_CHUNK_SAMPLE_FRAMES) {
+                checks.check()?;
+                source.add_samples(chunk)?;
+            }
+            Ok(())
+        }
         ClipSound::Shot(mut shot) => {
             while let Some(chunk) = shot.mix_next(MIX_CHUNK_SAMPLE_FRAMES)? {
                 checks.check()?;

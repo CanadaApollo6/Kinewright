@@ -1577,9 +1577,25 @@ fn last_track_clip_ids(timeline: &Document) -> Vec<ClipId> {
         .collect()
 }
 
+fn budget_gain() -> kinewright_core::AudioEdit {
+    kinewright_core::AudioEdit::Shape {
+        fade_in: 0,
+        fade_out: 0,
+        gain: (0..1024)
+            .map(|at| kinewright_core::SampleGain { at, tenth_db: -20 })
+            .collect(),
+    }
+}
+
+const GAIN_BYTES: u64 = 1024 * size_of::<(u64, f32)>() as u64;
+
 #[test]
 fn sample_review_budget_reserves_gain_anchors_for_each_sound_in_a_shot() {
-    use kinewright_core::{AudioEdit, SampleGain};
+    check_sample_reservation(&[budget_gain()], GAIN_BYTES);
+}
+
+fn check_sample_reservation(edits: &[kinewright_core::AudioEdit], bytes: u64) {
+    const CURSOR: u64 = 384 * 1024;
     let fixture = Fixture::new();
     let settings = fixture.settings();
     let mut doc = (*fixture.document).clone();
@@ -1605,24 +1621,29 @@ fn sample_review_budget_reserves_gain_anchors_for_each_sound_in_a_shot() {
     let mut reference = doc.clone();
     let ids = last_track_clip_ids(&doc);
     for &clip in &ids {
-        Operation::EditSampleAudio {
-            clip,
-            edit: AudioEdit::Shape {
-                fade_in: 0,
-                fade_out: 0,
-                gain: (0..1024)
-                    .map(|at| SampleGain { at, tenth_db: -20 })
-                    .collect(),
-            },
+        for edit in edits {
+            let operation = Operation::EditSampleAudio {
+                clip,
+                edit: edit.clone(),
+            };
+            operation.apply(&mut doc).unwrap();
+            if matches!(edit, kinewright_core::AudioEdit::Slip { .. }) {
+                operation.apply(&mut reference).unwrap();
+            }
         }
-        .apply(&mut doc)
-        .unwrap();
     }
     let difference = |doc: &Document, reference: &Document| {
         working_bytes(doc, &settings, STAGING_BYTES)
             - working_bytes(reference, &settings, STAGING_BYTES)
     };
-    let bytes = 1024 * size_of::<(u64, f32)>() as u64;
+    let dry_bytes = |project: &Document| {
+        sample_processing_bytes(project.timeline(), false, &mut HashMap::new())
+    };
+    assert_eq!(
+        dry_bytes(&reference),
+        CURSOR,
+        "direct cursors are sequential"
+    );
     let flat = difference(&doc, &reference);
     for timeline in [&mut doc, &mut reference] {
         Operation::MakeComposite {
@@ -1636,6 +1657,7 @@ fn sample_review_budget_reserves_gain_anchors_for_each_sound_in_a_shot() {
     }
     assert_eq!(flat, bytes, "root sounds mix one at a time");
     assert_eq!(difference(&doc, &reference), 2 * bytes);
+    assert_eq!(dry_bytes(&reference), 2 * CURSOR);
 
     for timeline in [&mut doc, &mut reference] {
         let placed = &timeline.tracks.last().unwrap().clips[0];
@@ -1658,6 +1680,7 @@ fn sample_review_budget_reserves_gain_anchors_for_each_sound_in_a_shot() {
         timeline.validate().unwrap();
     }
     assert_eq!(difference(&doc, &reference), 4 * bytes);
+    assert_eq!(dry_bytes(&reference), 4 * CURSOR);
     for timeline in [&mut doc, &mut reference] {
         Operation::SetClipEnabled {
             clip: timeline.tracks.last().unwrap().clips[0].id,
@@ -1668,4 +1691,5 @@ fn sample_review_budget_reserves_gain_anchors_for_each_sound_in_a_shot() {
         timeline.validate().unwrap();
     }
     assert_eq!(difference(&doc, &reference), 0);
+    assert_eq!(dry_bytes(&reference), 0);
 }

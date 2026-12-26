@@ -111,23 +111,27 @@ fn mp3_reads_within_three_16_bit_steps_from_anywhere() {
     }
 }
 
-/// A recording with a hole keeps its later sound where the picture is.
-#[test]
-fn sound_after_a_hole_is_placed_by_its_timestamp() {
-    crate::initialize_ffmpeg().unwrap();
-    let whole = encoded(48_000, &["-c:a", "pcm_s16le"], "mkv");
-    let holed = GeneratedMedia::ffmpeg(
+pub(crate) fn with_hole(whole: &Path) -> GeneratedMedia {
+    GeneratedMedia::ffmpeg(
         "seek-hole",
         &[
             "-i",
-            whole.path().to_str().unwrap(),
+            whole.to_str().unwrap(),
             "-c",
             "copy",
             "-bsf:a",
             "setts=ts=TS+gte(TS\\,2000)*1500",
         ],
         "mkv",
-    );
+    )
+}
+
+/// A recording with a hole keeps its later sound where the picture is.
+#[test]
+fn sound_after_a_hole_is_placed_by_its_timestamp() {
+    crate::initialize_ffmpeg().unwrap();
+    let whole = encoded(48_000, &["-c:a", "pcm_s16le"], "mkv");
+    let holed = with_hole(whole.path());
     let from = 5 * 48_000;
     let moved = read(holed.path(), 48_000, from..from + 4_800);
     let expected = read(whole.path(), 48_000, 0..u64::MAX);
@@ -239,5 +243,474 @@ fn eight_bit_sound_is_led_in_by_silence() {
     decoder.target_sample = 0;
     while let Some(chunk) = decoder.next_chunk().unwrap() {
         assert!(chunk.iter().all(|sample| *sample == 0.0));
+    }
+}
+
+#[test]
+fn ambiguous_packet_positions_are_rejected() {
+    crate::initialize_ffmpeg().unwrap();
+    let sound = encoded(48_000, &["-c:a", "pcm_s16le"], "mkv");
+    let repeated = copied(sound.path(), &[], &["-bsf:a", "setts=ts=0"], "mkv");
+    let read = read_positioned_stereo(
+        repeated.path(),
+        None,
+        0..144_000,
+        &ExportCancellation::default(),
+    );
+    assert!(matches!(read, Err(MediaError::Backend(_))));
+}
+
+#[test]
+fn aac_with_noise_synthesis_matches_on_both_sides_of_a_late_seek() {
+    crate::initialize_ffmpeg().unwrap();
+    let file = GeneratedMedia::ffmpeg(
+        "positioned-aac",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            // Impulses 441 native samples either side of 30 seconds.
+            r"aevalsrc=0.9*(eq(n\,1322559)+eq(n\,1323441))+0.05*sin(2*PI*451*t)+0.05*(random(0)-0.5):s=44100:d=35",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+        ],
+        "m4a",
+    );
+    // The encoder can spread a one-sample impulse across several frames.
+    // Decode continuously with the fixture CLI to locate the encoded peaks.
+    let reference = GeneratedMedia::ffmpeg(
+        "continuous-aac",
+        &[
+            "-i",
+            file.path().to_str().unwrap(),
+            "-ar",
+            "48000",
+            "-f",
+            "f32le",
+        ],
+        "f32",
+    );
+    let reference = std::fs::read(reference.path()).unwrap();
+    let linear = reference.as_chunks::<4>().0;
+    let read = |range| {
+        read_positioned_stereo(file.path(), None, range, &ExportCancellation::default()).unwrap()
+    };
+    let from = 28 * 48_000;
+    let end = 35 * 48_000;
+    let whole = read(from..end + 1024);
+    assert_eq!(linear.len() as u64, end);
+    assert_eq!(whole.source_frames, Some(end));
+    assert_eq!(whole.samples.len() as u64, 2 * (end - from));
+    for at in [30 * 48_000 - 480, 30 * 48_000 + 480] {
+        let first = usize::try_from(at - from - 200).unwrap();
+        let window = &whole.samples.as_chunks::<2>().0[first..first + 401];
+        let (peak, pair) = window
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a[0].abs().total_cmp(&b[0].abs()))
+            .unwrap();
+        let center = usize::try_from(at).unwrap();
+        let encoded_peak = (center - 4..=center + 4)
+            .max_by(|&a, &b| {
+                f32::from_le_bytes(linear[a])
+                    .abs()
+                    .total_cmp(&f32::from_le_bytes(linear[b]).abs())
+            })
+            .unwrap();
+        assert!(pair[0].abs() > 0.15);
+        assert_eq!(peak + center - 200, encoded_peak, "impulse at {at}");
+    }
+    for start in [from + 701, 30 * 48_000 - 509, 32 * 48_000 + 111] {
+        let seek = read(start..start + 4_800);
+        let offset = usize::try_from(2 * (start - from)).unwrap();
+        assert!(
+            seek.samples == whole.samples[offset..offset + 9_600],
+            "at {start}"
+        );
+    }
+}
+
+#[test]
+fn rounded_matroska_stamps_agree_across_the_gap() {
+    crate::initialize_ffmpeg().unwrap();
+    let source = encoded(48_000, &["-c:a", "pcm_s16le"], "mkv");
+    let file = with_hole(source.path());
+    let read = |range| {
+        read_positioned_stereo(file.path(), None, range, &ExportCancellation::default()).unwrap()
+    };
+    let whole = read(0..400_000);
+    let end = whole.source_frames.unwrap();
+    assert!(end.abs_diff(360_000) <= 48);
+    assert!(
+        whole.samples[2 * 97_000..2 * 167_000]
+            .iter()
+            .all(|s| *s == 0.0)
+    );
+    for start in [0, 95_000, 104_000, 165_000, 240_000, end - 321] {
+        let part = read(start..start + 6_000);
+        let first = usize::try_from(2 * start).unwrap();
+        let last = (first + 12_000).min(whole.samples.len());
+        assert!(part.samples == whole.samples[first..last], "at {start}");
+    }
+}
+
+fn sequential_stereo(path: &Path) -> Vec<f32> {
+    let mut decoder = AudioDecoder::open(path, 48_000, 2, 0, u64::MAX).unwrap();
+    let mut samples = Vec::new();
+    while let Some(chunk) = decoder.next_chunk().unwrap() {
+        samples.extend(chunk);
+    }
+    samples
+}
+
+#[test]
+fn positioned_audio_keeps_coarse_stamps_and_late_opus_packets_contiguous() {
+    crate::initialize_ffmpeg().unwrap();
+    for name in [
+        "late-packets-opus-music.webm",
+        "late-packets-opus-speech.webm",
+    ] {
+        let path = stored(name);
+        let expected = sequential_stereo(&path);
+        let whole =
+            read_positioned_stereo(&path, None, 0..10 * 48_000, &ExportCancellation::default())
+                .unwrap();
+        assert_eq!(whole.source_frames, Some(expected.len() as u64 / 2));
+        assert!(whole.samples == expected, "{name}");
+    }
+}
+
+/// Each stereo pair encodes its frame number in base 30,000. Neither
+/// channel is zero, so a silent frame can only come from the edit clock.
+fn assert_drifting_restart(filter: &str, gap: usize) {
+    crate::initialize_ffmpeg().unwrap();
+    let steady = GeneratedMedia::ffmpeg(
+        "spectral-restart",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            r"aevalsrc=(1+mod(n\,30000))/32768|-(1+floor(n/30000))/32768:s=48000:n=960:d=32",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    // Make each packet seekable. A long cluster gives the predictor
+    // several extra seconds to catch up before the 22 ms stamp.
+    let file = copied(
+        steady.path(),
+        &[],
+        &["-bsf:a", filter, "-cluster_time_limit", "1"],
+        "mkv",
+    );
+    let mut expected = sequential_stereo(steady.path());
+    assert_eq!(expected.len(), 2 * 32 * 48_000);
+    expected.splice(96_000..96_000, std::iter::repeat_n(0.0, 2 * gap));
+    let end = 32 * 48_000 + gap;
+    let restart = 30 * 48_000;
+    // Playback absorbs a 30 ms gap. Exercise each order of cache population.
+    let playback = |path: &Path| read(path, 48_000, 1_440_000..1_441_920);
+    if gap != 0 && filter.contains("-floor") {
+        assert_eq!(playback(file.path()), playback(steady.path()));
+    }
+    for range in [
+        0..49_441,
+        24_000..restart + 24_000,
+        restart..restart + 1,
+        restart - 1..end + 1,
+    ] {
+        let read = read_positioned_stereo(
+            file.path(),
+            None,
+            range.start as u64..range.end as u64,
+            &ExportCancellation::default(),
+        )
+        .unwrap();
+        let reference = &expected[2 * range.start..2 * range.end.min(end)];
+        for (i, (actual, wanted)) in read
+            .samples
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(reference.as_chunks::<2>().0)
+            .enumerate()
+        {
+            assert_eq!(actual, wanted, "{filter} at frame {}", range.start + i);
+        }
+        assert_eq!(read.samples.len(), reference.len());
+        assert_eq!(read.source_frames, (range.end > end).then_some(end as u64));
+    }
+    if gap != 0 {
+        assert_eq!(playback(file.path()), playback(steady.path()));
+    }
+}
+
+#[test]
+fn negative_drift_crosses_the_jitter_limit_at_restart() {
+    assert_drifting_restart("setts=ts=TS-floor(TS/1320)", 0);
+}
+
+#[test]
+fn positive_drift_crosses_the_jitter_limit_at_restart() {
+    assert_drifting_restart("setts=ts=TS+floor(TS/1320)", 0);
+}
+
+#[test]
+fn negative_drift_does_not_hide_an_earlier_gap_at_restart() {
+    assert_drifting_restart(r"setts=ts=TS+gte(TS\,1000)*30-floor(TS/1250)", 1_440);
+}
+
+#[test]
+fn positive_drift_does_not_move_an_earlier_gap_at_restart() {
+    assert_drifting_restart(r"setts=ts=TS+gte(TS\,1000)*30+floor(TS/1250)", 1_440);
+}
+
+// A second short edit only needs preroll and its own packets.
+fn cached_edit(path: &Path, start: u64) -> Vec<f32> {
+    let mut packets = 0;
+    packet_index::tests::hooked(
+        move |point| {
+            if point == packet_index::tests::Point::Packet {
+                packets += 1;
+                assert!(packets < 500, "decoded the prefix for a cached seek");
+            }
+        },
+        || {
+            read_positioned_stereo(
+                path,
+                None,
+                start..start + 960,
+                &ExportCancellation::default(),
+            )
+            .unwrap()
+            .samples
+        },
+    )
+}
+
+#[test]
+fn gradual_timestamp_drift_does_not_break_a_continuous_run() {
+    crate::initialize_ffmpeg().unwrap();
+    let steady = GeneratedMedia::ffmpeg(
+        "spectral-drift",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.25+0.05*(random(0)-0.5):s=48000:n=960:d=135",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    let read = |path: &Path| {
+        read_positioned_stereo(
+            path,
+            None,
+            124 * 48_000..136 * 48_000,
+            &ExportCancellation::default(),
+        )
+        .unwrap()
+    };
+    let expected = read(steady.path());
+    let check_cached_seek = |path: &Path| {
+        let late = cached_edit(path, 124 * 48_000);
+        assert_eq!(late, expected.samples[..1_920]);
+    };
+    check_cached_seek(steady.path());
+    for drift in ["1.0008", "0.9992"] {
+        let filter = format!("setts=ts=TS*{drift}");
+        let drifting = copied(steady.path(), &[], &["-bsf:a", &filter], "mkv");
+        let actual = read(drifting.path());
+        assert_eq!(actual.source_frames, Some(135 * 48_000));
+        assert!(actual.samples == expected.samples, "{drift}");
+        check_cached_seek(drifting.path());
+    }
+}
+
+#[test]
+fn negative_drift_longer_than_preroll_does_not_create_silence() {
+    crate::initialize_ffmpeg().unwrap();
+    let file = GeneratedMedia::ffmpeg(
+        "spectral-long-drift",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.25:s=8000:n=160:d=1352",
+            "-c:a",
+            "pcm_s16le",
+            "-bsf:a",
+            "setts=ts=TS-floor(TS/1250)",
+            "-cluster_time_limit",
+            "1",
+        ],
+        "mkv",
+    );
+    // The packet timestamp is now 1.08 seconds behind the sound.
+    let start = 1_350 * 48_000;
+    let late = read_positioned_stereo(
+        file.path(),
+        None,
+        start..start + 960,
+        &ExportCancellation::default(),
+    )
+    .unwrap();
+    assert_eq!(late.samples.len(), 1_920);
+    assert!(late.samples.iter().all(|sample| *sample > 0.1));
+    assert_eq!(late.samples, cached_edit(file.path(), start));
+}
+
+#[test]
+fn a_filter_tail_can_straddle_the_seek_boundary() {
+    crate::initialize_ffmpeg().unwrap();
+    let mut samples = vec![0.0; 30 * 44_100 + 9];
+    samples[30 * 44_100] = 1.0;
+    samples[30 * 44_100 + 8] = -1.0;
+    let file = GeneratedMedia::from_bytes(
+        "spectral-boundary",
+        "wav",
+        &crate::test_support::wav_f32(&samples, 44_100, 1),
+    );
+    let boundary = 30 * 48_000;
+    let read = |range| {
+        read_positioned_stereo(file.path(), None, range, &ExportCancellation::default()).unwrap()
+    };
+    let whole = read(0..boundary + 100);
+    assert_eq!(whole.source_frames, Some(boundary + 10));
+    let tail = read(boundary - 1..boundary + 100);
+    assert_eq!(tail.source_frames, whole.source_frames);
+    assert_eq!(tail.samples, whole.samples[2 * (30 * 48_000 - 1)..]);
+    assert!(tail.samples[2] > 0.5);
+    assert!(tail.samples[20] < -0.4);
+    assert_eq!(read(boundary..boundary + 1).samples, tail.samples[2..4]);
+}
+
+/// An unplaceable packet at 35s must not prevent editing through 32s.
+fn check_later_overlap(codec: &str, filter: &str) {
+    crate::initialize_ffmpeg().unwrap();
+    let clean = GeneratedMedia::ffmpeg(
+        "spectral-overlap",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            r"aevalsrc=0.37*sin(2*PI*(150*t+3*t*t))|-0.21*sin(2*PI*230*t):s=48000:n=1920:d=37",
+            "-c:a",
+            codec,
+        ],
+        "mkv",
+    );
+    let remux = |stamps: &str| {
+        copied(
+            clean.path(),
+            &[],
+            &["-bsf:a", stamps, "-cluster_time_limit", "1"],
+            "mkv",
+        )
+    };
+    let reference = remux("setts=ts=TS");
+    let damaged = remux(filter);
+    let read = |path: &Path, seconds: u64| {
+        let start = seconds * 48_000;
+        read_positioned_stereo(
+            path,
+            None,
+            start..start + 48_000,
+            &ExportCancellation::default(),
+        )
+    };
+    for second in [2, 31] {
+        let expected = read(reference.path(), second).unwrap();
+        let actual = read(damaged.path(), second).unwrap();
+        assert_eq!(expected.samples.len(), 96_000);
+        assert!(expected.samples.iter().any(|sample| sample.abs() > 0.1));
+        assert!(actual.samples == expected.samples, "{codec} at {second}");
+        assert_eq!(actual.source_frames, None);
+    }
+    let valid = read(reference.path(), 35).unwrap();
+    assert_eq!(valid.samples.len(), 96_000);
+    assert!(valid.samples.iter().any(|sample| sample.abs() > 0.1));
+    let Err(MediaError::Backend(reason)) = read(damaged.path(), 35) else {
+        panic!("the ambiguous edit must be refused for {codec}");
+    };
+    assert!(
+        reason.contains("Cannot determine audio sample position"),
+        "{reason}"
+    );
+    // A refusal at the overlap cannot invalidate the earlier read.
+    assert!(
+        read(damaged.path(), 31).unwrap().samples == read(reference.path(), 31).unwrap().samples,
+        "{codec} at 31 seconds after an ambiguous read"
+    );
+}
+
+#[test]
+fn later_timestamp_overlap_does_not_reject_an_earlier_pcm_edit() {
+    check_later_overlap("pcm_s16le", r"setts=ts=TS-30*gte(TS\,35000)");
+}
+
+#[test]
+fn later_timestamp_overlap_does_not_reject_an_earlier_compressed_edit() {
+    check_later_overlap("aac", r"setts=ts=TS-max(0\,min(50\,(TS-35000)/2))");
+}
+
+#[test]
+fn a_backward_stamp_can_dispute_sound_inside_the_previous_packet() {
+    crate::initialize_ffmpeg().unwrap();
+    let clean = GeneratedMedia::ffmpeg(
+        "spectral-backward-stamp",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            r"aevalsrc=0.37*sin(2*PI*(150*t+3*t*t))|-0.21*sin(2*PI*230*t):s=48000:n=4800:d=37",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    for (overlap, stamps) in [
+        (35_000_u64, r"setts=ts=TS-90*gte(TS\,35000)"),
+        (500_u64, r"setts=ts=TS-90*gte(TS\,500)"),
+    ] {
+        let damaged = copied(
+            clean.path(),
+            &[],
+            &["-bsf:a", stamps, "-cluster_time_limit", "1"],
+            "mkv",
+        );
+        let read = |path: &Path, range| {
+            read_positioned_stereo(path, None, range, &ExportCancellation::default())
+        };
+        // The next packet contradicts the preceding one over 90 ms.
+        let boundary = (overlap - 90) * 48;
+        let safe = boundary - 480..boundary;
+        let original = read(clean.path(), safe.clone()).unwrap();
+        assert_eq!(original.samples.len(), 960);
+        assert!(original.samples.iter().any(|sample| sample.abs() > 0.1));
+        let actual = read(damaged.path(), safe).unwrap();
+        assert!(
+            actual.samples == original.samples,
+            "lost the unambiguous prefix"
+        );
+        for range in [
+            boundary + 10 * 48..boundary + 40 * 48 + 2047,
+            boundary..boundary + 1,
+            boundary - 1..boundary + 1,
+        ] {
+            let valid = read(clean.path(), range.clone()).unwrap();
+            assert_eq!(valid.samples.len() as u64, 2 * (range.end - range.start));
+            let Err(MediaError::Backend(reason)) = read(damaged.path(), range.clone()) else {
+                panic!("the conflicting samples must be refused at {range:?}");
+            };
+            assert!(
+                reason.contains("Cannot determine audio sample position"),
+                "{reason}"
+            );
+        }
     }
 }

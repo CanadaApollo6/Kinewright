@@ -197,8 +197,21 @@ fn resampled_recording_uses_the_same_decoded_clock_as_the_legacy_clip() {
     let mut doc = one_clip_document(media.path(), fps, 5);
     let settings = parity_settings(fps);
     let legacy = crate::export::mix_audio(&doc, &settings).unwrap();
-    let n = usize::try_from(frames).unwrap() * 2;
-    assert!(n <= legacy.len() && n > 18_000);
+    assert_eq!(frames, 9600);
+    let positioned =
+        read_positioned_stereo(media.path(), None, 0..9601, &ExportCancellation::default())
+            .unwrap();
+    assert_eq!(positioned.source_frames, Some(9600));
+    let pairs = positioned.samples.as_chunks::<2>().0;
+    assert_eq!(pairs.len(), 9600);
+    let prefix = 9583;
+    assert_eq!(legacy.len(), 2 * 9600);
+    check_pcm(&legacy[..2 * prefix], &positioned.samples[..2 * prefix]);
+    assert!(legacy[2 * prefix..].iter().all(|&x| x == 0.0));
+    for &[left, right] in &pairs[prefix..] {
+        assert!(left * right < 0.0);
+        assert_eq!(left.to_bits(), (-right).to_bits());
+    }
     edit(
         &mut doc,
         1,
@@ -206,22 +219,11 @@ fn resampled_recording_uses_the_same_decoded_clock_as_the_legacy_clip() {
             decoded_frames: frames,
         },
     );
-    assert_eq!(
-        crate::export::mix_audio(&doc, &settings).unwrap(),
-        legacy[..n]
-    );
+    let converted = crate::export::mix_audio(&doc, &settings).unwrap();
+    check_pcm(&converted, &positioned.samples);
     edit(&mut doc, 1, AudioEdit::Split { at: 3333 });
     let split = crate::export::mix_audio(&doc, &settings).unwrap();
-    assert_eq!(split.len(), n);
-    let difference = split
-        .iter()
-        .zip(&legacy)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
-    assert!(
-        difference <= 1.0e-6,
-        "resampled split differs by {difference}"
-    );
+    check_pcm(&split, &positioned.samples);
 }
 
 #[test]
