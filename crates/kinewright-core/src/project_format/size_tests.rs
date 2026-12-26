@@ -367,7 +367,6 @@ fn keyed_crops_follow_or_are_listed() {
     }
 }
 
-/// A square inset stays square: its crop changes by as much as the frame does.
 #[test]
 fn only_animated_shape_dimensions_qualify_the_size_as_a_first_frame() {
     use crate::{SHAPE_FILL, SHAPE_HEIGHT, SHAPE_OUTLINE_WIDTH, SHAPE_WIDTH};
@@ -390,6 +389,40 @@ fn only_animated_shape_dimensions_qualify_the_size_as_a_first_frame() {
     assert!(!changes(arrow, SHAPE_HEIGHT, [3000, 4000]));
 }
 
+#[test]
+fn the_size_report_includes_a_shapes_reframe_and_its_moving_focus() {
+    // A square taken from the 1920x1080 frame stretches 432 pixels to
+    // 768. The first focus puts its centre 192 source pixels to the right.
+    let reframe = effect(
+        "reframe",
+        &[
+            ("target_aspect_basis_points", 10_000),
+            ("focus_x_percent", 75),
+        ],
+    );
+    let focus = keyed(reframe, "focus_x_basis_points", [4000, 6100]);
+    let clip = at_start(
+        1,
+        ClipContent::Shape(ShapeKind::Rectangle),
+        0,
+        vec![effect("shape", &[]), focus],
+    );
+    let document = stack(vec![clip]);
+    document.validate().unwrap();
+    let change = size_change(&document, (3840, 2160), false);
+    let [placed] = change.placed.as_slice() else {
+        panic!("missing shape")
+    };
+    assert_eq!(placed.size, [[768, 432], [1536, 864]]);
+    assert_eq!(placed.position, [[341, 0], [683, 0]]);
+    assert!(placed.moves);
+    assert_eq!(
+        layer_places(&document, &BTreeSet::from([ClipId(1)]))[&ClipId(1)],
+        (placed.position[0], placed.size[0])
+    );
+}
+
+/// A square inset stays square: its crop changes by as much as the frame does.
 #[test]
 fn an_inset_keeps_its_shape() {
     let sizes = effect(

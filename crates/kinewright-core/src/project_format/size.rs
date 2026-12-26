@@ -348,7 +348,7 @@ impl Layer<'_> {
     fn placed(&self, after: &Clip, carried: Option<&Carried>) -> Option<PlacedLayer> {
         let views = [self.clip, after].map(|clip| View::of(clip, TimeCode::ZERO));
         let moves = moves(self.clip)
-            || shape_changes_size(self.clip)
+            || shape_placement_changes(self.clip)
             || carried.is_some_and(|carried| carried.moves);
         if !moves
             && !matches!(self.clip.content, ClipContent::Shape(_))
@@ -618,8 +618,12 @@ fn varies(curve: &crate::AutomationCurve) -> bool {
 
 /// Only the transform is passed on to children.
 fn moves(clip: &Clip) -> bool {
+    changes(clip, "transform")
+}
+
+fn changes(clip: &Clip, name: &str) -> bool {
     (clip.effects.iter())
-        .filter(|effect| effect.name == "transform" && may_apply(effect))
+        .filter(|effect| effect.name == name && may_apply(effect))
         .any(|effect| {
             effect
                 .keyframes
@@ -629,8 +633,9 @@ fn moves(clip: &Clip) -> bool {
         })
 }
 
-/// Match the two dimensions reported by `ShapeLook::size_in` at frame zero.
-fn shape_changes_size(clip: &Clip) -> bool {
+/// The crop moves the drawing within its layer. Its size comes from
+/// the two dimensions that `ShapeLook::size_in` reports at frame zero.
+fn shape_placement_changes(clip: &Clip) -> bool {
     let ClipContent::Shape(kind) = clip.content else {
         return false;
     };
@@ -639,11 +644,12 @@ fn shape_changes_size(clip: &Clip) -> bool {
     } else {
         crate::SHAPE_HEIGHT
     };
-    crate::shape_effect(clip).is_some_and(|look| {
-        [crate::SHAPE_WIDTH, height]
-            .iter()
-            .any(|&name| look.keyframes.get(name).is_some_and(varies))
-    })
+    changes(clip, "reframe")
+        || crate::shape_effect(clip).is_some_and(|look| {
+            [crate::SHAPE_WIDTH, height]
+                .iter()
+                .any(|&name| look.keyframes.get(name).is_some_and(varies))
+        })
 }
 
 fn may_apply(effect: &Effect) -> bool {
@@ -721,6 +727,16 @@ struct View {
     focus: [f64; 2],
 }
 
+impl Clip {
+    /// The top left and size of the source region that Reframe shows at
+    /// clip-local frame `at`, as fractions of the source width and height.
+    /// Pass the width divided by the height of the uncropped picture.
+    #[must_use]
+    pub fn reframe_window(&self, at: TimeCode, source_aspect: f64) -> ([f64; 2], [f64; 2]) {
+        View::of(self, at).window(source_aspect)
+    }
+}
+
 impl View {
     /// `at` is a frame of the clip.
     fn of(clip: &Clip, at: TimeCode) -> Self {
@@ -786,9 +802,14 @@ impl View {
             _ => None,
         };
         let frame = pixels(frame);
-        // Without its crop, the picture is the whole layer.
-        let view = Self { crop: None, ..self };
-        let whole = carrier.after(view.map(1.0, frame));
+        // A shape is measured by the drawing inside the layer. Other
+        // pictures are measured by the layer that the crop fills.
+        let map = if drawn.is_some() {
+            self.map(frame[0] / frame[1], frame)
+        } else {
+            Self { crop: None, ..self }.map(1.0, frame)
+        };
+        let whole = carrier.after(map);
         (whole.apply([0.5; 2]).map(rounded), {
             let lengths = whole.lengths();
             let scaled = drawn.map_or(lengths, |drawn| {
@@ -798,15 +819,21 @@ impl View {
         })
     }
 
-    /// From a picture of this shape, 0 to 1 each way, to pixels from the middle
-    /// of a frame.
-    fn map(&self, picture: f64, frame: [f64; 2]) -> Affine {
-        // The part of the picture the crop leaves, and where it starts.
-        let crop = self.crop.unwrap_or(picture);
+    fn window(&self, picture: f64) -> ([f64; 2], [f64; 2]) {
+        let Some(crop) = self.crop.filter(|_| picture.is_finite() && picture > 0.0) else {
+            return ([0.0; 2], [1.0; 2]);
+        };
         let part = [(crop / picture).min(1.0), (picture / crop).min(1.0)];
         let start = [0, 1].map(|axis| {
             (self.focus[axis] - part[axis] / 2.0).clamp(0.0, (1.0 - part[axis]).max(0.0))
         });
+        (start, part)
+    }
+
+    /// From a picture of this shape, 0 to 1 each way, to pixels from the middle
+    /// of a frame.
+    fn map(&self, picture: f64, frame: [f64; 2]) -> Affine {
+        let (start, part) = self.window(picture);
         let (sin, cos) = self.rotation.sin_cos();
         let [x, y] = [0, 1].map(|axis| self.scale[axis] * frame[axis] / part[axis]);
         let turn = [[x * cos, -y * sin], [x * sin, y * cos]];
