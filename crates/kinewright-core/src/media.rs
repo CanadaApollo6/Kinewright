@@ -673,6 +673,27 @@ pub struct WorkingProof {
     pub metadata: WorkingProofMetadata,
 }
 
+/// One HDR source read by an SDR working proof. Counts cover the native
+/// decoded raster before scaling, cropping, compositing or ROI selection.
+/// Pixel counts use `decoded_pixels` as their denominator. Channel counts
+/// use three times that many RGB samples.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InputTransformReport {
+    pub asset: AssetId,
+    /// Requested position on the source clock, including a freeze's held frame.
+    pub source_frame: TimeCode,
+    pub decoded_pixels: u64,
+    /// Negative PQ signal channels set to zero before transfer decoding.
+    pub below_black_channels: u64,
+    /// Channels above the resolved input EETF source ceiling.
+    pub clipped_channels: u64,
+    /// Pixels compressed to fit the Rec.709 gamut.
+    pub compressed_pixels: u64,
+    /// Pixels whose luminance was clamped during gamut fitting.
+    pub clamped_luma_pixels: u64,
+}
+
 /// The input and reference interval measured by an HDR working proof.
 #[derive(
     Debug,
@@ -2636,6 +2657,22 @@ pub trait Analysis: Send + Sync {
     ) -> Result<WorkingProof, MediaError> {
         Err(MediaError::NotImplemented)
     }
+    /// Report the HDR inputs converted to SDR in this proof render, once per
+    /// asset and requested source frame, including conversions with zero counts.
+    /// An empty list means no conversions ran. Backends without measurement
+    /// return the ordinary proof and `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a media error if the proof or its requested measurement fails.
+    fn working_proof_with_inputs_for_document(
+        &self,
+        document: Arc<Document>,
+        at: TimeCode,
+    ) -> Result<(WorkingProof, Option<Vec<InputTransformReport>>), MediaError> {
+        self.working_proof_for_document(document, at)
+            .map(|proof| (proof, None))
+    }
     /// Render a working proof and measure the HDR stages evaluated in that
     /// same render. An empty list means no stages ran, including on SDR.
     /// Backends without measurement return the ordinary proof and `None`.
@@ -3772,6 +3809,12 @@ mod tests {
         assert_eq!(
             analysis
                 .working_proof_for_document(Arc::clone(&document), TimeCode::ZERO)
+                .err(),
+            Some(MediaError::NotImplemented)
+        );
+        assert_eq!(
+            analysis
+                .working_proof_with_inputs_for_document(Arc::clone(&document), TimeCode::ZERO)
                 .err(),
             Some(MediaError::NotImplemented)
         );
