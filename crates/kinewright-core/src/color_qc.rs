@@ -26,6 +26,7 @@
 //! every angle is centidegrees, every `Y'CbCr` excursion is hundredths of a
 //! delivery code, and PSNR is hundredths of a dB. No CC6 API returns a float.
 
+pub mod hdr;
 pub mod nodes;
 
 use schemars::JsonSchema;

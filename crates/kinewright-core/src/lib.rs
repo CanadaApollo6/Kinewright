@@ -162,8 +162,8 @@ pub use color_qc::{
     SKIN_MIN_CHROMA_MILLIONTHS, SKIN_PATCH_HUE_CENTIDEGREES, SkinDiagnostics,
     YCBCR_CHROMA_LEGAL_HIGH, YCBCR_CHROMA_OFFSET, YCBCR_CHROMA_SPAN, YCBCR_LUMA_LEGAL_HIGH,
     YCBCR_LUMA_OFFSET, YCBCR_LUMA_SPAN, YCbCrLegalReport, YCbCrLegalSource,
-    attach_node_contributions, bt709_limited_ycbcr, encode_bt709_delivery, measure_color_qc, nodes,
-    validate_node_budget,
+    attach_node_contributions, bt709_limited_ycbcr, encode_bt709_delivery, hdr as hdr_qc,
+    measure_color_qc, nodes, validate_node_budget,
 };
 pub use command::{
     Command, CommandToken, CoreDisconnected, Event, Query, QueryResult, TimelineRevision,
