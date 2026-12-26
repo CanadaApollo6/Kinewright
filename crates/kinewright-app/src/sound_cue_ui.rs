@@ -36,6 +36,7 @@ struct Planned {
     target: TimeCode,
     settings: Settings,
     plan: Result<Plan, String>,
+    verification: Option<Measurement>,
 }
 
 /// The open dialog. It belongs to one timeline of one project, and its target
@@ -106,6 +107,10 @@ impl Measurement {
         }
     }
 
+    fn recording(&self) -> Option<&Recording> {
+        self.result.as_ref()?.as_ref().ok()
+    }
+
     fn poll(&mut self) {
         if self.result.is_none() {
             self.result = match self.reply.try_recv() {
@@ -123,6 +128,7 @@ impl Measurement {
 enum Action {
     Stay,
     Cancel,
+    Verify,
     Place,
 }
 
@@ -206,10 +212,16 @@ impl KinewrightApp {
                 action = dialog.show(ui, &document, asset, target, blocked.as_deref());
             });
         match action {
-            Action::Stay => self.sound_cue_dialog = Some(dialog),
-            Action::Cancel => {}
-            Action::Place => self.place_sound_cue(dialog, &asset.name),
+            Action::Stay => {}
+            Action::Cancel => return,
+            Action::Verify => {
+                if let Some(planned) = &mut dialog.planned {
+                    planned.verification = Some(Measurement::start(session, asset, ctx.clone()));
+                }
+            }
+            Action::Place => return self.place_sound_cue(dialog, &asset.name),
         }
+        self.sound_cue_dialog = Some(dialog);
     }
 
     /// Send the plan on screen as one undo step. The revision gate refuses it
@@ -254,6 +266,7 @@ impl SoundCueDialog {
             document: Arc::clone(document),
             target,
             settings,
+            verification: None,
             plan: {
                 let cue = Cue {
                     asset: self.asset,
@@ -352,16 +365,58 @@ impl SoundCueDialog {
                 }
             }
         };
-        ui.separator();
+        self.placement_buttons(ui, ready)
+    }
+
+    fn placement_buttons(&mut self, ui: &mut egui::Ui, ready: bool) -> Action {
         let mut action = Action::Stay;
+        let mut checking = false;
+        if ready
+            && let Some(check) = self
+                .planned
+                .as_mut()
+                .and_then(|plan| plan.verification.as_mut())
+        {
+            check.poll();
+            let preview = self.measurement.as_ref().and_then(Measurement::recording);
+            match &check.result {
+                None => checking = true,
+                Some(Err(error)) => {
+                    ui.colored_label(color::STATUS_DANGER, error);
+                }
+                Some(Ok(sound))
+                    if preview.is_some_and(|prior| {
+                        prior.stream() == sound.stream() && prior.samples() == sound.samples()
+                    }) =>
+                {
+                    checking = true;
+                    action = Action::Place;
+                }
+                Some(Ok(_)) => {
+                    ui.colored_label(color::STATUS_DANGER, "The recording has changed.");
+                }
+            }
+        }
+        ui.separator();
         ui.horizontal(|ui| {
-            let place = ui.add_enabled(ready, egui::Button::new("Place sound"));
+            let place = ui.add_enabled(ready && !checking, egui::Button::new("Place sound"));
             record_strip_rect("sound_cue_place", place.rect);
             if place.clicked() {
-                action = Action::Place;
+                action = if self.settings.exact {
+                    Action::Verify
+                } else {
+                    Action::Place
+                };
             }
-            if ui.button("Cancel").clicked() {
+            let cancel = ui.button("Cancel");
+            record_strip_rect("sound_cue_cancel", cancel.rect);
+            if cancel.clicked() {
                 action = Action::Cancel;
+            } else if cancel.is_pointer_button_down_on() {
+                action = Action::Stay;
+            }
+            if checking {
+                ui.spinner();
             }
         });
         action
@@ -372,7 +427,7 @@ impl SoundCueDialog {
         let samples = self
             .measurement
             .as_ref()
-            .and_then(|job| job.result.as_ref()?.as_ref().ok())
+            .and_then(Measurement::recording)
             .map(Recording::samples);
         let last_sample = file_samples(asset).saturating_sub(1);
         let longest_fade =

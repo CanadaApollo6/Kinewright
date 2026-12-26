@@ -176,6 +176,31 @@ impl Bench {
     }
 
     fn place(&mut self) {
+        self.press_place();
+        self.finish_place();
+    }
+
+    fn place_signal(&self) -> ExportCancellation {
+        self.planned().verification.as_ref().unwrap().cancel.clone()
+    }
+
+    fn finish_place(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self
+            .app
+            .sound_cue_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.planned.as_ref()?.verification.as_ref())
+            .is_some_and(|check| check.result.is_none())
+        {
+            self.dialog_frame();
+            assert!(Instant::now() < deadline, "placement never finished");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.settle();
+    }
+
+    fn press_place(&mut self) {
         self.click("sound_cue_place", |app, ui| {
             app.show_sound_cue_dialog(ui.ctx());
         });
@@ -552,6 +577,86 @@ fn place_sound_rechecks_the_wav_and_accepts_the_original_again() {
     let audio = clips[0].sample_audio().unwrap();
     assert_eq!(audio.at + 2_304, 104_000);
     assert_eq!(audio.source, 0..48_013);
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(bench.app.focused().document, before);
+}
+
+fn ready_sample(bench: &mut Bench) {
+    bench.settings().exact = true;
+    bench.await_plan();
+    assert!(bench.planned().plan.is_ok());
+}
+
+#[test]
+fn a_revision_change_or_cancel_during_place_discards_the_pending_click() {
+    let (mut bench, _file) = measured_bench();
+    ready_sample(&mut bench);
+    let grant = bench.app.focused().legacy_media().unwrap();
+    let hold = grant.hold_work();
+    bench.press_place();
+    hold.wait(1);
+    let signal = bench.place_signal();
+    bench.app.send_operation(Operation::AddMarker {
+        marker: Marker {
+            id: MarkerId(1),
+            position: TimeCode(10),
+            label: "Marker".into(),
+            color_token: 0,
+        },
+    });
+    bench.settle();
+    bench.dialog_frame();
+    assert!(signal.is_cancelled());
+    drop(hold);
+    bench.await_plan();
+    assert_eq!(bench.app.focused().document.markers.len(), 1);
+    assert!(sounds(bench.app.focused().view()).is_empty());
+
+    let hold = grant.hold_work();
+    bench.press_place();
+    hold.wait(1);
+    let signal = bench.place_signal();
+    bench.click("sound_cue_cancel", |app, ui| {
+        app.show_sound_cue_dialog(ui.ctx());
+    });
+    assert!(bench.app.sound_cue_dialog.is_none());
+    assert!(signal.is_cancelled());
+    drop(hold);
+    bench.settle();
+    assert!(sounds(bench.app.focused().view()).is_empty());
+}
+
+#[test]
+fn placement_in_a_shot_rechecks_the_recording_and_playhead_after_the_click() {
+    use kinewright_media::test_support::wav_f32;
+    let (mut bench, file) = measured_bench();
+    open_new_shot(&mut bench);
+    bench.app.open_sound_cue_dialog(SOUND);
+    ready_sample(&mut bench);
+    let before = bench.app.focused().document.clone();
+    let original = std::fs::read(file.path()).unwrap();
+    let hold = bench.app.focused().legacy_media().unwrap().hold_work();
+    bench.press_place();
+    hold.wait(1);
+    std::fs::write(file.path(), wav_f32(&vec![0.5; 48_013], 48_000, 1)).unwrap();
+    drop(hold);
+    bench.finish_place();
+    assert_eq!(bench.app.focused().document, before);
+    std::fs::write(file.path(), original).unwrap();
+
+    bench.press_place();
+    let signal = bench.place_signal();
+    bench.app.focused_mut().position = TimeCode(1);
+    bench.dialog_frame();
+    assert!(signal.is_cancelled());
+    bench.settle();
+    assert_eq!(bench.app.focused().document, before);
+    bench.place();
+    let clips = sounds(bench.app.focused().view());
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips[0].sample_audio().unwrap().at, 1_600);
+    assert_eq!(bench.app.focused().document.tracks, before.tracks);
     bench.app.undo();
     bench.settle();
     assert_eq!(bench.app.focused().document, before);
