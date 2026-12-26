@@ -91,7 +91,7 @@ impl Measurements {
                 invalid = Some(invalid.map_or(draw.layer, |first| first.min(draw.layer)));
                 continue;
             }
-            let counts = slot[4..].chunks_exact(NODE_BYTES);
+            let counts = slot[4..].as_chunks::<NODE_BYTES>().0;
             for (&(effect, kind), counts) in draw.nodes.iter().zip(counts) {
                 let (qualifier, transform) = counts.split_at(STAGE_BYTES);
                 let mut record = |stage, bins: &[u8]| {
