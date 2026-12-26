@@ -662,13 +662,18 @@ fn placement_in_a_shot_rechecks_the_recording_and_playhead_after_the_click() {
     assert_eq!(bench.app.focused().document, before);
 }
 
-#[test]
-fn a_verified_placement_cannot_resume_after_comparison() {
+fn suspended_measurement(compared: bool) {
     let (mut bench, file) = measured_bench();
+    bench.settle();
     ready_sample(&mut bench);
     bench.press_place();
+    let plan = bench.planned();
+    assert_eq!(plan.target, bench.app.focused().position);
+    assert!(Arc::ptr_eq(&plan.document, bench.app.focused().view()));
     // A/B advances the generation and suspends the dialog until review ends.
-    bench.app.branch_review_generation += 1;
+    if compared {
+        bench.app.branch_review_generation += 1;
+    }
     let dialog = bench.app.sound_cue_dialog.as_mut().unwrap();
     let check = dialog
         .planned
@@ -682,15 +687,25 @@ fn a_verified_placement_cannot_resume_after_comparison() {
     check.result = Some(reply);
     let signal = check.cancel.clone();
     let original = std::fs::read(file.path()).unwrap();
-    std::fs::write(file.path(), vec![0_u8; original.len()]).unwrap();
+    if compared {
+        std::fs::write(file.path(), vec![0_u8; original.len()]).unwrap();
+    }
     bench.dialog_frame();
     bench.settle();
-    assert!(signal.is_cancelled());
-    assert!(sounds(bench.app.focused().view()).is_empty());
-    assert!(bench.app.sound_cue_dialog.is_some());
-    std::fs::write(file.path(), original).unwrap();
-    bench.app.open_sound_cue_dialog(SOUND);
-    ready_sample(&mut bench);
-    bench.place();
+    if compared {
+        assert!(signal.is_cancelled());
+        assert!(sounds(bench.app.focused().view()).is_empty());
+        assert!(bench.app.sound_cue_dialog.is_some());
+        std::fs::write(file.path(), original).unwrap();
+        bench.app.open_sound_cue_dialog(SOUND);
+        ready_sample(&mut bench);
+        bench.place();
+    }
     assert_eq!(sounds(bench.app.focused().view()).len(), 1);
+}
+
+#[test]
+fn a_verified_placement_cannot_resume_after_comparison() {
+    suspended_measurement(false);
+    suspended_measurement(true);
 }
