@@ -185,9 +185,7 @@ impl DecodeInput {
         let source = source
             .filter(|source| Arc::ptr_eq(&source.0, &cursor.source))
             .ok_or(kinewright_core::MediaError::OwnedMediaOperationUnavailable)?;
-        source
-            .first_picture(video, cursor.cancel.clone())
-            .map_err(media_io_error)
+        source.first_picture(video, cursor).map_err(media_io_error)
     }
     pub(crate) fn video(
         &mut self,
@@ -311,10 +309,17 @@ pub struct CertifiedIdentity {
     pub table_sha256: [u8; 32],
 }
 
+struct PictureOrigin {
+    codec: ffmpeg::codec::Id,
+    time_base: ffmpeg::Rational,
+    timestamp: i64,
+}
+
 struct Source {
     read_authority: Option<ReadAuthority>,
     file: File,
     verified_identity: OnceLock<memo::FileIdentity>,
+    picture_origins: [OnceLock<PictureOrigin>; MAX_CERTIFIED_STREAMS],
     certified_stamp: memo::FileStamp,
     failure: Mutex<Option<OwnedIoError>>,
     identity: CertifiedIdentity,
@@ -499,6 +504,7 @@ impl CertifiedSource {
                 certified_stamp: memo::FileStamp::of_file(&file)?,
                 file,
                 verified_identity: OnceLock::new(),
+                picture_origins: [const { OnceLock::new() }; MAX_CERTIFIED_STREAMS],
                 failure: Mutex::new(None),
                 identity: CertifiedIdentity {
                     source_sha256,
@@ -852,15 +858,47 @@ impl CertifiedSource {
         })
     }
 
-    // An independent cursor keeps the admitted stamps and queued audio intact.
+    // A second decoder can exceed the shared budget while picture and
+    // sound are open together. Keep just the verified stamp on this pin.
     fn first_picture(
         &self,
         video: &ffmpeg::Stream<'_>,
-        cancel: Option<Arc<AtomicBool>>,
+        reader: &VerifiedCursor,
     ) -> Result<i64, OwnedIoError> {
         let index = video.index();
         self.check_selected(index, true)?;
-        let mut cursor = self.cursor_with_cancellation(cancel)?;
+        let slot = self
+            .0
+            .picture_origins
+            .get(index)
+            .ok_or_else(|| decoder_error("missing selected video stream"))?;
+        if let Some(origin) = slot.get() {
+            self.check_read_authority().map_err(authority_error)?;
+            if reader.interrupted {
+                return Err(OwnedIoError::TemporarilyUnavailable);
+            }
+            if let Some(error) = &reader.failure {
+                return Err(error.clone());
+            }
+            if reader
+                .cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+                || kinewright_core::AgentCancel::current()
+                    .is_some_and(|cancel| cancel.is_cancelled())
+            {
+                return Err(OwnedIoError::Cancelled);
+            }
+            self.check_quarantine()?;
+            self.verify_unchanged()?;
+            if origin.codec != video.parameters().id() || origin.time_base != video.time_base() {
+                return Err(decoder_error("selected picture changed"));
+            }
+            return Ok(origin.timestamp);
+        }
+
+        // An independent cursor keeps the admitted stamps and queued audio intact.
+        let mut cursor = self.cursor_with_cancellation(reader.cancel.clone())?;
         cursor.picture_budget = Some(PictureBudget {
             bytes: 8 * CHUNK_BYTES,
             packets: 512,
@@ -878,10 +916,17 @@ impl CertifiedSource {
         let mut decoder = self.video_decoder(index, input)?;
         let frame = decoder.next_frame();
         decoder.input.check_uninterrupted()?;
-        frame?
+        let timestamp = frame?
             .filter(|frame| !frame.is_corrupt() && !frame.has_decode_errors())
             .and_then(|frame| frame.timestamp())
-            .ok_or_else(|| decoder_error("missing first picture timestamp"))
+            .ok_or_else(|| decoder_error("missing first picture timestamp"))?;
+        self.verify_unchanged()?;
+        let _ = slot.set(PictureOrigin {
+            codec: video.parameters().id(),
+            time_base: video.time_base(),
+            timestamp,
+        });
+        Ok(timestamp)
     }
 
     pub fn open_video(

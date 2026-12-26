@@ -1192,3 +1192,30 @@ fn certified_matroska_counts_early_audio_with_hd_picture_open() {
 fn certified_matroska_opens_hd_picture_with_early_audio_playing() {
     check_hd_preroll(true);
 }
+
+#[test]
+fn certified_matroska_rechecks_permission_and_cancellation_for_a_known_picture() {
+    let file = picture_preroll("32x32", 1, 48_000, 960);
+    let lease = interruption_tests::Lease::default();
+    let source = lease
+        .source(file.path())
+        .with_selected_streams(Some(0), Some(1))
+        .unwrap();
+    let cancel = ExportCancellation::default();
+    let input = crate::owned_io::DecodeInput::open(&source, cancel.shared_signal()).unwrap();
+    let video = input.stream(0).unwrap();
+    let start = || input.picture_start(&video, Some(&source));
+    for _ in 0..2 {
+        lease.go_away(0, 1);
+        assert_eq!(start(), Err(MediaError::MediaReadTemporarilyUnavailable));
+        assert!(lease.was_missed());
+        assert_eq!(start(), Ok(1000));
+    }
+    let audio_only = source.only_audio(1).unwrap();
+    assert!(input.picture_start(&video, Some(&audio_only)).is_err());
+    let agent = kinewright_core::AgentCancel::default();
+    agent.cancel();
+    assert_eq!(agent.scope(start), Err(MediaError::Cancelled));
+    cancel.cancel();
+    assert_eq!(start(), Err(MediaError::Cancelled));
+}
