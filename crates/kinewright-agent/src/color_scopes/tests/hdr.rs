@@ -455,3 +455,89 @@ fn empty_frames_do_not_invent_black_or_hide_visible_frames() {
         "empty_scope_population"
     );
 }
+
+#[test]
+fn empty_hdr_roi_keeps_the_full_moving_matte_coverage() {
+    let mut document = matte_scope_document();
+    document.color_context = ColorContext::hdr_rec2020();
+    let mut proof = working(1.0);
+    proof.image.width = 4;
+    proof.image.height = 2;
+    proof.image.pixels = [1., 1., 1., 1.].repeat(8);
+    let analysis = StubAnalysis {
+        working: BTreeMap::from([(TimeCode(0), Ok(proof.clone())), (TimeCode(1), Ok(proof))]),
+        coverage_by_frame: BTreeMap::from([
+            (
+                TimeCode(0),
+                raster_4x2(|x, _| [u8::from(x == 3), 0, 0, 255]),
+            ),
+            (TimeCode(1), raster_4x2(|x, _| [u8::from(x < 2), 0, 0, 255])),
+        ]),
+        ..Default::default()
+    };
+    let value = scopes(
+        &document,
+        &analysis,
+        json!({
+            "frames":[0,1], "include_grids":false,
+            "matte_region":{"clip_id":1,"effect_id":1},
+            "roi":{"x":0.0,"y":0.0,"width":0.5,"height":1.0}
+        }),
+    )
+    .unwrap();
+    let samples = &value["sample_results"];
+    assert_eq!(samples[0]["code"], "empty_scope_population");
+    assert!(samples[0]["statistics"].is_null());
+    assert_eq!(samples[1]["metadata"]["visible_pixel_count"], 4);
+    for (frame, covered) in [(0, 2), (1, 4)] {
+        let sample = &samples[frame];
+        assert_eq!(sample["matte_region"]["clip"], 1);
+        assert_eq!(sample["matte_region"]["effect"], 1);
+        assert_eq!(sample["matte_region"]["covered_pixel_count"], covered);
+        assert_eq!(sample["covered_pixel_count"], covered);
+        assert_eq!(
+            sample["matte_threshold"],
+            kinewright_core::MATTE_SCOPE_THRESHOLD
+        );
+    }
+}
+
+#[test]
+fn match_checks_the_rendered_layers_of_both_shots() {
+    let analysis = StubAnalysis {
+        frames: BTreeMap::from([(TimeCode(0), image())]),
+        ..Default::default()
+    };
+    let args = serde_json::from_value(
+        json!({"expected_revision":7,"reference_clip_id":1,"candidate_clip_ids":[2]}),
+    )
+    .unwrap();
+    for index in [0, 1] {
+        let mut doc = two_shot_document();
+        let mut overlay = doc.tracks[0].clone();
+        overlay.id = kinewright_core::TrackId(2);
+        overlay.clips = vec![overlay.clips[index].clone()];
+        overlay.clips[0].id = ClipId(3);
+        overlay.clips[0].asset = AssetId(3);
+        let mut hdr = doc.media_pool[0].clone();
+        hdr.id = AssetId(3);
+        hdr.path = "overlay.mp4".into();
+        hdr.color_description = kinewright_core::ColorDescription::youtube_hlg();
+        doc.media_pool.push(hdr);
+        doc.tracks.push(overlay);
+        let mut doc = Arc::new(doc);
+        let result = plan_shot_match(&doc, TimelineRevision(7), &analysis, &args);
+        let error = result.err().expect("HDR plate entered an SDR shot match");
+        assert_eq!(error.code(), "scope_incomparable");
+        assert_eq!(error.details()["asset_id"], 3);
+        assert_eq!(error.details()["clip_id"], 3);
+        assert!(
+            editor_plan(&doc, &analysis)
+                .unwrap_err()
+                .contains("SDR footage")
+        );
+        Arc::make_mut(&mut doc).tracks[1].clips[0].enabled = false;
+        plan_shot_match(&doc, TimelineRevision(7), &analysis, &args).unwrap();
+        editor_plan(&doc, &analysis).unwrap();
+    }
+}
