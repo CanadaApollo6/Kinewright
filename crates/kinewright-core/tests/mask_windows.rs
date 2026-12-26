@@ -307,17 +307,6 @@ fn a_track_follows_one_window_and_keeps_it_from_being_removed() {
     );
 }
 
-#[test]
-fn a_followed_single_shape_is_detached_before_it_holds_windows() {
-    let mut document = document(mask(&[]));
-    follow(MotionTarget::Mask).apply(&mut document).unwrap();
-    assert_eq!(
-        set("window_count", 1).apply(&mut document),
-        Err(OpError::LinkedColourWindows)
-    );
-    assert_eq!(document.motion_tracks["Subject"].followers.len(), 1);
-}
-
 fn convert(document: &mut Document) {
     for operation in mask_window_conversion(CLIP, effect(document), LENGTH) {
         operation.apply(document).unwrap();
@@ -462,28 +451,179 @@ fn converted_keys_keep_their_timing() {
     document.validate().unwrap();
 }
 
-/// Values that windows left behind before they were taken away must not turn
-/// up again. A saved project can hold them.
-#[test]
-fn a_new_first_window_starts_without_an_older_ones_leavings() {
-    let mut document = document(mask(&[("window_count", 1)]));
+/// The window values a mask still stores, by value or by keys.
+fn window_values(effect: &Effect) -> Vec<&str> {
+    (effect.parameters.keys())
+        .chain(effect.keyframes.keys())
+        .map(String::as_str)
+        .filter(|name| {
+            *name == "combine_token" || (name.starts_with("window") && *name != "window_count")
+        })
+        .collect()
+}
+
+/// A mask of two windows with values on both, one of them keyed.
+fn two_windows() -> Document {
+    let mut document = document(mask(&[("window_count", 2), ("width_percent", 40)]));
     for (name, value) in [
-        ("window0_rotation_centidegrees", 4_500),
         ("window0_invert", 1),
+        ("window1_rotation_centidegrees", 4_500),
         ("combine_token", 1),
     ] {
         set(name, value).apply(&mut document).unwrap();
-        set_keys(name, keys(&[(0, value)], KeyframeInterpolation::Hold))
-            .apply(&mut document)
-            .unwrap();
     }
-    set("window_count", 0).apply(&mut document).unwrap();
+    let moving = keys(&[(0, 100), (9, 900)], KeyframeInterpolation::Linear);
+    set_keys("window1_center_x_basis_points", moving)
+        .apply(&mut document)
+        .unwrap();
+    document
+}
+
+fn key_edit(at: i64, value: Option<i64>) -> Operation {
+    let (clip, effect, name) = (CLIP, EffectId(1), "window_count".to_owned());
+    match value {
+        Some(value) => Operation::UpsertEffectKeyframe {
+            clip,
+            effect,
+            name,
+            key: keys(&[(at, value)], KeyframeInterpolation::Hold).keyframes[0],
+        },
+        None => Operation::RemoveEffectKeyframe {
+            clip,
+            effect,
+            name,
+            at: TimeCode(at),
+        },
+    }
+}
+
+/// Whichever edit takes the last window away takes its values along, so the
+/// mask can be added again and new windows start clean.
+#[test]
+fn the_last_window_takes_every_window_value_with_it() {
+    let hold = KeyframeInterpolation::Hold;
+    let clear = Operation::ClearEffectKeyframes {
+        clip: CLIP,
+        effect: EffectId(1),
+        name: "window_count".into(),
+    };
+    for (way, last) in [
+        // A count of 0 with no keys, then the ways keys can end at 0.
+        (vec![], set("window_count", 0)),
+        (
+            vec![
+                set_keys("window_count", keys(&[(0, 2)], hold)),
+                set("window_count", 0),
+            ],
+            clear,
+        ),
+        (
+            vec![
+                set_keys("window_count", keys(&[(0, 2)], hold)),
+                set("window_count", 0),
+            ],
+            set_keys("window_count", keys(&[(0, 0), (9, 0)], hold)),
+        ),
+        (
+            vec![
+                set_keys("window_count", keys(&[(4, 1)], hold)),
+                set("window_count", 0),
+            ],
+            key_edit(4, Some(0)),
+        ),
+        (
+            vec![
+                set_keys("window_count", keys(&[(0, 0), (4, 1)], hold)),
+                set("window_count", 0),
+            ],
+            key_edit(4, None),
+        ),
+        (
+            vec![set_keys("window_count", keys(&[(0, 0)], hold))],
+            key_edit(0, None),
+        ),
+    ] {
+        let mut document = two_windows();
+        for operation in &way {
+            operation.apply(&mut document).unwrap();
+            // While a value or a key shows a window, they all stay.
+            assert_eq!(window_values(effect(&document)).len(), 4, "{operation:?}");
+        }
+        last.apply(&mut document).unwrap();
+        let bare = effect(&document).clone();
+        assert_eq!(window_values(&bare), Vec::<&str>::new(), "{last:?}");
+        assert_eq!(bare.static_integer_parameter("width_percent"), Some(40));
+        let mut other = self::document(mask(&[]));
+        let again = Effect {
+            id: EffectId(2),
+            ..bare
+        };
+        Operation::AddEffect {
+            clip: CLIP,
+            effect: again,
+        }
+        .apply(&mut other)
+        .unwrap();
+    }
+}
+
+/// A project can hold window values its mask never shows. They change nothing
+/// until windows appear, and then they are gone, all four windows' alike.
+#[test]
+fn windows_never_start_with_values_left_behind() {
+    let left_behind = {
+        let mut document = document(mask(&[("width_percent", 40)]));
+        let mask = &mut document.tracks[0].clips[0].effects[0];
+        for name in [
+            "window0_rotation_centidegrees",
+            "window1_invert",
+            "window3_feather_basis_points",
+            "combine_token",
+        ] {
+            mask.parameters.insert(name.into(), ParamValue::Integer(1));
+            let curve = keys(&[(0, 1)], KeyframeInterpolation::Hold);
+            mask.keyframes.insert(name.into(), curve);
+        }
+        document.validate().unwrap();
+        document
+    };
+    assert_eq!(mask_windows(effect(&left_behind)), None);
+    let raise = keys(&[(0, 0), (9, 4)], KeyframeInterpolation::Hold);
+    for raised in [set("window_count", 4), set_keys("window_count", raise)] {
+        let mut document = left_behind.clone();
+        raised.apply(&mut document).unwrap();
+        assert_eq!(window_values(effect(&document)), Vec::<&str>::new());
+    }
+    let mut document = left_behind;
     convert(&mut document);
-    for frame in [0, 50] {
-        let params = mask_windows(&effect(&document).evaluated_at(TimeCode(frame))).unwrap();
-        let window = params.windows[0];
-        assert_eq!(window.rotation_cd, 0);
-        assert!(!window.is_inverted() && !params.intersects());
+    let left: Vec<_> = (window_values(effect(&document)).into_iter())
+        .filter(|name| !name.starts_with("window0_"))
+        .collect();
+    assert_eq!(left, Vec::<&str>::new());
+    let window = mask_windows(effect(&document)).unwrap().windows[0];
+    assert_eq!((window.rotation_cd, window.half_width_bp), (0, 2_000));
+}
+
+/// A track holds on to its window: no edit that would take it away is made,
+/// and the values stay as they were.
+#[test]
+fn a_followed_window_and_its_values_stay() {
+    let mut document = two_windows();
+    follow(MotionTarget::MaskWindow { window: 1 })
+        .apply(&mut document)
+        .unwrap();
+    let hold = KeyframeInterpolation::Hold;
+    // Keys may hide it, the count beneath them keeps it.
+    set_keys("window_count", keys(&[(4, 0)], hold))
+        .apply(&mut document)
+        .unwrap();
+    let linked = document.clone();
+    for operation in [set("window_count", 0), key_edit(4, None)] {
+        assert_eq!(
+            operation.apply(&mut document),
+            Err(OpError::LinkedColourWindows)
+        );
+        assert_eq!(document, linked);
     }
 }
 
@@ -574,10 +714,26 @@ fn a_copied_mask_brings_no_window_values_it_does_not_show() {
     let copied = &document.clip(ClipId(2)).unwrap().effects[0];
     assert!(copied.keyframes.is_empty(), "{copied:?}");
     assert_eq!(copied.parameters, effect(&document).parameters);
+
+    // Keys a mask held without showing them stay hidden under copied windows.
+    let hidden = &mut document.tracks[0].clips[1].effects[0];
+    (hidden.keyframes).insert(name.into(), keys(&[(0, 10)], hold));
+    set("window_count", 1).apply(&mut document).unwrap();
+    Operation::CopyClipAttributes {
+        from_clip: CLIP,
+        to_clip: ClipId(2),
+        names: None,
+        include_keyframes: false,
+    }
+    .apply(&mut document)
+    .unwrap();
+    let copied = &document.clip(ClipId(2)).unwrap().effects[0];
+    assert_eq!(copied.static_integer_parameter("window_count"), Some(1));
+    assert!(copied.keyframes.is_empty(), "{copied:?}");
 }
 
 #[test]
-fn a_followed_single_shape_gets_no_windows_by_keys_or_by_copying() {
+fn a_followed_single_shape_gets_no_windows() {
     let hold = KeyframeInterpolation::Hold;
     let mut document = document(mask(&[]));
     Operation::AddSolidClip {
@@ -601,6 +757,7 @@ fn a_followed_single_shape_gets_no_windows_by_keys_or_by_copying() {
     follow(MotionTarget::Mask).apply(&mut document).unwrap();
     let linked = document.clone();
     for operation in [
+        set("window_count", 1),
         set_keys("window_count", keys(&[(0, 0), (9, 1)], hold)),
         Operation::CopyClipAttributes {
             from_clip: ClipId(2),

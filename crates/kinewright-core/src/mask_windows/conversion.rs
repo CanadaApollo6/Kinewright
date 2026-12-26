@@ -6,7 +6,7 @@
 //! it in a straight line. Where one key to the next does not bring a window's
 //! value to where the shape was, keys are added in between.
 
-use super::{MASK_COMBINE_PARAMETER, MASK_WINDOW_COUNT_PARAMETER, WINDOW_NAMES, mask_window_reach};
+use super::{MASK_WINDOW_COUNT_PARAMETER, WINDOW_NAMES, mask_window_reach};
 use crate::{
     AutomationCurve, ClipId, Effect, Keyframe, KeyframeInterpolation,
     MATTE_WINDOW_HALF_EXTENT_MAX_BASIS_POINTS, MATTE_WINDOW_HALF_EXTENT_MIN_BASIS_POINTS,
@@ -345,7 +345,8 @@ pub fn mask_window_conversion(clip: ClipId, effect: &Effect, duration: TimeCode)
             name: name.to_owned(),
         })
     };
-    // The windows come first: Core takes a window's values only once it shows.
+    // The windows come first: Core takes a window's values only once it shows,
+    // and then drops those an older window left behind.
     let mut operations: Vec<_> = clear(MASK_WINDOW_COUNT_PARAMETER).into_iter().collect();
     operations.push(set(MASK_WINDOW_COUNT_PARAMETER, 1));
     let feather = || Source::new(effect, "feather_percent", 0, (0, 100));
@@ -365,7 +366,7 @@ pub fn mask_window_conversion(clip: ClipId, effect: &Effect, duration: TimeCode)
         switches: false,
     };
     let centre = |[value, _]: [i64; 2]| value * 100;
-    let [shape, x, y, width, height, turn, softness, inside_out] = WINDOW_NAMES[0];
+    let [shape, x, y, width, height, _, softness, _] = WINDOW_NAMES[0];
     for (name, recipe) in [
         (
             shape,
@@ -381,24 +382,16 @@ pub fn mask_window_conversion(clip: ClipId, effect: &Effect, duration: TimeCode)
         ),
     ] {
         operations.push(set(name, recipe.fixed()));
-        operations.extend(recipe.curve(duration).map_or_else(
-            || clear(name),
-            |curve| {
-                Some(Operation::SetEffectKeyframes {
+        operations.extend(
+            recipe
+                .curve(duration)
+                .map(|curve| Operation::SetEffectKeyframes {
                     clip,
                     effect: effect.id,
                     name: name.to_owned(),
                     curve,
-                })
-            },
-        ));
-    }
-    // Left behind by windows this mask had before, these would show again.
-    for name in [turn, inside_out, MASK_COMBINE_PARAMETER] {
-        if effect.parameters.contains_key(name) {
-            operations.push(set(name, 0));
-        }
-        operations.extend(clear(name));
+                }),
+        );
     }
     operations.extend(SINGLE_SHAPE_KEYS.into_iter().filter_map(clear));
     operations

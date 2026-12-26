@@ -185,12 +185,24 @@ pub(crate) fn unused_window_value(effect: &Effect) -> Option<&str> {
         .map(String::as_str)
 }
 
+/// Settle a mask whose window count was written: its last window takes every
+/// window value with it, and a first one starts without any left behind.
+pub(crate) fn settle_window_count(before: &Effect, after: &mut Effect) {
+    if after.name == "mask" && (mask_window_reach(before) == 0 || mask_window_reach(after) == 0) {
+        remove_window_values(after);
+    }
+}
+
 /// Take the window values off a mask that never shows a window.
 pub fn drop_unused_mask_windows(effect: &mut Effect) {
     if effect.name == "mask" && mask_window_reach(effect) == 0 {
-        effect
-            .parameters
-            .retain(|name, _| !belongs_to_windows(name));
-        effect.keyframes.retain(|name, _| !belongs_to_windows(name));
+        remove_window_values(effect);
     }
+}
+
+fn remove_window_values(effect: &mut Effect) {
+    effect
+        .parameters
+        .retain(|name, _| !belongs_to_windows(name));
+    effect.keyframes.retain(|name, _| !belongs_to_windows(name));
 }

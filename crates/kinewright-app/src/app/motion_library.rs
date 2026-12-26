@@ -564,6 +564,12 @@ mod tests {
         let ops = preset(shown, false).plan(&doc, clip, true).unwrap();
         apply_batch(&mut doc, &ops).unwrap();
         assert_eq!(names(&doc), ["combine_token", "invert", "window_count"]);
+
+        // Saved keys that show no window take the old windows' keys away.
+        let none = mask(&[("window_count", 0)]);
+        let ops = preset(none, false).plan(&doc, clip, true).unwrap();
+        apply_batch(&mut doc, &ops).unwrap();
+        assert_eq!(names(&doc), ["invert", "window_count"]);
     }
 
     #[test]

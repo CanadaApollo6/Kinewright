@@ -5,8 +5,9 @@
 //! names changed.
 
 use kinewright_core::{
-    MASK_COMBINE_PARAMETER, MASK_INVERT_PARAMETER, MASK_WINDOW_COUNT_PARAMETER, effect_descriptor,
-    mask_window_conversion, mask_window_parameter_names, mask_window_reach, mask_windows,
+    MASK_COMBINE_PARAMETER, MASK_INVERT_PARAMETER, MASK_WINDOW_COUNT_PARAMETER,
+    drop_unused_mask_windows, effect_descriptor, mask_window_conversion,
+    mask_window_parameter_names, mask_window_reach, mask_windows,
 };
 
 use super::{
@@ -64,6 +65,7 @@ pub(crate) fn windowed(
 ) -> (Vec<Operation>, Effect) {
     let operations = mask_window_conversion(clip, effect, duration);
     let mut effect = effect.clone();
+    drop_unused_mask_windows(&mut effect);
     for operation in &operations {
         match operation {
             Operation::SetEffectParam { name, value, .. } => {

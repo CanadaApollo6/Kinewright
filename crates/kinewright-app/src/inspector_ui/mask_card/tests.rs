@@ -218,6 +218,26 @@ fn an_old_mask_keeps_its_card_until_a_window_is_added() {
     assert_eq!(moved.value_at(TimeCode(20)), Some(8_000));
 }
 
+/// The handles on a single shape are those of the window it becomes, whatever
+/// window values an older project left on it.
+#[test]
+fn a_single_shape_shows_the_window_it_becomes() {
+    let mut document = document(&[("width_percent", 50)]);
+    let mask = &mut document.tracks[0].clips[0].effects[0];
+    for name in ["window0_rotation_centidegrees", "combine_token"] {
+        (mask.parameters).insert(name.to_owned(), ParamValue::Integer(1));
+    }
+    let mask = mask.clone();
+    let (at, length) = (TimeCode(0), TimeCode(200));
+    let shown = shown_windows(CLIP, &mask, at, length);
+    for operation in windowed(CLIP, &mask, length).0 {
+        operation.apply(&mut document).unwrap();
+    }
+    let becomes = &document.clip(CLIP).unwrap().effects[0];
+    assert_eq!(Some(shown), mask_windows(becomes));
+    assert_eq!((shown.windows[0].rotation_cd, shown.combine_token), (0, 0));
+}
+
 #[test]
 fn a_switch_with_keys_is_keyed_at_the_playhead_and_holds() {
     let mut bench = Bench::new(&[("window_count", 1)]);

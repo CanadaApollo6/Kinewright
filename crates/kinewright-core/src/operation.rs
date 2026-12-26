@@ -4541,6 +4541,11 @@ fn set_effect_param(
             .parameters
             .insert(name.to_owned(), value.clone());
         check_followed_windows(doc, clip_id, effect, &prospective)?;
+        if effect.name == "mask" {
+            crate::mask_windows::settle_window_count(effect, &mut prospective);
+            doc.tracks[track_index].clips[clip_index].effects[effect_index] = prospective;
+            return Ok(());
+        }
     }
     if crate::classify_color_node(effect) == Some(crate::ColorNodeKind::Curves) {
         let mut prospective = effect.clone();
@@ -4625,6 +4630,7 @@ fn set_effect_keyframes(
     if name == crate::MASK_WINDOW_COUNT_PARAMETER && effect.name == "mask" {
         let before = effect.clone();
         effect.keyframes.insert(name.to_owned(), curve);
+        crate::mask_windows::settle_window_count(&before, effect);
         let after = effect.clone();
         return check_followed_windows(doc, clip_id, &before, &after);
     }
@@ -4660,7 +4666,11 @@ fn clear_effect_keyframes(
             name: name.to_owned(),
         });
     }
+    let before = (name == crate::MASK_WINDOW_COUNT_PARAMETER).then(|| effect.clone());
     effect.keyframes.remove(name);
+    if let Some(before) = before {
+        crate::mask_windows::settle_window_count(&before, effect);
+    }
     Ok(())
 }
 
@@ -4777,7 +4787,11 @@ fn remove_effect_keyframe(
         clear_effect_keyframes(doc, clip_id, effect_id, name)?;
     } else {
         curve.reanchor_motion(clip_duration);
+        let before = (name == crate::MASK_WINDOW_COUNT_PARAMETER).then(|| effect.clone());
         effect.keyframes.insert(name.to_owned(), curve);
+        if let Some(before) = before {
+            crate::mask_windows::settle_window_count(&before, effect);
+        }
     }
     Ok(())
 }
@@ -4880,7 +4894,9 @@ fn copy_clip_attributes(
             let keyframes = if include_keyframes {
                 effect.keyframes.clone()
             } else {
-                result[index].keyframes.clone()
+                let mut kept = result[index].clone();
+                crate::drop_unused_mask_windows(&mut kept);
+                kept.keyframes
             };
             let mut copied = Effect {
                 id,
