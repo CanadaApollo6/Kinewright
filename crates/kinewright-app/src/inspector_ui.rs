@@ -10609,6 +10609,14 @@ mod tests {
             Some((MatteTarget::new(clip.id, effect.id), 1))
         );
         assert!(edits.operations().is_empty());
+
+        let node = MatteTarget::new(clip.id, effect.id);
+        let (mut app, _engine) = crate::app::in1_tests::in1_harness(document.clone());
+        app.focused_mut().selected_clip = Some(node.clip);
+        app.submit_inspector_edits(edits);
+        app.assert_tracking_setup(node, 1);
+        assert_eq!(*app.focused().document, document);
+        crate::app::in1_tests::in1_shutdown(&mut app);
     }
 
     #[test]

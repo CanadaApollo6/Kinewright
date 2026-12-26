@@ -338,3 +338,152 @@ fn cancel_and_range_changes_discard_even_a_queued_reply() {
         assert!(progress.is_cancelled());
     }
 }
+
+#[test]
+fn tracking_discards_the_review_if_the_viewer_loses_its_window() {
+    use crate::app::in1_tests::{in1_harness, in1_shutdown, in1_silence_media_events};
+    use kinewright_core::{AutomationCurve, Keyframe, KeyframeInterpolation, ParamValue};
+    let source = cc7_tracked_source();
+    let media = FfmpegMediaEngine::legacy_fixture().unwrap();
+    let mut document = single_clip_document(media.probe(source.path()).unwrap());
+    let operations = cc7_canonical_operations(Cc7Scenario::TrackedSecondary);
+    apply_batch(&mut document, &operations[..1]).unwrap();
+    let effect = &mut document.tracks[0].clips[0].effects[0];
+    effect
+        .parameters
+        .insert("matte_window_count".into(), ParamValue::Integer(2));
+    let count = AutomationCurve {
+        motion: None,
+        keyframes: [(0, 2), (20, 1)]
+            .into_iter()
+            .map(|(at, value)| Keyframe {
+                at: TimeCode(at),
+                value,
+                interpolation: KeyframeInterpolation::Hold,
+                tangent_in: 0,
+                tangent_out: 0,
+            })
+            .collect(),
+    };
+    effect.keyframes.insert("matte_window_count".into(), count);
+    document.validate().unwrap();
+    let (mut app, _engine) = in1_harness(document.clone());
+    in1_silence_media_events(&mut app);
+    let node = MatteTarget::new(ClipId(1), EffectId(1));
+    app.focused_mut().selected_clip = Some(node.clip);
+    app.focused_mut().position = TimeCode(0);
+    app.matte_overlay.report_expanded(node);
+    app.matte_overlay.select_window(1, 2);
+    app.open_window_tracking(node, 1);
+    let original = app.window_tracking.take().expect("track W1").target;
+    assert_eq!(original.window, 1);
+    app.focused_mut().position = TimeCode(15);
+    assert!(original.current(&app.window_target().unwrap()));
+    let (mut pending, progress, reply) = waiting(original);
+    pending.range.last = 15;
+    let State::Busy(worker) = &mut pending.state else {
+        unreachable!()
+    };
+    worker.range = pending.range;
+    reply
+        .send(Ok(Reply::Apply(operations[1..].to_vec())))
+        .unwrap();
+    app.window_tracking = Some(pending);
+    app.focused_mut().position = TimeCode(20);
+    let seen = MatteParams::from_effect(
+        &document.tracks[0].clips[0].effects[0].evaluated_at(TimeCode(20)),
+    );
+    assert_eq!(seen.window_count, 1);
+    assert_eq!(
+        app.matte_overlay.selected_window(seen.window_count),
+        Some(0)
+    );
+    let status = app.status.clone();
+    let ctx = egui::Context::default();
+    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        app.show_window_tracking(ui.ctx())
+    });
+    assert!(app.window_tracking.is_none());
+    assert_eq!(app.status, status, "a hidden window received an edit");
+    assert_eq!(app.window_target().unwrap().window, 0);
+    assert!(progress.is_cancelled());
+    assert_eq!(*app.focused().document, document);
+    in1_shutdown(&mut app);
+}
+
+#[test]
+fn tracking_never_uses_an_isolated_black_frame_from_a_removed_matte() {
+    use kinewright_core::{MatteChannel, TrackId, TrackMatte};
+    let source = cc7_tracked_source();
+    let media = FfmpegMediaEngine::legacy_fixture().unwrap();
+    let mut document = single_clip_document(media.probe(source.path()).unwrap());
+    let mut matte = document.tracks[0].clone();
+    matte.id = TrackId(2);
+    matte.clips[0].id = ClipId(2);
+    document.tracks.push(matte);
+    let operations = cc7_canonical_operations(Cc7Scenario::TrackedSecondary);
+    apply_batch(&mut document, &operations[..1]).unwrap();
+    document.tracks[0].clips[0].track_matte = Some(TrackMatte {
+        track: TrackId(2),
+        channel: MatteChannel::Alpha,
+        invert: false,
+    });
+    document.validate().unwrap();
+    let proposal = matte_tracking::plan(
+        &document,
+        &media,
+        ClipId(1),
+        EffectId(1),
+        0,
+        Range {
+            first: 0,
+            last: 32,
+            step: 4,
+        },
+        &TrackingProgress::default(),
+    );
+    match proposal {
+        Ok(plan) => panic!(
+            "fitted masked footage to centres {:?}",
+            plan.samples
+                .iter()
+                .map(|s| (s.window.center_x_bp, s.confidence))
+                .collect::<Vec<_>>()
+        ),
+        Err(error) => assert!(error.to_lowercase().contains("track matte"), "{error}"),
+    }
+}
+
+#[test]
+fn portrait_window_defaults_fit_the_thumbnail_review_budget() {
+    let source = cc7_tracked_source();
+    let media = FfmpegMediaEngine::legacy_fixture().unwrap();
+    let mut document = single_clip_document(media.probe(source.path()).unwrap());
+    let operations = cc7_canonical_operations(Cc7Scenario::TrackedSecondary);
+    apply_batch(&mut document, &operations[..1]).unwrap();
+    document.media_pool[0].duration = TimeCode(596);
+    document.duration = TimeCode(596);
+    document.tracks[0].clips[0].source_range.end = document.duration;
+    document.resolution = (1080, 2400);
+    document.validate().unwrap();
+    let dialog = Dialog::new(target(Arc::new(document)), TimeCode::ZERO).unwrap();
+    assert_eq!((dialog.range.first, dialog.range.last), (0, 595));
+    assert!(
+        dialog.range.samples() * 256 * 568 * 4 <= 64 * 1024 * 1024,
+        "default captures {} thumbnails",
+        dialog.range.samples()
+    );
+    assert_eq!(dialog.range.step, 6);
+}
+
+impl KinewrightApp {
+    pub(crate) fn assert_tracking_setup(&self, node: MatteTarget, window: u8) {
+        let dialog = self
+            .window_tracking
+            .as_ref()
+            .expect("the Inspector opened tracking");
+        assert_eq!(dialog.target.node, node);
+        assert_eq!(dialog.target.window, window);
+        assert!(matches!(dialog.state, State::Setup));
+    }
+}
