@@ -122,7 +122,9 @@ fn a_shared_master_limiter_hears_the_frame_bus_before_the_recording_edge() {
         // An under-ceiling recording also pads the EQ bus by 5 ms.
         let shot = &mut doc.composites[0];
         let recording = shot.tracks[1].id;
-        shot.audio_mix.buses.push(part_b_bus(2, vec![recording.0], limiter()));
+        shot.audio_mix
+            .buses
+            .push(part_b_bus(2, vec![recording.0], limiter()));
         doc.validate().unwrap();
         check_seeks(&doc, rate, &expected, &[0, 1]);
     }
@@ -192,5 +194,22 @@ fn shared_eq_does_not_duplicate_the_recording_tail_across_different_gains() {
             cut.tracks[0].clips[0].audio_gain_tenth_db = -60;
             check_seeks(&cut, rate, &expected, &[0, 1]);
         }
+    }
+}
+
+#[test]
+fn a_gain_on_the_wrapper_preserves_the_inner_bus_release() {
+    for (rate, edge, _) in [CUT_44100, CUT_96000] {
+        let loud_end = usize::try_from(1599 * rate / 48_000).unwrap();
+        let (_media, mut doc) = mixed_bed(rate, false, 0..loud_end);
+        route(&mut doc, &[0, 1], limiter());
+        wrap_audio(&mut doc, 2);
+        doc.composites[1].audio_mix.master.effects =
+            vec![audio_effect(3, "audio_gain", &[("gain_tenth_db", -60)])];
+        let mut expected = playback(&doc, 0, rate);
+        assert!((0.06..0.07).contains(&expected[2 * edge]));
+        expected[..2 * edge].fill(0.0);
+        trim(&mut doc, 1, 2);
+        check_seeks(&doc, rate, &expected, &[0, 1]);
     }
 }
