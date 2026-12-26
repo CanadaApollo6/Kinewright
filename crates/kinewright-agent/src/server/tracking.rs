@@ -11,6 +11,29 @@ use super::{
 };
 use base64::Engine as _;
 
+/// How a window that does not show where the tracking starts gets to be
+/// tracked, in the words of the tool that was called.
+fn hidden_window_recovery(effect: &Effect, shown: usize, for_mask: bool) -> &'static str {
+    let count = kinewright_core::window_count_parameter(&effect.name);
+    match (effect.name == "mask", effect.keyframes.contains_key(count)) {
+        (true, true) => {
+            "window_count has keys: start the range at a frame where they show the window, or key a higher count there with upsert_effect_keyframe."
+        }
+        (true, false) if shown == 0 && for_mask => {
+            "This mask is a single shape: leave window_index out to track it, or set window_count with set_effect_param and place the window first."
+        }
+        (true, false) => {
+            "Raise window_count with set_effect_param so the window renders, then track it."
+        }
+        (false, true) => {
+            "matte_window_count has keys: start the range at a frame where they show the window, or key a higher count there with upsert_effect_keyframe."
+        }
+        (false, false) => {
+            "Raise matte_window_count with plan_secondary_correction so the window renders, then track it."
+        }
+    }
+}
+
 impl KinewrightMcp {
     #[allow(clippy::too_many_lines)]
     pub(super) fn track_mask_region(
@@ -41,7 +64,7 @@ impl KinewrightMcp {
             )));
         }
         if let Some(window_index) = args.window_index {
-            return self.track_matte_window(&TrackMatteWindowArgs {
+            let args = TrackMatteWindowArgs {
                 expected_revision: None,
                 clip_id: args.clip_id,
                 effect_id: args.effect_id,
@@ -52,13 +75,8 @@ impl KinewrightMcp {
                 search_radius_percent: args.search_radius_percent,
                 max_width: args.max_width,
                 minimum_confidence_basis_points: None,
-            });
-        }
-        if effect.has_stored_mask_window(0) {
-            return Ok(error_text(format!(
-                "mask effect {} holds windows; name the one to track with window_index",
-                args.effect_id
-            )));
+            };
+            return self.track_window(&args, true);
         }
         let duration = match document.clip_duration(clip) {
             Ok(duration) => duration,
@@ -69,6 +87,14 @@ impl KinewrightMcp {
         if start < TimeCode::ZERO || end > duration || end <= start {
             return Ok(error_text(format!(
                 "tracking range {start}..{end} is outside clip-local range 0..{duration}"
+            )));
+        }
+        // What the clip shows where the tracking starts, whether the count is
+        // stored or has keys.
+        if kinewright_core::mask_windows(&effect.evaluated_at(start)).is_some() {
+            return Ok(error_text(format!(
+                "mask effect {} shows windows at clip-local frame {start}; name the one to track with window_index",
+                args.effect_id
             )));
         }
         let step = args.step_frames.unwrap_or(DEFAULT_TRACKING_STEP_FRAMES);
@@ -352,7 +378,9 @@ impl KinewrightMcp {
                 &serde_json::json!({
                     "field": "effect_id",
                     "observed": {"effect_id": args.effect_id.0, "name": effect.name},
-                    "allowed": crate::color_status::MATTE_CAPABLE_NODE_NAMES,
+                    "allowed": (crate::color_status::MATTE_CAPABLE_NODE_NAMES.into_iter())
+                        .chain(["mask", "chroma_key"])
+                        .collect::<Vec<_>>(),
                     "recovery_action": "Name a managed correction node with a matte, or a `mask` or `chroma_key` effect.",
                 }),
             ));
@@ -388,7 +416,7 @@ impl KinewrightMcp {
                     "field": "effect_id",
                     "observed": {"effect_id": args.effect_id.0, "clip_id": args.clip_id.0, "clip_local_frame": clip_local.0, "enabled": false},
                     "allowed": "a node enabled at the inspected frame",
-                    "recovery_action": "Re-enable the effect with SetEffectEnabled (or clear its disabling enabled_curve key), then inspect again.",
+                    "recovery_action": "Re-enable the effect with set_effect_enabled (or clear its disabling enabled_curve key), then inspect again.",
                 }),
             ));
         }
@@ -426,10 +454,19 @@ impl KinewrightMcp {
                             "node_kind": effect.name,
                             "active": inactive_reason.is_none(),
                             "inactive_reason": inactive_reason.map(kinewright_core::ColorNodeInactiveReason::as_str),
-                            "has_matte": matte.has_matte(),
+                            // A mask and a key always say what they keep.
+                            "has_matte": shapes_alpha || matte.has_matte(),
                         },
-                        "allowed": "an active matte-carrying colour node rendered by a backend that implements matte proofs",
-                        "recovery_action": "Enable the node's matte with plan_secondary_correction, clear its bypass, or retry once this build's renderer supports matte proofs; no coverage is invented here.",
+                        "allowed": if shapes_alpha {
+                            "the clip's last enabled effect of this kind, rendered by a backend that implements matte proofs"
+                        } else {
+                            "an active matte-carrying colour node rendered by a backend that implements matte proofs"
+                        },
+                        "recovery_action": if shapes_alpha {
+                            "A clip draws only its last enabled mask and its last enabled key: inspect that one, disable the later one with set_effect_enabled, or retry once this build's renderer supports matte proofs; no coverage is invented here."
+                        } else {
+                            "Enable the node's matte with plan_secondary_correction, clear its bypass, or retry once this build's renderer supports matte proofs; no coverage is invented here."
+                        },
                         "resolved_matte": resolved,
                     }),
                 ));
@@ -528,10 +565,20 @@ impl KinewrightMcp {
     ///
     /// Commits nothing: the two `SetEffectKeyframes` operations are returned
     /// as a prepared edit plan, exactly like `track_mask_region`.
-    #[allow(clippy::too_many_lines)]
     pub(super) fn track_matte_window(
         &self,
         args: &TrackMatteWindowArgs,
+    ) -> Result<CallToolResult, McpError> {
+        self.track_window(args, false)
+    }
+
+    /// Track one window for either tool. `for_mask` is `track_mask_region`,
+    /// whose caller cannot set a minimum confidence.
+    #[allow(clippy::too_many_lines)]
+    fn track_window(
+        &self,
+        args: &TrackMatteWindowArgs,
+        for_mask: bool,
     ) -> Result<CallToolResult, McpError> {
         let (revision, document) = self.snapshot()?;
         if let Some(expected) = args.expected_revision
@@ -672,7 +719,7 @@ impl KinewrightMcp {
                     "field": "effect_id",
                     "observed": {"effect_id": args.effect_id.0, "clip_id": args.clip_id.0, "first_disabled_frame": dark.0, "enabled": false},
                     "allowed": "a node enabled across the tracked range",
-                    "recovery_action": "Re-enable the effect with SetEffectEnabled (or clear its disabling enabled_curve keys), then track again.",
+                    "recovery_action": "Re-enable the effect with set_effect_enabled (or clear its disabling enabled_curve keys), then track again.",
                 }),
             ));
         }
@@ -690,12 +737,8 @@ impl KinewrightMcp {
                 &serde_json::json!({
                     "field": "window_index",
                     "observed": args.window_index,
-                    "allowed": {"max_active_index": matte.window_count.saturating_sub(1), "window_count": matte.window_count},
-                    "recovery_action": if mask {
-                        "Raise window_count with set_effect_param so the window renders, then track it."
-                    } else {
-                        "Raise matte_window_count with plan_secondary_correction so the window renders, then track it."
-                    },
+                    "allowed": {"max_active_index": matte.window_count.checked_sub(1), "window_count": matte.window_count},
+                    "recovery_action": hidden_window_recovery(effect, matte.window_count, for_mask),
                 }),
             ));
         }
@@ -804,15 +847,18 @@ impl KinewrightMcp {
                     tracked.observations.len()
                 ),
                 &serde_json::json!({
-                    "field": "minimum_confidence_basis_points",
+                    "field": if for_mask { "samples" } else { "minimum_confidence_basis_points" },
                     "observed": {
                         "surviving_samples": observations.len(),
                         "total_samples": tracked.observations.len(),
-                        "minimum_confidence_basis_points": minimum_confidence,
+                        (if for_mask { "needed_confidence_basis_points" } else { "minimum_confidence_basis_points" }): minimum_confidence,
                         "low_confidence_samples": low_confidence_samples,
                     },
                     "allowed": {"minimum_surviving_samples": MATTE_TRACK_MINIMUM_SAMPLES},
-                    "recovery_action": "Lower minimum_confidence_basis_points, shorten the tracked range, raise max_width, or set the window keyframes by hand; the tracker has no occlusion handling and will not invent a position it did not measure.",
+                    "recovery_action": format!(
+                        "{} the tracked range, raise max_width, or set the window keyframes by hand; the tracker has no occlusion handling and will not invent a position it did not measure.",
+                        if for_mask { "Shorten" } else { "Lower minimum_confidence_basis_points, shorten" }
+                    ),
                 }),
             ));
         }

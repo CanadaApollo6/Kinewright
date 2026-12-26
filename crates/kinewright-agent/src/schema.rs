@@ -876,7 +876,8 @@ fn effect_documentation() -> String {
 /// How a mask holds windows, once rather than for each of its 34 parameters.
 const MASK_WINDOW_DOCUMENTATION: &str = "; window_count=0..=4, neutral 0. 0 draws the one shape above. \
 1 to 4 draws window{j}_* for j=0..=3 instead, with the suffixes, ranges and neutrals of matte_window{j}_*, \
-joined by combine_token=0..=1, 0 union 1 intersection. invert turns the whole mask round. \
+joined by combine_token=0..=1, 0 union 1 intersection. They are refused while a mask has no windows, so set \
+window_count first. invert turns the whole mask round. \
 Only a clip's last enabled mask is drawn";
 
 /// Which of a key's parameters belong to which way of keying.

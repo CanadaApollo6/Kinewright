@@ -1,8 +1,8 @@
 use kinewright_core::{
     AutomationCurve, Clip, ClipContent, Document, Effect, EffectUniform, Keyframe,
     KeyframeInterpolation, MASK_WINDOW_COUNT_PARAMETER, MotionSample, TimeCode, TransitionShading,
-    effect_descriptor, mask_window_parameter_names, matte_window_parameter_names,
-    transition_descriptor, window_count_parameter,
+    effect_descriptor, mask_window_parameter_names, mask_window_reach,
+    matte_window_parameter_names, transition_descriptor, window_count_parameter,
 };
 
 pub(super) fn names(effect: &str, window: Option<u8>) -> Result<[&'static str; 2], String> {
@@ -57,7 +57,7 @@ pub(super) fn targets(clip: &Clip, local: TimeCode) -> Vec<super::Target> {
     let mut targets = Vec::new();
     for effect in &clip.effects {
         if Some(effect.id) == last_mask {
-            if !effect.has_stored_mask_window(0) {
+            if mask_window_reach(effect) == 0 {
                 targets.push(super::Target::Mask { effect: effect.id });
             }
             for window in 0..4 {
@@ -650,6 +650,12 @@ mod tests {
             .insert("window_count".into(), automation(&[(0, 2), (8, 1)]));
         assert!(bake(&windows, 0, Some(1), &samples).is_err());
         assert!(bake(&windows, 0, Some(0), &samples).is_ok());
+        // The single shape is not offered while keys bring windows in.
+        let mut keyed = clip(vec![mask(0)]);
+        keyed.effects[0]
+            .keyframes
+            .insert("window_count".into(), automation(&[(0, 0), (8, 1)]));
+        assert_eq!(targets(&keyed, TimeCode(5)), []);
         windows.effects.push(effect_mask(2));
         assert!(
             bake(&windows, 0, Some(0), &samples)

@@ -9816,6 +9816,56 @@ mod tests {
         }
     }
 
+    /// A mask or a key without a picture of what it keeps says how to get one:
+    /// nothing a colour node needs applies to it.
+    #[test]
+    fn inspect_grade_matte_advises_for_a_mask_and_a_key() {
+        let effect = |id, name: &str| Effect {
+            enabled: true,
+            enabled_curve: None,
+            id: EffectId(id),
+            name: name.to_owned(),
+            parameters: BTreeMap::new(),
+            keyframes: BTreeMap::new(),
+        };
+        let (service, _core) = matte_service_with(
+            None,
+            BTreeMap::new(),
+            vec![
+                effect(2, "mask"),
+                effect(3, "chroma_key"),
+                effect(4, "opacity"),
+            ],
+        );
+        let details = |id| {
+            let result = service
+                .inspect_grade_matte(&InspectGradeMatteArgs {
+                    expected_revision: None,
+                    clip_id: ClipId(1),
+                    effect_id: EffectId(id),
+                    timecode: TimeCode(10),
+                    include_image: Some(false),
+                })
+                .unwrap();
+            result.structured_content.unwrap()
+        };
+        for id in [2, 3] {
+            let refused = details(id);
+            assert_eq!(refused["code"], "matte_proof_unavailable", "{refused}");
+            let details = &refused["details"];
+            assert_eq!(details["observed"]["has_matte"], true, "{refused}");
+            let advice = details["recovery_action"].as_str().unwrap();
+            assert!(advice.contains("last enabled mask"), "{advice}");
+            for wrong in ["plan_secondary_correction", "bypass"] {
+                assert!(!details.to_string().contains(wrong), "{details}");
+            }
+        }
+        let allowed = details(4)["details"]["allowed"].to_string();
+        for name in ["mask", "chroma_key", "color_wheels"] {
+            assert!(allowed.contains(name), "{allowed}");
+        }
+    }
+
     /// MO1 R4: a disabled node has no coverage to inspect, even though it
     /// stores a matte — the refusal names re-enabling, not adding a matte.
     #[test]
@@ -10434,6 +10484,8 @@ mod tests {
         let hidden = hidden.structured_content.unwrap();
         assert_eq!(hidden["code"], "matte_window_not_active");
 
+        assert_eq!(hidden["details"]["allowed"]["max_active_index"], 1);
+
         let result = service.track_mask_region(&args(1)).unwrap();
         let structured = result.structured_content.clone().unwrap();
         assert_ne!(result.is_error, Some(true), "refused: {structured}");
@@ -10452,6 +10504,92 @@ mod tests {
             assert!((centre - subject).abs() <= 260, "{centre} for {subject}");
         }
         assert!(structured["prepared_edit_plan"]["plan_id"].is_number());
+    }
+
+    /// How many windows a mask has is read at the frame the tracking starts,
+    /// where keys on the count say it and the stored count does not. What is
+    /// advised is something `track_mask_region` or that mask can do.
+    #[test]
+    fn track_mask_region_reads_a_keyed_window_count() {
+        let mut mask = tracking_mask_effect([44, 50], [6, 11]);
+        let key = |at, value| Keyframe {
+            at: TimeCode(at),
+            value,
+            interpolation: KeyframeInterpolation::Hold,
+            tangent_in: 0,
+            tangent_out: 0,
+        };
+        mask.keyframes.insert(
+            "window_count".to_owned(),
+            AutomationCurve {
+                keyframes: vec![key(0, 2), key(20, 0)],
+                motion: None,
+            },
+        );
+        let frames = (0..60)
+            .map(|frame| {
+                (
+                    TimeCode(frame),
+                    transform_box_frame([140 + frame * 4 / 5, 90], 5),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let (service, _core) = transform_track_service(vec![mask], frames.clone());
+        let args = |window_index, start| TrackMaskArgs {
+            window_index,
+            start_local_frame: Some(TimeCode(start)),
+            ..mask_tracking_args()
+        };
+        let unnamed = service.track_mask_region(&args(None, 0)).unwrap();
+        assert_eq!(unnamed.is_error, Some(true), "{unnamed:?}");
+        assert!(format!("{unnamed:?}").contains("window_index"));
+        let single = service.track_mask_region(&args(None, 20)).unwrap();
+        assert_ne!(single.is_error, Some(true), "{single:?}");
+
+        let hidden = service.track_mask_region(&args(Some(0), 20)).unwrap();
+        let hidden = hidden.structured_content.unwrap();
+        assert_eq!(hidden["code"], "matte_window_not_active", "{hidden}");
+        assert!(hidden["details"]["allowed"]["max_active_index"].is_null());
+        let advice = hidden["details"]["recovery_action"].as_str().unwrap();
+        assert!(advice.contains("window_count has keys"), "{advice}");
+
+        let single = tracking_mask_effect([44, 50], [6, 11]);
+        let (service, _core) = transform_track_service(vec![single], frames);
+        let hidden = service.track_mask_region(&args(Some(0), 0)).unwrap();
+        let hidden = hidden.structured_content.unwrap();
+        let advice = hidden["details"]["recovery_action"].as_str().unwrap();
+        assert!(advice.contains("leave window_index out"), "{advice}");
+    }
+
+    /// `track_mask_region` takes no minimum confidence, so a window it cannot
+    /// follow is not blamed on one.
+    #[test]
+    fn track_mask_region_names_only_what_it_accepts() {
+        let mut mask = tracking_mask_effect([10, 10], [100, 100]);
+        mask.parameters
+            .insert("window_count".to_owned(), ParamValue::Integer(1));
+        let frames = (0..60)
+            .map(|frame| {
+                // White and black take turns: no sample is like the last one.
+                let mut image = matte_noise_frame(0);
+                image.pixels.fill(if frame / 10 % 2 == 0 { 255 } else { 0 });
+                (TimeCode(frame), image)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let (service, _core) = transform_track_service(vec![mask], frames);
+        let result = service.track_mask_region(&TrackMaskArgs {
+            window_index: Some(0),
+            ..mask_tracking_args()
+        });
+        let refused = result.unwrap().structured_content.unwrap();
+        assert_eq!(refused["code"], "tracking_confidence_too_low", "{refused}");
+        assert_eq!(refused["details"]["field"], "samples");
+        let advice = refused["details"]["recovery_action"].as_str().unwrap();
+        assert!(
+            !refused.to_string().contains("minimum_confidence"),
+            "{refused}"
+        );
+        assert!(advice.starts_with("Shorten the tracked range"), "{advice}");
     }
 
     /// CC5 §5.2 (a): at the identity transform the written mask centres are the
@@ -17855,7 +17993,7 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (526_135, 5_660),
+            (526_500, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
@@ -17863,7 +18001,7 @@ mod tests {
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 149_568,
+            registry_metrics.description_bytes, 149_933,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
