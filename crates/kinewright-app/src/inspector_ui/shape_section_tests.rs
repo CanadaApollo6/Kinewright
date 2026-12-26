@@ -391,3 +391,115 @@ fn an_easing_change_belongs_to_the_key_on_that_row() {
     click(&mut bench, hold);
     assert_eq!(fills(&bench, &[30])[0][1], 50);
 }
+
+fn sparse_fill(green: &[(i64, i64)]) -> Bench {
+    let mut bench = bench(ShapeKind::Rectangle, &[("fill_blue", 0)]);
+    key_channel(&mut bench, SHAPE_FILL[0], &[(20, 100)]);
+    key_channel_with_easing(
+        &mut bench,
+        SHAPE_FILL[1],
+        green,
+        KeyframeInterpolation::EaseIn,
+    );
+    bench.app.focused_mut().position = TimeCode(20);
+    bench.frame(Vec::new(), SECTION);
+    bench
+}
+
+#[test]
+fn adding_a_colour_key_after_an_ease_keeps_the_earlier_segment() {
+    let mut bench = sparse_fill(&[(0, 0), (40, 160)]);
+    bench.app.focused_mut().position = TimeCode(70);
+    bench.press(SHAPE_FILL[0], SECTION);
+    bench.settle();
+    assert_eq!(fills(&bench, &[30])[0][1], 90);
+    assert_eq!(key_frames(&bench)[1], [0, 40, 50]);
+    assert!(key_frames(&bench).iter().all(|keys| keys.contains(&50)));
+}
+
+#[test]
+fn editing_a_later_colour_row_keeps_the_earlier_segment() {
+    let mut bench = sparse_fill(&[(0, 0), (40, 160), (50, 200)]);
+    let swatch = bench.rects("color_key_value")[3];
+    click(&mut bench, swatch.center());
+    click(&mut bench, swatch.left_bottom() + egui::vec2(50.0, 130.0));
+    assert_ne!(fills(&bench, &[50])[0][1], 200);
+    assert_eq!(fills(&bench, &[30])[0][1], 90);
+    assert_eq!(key_frames(&bench)[1], [0, 40, 50]);
+}
+
+#[test]
+fn moving_a_later_colour_row_keeps_the_earlier_segment() {
+    let mut bench = sparse_fill(&[(0, 0), (40, 160), (50, 200)]);
+    let frame = nth(&bench, "color_key_frame", 3);
+    drag_slowly(&mut bench, frame, egui::vec2(10.0, 0.0));
+    assert!(*key_frames(&bench)[1].last().unwrap() > 50);
+    assert_eq!(fills(&bench, &[30])[0][1], 90);
+}
+
+fn drag_to_pink(bench: &mut Bench, name: &str) -> egui::Pos2 {
+    let swatch = bench.rect(name).unwrap();
+    click(bench, swatch.center());
+    let shade = swatch.left_bottom() + egui::vec2(50.0, 130.0);
+    bench.frame(vec![egui::Event::PointerMoved(shade)], SECTION);
+    bench.frame(vec![button(shade, true)], SECTION);
+    bench.frame(
+        vec![egui::Event::PointerMoved(shade + egui::vec2(15.0, 0.0))],
+        SECTION,
+    );
+    bench.settle();
+    assert_ne!(fills(bench, &[0])[0][1], 0, "{name}");
+    assert_eq!(fills(bench, &[20])[0][1], 40, "{name}");
+    shade
+}
+
+#[test]
+fn a_picker_drag_that_returns_green_to_zero_keeps_its_ease() {
+    for name in ["color_key_value", "Fill"] {
+        let mut bench = sparse_fill(&[(0, 0), (40, 160)]);
+        let before = bench.document();
+        let shade = drag_to_pink(&mut bench, name);
+        let red = shade + egui::vec2(300.0, 20.0);
+        bench.frame(vec![button(red, false)], SECTION);
+        bench.settle();
+        let [r, g, b] = fills(&bench, &[0])[0];
+        assert_ne!(r, 100, "{name}");
+        assert_eq!([g, b], [0, 0], "{name}");
+        assert_eq!(fills(&bench, &[30])[0][1], 90, "{name}");
+        assert_eq!(key_frames(&bench)[1], [0, 40], "{name}");
+        bench.app.undo();
+        bench.settle();
+        assert_eq!(*bench.document(), *before, "{name}");
+    }
+}
+
+#[test]
+fn changing_the_outgoing_easing_keeps_the_incoming_ease() {
+    let mut bench = sparse_fill(&[(0, 0), (40, 160), (50, 200)]);
+    let easing = nth(&bench, "keyframe_row_easing", 2);
+    click(&mut bench, easing);
+    let hold = nth(&bench, "Hold", 0);
+    click(&mut bench, hold);
+    assert_eq!(fills(&bench, &[45])[0][1], 160);
+    assert_eq!(fills(&bench, &[30])[0][1], 90);
+    assert_eq!(key_frames(&bench)[1], [0, 40, 50]);
+}
+
+#[test]
+fn releasing_the_picker_keeps_other_edits_made_during_the_drag() {
+    let mut bench = sparse_fill(&[(0, 0), (40, 160)]);
+    let shade = drag_to_pink(&mut bench, "Fill");
+    let r = fills(&bench, &[0])[0][0];
+    key_channel(&mut bench, SHAPE_FILL[0], &[(0, r), (20, 88)]);
+    let before_release = bench.document();
+    bench.frame(
+        vec![button(shade + egui::vec2(300.0, 20.0), false)],
+        SECTION,
+    );
+    bench.settle();
+    assert_eq!(fills(&bench, &[20])[0], [88, 40, 0]);
+    assert_eq!(fills(&bench, &[30])[0][1], 90);
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(*bench.document(), *before_release);
+}
