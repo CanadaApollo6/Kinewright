@@ -4041,6 +4041,12 @@ impl IncidentLog {
         }) {
             existing.count = existing.count.saturating_add(1);
             existing.revision = observation.revision;
+            if existing.code == IncidentCode::ColorNodeDomainUnsupported {
+                existing.evidence = observation.evidence;
+                existing.allowed = observation.allowed;
+                existing.recoveries =
+                    policy_recovery(existing.code, existing.subject, &existing.evidence);
+            }
             // Durability absorbs: one durable observation of the key makes the
             // incident durable, whichever order the two arrive in (N4 F5).
             existing.transient &= observation.transient;
