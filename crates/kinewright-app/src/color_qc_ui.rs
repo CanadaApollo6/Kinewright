@@ -1291,6 +1291,12 @@ impl KinewrightApp {
     /// CC6 §8.1: the read-only Colour QC window.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn show_color_qc_window(&mut self, ctx: &egui::Context) {
+        // Studio can replace the whole viewer without changing the manual frame key.
+        let frozen = self.focused().studio.selection.is_some();
+        if frozen {
+            self.color_qc.invalidate();
+            self.qc_mask.invalidate();
+        }
         if !self.color_qc.open {
             return;
         }
@@ -1336,7 +1342,10 @@ impl KinewrightApp {
                 });
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(!pending, egui::Button::new("Measure current frame"))
+                        .add_enabled(
+                            !frozen && !pending,
+                            egui::Button::new("Measure current frame"),
+                        )
                         .clicked()
                     {
                         measure = true;
@@ -1395,6 +1404,10 @@ impl KinewrightApp {
         roi: Option<ScopeRoi>,
         matte: Option<MatteTarget>,
     ) {
+        if self.focused().studio.selection.is_some() {
+            self.color_qc.invalidate();
+            return;
+        }
         if self
             .focused()
             .view()

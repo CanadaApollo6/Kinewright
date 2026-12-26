@@ -46,7 +46,7 @@ impl KinewrightApp {
         {
             return Some("Edits pending");
         }
-        if !source.available() {
+        if session.studio.selection.is_some() || !source.available() {
             return Some("Media unavailable");
         }
         self.playhead_media_state()

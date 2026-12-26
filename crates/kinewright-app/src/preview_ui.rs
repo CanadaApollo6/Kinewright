@@ -813,7 +813,7 @@ impl QcMaskState {
         noted
     }
 
-    fn invalidate(&mut self) {
+    pub(crate) fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         if let Some(worker) = self.active.as_ref() {
             worker
@@ -1006,6 +1006,10 @@ impl KinewrightApp {
         if let Some(observation) = self.matte_overlay.poll(note_revision) {
             self.note_observation(observation);
         }
+        let frozen = self.focused().studio.selection.is_some();
+        if frozen {
+            self.qc_mask.invalidate();
+        }
         if let Some(observation) = self.qc_mask.poll(note_revision) {
             self.note_observation(observation);
         }
@@ -1022,7 +1026,7 @@ impl KinewrightApp {
             .as_ref()
             .and_then(|context| self.matte_view_texture(ui.ctx(), blocked, context));
         let qc_mask_conditions = QcMaskConditions {
-            blocked,
+            blocked: blocked || frozen,
             behind_matte_view: self.matte_overlay.matte_view(),
             playing: self.playing,
             scrubbing: self.qc_mask.is_scrubbing(),
