@@ -87,7 +87,7 @@ As of 2026-12-26, in the same order. Each row still needs a real edit by Riel.
 | Compositing | Composite shots, [track mattes, multi-window masks and screen keying](MO5-MATTES-AND-KEYS.md), [shape layers](MO2-BLEND-ADJUSTMENT-TRANSITIONS-SOLIDS.md#16-shapes), [layer parenting](MO3-COMPOSITE-SHOTS.md#layer-parenting), [blur, glow and drop shadow](BLUR-GLOW-SHADOW.md) | — |
 | Editorial depth | [Synced cameras](AGENT-EDITING-REVIEW.md#cut-between-synced-cameras), [copy and paste](M13-EDITING-ERGONOMICS.md#copy-cut-paste-and-duplicate), [picture size and frame rate](M13-EDITING-ERGONOMICS.md#picture-size-and-frame-rate), [the same sound from any start point](AGENT-EDITING-REVIEW.md#hear-the-same-samples-from-any-start-point) and [speed ramps, freezes and reverse playback](MO4-SPEED-RAMPS.md) | Long-sequence playback |
 | Colour finishing | Managed SDR from import to delivery, scopes against a reference shot, shot matching by an agent, and colour windows that can follow a track | Matching shots with one click in the editor, HDR |
-| Audio post | Mixing, repair and loudness | Dialogue isolation, spectral repair, sample-accurate edits |
+| Audio post | Mixing, loudness, [sample editing](AU7-SAMPLE-EDITING.md), [spectral repair](AU8-SPECTRAL-REPAIR.md) and [offline voice isolation](AU9-VOICE-ISOLATION.md) | Compare dialogue on a wider range of location recordings |
 | 3D and visual effects | A [design](BL1-3D-LAYERS.md) | Particles, then models drawn by Kinewright |
 | Agent intelligence | Agents find [every complete take of every script line](JA4-TAKE-CHOICE.md#what-is-built) in transcribed recordings | Story intent, project style and continuity |
 
@@ -746,6 +746,7 @@ difference. Sample placement can align the impact exactly.
 | AU6 — Workflow evaluation | Two-person interview with music bed, podcast with uneven voices, noisy location dialogue, event/multicam with a master audio track, and encoded delivery at two loudness targets | Technical gates pass independently; blind human review is limited to balance and intelligibility questions |
 | AU7 — [Sample editing](AU7-SAMPLE-EDITING.md) | Edit a recording between picture boundaries, shape its gain and place a sound cue at an exact sample. | Verify stereo samples on the timeline, in nested shots, after seeks and before encoding. Reopen the project and undo the edit. |
 | AU8 — [Spectral repair](AU8-SPECTRAL-REPAIR.md) | Reduce a frequency band in one part of a recording. Compare the result with the original and remove the repair. | Measure the selected band, adjacent tones and untouched samples through playback, splits, seeks and export. |
+| AU9 — [Voice isolation](AU9-VOICE-ISOLATION.md) | Render a short line with an optional offline speech model and apply it as a separate take. | Compare noise, speech level and timing. Verify exact placement, save, reopen and undo in linked and Studio projects. |
 
 **Current status (2026-09-14): AU1–AU6 are implemented. The audio
 programme table AU1–AU6 is complete.** AU1–AU4 landed as before
