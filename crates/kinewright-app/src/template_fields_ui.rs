@@ -270,9 +270,7 @@ impl TemplateFieldsDialog {
                 && self.sent.is_none()
                 && !self.all
                 && document.composite(self.template.id) == Some(&self.template);
-            let reset = ui
-                .add_enabled(can_reset, egui::Button::new("Reset"))
-                .on_hover_text("Let every title and colour change again. Save to keep the reset");
+            let reset = ui.add_enabled(can_reset, egui::Button::new("Reset"));
             record_strip_rect("template_fields_reset", reset.rect);
             if reset.clicked() {
                 self.reset(document);
@@ -302,17 +300,11 @@ impl TemplateFieldsDialog {
             return "Save to remove the field list from this shot.".to_owned();
         }
         let count = self.rows.as_ref().map_or(0, Vec::len);
-        match fields {
-            TemplateFields::All => {
-                "Every title and colour can change, labelled by its layer.".to_owned()
-            }
-            TemplateFields::Selected(selected) if selected.is_empty() => {
-                "Every layer is fixed. A copy will look the same as this shot.".to_owned()
-            }
-            TemplateFields::Selected(selected) => {
-                format!("{} of {count} fields can change.", selected.len())
-            }
-        }
+        let offered = match fields {
+            TemplateFields::All => count,
+            TemplateFields::Selected(selected) => selected.len(),
+        };
+        format!("{offered} of {count} fields")
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
