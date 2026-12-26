@@ -1,8 +1,5 @@
 use kinewright_core::{AssetId, MediaKind, TimeCode};
-use std::{
-    fs,
-    os::unix::fs::{MetadataExt as _, symlink},
-};
+use std::{fs, os::unix::fs::symlink};
 
 use super::*;
 use crate::test_support::TempDirectory;
@@ -123,4 +120,37 @@ fn existing_links_never_redirect_or_supply_the_derived_recording() {
     symlink(&original, &file).unwrap();
     assert!(write().is_err());
     assert!(file.is_symlink());
+}
+
+#[test]
+fn a_saved_take_probes_consistently_at_picture_boundaries_and_the_limit() {
+    crate::initialize_ffmpeg().unwrap();
+    let dir = TempDirectory::new("voice-boundary");
+    let project = project(&dir);
+    let cancel = ExportCancellation::default();
+    for frames in [4_800, 6_399, 6_400, 6_401, 8_000, 1_440_000] {
+        let mut pcm = vec![0.0; 2 * frames];
+        pcm[frames * 2 - 2] = -0.75;
+        pcm[frames * 2 - 1] = 0.5;
+        let asset = store(&project, &pcm, &cancel).unwrap();
+        let copy = crate::decode::probe_path(&asset.path, AssetId(0)).unwrap();
+        assert_eq!(asset.duration, copy.duration, "{frames} pairs");
+        assert_eq!(asset.fps, copy.fps);
+        assert_eq!(asset.source_fingerprint, copy.source_fingerprint);
+        let end = frames as u64;
+        let read =
+            crate::audio::read_positioned_stereo(&asset.path, None, end - 1..end + 1, &cancel)
+                .unwrap();
+        assert_eq!(read.source_frames, Some(end));
+        assert_eq!(read.samples, [-0.75, 0.5, 0.0, 0.0]);
+    }
+}
+
+#[test]
+fn an_unavailable_project_cannot_leave_an_asset_directory() {
+    let dir = TempDirectory::new("voice-unsaved");
+    let save = |file: &Path| store(file, &stereo(), &ExportCancellation::default());
+    assert!(save(&dir.path("gone.kinewright")).is_err());
+    assert!(save(dir.root()).is_err());
+    assert_eq!(fs::read_dir(dir.root()).unwrap().count(), 0);
 }
