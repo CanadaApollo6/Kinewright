@@ -14,6 +14,7 @@ use kinewright_project::owned_inputs::{MediaInterpretation, StreamInterpretation
 use std::collections::BTreeMap;
 
 mod carried;
+mod recording;
 
 const SNAPSHOT: SnapshotIdentity = SnapshotIdentity {
     core: [1; 32],
@@ -210,6 +211,7 @@ fn transcript(words: &[Word]) -> ReviewTranscript<'_> {
             revision_sha256: digest(&words).unwrap(),
         },
         words,
+        recording: &[],
         recognized_source: (!words.is_empty()).then_some(us(0)..us(8_000_000)),
         landmarks: &[],
     }
@@ -1455,6 +1457,7 @@ fn stored_transcript(stream: u32, end_micros: u64) -> kinewright_media::StoredSo
     kinewright_media::StoredSourceTranscript {
         audio_stream: stream,
         recogniser_key: "fixture".into(),
+        recording: None,
         words: vec![
             word("hello", 100_000, 400_000),
             word("there", 500_000, end_micros),
@@ -2005,7 +2008,8 @@ fn check_converted_speech(timeline: kinewright_core::CompositeId) {
 
     let mut audio = track(1, vec![clip(1, 1, 5, 3, 18)]);
     audio.kind = TrackKind::Audio;
-    let mut document = doc(vec![asset(1, MediaKind::Audio)], vec![audio]);
+    let (_file, media) = recording::recording("0", 30);
+    let mut document = doc(vec![media], vec![audio]);
 
     let (target, start) = if timeline == MAIN_TIMELINE {
         (TrackId(1), 8_000)
@@ -2021,7 +2025,7 @@ fn check_converted_speech(timeline: kinewright_core::CompositeId) {
     };
     for edit in [
         AudioEdit::Convert {
-            decoded_frames: 384_000,
+            decoded_frames: 38_400,
         },
         AudioEdit::Trim {
             source: 4_801..19_199,
@@ -2040,7 +2044,7 @@ fn check_converted_speech(timeline: kinewright_core::CompositeId) {
         .apply(&mut document)
         .unwrap();
     }
-    let kept = loaded_speech(&document, |_, _, _| Ok(Some(stored_transcript(1, 800_000))));
+    let kept = recording::measured(&document, 0, &stored_transcript(1, 800_000).words);
     assert_eq!(kept.transcripts.len(), 1);
     assert!(kept.kept_words.is_determined());
     assert!(kept.uncovered_speech_segments.is_empty());
@@ -2054,7 +2058,12 @@ fn check_converted_speech(timeline: kinewright_core::CompositeId) {
             ("hello", exact(12_001)..exact(22_400), true),
         ]
     );
-    let refused = loaded_speech(&document, |_, _, _| Ok(Some(stored_transcript(2, 800_000))));
+    let manifest = recording::admitted(&document, 0);
+    let wrong = load_source_transcripts(&document, &manifest, |_, _, _| {
+        Ok(Some(stored_transcript(2, 800_000)))
+    })
+    .unwrap();
+    let refused = derive(&document, &manifest, &wrong.review(), &annotations()).unwrap();
     assert!(refused.transcripts.is_empty());
     assert!(!refused.kept_words.is_determined());
     assert_eq!(refused.uncovered_speech_segments.len(), 2);

@@ -11,7 +11,7 @@ use kinewright_core::output_review::{MAX_REVIEW_WORD_BYTES, ReviewSpan, Transcri
 use kinewright_core::{Document, ExactMicros, MediaError, Rational, TimeCode};
 use kinewright_media::StoredSourceTranscript;
 use kinewright_project::owned_inputs::OwnedInputManifest;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 /// Transcripts that bind to the frozen version, owned for derivation.
 pub struct SourceTranscripts {
@@ -22,6 +22,12 @@ struct BoundTranscript {
     identity: TranscriptIdentity,
     words: Vec<Word>,
     recognized_source: ReviewSpan,
+    recording: Vec<RecordingRun>,
+}
+
+pub(super) struct RecordingRun {
+    pub stream: ReviewSpan,
+    pub recording: ReviewSpan,
 }
 
 impl SourceTranscripts {
@@ -33,6 +39,7 @@ impl SourceTranscripts {
             .map(|bound| ReviewTranscript {
                 identity: bound.identity,
                 words: &bound.words,
+                recording: &bound.recording,
                 recognized_source: Some(bound.recognized_source.clone()),
                 landmarks: &[],
             })
@@ -52,15 +59,22 @@ pub fn load_source_transcripts(
     manifest: &OwnedInputManifest,
     read: impl Fn(&str, Rational, TimeCode) -> Result<Option<StoredSourceTranscript>, MediaError>,
 ) -> Result<SourceTranscripts, ReviewExpectationError> {
-    let used: BTreeSet<_> = document
+    let mut used = BTreeMap::new();
+    for clip in document
         .reachable_tracks()
         .into_iter()
         .flat_map(|track| &track.clips)
-        .filter(|clip| clip.content.is_media() || clip.sample_audio().is_some())
-        .map(|clip| clip.asset)
-        .collect();
+    {
+        let sampled = clip.sample_audio().is_some();
+        if clip.content.is_media() || sampled {
+            *used.entry(clip.asset).or_insert(false) |= sampled;
+        }
+    }
     let mut bound = Vec::new();
-    for asset in document.media_pool.iter().filter(|a| used.contains(&a.id)) {
+    for asset in &document.media_pool {
+        let Some(&sampled) = used.get(&asset.id) else {
+            continue;
+        };
         let Some(entry) = pin_for(manifest, asset) else {
             continue;
         };
@@ -83,7 +97,42 @@ pub fn load_source_transcripts(
         if duration == ExactMicros::ZERO || !words_fit(&stored.words, duration) {
             continue;
         }
-        let revision_sha256 = digest(&(&stored.recogniser_key, &stored.words))?;
+        let stamp = |s: &kinewright_project::owned_inputs::StreamInterpretation| {
+            (s.index, s.time_base, s.timestamp_origin)
+        };
+        let timing = stored.recording.filter(|timing| {
+            sampled
+                && timing.matches(
+                    &entry.object.sha256,
+                    asset.fps,
+                    asset.duration,
+                    stamp(&audio),
+                    interpretation.video.as_ref().map(stamp),
+                )
+        });
+        let mut recording = Vec::new();
+        let revision_sha256 = if let Some(timing) = timing {
+            let at = |n: u64| {
+                ExactMicros::new(
+                    u128::from(n) * 1_000_000,
+                    u64::from(kinewright_core::AUDIO_EDIT_RATE),
+                )
+            };
+            for (stream, samples) in timing.runs() {
+                recording.push(RecordingRun {
+                    stream: at(stream.start)?..at(stream.end)?,
+                    recording: at(samples.start)?..at(samples.end)?,
+                });
+            }
+            digest(&(
+                "recording-v1",
+                &stored.recogniser_key,
+                &stored.words,
+                timing,
+            ))?
+        } else {
+            digest(&(&stored.recogniser_key, &stored.words))?
+        };
         bound.push(BoundTranscript {
             identity: TranscriptIdentity {
                 asset: asset.id,
@@ -93,6 +142,7 @@ pub fn load_source_transcripts(
                 revision_sha256,
             },
             words: stored.words,
+            recording,
             recognized_source: ExactMicros::ZERO..duration,
         });
     }
