@@ -172,7 +172,15 @@ pub(super) fn reservation(
     budget: &mut ReplayBudget,
 ) -> Result<DocumentBound, Error> {
     metrics::reservation();
-    let copied = crate::replay_budget::operation_workspace_bytes(operation, size.live)
+    // A split copies clip data only. Keep the project colour maps charged
+    // once in the candidate, without multiplying their reserved roots across
+    // every clip scratch buffer. The two root charges are fixed even when a
+    // map is empty. Leave all additional map nodes in the conservative bound.
+    let project_roots = if matches!(operation, O::SplitClip { .. }) {
+        crate::ColorManagement::default().heap()?
+    } else { 0 };
+    let scratch = size.live.checked_sub(project_roots).ok_or(Error::Capacity)?;
+    let copied = crate::replay_budget::operation_workspace_bytes(operation, scratch)
         .map_err(|_| Error::Capacity)?;
     let copied_encoded = crate::replay_budget::operation_workspace_bytes(operation, size.encoded)
         .map_err(|_| Error::Capacity)?;
@@ -361,9 +369,9 @@ pub(super) fn reservation(
                 .saturating_add(4096),
         },
     };
-    let working = size
-        .live
+    let working = scratch
         .checked_mul(3)
+        .and_then(|n| n.checked_add(project_roots))
         .and_then(|n| n.checked_add(copied))
         .and_then(|n| n.checked_add(payload.saturating_mul(4)))
         .ok_or(Error::Capacity)?;
