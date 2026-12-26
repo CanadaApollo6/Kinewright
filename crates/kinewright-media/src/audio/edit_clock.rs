@@ -1,8 +1,8 @@
 //! Frame clips use the native device clock. Recordings inherit the project's
 //! 48 kHz phase, even inside a shot.
 use super::{
-    AudioSampleSpan, COMPOSITE_DEPTH_MAX, CompositeId, HashMap, SoundSegment, SoundSource,
-    Timeline, has_gain_computer,
+    AudioSampleSpan, COMPOSITE_DEPTH_MAX, CompositeId, HashMap, Rational, SoundSegment,
+    SoundSource, TimeCode, Timeline, has_gain_computer,
 };
 use kinewright_core::AUDIO_EDIT_RATE;
 
@@ -157,7 +157,7 @@ impl EditClock {
                 SoundSource::Media(_) => ShotAudio {
                     frames: segment.clip.sample_audio().is_none(),
                     recordings: segment.clip.sample_audio().is_some(),
-                    effects: false,
+                    ..ShotAudio::default()
                 },
                 SoundSource::Shot(id) => shot_audio(timeline, id, &mut shots, 0),
             };
@@ -209,11 +209,22 @@ impl EditClock {
                 let (exact, origin) =
                     self.project(segment.samples(timeline.fps, AUDIO_EDIT_RATE), rate);
                 let (span, child) = Self::shot(native(), exact, origin);
-                if audio.effects {
+                if audio.frames
+                    && audio.effects
+                    && self == Self::default()
+                    && audio.whole_gain_mix == Some((timeline.fps, segment.project.end))
+                    && segment.project.start == TimeCode::ZERO
+                    && segment.source_range == segment.project
+                {
+                    // The media already ends on each clock. Compensated gain
+                    // changes cannot carry sound across that boundary.
+                    (span, child.both_inputs())
+                } else if audio.effects {
                     child.effect_runs(&segment, span, audio.frames, self.edge, &mut runs);
                     continue;
+                } else {
+                    (span, child)
                 }
-                (span, child)
             } else if rate != AUDIO_EDIT_RATE && segment.clip.sample_audio().is_some() {
                 let (exact, _) = self.project(segment.samples(timeline.fps, AUDIO_EDIT_RATE), rate);
                 (exact, Self::default())
@@ -398,6 +409,7 @@ struct ShotAudio {
     frames: bool,
     recordings: bool,
     effects: bool,
+    whole_gain_mix: Option<(Rational, TimeCode)>,
 }
 
 fn has_effects(timeline: Timeline<'_>) -> bool {
@@ -419,17 +431,33 @@ fn shot_audio(
         && let Some(shot) = timeline.project.composite_timeline(id)
     {
         audio.effects = has_effects(shot);
+        let mix = shot.audio_mix;
+        let gains_only = mix.buses.is_empty()
+            && mix.master.effects.iter().all(|effect| {
+                matches!(
+                    effect.name.as_str(),
+                    "audio_gate" | "audio_compressor" | "audio_true_peak_limiter"
+                )
+            });
+        audio.whole_gain_mix = gains_only.then_some((shot.fps, shot.duration));
         for clip in shot.tracks.iter().flat_map(|track| &track.clips) {
             if let Some(child) = clip.content.composite() {
                 let nested = shot_audio(shot, child, known, depth + 1);
                 audio.frames |= nested.frames;
                 audio.recordings |= nested.recordings;
                 audio.effects |= nested.effects;
+                if nested.whole_gain_mix != audio.whole_gain_mix
+                    || clip.enabled_curve.is_some()
+                    || clip.timeline_start != TimeCode::ZERO
+                    || clip.source_range != (TimeCode::ZERO..shot.duration)
+                {
+                    audio.whole_gain_mix = None;
+                }
             } else {
                 audio.frames |= clip.content.is_media();
                 audio.recordings |= clip.sample_audio().is_some();
             }
-            if audio.frames && audio.recordings && audio.effects {
+            if audio.frames && audio.recordings && audio.effects && audio.whole_gain_mix.is_none() {
                 break;
             }
         }
