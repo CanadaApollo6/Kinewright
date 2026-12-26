@@ -412,7 +412,7 @@ pub(crate) const fn frame_of(position: i64) -> i64 {
 /// Quotient and remainder of weight × units / full. A cubic's largest
 /// weight is 255 × (2²⁷)³, below 2⁸⁹. Multiplying it by the high and low
 /// 32 bits separately keeps even the widest valid divisor within i128.
-fn weighted_units(weight: i128, units: u64, full: i128) -> (i128, i128) {
+pub(super) fn weighted_units(weight: i128, units: u64, full: i128) -> (i128, i128) {
     const BASE: i128 = 1 << 32;
     if let Some(value) = weight.checked_mul(i128::from(units)) {
         return (value / full, value % full);
@@ -482,7 +482,7 @@ impl TimeRemap {
 
     // Whole thousandths, whole units of the stored divisor, and the
     // remaining fraction of one such unit. Playback needs only the first.
-    fn position_with_residue(&self, local: TimeCode) -> (i64, u64, i128, i128) {
+    pub(super) fn position_with_residue(&self, local: TimeCode) -> (i64, u64, i128, i128) {
         let keys = &self.curve.keyframes;
         let Some(parts) = self.fractions.as_deref() else {
             let (from, moved, full) = position_parts(keys, local.0);
