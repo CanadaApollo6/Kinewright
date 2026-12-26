@@ -2569,6 +2569,36 @@ fn check_nested_freeze(reuse_id: bool) {
     assert_eq!(slipped_layers(&before, &after), [short]);
 }
 
+// The same parent can keep its transform and children even when
+// its recording, timing and track have all changed.
+fn retime_replacement_on_another_track(doc: &mut Document, parent: ClipId) {
+    let track = Track {
+        id: TrackId(3),
+        kind: TrackKind::Video,
+        name: None,
+        sync_lock: true,
+        clips: Vec::new(),
+    };
+    apply(doc, &Operation::AddTrack { track });
+    apply(
+        doc,
+        &Operation::ReplaceClip {
+            clip: parent,
+            asset: AssetId(3),
+            source: TimeCode(0)..TimeCode(242),
+        },
+    );
+    apply(
+        doc,
+        &Operation::MoveClip {
+            clip: parent,
+            to_track: TrackId(3),
+            to: TimeCode::ZERO,
+        },
+    );
+    ramp(doc, parent, &line(&[(0, 0), (120, 120_000)], 121));
+}
+
 fn check_two_moved_tails(split_before: Option<bool>) {
     let (mut before, parent, [first, _]) = two_frozen_children(true, 90);
     let split = Operation::SplitClip {
@@ -2636,6 +2666,16 @@ fn check_two_moved_tails(split_before: Option<bool>) {
                 [short],
                 "at {at} and {first_at}"
             );
+            if split_before.is_none() {
+                let mut replaced = after.clone();
+                retime_replacement_on_another_track(&mut replaced, parent);
+                assert_eq!(replaced.clip(long).unwrap().parent_clip(), Some(parent));
+                assert_eq!(
+                    slipped_layers(&before, &replaced),
+                    [short],
+                    "replacement at {at} and {first_at}"
+                );
+            }
         }
     }
 }
