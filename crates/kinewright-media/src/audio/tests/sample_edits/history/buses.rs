@@ -127,6 +127,16 @@ fn a_shared_master_limiter_hears_the_frame_bus_before_the_recording_edge() {
             .push(part_b_bus(2, vec![recording.0], limiter()));
         doc.validate().unwrap();
         check_seeks(&doc, rate, &expected, &[0, 1]);
+
+        let shot = &mut doc.composites[0];
+        let mut muted = shot.tracks[1].clone();
+        muted.id = TrackId(99);
+        muted.clips[0].id = ClipId(99);
+        shot.audio_mix.tracks.push(track_mix(99, 0, 0, true, false));
+        shot.audio_mix.buses[0].tracks.push(muted.id);
+        shot.tracks.push(muted);
+        doc.validate().unwrap();
+        check_seeks(&doc, rate, &expected, &[0, 1]);
     }
 }
 
