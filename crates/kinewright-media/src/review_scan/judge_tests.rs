@@ -212,6 +212,19 @@ fn hdr_review_compares_delivered_luma_after_transforming_each_pixel() {
     let white = [f16::ONE; 4];
     let black = [f16::ZERO, f16::ZERO, f16::ZERO, f16::ONE];
     let red = [f16::ONE, f16::ZERO, f16::ZERO, f16::ONE];
+    let transparent = [f16::ONE, f16::ONE, f16::ONE, f16::ZERO];
+    let half = f16::from_f32(0.5);
+    for lane in [YoutubeHlg, SdrFromHdr] {
+        let luma = ReviewLuma::new(&management, lane).unwrap();
+        let covered = luma.at([f16::ONE, f16::ONE, f16::ONE, half]).unwrap();
+        let opaque = luma.at([half, half, half, f16::ONE]).unwrap();
+        assert!(opaque > 0.0);
+        assert_eq!(
+            covered.to_bits(),
+            opaque.to_bits(),
+            "{lane:?} at half coverage"
+        );
+    }
     let width = 128;
     let height = 72;
     let pairs = |bright: [f16; 4]| WorkingFrame {
@@ -224,6 +237,8 @@ fn hdr_review_compares_delivered_luma_after_transforming_each_pixel() {
         ),
     };
     for (lane, bright, expected) in [
+        (YoutubeHlg, transparent, 0.0),
+        (SdrFromHdr, transparent, 0.0),
         (YoutubeHlg, white, 0.749_877_365),
         (YoutubeHlg, red, 0.749_877_365 * 0.2627),
         (SdrFromHdr, white, 0.882_436_41_f64.powf(1. / 2.4)),
