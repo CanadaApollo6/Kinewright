@@ -342,6 +342,7 @@ pub use project_format::{
     frame_rate_use, layer_places, size_change,
 };
 pub use qa::{QaIssue, QaReport, QaSeverity, qa_document};
+pub use scopes::hdr_scopes;
 pub use scopes::{
     ChannelStatistics, ChannelStatisticsDelta, ClippingBasisPoints, ClippingDelta, LumaWaveform,
     MATTE_SCOPE_THRESHOLD, MatteRegionDescription, NormalizedRoi, NormalizedRoiError,
