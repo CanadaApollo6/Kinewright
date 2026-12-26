@@ -627,6 +627,7 @@ fn audio_gain_ramp(
 /// per export, not per sample.
 #[derive(Debug, Clone)]
 pub(crate) struct ClipAudioShaping {
+    frame_offset: u64,
     samples: Option<sample_gain::SampleGain>,
     constant_gain: f32,
     fade_in: Option<AudioGainRamp>,
@@ -695,6 +696,7 @@ impl ClipAudioShaping {
             10.0_f32.powf(clip.audio_gain_tenth_db as f32 / 200.0)
         };
         Self {
+            frame_offset: clock.frame_offset(),
             samples,
             constant_gain,
             fade_in: audio_gain_ramp(
@@ -731,6 +733,7 @@ impl ClipAudioShaping {
         if let Some(samples) = &self.samples {
             return self.constant_gain * samples.at(project_sample, self.sample_rate);
         }
+        let project_sample = project_sample.saturating_sub(self.frame_offset);
         let gain = self.envelope_at(project_sample);
         let gain = gain * self.constant_gain;
         let gain = gain
@@ -4600,7 +4603,12 @@ impl AudioMixer {
             output_rate,
         ))
         .unwrap_or(0);
-        let decode_from = seek_decode_start(timeline, samples.start, output_rate);
+        let offset = clock.frame_offset();
+        let mut decode_from =
+            seek_decode_start(timeline, samples.start.saturating_sub(offset), output_rate);
+        if decode_from > 0 {
+            decode_from += offset;
+        }
         let end_sample = samples.end.saturating_add(latency);
         let runs = mixer_runs(timeline, shot, decode_from..end_sample, output_rate, clock)?;
         let mut sources = Vec::with_capacity(runs.len());
@@ -4813,8 +4821,15 @@ impl AudioMixer {
         if silent || self.cursor_sample >= self.end_sample {
             return Ok(None);
         }
+        let offset = self.clock.frame_offset();
         let (sample_frames, mut track_buffers) = self.unfinished.take().unwrap_or_else(|| {
-            let remaining = self.end_sample.saturating_sub(self.cursor_sample);
+            // Finish a recording's lead-in before advancing frame automation.
+            let end = if self.cursor_sample < offset {
+                self.end_sample.min(offset)
+            } else {
+                self.end_sample
+            };
+            let remaining = end.saturating_sub(self.cursor_sample);
             let sample_frames = usize::try_from(remaining)
                 .unwrap_or(usize::MAX)
                 .min(maximum_sample_frames.max(1));
@@ -4827,9 +4842,11 @@ impl AudioMixer {
             self.unfinished = Some((sample_frames, track_buffers));
             return Err(error);
         }
-        let mixed = self
-            .processor
-            .mix_chunk(&track_buffers, self.cursor_sample, sample_frames)?;
+        let mixed = self.processor.mix_chunk(
+            &track_buffers,
+            self.cursor_sample.saturating_sub(offset),
+            sample_frames,
+        )?;
         self.cursor_sample = chunk_end;
         Ok(Some(mixed))
     }

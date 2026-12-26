@@ -772,22 +772,26 @@ fn mixed_shot(rate: u32, frame: i64, enabled: bool) -> (GeneratedMedia, Document
     (media, doc)
 }
 
-fn check_cropped_mixed_shot(rate: u32, enabled: bool) {
-    let (_media, mut doc) = mixed_shot(rate, 0, enabled);
-    wrap_audio(&mut doc, 1);
+fn show_middle_frame(doc: &mut Document, at: i64) {
+    wrap_audio(doc, 1);
     Operation::DeleteClip {
         clip: doc.tracks[0].clips[0].id,
     }
-    .apply(&mut doc)
+    .apply(doc)
     .unwrap();
     Operation::AddCompositeClip {
         track: TrackId(1),
         composite: CompositeId(1),
-        at: TimeCode(1),
+        at: TimeCode(at),
         source: TimeCode(1)..TimeCode(2),
     }
-    .apply(&mut doc)
+    .apply(doc)
     .unwrap();
+}
+
+fn check_cropped_mixed_shot(rate: u32, enabled: bool) {
+    let (_media, mut doc) = mixed_shot(rate, 0, enabled);
+    show_middle_frame(&mut doc, 1);
     let boundary = if rate == 96_000 { 3203 } else { 1471 };
     for depth in 1..=2 {
         if depth == 2 {
@@ -836,9 +840,7 @@ fn device_clock_mixed_shot_preserves_both_placements_and_edges() {
     }
 }
 
-#[test]
-fn device_clock_a_muted_track_cannot_advance_a_frame_impulse() {
-    let (_media, mut doc) = mixed_shot(96_000, 1, true);
+fn overlap_first_frame(doc: &mut Document) {
     doc.tracks.push(Track {
         id: TrackId(2),
         kind: TrackKind::Audio,
@@ -847,13 +849,19 @@ fn device_clock_a_muted_track_cannot_advance_a_frame_impulse() {
         clips: vec![],
     });
     edit(
-        &mut doc,
+        doc,
         2,
         AudioEdit::Move {
             track: TrackId(2),
             at: 1601,
         },
     );
+}
+
+#[test]
+fn device_clock_a_muted_track_cannot_advance_a_frame_impulse() {
+    let (_media, mut doc) = mixed_shot(96_000, 1, true);
+    overlap_first_frame(&mut doc);
     doc.audio_mix.tracks.push(track_mix(2, 0, 0, true, false));
     let mut expected = vec![0.0; 6406 * 2];
     expected[3203 * 2..3205 * 2].copy_from_slice(&[0.25, -0.5, -0.125, 0.375]);
@@ -909,5 +917,74 @@ fn device_clock_every_44100_phase_partitions_the_same_source_window() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn device_clock_first_edit_sample_and_frame_fade_share_one_shot() {
+    for with_recording in [false, true] {
+        let (_media, mut doc) = mixed_shot(96_000, 1, true);
+        let mut clips = vec![ClipId(1)];
+        if with_recording {
+            overlap_first_frame(&mut doc);
+            clips.push(ClipId(2));
+        } else {
+            Operation::DeleteClip { clip: ClipId(2) }
+                .apply(&mut doc)
+                .unwrap();
+        }
+        let frame = &mut doc.tracks[0].clips[0];
+        frame.source_range.end = TimeCode(2);
+        frame.audio_fade_in_frames = TimeCode(2);
+        doc.duration = TimeCode(3);
+        let whole = playback(&doc, 0, 96_000);
+        assert_eq!(whole.len(), 9609 * 2);
+        if with_recording {
+            check_pcm(&whole[3202 * 2..3204 * 2], &[0.25, -0.5, -0.125, 0.375]);
+        } else {
+            check_pcm(&whole[3202 * 2..3204 * 2], &[0.0; 4]);
+        }
+        assert!(whole[3204 * 2] < 0.0);
+        assert!(whole[6405 * 2] > 0.3);
+        for id in 1..=2 {
+            Operation::MakeComposite {
+                composite: CompositeId(id),
+                name: format!("Frame fade {id}"),
+                clips,
+            }
+            .apply(&mut doc)
+            .unwrap();
+            clips = doc
+                .tracks
+                .iter()
+                .flat_map(|t| &t.clips)
+                .map(|c| c.id)
+                .collect();
+            check_pcm(&playback(&doc, 0, 96_000), &whole);
+            check_pcm(&playback(&doc, 1, 96_000), &whole[3203 * 2..]);
+        }
+    }
+}
+
+#[test]
+fn device_clock_mixed_crop_preserves_a_recording_before_the_seek_boundary() {
+    for (rate, at, first, seek, end) in [
+        (44_100, 0, 0, 0, 1471),
+        (44_100, 3, 4413, 4414, 5885),
+        (96_000, 0, 0, 0, 3203),
+        (96_000, 3, 9608, 9609, 12812),
+    ] {
+        let (_media, mut doc) = mixed_shot(rate, 0, true);
+        put_recording(&mut doc, 1601, 0..2, 8000);
+        show_middle_frame(&mut doc, at);
+        let mut expected = vec![0.0; end * 2];
+        expected[first * 2..first * 2 + 2].copy_from_slice(&[0.25, -0.5]);
+        if rate == 96_000 || at == 3 {
+            expected[first * 2 + 2..first * 2 + 4].copy_from_slice(&[-0.125, 0.375]);
+        }
+        check_pcm(&playback(&doc, 0, rate), &expected);
+        wrap_audio(&mut doc, 2);
+        check_pcm(&playback(&doc, 0, rate), &expected);
+        check_pcm(&playback(&doc, at, rate), &expected[seek * 2..]);
     }
 }
