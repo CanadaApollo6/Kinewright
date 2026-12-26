@@ -1501,6 +1501,18 @@ fn speed_prefix_opens_a_rounded_line_with_its_original_source_cut() {
     let mut reopened: Document =
         serde_json::from_slice(&serde_json::to_vec(&document).unwrap()).unwrap();
     reopened.validate().unwrap();
+    let poses = shown(&reopened);
+    edit_speed_line(&mut reopened, |line| {
+        line.add_point(TimeCode(20)).unwrap();
+    });
+    assert_eq!(shown(&reopened), poses);
+    assert_eq!(
+        reopened.tracks[0].clips[0].source_range,
+        document.tracks[0].clips[0].source_range
+    );
+    remove_speed_point(&mut reopened, 20);
+    assert_eq!(reopened, document);
+    reopened.validate().unwrap();
     remove_speed_point(&mut reopened, 79);
     assert_eq!(reopened, before);
     document.tracks[0].clips[0]
@@ -1597,4 +1609,37 @@ fn speed_prefix_inserting_into_a_rounded_file_keeps_the_visible_line() {
     let after = shown(&document);
     assert_eq!(after[&(V1, 398)], before[&(V1, 398)]);
     assert_eq!(after, before);
+}
+
+#[test]
+fn speed_prefix_a_new_point_does_not_round_up_an_existing_straight_segment() {
+    let mut document = project();
+    let picture = place(&mut document, V1, 1, 0, 50);
+    let curve = line(&[(0, 999), (6, 1001)], 7);
+    ramp(&mut document, picture, &curve);
+    let before = shown(&document);
+    assert_eq!(before[&(V1, 2)].1.frame, TimeCode(0));
+    edit_speed_line(&mut document, |line| {
+        line.add_point(TimeCode(2)).unwrap();
+    });
+    assert_eq!(shown(&document), before);
+}
+
+#[test]
+fn speed_prefix_keeps_a_trimmed_point_that_only_differs_below_one_thousandth() {
+    let mut document = project();
+    let picture = place(&mut document, V1, 1, 0, 50);
+    let mut curve = line(&[(-1, 999), (5, 1001)], 6);
+    curve.fractions = Some(Box::new(TimeRemapFractions {
+        divisor: 3,
+        remainders: vec![1, 1],
+    }));
+    ramp(&mut document, picture, &curve);
+    edit_speed_line(&mut document, |line| {
+        line.add_point(TimeCode(0)).unwrap();
+    });
+    let stored = document.clip(picture).unwrap().time_remap.as_ref().unwrap();
+    let first = stored.curve.keyframes[0];
+    assert_eq!(first.at, TimeCode(-1));
+    assert_eq!(stored.fractions.as_ref().unwrap().remainders, vec![1, 2, 1]);
 }
