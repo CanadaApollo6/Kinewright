@@ -1,6 +1,4 @@
-use std::ops::Range;
-
-use eframe::egui::{CursorIcon, Pos2, Rect};
+use eframe::egui::{CursorIcon, Pos2, Rect, Vec2};
 
 use super::{Axes, NYQUIST, Point, SpectralSelection};
 
@@ -57,15 +55,33 @@ impl Action {
 
 pub(super) struct Drag {
     anchor: Point,
+    grab: Vec2,
     action: Action,
     pub(super) original: Option<SpectralSelection>,
 }
 
 impl Drag {
     pub(super) fn begin(axes: &Axes<'_>, pos: Pos2, original: Option<&SpectralSelection>) -> Self {
+        let selected = original.and_then(|s| axes.selection_rect(s));
+        let action = Action::hit(pos, selected);
+        // Apply the pointer offset in plot coordinates. The vertical scale is logarithmic.
+        let mut grip = pos;
+        if let (Action::Resize(x, y), Some(rect)) = (action, selected) {
+            grip.x = match x {
+                Some(Edge::Start) => rect.left(),
+                Some(Edge::End) => rect.right(),
+                None => pos.x,
+            };
+            grip.y = match y {
+                Some(Edge::Start) => rect.bottom(),
+                Some(Edge::End) => rect.top(),
+                None => pos.y,
+            };
+        }
         Self {
-            anchor: axes.point(pos),
-            action: Action::hit(pos, original.and_then(|s| axes.selection_rect(s))),
+            anchor: axes.point(grip),
+            grab: pos - grip,
+            action,
             original: original.cloned(),
         }
     }
@@ -74,7 +90,9 @@ impl Drag {
         self.action.cursor()
     }
 
-    pub(super) fn update(&self, now: Point, view: &Range<u64>) -> Option<SpectralSelection> {
+    pub(super) fn update(&self, axes: &Axes<'_>, pos: Pos2) -> Option<SpectralSelection> {
+        let view = axes.view;
+        let now = axes.point(pos - self.grab);
         let anchor = self.anchor;
         if now == anchor {
             return self.original.clone();
@@ -114,25 +132,25 @@ impl Drag {
             }
             Action::Resize(x, y) => {
                 let mut next = self.original.clone()?;
-                match x {
+                match x.filter(|_| now.frame != anchor.frame) {
                     Some(Edge::Start) => {
-                        next.frames.start = shifted(next.frames.start)
+                        next.frames.start = now
+                            .frame
                             .clamp(view.start, next.frames.end.min(view.end) - 1);
                     }
                     Some(Edge::End) => {
-                        next.frames.end = shifted(next.frames.end)
+                        next.frames.end = now
+                            .frame
                             .clamp(next.frames.start.max(view.start) + 1, view.end);
                     }
                     None => {}
                 }
-                match y {
+                match y.filter(|_| now.hz != anchor.hz) {
                     Some(Edge::Start) => {
-                        next.band_hz.start =
-                            shifted_hz(next.band_hz.start).min(next.band_hz.end - 1);
+                        next.band_hz.start = now.hz.min(next.band_hz.end - 1);
                     }
                     Some(Edge::End) => {
-                        next.band_hz.end =
-                            shifted_hz(next.band_hz.end).clamp(next.band_hz.start + 1, NYQUIST);
+                        next.band_hz.end = now.hz.clamp(next.band_hz.start + 1, NYQUIST);
                     }
                     None => {}
                 }

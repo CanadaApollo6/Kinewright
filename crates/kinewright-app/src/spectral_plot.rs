@@ -100,10 +100,26 @@ fn interact(
         ctx.layer_transform_from_global(response.layer_id)
             .map_or(p, |t| t * p)
     };
+    let mut event_start = 0;
     if response.drag_started_by(PointerButton::Primary)
         && let Some(origin) = ctx.input(|i| i.pointer.press_origin()).map(to_local)
         && axes.rect.contains(origin)
     {
+        event_start = ctx.input(|i| {
+            i.events
+                .iter()
+                .rposition(|event| {
+                    matches!(
+                        event,
+                        egui::Event::PointerButton {
+                            button: PointerButton::Primary,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                })
+                .map_or(0, |at| at + 1)
+        });
         response.request_focus();
         *drag = Some(Drag::begin(axes, origin, selection.as_ref()));
     }
@@ -119,23 +135,25 @@ fn interact(
     }
     ctx.set_cursor_icon(active.cursor());
     let finish = ctx.input(|i| {
-        i.events.iter().find_map(|event| match event {
-            egui::Event::PointerGone => Some(None),
-            egui::Event::PointerButton {
-                button: PointerButton::Primary,
-                pressed: false,
-                pos,
-                ..
-            } => Some(Some(*pos)),
-            _ => None,
-        })
+        i.events[event_start..]
+            .iter()
+            .find_map(|event| match event {
+                egui::Event::PointerGone => Some(None),
+                egui::Event::PointerButton {
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    pos,
+                    ..
+                } => Some(Some(*pos)),
+                _ => None,
+            })
     });
     if let Some(release) = finish {
         let Some(pos) = release else {
             *drag = None;
             return selection.clone();
         };
-        let next = active.update(axes.point(to_local(pos)), axes.view);
+        let next = active.update(axes, to_local(pos));
         *drag = None;
         if *selection != next {
             *selection = next;
@@ -144,7 +162,7 @@ fn interact(
     } else if response.dragged_by(PointerButton::Primary)
         && let Some(pos) = ctx.input(|i| i.pointer.latest_pos())
     {
-        return active.update(axes.point(to_local(pos)), axes.view);
+        return active.update(axes, to_local(pos));
     } else {
         *drag = None;
     }
