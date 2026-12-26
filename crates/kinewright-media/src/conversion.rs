@@ -22,6 +22,7 @@ use crate::color_pipeline::{
     ColorPipelineError, decode_transfer, encode_delivery_rgba16, encode_monitor_rgba8,
     expand_native_range, rgba64_normalization_max,
 };
+use crate::decode::InputTransform;
 
 const CODES: usize = 1 << 16;
 const REGISTRY_KEYS: usize = 8;
@@ -311,26 +312,31 @@ fn transfer_table(key: &ConversionKey, max: u32) -> Arc<TransferTable> {
 pub(crate) enum Conversion {
     /// Per-channel and SDR: exact tables (X-1).
     Separable(Arc<TransferTable>),
-    /// Today's exact f32 per-pixel path.
-    PerPixel,
+    /// The coupled CC8 transform, or the scalar SDR reference.
+    PerPixel(Option<InputTransform>),
 }
 
 /// X-2 production dispatch: classify, normalise, then choose (X-4).
 pub(crate) fn select_conversion(
     description: &ColorDescription,
     assumption: Option<ColorSourceProfileAssumption>,
+    transform: Option<InputTransform>,
 ) -> Result<Conversion, ColorSourceError> {
-    if classify_source_with_assumption(description, assumption)?.is_hdr() {
-        return Err(ColorSourceError::UnsupportedTransfer(
-            description.transfer.clone(),
-        ));
+    let profile = classify_source_with_assumption(description, assumption)?;
+    if let Some(transform) = transform {
+        return Ok(Conversion::PerPixel(Some(transform)));
+    }
+    if profile.is_hdr() {
+        return Ok(Conversion::PerPixel(Some(InputTransform::default_sdr(
+            profile,
+        ))));
     }
     match rgba64_normalization_max(description) {
         Ok(max) if separable(description) => Ok(Conversion::Separable(transfer_table(
             &ConversionKey::of(description),
             max,
         ))),
-        _ => Ok(Conversion::PerPixel),
+        _ => Ok(Conversion::PerPixel(None)),
     }
 }
 
