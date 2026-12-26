@@ -30,7 +30,7 @@ impl Delivery {
 
 // Retaining a proof must not keep a Studio lease or a project alive.
 #[derive(Clone)]
-pub(super) struct Source {
+pub(crate) struct Source {
     document: Weak<Document>,
     legacy: Option<LegacyMediaIdentity>,
     studio: Weak<PlaybackInputs>,
@@ -45,15 +45,7 @@ impl PartialEq for Source {
 }
 
 impl Source {
-    pub(super) fn legacy(document: &Arc<Document>, identity: LegacyMediaIdentity) -> Self {
-        Self {
-            document: Arc::downgrade(document),
-            legacy: Some(identity),
-            studio: Weak::new(),
-        }
-    }
-
-    pub(super) fn for_session(session: &crate::project::ProjectSession) -> Self {
+    pub(crate) fn for_session(session: &crate::project::ProjectSession) -> Self {
         Self {
             document: Arc::downgrade(session.view()),
             legacy: session.legacy_media().map(|grant| grant.identity()),
@@ -66,7 +58,7 @@ impl Source {
         }
     }
 
-    pub(super) fn available(&self) -> bool {
+    pub(crate) fn available(&self) -> bool {
         self.legacy.is_some()
             || self
                 .studio
@@ -75,7 +67,7 @@ impl Source {
     }
 
     // The owner check can contact the Studio host. Only run it on the worker.
-    fn check(&self, analysis: &dyn Analysis) -> Result<(), MediaError> {
+    pub(super) fn check(&self, analysis: &dyn Analysis) -> Result<(), MediaError> {
         if let Some(identity) = self.legacy {
             if analysis.visual_cache_identity() == Some(identity) {
                 return Ok(());

@@ -9,7 +9,9 @@ use kinewright_core::{
 
 use crate::{
     app::KinewrightApp,
-    color_qc_ui::{AnalysisColorQcSource, ColorQcSource, WorkingProofCache, WorkingProofKey},
+    color_qc_ui::{
+        AnalysisColorQcSource, ColorQcSource, ProofSource, WorkingProofCache, WorkingProofKey,
+    },
     error_ui::{WorkerError, worker_error_observation},
     icons::Icon,
     inspector_ui::{
@@ -499,6 +501,7 @@ impl Drop for QcMaskCompletion {
 /// so a `NotImplemented` backend is asked once rather than every repaint.
 pub(crate) struct QcMaskState {
     view: QcMaskView,
+    source: Option<ProofSource>,
     mask: Option<(QcMaskKey, kinewright_core::RgbaImage)>,
     texture: Option<(QcMaskKey, egui::TextureHandle)>,
     error: Option<WorkerError>,
@@ -534,6 +537,7 @@ impl Default for QcMaskState {
         let (response_tx, response_rx) = std::sync::mpsc::channel();
         Self {
             view: QcMaskView::Off,
+            source: None,
             mask: None,
             texture: None,
             error: None,
@@ -826,6 +830,7 @@ impl QcMaskState {
         self.texture = None;
         self.error = None;
         self.last_key = None;
+        self.source = None;
     }
 }
 
@@ -1006,10 +1011,7 @@ impl KinewrightApp {
         if let Some(observation) = self.matte_overlay.poll(note_revision) {
             self.note_observation(observation);
         }
-        let frozen = self.focused().studio.selection.is_some();
-        if frozen {
-            self.qc_mask.invalidate();
-        }
+        let mask_blocked = self.observe_mask_source();
         if let Some(observation) = self.qc_mask.poll(note_revision) {
             self.note_observation(observation);
         }
@@ -1026,7 +1028,7 @@ impl KinewrightApp {
             .as_ref()
             .and_then(|context| self.matte_view_texture(ui.ctx(), blocked, context));
         let qc_mask_conditions = QcMaskConditions {
-            blocked: blocked || frozen,
+            blocked: blocked || mask_blocked,
             behind_matte_view: self.matte_overlay.matte_view(),
             playing: self.playing,
             scrubbing: self.qc_mask.is_scrubbing(),
@@ -1208,8 +1210,29 @@ impl KinewrightApp {
         self.submit_inspector_edits(pending);
     }
 
+    fn observe_mask_source(&mut self) -> bool {
+        if !self.qc_mask.is_on() {
+            return false;
+        }
+        let source = ProofSource::for_session(self.focused());
+        if self.focused().studio.selection.is_some() || !source.available() {
+            self.qc_mask.invalidate();
+            return true;
+        }
+        if self
+            .qc_mask
+            .source
+            .as_ref()
+            .is_some_and(|prior| *prior != source)
+        {
+            self.qc_mask.invalidate();
+        }
+        self.qc_mask.source = Some(source);
+        false
+    }
+
     /// The CC6 §8.2 QC mask toggle, its status, and its legend.
-    fn qc_mask_controls(&mut self, ui: &mut egui::Ui, conditions: QcMaskConditions) {
+    fn qc_mask_controls(&mut self, ui: &mut egui::Ui, mut conditions: QcMaskConditions) {
         let key = self.qc_mask_key();
         let mut on = self.qc_mask.is_on();
         ui.horizontal_wrapped(|ui| {
@@ -1228,6 +1251,7 @@ impl KinewrightApp {
                 } else {
                     QcMaskView::Off
                 });
+                conditions.blocked |= self.observe_mask_source();
             }
             self.request_qc_mask_view(ui.ctx(), conditions);
             let current = self.qc_mask.status(key, conditions);
@@ -1293,8 +1317,8 @@ impl KinewrightApp {
         }
         let key = self.qc_mask_key();
         let cache = Arc::clone(&self.working_proof_cache);
-        let source = Arc::new(AnalysisColorQcSource::new(
-            Arc::clone(&self.focused().analysis()),
+        let source = Arc::new(AnalysisColorQcSource::for_session(
+            self.focused(),
             Arc::clone(&cache),
         ));
         let document = Arc::clone(self.focused().view());

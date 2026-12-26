@@ -91,10 +91,8 @@ fn hdr_dialog_measures_delivery_light_only_on_request() {
     assert_eq!(current.report.raster, (64, 32));
     assert!(current.metadata.render.full_resolution);
     let proof = app.working_proof_cache.cached_proof().unwrap();
-    let mask_source = AnalysisColorQcSource::new(
-        app.focused().analysis(),
-        Arc::clone(&app.working_proof_cache),
-    );
+    let mask_source =
+        AnalysisColorQcSource::for_session(app.focused(), Arc::clone(&app.working_proof_cache));
     let mask = app
         .working_proof_cache
         .proof(

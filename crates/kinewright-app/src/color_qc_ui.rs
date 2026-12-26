@@ -13,6 +13,8 @@
 mod hdr;
 mod hdr_ui;
 
+pub(crate) use hdr::Source as ProofSource;
+
 use std::{
     sync::{
         Arc, Mutex, PoisonError,
@@ -94,7 +96,7 @@ pub(crate) struct WorkingProofCache {
 
 struct CachedProof {
     key: WorkingProofKey,
-    hdr_source: Option<hdr::Source>,
+    binding: Option<hdr::Source>,
     proof: Arc<WorkingProof>,
 }
 
@@ -125,19 +127,10 @@ impl WorkingProofCache {
         document: Arc<Document>,
         key: WorkingProofKey,
     ) -> Result<Arc<WorkingProof>, MediaError> {
-        let binding =
-            if document.color_context.management.working_reference.space == WorkingSpace::Hdr2020 {
-                let Some(identity) = source.legacy_identity() else {
-                    // A mask request has no Studio input identity to match against.
-                    return source.working_proof(document, key).map(Arc::new);
-                };
-                Some(hdr::Source::legacy(&document, identity))
-            } else {
-                None
-            };
-        self.proof_with(key, binding.as_ref(), move || {
-            source.working_proof(document, key)
-        })
+        let binding = source.checked_binding()?;
+        let proof = self.proof_with(key, binding, move || source.working_proof(document, key))?;
+        source.checked_binding()?;
+        Ok(proof)
     }
 
     /// Drop the stored proof when it no longer describes the editor context.
@@ -165,20 +158,20 @@ impl WorkingProofCache {
     fn proof_with(
         &self,
         key: WorkingProofKey,
-        hdr_source: Option<&hdr::Source>,
+        binding: Option<&hdr::Source>,
         render: impl FnOnce() -> Result<WorkingProof, MediaError>,
     ) -> Result<Arc<WorkingProof>, MediaError> {
         let mut entry = self.entry.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(stored) = entry.as_ref()
             && stored.key == key
-            && stored.hdr_source.as_ref() == hdr_source
+            && stored.binding.as_ref() == binding
         {
             return Ok(Arc::clone(&stored.proof));
         }
         let proof = Arc::new(render()?);
         *entry = Some(CachedProof {
             key,
-            hdr_source: hdr_source.cloned(),
+            binding: binding.cloned(),
             proof: Arc::clone(&proof),
         });
         Ok(proof)
@@ -192,8 +185,8 @@ impl WorkingProofCache {
 /// test can supply a source that blocks on command, counts the renders that
 /// actually started, and records every call it was asked for.
 pub(crate) trait ColorQcSource: Send + Sync + 'static {
-    fn legacy_identity(&self) -> Option<kinewright_core::LegacyMediaIdentity> {
-        None
+    fn checked_binding(&self) -> Result<Option<&ProofSource>, MediaError> {
+        Ok(None)
     }
 
     /// Render the full-resolution scene-linear working proof (CC6 §2.2).
@@ -225,19 +218,28 @@ pub(crate) trait ColorQcSource: Send + Sync + 'static {
 
 /// The production source: the live analysis backend.
 pub(crate) struct AnalysisColorQcSource {
+    binding: ProofSource,
     analysis: Arc<dyn Analysis>,
     cache: Arc<WorkingProofCache>,
 }
 
 impl AnalysisColorQcSource {
-    pub(crate) const fn new(analysis: Arc<dyn Analysis>, cache: Arc<WorkingProofCache>) -> Self {
-        Self { analysis, cache }
+    pub(crate) fn for_session(
+        session: &crate::project::ProjectSession,
+        cache: Arc<WorkingProofCache>,
+    ) -> Self {
+        Self {
+            binding: ProofSource::for_session(session),
+            analysis: session.analysis(),
+            cache,
+        }
     }
 }
 
 impl ColorQcSource for AnalysisColorQcSource {
-    fn legacy_identity(&self) -> Option<kinewright_core::LegacyMediaIdentity> {
-        self.analysis.visual_cache_identity()
+    fn checked_binding(&self) -> Result<Option<&ProofSource>, MediaError> {
+        self.binding.check(self.analysis.as_ref())?;
+        Ok(Some(&self.binding))
     }
 
     fn working_proof(
@@ -256,6 +258,7 @@ impl ColorQcSource for AnalysisColorQcSource {
         request: &ColorQcRequest,
     ) -> Result<(ColorQcReport, WorkingProofMetadata), MediaError> {
         let analysis = BaselineProofAnalysis {
+            binding: self.checked_binding()?.cloned(),
             inner: Arc::clone(&self.analysis),
             cache: Arc::clone(&self.cache),
             document: Arc::clone(&document),
@@ -265,6 +268,7 @@ impl ColorQcSource for AnalysisColorQcSource {
         let report = kinewright_core::nodes::measure_color_qc_with_nodes(
             &analysis, &document, key.frame, request,
         )?;
+        self.checked_binding()?;
         let metadata = analysis
             .baseline_metadata()
             .ok_or_else(missing_baseline_refusal)?;
@@ -302,6 +306,7 @@ fn missing_baseline_refusal() -> MediaError {
 ///
 /// Every other method forwards, unexamined and unchanged.
 struct BaselineProofAnalysis {
+    binding: Option<ProofSource>,
     inner: Arc<dyn Analysis>,
     cache: Arc<WorkingProofCache>,
     document: Arc<Document>,
@@ -327,9 +332,11 @@ impl Analysis for BaselineProofAnalysis {
     ) -> Result<WorkingProof, MediaError> {
         let proof = if at == self.key.frame && Arc::ptr_eq(&document, &self.document) {
             let inner = Arc::clone(&self.inner);
-            let shared = self.cache.proof_with(self.key, None, move || {
-                inner.working_proof_for_document(document, at)
-            })?;
+            let shared = self
+                .cache
+                .proof_with(self.key, self.binding.as_ref(), move || {
+                    inner.working_proof_for_document(document, at)
+                })?;
             (*shared).clone()
         } else {
             self.inner.working_proof_for_document(document, at)?
@@ -928,19 +935,19 @@ impl ColorQcState {
     }
 
     /// Accept one bounded measurement request from the live backend.
-    pub(crate) fn request_measurement(
+    fn request_measurement(
         &mut self,
-        analysis: Arc<dyn Analysis>,
-        cache: Arc<WorkingProofCache>,
+        source: AnalysisColorQcSource,
         document: Arc<Document>,
         key: ColorQcKey,
         request: ColorQcRequest,
     ) {
+        let cache = Arc::clone(&source.cache);
         let matte_source: Option<Arc<dyn MatteProofSource>> = key
             .matte
-            .map(|_| Arc::new(AnalysisMatteProofSource(Arc::clone(&analysis))) as Arc<_>);
+            .map(|_| Arc::new(AnalysisMatteProofSource(Arc::clone(&source.analysis))) as Arc<_>);
         self.request_measurement_from(
-            Arc::new(AnalysisColorQcSource::new(analysis, Arc::clone(&cache))),
+            Arc::new(source),
             cache,
             matte_source,
             document,
@@ -1448,10 +1455,12 @@ impl KinewrightApp {
             max_nodes: u8::try_from(kinewright_core::MAX_QC_NODE_CONTRIBUTIONS).unwrap_or(16),
             project_frame: frame.0,
         };
-        let analysis = self.focused().analysis();
-        let cache = Arc::clone(&self.working_proof_cache);
+        let source = AnalysisColorQcSource::for_session(
+            self.focused(),
+            Arc::clone(&self.working_proof_cache),
+        );
         self.color_qc
-            .request_measurement(analysis, cache, document, key, request);
+            .request_measurement(source, document, key, request);
     }
 }
 
@@ -2984,6 +2993,7 @@ mod tests {
     /// builds one.
     fn short_range_proxy(document: &Arc<Document>) -> BaselineProofAnalysis {
         BaselineProofAnalysis {
+            binding: None,
             inner: Arc::new(ShortRangeAnalysis),
             cache: Arc::new(WorkingProofCache::default()),
             document: Arc::clone(document),
@@ -3014,6 +3024,7 @@ mod tests {
             frame: TimeCode(0),
         };
         let proxy = BaselineProofAnalysis {
+            binding: None,
             inner: Arc::new(ShortRangeAnalysis),
             cache: Arc::new(WorkingProofCache::default()),
             document: Arc::clone(&document),
