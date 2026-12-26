@@ -1,8 +1,12 @@
+mod delivery;
+mod proofs;
+
 use kinewright_core::{
-    AssetId, ColorSourceProfile, ColorSourceProfileAssumption, ColorWhitePoint, DeliveryLane,
-    TimeCode,
+    Analysis, AssetId, ColorSourceProfile, ColorSourceProfileAssumption, ColorWhitePoint,
+    DeliveryLane, Document, Export, TimeCode,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use super::{
     ColorAssertionOutcome, ColorEvalEvidence, ColorEvidenceQuantity, color_not_measured,
@@ -62,15 +66,11 @@ pub struct RenderedLight {
     pub max_frame_mean_luminance_nits: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LaneTags {
-    #[serde(rename(deserialize = "color_primaries"))]
     pub primaries: String,
-    #[serde(rename(deserialize = "color_transfer"))]
     pub transfer: String,
-    #[serde(rename(deserialize = "color_space"))]
     pub matrix: String,
-    #[serde(rename(deserialize = "color_range"))]
     pub range: String,
     pub pix_fmt: String,
     pub profile: String,
@@ -174,6 +174,48 @@ impl HdrAssertion {
                 )
             });
         color_outcome(name, passed, detail, i64::from(passed), 1, "boolean")
+    }
+}
+
+pub(super) fn measure(
+    request: &HdrEvalRequest,
+    analysis: &dyn Analysis,
+    document: &Arc<Document>,
+    exporter: Option<&dyn Export>,
+    color: &mut ColorEvalEvidence,
+) -> HdrEvalEvidence {
+    let (light, tags) = match delivery::measure(request, document, exporter) {
+        Ok(output) => (output.light, output.tags),
+        Err(error) => (Err(error.clone()), Err(error)),
+    };
+    HdrEvalEvidence {
+        hdr_import: record(
+            color,
+            HdrAssertion::HdrImport,
+            proofs::import(request, analysis, document),
+        ),
+        insertion: record(
+            color,
+            HdrAssertion::Insertion,
+            proofs::insertion(request, analysis, document),
+        ),
+        programme_light: record(color, HdrAssertion::ProgrammeLight, light),
+        lane_tags: record(color, HdrAssertion::LaneTags, tags),
+        sdr_regression: record(color, HdrAssertion::SdrRegression, proofs::sdr(analysis)),
+    }
+}
+
+fn record<T>(
+    color: &mut ColorEvalEvidence,
+    quantity: HdrAssertion,
+    result: Result<T, String>,
+) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(message) => {
+            color.record(ColorEvidenceQuantity::Hdr(quantity), message);
+            None
+        }
     }
 }
 
