@@ -435,3 +435,5 @@ fn leaving_hdr_clears_the_histogram_and_reference_before_an_sdr_sample() {
     panel.sample();
     assert!(panel.app.color_scopes.hdr.current.is_none());
 }
+
+mod renewal;
