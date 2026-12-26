@@ -101,8 +101,9 @@ fn exposure_edit_and_studio_input_turnover_keep_the_captured_light() {
     });
     let mut panel = Panel::new(document);
     panel.settle();
-    let inputs = solid_inputs(Arc::clone(&panel.app.focused().document));
-    panel.app.focused_mut().studio.manual_inputs = Some(Arc::new(inputs));
+    let inputs = Arc::new(solid_inputs(Arc::clone(&panel.app.focused().document)));
+    let captured_inputs = Arc::downgrade(&inputs);
+    panel.app.focused_mut().studio.manual_inputs = Some(inputs);
     panel.seek(0, clip.0);
     let white = sample_studio(&mut panel);
     assert!(white.contains("320.0"), "{white}");
@@ -119,9 +120,17 @@ fn exposure_edit_and_studio_input_turnover_keep_the_captured_light() {
     panel.draw(vec![]);
     assert!(!panel.app.color_scopes.has_sample());
     assert!(panel.app.color_scopes.has_reference());
-    let expired = Arc::downgrade(&panel.app.focused_mut().studio.manual_inputs.take().unwrap());
+    assert!(captured_inputs.upgrade().is_none());
+    assert!(
+        panel
+            .app
+            .focused_mut()
+            .studio
+            .manual_inputs
+            .take()
+            .is_some()
+    );
     panel.draw(vec![]);
-    assert!(expired.upgrade().is_none());
     panel.press("Sample current frame");
     assert!(!panel.app.color_scopes.is_pending());
     let _origin = admit(&mut panel);
@@ -184,4 +193,36 @@ fn selecting_a_frozen_version_cannot_show_the_manual_sample() {
     assert!(!panel.app.color_scopes.has_reference());
     panel.press("Sample current frame");
     assert!(!panel.app.color_scopes.is_pending());
+}
+
+#[test]
+fn studio_renewal_keeps_only_the_same_certified_media() {
+    let fixtures = crate::studio::tests::fixtures();
+    let version = &fixtures.contexts[0];
+    let mut panel = Panel::new(version.document.clone());
+    panel.app.focused_mut().studio.manual_inputs = Some(version.playback_inputs().unwrap());
+    sample_studio(&mut panel);
+    panel.press("Capture reference shot");
+    panel.app.focused_mut().studio.manual_inputs = Some(version.playback_inputs().unwrap());
+    panel.draw(vec![]);
+    assert!(!panel.app.color_scopes.has_sample());
+    assert!(panel.app.color_scopes.has_reference());
+    sample_studio(&mut panel);
+    assert_eq!(
+        panel
+            .app
+            .color_scopes
+            .delta()
+            .unwrap()
+            .statistics
+            .luma
+            .mean
+            .delta,
+        0
+    );
+    panel.app.focused_mut().studio.manual_inputs =
+        Some(fixtures.contexts[1].playback_inputs().unwrap());
+    panel.draw(vec![]);
+    assert!(!panel.app.color_scopes.has_reference());
+    assert!(!panel.app.color_scopes.has_sample());
 }
