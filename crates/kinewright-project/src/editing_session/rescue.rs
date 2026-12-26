@@ -405,6 +405,7 @@ impl Ja1EditingSession {
                 self.attachment = b_attachment;
                 self.inputs = inputs;
                 self.input_leases.clear();
+                self.pending_media = None;
                 self.association = Some(ActiveAssociation {
                     path,
                     saved: Some(saved),

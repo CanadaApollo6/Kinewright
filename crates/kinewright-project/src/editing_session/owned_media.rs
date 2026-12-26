@@ -133,7 +133,8 @@ impl Ja1EditingSession {
                     .revision
             }
         };
-        bundle.publish_with_fresh_issuer(&core, &inputs, 1, |bundle, issuer| {
+        let mut pending = false;
+        let result = bundle.publish_with_fresh_issuer(&core, &inputs, 1, |bundle, issuer| {
             let envelope = crate::receipts::CommandEnvelope {
                 switch: None,
                 context: None,
@@ -154,14 +155,20 @@ impl Ja1EditingSession {
                 comment_strokes: None,
                 evidence: vec![],
             };
-            match bundle.command(&envelope, &core, &prepared.inputs_ref, &[])? {
+            let result = bundle.command(&envelope, &core, &prepared.inputs_ref, &[]);
+            pending = bundle.pending_command.is_some();
+            match result? {
                 crate::receipts::ReceiptLookup::Committed(_) => Ok(()),
                 _ => Err(BundleError::HistoryChanged),
             }
-        })?;
-        self.inputs.clone_from(&prepared.inputs_ref);
-        self.input_leases.push(retained);
-        Ok(())
+        });
+        if pending {
+            self.pending_media = Some(Box::new(retained));
+        } else if result.is_ok() {
+            self.inputs.clone_from(&prepared.inputs_ref);
+            self.input_leases.push(retained);
+        }
+        result.map(|_| ())
     }
 
     pub fn prepare_owned_media(

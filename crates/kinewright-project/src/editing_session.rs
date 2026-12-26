@@ -210,6 +210,7 @@ pub struct Ja1EditingSession {
     destination: Option<RetainedDestination>,
     inputs: ObjectRef,
     input_leases: Vec<crate::owned_inputs::OwnedInputLease>,
+    pending_media: Option<Box<crate::owned_inputs::OwnedInputLease>>,
     association: Option<ActiveAssociation>,
     rescue: RescueSessionState,
     prepared: Option<crate::bundle_switch::PreparedProjectSelection>,
@@ -353,6 +354,7 @@ impl Ja1EditingSession {
     pub fn close_originating_source(&mut self) -> Result<bool, BundleError> {
         self.host_lost()?;
         self.input_leases.clear();
+        self.pending_media = None;
         self.source
             .as_mut()
             .map_or(Ok(true), SessionStore::close_originating_source)
@@ -1043,6 +1045,7 @@ impl Ja1EditingSession {
             destination: Some(RetainedDestination::FirstSave(Box::new(copy))),
             inputs: rebound,
             input_leases: vec![],
+            pending_media: None,
             association: Some(ActiveAssociation {
                 path,
                 saved,
@@ -1102,6 +1105,7 @@ impl Ja1EditingSession {
             destination: None,
             inputs,
             input_leases,
+            pending_media: None,
             association: None,
             rescue: RescueSessionState::default(),
             prepared: None,
@@ -1273,6 +1277,7 @@ impl Ja1EditingSession {
             destination: Some(RetainedDestination::Named(Box::new(bundle))),
             inputs,
             input_leases: vec![],
+            pending_media: None,
             association: Some(ActiveAssociation {
                 path,
                 saved,
@@ -1738,24 +1743,50 @@ impl Ja1EditingSession {
             .find(|core| eligible(core) && core.actor_identity() == attempt.actor())
             .cloned()
     }
-    pub fn reconcile_active(&mut self) -> Result<Option<BundleSaveReport>, BundleError> {
-        let live = self.core_for_destination(self.active_bundle()?, Some(&self.core));
+    fn reconcile_live(&mut self, live: &Core) -> Result<Option<BundleSaveReport>, BundleError> {
         let destination = self
             .destination
             .as_mut()
             .ok_or(BundleError::HistoryBarrierInvariant)?;
-        let tag = destination.bundle()?.publication_tag.clone();
+        if self.pending_media.is_none() {
+            return destination.reconcile(live);
+        }
+        let bundle = destination.bundle_mut()?;
+        bundle.reconcile_command(live)?;
+        if let Some(lease) = self.pending_media.take()
+            && bundle.publication_state() == PublicationState::Committed
+        {
+            let checkpoint = bundle.checkpoint(bundle.manual_branch_id())?;
+            if checkpoint.input_manifest_ref != lease.identity().manifest_ref {
+                return Err(BundleError::HistoryBarrierInvariant);
+            }
+            self.inputs.clone_from(&checkpoint.input_manifest_ref);
+            self.input_leases.push(*lease);
+            if let Some(association) = &mut self.association {
+                association.saved = Some(checkpoint.identity.to_string());
+                association.saved_position = Some(checkpoint.position);
+            }
+        }
+        Ok(None)
+    }
+    pub fn reconcile_active(&mut self) -> Result<Option<BundleSaveReport>, BundleError> {
+        let bundle = self.active_bundle()?;
+        let live = self.core_for_destination(bundle, Some(&self.core));
+        let tag = bundle.publication_tag.clone();
         let result = if let Some(live) = live {
-            destination.reconcile(&live)
+            self.reconcile_live(&live)
         } else {
-            match destination {
+            match self
+                .destination
+                .as_mut()
+                .ok_or(BundleError::HistoryBarrierInvariant)?
+            {
                 RetainedDestination::Named(bundle) => bundle.reconcile_destination(None),
                 RetainedDestination::FirstSave(copy) => copy.reconcile_destination(None),
             }
         };
         if let Some(tag) = tag {
-            self.rescue
-                .settle(&tag, destination.bundle()?.publication_state());
+            self.rescue.settle(&tag, self.active_publication_state()?);
         }
         let report = result?;
         if self.pending_copy_cut.is_some()
@@ -1768,7 +1799,7 @@ impl Ja1EditingSession {
     }
     /// Foreground probe. Only a failed unknown attempt can supply an offer.
     pub fn probe_active(&mut self) -> Result<Option<RescueProbe>, BundleError> {
-        let Some(destination) = &mut self.destination else {
+        let Some(destination) = &self.destination else {
             return Ok(None);
         };
         let bundle = destination.bundle()?;
@@ -1782,7 +1813,7 @@ impl Ja1EditingSession {
         }
         let mut phase = ReconcilePhase::Namespace;
         let outcome = (|| {
-            let bundle = destination.bundle()?;
+            let bundle = self.active_bundle()?;
             bundle.store.with_namespace(|n| {
                 n.clear_probe_failure();
                 n.probe_retained_namespace()
@@ -1801,22 +1832,22 @@ impl Ja1EditingSession {
                 }
             }
             phase = ReconcilePhase::Barrier;
-            destination.reconcile(&self.core)
+            self.reconcile_live(&self.core.clone())
         })();
-        self.rescue
-            .settle(&tag, destination.bundle()?.publication_state());
+        let state = self.active_publication_state()?;
+        self.rescue.settle(&tag, state);
         match outcome {
             Ok(_) => Ok(None),
             Err(error) => {
-                let (observed, error) = destination
-                    .bundle()?
+                let (observed, error) = self
+                    .active_bundle()?
                     .store
                     .with_namespace(|n| Ok(n.take_probe_failure(error)))?;
                 let mut probe = RescueProbe::failed(
                     tag,
                     ticket,
                     observed.map_or(phase, |(phase, _)| phase),
-                    destination.bundle()?.publication_state(),
+                    state,
                     error,
                 );
                 if let Some((_, operation)) = observed {
