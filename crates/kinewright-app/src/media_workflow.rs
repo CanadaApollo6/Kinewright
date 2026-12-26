@@ -2659,7 +2659,7 @@ impl KinewrightApp {
             if !self
                 .projects
                 .iter()
-                .any(|project| project.media_placement_pending())
+                .any(crate::project::ProjectSession::media_placement_pending)
                 && let Ok(response) = self.lut_import_rx.try_recv()
             {
                 changed = true;
