@@ -203,7 +203,7 @@ fn derive_overlay_expectations_at_raster(
                     let layout = title_layout(title, output_raster).unwrap();
                     (
                         kind,
-                        OverlayText::Expected(title.text.clone()),
+                        OverlayText::Expected(title.text.to_string()),
                         OverlayPixels::RenderedText,
                         layout.visual_bounds,
                     )

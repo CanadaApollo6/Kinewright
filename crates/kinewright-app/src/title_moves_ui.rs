@@ -349,7 +349,7 @@ mod tests {
             Self {
                 ctx,
                 title: Title {
-                    text: "Maya Chen".to_owned(),
+                    text: "Maya Chen".into(),
                     ..Title::default()
                 },
                 time: 0.0,

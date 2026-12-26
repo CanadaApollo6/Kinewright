@@ -920,7 +920,7 @@ mod tests {
                 panic!("expected caption title");
             };
             assert_eq!(title.caption_preset, Some(preset));
-            assert_eq!(title.text, "Hello");
+            assert_eq!(title.text.as_ref(), "Hello");
         }
     }
 

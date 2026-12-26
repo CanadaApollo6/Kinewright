@@ -546,7 +546,7 @@ fn a_window_that_keys_switch_on_is_listed() {
 fn a_title_with_no_room_is_listed() {
     let title = |id| {
         let title = Title {
-            text: "Four words of text".to_owned(),
+            text: "Four words of text".into(),
             ..Title::default()
         };
         at_start(id, ClipContent::Title(title), 0, Vec::new())

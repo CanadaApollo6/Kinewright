@@ -13207,7 +13207,7 @@ async fn graphic_copy_warns_of_overlapping_text_before_it_is_committed() {
             .flat_map(|track| &track.clips)
             .any(|clip| matches!(
                 &clip.content,
-                ClipContent::Title(title) if title.text == LONG_NAME
+                ClipContent::Title(title) if title.text.as_ref() == LONG_NAME
             ))
     );
 
@@ -13364,10 +13364,13 @@ async fn template_fields_are_named_inspected_enforced_and_kept_by_copies() {
             .unwrap()
             .id
     };
-    let copied_speaker =
-        layer(&|content| matches!(content, ClipContent::Title(title) if title.text == "Robin Wu"));
+    let copied_speaker = layer(
+        &|content| matches!(content, ClipContent::Title(title) if title.text.as_ref() == "Robin Wu"),
+    );
     let copied_accent = layer(&|content| matches!(content, ClipContent::Solid(_)));
-    layer(&|content| matches!(content, ClipContent::Title(title) if title.text == "Studio logo"));
+    layer(
+        &|content| matches!(content, ClipContent::Title(title) if title.text.as_ref() == "Studio logo"),
+    );
     assert_ne!(copied_speaker, ClipId(2));
     assert_eq!(fields_of(copied), named(copied_speaker, copied_accent));
     assert_eq!(fields_of(1), source);
@@ -13422,7 +13425,7 @@ fn shot_words_and_colors(document: &Document, shot: u64) -> (Vec<String>, Vec<[u
     let shot = document.composite(CompositeId(shot)).unwrap();
     for clip in shot.tracks.iter().flat_map(|track| &track.clips) {
         match &clip.content {
-            ClipContent::Title(title) => words.push(title.text.clone()),
+            ClipContent::Title(title) => words.push(title.text.to_string()),
             ClipContent::Solid(color) => colors.push([color.r, color.g, color.b]),
             other => panic!("unexpected layer {other:?}"),
         }

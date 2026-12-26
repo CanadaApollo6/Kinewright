@@ -1095,7 +1095,7 @@ mod tests {
                         source_range: TimeCode(0)..TimeCode(4),
                         content: ClipContent::Title(Title {
                             caption_preset: Some(CaptionPreset::Social),
-                            text: "A caption line that is intentionally far too long".to_owned(),
+                            text: "A caption line that is intentionally far too long".into(),
                             ..Title::default()
                         }),
                         timeline_start: TimeCode(30),

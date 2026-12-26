@@ -334,7 +334,7 @@ impl<'a> Stage<'a> {
         let (token, _) = drawn_size(fitted.style.bold, fitted.pixels, fitted.short_edge);
         let (start, length) = self.span(cue);
         let title = Title {
-            text: fitted.text.clone(),
+            text: fitted.text.as_str().into(),
             font_size_token: token,
             color_token: fitted.style.color_token,
             alignment,

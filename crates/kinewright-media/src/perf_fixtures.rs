@@ -93,7 +93,7 @@ fn media_clip(id: u64, asset: &MediaAsset, source: i64, len: i64, start: i64) ->
 
 fn title(id: u64, text: &str, position: TitlePosition, start: i64, len: i64) -> Clip {
     let title = Title {
-        text: text.to_owned(),
+        text: text.into(),
         position,
         ..Title::default()
     };

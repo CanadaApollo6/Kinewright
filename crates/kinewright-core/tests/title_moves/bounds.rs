@@ -264,7 +264,7 @@ fn hidden_frames_without_a_move_are_refused() {
         ..Lettering::default()
     };
     let title = Title {
-        text: "One".to_owned(),
+        text: "One".into(),
         lettering: Some(Box::new(hidden)),
         ..Title::default()
     };
@@ -334,7 +334,7 @@ fn tight_narrow_letters_stay_in_their_block() {
         ] {
             for keys in [None, Some(spacing(&[(0, 100), (10, -200)]))] {
                 let title = Title {
-                    text: text.clone(),
+                    text: text.as_str().into(),
                     alignment,
                     lettering: Some(Box::new(Lettering {
                         spacing: -200,

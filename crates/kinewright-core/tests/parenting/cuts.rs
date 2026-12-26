@@ -200,7 +200,7 @@ fn a_clip_being_pasted_never_takes_over() {
 fn the_parts_of_a_title_that_fades_and_moves_stay_one_clip() {
     let mut start = project(&[&[], &[(0, 60)]]);
     let title = Title {
-        text: "one two three".to_owned(),
+        text: "one two three".into(),
         fade_in_frames: TimeCode(10),
         fade_out_frames: TimeCode(10),
         words_revealed_curve: Some(Box::new(curve(&[(0, 0), (50, 3)]))),

@@ -334,7 +334,7 @@ impl Effect {
 pub struct Transition {
     /// A registered transition name from `TRANSITION_DESCRIPTORS`.
     /// Its compositor semantics are defined by the descriptor table.
-    pub name: String,
+    pub name: Box<str>,
     /// Transition length in project frames.
     pub duration: TimeCode,
 }

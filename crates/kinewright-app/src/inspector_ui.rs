@@ -1600,9 +1600,9 @@ impl KinewrightApp {
         let draft = self
             .focused_mut()
             .title_text_draft
-            .get_or_insert_with(|| (clip.id, title.text.clone()));
+            .get_or_insert_with(|| (clip.id, title.text.to_string()));
         if draft.0 != clip.id {
-            *draft = (clip.id, title.text.clone());
+            *draft = (clip.id, title.text.to_string());
         }
         let response = ui
             .scope(|ui| {
@@ -1622,7 +1622,7 @@ impl KinewrightApp {
                 && ui
                     .input(|input| input.modifiers.command && input.key_pressed(egui::Key::Enter)));
         let mut pending = InspectorEdits::default();
-        if submit_text && draft.1 != title.text {
+        if submit_text && draft.1.as_str() != title.text.as_ref() {
             pending.push(title_param_operation(
                 clip.id,
                 "text",
@@ -5996,7 +5996,7 @@ fn transition_section(
         let maximum = document
             .clip_duration(clip)
             .map_or(1, |value| value.0.max(1));
-        let mut name = transition.name.clone();
+        let mut name = transition.name.to_string();
         let mut changed = false;
         ui.horizontal(|ui| {
             ui.label("Type");
@@ -6034,10 +6034,9 @@ fn transition_section(
                 let unchanged = linked_members(document, clip.id)
                     .into_iter()
                     .all(|(_, member)| {
-                        member
-                            .transition_in
-                            .as_ref()
-                            .is_some_and(|t| t.name == name && t.duration.0 == duration)
+                        member.transition_in.as_ref().is_some_and(|t| {
+                            t.name.as_ref() == name.as_str() && t.duration.0 == duration
+                        })
                     });
                 pending.extend_live_value(
                     operations,
@@ -6061,7 +6060,7 @@ fn transition_section(
                 crate::mixer_ui::record_strip_rect(descriptor.name, item.rect);
                 if item.on_hover_text(descriptor.description).clicked() {
                     let transition = Transition {
-                        name: descriptor.name.to_owned(),
+                        name: descriptor.name.into(),
                         duration: TimeCode(duration),
                     };
                     pending.extend(linked_transition_operations(
@@ -6534,7 +6533,7 @@ fn transition_duration_operations(
     duration: i64,
 ) -> Vec<Operation> {
     let transition = Transition {
-        name: name.to_owned(),
+        name: name.into(),
         duration: TimeCode(duration),
     };
     linked_transition_operations(document, clip, Some(&transition))
@@ -6750,7 +6749,7 @@ mod tests {
                 timeline_start: TimeCode::ZERO,
                 effects: Vec::new(),
                 transition_in: Some(Transition {
-                    name: "crossfade".to_owned(),
+                    name: "crossfade".into(),
                     duration: TimeCode(6),
                 }),
                 link: None,
@@ -6772,7 +6771,7 @@ mod tests {
                 Operation::AddTransition {
                     clip: ClipId(3),
                     transition: Transition {
-                        name: "fade_from_black".to_owned(),
+                        name: "fade_from_black".into(),
                         duration: TimeCode(12),
                     },
                 },
@@ -7258,7 +7257,7 @@ mod tests {
             vec![Operation::AddTransition {
                 clip: ClipId(1),
                 transition: Transition {
-                    name: "crossfade".to_owned(),
+                    name: "crossfade".into(),
                     duration: TimeCode(6),
                 },
             }]
@@ -13360,7 +13359,7 @@ mod tests {
             }),
         };
         let mut title = Title {
-            text: "One two three four".to_owned(),
+            text: "One two three four".into(),
             ..Title::default()
         };
         // The first key holds what the title already shows: every word.
@@ -13776,7 +13775,7 @@ mod tests {
                 sender_variants(
                     press_title_button(
                         &Title {
-                            text: "One two".to_owned(),
+                            text: "One two".into(),
                             ..Title::default()
                         },
                         9,
@@ -13792,7 +13791,7 @@ mod tests {
                 sender_variants(
                     press_title_button(
                         &Title {
-                            text: "One two".to_owned(),
+                            text: "One two".into(),
                             ..Title::default()
                         },
                         9,
@@ -14556,7 +14555,7 @@ pub(crate) mod mo2_parity {
     fn press_transition(transition: Option<&str>, opener: &str, name: &str) -> Vec<Operation> {
         let mut clip = media_clip(ClipId(2), AssetId(1), None);
         clip.transition_in = transition.map(|name| Transition {
-            name: name.to_owned(),
+            name: name.into(),
             duration: TimeCode(6),
         });
         let document = mo2_document(clip.clone());
@@ -14586,7 +14585,7 @@ pub(crate) mod mo2_parity {
                     operations.iter().any(|operation| matches!(
                         operation,
                         Operation::AddTransition { clip, transition }
-                            if *clip == ClipId(2) && transition.name == descriptor.name
+                            if *clip == ClipId(2) && transition.name.as_ref() == descriptor.name
                     )),
                     "{opener} ▸ {}: {operations:?}",
                     descriptor.name

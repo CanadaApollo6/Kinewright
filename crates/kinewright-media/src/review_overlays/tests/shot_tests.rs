@@ -123,7 +123,7 @@ fn expected(document: &Document, pins: &BTreeMap<AssetId, ([u8; 32], u64)>) -> R
         let (kind, text, pixels) = match (&clip.content, &run.picture) {
             (ClipContent::Title(title), _) => (
                 OverlayKind::Title,
-                OverlayText::Expected(title.text.clone()),
+                OverlayText::Expected(title.text.to_string()),
                 OverlayPixels::RenderedText,
             ),
             (_, ShotPicture::Media { asset, .. }) => (

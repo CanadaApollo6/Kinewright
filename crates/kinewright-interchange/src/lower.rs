@@ -526,7 +526,7 @@ impl State {
                 let mut clip = clips::blank(
                     self.id(),
                     ClipContent::Title(Title {
-                        text: title,
+                        text: title.into_boxed_str(),
                         ..Title::default()
                     }),
                     start,

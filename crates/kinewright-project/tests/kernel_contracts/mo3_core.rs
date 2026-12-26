@@ -441,7 +441,7 @@ fn an_empty_shot_can_be_added_filled_and_placed_in_one_batch() {
                 at: frame(0),
                 duration: frame(60),
                 title: Title {
-                    text: "Hello".to_owned(),
+                    text: "Hello".into(),
                     ..Title::default()
                 },
             },

@@ -17,7 +17,7 @@ const TOO_LONG: &str = "Featherstonehaugh-Adeyemi";
 
 fn line(text: &str, font_size_token: u8, alignment: TitleAlignment) -> Title {
     Title {
-        text: text.to_owned(),
+        text: text.into(),
         font_size_token,
         alignment,
         background_scrim: false,
@@ -133,7 +133,7 @@ fn a_name_that_reaches_a_fixed_score_is_reported_and_still_placed() {
         }]
     );
     let after = applied(&document, &plan);
-    title(&mut document, NAME).text = TOO_LONG.to_owned();
+    title(&mut document, NAME).text = TOO_LONG.into();
     assert_eq!(look(&after, plan.composite), look(&document, CARD));
 }
 
@@ -160,7 +160,7 @@ fn the_first_still_frame_is_checked_at_every_length() {
 #[test]
 fn an_overlap_in_the_original_is_reported_only_when_it_grows() {
     let mut document = result();
-    title(&mut document, NAME).text = TOO_LONG.to_owned();
+    title(&mut document, NAME).text = TOO_LONG.into();
     for unchanged in [
         vec![],
         fields(&document, CARD).unwrap(),
