@@ -802,6 +802,7 @@ impl KinewrightMcp {
             })
             .map(|asset| asset.id.0)
             .collect::<Vec<_>>();
+        let beats = audible_sample_beats(&document, beats);
         Ok(success_structured(
             render_timeline_beats(&document, &range, &beats, &pending),
             serde_json::json!({
@@ -874,6 +875,7 @@ impl KinewrightMcp {
                 Ok(beats) => beats,
                 Err(error) => return Ok(error_text(error.to_string())),
             };
+        let beats = audible_sample_beats(&document, beats);
         let analysis = match music_structure_analysis(
             &document,
             args.music_asset_id,
@@ -1188,6 +1190,7 @@ impl KinewrightMcp {
             Ok(beats) => beats,
             Err(error) => return Ok(error_text(error.to_string())),
         };
+        let beats = audible_sample_beats(&document, beats);
         let plan = match beat_pacing_plan(
             &document,
             args.clip_id,
@@ -1664,12 +1667,43 @@ pub(super) fn beat_montage_analysis_state(
     }
 }
 
+fn beat_source(
+    document: &Document,
+    track: kinewright_core::TrackId,
+    clip: &kinewright_core::Clip,
+) -> bool {
+    clip.content.is_media()
+        || (clip.sample_audio().is_some()
+            && clip.enabled
+            && document.track_audible(track)
+            && document.clip_plays_media(clip))
+}
+
+// Cached detections belong to an asset. A muted copy must not contribute
+// its own onsets even when another copy requested the same analysis.
+fn audible_sample_beats(document: &Document, mut beats: Vec<TimelineBeat>) -> Vec<TimelineBeat> {
+    let mut excluded = BTreeSet::new();
+    for track in &document.tracks {
+        for clip in &track.clips {
+            if clip.sample_audio().is_some() && !beat_source(document, track.id, clip) {
+                excluded.insert(clip.id);
+            }
+        }
+    }
+    beats.retain(|beat| !excluded.contains(&beat.clip));
+    beats
+}
+
 fn beat_pacing_assets(document: &Document) -> BTreeSet<AssetId> {
     document
         .tracks
         .iter()
-        .flat_map(|track| &track.clips)
-        .filter(|clip| clip.content.is_media())
+        .flat_map(|track| {
+            track
+                .clips
+                .iter()
+                .filter(move |clip| beat_source(document, track.id, clip))
+        })
         .map(|clip| clip.asset)
         .collect::<BTreeSet<_>>()
 }
@@ -1684,7 +1718,7 @@ pub(super) fn timeline_contains_asset(
             return false;
         }
         track.clips.iter().any(|clip| {
-            if clip.asset != asset_id || !clip.content.is_media() {
+            if clip.asset != asset_id || !beat_source(document, track.id, clip) {
                 return false;
             }
             let Some(duration) = document.clip_duration(clip).ok() else {
@@ -2170,6 +2204,27 @@ mod tests {
             &(TimeCode(90)..TimeCode(91))
         ));
         assert!(!timeline_contains_asset(&document, AssetId(5), &last));
+        let beat = TimelineBeat {
+            asset,
+            track: TrackId(7),
+            clip: document.tracks[0].clips[1].id,
+            source_frame: TimeCode(119),
+            project_frame: TimeCode(89),
+            strength_basis_points: 9_000,
+            estimated_bpm_milli: 120_000,
+        };
+        assert_eq!(audible_sample_beats(&document, vec![beat]), [beat]);
+        assert!(matches!(
+            beat_pacing_plan(
+                &document, beat.clip, None, &[beat], &TimelineBeatAnalysisState::Ready,
+                0, TimeCode(1),
+            ),
+            Err(kinewright_core::CreatorPlanError::NonMediaClip(id)) if id == beat.clip
+        ));
+        document.tracks[0].clips[1].enabled = false;
+        assert!(audible_sample_beats(&document, vec![beat]).is_empty());
+        assert_eq!(beat_pacing_assets(&document), BTreeSet::from([asset]));
+        document.tracks[0].clips[1].enabled = true;
         let mut mix = TrackMix::neutral(TrackId(7));
         mix.mute = true;
         document.audio_mix.tracks.push(mix);

@@ -1257,7 +1257,7 @@ pub fn render_timeline_silences(
     transcripts: &BTreeMap<AssetId, Arc<AssetTranscript>>,
     minimum_source_frames: TimeCode,
 ) -> String {
-    let spans = cuttable_timeline_silences(document, spans, transcripts, minimum_source_frames)
+    let spans = reported_timeline_silences(document, spans, transcripts, minimum_source_frames)
         .into_iter()
         .filter(|span| span.project_end > range.start && span.project_start < range.end)
         .collect::<Vec<_>>();
@@ -1294,6 +1294,23 @@ pub fn cuttable_timeline_silences(
     transcripts: &BTreeMap<AssetId, Arc<AssetTranscript>>,
     minimum_source_frames: TimeCode,
 ) -> Vec<TimelineSilenceSpan> {
+    // A covering frame can contain samples from both sides of an exact cut.
+    reported_timeline_silences(document, spans, transcripts, minimum_source_frames)
+        .into_iter()
+        .filter(|span| {
+            document
+                .clip(span.clip)
+                .is_some_and(|clip| clip.sample_audio().is_none())
+        })
+        .collect()
+}
+
+fn reported_timeline_silences(
+    document: &Document,
+    spans: &[TimelineSilenceSpan],
+    transcripts: &BTreeMap<AssetId, Arc<AssetTranscript>>,
+    minimum_source_frames: TimeCode,
+) -> Vec<TimelineSilenceSpan> {
     let minimum = minimum_source_frames.0.max(1);
     let mut cuttable = spans
         .iter()
@@ -1321,6 +1338,21 @@ fn clamped_timeline_silences(
     let Some(clip) = document.clip(span.clip) else {
         return Vec::new();
     };
+    let samples = if clip.sample_audio().is_some() {
+        if clip.asset != span.asset
+            || !clip.enabled
+            || !document.track_audible(span.track)
+            || transcript.is_some_and(|t| t.asset != span.asset || t.source_fps != asset.fps)
+        {
+            return Vec::new();
+        }
+        let Ok(samples) = document.timeline().audio_samples(clip) else {
+            return Vec::new();
+        };
+        Some(samples)
+    } else {
+        None
+    };
     shrink_silence_span_for_cutting_with_transcript(
         SilenceSpan {
             source_start: span.source_start,
@@ -1331,6 +1363,26 @@ fn clamped_timeline_silences(
     )
     .into_iter()
     .filter_map(|clamped| {
+        if let Some(samples) = samples {
+            use kinewright_core::{AUDIO_EDIT_RATE, frame_to_samples, frames_covering_samples};
+            let start = frame_to_samples(clamped.source_start, AUDIO_EDIT_RATE, asset.fps)
+                .max(samples.source_start);
+            let end = frame_to_samples(clamped.source_end, AUDIO_EDIT_RATE, asset.fps)
+                .min(samples.source_end);
+            if start >= end {
+                return None;
+            }
+            let at = |sample| samples.project_start + (sample - samples.source_start);
+            let project =
+                frames_covering_samples(&(at(start)..at(end)), AUDIO_EDIT_RATE, document.fps);
+            return Some(TimelineSilenceSpan {
+                source_start: clamped.source_start,
+                source_end: clamped.source_end,
+                project_start: project.start,
+                project_end: project.end,
+                ..span
+            });
+        }
         let start_offset = clamped.source_start.checked_sub(clip.source_range.start)?;
         let end_offset = clamped.source_end.checked_sub(clip.source_range.start)?;
         let project_start = clip.timeline_start.checked_add(
@@ -3056,6 +3108,12 @@ assets:
         assert!(
             cuttable_timeline_silences(&document, &[span], &transcripts, TimeCode(1)).is_empty()
         );
+        let mut mismatched = transcripts.clone();
+        Arc::make_mut(mismatched.get_mut(&span.asset).unwrap()).asset = AssetId(5);
+        assert!(report(&document, span, &mismatched).ends_with("spans=0"));
+        document.tracks[0].clips[1].picture_only = true;
+        assert!(report(&document, span, &transcripts).ends_with("spans=0"));
+        document.tracks[0].clips[1].picture_only = false;
         document.tracks[0].clips[1].enabled = false;
         assert!(report(&document, span, &transcripts).ends_with("spans=0"));
     }
