@@ -735,9 +735,61 @@ impl SessionMedia {
         }
     }
 
+    fn working_proof(
+        &self,
+        document: &Arc<Document>,
+        at: TimeCode,
+        measure: bool,
+    ) -> Result<(WorkingProof, Vec<kinewright_core::NodeDomainReport>), MediaError> {
+        use kinewright_core::{HDR_WORKING_PROOF_ENCODING, WorkingSpace};
+
+        let frame = (measure
+            && document.color_context.management.working_reference.space == WorkingSpace::Hdr2020)
+            .then_some(at.0);
+        let mut renderer = self.proof_renderer(document, frame)?;
+        let resolution = document.resolution;
+        let scale = RenderScale::FullResolution;
+        let (image, rows) = renderer.render_working_report(
+            document,
+            at,
+            resolution,
+            scale,
+            DecodeStrategy::Seek,
+        )?;
+        let raster_aspect_millionths = raster_aspect_millionths(image.width, image.height);
+        let proof = WorkingProof {
+            metadata: WorkingProofMetadata {
+                render: self.gpu.monitor_proof_metadata_for(
+                    scale,
+                    (image.width, image.height),
+                    resolution,
+                ),
+                stage: WORKING_PROOF_STAGE.to_owned(),
+                encoding: match document.color_context.management.working_reference.space {
+                    WorkingSpace::Sdr709 => WORKING_PROOF_ENCODING,
+                    WorkingSpace::Hdr2020 => HDR_WORKING_PROOF_ENCODING,
+                }
+                .to_owned(),
+                raster_aspect_millionths,
+            },
+            image,
+        };
+        Ok((proof, rows))
+    }
+
     fn renderer_for(&self, document: &Arc<Document>) -> Result<FrameRenderer, MediaError> {
+        self.proof_renderer(document, None)
+    }
+
+    fn proof_renderer(
+        &self,
+        document: &Arc<Document>,
+        domain_frame: Option<i64>,
+    ) -> Result<FrameRenderer, MediaError> {
         let inputs = self.inputs_for(Arc::clone(document))?;
-        let mut renderer = self.decoders.scope(|| FrameRenderer::new(self.gpu.clone()));
+        let mut renderer = self
+            .decoders
+            .scope(|| FrameRenderer::for_proof(self.gpu.clone(), domain_frame));
         if let Some(inputs) = inputs {
             renderer.set_lut_library(Arc::clone(&inputs.lut));
             renderer.set_inputs(Some(inputs));
@@ -2476,31 +2528,17 @@ impl Analysis for SessionMedia {
         document: Arc<Document>,
         at: TimeCode,
     ) -> Result<WorkingProof, MediaError> {
-        use kinewright_core::{HDR_WORKING_PROOF_ENCODING, WorkingSpace};
+        self.working_proof(&document, at, false)
+            .map(|(proof, _)| proof)
+    }
 
-        let mut renderer = self.renderer_for(&document)?;
-        let resolution = document.resolution;
-        let scale = RenderScale::FullResolution;
-        let image =
-            renderer.render_working(&document, at, resolution, scale, DecodeStrategy::Seek)?;
-        let raster_aspect_millionths = raster_aspect_millionths(image.width, image.height);
-        Ok(WorkingProof {
-            metadata: WorkingProofMetadata {
-                render: self.gpu.monitor_proof_metadata_for(
-                    scale,
-                    (image.width, image.height),
-                    resolution,
-                ),
-                stage: WORKING_PROOF_STAGE.to_owned(),
-                encoding: match document.color_context.management.working_reference.space {
-                    WorkingSpace::Sdr709 => WORKING_PROOF_ENCODING,
-                    WorkingSpace::Hdr2020 => HDR_WORKING_PROOF_ENCODING,
-                }
-                .to_owned(),
-                raster_aspect_millionths,
-            },
-            image,
-        })
+    fn working_proof_with_domains_for_document(
+        &self,
+        document: Arc<Document>,
+        at: TimeCode,
+    ) -> Result<(WorkingProof, Option<Vec<kinewright_core::NodeDomainReport>>), MediaError> {
+        self.working_proof(&document, at, true)
+            .map(|(proof, rows)| (proof, Some(rows)))
     }
 
     fn verify_delivery_output(

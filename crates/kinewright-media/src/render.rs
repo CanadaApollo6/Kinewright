@@ -132,6 +132,9 @@ impl CompositorInput for DecodedLayer {
     const FORMAT: wgpu::TextureFormat = WorkingFrame::FORMAT;
     const BYTES_PER_PIXEL: u32 = WorkingFrame::BYTES_PER_PIXEL;
     const LINEAR: bool = true;
+    fn proof_clip(&self) -> Option<ClipId> {
+        Some(self.clip)
+    }
     fn width(&self) -> u32 {
         self.shot
             .as_ref()
@@ -1047,11 +1050,15 @@ impl FrameRenderer {
         self.legacy_media = grant;
     }
     pub(crate) fn new(gpu: GpuContext) -> Self {
+        Self::for_proof(gpu, None)
+    }
+
+    pub(crate) fn for_proof(gpu: GpuContext, domain_frame: Option<i64>) -> Self {
         Self {
             decoders: DECODER_GAUGE.with(|gauge| gauge.borrow().clone()),
             video_sources: HashMap::new(),
             source_order: VecDeque::new(),
-            compositor: Compositor::new(gpu),
+            compositor: Compositor::for_proof(gpu, domain_frame),
             title_rasterizer: crate::title::TitleRasterizer::new(),
             title_cache: HashMap::new(),
             title_order: VecDeque::new(),
@@ -1706,6 +1713,19 @@ impl FrameRenderer {
             .map_err(attribute_layer(&decoded_layers, project_at))
     }
 
+    #[cfg(test)]
+    pub(crate) fn render_working(
+        &mut self,
+        document: &Document,
+        project_at: TimeCode,
+        resolution: (u32, u32),
+        scale: RenderScale,
+        strategy: DecodeStrategy,
+    ) -> Result<LinearRgbaImage, MediaError> {
+        self.render_working_report(document, project_at, resolution, scale, strategy)
+            .map(|(image, _)| image)
+    }
+
     /// Composite one project frame's **scene-linear working surface** (CC6
     /// §2.2).
     ///
@@ -1719,14 +1739,14 @@ impl FrameRenderer {
     ///
     /// Returns a media error when the colour context, decode, or GPU
     /// readback fails.
-    pub(crate) fn render_working(
+    pub(crate) fn render_working_report(
         &mut self,
         document: &Document,
         project_at: TimeCode,
         resolution: (u32, u32),
         scale: RenderScale,
         strategy: DecodeStrategy,
-    ) -> Result<LinearRgbaImage, MediaError> {
+    ) -> Result<(LinearRgbaImage, Vec<kinewright_core::NodeDomainReport>), MediaError> {
         let decoded_layers = self.decoded_layers(
             document,
             project_at,
@@ -1736,7 +1756,7 @@ impl FrameRenderer {
         )?;
         let layers = compositor_layers(&decoded_layers);
         self.compositor
-            .render_working_with_reference(
+            .render_working_report(
                 resolution,
                 &layers,
                 Some(&self.lut_library),
