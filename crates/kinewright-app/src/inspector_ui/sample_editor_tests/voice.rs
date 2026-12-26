@@ -206,3 +206,73 @@ fn short_cuts_and_bypassed_repairs_cannot_render() {
         assert_eq!(ui.doc().media_pool.len(), 1);
     }
 }
+
+#[test]
+fn changing_mix_discards_the_result_and_the_next_render_uses_the_new_mix() {
+    let mut ui = saved();
+    render(&mut ui);
+    let start = ui.rect("voice_mix").center();
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let end = start + egui::vec2(120., 0.);
+    ui.frame(vec![Event::PointerMoved(start), button(start, true)]);
+    ui.frame(vec![Event::PointerMoved(end)]);
+    ui.frame(vec![button(end, false)]);
+    assert!(!visible(&mut ui, "Apply take"));
+    ui.app.sample_editor.voice_render = Some(|_, _, frames, _, mix, _| {
+        assert_eq!(mix, 100);
+        Ok(vec![
+            0.;
+            usize::try_from(2 * (frames.end - frames.start))
+                .unwrap()
+        ])
+    });
+    ui.click("Render");
+    assert!(visible(&mut ui, "Apply take"));
+    ui.click("Discard");
+    assert!(visible(&mut ui, "Render"));
+    assert_eq!(ui.doc().media_pool.len(), 1);
+}
+
+#[test]
+fn changing_the_recording_after_render_invalidates_apply() {
+    let mut ui = saved();
+    render(&mut ui);
+    let before = ui.doc().clone();
+    ui.replace_wav(57_023);
+    ui.click("Apply take");
+    ui.assert_changed();
+    assert_eq!(ui.doc(), &before);
+}
+
+#[test]
+fn shot_take_adds_the_asset_to_the_project_and_edits_only_the_open_shot() {
+    let mut ui = saved();
+    ui.app.make_composite_shot();
+    ui.settle();
+    let shot = ui.app.focused().document.composites[0].id;
+    ui.app.open_shot(shot);
+    ui.app.take_timeline_step(&ui.ctx);
+    ui.app.focused_mut().selected_clip = Some(PICTURE);
+    assert_eq!(ui.app.focused().open_timeline(), shot);
+    let before = Arc::clone(&ui.app.focused().document);
+    ui.finish_worker();
+    ui.finish_worker();
+    render(&mut ui);
+    ui.click("Apply take");
+    assert_eq!(ui.app.focused().document.tracks, before.tracks);
+    assert_eq!(
+        ui.app.focused().document.media_pool.len(),
+        2,
+        "{}",
+        ui.app.status
+    );
+    assert_eq!(ui.doc().clip(AUDIO).unwrap().asset, AssetId(2));
+    ui.app.undo();
+    ui.settle();
+    assert_eq!(ui.app.focused().document, before);
+}
