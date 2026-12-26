@@ -83,11 +83,13 @@ fn a_linked_clip_that_starts_earlier_plays_its_own_frames_there() {
     assert_eq!(drawn(&slow, &back).tracks, document.tracks);
 }
 
+/// An edit of a line.
+type Edit = fn(&mut SpeedLine);
+
 #[test]
 fn a_linked_clip_that_ends_later_plays_its_own_frames_there() {
     let document = cut(0..60, 0..90);
     let own = shown(&document, SOUND);
-    type Edit = fn(&mut SpeedLine);
     let edits: [(&str, Edit, i64); 4] = [
         (
             "half",

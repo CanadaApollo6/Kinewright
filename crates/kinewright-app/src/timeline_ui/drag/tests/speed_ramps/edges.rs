@@ -238,8 +238,8 @@ fn a_blended_clip_slips_right_up_to_the_end_of_its_source() {
     let from = bench.clip_rect(1).center();
     bench.drag(from, egui::vec2(-bench.frames(11), 0.0));
     assert_eq!(
-        bench.app.status,
-        "Clip 1 has only 10 frames of source after its out point."
+        bench.app.status, "Clip 2 has only 10 frames of source after its out point.",
+        "the sound, which plays whole frames, is the first to run out"
     );
     let from = bench.clip_rect(1).center();
     bench.drag(from, egui::vec2(-bench.frames(10), 0.0));

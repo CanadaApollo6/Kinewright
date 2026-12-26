@@ -109,6 +109,9 @@ fn mo4_a_ramp_needs_the_second_file_format() {
 }
 
 /// A file with a curve that cannot play is refused and left as it was.
+/// A change to the curve in a file.
+type Change = fn(&mut serde_json::Value);
+
 #[test]
 fn mo4_a_file_with_a_broken_curve_is_refused() {
     let directory = TempDirectory::new("mo4-broken");
@@ -117,7 +120,6 @@ fn mo4_a_file_with_a_broken_curve_is_refused() {
     ramp().apply(&mut document).unwrap();
     write_project_document(&document, &path, None).unwrap();
     let wire: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    type Change = fn(&mut serde_json::Value);
     let changes: [(&str, Change); 4] = [
         ("no length", |remap| remap["duration"] = 0.into()),
         ("no points", |remap| {
