@@ -28,6 +28,8 @@ const REACH: i64 = 1 << 20;
 /// No place, speed or number of frames is worked out past this. It is far more
 /// than a curve may hold, and leaves room to add and multiply.
 const FARTHEST: i64 = 1 << 40;
+/// A trim can hide millions of samples. Bound scans of eased segments.
+const MAX_HIDDEN_FRAMES: i64 = 1 << 16;
 
 /// A point of the line a person can see and move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -524,14 +526,11 @@ impl SpeedLine {
             && at.0 > 0
             && let Some(index) = self.stretch_at(at.0 - 1)
         {
-            // Linear corners need no scan. Bound the hidden frames we test
-            // on a cubic, since a trim may hide millions of them.
-            const MAX_HIDDEN_FRAMES: i64 = 1 << 16;
             let start = self.knots[index].at;
             let linear = self.stretches[index] == Stretch::Kept(KeyframeInterpolation::Linear);
             if start < 0 && (linear || start >= -MAX_HIDDEN_FRAMES) {
                 let mut exact = self.clone();
-                exact.pin_before_freeze(index, at.0 - 1, start);
+                exact.pin_incoming(index, at.0 - 1, start);
                 // The hold can add a point and drop a held endpoint.
                 if exact.hold_frame(at, frames, clamped)
                     && exact.whole().curve.keyframes.len() <= TIME_REMAP_KEYS_MAX
@@ -540,7 +539,7 @@ impl SpeedLine {
                     return true;
                 }
             }
-            self.pin_before_freeze(index, at.0 - 1, 0);
+            self.pin_incoming(index, at.0 - 1, 0);
         }
         self.hold_frame(at, frames, clamped)
     }
@@ -550,14 +549,7 @@ impl SpeedLine {
             return false;
         };
         if let Some(end) = clamped {
-            // Keep cover's held endpoint level so it needs no stored key.
-            if self.knots.len() == index + 2
-                && self.knots[index + 1].at == self.duration
-                && self.knots[index + 1].place == self.knots[index].place
-            {
-                self.knots[index + 1].place = end - 1;
-            }
-            self.knots[index].place = end - 1;
+            self.pin_last_picture(index, end);
         }
         let knot = self.knots[index];
         self.knots[index].after = 0;
@@ -571,9 +563,45 @@ impl SpeedLine {
         true
     }
 
+    fn pin_last_picture(&mut self, index: usize, end: i64) {
+        // Keep cover's held endpoint level so it needs no stored key.
+        if self.knots.len() == index + 2
+            && self.knots[index + 1].at == self.duration
+            && self.knots[index + 1].place == self.knots[index].place
+        {
+            self.knots[index + 1].place = end - 1;
+        }
+        self.knots[index].place = end - 1;
+    }
+
+    /// At the last cut the preceding stretch is hidden on the right
+    /// piece. Keep it available for a trim when it fits.
+    fn pin_last_cut(&mut self, at: i64, end: i64) {
+        if at > 0
+            && let Some(index) = self.stretch_at(at - 1)
+        {
+            let start = self.knots[index].at;
+            let linear = self.stretches[index] == Stretch::Kept(KeyframeInterpolation::Linear);
+            if linear || at - start <= MAX_HIDDEN_FRAMES {
+                let mut exact = self.clone();
+                exact.pin_incoming(index, at - 1, start);
+                if let Some(cut) = exact.add_point(TimeCode(at)) {
+                    exact.pin_last_picture(cut, end);
+                    if exact.whole().curve.keyframes.len() <= TIME_REMAP_KEYS_MAX {
+                        *self = exact;
+                        return;
+                    }
+                }
+            }
+        }
+        if let Some(cut) = self.add_point(TimeCode(at)) {
+            self.pin_last_picture(cut, end);
+        }
+    }
+
     /// Only the last frame may overshoot the source. Moving it back changes
     /// the incoming curve, even when a point is put one frame before it.
-    fn pin_before_freeze(&mut self, index: usize, at: i64, first_frame: i64) {
+    fn pin_incoming(&mut self, index: usize, at: i64, first_frame: i64) {
         let keys = self.keys();
         let (from, to) = (keys[index], keys[index + 1]);
         if from.at.0 == at || from.interpolation == KeyframeInterpolation::Hold {

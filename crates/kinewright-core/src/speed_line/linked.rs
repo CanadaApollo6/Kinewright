@@ -335,9 +335,8 @@ impl SpeedLine {
         if now.start == end - 1
             && let Some(limit) = theirs.end
             && source_position_up(&theirs.keys(), now.start) >= limit
-            && let Some(cut) = theirs.add_point(TimeCode(now.start))
         {
-            theirs.knots[cut].place = limit - 1;
+            theirs.pin_last_cut(now.start, limit);
         }
         let mut ours = self.clone();
         let mut keys = Vec::new();

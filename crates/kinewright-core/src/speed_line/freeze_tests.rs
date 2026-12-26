@@ -174,6 +174,14 @@ fn a_freeze_that_needs_too_many_points_names_the_clip_and_the_limit() {
 
 #[test]
 fn freezing_a_deeply_trimmed_curve_only_pins_visible_frames() {
+    check_freeze(
+        &[
+            (-65_537, 1_235, Shape::EaseInOut),
+            (1, 100_000, Shape::Linear),
+        ],
+        1,
+        FrameSampling::Blend,
+    );
     let start = -(1 << 25);
     let keys = [(start, start, Shape::EaseIn), (1, 100_000, Shape::Linear)];
     check_freeze(&keys, 1, FrameSampling::Blend);
@@ -195,7 +203,7 @@ fn freezing_a_deeply_trimmed_curve_only_pins_visible_frames() {
 
 #[test]
 fn freezing_a_trimmed_end_keeps_the_pictures_a_trim_can_restore() {
-    for (start, value) in [(-4, 1_235), (-5_000, 99_850)] {
+    for (start, value) in [(-4, 1_235), (-5_000, 99_850), (-65_536, 99_850)] {
         let keys = [
             (start, value, Shape::EaseInOut),
             (1, 100_000, Shape::Linear),

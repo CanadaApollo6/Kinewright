@@ -32,6 +32,14 @@ inside its source over the whole clip, and may not overshoot between two points.
 Rounding can put the clip's last frame up to one frame past the end of the source.
 That frame shows the last picture. No earlier frame may.
 
+Freezing that last picture keeps the earlier visible frames and their blend
+weights. This can take extra points on a curve. The editor also tries to keep
+the frames hidden by a trim, including those before the last cut in linked
+sound. If the curve would need more than 4,096 points, or an eased stretch
+would require checking more than 65,536 hidden frames, extending the clip
+later can reveal different frames. If the visible frames alone need too many
+points, the editor refuses the edit.
+
 ## Which source frame shows
 
 `clip_time_map` is the only way from a clip's frame to its source. It returns a
