@@ -762,5 +762,6 @@ fn a_late_nut_seek_keeps_the_counted_samples_after_timestamp_jitter() {
     let settings =
         DeliveryProfile::SourceMaster.export_settings(&doc, DeliveryEncodeDepth::Eight, cancel);
     let exported = crate::export::mix_audio(&doc, &settings).unwrap();
-    assert!(exported[usize::try_from(2 * start).unwrap()..] == read.samples);
+    let offset = usize::try_from(2 * start).unwrap();
+    assert_eq!(exported[offset..], read.samples);
 }

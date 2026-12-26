@@ -85,14 +85,21 @@ pub(super) struct IndexedStream {
     pub(super) needs_index: bool,
 }
 
-/// Whether a container's timestamps are too coarse to place a sample, or were
-/// when another container first held the packets.
-pub(super) fn needs_index(container: &str, stream: &ffmpeg::Stream<'_>, rate: u32) -> bool {
+/// Whether a seek needs packet counts to recover the sample position.
+pub(super) fn needs_index(
+    container: &str,
+    stream: &ffmpeg::Stream<'_>,
+    rate: u32,
+    positioned: bool,
+) -> bool {
     let base = stream.time_base();
     let tick = i64::from(base.numerator()) * i64::from(rate);
     let second = i64::from(base.denominator()).max(1);
-    // A tick of whole samples is a sample count: AVI counts MP3 frames.
     container.contains("matroska")
+        // NUT can stamp each packet independently, even in sample units.
+        // A seek must keep the edit clock's earlier jitter correction.
+        || (positioned && container == "nut")
+        // A tick of whole samples is a sample count: AVI counts MP3 frames.
         || (tick > second && tick % second != 0)
         // MP4 keeps the rounded stamps of a Matroska recording copied into it.
         // It stamps uncompressed sound by the sample.
