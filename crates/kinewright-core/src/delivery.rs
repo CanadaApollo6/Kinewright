@@ -102,6 +102,7 @@ impl DeliveryEncodeDepth {
 #[serde(deny_unknown_fields)]
 pub enum DeliveryProfile {
     SourceMaster,
+    #[serde(alias = "youtube_1080p")]
     Youtube1080p,
     VerticalShort,
     SquareSocial,
@@ -274,8 +275,8 @@ pub const LOSSY_CODEC_TRUE_PEAK_HEADROOM_HUNDREDTHS: i32 = 200;
 #[serde(deny_unknown_fields)]
 pub struct DeliveryConformanceReport {
     pub profile: DeliveryProfile,
-    /// The delivery lane this report was produced for.
-    ///
+    /// Reports written before selectable precision always used eight bits.
+    #[serde(default)]
     pub delivery_bit_depth: DeliveryEncodeDepth,
     pub container: String,
     pub resolution: (u32, u32),
@@ -423,9 +424,23 @@ pub fn delivery_conformance(
         vertical_focus_percent,
     )?;
     let settings = profile.export_settings(&delivery, depth, ExportCancellation::default());
-    let mut issues = qa_document(&delivery).issues;
-    append_managed_pipeline_issues(&delivery, &mut issues);
-    append_managed_source_issues(&delivery, &settings, &mut issues);
+    Ok(delivery_conformance_for_settings(
+        &delivery, profile, &settings,
+    ))
+}
+
+/// Check a materialized delivery document against the settings the encoder will use.
+/// The caller has already applied the profile's crop and chosen the output raster,
+/// frame rate and colour target.
+#[must_use]
+pub fn delivery_conformance_for_settings(
+    delivery: &Document,
+    profile: DeliveryProfile,
+    settings: &ExportSettings,
+) -> DeliveryConformanceReport {
+    let mut issues = qa_document(delivery).issues;
+    append_managed_pipeline_issues(delivery, &mut issues);
+    append_managed_source_issues(delivery, settings, &mut issues);
     if settings.resolution.0 == 0
         || settings.resolution.1 == 0
         || !settings.resolution.0.is_multiple_of(2)
@@ -444,7 +459,7 @@ pub fn delivery_conformance(
             range: None,
         });
     }
-    let mismatch = match settings.managed_lane(&delivery) {
+    let mismatch = match settings.managed_lane(delivery) {
         Err(MediaError::DeliveryColor(DeliveryColorError::UnsupportedField(mismatch))) => {
             Some(mismatch)
         }
@@ -458,6 +473,18 @@ pub fn delivery_conformance(
             observed,
             allowed: allowed.into(),
         }),
+        Err(MediaError::DeliveryColor(error)) => {
+            issues.push(QaIssue {
+                severity: QaSeverity::Error,
+                code: error.code().to_owned(),
+                message: error.to_string(),
+                asset: None,
+                track: None,
+                clip: None,
+                range: None,
+            });
+            None
+        }
         _ => None,
     };
     if let Some(mismatch) = mismatch {
@@ -475,18 +502,22 @@ pub fn delivery_conformance(
         });
     }
     let delivery_color = settings.delivery_color.clone();
-    Ok(DeliveryConformanceReport {
+    DeliveryConformanceReport {
         profile,
-        delivery_bit_depth: depth,
+        delivery_bit_depth: if delivery_color.bit_depth == ColorBitDepth::Ten {
+            DeliveryEncodeDepth::Ten
+        } else {
+            DeliveryEncodeDepth::Eight
+        },
         container: profile.container_extension().to_owned(),
         resolution: settings.resolution,
         delivery_color,
-        video_codec: settings.video_codec,
-        audio_codec: settings.audio_codec,
+        video_codec: settings.video_codec.clone(),
+        audio_codec: settings.audio_codec.clone(),
         video_bitrate: settings.video_bitrate,
         audio_bitrate: settings.audio_bitrate,
         issues,
-    })
+    }
 }
 
 fn append_managed_pipeline_issues(document: &Document, issues: &mut Vec<QaIssue>) {
@@ -747,6 +778,16 @@ pub fn delivery_color_mismatches(color: &ColorDescription) -> Vec<DeliveryColorM
 }
 
 impl DeliveryLane {
+    /// Stable wire identifier used by agent and application surfaces.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreviewSdr => "preview_sdr",
+            Self::SdrFromHdr => "sdr_from_hdr",
+            Self::YoutubeHlg => "youtube_hlg",
+        }
+    }
+
     /// Check a requested description against an explicitly selected output.
     /// Preview cannot be used as an export target.
     #[must_use]
@@ -1873,6 +1914,59 @@ mod tests {
             settings.delivery_visual_assets(&document, TimeCode(1)..TimeCode(2)),
             Err(MediaError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn job_conformance_uses_the_output_grid_and_hlg_raster() {
+        let mut document = fixture();
+        document.fps = Rational::new(30, 1).unwrap();
+        document.color_context = ColorContext::hdr_rec2020();
+        document.media_pool[0].color_description = ColorDescription::unknown();
+        let clip = &mut document.tracks[0].clips[0];
+        clip.timeline_start = TimeCode(1);
+        clip.source_range = TimeCode(0)..TimeCode(1);
+        document.duration = TimeCode(2);
+        let profile = DeliveryProfile::SourceMaster;
+        let default =
+            delivery_conformance(&document, profile, DeliveryEncodeDepth::Ten, 50, 50).unwrap();
+        assert!(!default.export_ready());
+        assert_eq!(default.delivery_color.transfer, ColorTransfer::Bt709);
+        let mut settings = profile.export_settings(
+            &document,
+            DeliveryEncodeDepth::Ten,
+            ExportCancellation::default(),
+        );
+        settings.delivery_color = ColorDescription::youtube_hlg();
+        settings.video_bitrate = 9_000_000;
+        settings.resolution = (640, 360);
+        let full = delivery_conformance_for_settings(&document, profile, &settings);
+        assert!(
+            full.issues
+                .iter()
+                .any(|issue| issue.code == "unsupported_source_color")
+        );
+        settings.fps = Rational::new(15, 1).unwrap();
+        let half = delivery_conformance_for_settings(&document, profile, &settings);
+        assert!(half.export_ready(), "{:?}", half.issues);
+        assert_eq!(half.delivery_color.transfer, ColorTransfer::AribStdB67);
+        assert_eq!(half.delivery_bit_depth, DeliveryEncodeDepth::Ten);
+        assert_eq!(half.resolution, (640, 360));
+        assert_eq!(half.video_bitrate, 9_000_000);
+        settings.resolution = (641, 360);
+        settings.delivery_color.bit_depth = ColorBitDepth::Eight;
+        let refused = delivery_conformance_for_settings(&document, profile, &settings);
+        assert!(!refused.export_ready());
+        for code in ["invalid_delivery_raster", "unsupported_delivery_color"] {
+            assert!(refused.issues.iter().any(|issue| issue.code == code));
+        }
+        settings.video_codec = "unknown".into();
+        let refused = delivery_conformance_for_settings(&document, profile, &settings);
+        assert!(
+            refused
+                .issues
+                .iter()
+                .any(|issue| issue.code == "unsupported_delivery_codec")
+        );
     }
 
     #[test]
