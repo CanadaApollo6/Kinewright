@@ -225,10 +225,7 @@ impl<'a> Change<'a> {
             .into_iter()
             .chain(candidates)
             .min_by_key(|(whole, adjoining, cut)| {
-                let same_parent = match (whole.parent.as_deref(), layer.parent.as_deref()) {
-                    (Some(a), Some(b)) => self.same_link(*a, *b),
-                    (a, b) => a == b,
-                };
+                let same_parent = self.same_parent(whole, layer);
                 let meets_cut = *adjoining || self.cover_ends_at_cut(track, cut.start, layer.id);
                 // A paste can duplicate a whole tail. It does not displace
                 // the original where the cut itself is still visible.
@@ -273,8 +270,10 @@ impl<'a> Change<'a> {
     }
 
     fn taken(&self, track: usize, originals: &[&'a Clip], cut: &Range<TimeCode>) -> bool {
-        let mut taken = self.taken.borrow_mut();
-        let ranges = taken.entry(track).or_insert_with(|| {
+        if !self.taken.borrow().contains_key(&track) {
+            // Comparing parent pieces may look up another origin on this
+            // track. Let that lookup proceed without interval hints.
+            self.taken.borrow_mut().insert(track, Vec::new());
             let mut unique = Vec::new();
             for piece in &self.new.timeline.tracks[track].clips {
                 if piece.time_remap.is_none() || self.old.clip(piece.id).is_some() {
@@ -285,7 +284,7 @@ impl<'a> Change<'a> {
                     .filter_map(|whole| self.part_of(whole, piece));
                 if let Some((whole, _, range)) = fits.next()
                     && fits.next().is_none()
-                    && whole.parent == piece.parent
+                    && self.same_parent(whole, piece)
                 {
                     unique.push(range);
                 }
@@ -297,8 +296,10 @@ impl<'a> Change<'a> {
                 end = end.max(range.end);
                 range.end = end;
             }
-            unique
-        });
+            self.taken.borrow_mut().insert(track, unique);
+        }
+        let taken = self.taken.borrow();
+        let ranges = &taken[&track];
         let past = ranges.partition_point(|range| range.start < cut.end);
         past != 0 && ranges[past - 1].end > cut.start
     }
@@ -350,6 +351,13 @@ impl<'a> Change<'a> {
             (old, new) = pair;
         }
         Some(found)
+    }
+
+    fn same_parent(&self, whole: &Clip, piece: &Clip) -> bool {
+        match (whole.parent.as_deref(), piece.parent.as_deref()) {
+            (Some(a), Some(b)) => self.same_link(*a, *b),
+            (a, b) => a == b,
+        }
     }
 
     /// Whether two links are the same but for a cut in what they follow.
