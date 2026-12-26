@@ -453,6 +453,107 @@ fn skin_preset() -> (Document, ClipId, EffectId) {
     (doc, clip, id)
 }
 
+fn key_qualifier(clip: ClipId, effect: EffectId) -> Operation {
+    Operation::SetEffectKeyframes {
+        clip,
+        effect,
+        name: "matte_qualifier_enabled".into(),
+        curve: serde_json::from_value(json!({"keyframes":[
+            {"at":0,"value":1,"interpolation":"hold"}
+        ]}))
+        .unwrap(),
+    }
+}
+
+#[test]
+fn open_skin_incident_tracks_whether_disable_can_unblock_hdr() {
+    let (mut doc, clip, effect) = skin_preset();
+    let choose = Operation::SetColorContext {
+        color_context: ColorContext::hdr_rec2020(),
+    };
+    let reject = |doc: &mut Document, revision| {
+        IncidentObservation::from_op_error(
+            &choose.apply(doc).unwrap_err(),
+            IncidentSubject::Project,
+            TimelineRevision(revision),
+        )
+    };
+    let mut log = IncidentLog::default();
+    let Observed::Opened(id) = log.observe(reject(&mut doc, 0)) else {
+        panic!("expected an open qualifier incident");
+    };
+    let opened_at = log.get(id).unwrap().opened_at;
+    key_qualifier(clip, effect).apply(&mut doc).unwrap();
+    assert_eq!(log.observe(reject(&mut doc, 1)), Observed::Deduped(id));
+    let keyed = log.get(id).unwrap();
+    assert_eq!(keyed.recoveries.len(), 1, "{:?}", keyed.recoveries);
+    assert!(matches!(keyed.recoveries[0].kind, RecoveryKind::Explain(_)));
+    assert!(matches!(
+        keyed.evidence,
+        IncidentEvidence::ColorManagement {
+            reason: ColorFailureKind::AnimatedQualifier,
+            ..
+        }
+    ));
+
+    Operation::ClearEffectKeyframes {
+        clip,
+        effect,
+        name: "matte_qualifier_enabled".into(),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    assert_eq!(log.observe(reject(&mut doc, 2)), Observed::Deduped(id));
+    assert_eq!(log.open_count(), 1);
+    assert_eq!(log.len(), 1);
+    let current = log.get(id).unwrap();
+    assert_eq!(current.opened_at, opened_at);
+    assert_eq!(current.count, 3);
+    assert_eq!(current.revision, TimelineRevision(2));
+    assert!(matches!(
+        current.evidence,
+        IncidentEvidence::ColorManagement {
+            reason: ColorFailureKind::Qualifier,
+            ..
+        }
+    ));
+    let RecoveryKind::Operation(disable) = &current.recoveries[0].kind else {
+        panic!("expected a static disable action");
+    };
+    disable.apply(&mut doc).unwrap();
+    choose.apply(&mut doc).unwrap();
+}
+
+#[test]
+fn open_skin_incident_never_targets_an_effect_lost_to_rollback() {
+    let (mut doc, clip, effect) = skin_preset();
+    let add = Operation::AddEffect {
+        clip,
+        effect: doc.tracks[0].clips[0].effects.remove(0),
+    };
+    let hdr = Operation::SetColorContext {
+        color_context: ColorContext::hdr_rec2020(),
+    };
+    let before = doc.clone();
+    for edits in [[add.clone(), hdr.clone()], [hdr, add]] {
+        let error = apply_batch(&mut doc, &edits).unwrap_err();
+        assert_eq!(doc, before);
+        let event = IncidentObservation::from_batch_error(
+            &error,
+            IncidentSubject::Project,
+            TimelineRevision(0),
+        );
+        assert_eq!(event.code, IncidentCode::ColorNodeDomainUnsupported);
+        assert!(matches!(event.evidence,
+            IncidentEvidence::ColorManagement { clip: Some(c), effect: Some(e), op_number: Some(2), .. }
+                if c == clip && e == effect
+        ));
+        let actions = policy_recovery(event.code, event.subject, &event.evidence);
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        assert!(matches!(actions[0].kind, RecoveryKind::Explain(_)));
+    }
+}
+
 #[test]
 fn skin_domain_recovery_allows_hdr_retry_without_discarding_automation() {
     let choose = Operation::SetColorContext {
@@ -461,17 +562,7 @@ fn skin_domain_recovery_allows_hdr_retry_without_discarding_automation() {
     for animated in [false, true] {
         let (mut doc, clip, effect) = skin_preset();
         if animated {
-            Operation::SetEffectKeyframes {
-                clip,
-                effect,
-                name: "matte_qualifier_enabled".into(),
-                curve: serde_json::from_value(json!({"keyframes":[
-                    {"at":0,"value":1,"interpolation":"hold"}
-                ]}))
-                .unwrap(),
-            }
-            .apply(&mut doc)
-            .unwrap();
+            key_qualifier(clip, effect).apply(&mut doc).unwrap();
         }
         let before = doc.clone();
         let err = choose.apply(&mut doc).unwrap_err();
