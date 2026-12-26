@@ -165,7 +165,7 @@ impl GeneratedMedia {
                 "-i",
                 "color=white:size=64x36:rate=24",
                 "-frames:v",
-                "6",
+                "65",
                 "-c:v",
                 "libx264",
                 "-pix_fmt",
@@ -401,6 +401,29 @@ pub fn single_clip_document(asset: MediaAsset) -> Document {
         resolution,
         duration,
     }
+}
+
+/// Distinct held frames in reverse source order exercise the QC report limit.
+///
+/// # Panics
+/// Requires the fixture from [`GeneratedMedia::pq_highlight`].
+#[must_use]
+pub fn pq_highlight_stack(asset: MediaAsset) -> Document {
+    let mut doc = single_clip_document(asset);
+    let template = doc.tracks.remove(0);
+    for frame in (0..65).rev() {
+        let mut layer = template.clone();
+        let id = u64::try_from(frame + 1).unwrap();
+        layer.id = TrackId(id);
+        layer.clips[0].id = ClipId(id);
+        layer.clips[0].content =
+            kinewright_core::ClipContent::Freeze(kinewright_core::FreezeFrame {
+                source_frame: TimeCode(frame),
+            });
+        doc.tracks.push(layer);
+    }
+    doc.validate().unwrap();
+    doc
 }
 
 #[must_use]

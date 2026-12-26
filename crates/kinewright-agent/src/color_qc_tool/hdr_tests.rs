@@ -504,10 +504,44 @@ fn pq_input_clipping_survives_sdr_qc_with_and_without_node_attribution() {
                 "compressed_pixels": 0, "below_black_channels": 0, "clamped_luma_pixels": 0
             }])
         );
+        assert!(report.get("input_transforms_truncated").is_none());
         assert!(report.get("light_estimate").is_none());
         assert_eq!(
             report["nodes"].is_object(),
             checks.as_array().unwrap().len() == 2
         );
     }
+}
+
+#[test]
+fn pq_input_clipping_identifies_a_partial_source_list_after_attribution() {
+    let root = TempDirectory::new("pq-many-frames");
+    let media = engine(&root);
+    let clip = GeneratedMedia::pq_highlight();
+    let document =
+        kinewright_media::test_support::pq_highlight_stack(media.probe(clip.path()).unwrap());
+    let result = inspect(
+        &Arc::new(document),
+        &media,
+        json!({"timecode": 2, "checks": ["range", "per_node"]}),
+    )
+    .unwrap();
+    let report = &result["report"];
+    let rows = report["input_transforms"].as_array().unwrap();
+    assert_eq!(rows.len(), 64);
+    assert_eq!(report["input_transforms_truncated"], true);
+    for (frame, row) in rows.iter().enumerate() {
+        assert_eq!(row["source_frame"], frame);
+        assert_eq!(row["clipped_channels"], 6912);
+    }
+    assert!(
+        result["assumptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item
+                .as_str()
+                .unwrap()
+                .contains("Additional HDR source frames were omitted"))
+    );
 }

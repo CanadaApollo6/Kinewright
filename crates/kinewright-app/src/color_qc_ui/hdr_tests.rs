@@ -969,6 +969,7 @@ fn pq_input_clipping_survives_a_cached_mask_and_sdr_attribution() {
         let painted = measure(&mut app, &ctx);
         let report = &app.color_qc.current().unwrap().report;
         assert_eq!(report.visible_pixel_count, 16 * 18);
+        assert!(!report.input_transforms_truncated);
         assert_eq!(report.nodes.is_some(), nodes);
         assert!(Arc::ptr_eq(
             &rendered,
@@ -1033,4 +1034,29 @@ fn studio_sdr_qc_retires_current_and_undrained_reports_on_revocation() {
         assert_eq!(app.focused().revision, revision);
         in1_shutdown(&mut app);
     }
+}
+
+#[test]
+fn pq_input_clipping_discloses_the_source_limit_in_the_dialog() {
+    use kinewright_media::test_support::{GeneratedMedia, pq_highlight_stack};
+    let root = TempDirectory::new("pq-stacked-qc");
+    let media = FfmpegMediaEngine::new_with_paced_test_audio(
+        FfmpegMediaEngine::test_gpu_context().unwrap(),
+        root.path("engine"),
+    )
+    .unwrap()
+    .into_legacy_fixture();
+    let clip = GeneratedMedia::pq_highlight();
+    let document = pq_highlight_stack(media.probe(clip.path()).unwrap());
+    let (_root, mut app, ctx) = dialog(document);
+    app.focused_mut().position = TimeCode(2);
+    let painted = measure(&mut app, &ctx);
+    let report = &app.color_qc.current().unwrap().report;
+    assert_eq!(report.input_transforms.len(), 64);
+    assert!(report.input_transforms_truncated);
+    assert!(
+        painted.contains("Partial list · 64 source frames"),
+        "{painted}"
+    );
+    in1_shutdown(&mut app);
 }
