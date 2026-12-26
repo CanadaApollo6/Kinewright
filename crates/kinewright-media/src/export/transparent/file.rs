@@ -6,11 +6,12 @@ use std::{
     path::Path,
 };
 
+use crate::compositor::LayerImage;
 use image::{
     ExtendedColorType, ImageDecoder as _, ImageEncoder as _,
     codecs::png::{CompressionType, FilterType, PngDecoder, PngEncoder},
 };
-use kinewright_core::{LinearRgbaImage, MediaError};
+use kinewright_core::MediaError;
 
 use crate::decode::backend;
 
@@ -32,13 +33,17 @@ pub(super) struct Encoded {
 /// Encode a frame of linear light multiplied by alpha. `None` is an empty one.
 /// The frame is let go before the file is made, to hold less at a time.
 pub(super) fn encode(
-    frame: Option<LinearRgbaImage>,
+    frame: Option<LayerImage>,
     (width, height): (u32, u32),
 ) -> Result<Encoded, MediaError> {
     let count = width as usize * height as usize * 4;
     let mut samples = vec![0_u16; count];
     let (mut empty, mut clipped) = (true, false);
-    if let Some(frame) = frame {
+    if let Some(LayerImage {
+        image: frame,
+        has_glow,
+    }) = frame
+    {
         if frame.pixels.len() != count {
             return Err(MediaError::Backend(
                 "a frame came back at another size".to_owned(),
@@ -47,6 +52,15 @@ pub(super) fn encode(
         let pixels = frame.pixels.as_chunks::<4>().0;
         for (pixel, out) in pixels.iter().zip(samples.as_chunks_mut::<4>().0) {
             let [red, green, blue, alpha] = *pixel;
+            // PNG has no separate channel for additive light. Use the least
+            // extra coverage that can reproduce the glow over black.
+            let alpha = if has_glow {
+                let peak = red.max(green).max(blue);
+                clipped |= alpha < 1.0 && peak > 1.0 + VISIBLE_LOSS;
+                alpha.max(peak)
+            } else {
+                alpha
+            };
             if alpha <= 0.0 {
                 continue;
             }

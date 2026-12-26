@@ -15,13 +15,17 @@ use std::{
 };
 
 use kinewright_core::{
-    Document, ExportCancellation, IsolatedClip, LinearRgbaImage, MediaAsset, MediaError,
-    ProgressSink, TRANSPARENT_EXPORT_BIT_DEPTH, TimeCode, TransparentExportReport,
+    Document, ExportCancellation, IsolatedClip, MediaAsset, MediaError, ProgressSink,
+    TRANSPARENT_EXPORT_BIT_DEPTH, TimeCode, TransparentExportReport,
 };
 use rustix::fs::{AtFlags, Mode, OFlags};
 
 use super::{LegacyRenderContext, send_progress};
-use crate::{compositor::GpuContext, decode::backend, render::FrameRenderer};
+use crate::{
+    compositor::{GpuContext, LayerImage},
+    decode::backend,
+    render::FrameRenderer,
+};
 
 mod file;
 #[cfg(test)]
@@ -304,7 +308,7 @@ impl Job<'_> {
         Ok(())
     }
 
-    fn write(&self, index: u64, frame: Option<LinearRgbaImage>) -> Result<Written, MediaError> {
+    fn write(&self, index: u64, frame: Option<LayerImage>) -> Result<Written, MediaError> {
         let encoded = file::encode(frame, self.size)?;
         if self.stopped() {
             return Err(MediaError::Cancelled);
@@ -352,7 +356,7 @@ fn export_frames(
     cancellation: &ExportCancellation,
     progress: &ProgressSink,
     (cores, free): (usize, FreeSpace<'_>),
-    render: impl FnMut(TimeCode) -> Result<Option<LinearRgbaImage>, MediaError>,
+    render: impl FnMut(TimeCode) -> Result<Option<LayerImage>, MediaError>,
 ) -> Result<TransparentExportReport, MediaError> {
     let size = clip.document.resolution;
     let frames = u64::try_from(clip.range.end.0 - clip.range.start.0)
@@ -399,12 +403,12 @@ fn write_frames(
     clip: &IsolatedClip,
     progress: &ProgressSink,
     pace: Pace,
-    mut render: impl FnMut(TimeCode) -> Result<Option<LinearRgbaImage>, MediaError>,
+    mut render: impl FnMut(TimeCode) -> Result<Option<LayerImage>, MediaError>,
 ) -> Result<Vec<Written>, MediaError> {
     let frames = job.staging.frames;
     std::thread::scope(|scope| {
         let (frame_tx, frame_rx) =
-            crossbeam_channel::bounded::<(u64, Option<LinearRgbaImage>)>(pace.waiting);
+            crossbeam_channel::bounded::<(u64, Option<LayerImage>)>(pace.waiting);
         let (done_tx, done_rx) = crossbeam_channel::unbounded();
         for _ in 0..pace.encoders {
             let (frame_rx, done_tx) = (frame_rx.clone(), done_tx.clone());

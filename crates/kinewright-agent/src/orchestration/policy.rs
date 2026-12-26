@@ -1531,7 +1531,8 @@ fn effect_domain(name: &str) -> Result<Domain, String> {
         return Ok(Domain::Colour);
     }
     match name {
-        "opacity" | "transform" | "crop" | "reframe" | "mask" | "chroma_key" => Ok(Domain::Motion),
+        "opacity" | "transform" | "crop" | "reframe" | "mask" | "chroma_key" | "gaussian_blur"
+        | "glow" | "drop_shadow" => Ok(Domain::Motion),
         _ => Err(format!("unclassified effect: {name}")),
     }
 }

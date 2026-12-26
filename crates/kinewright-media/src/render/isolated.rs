@@ -1,11 +1,12 @@
 //! One clip's picture with its transparency, for an export of it alone.
-use kinewright_core::{BlendMode, ClipId, Document, LinearRgbaImage, MediaError, TimeCode};
+use kinewright_core::{BlendMode, ClipId, Document, MediaError, TimeCode};
 
 use super::{DecodeStrategy, FrameRenderer, RenderScale, Video, attribute_layer, compositor_layer};
+use crate::compositor::LayerImage;
 
 impl FrameRenderer {
     /// Draw only `clip`, with what shapes it, on nothing. Red, green and blue
-    /// come in linear light, multiplied by alpha. `None` when it shows nothing.
+    /// include the light of any glow beyond the covered area. `None` when it shows nothing.
     ///
     /// Its blend mode and the picture a push would move are left out, because
     /// both need the picture below it.
@@ -14,7 +15,7 @@ impl FrameRenderer {
         document: &Document,
         clip: ClipId,
         at: TimeCode,
-    ) -> Result<Option<LinearRgbaImage>, MediaError> {
+    ) -> Result<Option<LayerImage>, MediaError> {
         let mut layers = self.decoded_layers(
             document,
             at,

@@ -48,6 +48,7 @@ mod multicam;
 mod operation;
 pub mod output_review;
 mod parenting;
+mod picture_effects;
 mod project_format;
 mod qa;
 mod replay_budget;
@@ -309,6 +310,10 @@ pub use operation::{
 pub use parenting::{
     CarriedLayers, PARENT_DEPTH_MAX, ParentLink, ParentOffset, Parents, Placement,
     parents_taken_away, slipped_layers,
+};
+pub use picture_effects::{
+    Blur, DROP_SHADOW_EFFECT_NAME, GAUSSIAN_BLUR_EFFECT_NAME, GLOW_EFFECT_NAME, Glow,
+    PictureEffect, Shadow, is_picture_effect,
 };
 pub use project_format::{
     FormatCheck, PROJECT_MAX_FPS, PROJECT_SIDE_RANGE, PlacedLayer, SizeChange, check_format,

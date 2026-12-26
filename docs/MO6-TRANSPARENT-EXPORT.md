@@ -40,6 +40,11 @@ of sRGB, from an Add or Screen blend or a strong grade, is cut to the nearest co
 result says in how many frames that is enough to see. The limit is half a step of an 8-bit
 picture. Solid pixels are cut as in every other export and are not counted.
 
+**Glows.** A glow adds light without covering what lies behind it. PNG has no separate
+channel for that light. On frames with a glow, Kinewright raises alpha where necessary
+to hold the light over black. The halo can look darker over a bright background than it
+does in the project. Frames with the glow switched off keep their original coverage.
+
 ## What a layer on its own leaves out
 
 The clip is drawn by the renderer every preview and export uses, on nothing instead of

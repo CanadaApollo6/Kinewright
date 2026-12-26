@@ -7541,7 +7541,7 @@ mod tests {
                 IncidentFamily::Unrepresentable,
             ),
             (
-                OpError::UnknownEffect("glow".to_owned()),
+                OpError::UnknownEffect("no_such_effect".to_owned()),
                 IncidentFamily::UnknownName,
             ),
             (OpError::TimeOverflow, IncidentFamily::Internal),

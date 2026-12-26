@@ -8,8 +8,9 @@ use std::{
 };
 
 use kinewright_core::{
-    BlendMode, Clip, ClipContent, ClipId, Document, ExactMicros, ExportCancellation, FrameRounding,
-    MediaError, Parents, TimeCode, Title, TrackKind, map_frames_with_rounding,
+    BlendMode, Clip, ClipContent, ClipId, Document, Effect, ExactMicros, ExportCancellation,
+    FrameRounding, MediaError, Parents, PictureEffect, TimeCode, Title, TrackKind,
+    map_frames_with_rounding,
     output_review::{OverlayPixels, OverlayText, ReviewExpectations, ReviewLane, ReviewSpan},
 };
 use serde::{Deserialize, Serialize};
@@ -918,15 +919,27 @@ pub(crate) fn clips_with_mattes(document: &Document) -> BTreeSet<ClipId> {
 pub(crate) const TRACK_MATTE_REASON: &str =
     "a track matte changes what this overlay looks like on the output";
 
+/// Why the picture of a clip with one of those effects is not drawn on its own.
+const PICTURE_EFFECT_REASON: &str =
+    "a blur, glow or shadow changes what this overlay looks like on the output";
+
+/// Whether a blur, glow or shadow changes a picture at a frame of its clip.
+fn has_picture_effect(effects: &[Effect], at: Option<TimeCode>) -> bool {
+    (effects.iter()).any(|effect| PictureEffect::of(effect, at).is_some())
+}
+
 /// Why the output cannot show an overlay the way its clip alone looks.
-fn not_shown_as_it_is(document: &Document, clip: &Clip) -> Option<String> {
+fn not_shown_as_it_is(document: &Document, clip: &Clip, local: TimeCode) -> Option<String> {
     if clip.blend_mode != BlendMode::Normal {
         return Some(format!(
             "unsupported blend mode {:?} for standalone overlay reference",
             clip.blend_mode
         ));
     }
-    is_shaped_or_shapes(document, clip).then(|| TRACK_MATTE_REASON.into())
+    if is_shaped_or_shapes(document, clip) {
+        return Some(TRACK_MATTE_REASON.into());
+    }
+    has_picture_effect(&clip.effects, Some(local)).then(|| PICTURE_EFFECT_REASON.into())
 }
 
 /// Why a planned overlay is not on the main timeline.
@@ -965,10 +978,10 @@ fn composite_expected_overlay(
     card_cache: &mut DecodedCardCache,
     cancellation: &ExportCancellation,
 ) -> Result<Option<String>, MediaError> {
-    if let Some(reason) = not_shown_as_it_is(frozen_document, clip) {
+    let local = TimeCode(project_at.0.saturating_sub(clip.timeline_start.0));
+    if let Some(reason) = not_shown_as_it_is(frozen_document, clip, local) {
         return Ok(Some(reason));
     }
-    let local = TimeCode(project_at.0.saturating_sub(clip.timeline_start.0));
     let timeline = frozen_document.timeline();
     let parents = Parents::of(timeline, [clip]);
     let mut transition = placed_render_params(&parents, clip, project_at);

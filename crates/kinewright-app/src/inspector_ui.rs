@@ -5854,6 +5854,9 @@ pub(crate) fn effect_display_name(name: &str) -> &str {
         "audio_denoise" => "Denoise",
         "audio_hum_removal" => "Hum removal",
         "audio_declick" => "De-click",
+        "gaussian_blur" => "Gaussian blur",
+        "glow" => "Glow",
+        "drop_shadow" => "Drop shadow",
         _ => name,
     }
 }
@@ -11963,12 +11966,21 @@ mod tests {
         }
     }
 
-    /// MO1 R22: the six motion names are cards; colour, audio and unknown
+    /// MO1 R22: the motion names are cards; colour, audio and unknown
     /// names stay where they are.
     #[test]
-    fn motion_effects_table_names_the_six() {
+    fn motion_effects_table_names_the_motion_cards() {
         for name in MOTION_EFFECT_NAMES {
             assert!(is_motion_effect(name), "{name}");
+            assert!(is_effect_insertable(name), "{name}");
+        }
+        for (name, shown) in [
+            ("gaussian_blur", "Gaussian blur"),
+            ("glow", "Glow"),
+            ("drop_shadow", "Drop shadow"),
+        ] {
+            assert!(is_motion_effect(name), "{name}");
+            assert_eq!(effect_display_name(name), shown);
         }
         for name in [
             "saturation",

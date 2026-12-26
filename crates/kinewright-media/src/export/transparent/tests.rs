@@ -29,7 +29,7 @@ fn tolerance(value: f32) -> f32 {
 const BACKGROUNDS: [[u8; 3]; 2] = [[0; 3], [0xF0, 0x10, 0x30]];
 
 type Exported = Result<TransparentExportReport, MediaError>;
-type Drawn = Result<Option<LinearRgbaImage>, MediaError>;
+type Drawn = Result<Option<LayerImage>, MediaError>;
 
 fn export(document: &Document, clip: u64, folder: &Path, library: LutLibrary) -> Exported {
     let isolated = isolate_clip(document, ClipId(clip)).expect("the clip is exported alone");
@@ -408,10 +408,13 @@ fn plain() -> IsolatedClip {
 #[allow(clippy::unnecessary_wraps, reason = "the shape a renderer has")]
 fn flat(pixel: [f32; 4]) -> Drawn {
     let (width, height) = plain().document.resolution;
-    Ok(Some(LinearRgbaImage {
-        width,
-        height,
-        pixels: pixel.repeat((width * height) as usize),
+    Ok(Some(LayerImage {
+        has_glow: false,
+        image: kinewright_core::LinearRgbaImage {
+            width,
+            height,
+            pixels: pixel.repeat((width * height) as usize),
+        },
     }))
 }
 
@@ -1036,5 +1039,74 @@ fn a_title_keeps_its_parents_motion_without_their_pictures() {
         4,
         &[0, 4, 8],
         &Arc::new(LutLibrary::default()),
+    );
+}
+#[test]
+fn glow_outside_the_letters_survives_export_over_black() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let mut renderer = FrameRenderer::legacy_fixture(gpu);
+    let title = |effects| {
+        document(vec![
+            solid(1, [0; 3], BlendMode::Normal, vec![]),
+            title_clip(2, TitlePosition::Center, effects),
+        ])
+    };
+    let bare = working(&mut renderer, &title(vec![]), 4);
+    let mut glow = effect(
+        3,
+        "glow",
+        &[
+            ("threshold_percent", 0),
+            ("strength_percent", 40),
+            ("radius_basis_points", 500),
+        ],
+    );
+    let key = |at, value| Keyframe {
+        at: TimeCode(at),
+        value,
+        interpolation: KeyframeInterpolation::Hold,
+        tangent_in: 0,
+        tangent_out: 0,
+    };
+    glow.enabled_curve = Some(AutomationCurve {
+        keyframes: vec![key(0, 1), key(5, 0)],
+        motion: None,
+    });
+    let project = title(vec![glow]);
+    let expected = working(&mut renderer, &project, 4);
+    let directory = TempDirectory::new("transparent-glow");
+    let folder = directory.path("card");
+    export(&project, 2, &folder, LutLibrary::default()).expect("a glowing title");
+    let plain_folder = directory.path("plain");
+    export(&title(vec![]), 2, &plain_folder, LutLibrary::default()).unwrap();
+    assert_eq!(
+        read(&folder.join("card_00006.png")),
+        read(&plain_folder.join("plain_00006.png"))
+    );
+    let actual = over(&folder.join("card_00005.png"), [0.0; 3]);
+    let mut halo = 0;
+    for ((original, lit), written) in bare
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected.pixels.as_chunks::<4>().0)
+        .zip(actual)
+    {
+        if original[0] == 0.0 && lit[0] > 0.005 {
+            halo += 1;
+            for (&light, value) in lit.iter().zip(written) {
+                assert!(
+                    (light - value).abs() <= tolerance(light),
+                    "lost glow: {value} vs {light}"
+                );
+            }
+        }
+    }
+    assert!(
+        halo > 10,
+        "expected a halo around the letters, got {halo} bright pixels"
     );
 }

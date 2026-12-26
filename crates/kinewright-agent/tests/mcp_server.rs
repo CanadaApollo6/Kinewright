@@ -2885,7 +2885,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (180, 528_483, 352_625, 146_323),
+        (180, 533_008, 352_625, 150_848),
         "registry={registry_metrics:?}"
     );
 
@@ -10834,7 +10834,7 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (180, 528_483, 352_625, 146_323),
+        (180, 533_008, 352_625, 150_848),
         "registry={registry_metrics:?}"
     );
     let state = registry
@@ -13700,6 +13700,8 @@ mod track_mattes;
 
 #[path = "mcp_server/layer_parenting.rs"]
 mod layer_parenting;
+#[path = "mcp_server/picture_effects.rs"]
+mod picture_effects;
 
 #[path = "mcp_server/project_format.rs"]
 mod project_format;

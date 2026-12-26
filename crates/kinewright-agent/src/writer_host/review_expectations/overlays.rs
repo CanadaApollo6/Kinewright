@@ -12,8 +12,8 @@ use kinewright_core::{
     TitlePixelBounds, TrackKind, map_frames_with_rounding, title_layout,
 };
 use kinewright_media::{
-    OverlayGeometry, ShotPictureRun, review_layer_can_reshape_below,
-    review_layer_reshapes_below_at, review_overlay_geometry,
+    OverlayGeometry, ShotPictureRun, review_layer_can_disturb_below,
+    review_layer_disturbs_below_at, review_overlay_geometry,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -300,7 +300,7 @@ fn upper_layers(document: &Document) -> Result<Vec<UpperLayer<'_>>, ReviewExpect
         }
         for clip in &entry.clips {
             if (clip.enabled || clip.enabled_curve.is_some())
-                && review_layer_can_reshape_below(clip)
+                && review_layer_can_disturb_below(clip)
             {
                 layers.push(UpperLayer {
                     track,
@@ -420,7 +420,7 @@ fn overlay(
                     OverlayGeometry::Visible(bounds) => {
                         if plan.backdrop.iter().any(|layer| {
                             layer.project.contains(&at)
-                                && review_layer_reshapes_below_at(parents, layer.clip, at)
+                                && review_layer_disturbs_below_at(parents, layer.clip, at)
                         }) {
                             Err(OverlayUnknown::UpperLayerGeometry)
                         } else {

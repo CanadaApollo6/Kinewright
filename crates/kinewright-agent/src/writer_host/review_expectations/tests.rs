@@ -963,6 +963,50 @@ fn output_review_fix1_upper_adjustment_splits_bounds_and_color_preserves_them() 
     assert!(graded.overlays.is_resolved());
 }
 
+/// A blur above a title changes how it looks, though it stays where it is.
+#[test]
+fn a_blurring_adjustment_above_a_title_leaves_its_bounds_unknown() {
+    let runs = |effects: Vec<Effect>| {
+        let mut above = adjustment(2, 10, 10, effects[0].clone());
+        above.effects = effects;
+        for (id, effect) in (1..).zip(&mut above.effects) {
+            effect.id = EffectId(id);
+        }
+        let document = doc(
+            Vec::new(),
+            vec![
+                track(1, vec![title(1, 0, "Lower title", false)]),
+                track(2, vec![above]),
+            ],
+        );
+        let derived = derive(&document, &manifest(&document), &[], &annotations()).unwrap();
+        let resolved = derived.overlays.is_resolved();
+        let title = derived.overlays.titles.known().next().unwrap();
+        (title.visible.clone(), resolved)
+    };
+    let blur = || test_effect("gaussian_blur", "radius_basis_points", 800);
+    for effect in [blur(), test_effect("glow", "strength_percent", 100)] {
+        let (visible, resolved) = runs(vec![effect]);
+        assert_eq!(visible.len(), 3);
+        assert!(visible[0].bounds.is_ok());
+        assert_eq!(visible[1].bounds, Err(OverlayUnknown::UpperLayerGeometry));
+        assert_eq!(visible[2].bounds, visible[0].bounds);
+        assert!(!resolved);
+    }
+    // One that is off, clear or only a shadow under a whole picture does not.
+    let mut off = blur();
+    off.enabled = false;
+    for effects in [
+        vec![off],
+        vec![test_effect("gaussian_blur", "radius_basis_points", 0)],
+        vec![blur(), test_effect("opacity", "percent", 0)],
+        vec![test_effect("drop_shadow", "opacity_percent", 100)],
+    ] {
+        let (visible, resolved) = runs(effects);
+        assert!(visible.iter().all(|run| run.bounds.is_ok()) && resolved);
+    }
+}
+
 #[test]
 fn output_review_fix2_adjustment_slide_marks_only_its_spatial_frames() {
     let mut adjustment = adjustment(2, 5, 25, test_effect("brightness", "percent", 10));

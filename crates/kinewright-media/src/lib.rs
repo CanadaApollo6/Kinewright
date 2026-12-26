@@ -226,6 +226,8 @@ mod pf1_s2c_fixtures;
 #[cfg(test)]
 mod pf1_s2c_witness;
 #[cfg(test)]
+mod picture_fixtures;
+#[cfg(test)]
 mod project_format_fixtures;
 #[cfg(test)]
 mod project_format_layout;
@@ -285,8 +287,9 @@ pub use lut_store::{
     LutStore, LutStoreError, LutStoreErrorCode, metadata_mismatch,
 };
 pub use review_geometry::{
-    OverlayGeometry, layer_coordinates_at, project_text_box, review_layer_can_reshape_below,
-    review_layer_reshapes_below_at, review_overlay_geometry,
+    OverlayGeometry, layer_coordinates_at, project_text_box, review_layer_can_disturb_below,
+    review_layer_can_reshape_below, review_layer_disturbs_below_at, review_layer_reshapes_below_at,
+    review_overlay_geometry,
 };
 pub use room_tone_store::{
     ROOM_TONE_ASSET_FRAMES_PER_SECOND, ROOM_TONE_CHANNELS, ROOM_TONE_MAX_CAPTURE_MILLISECONDS,
