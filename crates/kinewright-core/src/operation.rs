@@ -1012,6 +1012,7 @@ pub enum OpError {
         clip: ClipId,
         effect: EffectId,
         node: &'static str,
+        qualifier_animated: bool,
         space: crate::WorkingSpace,
         supported: crate::WorkingSpace,
     },

@@ -991,6 +991,7 @@ impl IncidentSubject {
 pub enum ColorFailureKind {
     Settings,
     Qualifier,
+    AnimatedQualifier,
     NonFiniteSample,
     Unavailable,
 }
@@ -1531,13 +1532,18 @@ impl IncidentObservation {
                 clip,
                 effect,
                 node,
+                qualifier_animated,
                 space,
                 supported,
             } => IncidentEvidence::ColorManagement {
                 field: "matte_domain_token".into(),
                 observed: format!("{node} in {space:?}"),
                 allowed: format!("{supported:?}"),
-                reason: ColorFailureKind::Qualifier,
+                reason: if *qualifier_animated {
+                    ColorFailureKind::AnimatedQualifier
+                } else {
+                    ColorFailureKind::Qualifier
+                },
                 asset: None,
                 frame: None,
                 clip: Some(*clip),
