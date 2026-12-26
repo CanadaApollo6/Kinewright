@@ -88,6 +88,10 @@ fn store(
         change(&probed.path);
     }
     check()?;
+    // Recheck the bounded WAV after the potentially much larger original.
+    media
+        .verify_sample_source(&probed, cancel)
+        .map_err(|e| e.to_string())?;
     Ok(probed)
 }
 

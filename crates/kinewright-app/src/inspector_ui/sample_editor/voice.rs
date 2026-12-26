@@ -266,11 +266,14 @@ impl View {
         }
         let enabled =
             !unavailable && app.edit_loop.is_none() && matches!(self.dispatch, Dispatch::Idle);
-        if unavailable
-            || app.edit_loop.is_some()
-            || matches!(self.dispatch, Dispatch::Checking { .. })
-        {
+        if unavailable || app.edit_loop.is_some() {
             self.voice.discard();
+        } else if matches!(self.dispatch, Dispatch::Checking { .. }) {
+            // A rejected edit leaves the cut unchanged. Keep completed samples
+            // until a new document is accepted, but cancel in-flight work.
+            self.voice
+                .editor
+                .take_if(|editor| !matches!(editor.stage, Stage::Ready(_)));
         }
         let take = ui
             .push_id(("voice", self.target, self.revision), |ui| {
