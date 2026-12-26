@@ -45,7 +45,7 @@ impl KinewrightApp {
     pub(crate) fn start_lut_import(&mut self, path: PathBuf, intent: LutImportIntent) {
         let context = self.lut_edit_context();
         if !matches!(intent, LutImportIntent::Apply { .. })
-            || context.space != WorkingSpace::Hdr2020
+            || context.space() != WorkingSpace::Hdr2020
         {
             self.start_lut_import_as(path, WorkingSpace::Sdr709, intent);
             return;
@@ -53,12 +53,14 @@ impl KinewrightApp {
         if self.lut_import_store().is_none() {
             return;
         }
-        if let Some(pending) = &mut self.lut_import_choice
-            && pending.intent == intent
-            && pending.context.accepts_import(&context, &intent)
-        {
-            pending.remaining.push_back(path);
-            return;
+        if let Some(pending) = &mut self.lut_import_choice {
+            if pending.intent == intent && pending.context.accepts_import(&context, &intent) {
+                pending.context = context;
+                pending.remaining.push_back(path);
+                return;
+            }
+            self.status =
+                "Previous look import cancelled. The project or selection changed.".into();
         }
         self.lut_import_choice = Some(LutImportChoice {
             context,
@@ -72,13 +74,12 @@ impl KinewrightApp {
         let Some(mut pending) = self.lut_import_choice.take() else {
             return;
         };
-        if !pending
-            .context
-            .accepts_import(&self.lut_edit_context(), &pending.intent)
-        {
+        let current = self.lut_edit_context();
+        if !pending.context.accepts_import(&current, &pending.intent) {
             self.status = "Look import cancelled. The project or selection changed.".into();
             return;
         }
+        pending.context = current;
         let Some(path) = pending.remaining.front() else {
             return;
         };

@@ -503,3 +503,59 @@ fn a_png_and_later_cube_keep_the_original_selected_media_clip() {
     assert_eq!(doc, before);
     in1_shutdown(&mut app);
 }
+
+#[test]
+fn a_new_selection_cannot_receive_the_previous_clips_drop() {
+    let dir = TempDirectory::new("hdr-lut-next-clip");
+    let mut document = import_document(vec![]);
+    document.color_context = ColorContext::hdr_rec2020();
+    let mut second = document.tracks[0].clips[0].clone();
+    second.id = ClipId(11);
+    second.timeline_start = TimeCode(24);
+    document.tracks[0].clips.push(second);
+    document.duration = TimeCode(48);
+    let (mut app, ctx) = app_with_store(&dir, document);
+    app.focused_mut().selected_clip = Some(ClipId(10));
+    drop_files(&mut app, &ctx, &[cube(&dir, "previous.cube")]);
+    app.focused_mut().selected_clip = Some(ClipId(11));
+    drop_files(&mut app, &ctx, &[cube(&dir, "next.cube")]);
+    assert!(app.status.contains("cancelled"), "{}", app.status);
+    choose(&mut app, &ctx, "next.cube", "Authored in Rec.2020");
+    let after = finish(&mut app);
+    assert_eq!(after.lut_assets.len(), 1);
+    assert_eq!(after.lut_assets[0].title, "next");
+    assert!(after.clip(ClipId(10)).unwrap().effects.is_empty());
+    assert_eq!(after.clip(ClipId(11)).unwrap().effects.len(), 1);
+    in1_shutdown(&mut app);
+}
+
+#[test]
+fn a_finished_worker_requires_the_same_target_across_published_revisions() {
+    for change_target in [false, true] {
+        let dir = TempDirectory::new("hdr-lut-worker-target");
+        let (mut app, ctx) = import_app(&dir, true);
+        app.focused_mut().selected_clip = Some(ClipId(10));
+        drop_files(&mut app, &ctx, &[cube(&dir, "one.cube")]);
+        choose(&mut app, &ctx, "one.cube", "Authored in Rec.709");
+        let operation = if change_target {
+            Operation::SetClipEnabled {
+                clip: ClipId(10),
+                enabled: false,
+            }
+        } else {
+            let mut asset = app.focused().document.media_pool[0].clone();
+            asset.id = AssetId(2);
+            asset.path = dir.path("sibling.mov");
+            Operation::AddAsset { asset }
+        };
+        let changed = app.focused().core.request(Command::Do(operation)).unwrap();
+        assert!(matches!(changed, Event::DocumentChanged { .. }));
+        in1_drain_core(&mut app, 0);
+        let after = finish(&mut app);
+        let clip = after.clip(ClipId(10)).unwrap();
+        assert_eq!(clip.enabled, !change_target);
+        assert_eq!(after.lut_assets.len(), usize::from(!change_target));
+        assert_eq!(clip.effects.len(), usize::from(!change_target));
+        in1_shutdown(&mut app);
+    }
+}

@@ -1852,19 +1852,52 @@ pub(crate) struct LutEditContext {
     timeline: CompositeId,
     revision: TimelineRevision,
     selection: crate::selection::Selection,
-    space: WorkingSpace,
+    view: Arc<Document>,
 }
 
 impl LutEditContext {
+    fn space(&self) -> WorkingSpace {
+        self.view.color_context.management.working_reference.space
+    }
+
+    fn target(&self, id: ClipId) -> Option<(TrackId, &kinewright_core::Clip)> {
+        self.view.tracks.iter().find_map(|track| {
+            let clip = track.clips.iter().find(|clip| clip.id == id)?;
+            Some((track.id, clip))
+        })
+    }
+
     fn accepts_import(&self, current: &Self, intent: &LutImportIntent) -> bool {
-        // A sibling media import can advance the revision while a cube waits.
-        // Registering an unbound asset does not rely on a particular clip.
-        self.session_id == current.session_id
-            && self.space == current.space
-            && self.timeline == current.timeline
-            && self.selection == current.selection
-            && (self.revision == current.revision
-                || matches!(intent, LutImportIntent::Apply { clip: None, .. }))
+        if self.session_id != current.session_id
+            || self.timeline != current.timeline
+            || self.selection != current.selection
+            || self.view.color_context.management.working_reference
+                != current.view.color_context.management.working_reference
+        {
+            return false;
+        }
+        if self.revision == current.revision {
+            return true;
+        }
+
+        // Sibling drops can publish media and place clips while the chooser is
+        // open. Only a fresh insertion can be replanned on the newer document.
+        let LutImportIntent::Apply { clip, .. } = intent else {
+            return false;
+        };
+        let Some(id) = clip else {
+            return true;
+        };
+        let Some((track, original)) = self.target(*id) else {
+            return false;
+        };
+        let asset = original.asset;
+        current.target(*id) == Some((track, original))
+            && self.view.fps == current.view.fps
+            && self.view.resolution == current.view.resolution
+            && self.view.asset(asset) == current.view.asset(asset)
+            && self.view.color_context.management.sources.get(&asset)
+                == current.view.color_context.management.sources.get(&asset)
     }
 }
 
@@ -1876,12 +1909,7 @@ impl KinewrightApp {
             timeline: session.open_timeline(),
             revision: session.revision,
             selection: session.selection(),
-            space: session
-                .view()
-                .color_context
-                .management
-                .working_reference
-                .space,
+            view: Arc::clone(session.view()),
         }
     }
 }
@@ -2435,7 +2463,7 @@ impl KinewrightApp {
         }
         let reference = project.document.color_context.management.working_reference;
         if matches!(response.intent, LutImportIntent::Apply { .. })
-            && (reference.space != response.context.space
+            && (reference.space != response.context.space()
                 || (reference.space == WorkingSpace::Hdr2020
                     && !response
                         .context
@@ -2538,7 +2566,7 @@ impl KinewrightApp {
         // edits. A clip target or implicit SDR default needs the revision checked.
         let command = match &response.intent {
             LutImportIntent::Apply { clip, .. }
-                if clip.is_some() || response.context.space == WorkingSpace::Sdr709 =>
+                if clip.is_some() || response.context.space() == WorkingSpace::Sdr709 =>
             {
                 Command::DoBatchIfRevision {
                     expected: project.revision,
